@@ -34,6 +34,7 @@ def evidence_from_sandbox_result(
     result: SandboxResult,
     *,
     runtime_facts: Mapping[str, Any],
+    cgroup_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convert one real ``run_sandboxed`` result into raw evidence JSON.
 
@@ -80,6 +81,28 @@ def evidence_from_sandbox_result(
         and not result.aggregate_setup_failed
         and not result.aggregate_cleanup_failed
     )
+    if cgroup_facts is not None:
+        if not isinstance(cgroup_facts, Mapping):
+            raise SandboxEvidenceAdapterError("cgroup_facts must be a mapping")
+        required_cgroup = {
+            "cgroup_path", "effective_memory_max_bytes", "effective_pids_max",
+            "effective_cpu_max_percent", "cgroup_enforced",
+        }
+        missing_cgroup = sorted(required_cgroup - set(cgroup_facts))
+        if missing_cgroup:
+            raise SandboxEvidenceAdapterError(
+                "cgroup facts are incomplete; refusing to invent: " + ", ".join(missing_cgroup)
+            )
+        cgroup_enforced = cgroup_facts["cgroup_enforced"] is True
+        cgroup_path = cgroup_facts["cgroup_path"]
+        effective_memory = cgroup_facts["effective_memory_max_bytes"]
+        effective_pids = cgroup_facts["effective_pids_max"]
+        effective_cpu = cgroup_facts["effective_cpu_max_percent"]
+    else:
+        cgroup_path = runtime_facts["cgroup_path"]
+        effective_memory = request.memory_limit_bytes
+        effective_pids = request.max_tasks
+        effective_cpu = 100
     descendant_pids = runtime_facts["descendant_pids"]
     if isinstance(descendant_pids, bool) or not isinstance(descendant_pids, int) or descendant_pids < 0:
         raise SandboxEvidenceAdapterError("descendant_pids must be a non-negative int")
@@ -94,10 +117,10 @@ def evidence_from_sandbox_result(
         seccomp_loaded=seccomp_loaded,
         seccomp_profile_digest=runtime_facts["seccomp_profile_digest"],
         cgroup_enforced=cgroup_enforced,
-        cgroup_path=runtime_facts["cgroup_path"],
-        effective_memory_max_bytes=request.memory_limit_bytes,
-        effective_pids_max=request.max_tasks,
-        effective_cpu_max_percent=100,
+        cgroup_path=cgroup_path,
+        effective_memory_max_bytes=effective_memory,
+        effective_pids_max=effective_pids,
+        effective_cpu_max_percent=effective_cpu,
         descendant_pids=descendant_pids,
         evidence_digest="",
     )
