@@ -273,6 +273,7 @@ snapshot lock
 - [x] 实现 snapshot digest/state digest；
 - [x] 实现严格 schema validator；
 - [x] 通过内存状态 fixture 固定摘要和篡改检测合同；
+- [x] 增加 500 轮合法状态性质测试、300 轮快照突变测试和 500 轮任意 JSON 输入测试；
 - [ ] 用真实事件列表完成 full/tail fold（属于 Phase C）。
 
 ### Phase B：本地原子快照
