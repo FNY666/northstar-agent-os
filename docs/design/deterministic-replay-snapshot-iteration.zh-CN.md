@@ -98,6 +98,8 @@ components/northstar-agent-runtime/tools/kernel_snapshot.py
 components/northstar-agent-runtime/tests/test_kernel_snapshot.py
 ```
 
+Phase A 已实现上述纯函数模块；它不读取或写入事件文件，不改变当前内核状态机，也不提供恢复捷径。
+
 建议接口：
 
 ```python
@@ -265,12 +267,13 @@ snapshot lock
 
 ## 10. 分阶段实施清单
 
-### Phase A：纯函数和 schema
+### Phase A：纯函数和 schema（已完成）
 
-- [ ] 实现 canonical state serialization；
-- [ ] 实现 snapshot digest/state digest；
-- [ ] 实现严格 schema validator；
-- [ ] 先用内存事件列表测试 full/tail fold。
+- [x] 实现 canonical state serialization；
+- [x] 实现 snapshot digest/state digest；
+- [x] 实现严格 schema validator；
+- [x] 通过内存状态 fixture 固定摘要和篡改检测合同；
+- [ ] 用真实事件列表完成 full/tail fold（属于 Phase C）。
 
 ### Phase B：本地原子快照
 
