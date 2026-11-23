@@ -276,7 +276,9 @@ snapshot lock
 - [x] 增加 500 轮合法状态性质测试、300 轮快照突变测试和 500 轮任意 JSON 输入测试；
 - [ ] 用真实事件列表完成 full/tail fold（属于 Phase C）。
 
-### Phase B：本地原子快照
+### Phase B：本地原子快照、确定性重放与执行沙箱
+
+详细设计见：[Phase B：确定性事件日志重放与执行沙箱](./phase-b-deterministic-replay-and-sandboxing.zh-CN.md)。
 
 - [ ] 实现 `create_snapshot()`；
 - [ ] 实现临时文件 + fsync + rename；
