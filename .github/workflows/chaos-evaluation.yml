@@ -1,0 +1,64 @@
+name: Chaos threshold evaluation
+
+on:
+  pull_request:
+    paths:
+      - "examples/observability/chaos_thresholds.py"
+      - "examples/observability/chaos-results/**"
+      - "scripts/evaluate-chaos-ci.py"
+      - "tests/test_chaos_thresholds.py"
+      - ".github/workflows/chaos-evaluation.yml"
+  workflow_dispatch:
+    inputs:
+      result_path:
+        description: "Repository-relative JSON result produced by an approved chaos runner"
+        required: true
+        default: "examples/observability/chaos-results/sample-pass.json"
+        type: string
+      fail_on_warning:
+        description: "Fail the gate for WARN as well as ABORT"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    name: Evaluate chaos evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RESULT_PATH: ${{ github.event_name == 'workflow_dispatch' && inputs.result_path || 'examples/observability/chaos-results/sample-pass.json' }}
+      FAIL_ON_WARNING: ${{ github.event_name == 'workflow_dispatch' && inputs.fail_on_warning || false }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit test threshold evaluator
+        run: python -m unittest tests.test_chaos_thresholds tests.test_synthetic_replay_alert
+
+      - name: Compile CI evaluator
+        run: python -m py_compile examples/observability/chaos_thresholds.py scripts/evaluate-chaos-ci.py
+
+      - name: Evaluate result evidence
+        run: |
+          set -euo pipefail
+          args=("$RESULT_PATH" "--output" "chaos-evaluation-report.json")
+          if [ "$FAIL_ON_WARNING" = "true" ]; then
+            args+=("--fail-on-warn")
+          fi
+          python scripts/evaluate-chaos-ci.py "${args[@]}"
+
+      - name: Upload evaluation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-evaluation-report
+          path: chaos-evaluation-report.json
+          if-no-files-found: error
+          retention-days: 14
