@@ -152,6 +152,37 @@ amtool check-config /etc/alertmanager/alertmanager.yml
 
 ### 触发一条 synthetic critical alert
 
+仓库提供了默认 dry-run 的测试脚本：
+
+[`examples/observability/synthetic_replay_alert.py`](../../examples/observability/synthetic_replay_alert.py)
+
+先查看不会发出网络请求的 payload：
+
+```bash
+python3 examples/observability/synthetic_replay_alert.py
+```
+
+确认 Alertmanager 地址、PagerDuty service 和企业微信群配置无误后，再显式启用 live 模式。`--resolve` 会在 Alertmanager 可见性检查后提交 resolved 事件：
+
+```bash
+python3 examples/observability/synthetic_replay_alert.py \
+  --alertmanager-url https://alertmanager.example.internal \
+  --live \
+  --resolve \
+  --wait-seconds 45
+```
+
+脚本返回成功只证明 Alertmanager 接收并能通过 API 查询到 synthetic alert；它不会把 Alertmanager 的 HTTP 成功误报成 PagerDuty 或企业微信已送达。脚本会输出 correlation ID 和人工验收清单，供 PagerDuty incident、企业微信消息及恢复事件关联检查。
+
+也可以用固定 correlation ID 重复跑同一测试：
+
+```bash
+python3 examples/observability/synthetic_replay_alert.py \
+  --alertmanager-url https://alertmanager.example.internal \
+  --live \
+  --correlation-id delivery-canary-001
+```
+
 ```bash
 curl -X POST http://alertmanager.example.internal/api/v2/alerts \
   -H 'Content-Type: application/json' \
