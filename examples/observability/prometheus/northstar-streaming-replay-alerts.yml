@@ -1,0 +1,196 @@
+# Northstar streaming replay monitoring rules.
+#
+# This file is a rule contract for a host exporter. It does not install an
+# exporter or make the runtime emit metrics by itself.
+# Expected counter/histogram names:
+#   northstar_replay_attempts_total{component,mode}
+#   northstar_replay_failures_total{component,mode,reason}
+#   northstar_replay_events_total{component,mode}
+#   northstar_replay_cache_lookups_total{component,result}
+#   northstar_replay_cache_invalidations_total{component,cause}
+#   northstar_replay_duration_seconds_bucket{component,mode,le}
+#   northstar_replay_active{component,mode}
+#   process_resident_memory_bytes{job="northstar-agent-runtime"}
+#
+# Do not add run_id, event_path, snapshot_digest, or exception text as labels.
+# They are high-cardinality or sensitive; keep them in structured logs.
+
+groups:
+  - name: northstar.streaming-replay.recording
+    interval: 30s
+    rules:
+      - record: northstar:replay_failures_5m
+        expr: sum by (component, mode, reason) (increase(northstar_replay_failures_total[5m]))
+
+      - record: northstar:replay_attempts_5m
+        expr: sum by (component, mode) (increase(northstar_replay_attempts_total[5m]))
+
+      - record: northstar:replay_events_5m
+        expr: sum by (component, mode) (increase(northstar_replay_events_total[5m]))
+
+      - record: northstar:replay_failure_ratio_5m
+        expr: |
+          sum by (component, mode) (increase(northstar_replay_failures_total[5m]))
+          /
+          clamp_min(sum by (component, mode) (increase(northstar_replay_attempts_total[5m])), 1)
+
+      - record: northstar:replay_cache_miss_ratio_15m
+        expr: |
+          sum by (component) (increase(northstar_replay_cache_lookups_total{result="miss"}[15m]))
+          /
+          clamp_min(sum by (component) (increase(northstar_replay_cache_lookups_total[15m])), 1)
+
+      - record: northstar:replay_duration_p95_5m
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (component, mode, le) (
+              rate(northstar_replay_duration_seconds_bucket[5m])
+            )
+          )
+
+  - name: northstar.streaming-replay.alerts
+    interval: 30s
+    rules:
+      # Any evidence of tampering or an ambiguous event is page-worthy. The
+      # runtime must remain failure-closed while the operator investigates.
+      - alert: NorthstarReplayIntegrityRejection
+        expr: |
+          sum by (component, mode, reason) (
+            increase(northstar_replay_failures_total{
+              reason=~"invalid_utf8|duplicate_json_key|invalid_envelope|digest_mismatch|non_canonical_json"
+            }[5m])
+          ) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: northstar-agent-runtime
+          category: replay-integrity
+        annotations:
+          summary: "Northstar replay rejected an integrity-sensitive event"
+          description: "reason={{ $labels.reason }} component={{ $labels.component }} mode={{ $labels.mode }}; investigate the event log and keep replay failure-closed."
+          runbook: "https://github.com/FNY666/northstar-agent-os/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
+
+      # Syntax/value problems can be operator or upstream producer defects. A
+      # low-volume single event is warning-level; the integrity alert above
+      # still handles stronger tampering indicators.
+      - alert: NorthstarReplayParseErrorBurst
+        expr: |
+          sum by (component, mode, reason) (
+            increase(northstar_replay_failures_total{
+              reason=~"json_syntax_error|json_value_error|empty_line|line_too_large"
+            }[5m])
+          ) >= 5
+        for: 5m
+        labels:
+          severity: warning
+          service: northstar-agent-runtime
+          category: replay-parse
+        annotations:
+          summary: "Northstar replay parse failures are recurring"
+          description: "reason={{ $labels.reason }} count={{ $value }} in five minutes; inspect producer output and log transport."
+          runbook: "https://github.com/FNY666/northstar-agent/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
+
+      - alert: NorthstarReplayFailureRatioHigh
+        expr: |
+          northstar:replay_failure_ratio_5m{mode=~"full|tail"} > 0.01
+          and on (component, mode)
+          northstar:replay_attempts_5m{mode=~"full|tail"} >= 20
+        for: 10m
+        labels:
+          severity: warning
+          service: northstar-agent-runtime
+          category: replay-availability
+        annotations:
+          summary: "Northstar replay failure ratio is above 1%"
+          description: "component={{ $labels.component }} mode={{ $labels.mode }} ratio={{ $value | humanizePercentage }}."
+          runbook: "https://github.com/FNY666/northstar-agent/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
+
+      - alert: NorthstarReplayFailureRatioCritical
+        expr: |
+          northstar:replay_failure_ratio_5m{mode=~"full|tail"} > 0.05
+          and on (component, mode)
+          northstar:replay_attempts_5m{mode=~"full|tail"} >= 20
+        for: 5m
+        labels:
+          severity: critical
+          service: northstar-agent-runtime
+          category: replay-availability
+        annotations:
+          summary: "Northstar replay failure ratio is above 5%"
+          description: "component={{ $labels.component }} mode={{ $labels.mode }} ratio={{ $value | humanizePercentage }}; recovery is likely degraded."
+          runbook: "https://github.com/FNY666/northstar-agent/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
+
+      - alert: NorthstarReplayCacheInvalidated
+        expr: sum by (component, cause) (increase(northstar_replay_cache_invalidations_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+          service: northstar-agent-runtime
+          category: replay-cache
+        annotations:
+          summary: "Northstar replay prefix cache was invalidated"
+          description: "cause={{ $labels.cause }}; verify whether the event log changed, the anchor moved, or a tamper attempt occurred."
+          runbook: "https://github.com/FNY666/northstar-agent/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
+
+      - alert: NorthstarReplayCacheMissRatioHigh
+        expr: |
+          northstar:replay_cache_miss_ratio_15m > 0.20
+          and sum by (component) (increase(northstar_replay_cache_lookups_total[15m])) >= 50
+        for: 15m
+        labels:
+          severity: warning
+          service: northstar-agent-runtime
+          category: replay-cache
+        annotations:
+          summary: "Northstar replay prefix cache miss ratio is high"
+          description: "component={{ $labels.component }} miss_ratio={{ $value | humanizePercentage }}; expect higher CPU from repeated prefix folds."
+          runbook: "https://github.com/FNY666/northstar-agent/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
+
+      - alert: NorthstarReplayLatencyP95High
+        expr: northstar:replay_duration_p95_5m{mode=~"full|tail"} > 5
+        for: 10m
+        labels:
+          severity: warning
+          service: northstar-agent-runtime
+          category: replay-performance
+        annotations:
+          summary: "Northstar replay P95 latency is above five seconds"
+          description: "component={{ $labels.component }} mode={{ $labels.mode }} p95={{ $value }}s."
+          runbook: "https://github.com/FNY666/northstar-agent/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
+
+      - alert: NorthstarReplayLatencyP95Critical
+        expr: northstar:replay_duration_p95_5m{mode=~"full|tail"} > 15
+        for: 5m
+        labels:
+          severity: critical
+          service: northstar-agent-runtime
+          category: replay-performance
+        annotations:
+          summary: "Northstar replay P95 latency is above fifteen seconds"
+          description: "component={{ $labels.component }} mode={{ $labels.mode }} p95={{ $value }}s; replay recovery may be timing out."
+          runbook: "https://github.com/FNY666/northstar-agent/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
+
+      - alert: NorthstarReplayResidentMemoryHigh
+        expr: process_resident_memory_bytes{job="northstar-agent-runtime"} > 512 * 1024 * 1024
+        for: 10m
+        labels:
+          severity: warning
+          service: northstar-agent-runtime
+          category: replay-memory
+        annotations:
+          summary: "Northstar replay resident memory is above 512 MiB"
+          description: "instance={{ $labels.instance }} resident_memory={{ $value | humanize1024 }}B."
+          runbook: "https://github.com/FNY666/northstar-agent/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
+
+      - alert: NorthstarReplayResidentMemoryCritical
+        expr: process_resident_memory_bytes{job="northstar-agent-runtime"} > 1024 * 1024 * 1024
+        for: 5m
+        labels:
+          severity: critical
+          service: northstar-agent-runtime
+          category: replay-memory
+        annotations:
+          summary: "Northstar replay resident memory is above 1 GiB"
+          description: "instance={{ $labels.instance }} resident_memory={{ $value | humanize1024 }}B; protect the worker from OOM."
+          runbook: "https://github.com/FNY666/northstar-agent/tree/feat/deterministic-sandbox-kernel-prototype/docs/observability"
