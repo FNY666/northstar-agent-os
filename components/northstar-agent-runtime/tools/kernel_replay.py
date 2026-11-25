@@ -43,6 +43,10 @@ class ReplayEngine:
 
     def __init__(self, event_path: str | Path):
         self.event_path = Path(event_path).absolute()
+        # Cache only the digest of a prefix already folded from a fully
+        # verified event chain. The snapshot state is still checked against
+        # this digest on every call; callers never receive mutable cached state.
+        self._validated_prefixes: dict[tuple[str, int, str], str] = {}
 
     def _read_verified_events(self) -> list[dict[str, Any]]:
         return DeterministicKernel.read_only(self.event_path)
@@ -178,8 +182,16 @@ class ReplayEngine:
         # The snapshot must describe the folded authoritative prefix, not just
         # a self-consistent state signed by its own digest. Re-folding the
         # prefix is the required source-of-truth check before tail replay.
-        prefix = self._fold(events[: verified.sequence], run_id)
-        if prefix.state_digest != verified.state_digest:
+        # Once that check has succeeded, the digest may be reused only for the
+        # same run, sequence, and hash-chain anchor. The full chain is still
+        # read and verified on every replay call.
+        cache_key = (run_id, verified.sequence, verified.last_event_digest)
+        cached_prefix_digest = self._validated_prefixes.get(cache_key)
+        if cached_prefix_digest is None:
+            prefix = self._fold(events[: verified.sequence], run_id)
+            cached_prefix_digest = prefix.state_digest
+            self._validated_prefixes[cache_key] = cached_prefix_digest
+        if cached_prefix_digest != verified.state_digest:
             raise SnapshotStale("snapshot state does not match event-log prefix")
         return self._fold(
             events,

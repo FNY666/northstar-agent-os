@@ -59,6 +59,33 @@ class ReplayEngineTests(unittest.TestCase):
         self.assertEqual(tail.state_digest, full.state_digest)
         self.assertEqual(tail.last_event_digest, full.last_event_digest)
 
+    def test_validated_prefix_cache_reuses_only_verified_digest(self):
+        engine = ReplayEngine(str(self.path))
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        anchor_digest = json.loads(lines[3])["digest"]
+        valid = build_snapshot(
+            "run-1",
+            KernelState(
+                "run-1", "running", 4,
+                {"step-1": "completed"}, {"step-1": {"ok": True}},
+                {"step-1": self.plan.digest},
+            ),
+            anchor_digest,
+        )
+        first = engine.replay_from_anchor("run-1", valid)
+        second = engine.replay_from_anchor("run-1", valid)
+        self.assertEqual(first, second)
+        self.assertEqual(len(engine._validated_prefixes), 1)
+
+        forged = build_snapshot(
+            "run-1",
+            KernelState("run-1", "running", 4, {"step-1": "planned"}, {}, {"step-1": self.plan.digest}),
+            anchor_digest,
+        )
+        with self.assertRaises(SnapshotStale):
+            engine.replay_from_anchor("run-1", forged)
+        self.assertEqual(len(engine._validated_prefixes), 1)
+
     def test_snapshot_with_wrong_anchor_is_refused(self):
         engine = ReplayEngine(str(self.path))
         anchor_state = KernelState(
