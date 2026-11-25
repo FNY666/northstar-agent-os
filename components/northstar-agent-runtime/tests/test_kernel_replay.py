@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 import support  # noqa: F401
-from tools.deterministic_kernel import EventIntegrityError, KernelState, SandboxPolicy
+from tools.deterministic_kernel import EventIntegrityError, KernelError, KernelState, SandboxPolicy
 from tools.kernel_replay import ReplayEngine
 from tools.kernel_snapshot import SnapshotCorrupt, SnapshotStale, build_snapshot
 from test_deterministic_kernel import evidence_for
@@ -71,6 +71,19 @@ class ReplayEngineTests(unittest.TestCase):
         with self.assertRaises(SnapshotStale):
             engine.replay_from_anchor("run-1", snapshot)
 
+    def test_self_consistent_but_forged_snapshot_state_is_refused(self):
+        engine = ReplayEngine(str(self.path))
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        forged_state = KernelState(
+            "run-1", "running", 4,
+            {"step-1": "planned"}, {}, {"step-1": self.plan.digest},
+        )
+        forged = build_snapshot(
+            "run-1", forged_state, json.loads(lines[3])["digest"],
+        )
+        with self.assertRaises(SnapshotStale):
+            engine.replay_from_anchor("run-1", forged)
+
     def test_tampered_snapshot_is_refused_before_tail_fold(self):
         engine = ReplayEngine(str(self.path))
         full = engine.full_replay("run-1")
@@ -123,6 +136,13 @@ class ReplayEngineTests(unittest.TestCase):
         self.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         with self.assertRaises(EventIntegrityError):
             ReplayEngine(str(self.path)).full_replay("run-1")
+
+    def test_replay_does_not_create_a_missing_parent_directory(self):
+        missing = Path(self.tmp.name) / "not-created" / "events.ndjson"
+        self.assertFalse(missing.parent.exists())
+        with self.assertRaises(KernelError):
+            ReplayEngine(missing).full_replay("run-1")
+        self.assertFalse(missing.parent.exists())
 
 
 if __name__ == "__main__":

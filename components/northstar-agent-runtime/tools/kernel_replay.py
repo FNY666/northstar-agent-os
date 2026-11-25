@@ -1,13 +1,14 @@
 """Read-only deterministic full and snapshot-tail replay.
 
 This Phase B module deliberately delegates byte-level event-chain validation to
-``DeterministicKernel._read`` and performs no append, effect, sandbox launch,
+``DeterministicKernel.read_only`` and performs no append, effect, sandbox launch,
 or snapshot write. A snapshot is accepted only after its exact event anchor and
 state digest have been verified against the authoritative event log.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping
 
 from tools.deterministic_kernel import (
@@ -15,6 +16,7 @@ from tools.deterministic_kernel import (
     EventIntegrityError,
     KernelError,
     KernelState,
+    RecoveryRequired,
     _safe_text,
     _digest,
 )
@@ -22,7 +24,6 @@ from tools.kernel_snapshot import (
     KernelSnapshot,
     SnapshotStale,
     SnapshotError,
-    canonical_state_bytes,
     snapshot_from_dict,
     state_digest,
 )
@@ -40,8 +41,11 @@ class ReplayResult:
 class ReplayEngine:
     """Verify and fold an event log without performing any external effect."""
 
-    def __init__(self, event_path: str):
-        self.kernel = DeterministicKernel(event_path)
+    def __init__(self, event_path: str | Path):
+        self.event_path = Path(event_path).absolute()
+
+    def _read_verified_events(self) -> list[dict[str, Any]]:
+        return DeterministicKernel.read_only(self.event_path)
 
     @staticmethod
     def _event_text(value: Any, field: str) -> str:
@@ -87,6 +91,7 @@ class ReplayEngine:
             if kind == "run.created":
                 if initial is not None or event_sequence != 1 or steps:
                     raise EventIntegrityError("invalid run.created placement")
+                self._event_text(payload.get("input_digest"), "input_digest")
             elif kind == "step.planned":
                 step_id = self._event_text(payload.get("step_id"), "step_id")
                 self._event_text(payload.get("action_key"), "action_key")
@@ -129,6 +134,7 @@ class ReplayEngine:
             elif kind == "step.failed":
                 step_id = self._event_text(payload.get("step_id"), "step_id")
                 self._event_text(payload.get("action_key"), "action_key")
+                self._event_text(payload.get("error_type"), "error_type")
                 if steps.get(step_id) != "started":
                     raise EventIntegrityError("step failed without start")
                 steps[step_id] = "failed"
@@ -148,7 +154,7 @@ class ReplayEngine:
 
     def full_replay(self, run_id: str) -> ReplayResult:
         """Validate and fold the complete authoritative event history."""
-        events = self.kernel._read()
+        events = self._read_verified_events()
         return self._fold(events, run_id)
 
     def replay_from_anchor(self, run_id: str, snapshot: KernelSnapshot | Mapping[str, Any]) -> ReplayResult:
@@ -157,7 +163,7 @@ class ReplayEngine:
             verified = snapshot if isinstance(snapshot, KernelSnapshot) else snapshot_from_dict(snapshot)
         except SnapshotError:
             raise
-        events = self.kernel._read()
+        events = self._read_verified_events()
         if verified.run_id != run_id:
             raise SnapshotStale("snapshot run_id does not match replay request")
         if verified.sequence < 1 or verified.sequence > len(events):
@@ -169,6 +175,12 @@ class ReplayEngine:
             raise SnapshotStale("snapshot state sequence does not match anchor")
         if state_digest(verified.state) != verified.state_digest:
             raise SnapshotStale("snapshot state digest is stale")
+        # The snapshot must describe the folded authoritative prefix, not just
+        # a self-consistent state signed by its own digest. Re-folding the
+        # prefix is the required source-of-truth check before tail replay.
+        prefix = self._fold(events[: verified.sequence], run_id)
+        if prefix.state_digest != verified.state_digest:
+            raise SnapshotStale("snapshot state does not match event-log prefix")
         return self._fold(
             events,
             run_id,

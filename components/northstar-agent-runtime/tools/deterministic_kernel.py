@@ -31,6 +31,7 @@ _ALLOWED_SECCOMP = {"required", "auto"}
 _MAX_ARG_BYTES = 64 * 1024
 _MAX_EVENT_BYTES = 256 * 1024
 _EVENT_FIELDS = {"schema", "run_id", "sequence", "kind", "payload", "previous_digest", "digest"}
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 class KernelError(ValueError):
@@ -186,6 +187,13 @@ class DeterministicKernel:
         self.path = Path(event_path).absolute()
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
+    @classmethod
+    def read_only(cls, event_path: str | Path) -> list[dict[str, Any]]:
+        """Read and validate history without creating directories or writing files."""
+        instance = cls.__new__(cls)
+        instance.path = Path(event_path).absolute()
+        return instance._read()
+
     def _read(self) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
@@ -209,6 +217,20 @@ class DeterministicKernel:
                 or not isinstance(event.get("payload"), dict)
             ):
                 raise EventIntegrityError(f"invalid event schema at line {line_number}")
+            run_id = event.get("run_id")
+            kind = event.get("kind")
+            sequence = event.get("sequence")
+            previous_digest = event.get("previous_digest")
+            digest = event.get("digest")
+            if (
+                not isinstance(run_id, str) or not run_id or "\x00" in run_id or "\n" in run_id
+                or not isinstance(kind, str) or not kind or "\x00" in kind or "\n" in kind
+                or isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1
+                or not isinstance(previous_digest, str)
+                or (previous_digest != "" and not _DIGEST_RE.fullmatch(previous_digest))
+                or not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest)
+            ):
+                raise EventIntegrityError(f"invalid event envelope at line {line_number}")
             expected_sequence = len(events) + 1
             if event.get("sequence") != expected_sequence or event.get("previous_digest") != previous:
                 raise EventIntegrityError(f"event chain discontinuity at line {line_number}")
