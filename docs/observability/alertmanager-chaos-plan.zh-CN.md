@@ -405,6 +405,99 @@ PagerDuty 延迟从 synthetic alert 被 Alertmanager 接受开始计时；outbox
 
 回滚顺序固定为：停止 12 秒 delay → 恢复 bridge 8 秒内返回 2xx → 不删除 Alertmanager 状态和 outbox → 以 fingerprint 对未确认消息去重 → 受控排空 critical → 发送并验证 resolved → 检查重复投递计数和审计日志。
 
+### 场景 C：5xx 服务器错误
+
+5xx 必须拆成两个独立实验，不能混为一个故障：
+
+1. **下游 5xx**：企业微信 API 返回 500/502/503，验证 bridge 的 outbox 重试；Alertmanager webhook 请求理论上仍应在 durable enqueue 后收到 2xx。
+2. **bridge 5xx**：bridge 在 durable enqueue 前返回 500/503，验证 Alertmanager → bridge 的失败重试、幂等和消息不丢失。
+
+#### C1：企业微信下游 5xx
+
+##### 注入窗口
+
+- 只注入 503，持续最多 5 分钟或覆盖 20 条 critical + 20 条 warning synthetic 消息，以先到者为准；
+- 不同时注入 Alertmanager 到 bridge 的网络故障、timeout 或 worker 崩溃；
+- 每条消息最多 5 次 delivery attempt，单条重试总窗口不超过 5 分钟；
+- retry worker 采用指数退避加 jitter，单条消息重试频率不得超过每分钟 6 次；
+- 若实现 circuit breaker，建议连续 5 次 5xx 或 1 分钟窗口错误率达到 50% 时打开。
+
+##### 通过条件
+
+- 100% critical synthetic 消息先成功 durable enqueue；
+- Alertmanager → bridge 请求不因下游 503 被错误返回 5xx；
+- 503 期间消息保留在 outbox，不被删除、不被覆盖；
+- 503 恢复为 2xx 后，100% critical 消息和至少 99% warning 消息在 5 分钟内送达；本次 synthetic 批次推荐要求 warning 也达到 100%；
+- 每个 fingerprint 的用户可见重复消息为 0；
+- critical 消息不进入 DLQ；
+- PagerDuty incident 创建延迟始终 `<=120s`，且不受企业微信 503 影响；
+- circuit breaker 恢复策略满足：下游恢复后 60 秒内进入 half-open，连续 3 次成功后关闭。
+
+##### 预警条件
+
+- outbox oldest age `>300s`；
+- outbox depth `>500` 或超过故障前基线 2 倍；
+- retry worker 单条消息尝试次数达到 4 次；
+- circuit breaker 打开超过 120 秒；
+- 503 恢复后队列排空速率低于每分钟 100 条并持续 2 分钟。
+
+预警发生后停止继续生成 synthetic 消息，但不主动删除或跳过当前 outbox；等待当前批次按退避策略恢复。
+
+##### 硬终止与回滚
+
+满足统一硬性安全门槛，或出现以下任一情况，立即停止 503 注入：
+
+- 任意 critical 消息没有 durable enqueue 记录；
+- 503 恢复后 5 分钟仍有 critical 消息未送达；
+- outbox oldest age `>600s` 或 depth `>1000`；
+- 任意用户可见重复消息；
+- 任意 critical 消息进入 DLQ；
+- worker crash loop、OOM、连接池耗尽或 circuit breaker 状态不可解释。
+
+回滚顺序：停止下游 503 fault proxy → 确认企业微信返回 2xx → 保留 outbox/DLQ 原始数据 → 受控排空 critical → 排空 warning → 验证 firing/resolved → 导出 retry 和 outbox 审计。禁止通过清空 outbox 或重置 retry counter 来制造“恢复”。
+
+#### C2：bridge 在入队前返回 5xx
+
+##### 注入窗口
+
+- bridge 在 durable enqueue 前对最多 10 条 firing 和 10 条 resolved synthetic 请求返回 503；
+- 注入最多持续 3 分钟；
+- 每个 fingerprint 允许 Alertmanager 重试到达，但 bridge 恢复后只能创建一个 durable outbox item；
+- 不同时注入企业微信下游 429/5xx，确保本场景只验证 Alertmanager → bridge。
+
+##### 通过条件
+
+- PagerDuty critical incident 创建延迟 `<=120s`；
+- bridge 503 期间未被确认入队的请求，在恢复后由 Alertmanager 重试重新送达；
+- 每个 fingerprint 最终恰好一个 durable outbox item；
+- 用户可见 firing/resolved 重复消息为 0；
+- bridge 恢复正常 2xx 后，所有 critical synthetic 消息在 5 分钟内送达；
+- Alertmanager 的 5xx notification failure 可观测，但不造成 replay 执行或 failure-closed 边界变化。
+
+##### 硬终止与回滚
+
+立即停止 bridge 503 注入的条件：
+
+- PagerDuty 延迟 `>120s` 或 incident 创建失败；
+- 任意 fingerprint 出现用户可见重复；
+- outbox oldest age `>600s` 或 depth `>1000`；
+- Alertmanager、bridge 或 worker 资源超过统一终止门槛；
+- 发现 Alertmanager 反复重试导致不可控请求风暴。
+
+回滚顺序：恢复 bridge 正常 2xx → 停止继续发送 synthetic → 不删除 Alertmanager notification state 或 outbox → 以 fingerprint 对重试请求去重 → 受控排空 critical → 验证 PagerDuty resolved 和企业微信恢复消息。
+
+#### C3：5xx 恢复判定
+
+5xx 注入停止后，必须连续观察 5 分钟，并同时满足：
+
+- 下游 5xx 比例为 0，至少连续 3 个 1 分钟窗口无新增 5xx；
+- bridge HTTP endpoint 连续 5 次健康探测返回 2xx，且 P95 响应时间小于 2 秒；
+- outbox depth 回到基线 `+20%` 以内，oldest age `<30s`；
+- 连续 3 个 1 分钟窗口无新的 delivery failure、DLQ 或 retry storm；
+- circuit breaker 为 closed；
+- 所有 synthetic firing/resolved 在 PagerDuty 和企业微信确认，且没有重复用户可见消息；
+- bridge、Alertmanager 和 worker CPU/memory 均低于 70%。
+
 ### 回滚后的恢复判定
 
 注入停止后不能立即宣布成功。必须连续观察 5 分钟，并同时满足：
