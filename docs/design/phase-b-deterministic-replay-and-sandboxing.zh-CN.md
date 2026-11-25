@@ -408,9 +408,12 @@ Phase B 不承诺跨系统 exactly-once。内核只能承诺：
 
 ### B3：执行沙箱闭环
 
-- 定义 `SandboxAdapter` 最小接口；
-- 将现有 `SandboxPlan` 和 `verify_evidence` 接入执行前门禁；
-- 将 plan/evidence digest 写入 started/completed 事件；
+- [x] 实现 `IsolationPolicy` capability matrix 和稳定 policy digest；
+- [x] 实现 `ExecutionSandboxPlan`，绑定基础 `SandboxPlan` 与隔离策略；
+- [x] 实现 `admit_execution()`，在执行前验证 policy/evidence/backend/capability digest；
+- [x] 对 required capability 缺失、弱 backend、未知字段和 digest 篡改执行 fail-closed；
+- [ ] 定义 `SandboxAdapter` 最小接口；
+- [ ] 将 admission receipt 与 started/completed 事件原子关联；
 - 保持 cgroup v2、seccomp、rootless、readonly 和 network-none 的 fail-closed 合同。
 
 ### B4：恢复与生产门禁
