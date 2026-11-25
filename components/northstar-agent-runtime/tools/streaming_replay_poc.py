@@ -36,14 +36,27 @@ _MAX_EVENT_BYTES = 256 * 1024
 
 
 class StreamingReplayError(EventIntegrityError):
-    """A streaming verifier rejected an event or snapshot boundary."""
+    """A streaming verifier rejected an event or snapshot boundary.
+
+    ``reason`` is a stable machine-readable category. The exception remains an
+    ``EventIntegrityError`` so existing failure-closed callers keep one catch
+    path while audit code can distinguish parser failures.
+    """
+
+    def __init__(self, message: str, *, reason: str = "integrity_error"):
+        super().__init__(message)
+        self.reason = reason
+
+
+class _DuplicateJSONKey(ValueError):
+    """Internal marker preventing duplicate-key classification by message text."""
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"duplicate JSON object key: {key}")
+            raise _DuplicateJSONKey(f"duplicate JSON object key: {key}")
         result[key] = value
     return result
 
@@ -62,7 +75,10 @@ def _validate_envelope(event: Any, line_number: int, expected_sequence: int, pre
         or event.get("schema") != EVENT_SCHEMA
         or not isinstance(event.get("payload"), dict)
     ):
-        raise StreamingReplayError(f"invalid event schema at line {line_number}")
+        raise StreamingReplayError(
+            f"invalid event schema at line {line_number}",
+            reason="invalid_envelope",
+        )
     run_id = event.get("run_id")
     kind = event.get("kind")
     sequence = event.get("sequence")
@@ -78,14 +94,23 @@ def _validate_envelope(event: Any, line_number: int, expected_sequence: int, pre
         or not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest)
         or previous_digest != previous
     ):
-        raise StreamingReplayError(f"invalid event envelope at line {line_number}")
+        raise StreamingReplayError(
+            f"invalid event envelope at line {line_number}",
+            reason="invalid_envelope",
+        )
     body = {key: value for key, value in event.items() if key != "digest"}
     try:
         expected_digest = _digest(body)
     except KernelError as exc:
-        raise StreamingReplayError(f"event is not canonical JSON at line {line_number}") from exc
+        raise StreamingReplayError(
+            f"event is not canonical JSON at line {line_number}",
+            reason="non_canonical_json",
+        ) from exc
     if digest != expected_digest:
-        raise StreamingReplayError(f"event digest mismatch at line {line_number}")
+        raise StreamingReplayError(
+            f"event digest mismatch at line {line_number}",
+            reason="digest_mismatch",
+        )
     return event
 
 
@@ -101,14 +126,38 @@ def iter_verified_events(event_path: str | Path) -> Iterator[dict[str, Any]]:
     with stream:
         for line_number, raw_line in enumerate(stream, 1):
             if not raw_line or raw_line in (b"\n", b"\r\n"):
-                raise StreamingReplayError(f"invalid event line {line_number}")
+                raise StreamingReplayError(
+                    f"invalid event line {line_number}",
+                    reason="empty_line",
+                )
             if len(raw_line.rstrip(b"\r\n")) > _MAX_EVENT_BYTES:
-                raise StreamingReplayError(f"event line exceeds limit at line {line_number}")
+                raise StreamingReplayError(
+                    f"event line exceeds limit at line {line_number}",
+                    reason="line_too_large",
+                )
             try:
                 line = raw_line.decode("utf-8")
                 event = json.loads(line, object_pairs_hook=_reject_duplicate_keys)
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                raise StreamingReplayError(f"invalid JSON at line {line_number}") from exc
+            except UnicodeDecodeError as exc:
+                raise StreamingReplayError(
+                    f"invalid UTF-8 at line {line_number}",
+                    reason="invalid_utf8",
+                ) from exc
+            except _DuplicateJSONKey as exc:
+                raise StreamingReplayError(
+                    f"duplicate JSON key at line {line_number}",
+                    reason="duplicate_json_key",
+                ) from exc
+            except json.JSONDecodeError as exc:
+                raise StreamingReplayError(
+                    f"invalid JSON syntax at line {line_number}",
+                    reason="json_syntax_error",
+                ) from exc
+            except ValueError as exc:
+                raise StreamingReplayError(
+                    f"invalid JSON value at line {line_number}",
+                    reason="json_value_error",
+                ) from exc
             verified = _validate_envelope(event, line_number, expected_sequence, previous)
             yield verified
             previous = verified["digest"]

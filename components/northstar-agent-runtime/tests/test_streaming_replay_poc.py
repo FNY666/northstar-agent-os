@@ -49,14 +49,23 @@ class StreamingReplayPocTests(unittest.TestCase):
     def test_streaming_rejects_invalid_utf8(self):
         with self.path.open("ab") as stream:
             stream.write(b"\xff\n")
-        with self.assertRaises(StreamingReplayError):
+        with self.assertRaises(StreamingReplayError) as context:
             streaming_full_replay(self.path, "run-1")
+        self.assertEqual(context.exception.reason, "invalid_utf8")
 
     def test_streaming_rejects_duplicate_json_key(self):
         with self.path.open("ab") as stream:
             stream.write(b'{"schema":"northstar.kernel-event.v1","schema":"duplicate"}\n')
-        with self.assertRaises(StreamingReplayError):
+        with self.assertRaises(StreamingReplayError) as context:
             streaming_full_replay(self.path, "run-1")
+        self.assertEqual(context.exception.reason, "duplicate_json_key")
+
+    def test_streaming_rejects_json_syntax_with_reason(self):
+        with self.path.open("ab") as stream:
+            stream.write(b"{not-json}\n")
+        with self.assertRaises(StreamingReplayError) as context:
+            streaming_full_replay(self.path, "run-1")
+        self.assertEqual(context.exception.reason, "json_syntax_error")
 
     def test_streaming_tail_rejects_stale_snapshot(self):
         snapshot = self._snapshot().as_dict()
