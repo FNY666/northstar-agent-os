@@ -86,6 +86,63 @@ class ReplayEngineTests(unittest.TestCase):
             engine.replay_from_anchor("run-1", forged)
         self.assertEqual(len(engine._validated_prefixes), 1)
 
+    def test_byte_tampering_fails_closed_before_cache_can_be_used(self):
+        engine = ReplayEngine(str(self.path))
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        anchor_digest = json.loads(lines[3])["digest"]
+        snapshot = build_snapshot(
+            "run-1",
+            KernelState(
+                "run-1", "running", 4,
+                {"step-1": "completed"}, {"step-1": {"ok": True}},
+                {"step-1": self.plan.digest},
+            ),
+            anchor_digest,
+        )
+        engine.replay_from_anchor("run-1", snapshot)
+        self.assertEqual(len(engine._validated_prefixes), 1)
+
+        event = json.loads(lines[1])
+        event["payload"]["step_id"] = "tampered-step"
+        lines[1] = json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        self.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with self.assertRaises(EventIntegrityError):
+            engine.replay_from_anchor("run-1", snapshot)
+        self.assertEqual(len(engine._validated_prefixes), 1)
+
+    def test_rehashed_prefix_changes_anchor_and_forces_cache_miss(self):
+        engine = ReplayEngine(str(self.path))
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        old_anchor_digest = json.loads(lines[3])["digest"]
+        anchor_state = KernelState(
+            "run-1", "running", 4,
+            {"step-1": "completed"}, {"step-1": {"ok": True}},
+            {"step-1": self.plan.digest},
+        )
+        valid = build_snapshot("run-1", anchor_state, old_anchor_digest)
+        engine.replay_from_anchor("run-1", valid)
+        self.assertEqual(len(engine._validated_prefixes), 1)
+
+        from tools.deterministic_kernel import _digest
+
+        events = [json.loads(line) for line in lines]
+        events[1]["payload"]["plan_digest"] = "sha256:" + "f" * 64
+        previous = ""
+        for event in events:
+            event["previous_digest"] = previous
+            body = {key: value for key, value in event.items() if key != "digest"}
+            event["digest"] = _digest(body)
+            previous = event["digest"]
+        self.path.write_text(
+            "\n".join(json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for event in events) + "\n",
+            encoding="utf-8",
+        )
+        new_anchor_digest = events[3]["digest"]
+        forged_for_new_anchor = build_snapshot("run-1", anchor_state, new_anchor_digest)
+        with self.assertRaises(EventIntegrityError):
+            engine.replay_from_anchor("run-1", forged_for_new_anchor)
+        self.assertEqual(len(engine._validated_prefixes), 1)
+
     def test_snapshot_with_wrong_anchor_is_refused(self):
         engine = ReplayEngine(str(self.path))
         anchor_state = KernelState(

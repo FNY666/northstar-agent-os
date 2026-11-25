@@ -190,6 +190,8 @@ class ReplayEngine:
         if cached_prefix_digest is None:
             prefix = self._fold(events[: verified.sequence], run_id)
             cached_prefix_digest = prefix.state_digest
+            if cached_prefix_digest != verified.state_digest:
+                raise SnapshotStale("snapshot state does not match event-log prefix")
             self._validated_prefixes[cache_key] = cached_prefix_digest
         if cached_prefix_digest != verified.state_digest:
             raise SnapshotStale("snapshot state does not match event-log prefix")
