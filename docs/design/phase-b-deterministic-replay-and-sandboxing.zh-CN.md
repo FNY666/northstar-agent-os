@@ -384,7 +384,10 @@ Phase B 不承诺跨系统 exactly-once。内核只能承诺：
 
 ### B0：纯 replay 骨架
 
-- 抽出只读事件验证器和状态 fold；
+- [x] 抽出只读事件验证器和状态 fold；
+- [x] 实现 `ReplayEngine.full_replay()` 与 `replay_from_anchor()`，禁止写日志、执行 effect 或启动沙箱；
+- [x] 验证 snapshot anchor、tail sequence、plan/evidence 绑定和 result digest；
+- [x] 增加 full/tail digest 等价性、篡改和 `RecoveryRequired` 回归测试；
 - 保持现有 `DeterministicKernel.state()` 行为兼容；
 - 增加完整错误分类、重复 key 检测和边界限制；
 - full replay 与现有测试对齐。
