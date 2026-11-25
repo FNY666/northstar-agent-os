@@ -303,6 +303,120 @@ worker 在 outbox 入队后、发送前或收到企业微信 2xx 前崩溃时，
 - 未发生全局 replay 静默；
 - warning 可以被同 component/mode 的 critical inhibition 降噪，但另一个 critical integrity alert 不被抑制。
 
+## 429 与 timeout 注入的具体阈值和回滚边界
+
+以下数值是 staging/canary 的默认基线。若生产环境已有更严格的 SLO，应使用更严格者；不得为了通过演练而放宽 PagerDuty 或消息不丢失要求。
+
+### 统一硬性安全门槛
+
+两个场景都必须满足以下硬性条件，否则立即停止注入并进入回滚：
+
+| 指标 | 通过/预警 | 硬终止条件 |
+|---|---:|---:|
+| PagerDuty critical synthetic incident 创建延迟 | `<=120s` | `>120s`，或创建失败 |
+| critical synthetic 消息 durable enqueue 丢失 | `0` | `>=1` |
+| 非预期的非-synthetic 告警 | `0` | `>=1` 且 30s 内无 owner |
+| outbox oldest age | `<=300s` 为正常；`300–600s` 预警 | `>600s` |
+| outbox depth | `<=1000` 且不超过基线的 3 倍 | `>1000` 或超过基线 3 倍并持续 60s |
+| bridge/worker CPU 或 memory | `<80%` | `>=80%` 持续 5 分钟，或发生 OOM/restart loop |
+| 同一 fingerprint 的用户可见重复消息 | `0` | `>1` 条重复即终止；不得用平均值掩盖单条重复 |
+| critical 消息 dead-letter | `0` | `>=1` |
+
+PagerDuty 延迟从 synthetic alert 被 Alertmanager 接受开始计时；outbox oldest age 从第一次 durable enqueue 开始计时。`outbox_depth` 和 age 必须每 15 秒采样一次，不能只看演练结束时的最终值。
+
+### 场景 A：企业微信 429 rate limit
+
+#### 注入窗口
+
+- 每次演练最多注入 5 分钟，或最多覆盖 20 条 critical、20 条 warning synthetic 消息，以先到者为准；
+- 429 注入期间只允许企业微信 API 返回 429，不能同时注入 Alertmanager 不可达或 worker 崩溃；
+- 若使用 `Retry-After`，测试值设为 10 秒；若不提供，则 bridge 使用自身的有限指数退避；
+- 每条消息最多 5 次 delivery attempt，单条重试总窗口不超过 5 分钟；达到上限后进入 DLQ，而不是无限重试。
+
+#### 通过条件
+
+- 100% critical synthetic alert 在 outbox 中成功 durable enqueue；
+- 429 期间 `delivery_failures_total{reason="rate_limited"}` 可以增长，但 retry loop 不得超过每条消息每分钟 6 次；
+- 429 解除后，所有可重试消息在 5 分钟内送达企业微信；
+- 关键消息最终送达率为 100%，用户可见重复消息为 0；
+- 429 期间 PagerDuty 创建延迟仍 `<=120s`；
+- 无 critical 消息进入 DLQ，除非测试明确验证 DLQ 路径且每条都有完整审计记录；
+- circuit breaker 可以打开，但必须在 API 恢复后 60 秒内进入 half-open，并在连续 3 次成功后关闭。
+
+#### 预警条件
+
+任一条件出现时暂停继续扩大注入，但可以让当前消息按策略自然恢复：
+
+- outbox oldest age `>300s`；
+- outbox depth `>500` 或超过基线 2 倍；
+- 5 分钟窗口内 rate-limited retry 超过预期消息数的 5 倍；
+- circuit breaker 打开超过 120 秒；
+- 恢复后的队列排空速率低于每分钟 100 条，且持续 2 分钟。
+
+#### 硬终止和回滚
+
+满足统一硬性安全门槛，或出现以下任一条件时立即终止 429 注入：
+
+- 任何 critical 消息 enqueue 失败或消失；
+- outbox oldest age `>600s`，或 depth `>1000`；
+- 429 解除后 5 分钟仍有 critical 消息未送达；
+- 出现任何用户可见重复消息；
+- bridge retry worker 进入 crash loop、OOM 或 DLQ 增长。
+
+回滚顺序固定为：停止 429 fault proxy → 保留 outbox 和 DLQ 不做删除 → 确认企业微信恢复 2xx → 将 worker 置为受控排空模式 → 先排空 critical，再排空 warning → 验证 PagerDuty 和 resolved 消息 → 导出队列审计。禁止通过清空 outbox 来“恢复指标”。
+
+### 场景 B：Alertmanager webhook timeout
+
+#### 注入窗口
+
+- bridge 的 Alertmanager 接收接口 timeout 配置为 8 秒；注入响应延迟 12 秒，明确超过 timeout；
+- 每次演练最多持续 3 分钟，最多发送 10 条 firing 和 10 条 resolved synthetic 消息；
+- 每个 fingerprint 最多允许 2 次 Alertmanager 到 bridge 的请求到达，超过则必须被 bridge 幂等去重；
+- 不同时注入企业微信 429/5xx，以便区分 Alertmanager→bridge 故障和 bridge→企业微信故障。
+
+#### 通过条件
+
+- 每一个 critical synthetic alert 在 120 秒内创建 PagerDuty incident；
+- bridge 即使响应超时，也必须最多生成一个 durable outbox item；
+- Alertmanager 重试导致的重复请求全部被 fingerprint + status 去重；
+- 用户可见企业微信 firing 消息重复数为 0；
+- 解除 12 秒延迟后，未确认的消息在 5 分钟内进入 outbox 并完成投递；
+- resolved 消息与 firing 消息分别保持正确状态，不得把 resolved 重新创建为新的 incident。
+
+#### 预警条件
+
+- Alertmanager timeout/error rate 超过 20% 的 synthetic 请求；
+- outbox oldest age `>300s`；
+- 同一 fingerprint 请求到达次数达到 2 次以上；
+- bridge HTTP worker active requests 达到容量的 70%；
+- PagerDuty 创建延迟达到 90 秒。
+
+预警出现后不再增加 synthetic 流量，先观察当前批次是否可以在 5 分钟内恢复。
+
+#### 硬终止和回滚
+
+满足以下任一条件立即停止延迟注入，并恢复 bridge 正常响应：
+
+- PagerDuty 创建延迟 `>120s` 或任何 critical incident 创建失败；
+- 任一 fingerprint 出现 1 条以上用户可见重复消息；
+- outbox oldest age `>600s` 或 depth `>1000`；
+- bridge active requests 达到 90% 容量并持续 60 秒；
+- worker 重启、OOM、连接池耗尽或 Alertmanager 自身资源达到终止阈值。
+
+回滚顺序固定为：停止 12 秒 delay → 恢复 bridge 8 秒内返回 2xx → 不删除 Alertmanager 状态和 outbox → 以 fingerprint 对未确认消息去重 → 受控排空 critical → 发送并验证 resolved → 检查重复投递计数和审计日志。
+
+### 回滚后的恢复判定
+
+注入停止后不能立即宣布成功。必须连续观察 5 分钟，并同时满足：
+
+- outbox depth 回到基线 `+20%` 以内；
+- oldest age `<30s`；
+- 连续 3 个 1 分钟窗口无新的 delivery failure；
+- circuit breaker 为 closed；
+- critical synthetic firing/resolved 均已在 PagerDuty 和企业微信确认；
+- 过去 5 分钟没有新增 DLQ、丢失消息或用户可见重复消息；
+- bridge、Alertmanager 和 worker 资源低于 70%。
+
 ## 结果记录模板
 
 每次演练保存以下字段：
