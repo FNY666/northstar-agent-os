@@ -123,8 +123,8 @@ def _repair_and_retry(client, upstream, instance_id, probes, run_id, timeout, wo
     caller keeps the original verdict, which is the honest one: the
     machine broke, and nothing was learned about the task.
     """
-    from swe_bench_repair import build_derived_image, crashing_module, is_removable
-    from swe_bench_repair_attempt import RepairAttempt
+    from scripts.swe_bench_repair import build_derived_image, crashing_module, is_removable
+    from scripts.swe_bench_repair_attempt import RepairAttempt
 
     crash_output = ""
     for name in infra_failures:
@@ -139,7 +139,11 @@ def _repair_and_retry(client, upstream, instance_id, probes, run_id, timeout, wo
         return None
     try:
         derived = build_derived_image(upstream["image"], [module], client=client)
-    except Exception:  # noqa: BLE001 - a repair that fails is not a verdict
+    except Exception as exc:  # noqa: BLE001 - a repair that fails is not a verdict
+        # The reason is reported rather than swallowed: a repair that was
+        # tried and failed is not the same as a repair that was never
+        # possible, and the two look the same in the verdict otherwise.
+        print(f"{instance_id}: the repair did not go through: {exc}")
         return None
     repaired = dict(upstream)
     repaired["image"] = derived
