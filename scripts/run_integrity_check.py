@@ -62,6 +62,106 @@ def _conditions(arguments) -> dict:
     return conditions
 
 
+try:
+    from swebench.harness.utils import make_test_spec
+    from swebench.harness.run_evaluation import run_instance
+except ImportError:  # noqa: BLE001 - the upstream harness is optional here
+    make_test_spec = None
+    run_instance = None
+
+
+def _run_probes(client, spec, instance_id, patches, run_id, timeout, workdir):
+    """Run the two probes of a task and report what each of them said."""
+    from swebench.harness.grading import get_resolution_status
+
+    outcomes = {}
+    test_lists = {}
+    infra_failures = {}
+    raw = {}
+    for name, patch in patches:
+        pred = {
+            "model_name_or_path": f"integrity-{name}",
+            "model_patch": patch,
+            "instance_id": instance_id,
+        }
+        try:
+            result = run_instance(
+                spec, pred, client, run_id, timeout=timeout,
+                skip_patch=(name == "empty"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raw[name] = {"error": str(exc)[:600]}
+            outcomes[name] = None
+            continue
+        if result is None:
+            raw[name] = {"error": "timeout"}
+            outcomes[name] = None
+            continue
+        _, entry = result
+        report = entry.get(instance_id, entry)
+        raw[name] = report
+        outcomes[name] = _outcome_of(report, get_resolution_status, instance_id)
+        test_lists[name] = _test_lists(report)
+        # A probe that died of a segmentation fault says nothing about
+        # the task. The evaluation images run under emulation on this
+        # architecture, and the compiled extensions of numpy and pandas
+        # crash the test process there.
+        broken = probe_infra_failure(
+            workdir, run_id, f"integrity-{name}", instance_id
+        )
+        if broken:
+            infra_failures[name] = broken
+            outcomes[name] = None
+    return outcomes, test_lists, infra_failures, raw
+
+
+def _repair_and_retry(client, upstream, instance_id, probes, run_id, timeout, workdir,
+                      infra_failures):
+    """Evaluate a task again in an environment that can run it.
+
+    Returns None when the task cannot be repaired -- in which case the
+    caller keeps the original verdict, which is the honest one: the
+    machine broke, and nothing was learned about the task.
+    """
+    from swe_bench_repair import build_derived_image, crashing_module, is_removable
+    from swe_bench_repair_attempt import RepairAttempt
+
+    crash_output = ""
+    for name in infra_failures:
+        for candidate in ("run_instance.log", "test_output.txt"):
+            path = workdir / "logs" / "run_evaluation" / run_id / name / candidate
+            try:
+                crash_output += path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+    module = crashing_module(crash_output)
+    if not module or not is_removable(module):
+        return None
+    try:
+        derived = build_derived_image(upstream["image"], [module], client=client)
+    except Exception:  # noqa: BLE001 - a repair that fails is not a verdict
+        return None
+    repaired = dict(upstream)
+    repaired["image"] = derived
+    spec = make_test_spec(repaired)
+    outcomes, test_lists, failures, raw = _run_probes(
+        client, spec, instance_id, probes, run_id, timeout, workdir,
+    )
+    if failures:
+        # The repair did not help. The machine is still broken, and the
+        # original verdict remains the honest one.
+        return None
+    attempt = RepairAttempt(
+        instance_id=instance_id,
+        image=upstream["image"],
+        repaired_image=derived,
+        removed=[module],
+        reason=f"the interpreter crashed while importing {module}",
+        applied=True,
+    )
+    return outcomes, test_lists, failures, raw, attempt
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sample", required=True)
@@ -74,9 +174,6 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
 
     import docker
-    from swebench.harness.utils import make_test_spec
-    from swebench.harness.run_evaluation import run_instance
-    from swebench.harness.grading import get_resolution_status
 
     client = docker.from_env()
     sample = load_sample(Path(arguments.sample))
@@ -119,44 +216,14 @@ def main(argv: list[str] | None = None) -> int:
         if store.done(instance_id):
             print(f"{instance_id}: already checked, skipping")
             continue
-        outcomes: dict[str, str | None] = {}
-        test_lists: dict[str, object] = {}
-        infra_failures: dict[str, str] = {}
-        for name, patch in (("gold", gold_patches.get(instance_id, "")), ("empty", "")):
-            pred = {
-                "model_name_or_path": f"integrity-{name}",
-                "model_patch": patch,
-                "instance_id": instance_id,
-            }
-            try:
-                result = run_instance(
-                    spec, pred, client, arguments.run_id, timeout=arguments.timeout,
-                    skip_patch=(name == "empty"),
-                )
-            except Exception as exc:  # noqa: BLE001
-                raw.setdefault(instance_id, {})[name] = {"error": str(exc)[:600]}
-                outcomes[name] = None
-                continue
-            if result is None:
-                raw.setdefault(instance_id, {})[name] = {"error": "timeout"}
-                outcomes[name] = None
-                continue
-            _, entry = result
-            report = entry.get(instance_id, entry)
-            raw.setdefault(instance_id, {})[name] = report
-            outcomes[name] = _outcome_of(report, get_resolution_status, instance_id)
-            test_lists[name] = _test_lists(report)
-            # A probe that died of a segmentation fault says nothing about
-            # the task. The evaluation images run under emulation on this
-            # architecture, and the compiled extensions of numpy and pandas
-            # crash the test process there.
-            broken = probe_infra_failure(
-                workdir, arguments.run_id, f"integrity-{name}", instance_id
-            )
-            if broken:
-                infra_failures[name] = broken
-                outcomes[name] = None
+        probes = (("gold", gold_patches.get(instance_id, "")), ("empty", ""))
+        outcomes, test_lists, infra_failures, probe_raw = _run_probes(
+            client, spec, instance_id, probes, arguments.run_id,
+            arguments.timeout, workdir,
+        )
+        raw.setdefault(instance_id, {}).update(probe_raw)
 
+        repair = None
         if infra_failures:
             # The run broke, not the task. Recording it as a rejected
             # reference patch would condemn a sound task.
@@ -166,6 +233,25 @@ def main(argv: list[str] | None = None) -> int:
                 + "; ".join(f"{k}: {v}" for k, v in sorted(infra_failures.items())),
             )
             raw.setdefault(instance_id, {})["infra_failure"] = infra_failures
+            # A crash in an optional module can be repaired: the task is
+            # evaluated again in an environment that leaves it out. The
+            # repair is recorded, because a result from a repaired image
+            # must not be read as if the official image had produced it.
+            repair = _repair_and_retry(
+                client, upstream, instance_id, probes, arguments.run_id,
+                arguments.timeout, workdir, infra_failures,
+            )
+            if repair is not None:
+                outcomes, test_lists, infra_failures, probe_raw, attempt = repair
+                raw.setdefault(instance_id, {}).update(probe_raw)
+                item = judge_instance(
+                    instance_id,
+                    outcomes.get("gold"),
+                    outcomes.get("empty"),
+                    test_lists.get("gold"),
+                    test_lists.get("empty"),
+                )
+                raw.setdefault(instance_id, {})["environment_repair"] = attempt.to_json()
         else:
             item = judge_instance(
                 instance_id,
