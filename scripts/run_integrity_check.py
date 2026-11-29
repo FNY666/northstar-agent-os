@@ -166,12 +166,26 @@ def _repair_and_retry(client, upstream, instance_id, probes, run_id, timeout, wo
     repaired = dict(upstream)
     repaired["image"] = derived
     spec = make_test_spec(repaired)
+    # The rerun writes its own logs. Sharing the run id would have it
+    # overwrite the logs of the run that broke, and the evidence of the
+    # repair would then be indistinguishable from the evidence of the
+    # failure -- which is exactly what has to be read apart afterwards.
+    repaired_run_id = f"{run_id}-repaired"
     outcomes, test_lists, failures, raw = _run_probes(
-        client, spec, instance_id, probes, run_id, timeout, workdir,
+        client, spec, instance_id, probes, repaired_run_id, timeout, workdir,
     )
     if failures:
         # The repair did not help. The machine is still broken, and the
-        # original verdict remains the honest one.
+        # original verdict remains the honest one -- but the reason it did
+        # not help is reported. A repair that was tried and failed reads
+        # the same as a repair that was never possible otherwise, and the
+        # two need different work.
+        print(
+            f"{instance_id}: the repair did not help: "
+            + "; ".join(f"{k}: {v}" for k, v in sorted(failures.items())),
+            file=sys.stderr,
+            flush=True,
+        )
         return None
     attempt = RepairAttempt(
         instance_id=instance_id,
