@@ -90,6 +90,13 @@ def _run_probes(client, spec, instance_id, patches, run_id, timeout, workdir):
                 skip_patch=(name == "empty"),
             )
         except Exception as exc:  # noqa: BLE001
+            # A probe that died is not a task that failed. Saying so
+            # silently would turn a broken machine into a verdict.
+            print(
+                f"{instance_id}: the {name} probe did not finish: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
             raw[name] = {"error": str(exc)[:600]}
             outcomes[name] = None
             continue
@@ -128,12 +135,19 @@ def _repair_and_retry(client, upstream, instance_id, probes, run_id, timeout, wo
 
     crash_output = ""
     for name in infra_failures:
-        for candidate in ("run_instance.log", "test_output.txt"):
-            path = workdir / "logs" / "run_evaluation" / run_id / name / candidate
-            try:
-                crash_output += path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
+        # The upstream runner writes the log under the probe's own name, not
+        # under the bare kind of probe, so the file lives in a directory
+        # named after the probe and the instance.
+        for probe_dir in (f"integrity-{name}", name):
+            for candidate in ("run_instance.log", "test_output.txt"):
+                path = (
+                    workdir / "logs" / "run_evaluation" / run_id / probe_dir
+                    / instance_id / candidate
+                )
+                try:
+                    crash_output += path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
     module = crashing_module(crash_output)
     if not module or not is_removable(module):
         return None
@@ -184,6 +198,11 @@ def main(argv: list[str] | None = None) -> int:
     import docker
 
     client = docker.from_env()
+    # The docker client reads with a 60 second timeout by default. Under
+    # emulation a test run takes many minutes, and a read that times out
+    # looks like a task that produced no verdict -- which is a different
+    # and much less useful statement than the machine being slow.
+    client.api.timeout = 3600
     sample = load_sample(Path(arguments.sample))
 
     # The conditions under which the probes are graded. They go into the
