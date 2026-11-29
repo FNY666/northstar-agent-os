@@ -22,6 +22,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from scripts.swe_bench_stub import stub_payload, stub_plan
+
 
 #: The modules whose import has been observed to crash the interpreter
 #: under emulation. Each is optional for the package that pulls it in.
@@ -167,11 +169,14 @@ def build_derived_image(
     except Exception:  # noqa: BLE001 - a missing image is the normal case
         pass
 
-    steps = [f"pip uninstall -y {module} || true" for module in removals]
-    steps.append("rm -rf /root/.cache/pip")
+    # Uninstalling is not enough: the evaluation installs the project under
+    # test afterwards, and the resolver puts the wheel back. The package is
+    # replaced by a stub instead -- the distribution metadata stays, so the
+    # resolver sees the dependency as satisfied and leaves the stub alone.
+    payload = stub_payload(stub_plan(package=removals[0]))
     container = client.containers.run(
         image,
-        shell_command("; ".join(steps)),
+        shell_command(payload),
         platform=platform,
         user="root",
         detach=True,
