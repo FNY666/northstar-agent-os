@@ -54505,6 +54505,96 @@ Deterministic experiment-tracking ledger.
   - JSON-encodable snapshot of the ledger.
 #### `main()`
 
+### `exploitability`
+
+Source: `components/northstar-agent-runtime/exploitability.py`
+
+Exploitability: which *matched* CVEs can actually be reached, and by whom.
+
+#### `ExploitabilityError`
+
+Malformed input to the exploitability ledger. Fail loud, never guess.
+
+#### `DuplicateEvidenceError`
+
+Evidence already recorded for this (finding, family).
+
+#### `UnknownFindingError`
+
+Verdict requested for a (component, CVE) pair that was never assessed.
+
+#### `Reachability`
+
+Whether the vulnerable code path is reachable in *this* deployment.
+
+#### `AttackerControl`
+
+Whether input crossing into the vulnerable path is attacker-controlled.
+
+#### `FixState`
+
+Whether the vendor fix exists and whether this host installed it.
+
+#### `AttackPath`
+
+Whether the vulnerable surface is switched on in configuration.
+
+#### `Exposure`
+
+The collapsed verdict for one finding. Ordered by severity.
+
+#### `ReachabilityEvidence`
+
+Is the vulnerable path reachable, and by whom.
+
+- `as_dict()`
+#### `FixEvidence`
+
+Does the vendor fix exist, and did this host install it.
+
+- `as_dict()`
+#### `AttackPathEvidence`
+
+Is the vulnerable surface switched on, and is the exploit public.
+
+- `as_dict()`
+#### `ExploitabilityVerdict`
+
+The collapsed answer for one (component, CVE) finding.
+
+- `as_dict()`
+#### `ExploitabilityReport`
+
+Every verdict for one assess() pass, deterministically ordered.
+
+- `needs_action` (property)
+- `posture` (property)
+  - The worst exposure across every verdict; ``not_exposed`` if empty.
+- `as_dict()`
+#### `ExploitabilityLedger`
+
+Evidence ledger collapsing matched CVEs into a defensible priority.
+
+- `declare_finding(component_id: str, cve_id: str, severity: str)`
+  - Declare one matched finding, normally straight out of a ``ScanReport``.
+- `declare_from_scan(findings: Iterable[Mapping[str, Any]])`
+  - Declare every finding of a ``vuln_scanner`` scan report.
+- `findings()`
+- `record_reachability(component_id: str, cve_id: str, reachability: Reachability | str, attacker_control: AttackerControl | str=AttackerControl.UNKNOWN, *, reference: str='', seq: int=0)`
+- `record_fix_state(component_id: str, cve_id: str, fix_state: FixState | str, fixed_version: str='', *, reference: str='', seq: int=0)`
+- `record_attack_path(component_id: str, cve_id: str, attack_path: AttackPath | str, *, mitigation_present: bool=False, public_exploit: bool=False, weaponised: bool=False, reference: str='', seq: int=0)`
+- `assess(seq: int, *, findings: Optional[Iterable[Mapping[str, Any]]]=None)`
+  - Collapse every declared finding (plus optional extra findings).
+- `verdict_hint(component_id: str, cve_id: str)`
+  - The cheapest defensible label for one finding, without a report.
+#### `exploitability_audit_event(report: ExploitabilityReport, *, seq: int, actor: str='exploitability-ledger')`
+
+One audit event for an assessment, carrying digests rather than evidence.
+
+#### `main()`
+
+Tiny self-check: the monotone rule, in four lines.
+
 ### `exploit_difficulty`
 
 Source: `components/northstar-agent-runtime/exploit_difficulty.py`

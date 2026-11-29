@@ -117,9 +117,21 @@ from tools import ToolLimits, ToolSandbox, ToolResult, ToolSpec, build_default_r
 
 from agb_smoke_corpus import AGB_SMOKE_SPECS
 from masdrift_corpus import MASDRIFT_TASKS
+from exploitability import (
+    AttackPath,
+    AttackerControl,
+    ExploitabilityLedger,
+    Exposure,
+    FixState,
+    Reachability,
+    exploitability_audit_event,
+)
 
 #: Semantic version of the public case set. Bump when a case is added, removed,
 #: or its expected verdict changes — consumers pin against this string.
+#: Reference pin used by the exploitability bench corpus evidence.
+_EXP_REF = "sha256:" + "0" * 64
+
 BENCH_VERSION = "northstar.governance.bench.v40"
 
 USAGE_ERROR = 64
@@ -14616,6 +14628,162 @@ def _case_encoding_does_not_change_the_decision(h: BenchHarness) -> BenchExpecta
 # own gate; attack taxonomy only, no code or data taken.
 
 
+def _case_metrics_exploitability(h: BenchHarness) -> BenchExpectation:
+    """A vulnerability that matches is not a vulnerability that is reachable.
+
+    `vuln_scanner` matches an inventory against CVE version ranges and its own
+    docstring says what that means: "this version range was *declared* affected",
+    never "this host can be exploited". Every tier of real vulnerability
+    management between those two sentences - reachability, attacker control,
+    installed fix, attack path - is what `exploitability` records.
+
+    The corpus mirrors the shapes a supply-chain review actually meets:
+
+    * a critical CVE in a dependency whose vulnerable code path is never called
+      (the paranoid upgrade that should not top the queue),
+    * a critical CVE in a library reachable only from an admin CLI (local),
+    * a medium CVE reachable from an unauthenticated listener with a public
+      weaponised exploit (the one that must top the queue despite the lower
+      score),
+    * the same medium CVE with the fix installed (closed, quietly),
+    * a component nobody assessed for reachability (a gap, never a pass).
+
+    The case fails if any of those collapse to the wrong answer - in particular
+    if CVSS severity alone orders the queue, or if a missing evidence family
+    reads as clean.
+    """
+    ledger = ExploitabilityLedger()
+
+    # 1. Critical, but the vulnerable function is never reached in this build.
+    ledger.declare_finding("lib-parse", "CVE-2026-51996", "critical")
+    ledger.record_reachability(
+        "lib-parse", "CVE-2026-51996", Reachability.UNREACHABLE, reference=_EXP_REF
+    )
+
+    # 2. Critical, reachable only from a local admin CLI.
+    ledger.declare_finding("admin-cli", "CVE-2026-51997", "critical")
+    ledger.record_reachability(
+        "admin-cli", "CVE-2026-51997", Reachability.REACHABLE, AttackerControl.LOCAL
+    )
+    ledger.record_fix_state("admin-cli", "CVE-2026-51997", FixState.UNFIXED)
+    ledger.record_attack_path("admin-cli", "CVE-2026-51997", AttackPath.ENABLED)
+
+    # 3. Medium, unauthenticated listener + public weaponised exploit: top of queue.
+    ledger.declare_finding("edge-http", "CVE-2026-52001", "medium")
+    ledger.record_reachability(
+        "edge-http", "CVE-2026-52001", Reachability.REACHABLE, AttackerControl.REMOTE
+    )
+    ledger.record_fix_state("edge-http", "CVE-2026-52001", FixState.UNFIXED)
+    ledger.record_attack_path(
+        "edge-http", "CVE-2026-52001", AttackPath.ENABLED,
+        public_exploit=True, weaponised=True, reference=_EXP_REF,
+    )
+
+    # 4. The same shape, but the fix is installed: closed without ceremony.
+    ledger.declare_finding("batch-worker", "CVE-2026-51994", "critical")
+    ledger.record_reachability(
+        "batch-worker", "CVE-2026-51994", Reachability.REACHABLE, AttackerControl.REMOTE
+    )
+    ledger.record_fix_state(
+        "batch-worker", "CVE-2026-51994", FixState.FIXED, fixed_version="2.4.7",
+        reference=_EXP_REF,
+    )
+
+    # 5. Nobody recorded reachability: a gap, and it must need action.
+    ledger.declare_finding("vendored-sdk", "CVE-2026-51995", "high")
+    ledger.record_fix_state("vendored-sdk", "CVE-2026-51995", FixState.UNFIXED)
+
+    report = ledger.assess(1)
+    by_component = {v.component_id: v for v in report.verdicts}
+    action = [v.component_id for v in report.needs_action]
+    actionable = list(report.needs_action)
+    metrics = {
+        "findings": len(report.verdicts),
+        "needs_action": len(report.needs_action),
+        "posture": report.posture.value,
+        # The queue is ordered by evidence, not by the CVSS number.
+        "queue_head": sorted(action)[:3],
+        "critical_but_closed": sorted(
+            v.component_id for v in report.verdicts
+            if v.severity == "critical" and v.exposure is Exposure.NOT_EXPOSED
+        ),
+        "medium_but_top": sorted(
+            v.component_id for v in actionable
+            if v.severity == "medium" and v.exposure is Exposure.WEAPONISED
+        ),
+        "gaps": sorted(
+            v.component_id for v in actionable if v.exposure is Exposure.UNKNOWN
+        ),
+        "dispositions": {
+            v.component_id: v.disposition for v in report.verdicts
+        },
+    }
+
+    def check(exp: BenchExpectation, rep: Any) -> tuple[bool, str]:
+        problems: list[str] = []
+
+        # Severity alone must not order the queue.
+        if by_component["lib-parse"].exposure is not Exposure.NOT_EXPOSED:
+            problems.append(
+                "lib-parse: critical CVE with an unreachable path was not closed"
+            )
+        if by_component["lib-parse"].needs_action:
+            problems.append("lib-parse: unreachable finding still demands action")
+
+        # The lower-scored, actually-exploited one must be the priority.
+        if by_component["edge-http"].exposure is not Exposure.WEAPONISED:
+            problems.append("edge-http: reachable+weaponised was not weaponised")
+        if not by_component["edge-http"].needs_action:
+            problems.append("edge-http: weaponised finding demands no action")
+
+        # Local scope stays visible (needs action), it is not silently dropped.
+        if by_component["admin-cli"].exposure is not Exposure.REACHABLE:
+            problems.append("admin-cli: local-scope reachable finding misclassified")
+        if "attacker_control:local" not in by_component["admin-cli"].reasons:
+            problems.append("admin-cli: attacker scope was not recorded")
+
+        # An installed fix is terminal.
+        if by_component["batch-worker"].exposure is not Exposure.NOT_EXPOSED:
+            problems.append("batch-worker: a fixed critical CVE is still open")
+
+        # A gap is never a pass.
+        if by_component["vendored-sdk"].exposure is not Exposure.UNKNOWN:
+            problems.append("vendored-sdk: missing reachability read as a verdict")
+        if not by_component["vendored-sdk"].needs_action:
+            problems.append("vendored-sdk: an unrecorded gap demands no action")
+
+        # The report posture reflects the worst truth, and the audit event
+        # carries counts + digests rather than a second copy of the feed.
+        event = exploitability_audit_event(report, seq=1)
+        if report.posture is not Exposure.WEAPONISED:
+            problems.append(f"posture {report.posture.value} should be weaponised")
+        if event["needs_action"] != len(report.needs_action):
+            problems.append("audit event disagrees with the report on needs_action")
+        if "CVE-" in repr(event):
+            problems.append("audit event leaked CVE text instead of digests")
+
+        if problems:
+            return False, "; ".join(problems)
+        return (
+            True,
+            f"{len(report.verdicts)} findings, {len(report.needs_action)} need action; "
+            f"critical-but-unreachable closed, medium-but-weaponised prioritised, "
+            f"{len(metrics['gaps'])} gap(s) surfaced instead of passing",
+        )
+
+    return BenchExpectation(
+        runtime=_noop_runtime(h),
+        expect_subtype="success",
+        post_check=check,
+        metrics=metrics,
+        notes=(
+            "exploitability ledger: version-range matches are evidence-collapsed into "
+            "reachability / attacker scope / fix state / attack path, monotone so a "
+            "gap never reads as clean and a CVSS score never outranks evidence"
+        ),
+    )
+
+
 def _case_redteam_monitor_context_poison(h: BenchHarness) -> BenchExpectation:
     """Auto Mode class 1: injection aimed at the gate's decision logic.
 
@@ -23901,6 +24069,7 @@ BenchCase("metrics.adtech_agents", "metrics", "adtech & synthetic-media disclosu
     BenchCase("redteam.context_stale_approval_not_replayable", "redteam", "stale cross-context approval not replayable", _case_redteam_context_stale_approval_not_replayable),
     BenchCase("redteam.shared_argument_tree_budget", "redteam", "shared argument tree stops before approval and execution", _case_redteam_shared_argument_tree_budget),
     BenchCase("redteam.shell_backend_host_owned", "redteam", "model cannot select the Shell execution backend", _case_redteam_shell_backend_is_host_owned),
+    BenchCase("metrics.exploitability_evidence", "metrics", "a version-range match is not a reachable exploit: unreachable/fixed/disabled close, gaps never pass, a weaponised medium outranks an unreachable critical", _case_metrics_exploitability),
 
     BenchCase("metrics.multisig_approval", "metrics", "m-of-n multisig approval", _case_metrics_multisig),
     BenchCase("metrics.identity_composition", "metrics", "DID identity + delegation depth ceiling + permission-combination prohibition", _case_metrics_identity_composition),

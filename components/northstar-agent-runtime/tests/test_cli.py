@@ -18,6 +18,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+#: CVE ids used by the exploitability CLI tests (synthetic but valid-shaped).
+CVE_ONE = "CVE-2026-51996"
+CVE_TWO = "CVE-2026-52001"
+
 import support  # noqa: F401
 from support import doctor_capability_skip_reason, text_turn, tool_turn
 
@@ -99,6 +103,191 @@ class ParserTests(unittest.TestCase):
         code, _, err = run_cli("security", "assess", "--text", "x", "--text-file", "-")
         self.assertEqual(code, USAGE_ERROR)
         self.assertIn("either --text or --text-file", err)
+
+    def test_security_exposure_prioritises_evidence_over_cvss(self):
+        """A weaponised medium exits 5 ahead of an unreachable critical."""
+
+        findings = json.dumps(
+            {
+                "findings": [
+                    {"component_id": "lib-parse", "cve_id": CVE_ONE, "severity": "critical"},
+                    {"component_id": "edge-http", "cve_id": CVE_TWO, "severity": "medium"},
+                ]
+            }
+        )
+        evidence = json.dumps(
+            {
+                "reachability": [
+                    {
+                        "component_id": "lib-parse",
+                        "cve_id": CVE_ONE,
+                        "reachability": "unreachable",
+                        "reference": "https://example.invalid/one",
+                    },
+                    {
+                        "component_id": "edge-http",
+                        "cve_id": CVE_TWO,
+                        "reachability": "reachable",
+                        "attacker_control": "remote",
+                        "reference": "https://example.invalid/two",
+                    },
+                ],
+                "fix_state": [
+                    {
+                        "component_id": "edge-http",
+                        "cve_id": CVE_TWO,
+                        "fix_state": "unfixed",
+                    }
+                ],
+                "attack_path": [
+                    {
+                        "component_id": "edge-http",
+                        "cve_id": CVE_TWO,
+                        "attack_path": "enabled",
+                        "public_exploit": True,
+                        "weaponised": True,
+                    }
+                ],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            findings_path = Path(tmp, "findings.json")
+            evidence_path = Path(tmp, "evidence.json")
+            findings_path.write_text(findings, encoding="utf-8")
+            evidence_path.write_text(evidence, encoding="utf-8")
+            code, out, err = run_cli(
+                "security", "exposure",
+                "--findings", str(findings_path),
+                "--evidence", str(evidence_path),
+                "--json",
+            )
+        self.assertEqual((code, err), (5, ""))
+        payload = json.loads(out)
+        self.assertEqual(payload["report"]["posture"], "weaponised")
+        self.assertEqual(
+            [v["component_id"] for v in payload["report"]["needs_action"]],
+            ["edge-http"],
+        )
+        closed = {
+            v["component_id"]: v["exposure"] for v in payload["report"]["verdicts"]
+        }
+        self.assertEqual(closed["lib-parse"], "not_exposed")
+        self.assertEqual(payload["audit"]["event"], "exploitability.assessed")
+
+    def test_security_exposure_exits_zero_only_when_nothing_needs_action(self):
+        findings = json.dumps(
+            {"findings": [{"component_id": "a", "cve_id": CVE_ONE, "severity": "critical"}]}
+        )
+        evidence = json.dumps(
+            {
+                "reachability": [
+                    {
+                        "component_id": "a",
+                        "cve_id": CVE_ONE,
+                        "reachability": "unreachable",
+                        "reference": "https://example.invalid/a",
+                    }
+                ]
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            findings_path = Path(tmp, "findings.json")
+            evidence_path = Path(tmp, "evidence.json")
+            findings_path.write_text(findings, encoding="utf-8")
+            evidence_path.write_text(evidence, encoding="utf-8")
+            code, out, err = run_cli(
+                "security", "exposure",
+                "--findings", str(findings_path),
+                "--evidence", str(evidence_path),
+            )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("posture: not_exposed", out)
+        self.assertIn("needs action: 0", out)
+
+    def test_security_exposure_treats_a_missing_evidence_family_as_a_gap(self):
+        """No evidence at all is a gap: exit 5, never a silent pass."""
+
+        findings = json.dumps(
+            {"findings": [{"component_id": "a", "cve_id": CVE_ONE, "severity": "low"}]}
+        )
+        code, out, _ = run_cli(
+            "security", "exposure", "--findings", "-", stdin_text=findings
+        )
+        self.assertEqual(code, 5)
+        self.assertIn("exposure=unknown", out)
+        self.assertIn("not that the finding is safe", out)
+
+    def test_security_exposure_refuses_free_form_evidence(self):
+        findings = json.dumps(
+            {"findings": [{"component_id": "a", "cve_id": CVE_ONE, "severity": "high"}]}
+        )
+        evidence = json.dumps(
+            {
+                "reachability": [
+                    {
+                        "component_id": "a",
+                        "cve_id": CVE_ONE,
+                        "reachability": "reachable",
+                        "reference": "looks fine",
+                    }
+                ]
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            findings_path = Path(tmp, "findings.json")
+            evidence_path = Path(tmp, "evidence.json")
+            findings_path.write_text(findings, encoding="utf-8")
+            evidence_path.write_text(evidence, encoding="utf-8")
+            code, _, err = run_cli(
+                "security", "exposure",
+                "--findings", str(findings_path),
+                "--evidence", str(evidence_path),
+            )
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("sha256:<64 hex> pin or an https:// reference", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_security_exposure_rejects_an_unpublished_exploit_claim(self):
+        findings = json.dumps(
+            {"findings": [{"component_id": "a", "cve_id": CVE_ONE, "severity": "high"}]}
+        )
+        evidence = json.dumps(
+            {
+                "attack_path": [
+                    {
+                        "component_id": "a",
+                        "cve_id": CVE_ONE,
+                        "attack_path": "enabled",
+                        "public_exploit": False,
+                        "weaponised": True,
+                    }
+                ]
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            findings_path = Path(tmp, "findings.json")
+            evidence_path = Path(tmp, "evidence.json")
+            findings_path.write_text(findings, encoding="utf-8")
+            evidence_path.write_text(evidence, encoding="utf-8")
+            code, _, err = run_cli(
+                "security", "exposure",
+                "--findings", str(findings_path),
+                "--evidence", str(evidence_path),
+            )
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("public_exploit=True", err)
+
+    def test_security_exposure_rejects_malformed_input_without_traceback(self):
+        code, _, err = run_cli(
+            "security", "exposure", "--findings", "-", stdin_text='{"nope": 1}'
+        )
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("findings", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_security_exposure_help_lists_the_evidence_contract(self):
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(["security", "exposure", "--help"])
 
     def test_an_unknown_flag_is_argparse_business(self):
         with self.assertRaises(SystemExit) as caught:

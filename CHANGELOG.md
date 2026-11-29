@@ -1,3 +1,71 @@
+## Unreleased — a matched CVE is not a reachable exploit (exploitability ledger)
+
+`vuln_scanner.py` matches an inventory against CVE version ranges and its own
+docstring draws the line this batch picks up: *"`vulnerable` means \"this version
+range was declared affected\", never \"this host can be exploited\""*. Everything
+between those two sentences — is the vulnerable path reached, is the input
+attacker-controlled, is the fix installed, is the surface switched on, is there
+a public weaponised exploit — is what a real vulnerability programme answers
+before it orders a queue. This batch adds that layer.
+
+`exploitability.py` (new, `exploitability.v1` /
+`northstar.exploitability.v1`) is an evidence ledger with one rule:
+
+> **Reachability is monotone. Evidence may only tighten a verdict; absence of
+> evidence never loosens it.**
+
+Concretely, a finding's exposure is the minimum of what its evidence supports,
+and a single terminal non-escalation fact closes the whole finding:
+
+| evidence recorded | exposure | needs action |
+| --- | --- | --- |
+| reachability `unreachable` | `not_exposed` | no |
+| fix state `fixed` (version named) | `not_exposed` | no |
+| attack path `disabled`, no public exploit | `not_exposed` | no |
+| reachable + attacker control `none` | `reachable_inert` | no |
+| any family unrecorded | **`unknown`** | **yes** |
+| reachable + attacker-controlled | `reachable` | yes |
+| …+ public weaponised exploit | `weaponised` | yes |
+
+The pairing is the point. A `critical` CVE whose vulnerable function is never
+reached is reported **not exposed** with the reason pinned, rather than quietly
+outranking everything because the CVSS number is frightening; a `medium` CVE
+that is reachable from an unauthenticated listener with a public exploit is
+reported **weaponised** and takes the top of the queue. Neither the score nor
+the absence of a fact is allowed to decide: `needs_action` derives from the
+disposition, and `unknown` always needs action because a gap is not a pass.
+
+Fail-closed bookkeeping: evidence is append-once (a second record for the same
+finding refuses rather than overwriting), evidence must be a `sha256:` pin or an
+`https://` reference — free-form prose ("looks fine") is refused, because that is
+how a ledger starts laundering claims — a `weaponised` claim requires
+`public_exploit` (an unpublished exploit is hearsay and may not raise a
+priority), and re-declaring a finding at a lower severity refuses. A present
+mitigation is booked as evidence (`reachable_mitigated`, still `needs_action`)
+rather than used to suppress the finding.
+
+`cli.py` gains `northstar security exposure --findings F [--evidence E] [--json]`:
+input is the *output* of a scan (a `vuln_scanner` report's `findings` array drops
+in unchanged), never a target. Exit `0` when nothing needs action, `5` when at
+least one finding does, `64` on a configuration error — matching `security
+assess`.
+
+Honest scope: nothing in this module inspects, runs, instruments, or attacks
+anything, and nothing in it carries a payload, an exploit, a target list, or a
+step towards breaking in. It books *host-reported* facts and answers "should a
+human look at this now"; it refuses to be the thing that aims. A `reachable`
+verdict means the declared evidence says so, never that an exploit was
+demonstrated.
+
+Verification: `tests/test_exploitability.py` adds 24 tests (the monotone rule,
+the gap-is-not-a-pass rule, evidence discipline, report ordering/digests);
+`tests/test_cli.py` adds 7 end-to-end CLI tests including the priority
+inversion (a weaponised medium exits 5 ahead of an unreachable critical) and
+four fail-closed refusals. The governance bench gains
+`metrics.exploitability_evidence` (**171/171**, was 170/170). `BENCH_VERSION` is
+unchanged — a case was added to the existing `metrics` track, not a new
+scorecard revision.
+
 ## Unreleased — the defensive boundary reads encoded payloads (defensive-agent.v2)
 
 `defensive_agent.assess()` — the blue-team checkpoint on every user prompt,

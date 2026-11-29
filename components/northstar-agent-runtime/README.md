@@ -194,7 +194,42 @@ python3 -m cli security assess --text "fetch it" \
 
 The command returns `allow` for clean input, `review` for known instruction
 forgery patterns, and exit code `5` with `block` for high-confidence
-credential exposure, jailbreaks, or internal/metadata targets. Findings keep
+credential exposure, jailbreaks, or internal/metadata targets.
+
+### From matched CVE to reachable exploit
+
+`vuln_scanner.py` matches an inventory against CVE version ranges, and its own
+docstring draws the line this layer picks up: a match means *"this version range
+was declared affected"*, never *"this host can be exploited"*. `exploitability.py`
+records the evidence that sits between those two sentences — reachability,
+attacker control, installed fix, attack path — and collapses it into a queue:
+
+```sh
+python3 -m cli security exposure --findings scan.json --json
+python3 -m cli security exposure --findings scan.json --evidence evidence.json
+```
+
+Input is the *output* of a scan (a `vuln_scanner` report's `findings` array drops
+in unchanged), never a target. One rule governs the collapse:
+
+> Reachability is monotone. Evidence may only tighten a verdict; absence of
+> evidence never loosens it.
+
+So a `critical` CVE whose vulnerable path is never reached is `not_exposed` with
+the reason pinned — it does not outrank everything because the number is
+frightening — while a `medium` CVE reachable from an unauthenticated listener
+with a public weaponised exploit is `weaponised` and takes the top of the queue.
+A finding with any unrecorded family is `unknown` and **needs action**: a gap is
+not a pass, and `unknown` is never printed as "safe". Exit `0` when nothing needs
+action, `5` when something does, `64` on a configuration error.
+
+Evidence is append-once and must be a `sha256:` pin or an `https://` reference —
+free-form prose such as "looks fine" is refused, a `weaponised` claim requires
+`public_exploit`, and a mitigation is recorded as evidence (`reachable_mitigated`,
+still needs action) rather than used to suppress the finding. Nothing in the
+module inspects, runs, instruments, or attacks anything: it books host-reported
+facts and answers "should a human look at this now", and it carries no payload,
+exploit, or target list. Findings keep
 rule identifiers, severities, spans, and masked values only; raw text,
 credentials, and URLs never cross the result boundary.
 
