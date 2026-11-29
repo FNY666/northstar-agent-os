@@ -143,7 +143,11 @@ def _repair_and_retry(client, upstream, instance_id, probes, run_id, timeout, wo
         # The reason is reported rather than swallowed: a repair that was
         # tried and failed is not the same as a repair that was never
         # possible, and the two look the same in the verdict otherwise.
-        print(f"{instance_id}: the repair did not go through: {exc}")
+        print(
+            f"{instance_id}: the repair did not go through: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
         return None
     repaired = dict(upstream)
     repaired["image"] = derived
