@@ -2,6 +2,12 @@
 
 The import must not crash, the resolver must leave it alone, and a test that
 does reach for the real thing has to fail loudly rather than quietly.
+
+The wheel is not uninstalled. That was tried and it does not work: the
+evaluation installs the project under test afterwards and the resolver puts
+the wheel back, and a commit does not carry the deletion into the new image
+either. The wheel stays, its entry points are replaced, and its metadata is
+left alone so the resolver sees the dependency as satisfied.
 """
 
 from __future__ import annotations
@@ -32,7 +38,6 @@ def test_the_plan_names_the_distribution_it_replaces():
     plan = stub_plan()
     assert plan.package == "pyarrow"
     assert plan.version == STUB_VERSION
-    assert plan.dist_info == f"pyarrow-{STUB_VERSION}.dist-info"
 
 
 def test_the_plan_points_at_the_environment_the_evaluation_uses():
@@ -41,28 +46,36 @@ def test_the_plan_points_at_the_environment_the_evaluation_uses():
     assert plan.package_dir.endswith("site-packages/pyarrow")
 
 
-def test_the_payload_removes_the_wheel_before_it_installs_the_stub():
-    payload = stub_payload(stub_plan())
-    assert "pip uninstall -y pyarrow" in payload
-    assert payload.index("pip uninstall -y pyarrow") < payload.index("cat >")
+def test_the_plan_knows_where_the_helper_lives():
+    """The helper directory uses an underscore, the distribution a dash."""
+    plan = stub_plan()
+    assert plan.helper_dir.endswith("site-packages/pyarrow_hotfix")
 
 
-def test_the_payload_removes_the_helper_that_puts_the_wheel_back():
-    payload = stub_payload(stub_plan())
-    assert "pyarrow-hotfix" in payload
-
-
-def test_the_payload_keeps_the_metadata_the_resolver_reads():
-    payload = stub_payload(stub_plan())
-    assert "METADATA" in payload
-    assert "Name: pyarrow" in payload
-    assert f"Version: {STUB_VERSION}" in payload
-
-
-def test_the_payload_writes_the_modules_pandas_imports():
+def test_the_payload_replaces_the_entry_points_of_the_package():
     payload = stub_payload(stub_plan())
     assert "pyarrow/__init__.py" in payload
     assert "pyarrow/compute.py" in payload
+
+
+def test_the_payload_also_replaces_the_helper_that_pulls_the_wheel_in():
+    payload = stub_payload(stub_plan())
+    assert "pyarrow_hotfix/__init__.py" in payload
+
+
+def test_the_payload_leaves_the_distribution_metadata_alone():
+    """The resolver reads the metadata; removing it puts the wheel back."""
+    payload = stub_payload(stub_plan())
+    assert "pip uninstall" not in payload
+    assert "dist-info" not in payload
+    assert "egg-info" not in payload
+
+
+def test_the_payload_does_not_remove_the_wheel():
+    """Uninstalling was tried: the resolver puts the wheel back."""
+    payload = stub_payload(stub_plan())
+    assert "rm -rf" not in payload
+    assert "pip" not in payload
 
 
 def test_the_payload_checks_the_import_at_the_end():

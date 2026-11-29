@@ -1,14 +1,23 @@
-"""Stub a package that cannot load on this host, without changing behaviour.
+"""Replace a package that cannot load on this host with a stub.
 
-Some wheels ship a compiled extension that the host CPU cannot run: pyarrow's
-C extension segfaults under emulation, and pandas imports it unconditionally.
-Uninstalling the package is not enough -- the evaluation installs the project
-under test afterwards, and the dependency resolver puts the wheel back.
+Some wheels ship a compiled extension the host CPU cannot run: pyarrow's C
+extension segfaults under emulation, and pandas imports it unconditionally.
 
-The stub keeps the distribution metadata (so the resolver sees the dependency
-as satisfied) and answers every attribute with a placeholder. A placeholder is
-enough for an import-time dependency that the tests never exercise, and it
-raises a clear error if something does reach for it.
+Uninstalling the wheel is not enough, for two reasons that were both seen:
+
+* the evaluation installs the project under test afterwards, and the resolver
+  puts the wheel back;
+* committing a container that deleted the wheel does not carry the deletion
+  into the new image, so the wheel is there again anyway.
+
+So the wheel stays and its Python entry points are replaced. The compiled
+extension is never imported because nothing loads it any more, and the
+distribution metadata stays, so the resolver sees the dependency as
+satisfied and leaves the stub alone.
+
+A placeholder answers every attribute. That is enough for a dependency that
+is only imported, not used, and it raises a clear error if something does
+reach for the real thing -- a stub never turns a broken run into a green one.
 """
 
 from __future__ import annotations
@@ -16,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 # The version the stub claims to be. It has to satisfy whatever the dependent
-# package asks for, so it mirrors the wheel that was removed.
+# package asks for, so it mirrors the wheel that is being replaced.
 STUB_VERSION = "17.0.0"
 
 # The place the wheel was installed in. The evaluation runs from the conda
@@ -47,8 +56,6 @@ _INIT_SOURCE = (
     + _PLACEHOLDER_SOURCE
 )
 
-_COMPUTE_SOURCE = _PLACEHOLDER_SOURCE
-
 
 @dataclass(frozen=True)
 class StubPlan:
@@ -60,12 +67,13 @@ class StubPlan:
     modules: tuple[str, ...]
 
     @property
-    def dist_info(self) -> str:
-        return f"{self.package}-{self.version}.dist-info"
-
-    @property
     def package_dir(self) -> str:
         return f"{self.site_packages}/{self.package}"
+
+    @property
+    def helper_dir(self) -> str:
+        """The helper package that pulls the wheel back in when imported."""
+        return f"{self.site_packages}/{self.package}_hotfix"
 
 
 def stub_plan(
@@ -84,7 +92,7 @@ def stub_plan(
 
 
 def stub_payload(plan: StubPlan) -> str:
-    """The shell that replaces a package with its stub.
+    """The shell that replaces a package's entry points with a stub.
 
     The payload is handed to ``bash -lc`` inside single quotes, so it must not
     contain a single quote of its own.
@@ -94,10 +102,7 @@ def stub_payload(plan: StubPlan) -> str:
 
     lines = [
         "set -e",
-        f"pip uninstall -y {plan.package}-hotfix || true",
-        f"pip uninstall -y {plan.package} || true",
-        "rm -rf /root/.cache/pip",
-        f"mkdir -p {plan.package_dir} {plan.site_packages}/{plan.dist_info}",
+        f"mkdir -p {plan.package_dir}",
     ]
 
     for module in plan.modules:
@@ -111,13 +116,15 @@ def stub_payload(plan: StubPlan) -> str:
         lines.append(source)
         lines.append(f"{module.upper()}_EOF")
 
-    metadata = f"{plan.site_packages}/{plan.dist_info}"
-    lines.append(f'echo "Metadata-Version: 2.1" > {metadata}/METADATA')
-    lines.append(f'echo "Name: {plan.package}" >> {metadata}/METADATA')
-    lines.append(f'echo "Version: {plan.version}" >> {metadata}/METADATA')
-    lines.append(f'echo "pip" > {metadata}/INSTALLER')
-    lines.append(f'echo "" > {metadata}/RECORD')
-    lines.append(f'echo "{plan.package}" > {metadata}/top_level.txt')
+    # The helper package that pulls the wheel in is stubbed the same way: it
+    # exists to make a broken deserialization safe, and it is imported by the
+    # package that depends on it.
+    lines.append(f"if [ -d {plan.helper_dir} ]; then")
+    lines.append(f"  cat > {plan.helper_dir}/__init__.py <<HELPER_EOF")
+    lines.append(_PLACEHOLDER_SOURCE)
+    lines.append("HELPER_EOF")
+    lines.append("fi")
+
     lines.append(
         f'python -c "import {plan.package}, '
         f'{plan.package}.compute; print({plan.package}.__version__)"'

@@ -114,22 +114,32 @@ def derived_image_name(image: str, removed: list[str]) -> str:
     return f"{base}-{tag}"
 
 
-def verify_derived_image(name: str, client: Any = None, platform: str = "linux/amd64") -> bool:
+def verify_derived_image(
+    name: str,
+    client: Any = None,
+    platform: str = "linux/amd64",
+    imports: tuple[str, ...] = ("pandas",),
+) -> bool:
     """Whether the interpreter starts in the derived image.
 
     The point of the repair is that the interpreter survives, so this is
-    checked rather than assumed. The packages that were there before are
-    the ones imported: if the module is still in place, the import of
-    the package that wants it crashes again.
+    checked rather than assumed. The package that imported the crashing
+    module is the one that is imported: if the module is still in place,
+    importing the package that wants it crashes again.
     """
-    import docker
+    if client is None:
+        # The import is left until here: a caller that brings its own
+        # client does not need the docker package to be installed, and the
+        # test suite runs where it is not.
+        import docker
 
-    client = client or docker.from_env()
+        client = docker.from_env()
     client.api.timeout = 3600
+    statement = "import " + ", ".join(imports)
     try:
         client.containers.run(
             name,
-            shell_command('python -c "import pandas, xarray"'),
+            shell_command(f'python -c "{statement}"'),
             platform=platform,
             user="root",
             remove=True,
@@ -140,6 +150,26 @@ def verify_derived_image(name: str, client: Any = None, platform: str = "linux/a
         # a crash in the image looks like from here.
         return False
     return True
+
+
+def exit_status(result: Any) -> int:
+    """The status a finished container ended with.
+
+    The docker client returns the result of a wait as a mapping, while a
+    container object carries the status as an attribute. Reading only one
+    of the two makes every build look like a failure, or every failure
+    look like a success.
+    """
+    if isinstance(result, dict):
+        for key in ("StatusCode", "status_code", "exit_code"):
+            if key in result:
+                return int(result[key])
+        return 1
+    for name in ("StatusCode", "status_code", "exit_code"):
+        value = getattr(result, name, None)
+        if value is not None:
+            return int(value)
+    return 1
 
 
 def build_derived_image(
@@ -157,9 +187,10 @@ def build_derived_image(
     An image that was built before is used as it is: the cost of the
     removal is paid once per image, not once per task.
     """
-    import docker
+    if client is None:
+        import docker
 
-    client = client or docker.from_env()
+        client = docker.from_env()
     client.api.timeout = 3600
     removals = removal_set(removed)
     name = derived_image_name(image, removals)
@@ -169,11 +200,10 @@ def build_derived_image(
     except Exception:  # noqa: BLE001 - a missing image is the normal case
         pass
 
-    # Uninstalling is not enough: the evaluation installs the project under
-    # test afterwards, and the resolver puts the wheel back. The package is
-    # replaced by a stub instead -- the distribution metadata stays, so the
-    # resolver sees the dependency as satisfied and leaves the stub alone.
-    payload = stub_payload(stub_plan(package=removals[0]))
+    # The wheel that crashes is the one that is stubbed. The helper that
+    # puts it back is stubbed as well, but it is not the target: stubbing
+    # the helper alone would leave the crashing wheel in place.
+    payload = stub_payload(stub_plan(package=removed[0]))
     container = client.containers.run(
         image,
         shell_command(payload),
@@ -182,7 +212,17 @@ def build_derived_image(
         detach=True,
     )
     try:
-        container.wait(timeout=3600)
+        result = container.wait(timeout=3600)
+        # A payload that failed leaves the wheel in place, so the image
+        # would be committed as something that works and is not checked
+        # until after the commit. The exit status is read here, where the
+        # failure can still be reported as what it is.
+        status = exit_status(result)
+        if status != 0:
+            raise RuntimeError(
+                f"the stubbing of {removed} failed with status {status}; "
+                "no image was built"
+            )
         container.commit(
             repository=name.split(":")[0],
             tag=name.split(":")[-1] if ":" in name else "latest",
