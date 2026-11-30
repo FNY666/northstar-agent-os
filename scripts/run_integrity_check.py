@@ -209,14 +209,21 @@ def main(argv: list[str] | None = None) -> int:
                         help="a JSON file mapping instance_id to the reference patch")
     arguments = parser.parse_args(argv)
 
-    import docker
+    # The docker client is only needed to talk to a daemon. A run that
+    # reads back what an earlier run stored does not need one, and the
+    # import must not be what stops that.
+    try:
+        import docker
+    except ImportError:
+        docker = None
 
-    client = docker.from_env()
+    client = docker.from_env() if docker is not None else None
     # The docker client reads with a 60 second timeout by default. Under
     # emulation a test run takes many minutes, and a read that times out
     # looks like a task that produced no verdict -- which is a different
     # and much less useful statement than the machine being slow.
-    client.api.timeout = 3600
+    if client is not None:
+        client.api.timeout = 3600
     sample = load_sample(Path(arguments.sample))
 
     # The conditions under which the probes are graded. They go into the
@@ -314,19 +321,7 @@ def main(argv: list[str] | None = None) -> int:
         "sample": arguments.sample,
         "conditions": store.conditions,
         "summary": report.summary(),
-        "instances": [
-            {
-                "instance_id": item.instance_id,
-                "verdict": item.verdict,
-                "gold_outcome": item.gold_outcome,
-                "empty_outcome": item.empty_outcome,
-                "detail": item.detail,
-                "fail_to_pass_passing_when_empty": item.fail_to_pass_passing_when_empty,
-                "gold_failures_also_passing_when_empty": item.gold_failures_also_passing_when_empty,
-                "failures_under_both": item.failures_under_both,
-            }
-            for item in report.instances
-        ],
+        "instances": [item.to_json() for item in report.instances],
         "raw": raw,
     }
     Path(arguments.output).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
