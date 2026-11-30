@@ -1,0 +1,67 @@
+{
+  "schema": "northstar.swe-bench.integrity.v1",
+  "sample": "benchmarks/swe-bench/verified-50.json",
+  "sample_sha256": "ae0513fc5949b619d70978de347b64dc57185d90c969b93f8755a14cc80bfaed",
+  "run_at": "2026-11-30T01:59:33+00:00",
+  "conditions": {
+    "harness": "swebench",
+    "timeout": 5400,
+    "probes": [
+      "gold",
+      "empty"
+    ],
+    "run_id": "x4",
+    "host_platform": "aarch64",
+    "harness_version": "5.0.2"
+  },
+  "summary": {
+    "instances": 4,
+    "trustworthy": 4,
+    "untrustworthy": 0,
+    "verdicts": {
+      "trustworthy": 4
+    }
+  },
+  "instances": [
+    {
+      "instance_id": "pydata__xarray-3095",
+      "verdict": "trustworthy",
+      "gold_outcome": "RESOLVED_FULL",
+      "empty_outcome": "RESOLVED_NO",
+      "detail": "the reference patch passes and the empty patch does not",
+      "fail_to_pass_passing_when_empty": [],
+      "gold_failures_also_passing_when_empty": [],
+      "failures_under_both": []
+    },
+    {
+      "instance_id": "pydata__xarray-3151",
+      "verdict": "trustworthy",
+      "gold_outcome": "RESOLVED_FULL",
+      "empty_outcome": "RESOLVED_NO",
+      "detail": "the reference patch passes and the empty patch does not",
+      "fail_to_pass_passing_when_empty": [],
+      "gold_failures_also_passing_when_empty": [],
+      "failures_under_both": []
+    },
+    {
+      "instance_id": "pydata__xarray-3305",
+      "verdict": "trustworthy",
+      "gold_outcome": "RESOLVED_FULL",
+      "empty_outcome": "RESOLVED_NO",
+      "detail": "the reference patch passes and the empty patch does not",
+      "fail_to_pass_passing_when_empty": [],
+      "gold_failures_also_passing_when_empty": [],
+      "failures_under_both": []
+    },
+    {
+      "instance_id": "pydata__xarray-3677",
+      "verdict": "trustworthy",
+      "gold_outcome": "RESOLVED_FULL",
+      "empty_outcome": "RESOLVED_NO",
+      "detail": "the reference patch passes and the empty patch does not",
+      "fail_to_pass_passing_when_empty": [],
+      "gold_failures_also_passing_when_empty": [],
+      "failures_under_both": []
+    }
+  ]
+}

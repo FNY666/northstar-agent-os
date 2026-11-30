@@ -25,7 +25,7 @@ test lists themselves, so the two are told apart.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -54,6 +54,10 @@ class InstanceIntegrity:
     gold_failures_also_passing_when_empty: list[str] = field(default_factory=list)
     #: Tests that failed under both probes. They cannot distinguish the two.
     failures_under_both: list[str] = field(default_factory=list)
+    #: The repair that made the task runnable, when there was one. A task
+    #: evaluated in a repaired image did not run in the image the benchmark
+    #: publishes, and a verdict that does not say so reads as if it had.
+    environment_repair: dict[str, Any] | None = None
 
     @property
     def is_trustworthy(self) -> bool:
@@ -69,6 +73,7 @@ class InstanceIntegrity:
             "fail_to_pass_passing_when_empty": self.fail_to_pass_passing_when_empty,
             "gold_failures_also_passing_when_empty": self.gold_failures_also_passing_when_empty,
             "failures_under_both": self.failures_under_both,
+            "environment_repair": self.environment_repair,
         }
 
 
@@ -210,6 +215,36 @@ def _test_lists(report: Any) -> dict[str, dict[str, list[str]]] | None:
 
 
 def judge_instance(
+    instance_id: str,
+    gold_outcome: str | None,
+    empty_outcome: str | None,
+    gold_tests: dict[str, dict[str, list[str]]] | None = None,
+    empty_tests: dict[str, dict[str, list[str]]] | None = None,
+    environment_repair: dict[str, Any] | None = None,
+) -> InstanceIntegrity:
+    """Classify one task from the two probe verdicts.
+
+    ``None`` means the grader produced no verdict -- the machine crashed or
+    the run timed out. That is not evidence of a broken task, so the task is
+    reported as inconclusive rather than counted against the sample.
+
+    When the test lists are available the verdict is computed from them
+    rather than from the upstream status, because the status cannot tell a
+    task with a broken fail-to-pass list from a task whose pass-to-pass list
+    contains a test that cannot pass here.
+
+    ``environment_repair`` describes a repair that was needed before the
+    task could run at all. It travels with the verdict so that a task
+    evaluated in a repaired image is not read as one evaluated in the
+    published image.
+    """
+    item = _judge_instance(instance_id, gold_outcome, empty_outcome, gold_tests, empty_tests)
+    if environment_repair:
+        item = replace(item, environment_repair=environment_repair)
+    return item
+
+
+def _judge_instance(
     instance_id: str,
     gold_outcome: str | None,
     empty_outcome: str | None,
