@@ -285,14 +285,15 @@ def main(argv: list[str] | None = None) -> int:
             if repair is not None:
                 outcomes, test_lists, infra_failures, probe_raw, attempt = repair
                 raw.setdefault(instance_id, {}).update(probe_raw)
+                raw.setdefault(instance_id, {})["environment_repair"] = attempt.to_json()
                 item = judge_instance(
                     instance_id,
                     outcomes.get("gold"),
                     outcomes.get("empty"),
                     test_lists.get("gold"),
                     test_lists.get("empty"),
+                    environment_repair=attempt.to_json(),
                 )
-                raw.setdefault(instance_id, {})["environment_repair"] = attempt.to_json()
         else:
             item = judge_instance(
                 instance_id,
