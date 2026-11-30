@@ -65,15 +65,15 @@ def _conditions(arguments) -> dict:
 try:
     from swebench.harness.utils import make_test_spec
     from swebench.harness.run_evaluation import run_instance
+    from swebench.harness.grading import get_resolution_status
 except ImportError:  # noqa: BLE001 - the upstream harness is optional here
     make_test_spec = None
     run_instance = None
+    get_resolution_status = None
 
 
 def _run_probes(client, spec, instance_id, patches, run_id, timeout, workdir):
     """Run the two probes of a task and report what each of them said."""
-    from swebench.harness.grading import get_resolution_status
-
     outcomes = {}
     test_lists = {}
     infra_failures = {}
