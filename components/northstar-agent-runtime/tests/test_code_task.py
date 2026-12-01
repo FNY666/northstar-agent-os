@@ -78,6 +78,22 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             self.assertFalse(evidence.exists())
             self.assertEqual(git(source, "worktree", "list", "--porcelain").count("worktree "), 1)
 
+    def test_workspace_accepts_a_linked_git_worktree(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            linked = parent / "linked-worktree"
+            git(source, "worktree", "add", "--detach", str(linked), "HEAD")
+
+            isolated = IsolatedCodeWorkspace(
+                linked, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertEqual(isolated.repository, linked.resolve())
+                self.assertIsNotNone(isolated.worktree)
+            finally:
+                isolated.cleanup()
+
     def test_task_requires_a_goal(self):
         with self.assertRaises(CodeTaskError):
             CodeTask(goal="")
