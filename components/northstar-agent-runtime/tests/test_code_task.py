@@ -46,6 +46,87 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
         git(root, "commit", "-m", "initial")
         return root
 
+    def test_workspace_refuses_external_git_object_alternates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            external = parent / "external"
+            external.mkdir()
+            git(external, "init")
+            git(external, "config", "user.email", "northstar-tests@example.invalid")
+            git(external, "config", "user.name", "Northstar Tests")
+            (external / "private.py").write_text("PRIVATE = True\n", encoding="utf-8")
+            git(external, "add", "private.py")
+            git(external, "commit", "-m", "private repository")
+
+            alternates = source / ".git" / "objects" / "info" / "alternates"
+            alternates.write_text(
+                f"{external / '.git' / 'objects'}\n",
+                encoding="utf-8",
+            )
+            external_head = git(external, "rev-parse", "HEAD")
+            head_ref = git(source, "symbolic-ref", "HEAD")
+            git(source, "update-ref", head_ref, external_head)
+            self.assertEqual(
+                git(source, "show", "HEAD:private.py"),
+                "PRIVATE = True",
+            )
+
+            evidence = parent / "evidence"
+            with self.assertRaisesRegex(CodeTaskError, "external Git object alternates"):
+                IsolatedCodeWorkspace(source, evidence_root=evidence).prepare()
+            self.assertFalse(evidence.exists())
+            self.assertEqual(git(source, "worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_workspace_accepts_a_linked_git_worktree(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            linked = parent / "linked-worktree"
+            git(source, "worktree", "add", "--detach", str(linked), "HEAD")
+
+            isolated = IsolatedCodeWorkspace(
+                linked, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertEqual(isolated.repository, linked.resolve())
+                self.assertIsNotNone(isolated.worktree)
+            finally:
+                isolated.cleanup()
+
+    def test_workspace_refuses_external_alternates_in_a_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            linked = parent / "linked-worktree"
+            git(source, "worktree", "add", "--detach", str(linked), "HEAD")
+            external = parent / "external"
+            external.mkdir()
+            git(external, "init")
+            git(external, "config", "user.email", "northstar-tests@example.invalid")
+            git(external, "config", "user.name", "Northstar Tests")
+            (external / "private.py").write_text("PRIVATE = True\n", encoding="utf-8")
+            git(external, "add", "private.py")
+            git(external, "commit", "-m", "private repository")
+
+            alternates = source / ".git" / "objects" / "info" / "alternates"
+            alternates.write_text(f"{external / '.git' / 'objects'}\n", encoding="utf-8")
+            external_head = git(external, "rev-parse", "HEAD")
+            git(linked, "update-ref", "HEAD", external_head)
+            self.assertEqual(
+                git(linked, "show", "HEAD:private.py"),
+                "PRIVATE = True",
+            )
+
+            evidence = parent / "evidence"
+            with self.assertRaisesRegex(CodeTaskError, "external Git object alternates"):
+                IsolatedCodeWorkspace(linked, evidence_root=evidence).prepare()
+            self.assertFalse(evidence.exists())
+            self.assertEqual(
+                git(source, "worktree", "list", "--porcelain").count("worktree "),
+                2,
+            )
+
     def test_task_requires_a_goal(self):
         with self.assertRaises(CodeTaskError):
             CodeTask(goal="")
