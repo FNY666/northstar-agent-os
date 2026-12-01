@@ -1332,17 +1332,19 @@ def validate_check_inputs(inputs: Iterable[str]) -> tuple[str, ...]:
 
 def _reject_external_git_object_alternates(repository: Path) -> None:
     """Refuse Git object metadata that can redirect reads outside the repository."""
-    git_dir = repository / ".git"
     try:
-        git_dir_stat = git_dir.lstat()
-    except OSError as error:
-        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
-    if not stat.S_ISDIR(git_dir_stat.st_mode):
-        raise CodeTaskError(
-            "code workspace requires a real .git directory; pointer files and symlinks are refused"
-        )
+        output = _run_git(repository, "rev-parse", "--git-path", "objects").stdout
+        raw_path = output.decode("utf-8", errors="strict").strip()
+    except (UnicodeDecodeError, CodeTaskError) as error:
+        raise CodeTaskError("cannot safely locate workspace Git objects") from error
+    if not raw_path:
+        raise CodeTaskError("cannot safely locate workspace Git objects")
+    objects_dir = Path(raw_path)
+    if not objects_dir.is_absolute():
+        objects_dir = repository / objects_dir
+    if objects_dir.absolute() != objects_dir.resolve():
+        raise CodeTaskError("code workspace refuses redirected Git object metadata")
 
-    objects_dir = git_dir / "objects"
     info_dir = objects_dir / "info"
     for directory in (objects_dir, info_dir):
         try:
