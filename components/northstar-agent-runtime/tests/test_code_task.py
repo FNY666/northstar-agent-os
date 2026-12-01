@@ -55,7 +55,7 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             git(external, "init")
             git(external, "config", "user.email", "northstar-tests@example.invalid")
             git(external, "config", "user.name", "Northstar Tests")
-            (external / "private.py").write_text("PRIVATE = True\\n", encoding="utf-8")
+            (external / "private.py").write_text("PRIVATE = True\n", encoding="utf-8")
             git(external, "add", "private.py")
             git(external, "commit", "-m", "private repository")
 
