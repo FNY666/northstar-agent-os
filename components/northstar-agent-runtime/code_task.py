@@ -1342,7 +1342,7 @@ def _reject_external_git_object_alternates(repository: Path) -> None:
     objects_dir = Path(raw_path)
     if not objects_dir.is_absolute():
         objects_dir = repository / objects_dir
-    if objects_dir.absolute() != objects_dir.resolve():
+    if Path(os.path.abspath(objects_dir)) != objects_dir.resolve():
         raise CodeTaskError("code workspace refuses redirected Git object metadata")
 
     info_dir = objects_dir / "info"
