@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 MAX_GIT_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_GIT_ALTERNATES_BYTES = 64 * 1024
 MAX_SNAPSHOT_FILES = 8_000
 MAX_DELIVERY_PATCH_BYTES = 8 * 1024 * 1024
 MAX_DELIVERY_FILE_BYTES = 1024 * 1024
@@ -1363,10 +1364,14 @@ def _reject_external_git_object_alternates(repository: Path) -> None:
             raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
         if not stat.S_ISREG(alternate_stat.st_mode):
             raise CodeTaskError("code workspace refuses redirected Git object metadata")
+        if alternate_stat.st_size > MAX_GIT_ALTERNATES_BYTES:
+            raise CodeTaskError("code workspace Git object metadata exceeds the inspection limit")
         try:
             contents = alternate_file.read_bytes()
         except OSError as error:
             raise CodeTaskError("cannot safely read workspace Git object metadata") from error
+        if len(contents) > MAX_GIT_ALTERNATES_BYTES:
+            raise CodeTaskError("code workspace Git object metadata exceeds the inspection limit")
         if any(
             line.strip() and not line.lstrip().startswith(b"#")
             for line in contents.splitlines()
