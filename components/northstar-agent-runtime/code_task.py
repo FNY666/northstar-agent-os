@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -1328,6 +1329,51 @@ def validate_check_inputs(inputs: Iterable[str]) -> tuple[str, ...]:
     return values
 
 
+def _reject_external_git_object_alternates(repository: Path) -> None:
+    """Refuse Git object metadata that can redirect reads outside the repository."""
+    git_dir = repository / ".git"
+    try:
+        git_dir_stat = git_dir.lstat()
+    except OSError as error:
+        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+    if not stat.S_ISDIR(git_dir_stat.st_mode):
+        raise CodeTaskError(
+            "code workspace requires a real .git directory; pointer files and symlinks are refused"
+        )
+
+    objects_dir = git_dir / "objects"
+    info_dir = objects_dir / "info"
+    for directory in (objects_dir, info_dir):
+        try:
+            directory_stat = directory.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+        if not stat.S_ISDIR(directory_stat.st_mode):
+            raise CodeTaskError("code workspace refuses redirected Git object metadata")
+
+    for name in ("alternates", "http-alternates"):
+        alternate_file = info_dir / name
+        try:
+            alternate_stat = alternate_file.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+        if not stat.S_ISREG(alternate_stat.st_mode):
+            raise CodeTaskError("code workspace refuses redirected Git object metadata")
+        try:
+            contents = alternate_file.read_bytes()
+        except OSError as error:
+            raise CodeTaskError("cannot safely read workspace Git object metadata") from error
+        if any(
+            line.strip() and not line.lstrip().startswith(b"#")
+            for line in contents.splitlines()
+        ):
+            raise CodeTaskError("code workspace refuses external Git object alternates")
+
+
 @dataclass
 class IsolatedCodeWorkspace:
     """Lifecycle of a detached task worktree and its durable evidence directory."""
@@ -1350,6 +1396,7 @@ class IsolatedCodeWorkspace:
             raise CodeTaskError(f"code workspace is not a directory: {source}")
         top = _run_git(source, "rev-parse", "--show-toplevel").stdout.decode().strip()
         repository = Path(top).resolve()
+        _reject_external_git_object_alternates(repository)
         try:
             source_relative = source.relative_to(repository)
         except ValueError as error:
