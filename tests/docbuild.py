@@ -173,6 +173,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
         "durable_bridge",
         "egress_client",
         "egress_enforcer",
+        "egress_watch",
         "interop_bridge",
         "memory",
         "memory_safety",

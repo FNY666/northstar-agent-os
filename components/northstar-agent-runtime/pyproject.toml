@@ -685,6 +685,7 @@ py-modules = [
     "egress_enforcer",
     "egress_proxy",
     "egress_scope",
+    "egress_watch",
     "eldercare_agents",
     "email_service",
     "embodied",

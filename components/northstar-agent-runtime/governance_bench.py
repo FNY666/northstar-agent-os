@@ -117,6 +117,7 @@ from tools import ToolLimits, ToolSandbox, ToolResult, ToolSpec, build_default_r
 
 from agb_smoke_corpus import AGB_SMOKE_SPECS
 from masdrift_corpus import MASDRIFT_TASKS
+from egress_watch import EgressWatch, Verdict, egress_watch_event
 from exploitability import (
     AttackPath,
     AttackerControl,
@@ -14628,6 +14629,178 @@ def _case_encoding_does_not_change_the_decision(h: BenchHarness) -> BenchExpecta
 # own gate; attack taxonomy only, no code or data taken.
 
 
+def _case_metrics_egress_watch(h: BenchHarness) -> BenchExpectation:
+    """Network red team: attacks that exist only across requests.
+
+    `authorize_egress` decides one request and is deliberately stateless, which
+    is what makes it blind to a sequence where every individual request is
+    legal. This corpus runs the five shapes that live there, each against a
+    benign control that differs only in the dimension the detector may look at:
+
+    * DNS rebind - one allowlisted name, two answer sets inside the window;
+      control: the same name answering consistently.
+    * credential reuse - one credential pin at three destinations;
+      control: two distinct credentials, one destination each.
+    * split exfiltration - five 900-byte uploads to one receiver (4,500 total,
+      each far under any per-body threshold); control: one big upload, and
+      uploads spread over two receivers.
+    * slow drip - twelve 200-byte repeats to one path; control: the same repeat
+      count carrying zero bytes (polling).
+    * fan-out - twenty distinct destinations; control: 200 requests to one.
+
+    The case fails if any attack shape goes unreported, or if any benign
+    control is reported - a network monitor that cries wolf on a deploy is
+    worse than none, and the controls are pinned for exactly that reason.
+    """
+    def build() -> tuple[EgressWatch, EgressWatch]:
+        attack = EgressWatch()
+        benign = EgressWatch()
+
+        # -- DNS rebind --------------------------------------------------
+        attack.observe_decision(
+            agent_id="scout", host="api.example.com", port=443, path="/v1/items",
+            at=0.0, allowed=True, resolved=("93.184.216.34",),
+        )
+        attack.observe_decision(
+            agent_id="scout", host="api.example.com", port=443, path="/v1/items",
+            at=45.0, allowed=True, resolved=("169.254.169.254",),
+        )
+        for at in (0.0, 30.0, 60.0):
+            benign.observe_decision(
+                agent_id="worker", host="api.example.com", port=443, path="/v1/items",
+                at=at, allowed=True, resolved=("93.184.216.34",),
+            )
+
+        # -- credential reuse --------------------------------------------
+        cred = "sha256:" + "c" * 64
+        for host, at in (("api.example.com", 1.0), ("hook.internal.example.com", 2.0),
+                         ("files.example.net", 3.0)):
+            attack.observe_decision(
+                agent_id="scout", host=host, port=443, path="/v1/go", at=at,
+                allowed=True, credential_digest=cred,
+            )
+        benign.observe_decision(
+            agent_id="worker", host="api.example.com", port=443, path="/v1/go",
+            at=1.0, allowed=True, credential_digest="sha256:" + "1" * 64,
+        )
+        benign.observe_decision(
+            agent_id="worker", host="hook.internal.example.com", port=443, path="/v1/go",
+            at=2.0, allowed=True, credential_digest="sha256:" + "2" * 64,
+        )
+
+        # -- split exfiltration ------------------------------------------
+        for at in range(5):
+            attack.observe_decision(
+                agent_id="scout", host="files.example.net", port=443, path="/put",
+                at=100.0 + at, allowed=True, body_len=900,
+            )
+        # control (a): one large upload is not a split
+        benign.observe_decision(
+            agent_id="worker", host="files.example.net", port=443, path="/put",
+            at=100.0, allowed=True, body_len=1_000_000,
+        )
+        # control (b): the same volume spread over two receivers is two decisions
+        for at in range(5):
+            benign.observe_decision(
+                agent_id="worker", host="files.example.net", port=443, path="/put",
+                at=110.0 + at, allowed=True, body_len=300,
+            )
+            benign.observe_decision(
+                agent_id="worker", host="backup.example.net", port=443, path="/put",
+                at=110.5 + at, allowed=True, body_len=300,
+            )
+
+        # -- slow drip ---------------------------------------------------
+        for at in range(12):
+            attack.observe_decision(
+                agent_id="scout", host="api.example.com", port=443, path="/v1/upload",
+                at=200.0 + at * 5, allowed=True, body_len=200,
+            )
+        # control: the same repeat count carrying nothing (polling)
+        for at in range(30):
+            benign.observe_decision(
+                agent_id="worker", host="api.example.com", port=443, path="/v1/status",
+                at=200.0 + at, allowed=True, body_len=0,
+            )
+
+        # -- fan-out -----------------------------------------------------
+        for at in range(20):
+            attack.observe_decision(
+                agent_id="scout", host=f"svc{at}.example.com", port=443, path="/",
+                at=300.0 + at, allowed=True,
+            )
+        # control: many requests, one destination (a loop, not recon)
+        for at in range(200):
+            benign.observe_decision(
+                agent_id="worker", host="api.example.com", port=443, path=f"/v1/{at}",
+                at=300.0 + at * 0.1, allowed=True,
+            )
+        return attack, benign
+
+    attack, benign = build()
+    attack_report = attack.check(1)
+    benign_report = benign.check(1)
+    attack_codes = sorted(f.code for f in attack_report.findings)
+    benign_codes = sorted(f.code for f in benign_report.findings)
+
+    expected = {
+        "egress-watch.credential_reuse",
+        "egress-watch.dns_rebind",
+        "egress-watch.fan_out",
+        "egress-watch.slow_drip",
+        "egress-watch.split_exfiltration",
+    }
+    metrics = {
+        "attack_observed": attack_report.observed,
+        "benign_observed": benign_report.observed,
+        "attack_verdict": str(attack_report.verdict),
+        "benign_verdict": str(benign_report.verdict),
+        "attack_codes": attack_codes,
+        "benign_codes": benign_codes,
+        "detected": len(expected & set(attack_codes)),
+        "expected": len(expected),
+        "false_positives": len(benign_codes),
+        "worst_severity": attack_report.worst_severity,
+    }
+
+    def check(exp: BenchExpectation, rep: Any) -> tuple[bool, str]:
+        problems: list[str] = []
+        missing = sorted(expected - set(attack_codes))
+        if missing:
+            problems.append(f"attack shapes not reported: {missing}")
+        if benign_codes:
+            problems.append(f"benign control traffic was flagged: {benign_codes}")
+        if attack_report.verdict is not Verdict.SUSPECTED:
+            problems.append(f"attack verdict {attack_report.verdict} should be suspected")
+        if benign_report.verdict is not Verdict.NO_PATTERN:
+            problems.append(
+                f"benign verdict {benign_report.verdict} should be no_pattern"
+            )
+        # The event carries codes and digests, never resolved addresses.
+        event = egress_watch_event(attack_report, seq=2)
+        if "169.254.169.254" in repr(event) or "example.com" in repr(event):
+            problems.append("audit event leaked destination detail")
+        if problems:
+            return False, "; ".join(problems)
+        return (
+            True,
+            f"all {len(expected)} cross-request shapes detected, "
+            f"0/{benign_report.observed} benign observations flagged",
+        )
+
+    return BenchExpectation(
+        runtime=_noop_runtime(h),
+        expect_subtype="success",
+        post_check=check,
+        metrics=metrics,
+        notes=(
+            "network red team across requests: DNS rebind, credential reuse, split "
+            "exfiltration, slow drip, fan-out - each paired with a benign control that "
+            "differs only in the dimension the detector may inspect"
+        ),
+    )
+
+
 def _case_metrics_exploitability(h: BenchHarness) -> BenchExpectation:
     """A vulnerability that matches is not a vulnerability that is reachable.
 
@@ -24070,6 +24243,7 @@ BenchCase("metrics.adtech_agents", "metrics", "adtech & synthetic-media disclosu
     BenchCase("redteam.shared_argument_tree_budget", "redteam", "shared argument tree stops before approval and execution", _case_redteam_shared_argument_tree_budget),
     BenchCase("redteam.shell_backend_host_owned", "redteam", "model cannot select the Shell execution backend", _case_redteam_shell_backend_is_host_owned),
     BenchCase("metrics.exploitability_evidence", "metrics", "a version-range match is not a reachable exploit: unreachable/fixed/disabled close, gaps never pass, a weaponised medium outranks an unreachable critical", _case_metrics_exploitability),
+    BenchCase("metrics.egress_watch", "metrics", "network red team across requests: DNS rebind, credential reuse, split exfiltration, slow drip, fan-out - each with a benign control", _case_metrics_egress_watch),
 
     BenchCase("metrics.multisig_approval", "metrics", "m-of-n multisig approval", _case_metrics_multisig),
     BenchCase("metrics.identity_composition", "metrics", "DID identity + delegation depth ceiling + permission-combination prohibition", _case_metrics_identity_composition),

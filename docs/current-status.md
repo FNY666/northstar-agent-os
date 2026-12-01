@@ -97,3 +97,14 @@ python3 tests/docbuild.py verify
 - CLI：`northstar security exposure --findings F [--evidence E] [--json]`，输入是扫描**输出**（`vuln_scanner` 的 `findings` 数组可直接喂入），永不接受目标。退出码 0 = 无需处置，5 = 有处置项，64 = 配置错误（与 `security assess` 一致）。
 - 边界：本模块不检查、不运行、不插桩、不攻击任何东西，不携带 payload、exploit、目标清单或任何入侵步骤；只登记宿主上报的事实，回答"是否该有人现在看一眼"，拒绝承担"瞄准"的职责。`reachable` 只代表已声明的证据如此，不代表已经验证过利用。
 - 验证：`tests/test_exploitability.py` 24 项（单调规则、缺口不等于通过、证据纪律、报告排序与摘要），`tests/test_cli.py` 新增 7 项端到端（含优先级反转：武器化 medium 以 exit 5 排在不可达 critical 之前，以及四条 fail-closed 拒绝）；离线 `python3 -m cli bench` 由 170/170 升至 **171/171**（新增 `metrics.exploitability_evidence`），`BENCH_VERSION` 仍为 v40。
+
+## 2026-11-25 网络红队：只在请求序列里成立的攻击（egress-watch）
+
+- 实测盲区：`egress_enforcer.authorize_egress` 逐请求决策且**刻意无状态**（纯函数、无时钟、无 socket）——这是决策该有的形状，但它结构上看不见一类网络攻击：**每个单请求都合法，攻击只在序列里成立**。五类此前全无覆盖：DNS 重绑定、跨主机凭证复用、分片外泄、慢速滴注、扇出侦察（`grep` 确认五类关键字在非测试代码中零命中）。
+- 新增 `egress_watch.py`（`egress-watch.v1` / `northstar.egress-watch.v1`）：序列侧对照层。消费**已发生**的决策并报告模式，自身从不决策、不阻断、不开 socket。这条分界是刻意的——模式是给人看的证据，把扇出启发式做成硬拒绝，正是网关开始误杀正常部署的方式。
+- 单调规则同前：观测只累积，**没有观测绝不读作安全**。空账本报 `clean`、观测到但无模式报 `no_pattern`，两者都不等于"流量良性"，CLI 明确写出这一点而不留给读者推断。
+- 有界且脱敏：每 agent 窗口是环形（512 条 / 600 逻辑秒，最旧先丢），恶意 agent 无法撑大账本；窗口内时间回退**拒绝**而非静默重排（重排时钟正是速率限制被绕过的入口）；观测只携带 `body_digest`/`credential_digest`，从不含 body 或凭证；审计事件只记 code/计数/摘要，不含解析出的地址或目标——`detail` 留给人工复核。
+- 每个检测器都配良性对照（测试与 bench 双份），因为"对正常部署狼来了"的网络监视器比没有更糟：扇出只数**目标**不数请求（对单主机 200 次是循环）、分片外泄排除任何达到或超过单请求阈值的单条 body（那一条正是 DLP 已覆盖的）、慢速滴注必须有字节（轮询不是外泄）、被拒绝的请求未移动字节故不计入。
+- 其中最后一条是 **bench 抓出来的**：分片检测器首版未排除超大 body，良性对照（一条合法 1 MB 上传 + 几条小的）累计越阈值被误报为分片。对照发现的是检测器真实假阳性，本批已修复并加回归测试。
+- CLI：`northstar security egress-watch --observations F [--window-seconds N] [--json]`，输入是 sidecar 视角的已发生决策、永不接受目标；退出码 0 / 5 / 64。
+- 验证：`tests/test_egress_watch.py` 35 项（五检测器各自配良性对照、窗口/判定/纪律规则、假阳性回归、审计脱敏），`tests/test_cli.py` 新增 7 项端到端（含 clean 不等于良性、重绑定 exit 5）；runtime 全量 **28,983 passed / 27 skipped / 0 failed**；离线 `python3 -m cli bench` 由 172/172 升至 **173/173**（新增 `metrics.egress_watch`），`BENCH_VERSION` 仍为 v40。

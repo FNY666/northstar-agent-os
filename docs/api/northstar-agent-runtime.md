@@ -5471,6 +5471,62 @@ Rebuild an :class:`ActionCard` from its ``as_dict()`` form.
 
 Rebuild an :class:`ApprovalReceipt` from its ``as_dict()`` form.
 
+### `egress_watch`
+
+Source: `components/northstar-agent-runtime/egress_watch.py`
+
+Network red-team: the attacks that only exist across requests.
+
+#### `EgressWatchError`
+
+Malformed input to the monitor. Fail loud, never guess.
+
+#### `Pattern`
+
+The network red-team shapes this monitor can name.
+
+#### `Verdict`
+
+The monitor's overall read of the observed sequence.
+
+#### `Observation`
+
+One decided request, as the sidecar already knows it.
+
+- `as_dict()`
+- `destination` (property)
+#### `WatchFinding`
+
+One fired pattern, with the evidence that fired it.
+
+- `as_dict()`
+#### `WatchReport`
+
+Every finding for one check() pass.
+
+- `worst_severity` (property)
+- `as_dict()`
+#### `EgressWatch`
+
+Sliding-window monitor over decisions that already happened.
+
+- `observe(observation: Observation)`
+  - Append one decided request to its agent's window.
+- `observe_decision(*, agent_id: str, host: str, port: int, path: str, at: float, allowed: bool, body_len: int=0, body_digest: str='', credential_digest: str='', resolved: Iterable[str]=())`
+  - Convenience wrapper so a caller can feed a decision without building one.
+- `agents()`
+- `check(seq: int)`
+  - Report every pattern the observed sequence exhibits, per agent.
+- `reset()`
+  - Drop every window. Used between runs; never between requests of one.
+#### `egress_watch_event(report: WatchReport, *, seq: int, actor: str='egress-watch')`
+
+One audit event for a check pass: counts, codes, and digests only.
+
+#### `main()`
+
+Tiny self-check: every request legal, the sequence is not.
+
 ### `interop_bridge`
 
 Source: `components/northstar-agent-runtime/interop_bridge.py`

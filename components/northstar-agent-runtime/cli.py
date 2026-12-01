@@ -115,6 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  northstar bench\n"
             "  northstar security assess --text 'review this input'\n"
             "  northstar security exposure --findings findings.json\n"
+            "  northstar security egress-watch --observations obs.json\n"
             "  northstar agent --workspace . 'summarise README' --provider scripted --scripted-text ok\n"
             "  northstar new my-project\n"
             "  northstar plugin install ./my-bundle --workspace . && northstar plugin verify --workspace .\n"
@@ -465,6 +466,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional JSON file of host-recorded evidence (reachability/fix/attack_path arrays)",
     )
     exposure.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    egress_watch = security_actions.add_parser(
+        "egress-watch",
+        help="report cross-request egress patterns: DNS rebind, credential reuse, split exfil, drip, fan-out",
+    )
+    egress_watch.add_argument(
+        "--observations",
+        default="-",
+        metavar="PATH",
+        help="JSON file with an \"observations\" array of decided requests; '-' for stdin",
+    )
+    egress_watch.add_argument(
+        "--window-seconds",
+        type=float,
+        default=None,
+        metavar="N",
+        help="logical-seconds window; defaults to the module value",
+    )
+    egress_watch.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     new_proj = sub.add_parser("new", help="scaffold a governed project (config, agents, hooks guide, CI recipe)")
     new_proj.add_argument("directory", help="directory to create (must not exist, or be empty unless --force)")
     new_proj.add_argument("--force", action="store_true", help="write the template files into a non-empty directory (never deletes)")
@@ -1229,6 +1248,91 @@ def _run_code_reconcile(args: argparse.Namespace) -> int:
     } else 2
 
 
+def _run_security_egress_watch(args: argparse.Namespace) -> int:
+    """Report the network-red-team shapes that only exist across requests.
+
+    Input is a list of *decisions that already happened* - the sidecar's own
+    view of each request - never a target. The monitor never decides anything:
+    a finding is evidence for a human, and turning a fan-out heuristic into a
+    hard deny is how an egress gateway starts refusing legitimate deploys.
+
+    Exit codes: 0 when no pattern fired, 5 when at least one did, 64 on a
+    configuration error. `clean` means the ledger was empty, never "benign".
+    """
+    from egress_watch import (
+        EgressWatch,
+        EgressWatchError,
+        egress_watch_event,
+    )
+
+    def _load(path: str) -> Any:
+        raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+        return json.loads(raw)
+
+    try:
+        payload = _load(args.observations)
+        if isinstance(payload, list):
+            observations = payload
+        elif isinstance(payload, dict):
+            observations = payload.get("observations")
+        else:
+            observations = None
+        if not isinstance(observations, list):
+            raise EgressWatchError(
+                "observations input must be a JSON array or an object with an "
+                "\"observations\" array"
+            )
+        watch = EgressWatch(
+            **({"window_seconds": args.window_seconds} if args.window_seconds else {})
+        )
+        for item in observations:
+            if not isinstance(item, dict):
+                raise EgressWatchError("each observation must be a JSON object")
+            watch.observe_decision(
+                agent_id=item["agent_id"],
+                host=item["host"],
+                port=int(item["port"]),
+                path=str(item.get("path", "/")),
+                at=float(item["at"]),
+                allowed=bool(item["allowed"]),
+                body_len=int(item.get("body_len", 0)),
+                body_digest=str(item.get("body_digest", "")),
+                credential_digest=str(item.get("credential_digest", "")),
+                resolved=item.get("resolved", ()),
+            )
+        report = watch.check(0)
+    except (EgressWatchError, ValueError, OSError, KeyError, TypeError) as error:
+        print(f"configuration error: {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "report": report.as_dict(),
+                    "audit": egress_watch_event(report, seq=0, actor="cli"),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"verdict: {report.verdict.value}")
+        print(f"observed: {report.observed}  findings: {len(report.findings)}")
+        for finding in report.findings:
+            print(
+                f"  ! {finding.agent_id} {finding.code} severity={finding.severity}"
+            )
+            for key in sorted(finding.detail):
+                value = finding.detail[key]
+                print(f"      {key}: {value}")
+        if report.verdict.value == "clean":
+            print("note: 'clean' means nothing was observed, not that traffic is benign")
+        elif report.verdict.value == "no_pattern":
+            print("note: 'no_pattern' means no configured shape fired, not that traffic is benign")
+    return 5 if report.findings else 0
+
+
 def _run_security_exposure(args: argparse.Namespace) -> int:
     """Collapse matched CVEs into an evidence-based queue.
 
@@ -1684,6 +1788,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "security":
             if args.security_action == "exposure":
                 return _run_security_exposure(args)
+            if args.security_action == "egress-watch":
+                return _run_security_egress_watch(args)
             if args.security_action != "assess":
                 parser.parse_args(["security", "assess", "--help"])
                 return 0

@@ -229,7 +229,42 @@ free-form prose such as "looks fine" is refused, a `weaponised` claim requires
 still needs action) rather than used to suppress the finding. Nothing in the
 module inspects, runs, instruments, or attacks anything: it books host-reported
 facts and answers "should a human look at this now", and it carries no payload,
-exploit, or target list. Findings keep
+exploit, or target list.
+
+### Network red team: the attacks that only exist across requests
+
+`authorize_egress` decides one request and is deliberately stateless — the right
+shape for a decision, and structurally blind to attacks where every individual
+request is legal. `egress_watch.py` is the sequence half of that pair:
+
+```sh
+python3 -m cli security egress-watch --observations decisions.json --json
+```
+
+Five shapes, each previously uncovered: **DNS rebind** (an allowlisted name
+answering with a different address set), **credential reuse** (one credential
+presented to two destinations), **split exfiltration** (one payload assembled
+from several sub-threshold bodies), **slow drip** (the same bytes under a rate
+limit that only looks at one second), and **fan-out reconnaissance** (one agent,
+many destinations).
+
+It reports; it never decides, blocks, or opens a socket. A pattern is evidence
+for a human, and turning a fan-out heuristic into a hard deny is how a gateway
+starts refusing legitimate deploys. `clean` means the ledger was empty and
+`no_pattern` means no configured shape fired — neither means "benign", and the
+command says so.
+
+Bounded and redaction-safe: per-agent windows are rings (512 observations, a
+600-logical-second span); a window time regression refuses instead of
+reordering; observations carry `body_digest`/`credential_digest`, never a body or
+a credential; the audit event names codes and digests, never destinations.
+
+Every detector is paired with a benign control, because a network monitor that
+cries wolf on a deploy is worse than none: fan-out counts *destinations* (200
+requests to one host is a loop), split exfiltration excludes any body at or above
+the per-request threshold (that one request is what DLP already sees), slow drip
+requires bytes (polling is not exfiltration), and denied requests moved no bytes.
+Exit `0` when no pattern fired, `5` when one did, `64` on a configuration error. Findings keep
 rule identifiers, severities, spans, and masked values only; raw text,
 credentials, and URLs never cross the result boundary.
 

@@ -289,6 +289,116 @@ class ParserTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             build_parser().parse_args(["security", "exposure", "--help"])
 
+    def test_security_egress_watch_reports_a_rebind_and_exits_five(self):
+        observations = json.dumps(
+            {
+                "observations": [
+                    {
+                        "agent_id": "scout", "host": "api.example.com", "port": 443,
+                        "path": "/v1/items", "at": 0.0, "allowed": True,
+                        "resolved": ["93.184.216.34"],
+                    },
+                    {
+                        "agent_id": "scout", "host": "api.example.com", "port": 443,
+                        "path": "/v1/items", "at": 40.0, "allowed": True,
+                        "resolved": ["169.254.169.254"],
+                    },
+                ]
+            }
+        )
+        code, out, err = run_cli(
+            "security", "egress-watch", "--observations", "-", stdin_text=observations
+        )
+        self.assertEqual((code, err), (5, ""))
+        self.assertIn("verdict: suspected", out)
+        self.assertIn("egress-watch.dns_rebind", out)
+        self.assertIn("169.254.169.254", out)  # the operator needs to see where it went
+
+    def test_security_egress_watch_clean_means_empty_not_benign(self):
+        code, out, err = run_cli(
+            "security", "egress-watch", "--observations", "-",
+            stdin_text='{"observations": []}',
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("verdict: clean", out)
+        self.assertIn("not that traffic is benign", out)
+
+    def test_security_egress_watch_benign_traffic_is_no_pattern(self):
+        """A deploy touching one host repeatedly must not be flagged."""
+
+        observations = json.dumps(
+            {
+                "observations": [
+                    {
+                        "agent_id": "w", "host": "api.example.com", "port": 443,
+                        "path": f"/v1/{at}", "at": float(at), "allowed": True,
+                        "resolved": ["93.184.216.34"],
+                    }
+                    for at in range(20)
+                ]
+            }
+        )
+        code, out, _ = run_cli(
+            "security", "egress-watch", "--observations", "-", stdin_text=observations
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("verdict: no_pattern", out)
+
+    def test_security_egress_watch_refuses_a_plaintext_body_digest(self):
+        observations = json.dumps(
+            {
+                "observations": [
+                    {
+                        "agent_id": "a", "host": "h.example.com", "port": 443,
+                        "path": "/", "at": 0.0, "allowed": True,
+                        "body_len": 10, "body_digest": "the actual secret body",
+                    }
+                ]
+            }
+        )
+        code, _, err = run_cli(
+            "security", "egress-watch", "--observations", "-", stdin_text=observations
+        )
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("body_digest must be a sha256: pin or empty", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_security_egress_watch_rejects_malformed_input_without_traceback(self):
+        code, _, err = run_cli(
+            "security", "egress-watch", "--observations", "-", stdin_text='{"nope": 1}'
+        )
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("observations", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_security_egress_watch_json_carries_codes_and_digests(self):
+        observations = json.dumps(
+            {
+                "observations": [
+                    {"agent_id": "a", "host": "x.example.com", "port": 443, "path": "/",
+                     "at": 0.0, "allowed": True, "resolved": ["93.184.216.34"]},
+                    {"agent_id": "a", "host": "x.example.com", "port": 443, "path": "/",
+                     "at": 5.0, "allowed": True, "resolved": ["10.0.0.7"]},
+                ]
+            }
+        )
+        code, out, _ = run_cli(
+            "security", "egress-watch", "--observations", "-", "--json",
+            stdin_text=observations,
+        )
+        self.assertEqual(code, 5)
+        payload = json.loads(out)
+        self.assertEqual(payload["audit"]["event"], "egress-watch.checked")
+        self.assertEqual(payload["audit"]["verdict"], "suspected")
+        self.assertIn("egress-watch.dns_rebind", payload["audit"]["codes"])
+        # The audit line names codes, not the addresses in the detail.
+        self.assertNotIn("10.0.0.7", json.dumps(payload["audit"]))
+        self.assertTrue(payload["report"]["digest"].startswith("sha256:"))
+
+    def test_security_egress_watch_help_lists_the_contract(self):
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(["security", "egress-watch", "--help"])
+
     def test_an_unknown_flag_is_argparse_business(self):
         with self.assertRaises(SystemExit) as caught:
             build_parser().parse_args(["run", "--nope"])

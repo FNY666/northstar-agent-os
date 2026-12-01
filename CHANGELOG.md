@@ -1,3 +1,67 @@
+## Unreleased — network red team: the attacks that only exist across requests
+
+`egress_enforcer.authorize_egress` decides one request at a time and is
+deliberately pure — no state, no clock read, no socket. That is the right shape
+for a decision, and it is structurally blind to a class of network attack where
+**every individual request is legal** and the attack lives in the sequence. Five
+shapes, none previously covered by anything in the runtime:
+
+| shape | why one request cannot see it | code |
+| --- | --- | --- |
+| DNS rebind | an allowlisted name answers with one permitted address, later another | `egress-watch.dns_rebind` |
+| credential reuse | one credential presented to two or more destinations | `egress-watch.credential_reuse` |
+| split exfiltration | one payload assembled from several sub-threshold bodies | `egress-watch.split_exfiltration` |
+| slow drip | the same bytes metered under a per-second rate limit | `egress-watch.slow_drip` |
+| fan-out reconnaissance | one agent touching many destinations in a short window | `egress-watch.fan_out` |
+
+`egress_watch.py` (new, `egress-watch.v1` / `northstar.egress-watch.v1`) is the
+sequence half of that pair. It consumes decisions that already happened and
+reports patterns; it never decides, never blocks, and never opens a socket. That
+separation is deliberate — a pattern is evidence for a human, and turning a
+fan-out heuristic into a hard deny is how an egress gateway starts refusing
+legitimate deploys at 3am.
+
+The rule matches the rest of the runtime: a pattern is **monotone**. Observations
+only accumulate, and the absence of an observation is never read as safety.
+A monitor that has seen nothing reports `clean`; `clean` means the ledger was
+empty, and `no_pattern` means no configured shape fired over what was observed.
+Neither means "this traffic is benign", and the CLI says so on stderr-facing
+output rather than leaving the reader to infer it.
+
+Bounded and redaction-safe by construction: per-agent windows are rings
+(512 observations, a 600-logical-second span, oldest dropped first) so a hostile
+agent cannot grow the ledger without limit; a window time regression refuses
+rather than silently reordering, because a reordering clock is how a rate limit
+becomes bypassable; observations carry `body_digest`/`credential_digest`, never a
+body or a credential; and the audit event names codes, counts, and digests,
+never resolved addresses or destinations — `detail` is for a human reviewer.
+
+`cli.py` gains `northstar security egress-watch --observations F [--window-seconds N] [--json]`.
+Input is the sidecar's own view of decisions that already happened, never a
+target. Exit `0` when no pattern fired, `5` when at least one did, `64` on a
+configuration error.
+
+Every detector is paired with a benign control in both the tests and the bench,
+because a network monitor that cries wolf on a deploy is worse than none —
+fan-out counts *destinations*, not requests (200 calls to one host is a loop);
+split exfiltration excludes any single body at or above the per-request threshold
+(that one request is what DLP already sees) and groups per destination; slow drip
+requires bytes (polling an endpoint is not exfiltration); denied requests moved
+no bytes and are not counted as exfiltration or fan-out.
+
+That last exclusion came from the bench rather than from review: the first
+version of the split detector summed bytes without excluding oversized bodies,
+so the benign control (one legitimate 1 MB upload beside a few small ones)
+crossed the threshold and was reported as a split. The control caught a real
+false-positive in the detector; the fix and a regression test are in this batch.
+
+Verification: `tests/test_egress_watch.py` adds 35 tests (five detectors each
+against a benign control, window/verdict/discipline rules, the false-positive
+regression, and the audit-event redaction); `tests/test_cli.py` adds 7
+end-to-end cases including `clean`-is-not-benign and a rebind exiting 5. The
+governance bench gains `metrics.egress_watch` (**173/173**, was 172/172).
+`BENCH_VERSION` is unchanged — a case was added to the existing `metrics` track.
+
 ## Unreleased — a matched CVE is not a reachable exploit (exploitability ledger)
 
 `vuln_scanner.py` matches an inventory against CVE version ranges and its own
