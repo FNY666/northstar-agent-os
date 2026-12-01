@@ -61,7 +61,7 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
 
             alternates = source / ".git" / "objects" / "info" / "alternates"
             alternates.write_text(
-                f"{external / '.git' / 'objects'}\\n",
+                f"{external / '.git' / 'objects'}\n",
                 encoding="utf-8",
             )
             external_head = git(external, "rev-parse", "HEAD")
