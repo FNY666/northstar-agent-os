@@ -41,20 +41,51 @@ def collect(out: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
     # The conditions of the first receipt describe the whole run: every
     # instance in a batch is solved with the same model and the same
     # settings.  They are checked rather than assumed.
+    # A batch may hold instances solved by different models -- that happens
+    # when one model could not solve some of them.  That is a fact about the
+    # run, not a gap: it is recorded per instance instead of rejecting the
+    # receipt.
     conditions = None
+    per_instance_model: dict[str, str] = {}
     for path in sorted(out.glob("solve-*.json")):
         if path.name.endswith("-patches.json"):
             continue
         data = _load(path)
         found = data.get("conditions", {})
+        instance_id = path.stem[len("solve-"):]
+        model = found.get("model")
+        if model:
+            per_instance_model[instance_id] = model
         if conditions is None:
             conditions = found
             continue
         shared = set(conditions) & set(found)
-        if any(conditions[key] != found[key] for key in shared):
-            gaps[path.stem[len("solve-"):]] = "conditions differ from the rest of the batch"
+        # The model is allowed to differ per instance; everything else has
+        # to agree, or the receipt does not describe one run.  The sample's
+        # task count is left out too: each per-instance receipt counts its
+        # own one instance, and the merged receipt recounts them.
+        differing = {k for k in shared
+                     if conditions[k] != found[k] and k != "model"}
+        if "sample" in differing:
+            sample_a = conditions.get("sample") or {}
+            sample_b = found.get("sample") or {}
+            rest_a = {k: v for k, v in sample_a.items() if k != "task_count"}
+            rest_b = {k: v for k, v in sample_b.items() if k != "task_count"}
+            if rest_a == rest_b:
+                differing.discard("sample")
+        if differing:
+            gaps[instance_id] = "conditions differ from the rest of the batch"
     if conditions is None:
         conditions = {}
+    if len(set(per_instance_model.values())) > 1:
+        conditions = dict(conditions)
+        conditions["model_per_instance"] = per_instance_model
+        counts: dict[str, int] = {}
+        for m in per_instance_model.values():
+            counts[m] = counts.get(m, 0) + 1
+        conditions["model"] = "; ".join(
+            f"{m} ({n} tasks)" for m, n in sorted(counts.items()))
+        conditions["mixed_models"] = True
     if solve:
         solve["conditions"] = conditions
         solve["real_model_evaluated"] = all(

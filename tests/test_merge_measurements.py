@@ -101,6 +101,33 @@ class MergeMeasurementTests(unittest.TestCase):
         out = _run(earlier, later)
         self.assertNotIn("mixed", out["conditions"]["model"])
 
+    def test_the_record_says_which_environment_each_verdict_came_from(self):
+        later = json.loads(json.dumps(LATER))
+        later["tasks"][0]["image"] = "swebench_sweb.eval.x86_64.x-1-latest-hotfix:latest"
+        out = _run(EARLIER, later)
+        per = out["conditions"]["environment_per_instance"]
+        # The instance that had to run in a repaired image must name it.
+        self.assertEqual(per["b"], "swebench_sweb.eval.x86_64.x-1-latest-hotfix:latest")
+        # The others ran in the published upstream image.
+        self.assertEqual(per["a"], "published upstream image")
+        self.assertEqual(per["c"], "published upstream image")
+
+    def test_a_mixed_environment_is_stated_in_the_record(self):
+        later = json.loads(json.dumps(LATER))
+        later["tasks"][0]["image"] = "swebench_sweb.eval.x86_64.x-1-latest-hotfix:latest"
+        out = _run(EARLIER, later)
+        conditions = out["conditions"]
+        self.assertIn("repaired derived image", conditions["environment"])
+        self.assertIn("published upstream image", conditions["environment"])
+        # A verdict from a repaired image is not the same thing as one from
+        # the published image; the record has to warn about that.
+        self.assertIn("environment_note", conditions)
+
+    def test_one_environment_is_not_reported_as_mixed(self):
+        out = _run(EARLIER, LATER)
+        self.assertNotIn("mixed", out["conditions"].get("environment", ""))
+        self.assertNotIn("environment_note", out["conditions"])
+
 
 if __name__ == "__main__":
     unittest.main()

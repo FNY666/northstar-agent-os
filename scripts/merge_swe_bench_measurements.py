@@ -45,6 +45,26 @@ def main() -> int:
     conditions = dict(earlier.get("conditions", {}))
     earlier_model = conditions.get("model")
     later_model = later.get("conditions", {}).get("model")
+    if not later_model:
+        # The evaluation half may not name a model; the per-instance tasks
+        # still do.
+        named = {t.get("model") for t in later.get("tasks", []) if t.get("model")}
+        if len(named) == 1:
+            later_model = named.pop()
+        elif named:
+            later_model = "; ".join(sorted(named))
+    # Which environment each instance was judged in.  The earlier half ran in
+    # the published upstream images; a later half may have needed a repaired
+    # image to run at all.  That difference changes what a verdict means, so
+    # it has to be visible in the record rather than in a side note.
+    env_per_instance: dict[str, str] = {}
+    for t in earlier.get("tasks", []):
+        env_per_instance[t["instance_id"]] = t.get("image") or earlier.get("conditions", {}).get(
+            "environment", "published upstream image")
+    for t in later.get("tasks", []):
+        img = t.get("image")
+        if img:
+            env_per_instance[t["instance_id"]] = img
     if later_model and later_model != earlier_model:
         # The later record may itself be a mixed run; keep its per-instance
         # breakdown rather than flattening it into one name.
@@ -66,6 +86,35 @@ def main() -> int:
             "model_per_instance with another name were scored by that other "
             "model, in a later run that was needed because the earlier "
             "environment could not run them at all.")
+    # Record the environment each verdict came from.  When the halves were
+    # judged in different environments the record has to say so: a verdict
+    # from a repaired image is not directly comparable with one from the
+    # published upstream image.
+    distinct_envs = sorted(set(env_per_instance.values()))
+    conditions["environment_per_instance"] = dict(env_per_instance)
+    if len(distinct_envs) > 1:
+        # Name the environments by kind, not by image tag: a list of five
+        # near-identical tags says less than "five instances ran in a
+        # repaired image".
+        kinds: dict[str, list[str]] = {}
+        for img in distinct_envs:
+            kind = ("repaired derived image"
+                    if "hotfix" in img or "-latest-" in img
+                    else "published upstream image")
+            kinds.setdefault(kind, []).append(img)
+        conditions["environment"] = "; ".join(
+            f"{kind} ({sum(1 for v in env_per_instance.values() if v in imgs)} tasks)"
+            for kind, imgs in sorted(kinds.items()))
+        conditions["environment_note"] = (
+            "The instances were judged in more than one environment.  The "
+            "ones with a repaired image were judged in a derived image whose "
+            "environment could run them at all; the published upstream image "
+            "crashed on them.  environment_per_instance says which image each "
+            "verdict came from, so the two groups are not read as one "
+            "homogeneous run.")
+    else:
+        conditions["environment"] = distinct_envs[0] if distinct_envs else None
+
     if later.get("conditions", {}).get("sample"):
         sample = dict(conditions.get("sample", {}))
         sample["sample_sha256"] = later["conditions"]["sample"]["sample_sha256"]

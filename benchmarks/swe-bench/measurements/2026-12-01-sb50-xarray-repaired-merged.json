@@ -81,7 +81,61 @@
    "sympy__sympy-12419": "gpt-6-astra",
    "sympy__sympy-12481": "gpt-6-astra"
   },
-  "note": "This record is not the score of one model. Most instances were scored by the model named first; the instances listed in model_per_instance with another name were scored by that other model, in a later run that was needed because the earlier environment could not run them at all."
+  "note": "This record is not the score of one model. Most instances were scored by the model named first; the instances listed in model_per_instance with another name were scored by that other model, in a later run that was needed because the earlier environment could not run them at all.",
+  "environment_per_instance": {
+   "astropy__astropy-12907": "published upstream image",
+   "astropy__astropy-13033": "published upstream image",
+   "astropy__astropy-13236": "published upstream image",
+   "astropy__astropy-13398": "published upstream image",
+   "astropy__astropy-13453": "published upstream image",
+   "django__django-10097": "published upstream image",
+   "django__django-10554": "published upstream image",
+   "django__django-10880": "published upstream image",
+   "django__django-10914": "published upstream image",
+   "django__django-10973": "published upstream image",
+   "matplotlib__matplotlib-13989": "published upstream image",
+   "matplotlib__matplotlib-14623": "published upstream image",
+   "matplotlib__matplotlib-20488": "published upstream image",
+   "matplotlib__matplotlib-20676": "published upstream image",
+   "matplotlib__matplotlib-20826": "published upstream image",
+   "mwaskom__seaborn-3069": "published upstream image",
+   "mwaskom__seaborn-3187": "published upstream image",
+   "pallets__flask-5014": "published upstream image",
+   "psf__requests-1142": "published upstream image",
+   "psf__requests-1724": "published upstream image",
+   "psf__requests-1766": "published upstream image",
+   "psf__requests-1921": "published upstream image",
+   "psf__requests-2317": "published upstream image",
+   "pydata__xarray-2905": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow:latest",
+   "pydata__xarray-3095": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3095-latest-pyarrow-hotfix-pyarrow:latest",
+   "pydata__xarray-3151": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3151-latest-pyarrow-hotfix-pyarrow:latest",
+   "pydata__xarray-3305": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3305-latest-pyarrow-hotfix-pyarrow:latest",
+   "pydata__xarray-3677": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3677-latest-pyarrow-hotfix-pyarrow:latest",
+   "pylint-dev__pylint-4551": "published upstream image",
+   "pylint-dev__pylint-4604": "published upstream image",
+   "pylint-dev__pylint-4661": "published upstream image",
+   "pylint-dev__pylint-4970": "published upstream image",
+   "pylint-dev__pylint-6386": "published upstream image",
+   "pytest-dev__pytest-10051": "published upstream image",
+   "pytest-dev__pytest-10081": "published upstream image",
+   "pytest-dev__pytest-10356": "published upstream image",
+   "pytest-dev__pytest-5262": "published upstream image",
+   "pytest-dev__pytest-5631": "published upstream image",
+   "scikit-learn__scikit-learn-10297": "published upstream image",
+   "scikit-learn__scikit-learn-10844": "published upstream image",
+   "scikit-learn__scikit-learn-10908": "published upstream image",
+   "scikit-learn__scikit-learn-11310": "published upstream image",
+   "sphinx-doc__sphinx-10323": "published upstream image",
+   "sphinx-doc__sphinx-10435": "published upstream image",
+   "sphinx-doc__sphinx-10449": "published upstream image",
+   "sphinx-doc__sphinx-10466": "published upstream image",
+   "sympy__sympy-11618": "published upstream image",
+   "sympy__sympy-12096": "published upstream image",
+   "sympy__sympy-12419": "published upstream image",
+   "sympy__sympy-12481": "published upstream image"
+  },
+  "environment": "published upstream image (45 tasks); repaired derived image (5 tasks)",
+  "environment_note": "The instances were judged in more than one environment.  The ones with a repaired image were judged in a derived image whose environment could run them at all; the published upstream image crashed on them.  environment_per_instance says which image each verdict came from, so the two groups are not read as one homogeneous run."
  },
  "measurement": "swe_bench_verified_50",
  "real_model_evaluated": true,
@@ -299,7 +353,12 @@
    "patch_sha256": "24ac70cedd3ea2fb5e863adf6694926fb930ab5a901bf2d61b327b9f7bfc40fd",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": null
+   "model": "agnes-3.0-flash",
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-2905:latest"
+   }
   },
   {
    "instance_id": "pydata__xarray-3095",
@@ -308,7 +367,12 @@
    "patch_sha256": "5ba6b67d972159651bd7823232b7e10dcd1f7773384f322b8d6187b8e090296b",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": null
+   "model": "gpt-5.6-luna",
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3095-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3095-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3095:latest"
+   }
   },
   {
    "instance_id": "pydata__xarray-3151",
@@ -317,7 +381,12 @@
    "patch_sha256": "21293252c4722a491295c5103e44820c1a76136121c5ef229933d57e2d11a6de",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": null
+   "model": "gpt-5.6-luna",
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3151-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3151-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3151:latest"
+   }
   },
   {
    "instance_id": "pydata__xarray-3305",
@@ -326,7 +395,12 @@
    "patch_sha256": "1ffebf49a95ebab8ab16f1b8174bbf36954392fa19f90acdfc415978d374dc0e",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": null
+   "model": "gpt-5.6-luna",
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3305-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3305-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3305:latest"
+   }
   },
   {
    "instance_id": "pydata__xarray-3677",
@@ -335,7 +409,12 @@
    "patch_sha256": "6479bcf0366bd27ff02047f77ad0f767cf462f1d7fcb6a7dc0bf0c55454ed947",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": null
+   "model": "gpt-5.6-luna",
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3677-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3677-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3677:latest"
+   }
   },
   {
    "instance_id": "pylint-dev__pylint-4551",

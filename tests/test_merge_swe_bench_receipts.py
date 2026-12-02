@@ -7,6 +7,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# The script imports a sibling module by its bare name, so the scripts
+# directory has to be importable.
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
 
 def _module():
     path = ROOT / "scripts" / "merge_swe_bench_receipts.py"
@@ -115,6 +121,29 @@ class MergeReceiptsTests(unittest.TestCase):
             "--eval-output", str(out / "eval.json"),
         ])
         self.assertEqual(code, 2)
+
+    def test_a_batch_solved_by_two_models_is_not_thrown_away(self):
+        """One model may fail on instances another one can solve.
+
+        That is a fact about the run, not a gap: the instances still have
+        their verdicts and the receipt has to name both models.
+        """
+        out = self._batch(2)
+        for index, model in enumerate(["model-a", "model-b"]):
+            path = out / f"solve-repo__repo-{index}.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["conditions"] = {"model": model}
+            path.write_text(json.dumps(data), encoding="utf-8")
+        solve, _, gaps = self.module.collect(out)
+        self.assertEqual(gaps, {})
+        self.assertEqual(len(solve["tasks"]), 2)
+        conditions = solve["conditions"]
+        self.assertTrue(conditions.get("mixed_models"))
+        self.assertIn("model-a", conditions["model"])
+        self.assertIn("model-b", conditions["model"])
+        per = conditions["model_per_instance"]
+        self.assertEqual(per["repo__repo-0"], "model-a")
+        self.assertEqual(per["repo__repo-1"], "model-b")
 
 
 if __name__ == "__main__":
