@@ -202,8 +202,15 @@ def evaluate(
     timeout: int,
     only: list[str] | None = None,
     baseline_entries: dict[str, dict[str, Any]] | None = None,
+    image_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate every task that has a patch and return a receipt."""
+    """Evaluate every task that has a patch and return a receipt.
+
+    ``image_overrides`` names, per instance, an environment image other than
+    the published one.  An instance whose published image cannot run its own
+    tests (a C extension that segfaults under emulation, say) needs an image
+    that can, and the receipt has to say which image produced the verdict.
+    """
     from swebench.harness.grading import get_resolution_status
     from swebench.harness.constants import FAIL_TO_PASS, PASS_TO_PASS
     from swebench.harness.run_evaluation import run_instance
@@ -218,8 +225,12 @@ def evaluate(
         tasks = [t for t in tasks if t["instance_id"] in wanted]
 
     baseline = baseline_entries or {}
+    overrides = image_overrides or {}
     rows: list[dict[str, Any]] = []
     dataset = {t["instance_id"]: _upstream_instance(t) for t in tasks}
+    for instance_id, image in overrides.items():
+        if instance_id in dataset:
+            dataset[instance_id]["image"] = image
     for task in tasks:
         instance_id = task["instance_id"]
         patch = patches.get(instance_id, "")
@@ -230,7 +241,16 @@ def evaluate(
             "patch_sha256": _sha256(patch),
             "outcome": ERROR,
             "resolved": False,
+            # The image the verdict came from.  When it is not the published
+            # one, the reader has to be able to see that.
+            "image": dataset[instance_id]["image"],
         }
+        published = task.get("image") or task.get("environment_image")
+        if published and dataset[instance_id]["image"] != published:
+            row["environment_repair"] = {
+                "repaired_image": dataset[instance_id]["image"],
+                "published_image": published,
+            }
         if not patch:
             row["outcome"] = "no_patch_delivered"
             rows.append(row)
@@ -400,6 +420,12 @@ def main(argv: list[str] | None = None) -> int:
         help="baseline report file: pass-to-pass tests that failed before "
              "any patch was applied are left out of the verdict",
     )
+    parser.add_argument(
+        "--image-override",
+        help="JSON file: instance_id -> environment image. Use it when the "
+             "published image cannot run the instance's own tests; the "
+             "receipt records which image produced each verdict.",
+    )
     args = parser.parse_args(argv)
 
     if not _upstream_available():
@@ -420,10 +446,16 @@ def main(argv: list[str] | None = None) -> int:
     baseline_entries = {}
     if args.baseline:
         baseline_entries = load_baseline(args.baseline)
+    image_overrides = {}
+    if args.image_override:
+        image_overrides = json.loads(
+            Path(args.image_override).read_text(encoding="utf-8")
+        )
     receipt = evaluate(
         sample, patches,
         run_id=args.run_id, timeout=args.timeout, only=args.task,
         baseline_entries=baseline_entries,
+        image_overrides=image_overrides,
     )
     receipt["conditions"] = {
         "sample": Path(args.sample).name,
@@ -431,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         "docker_platform": _docker_platform(),
         "harness": "upstream swebench 5.0.2",
         "baseline": Path(args.baseline).name if args.baseline else None,
+        "image_overrides": len(image_overrides),
     }
     Path(args.output).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     if args.json:
