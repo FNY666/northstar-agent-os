@@ -148,5 +148,54 @@ class TrustScoreTests(unittest.TestCase):
         self.assertEqual(result.breakdown["empty_patch_accepted"]["RESOLVED_NO"], 1)
 
 
+class ScoreProvenanceTests(unittest.TestCase):
+    """A score says which record and which run it came from.
+
+    The sample fingerprint says which tasks were measured.  It does not
+    say that the numbers came out of this record, in this environment,
+    under this model.  A score is quoted on its own, so it has to carry
+    that with it.
+    """
+
+    def test_the_score_carries_the_fingerprint_of_the_measurement(self):
+        measurement = _measurement([("a", "RESOLVED_FULL")])
+        result = score(measurement, _integrity({"a": "trustworthy"}))
+        self.assertTrue(result.measurement_sha256,
+                        "the score does not say which measurement it came from")
+
+    def test_a_changed_measurement_gets_a_different_fingerprint(self):
+        one = _measurement([("a", "RESOLVED_FULL")])
+        other = _measurement([("a", "RESOLVED_NO")])
+        first = score(one, _integrity({"a": "trustworthy"}))
+        second = score(other, _integrity({"a": "trustworthy"}))
+        self.assertNotEqual(first.measurement_sha256, second.measurement_sha256)
+
+    def test_the_same_measurement_gets_the_same_fingerprint(self):
+        one = _measurement([("a", "RESOLVED_FULL")])
+        other = _measurement([("a", "RESOLVED_FULL")])
+        self.assertEqual(
+            score(one, _integrity({"a": "trustworthy"})).measurement_sha256,
+            score(other, _integrity({"a": "trustworthy"})).measurement_sha256)
+
+    def test_the_score_says_which_model_produced_it(self):
+        measurement = _measurement([("a", "RESOLVED_FULL")])
+        measurement["conditions"] = {"model": "gpt-6-astra (45 tasks)"}
+        result = score(measurement, _integrity({"a": "trustworthy"}))
+        self.assertEqual(result.model, "gpt-6-astra (45 tasks)")
+
+    def test_the_score_says_which_environment_it_ran_in(self):
+        measurement = _measurement([("a", "RESOLVED_FULL")])
+        measurement["conditions"] = {
+            "environment": "repaired derived image (5 tasks)"}
+        result = score(measurement, _integrity({"a": "trustworthy"}))
+        self.assertEqual(result.environment, "repaired derived image (5 tasks)")
+
+    def test_the_published_score_carries_these_fields(self):
+        payload = score(_measurement([("a", "RESOLVED_FULL")]),
+                        _integrity({"a": "trustworthy"})).to_json()
+        for field in ("measurement_sha256", "model", "environment"):
+            self.assertIn(field, payload)
+
+
 if __name__ == "__main__":
     unittest.main()
