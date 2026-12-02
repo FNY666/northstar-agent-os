@@ -12,7 +12,8 @@
     ],
     "run_id": "integrity-50",
     "host_platform": "aarch64",
-    "harness_version": "5.0.2"
+    "harness_version": "5.0.2",
+    "environment": "repaired derived image (5 tasks); published upstream image (45 tasks)"
   },
   "summary": {
     "instances": 50,

@@ -3,7 +3,9 @@
   "sample": "/root/ns/tree/benchmarks/swe-bench/verified-50.json",
   "sample_sha256": "ae0513fc5949b619d70978de347b64dc57185d90c969b93f8755a14cc80bfaed",
   "run_at": "2026-11-27T11:02:37+00:00",
-  "conditions": {},
+  "conditions": {
+    "environment": "published upstream image"
+  },
   "summary": {
     "instances": 3,
     "trustworthy": 1,

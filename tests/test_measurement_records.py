@@ -13,6 +13,7 @@ misread.
 from __future__ import annotations
 
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -97,6 +98,56 @@ class MeasurementRecordTests(unittest.TestCase):
             self.assertRegex(model_field, r"\(\d+ tasks\)",
                              f"{path.name} does not say how many tasks each "
                              "model produced")
+
+
+class IntegrityRecordTests(unittest.TestCase):
+    """An integrity record says which environment each probe ran in.
+
+    The measurement record says it too.  Both have to: the measurement
+    record is what gets quoted, and the integrity record is where the
+    evidence for the trust verdicts lives.  A trust score that does not
+    say where its verdicts came from cannot be traced back.
+    """
+
+    def test_every_integrity_record_says_which_environment_it_used(self):
+        missing = []
+        for path in _records(INTEGRITY):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if "instances" not in data:
+                continue
+            if not data.get("conditions", {}).get("environment"):
+                missing.append(path.name)
+        self.assertEqual(missing, [],
+                         "integrity records without an environment in "
+                         "conditions: " + ", ".join(missing))
+
+    def test_the_repaired_count_matches_what_the_record_says(self):
+        """The number of repaired instances has to match the environment field.
+
+        The environment field says how many tasks ran in a repaired image.
+        The instances say which ones those were.  If the two disagree, a
+        reader cannot tell which verdicts came from the derived image.
+        """
+        for path in _records(INTEGRITY):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            instances = data.get("instances")
+            if not instances:
+                continue
+            environment = data.get("conditions", {}).get("environment", "")
+            match = re.search(r"repaired derived image \((\d+) tasks?\)", environment)
+            if not match:
+                continue
+            claimed = int(match.group(1))
+            repaired = [i for i in instances if i.get("environment_repair")]
+            self.assertEqual(
+                len(repaired), claimed,
+                f"{path.name} claims {claimed} repaired tasks but "
+                f"{len(repaired)} instances carry a repair")
+            for instance in repaired:
+                repair = instance["environment_repair"]
+                self.assertTrue(repair.get("repaired_image"),
+                                f"{path.name}: {instance['instance_id']} "
+                                "has a repair without a repaired image")
 
 
 if __name__ == "__main__":
