@@ -12,7 +12,8 @@
     ],
     "run_id": "fix1",
     "host_platform": "aarch64",
-    "harness_version": "5.0.2"
+    "harness_version": "5.0.2",
+    "environment": "repaired derived image (1 tasks)"
   },
   "summary": {
     "instances": 1,
@@ -31,7 +32,17 @@
       "detail": "the reference patch passes and the empty patch does not",
       "fail_to_pass_passing_when_empty": [],
       "gold_failures_also_passing_when_empty": [],
-      "failures_under_both": []
+      "failures_under_both": [],
+      "environment_repair": {
+        "instance_id": "pydata__xarray-2905",
+        "image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-2905:latest",
+        "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow",
+        "removed": [
+          "pyarrow"
+        ],
+        "reason": "the interpreter crashed while importing pyarrow",
+        "applied": true
+      }
     }
   ]
 }
