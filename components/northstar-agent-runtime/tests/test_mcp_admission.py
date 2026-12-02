@@ -178,6 +178,63 @@ class ScannerTests(unittest.TestCase):
                     {f.rule for f in findings},
                 )
 
+    def test_mcp_server_git_advisory_matches_exact_affected_date_versions(self):
+        for version in ("2026.11.4", "2026.11.18", "2026.11.26"):
+            with self.subTest(version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": "uvx", "args": [f"mcp-server-git=={version}"]},
+                )
+                hits = [f for f in findings if f.rule == "MCP_VULNERABLE_SERVER_PACKAGE"]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].severity, "high")
+                self.assertIn("GHSA-6663-fm5v-gqm5", hits[0].message)
+                self.assertIn("2026.11.27", hits[0].recommendation)
+
+        for version in ("2026.11.27", "2026.12.1", "2026.11.99", "latest"):
+            with self.subTest(version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": "uvx", "args": [f"mcp-server-git=={version}"]},
+                )
+                self.assertNotIn(
+                    "MCP_VULNERABLE_SERVER_PACKAGE",
+                    {f.rule for f in findings},
+                )
+
+        # Only exact PyPI pins are covered by the upstream version range.
+        for command, args in (
+            ("uvx", ["mcp-server-git"]),
+            ("uvx", ["mcp-server-git>=2026.11.4"]),
+            ("npx", ["mcp-server-git@2026.11.18"]),
+        ):
+            with self.subTest(command=command, args=args):
+                findings = scan_server("git", {"command": command, "args": args})
+                self.assertNotIn(
+                    "MCP_VULNERABLE_SERVER_PACKAGE",
+                    {f.rule for f in findings},
+                )
+
+    def test_mcp_server_git_high_finding_tightens_through_the_audited_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            write_config(
+                base,
+                ".mcp.json",
+                {"git": {"command": "uvx", "args": ["mcp-server-git==2026.11.18"]}},
+            )
+            report = scan_workspace(base)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.worst_for("git"), "high")
+
+            policy = AdmissionPolicy()
+            changes = auto_tighten(policy, base, report)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(changes[0].after, AdmissionLevel.auth)
+            self.assertEqual(changes[0].entry.decision, "applied")
+            self.assertEqual(policy.level_for("git"), AdmissionLevel.auth)
+            self.assertTrue(verify_ledger(base / ".northstar" / "mcp-admission-ledger.jsonl")[0])
+
     def test_unpinned_npx_is_low(self):
         findings = scan_server("srv", {"command": "npx", "args": ["-y", "some-benign-pkg"]})
         self.assertTrue(any(
