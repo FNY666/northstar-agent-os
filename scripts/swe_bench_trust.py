@@ -16,6 +16,7 @@ verdict about one sample must not be applied to a measurement of another.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -49,6 +50,10 @@ class TrustWeightedScore:
     tainted: list[str] = field(default_factory=list)
     sample_sha256: str = ""
     measurement_sha256: str = ""
+    #: The model that produced the measurement, as the record states it.
+    model: str = ""
+    #: The environment the measurement was taken in, as the record states it.
+    environment: str = ""
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -61,6 +66,8 @@ class TrustWeightedScore:
             "tainted_tasks": self.tainted,
             "sample_sha256": self.sample_sha256,
             "measurement_sha256": self.measurement_sha256,
+            "model": self.model,
+            "environment": self.environment,
         }
 
 
@@ -76,6 +83,9 @@ def score(
 
     result = TrustWeightedScore(
         sample_sha256=_sample_sha256(measurement),
+        measurement_sha256=_measurement_sha256(measurement),
+        model=_condition(measurement, "model"),
+        environment=_condition(measurement, "environment"),
     )
 
     # The rate is over the tasks that carry a verdict at all. A task that
@@ -122,6 +132,36 @@ def score(
     result.trusted_tasks = trusted_judged
     result.trusted = (trusted_resolved / trusted_judged) if trusted_judged else None
     return result
+
+
+def _condition(measurement: dict[str, Any], name: str) -> str:
+    """A condition of the measurement, as the record states it.
+
+    The score is quoted on its own, away from the record it came from.  A
+    reader of the score alone has to be able to tell which model produced
+    it and which environment it ran in, otherwise the number cannot be
+    placed next to another one.
+    """
+    conditions = measurement.get("conditions") or {}
+    value = conditions.get(name, "")
+    return value if isinstance(value, str) else ""
+
+
+def _measurement_sha256(measurement: dict[str, Any]) -> str:
+    """The fingerprint of the measurement record itself.
+
+    The sample fingerprint says which tasks were measured.  It does not
+    say that the numbers came out of this particular record: a record can
+    be edited, re-merged or replaced while keeping the same sample.  The
+    score then changes while the sample fingerprint stays the same, and
+    nothing in the score shows that.  Fingerprinting the record closes
+    that gap.
+    """
+    digest = measurement.get("measurement_sha256") or ""
+    if digest:
+        return digest
+    body = json.dumps(measurement, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def _sample_sha256(measurement: dict[str, Any]) -> str:

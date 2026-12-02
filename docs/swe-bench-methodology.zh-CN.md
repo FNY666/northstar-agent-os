@@ -1,6 +1,6 @@
 # SWE-bench 评测方法学：如何不把环境问题算成模型失败
 
-> 编制日期：2026-11-28（第 9 节追加）｜ 范围：`scripts/solve_swe_bench.py`、`scripts/run_swe_bench_eval.py`、`scripts/record_swe_bench_measurement.py`、`scripts/merge_swe_bench_receipts.py`、`scripts/run_swe_bench_batch.py`
+> 编制日期：2026-12-02（第 9 节追加 9.4.1）｜ 范围：`scripts/solve_swe_bench.py`、`scripts/run_swe_bench_eval.py`、`scripts/record_swe_bench_measurement.py`、`scripts/merge_swe_bench_receipts.py`、`scripts/run_swe_bench_batch.py`、`scripts/swe_bench_trust.py`
 > 目标：记录用真实模型跑 SWE-bench 时**判定层**踩过的坑，以及现在采用的规则与理由。
 > 说明：本文讲的是**怎么判定**，不是模型能力报告。实际测量记录在 `benchmarks/swe-bench/measurements/`。
 
@@ -18,6 +18,7 @@
 | 把「上次跑剩的」说成「已经做完了」 | 实例永远不再被求解 | 无凭据运行留下的收据被当成答案 | 启动时识别「模型未被评估」的陈旧收据，重新求解 |
 | 把「条件不同」说成「同一实验」 | 两批结果混在一份记录里 | 模型/温度/沙箱配置不同 | 合并时**逐字段比较**条件，不一致就报出来 |
 | 把「题目不可信」说成「模型得了分」 | 某题模型得了 `RESOLVED_FULL` | **空补丁也能通过**，题目区分不了修复与空操作 | 两个探针（参考补丁 / 空补丁）走同一 grader，**分数只在撑得住的题目上算** |
+| 把「混合作业」说成「同一实验」 | 一份记录里有些题在修复镜像、有些在上游镜像，有些题是另一个模型跑出来的 | 运行环境 / 模型逐题不同 | 记录里逐题标 `environment_per_instance` 与 `model_per_instance`，**分数带 `model` / `environment` 字段自证** |
 
 ---
 
@@ -287,36 +288,59 @@ transcript 缺失的运行，和免费运行，在数据上长得一模一样。
 
 所以判定必须基于**测试级信息**（`tests_status` 里的 failed/passed 列表），不能只看状态字符串。
 
-### 9.3 实测：50 题里只有 40 题的信号是干净的
+### 9.3 实测：50 题里只有 45 题的信号是干净的
 
 对冻结的 50 题样本跑完整检查（每题两次评测，共 100 次）：
 
 | 判定 | 数量 | 含义 |
 |---|---|---|
-| `trustworthy` | **40**（80%） | 参考补丁通过 + 空补丁不通过 |
+| `trustworthy` | **45**（90%） | 参考补丁通过 + 空补丁不通过 |
 | `empty_patch_accepted` | 5 | **空补丁也被接受** —— 题目区分不了修复与空操作 |
-| `inconclusive` | 5 | 运行崩溃（QEMU 段错误）—— **机器坏了，不是题目坏了** |
+
+> 初次检查（2026-11-27）时还有 5 个 `inconclusive`，全部是 xarray（numpy/pandas 的 C 扩展在 aarch64 仿真层段错误）。
+> 2026-11-30 修复环境后重跑，这 5 道全部判为 `trustworthy`，`inconclusive` 清零。
 
 两种缺陷**高度聚集**：
 
-- 5 个 `inconclusive` **全部是 xarray**（numpy/pandas 的 C 扩展在 aarch64 仿真层段错误）
 - 5 个 `empty_patch_accepted` **全部是 requests/django**（f2p 列表过宽）
 
 **聚集性是好消息**：它说明缺陷来自**仓库/环境**，不是随机的题目噪声——可以通过换样本或换机器来处理，而不是逐题修。
+
+> 环境修复本身有代价：那 5 道题是在**派生镜像**里判的（上游镜像跑不起来），所以这份样本**不是同质运行**。
+> 记录里用 `conditions.environment` 标出「45 题上游镜像 + 5 题修复镜像」，逐题归属见 `conditions.environment_per_instance`。
 
 ### 9.4 两个口径一起报
 
 `scripts/swe_bench_trust.py` 把测量记录与完整性判决按 `instance_id` 关联，报**两个数字**：
 
 ```
-overall_resolved_rate: 0.7561   (41 题有判决)
-trusted_resolved_rate: 0.7632   (38 道可信题)
+overall_resolved_rate: 0.7826   (46 题有判决)
+trusted_resolved_rate: 0.7907   (43 道可信题)
 tainted_tasks: ["django__django-10097", "psf__requests-1724", "psf__requests-1921"]
 ```
 
 **两个数字一起报是有意的**：它们的差距就是标题数字里样本撑不住的那部分。
 
 `tainted_tasks` **点名，不静默丢弃** —— 那 3 题模型确实得了分，但题目撑不住那个分。
+
+> 这份数字来自 `2026-12-01-sb50-xarray-repaired-merged.json`，是**混合模型**（gpt-6-astra 45 题 / gpt-5.6-luna 4 题 / agnes-3.0-flash 1 题）、
+> **混合环境**（45 题上游镜像 / 5 题修复镜像）的合并结果。
+> **要严格同口径对比（同一模型 + 同一环境跑满 50 题），必须重跑** —— 不能把这份数字当成单一实验读。
+
+### 9.4.1 分数必须能追溯到具体那份记录
+
+`sample_sha256` 只说明**测的是哪些题**，不说明**数字是从哪份记录算出来的**：记录可以被改、被重新合并、被替换，
+而样本指纹不变 —— 此时分数变了，样本指纹却看不出来。
+
+所以评分输出同时带三个溯源字段：
+
+| 字段 | 含义 |
+|---|---|
+| `sample_sha256` | 样本指纹（测的是哪些题） |
+| `measurement_sha256` | **测量记录本身的指纹**（数字是从哪份记录算出来的） |
+| `model` / `environment` | 这份数字是哪个模型、在哪个环境下的结果 |
+
+**分数脱离了记录被单独引用时，这几个字段是它唯一的自证。** 没有它们，一个 0.79 和另一个 0.79 无法区分。
 
 ### 9.5 口径：与测量记录逐字一致
 
@@ -361,3 +385,6 @@ SWE-bench Pro 把同样的双向探针做成了**发布门禁**（`GATE.md`：�
 - [ ] 「空补丁也能通过」的题目被**点名**，不静默丢弃
 - [ ] **运行崩溃的题目不算模型失败**（exit status 优先于文本匹配）
 - [ ] 判定规则改变时**从日志重判**，不重跑评测
+- [ ] **测量记录与完整性记录都写明环境**（`conditions.environment` + 逐题归属），缺失就由检查器拦下
+- [ ] **分数带 `measurement_sha256` / `model` / `environment`** —— 脱离记录被引用时，数字要能自证来源
+- [ ] 混合模型 / 混合环境的记录**在文档里明说**，不能当成一次同质实验引用
