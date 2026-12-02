@@ -150,5 +150,34 @@ class IntegrityRecordTests(unittest.TestCase):
                                 "has a repair without a repaired image")
 
 
+class ScoreOutputTests(unittest.TestCase):
+    """A score that sits in the repository still points at its record.
+
+    A stored score is quoted long after the run that produced it.  The
+    fingerprint in it is what ties it back: without one, the score is a
+    number with no evidence attached to it.
+    """
+
+    def _scores(self):
+        for path in _records(MEASUREMENTS):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if "trusted_resolved_rate" in data:
+                yield path, data
+
+    def test_a_stored_score_says_which_measurement_it_came_from(self):
+        for path, data in self._scores():
+            self.assertTrue(
+                data.get("measurement_sha256"),
+                f"{path.name} is a score without the fingerprint of the "
+                "measurement it was computed from")
+
+    def test_a_stored_score_says_which_model_and_environment_it_was(self):
+        for path, data in self._scores():
+            self.assertTrue(data.get("model"),
+                            f"{path.name} does not say which model produced it")
+            self.assertTrue(data.get("environment"),
+                            f"{path.name} does not say which environment it ran in")
+
+
 if __name__ == "__main__":
     unittest.main()
