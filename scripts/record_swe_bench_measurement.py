@@ -45,6 +45,51 @@ def _load(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _add_environment(conditions: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    """Say which environment each verdict came from.
+
+    A record that omits this reads like one homogeneous run, and that
+    misreading is the expensive kind: nobody notices until the numbers are
+    quoted next to a run that really was homogeneous.  The environment is
+    taken from the evaluator, because the evaluator is the side that ran
+    the image; the solver never sees it.
+    """
+    repaired = [row for row in rows if row.get("environment_repair")]
+    per_instance = {
+        row["instance_id"]: row["image"]
+        for row in rows
+        if row.get("image")
+    }
+    if repaired:
+        if len(repaired) == len(rows):
+            conditions["environment"] = "repaired derived image ({} tasks)".format(
+                len(repaired))
+        else:
+            conditions["environment"] = (
+                "repaired derived image ({} tasks); published upstream image "
+                "({} tasks)".format(len(repaired), len(rows) - len(repaired))
+            )
+        conditions["environment_note"] = (
+            "These instances were judged in a repaired derived image. The "
+            "published upstream image could not run them, so a derived "
+            "image was needed to get a verdict at all. The two groups are "
+            "not one homogeneous run."
+        )
+    elif per_instance:
+        conditions["environment"] = "published upstream image"
+    else:
+        # The evaluator did not say which image it used.  Say so rather
+        # than leaving the dimension out and letting the reader assume.
+        conditions["environment"] = "unknown (the evaluator receipt names no image)"
+    if per_instance:
+        conditions["environment_per_instance"] = per_instance
+    if len(per_instance) != len(rows):
+        conditions["environment_note"] = conditions.get(
+            "environment_note",
+            "Not every instance names the image it was judged in.",
+        )
+
+
 def build_record(
     solve_receipt: dict[str, Any],
     eval_receipt: dict[str, Any],
@@ -74,6 +119,16 @@ def build_record(
             "outcome": verdict.get("outcome", "ERROR"),
             "resolved": verdict.get("resolved", False),
         }
+        # Which environment this verdict came from.  The record is quoted
+        # on its own later, and a verdict without an environment reads like
+        # it came from the published image even when the published image
+        # could not run the instance at all.
+        image = verdict.get("image", "")
+        if image:
+            row["image"] = image
+        repair = verdict.get("environment_repair")
+        if repair:
+            row["environment_repair"] = repair
         excluded = verdict.get("excluded_p2p") or []
         if excluded:
             # Say which tests were left out of the verdict, so the record
@@ -88,6 +143,7 @@ def build_record(
     conditions = dict(solve_receipt.get("conditions", {}))
     conditions["harness"] = eval_receipt.get("conditions", {}).get("harness", "")
     conditions["sample_sha256"] = _sha256(sample_path.read_bytes())
+    _add_environment(conditions, rows)
 
     cost = solve_receipt.get("cost") or {}
     excluded_tests = sorted({

@@ -190,5 +190,89 @@ class MeasurementRecordTests(unittest.TestCase):
             self.assertTrue(output.is_file())
 
 
+class EnvironmentDimensionTests(unittest.TestCase):
+    """A record says which environment each verdict came from.
+
+    The record is written once and quoted for months.  If it does not say
+    which image a verdict came from, a run in a repaired image reads like
+    a run in the published one, and the two are not comparable.
+    """
+
+    def _record(self, eval_rows: list[dict]) -> dict:
+        solve_rows = [{"instance_id": r["instance_id"], "repo": "a/b"}
+                      for r in eval_rows]
+        return RECORDER_MODULE.build_record(
+            _solve(solve_rows), _eval(eval_rows),
+            ROOT / "benchmarks" / "swe-bench" / "verified-50.json",
+        )
+
+    def test_each_instance_records_the_image_it_was_judged_in(self):
+        record = self._record([{
+            "instance_id": "a__b-1", "outcome": "RESOLVED_FULL",
+            "resolved": True, "image": "swebench/sweb.eval.a:1",
+        }])
+        self.assertEqual(record["tasks"][0]["image"], "swebench/sweb.eval.a:1")
+
+    def test_the_record_says_which_environment_it_used(self):
+        record = self._record([{
+            "instance_id": "a__b-1", "outcome": "RESOLVED_FULL",
+            "resolved": True, "image": "swebench/sweb.eval.a:1",
+        }])
+        self.assertEqual(record["conditions"]["environment"],
+                         "published upstream image")
+
+    def test_a_repaired_instance_is_recorded_as_repaired(self):
+        record = self._record([{
+            "instance_id": "a__b-1", "outcome": "RESOLVED_FULL",
+            "resolved": True, "image": "derived:1",
+            "environment_repair": {"repaired_image": "derived:1",
+                                   "applied": True},
+        }])
+        self.assertIn("repaired derived image", record["conditions"]["environment"])
+        self.assertEqual(
+            record["conditions"]["environment_per_instance"]["a__b-1"], "derived:1")
+        self.assertEqual(record["tasks"][0]["environment_repair"]["repaired_image"],
+                         "derived:1")
+
+    def test_a_mixed_environment_says_how_many_were_repaired(self):
+        record = self._record([
+            {"instance_id": "a__b-1", "outcome": "RESOLVED_FULL",
+             "resolved": True, "image": "upstream:1"},
+            {"instance_id": "c__d-2", "outcome": "RESOLVED_FULL",
+             "resolved": True, "image": "derived:1",
+             "environment_repair": {"repaired_image": "derived:1",
+                                    "applied": True}},
+        ])
+        self.assertIn("repaired derived image (1 tasks)", record["conditions"]["environment"])
+        self.assertIn("published upstream image (1 tasks)", record["conditions"]["environment"])
+
+    def test_a_run_where_everything_was_repaired_does_not_mention_zero(self):
+        record = self._record([{
+            "instance_id": "a__b-1", "outcome": "RESOLVED_FULL",
+            "resolved": True, "image": "derived:1",
+            "environment_repair": {"repaired_image": "derived:1",
+                                   "applied": True},
+        }])
+        environment = record["conditions"]["environment"]
+        self.assertEqual(environment, "repaired derived image (1 tasks)")
+        self.assertNotIn("(0 tasks)", environment)
+
+    def test_a_run_with_no_image_says_so_rather_than_staying_silent(self):
+        record = self._record([{
+            "instance_id": "a__b-1", "outcome": "RESOLVED_FULL", "resolved": True,
+        }])
+        self.assertTrue(record["conditions"]["environment"])
+        self.assertIn("unknown", record["conditions"]["environment"])
+
+    def test_the_environment_is_taken_from_the_evaluator(self):
+        # The solver never sees the image; only the evaluator ran it.
+        record = self._record([{
+            "instance_id": "a__b-1", "outcome": "RESOLVED_FULL",
+            "resolved": True, "image": "upstream:1",
+        }])
+        self.assertEqual(record["conditions"]["environment_per_instance"],
+                         {"a__b-1": "upstream:1"})
+
+
 if __name__ == "__main__":
     unittest.main()
