@@ -104,6 +104,9 @@ class MergeMeasurementTests(unittest.TestCase):
     def test_the_record_says_which_environment_each_verdict_came_from(self):
         later = json.loads(json.dumps(LATER))
         later["tasks"][0]["image"] = "swebench_sweb.eval.x86_64.x-1-latest-hotfix:latest"
+        later["tasks"][0]["environment_repair"] = {
+            "repaired_image": "swebench_sweb.eval.x86_64.x-1-latest-hotfix:latest",
+            "applied": True}
         out = _run(EARLIER, later)
         per = out["conditions"]["environment_per_instance"]
         # The instance that had to run in a repaired image must name it.
@@ -115,6 +118,9 @@ class MergeMeasurementTests(unittest.TestCase):
     def test_a_mixed_environment_is_stated_in_the_record(self):
         later = json.loads(json.dumps(LATER))
         later["tasks"][0]["image"] = "swebench_sweb.eval.x86_64.x-1-latest-hotfix:latest"
+        later["tasks"][0]["environment_repair"] = {
+            "repaired_image": "swebench_sweb.eval.x86_64.x-1-latest-hotfix:latest",
+            "applied": True}
         out = _run(EARLIER, later)
         conditions = out["conditions"]
         self.assertIn("repaired derived image", conditions["environment"])
@@ -127,6 +133,64 @@ class MergeMeasurementTests(unittest.TestCase):
         out = _run(EARLIER, LATER)
         self.assertNotIn("mixed", out["conditions"].get("environment", ""))
         self.assertNotIn("environment_note", out["conditions"])
+
+    def test_a_repair_is_recognised_from_the_record_not_from_the_image_name(self):
+        """The kind of an environment is a fact, not a guess from a tag.
+
+        A derived image can be called anything.  Reading the kind off the
+        image tag misreports a run whose derived image happens not to say
+        "hotfix" in its name.
+        """
+        later = json.loads(json.dumps(LATER))
+        later["tasks"][0]["image"] = "local/derived-image:1"
+        later["tasks"][0]["environment_repair"] = {
+            "repaired_image": "local/derived-image:1", "applied": True}
+        out = _run(EARLIER, later)
+        environment = out["conditions"]["environment"]
+        self.assertIn("repaired derived image (1 tasks)", environment)
+        self.assertIn("published upstream image (2 tasks)", environment)
+
+    def test_an_upstream_image_is_not_mistaken_for_a_repaired_one(self):
+        """A published image with a hyphen in its tag is still published.
+
+        Tag matching calls anything containing "-latest-" repaired, so a
+        published image whose tag happens to look like that would be
+        counted as repaired and the count would be wrong.
+        """
+        earlier = json.loads(json.dumps(EARLIER))
+        for task in earlier["tasks"]:
+            task["image"] = "swebench/sweb.eval.x86_64.x-1-latest-build:latest"
+        out = _run(earlier, LATER)
+        environment = out["conditions"]["environment"]
+        self.assertNotIn("repaired", environment)
+        self.assertIn("published upstream image", environment)
+
+    def test_the_replaced_verdict_keeps_the_model_that_produced_it(self):
+        """A verdict carries the model that produced it.
+
+        The later half often names its model per instance rather than on
+        the task, so reading it off the task alone finds nothing and the
+        merged record loses the attribution.
+        """
+        later = json.loads(json.dumps(LATER))
+        later["conditions"]["model_per_instance"] = {"b": "other-model"}
+        del later["tasks"][0]["model"]
+        out = _run(EARLIER, later)
+        tasks = {t["instance_id"]: t for t in out["tasks"]}
+        self.assertEqual(tasks["b"]["model"], "other-model")
+
+    def test_a_verdict_with_no_model_anywhere_carries_none(self):
+        """A verdict with no model to name says so rather than naming none.
+
+        Writing a null model reads like "this was judged by no model",
+        which is a different statement from "the record does not say".
+        """
+        later = json.loads(json.dumps(LATER))
+        del later["tasks"][0]["model"]
+        later["conditions"].pop("model", None)
+        out = _run(EARLIER, later)
+        tasks = {t["instance_id"]: t for t in out["tasks"]}
+        self.assertIsNone(tasks["b"].get("model"))
 
 
 if __name__ == "__main__":
