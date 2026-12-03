@@ -102,6 +102,33 @@ class MeasurementRecordTests(unittest.TestCase):
                          "a record points at a sample that is no longer there: "
                          + ", ".join(wrong))
 
+    def test_a_verdict_names_the_model_that_produced_it(self):
+        """The batch's model and the model's of a single verdict must agree.
+
+        A batch can be solved by more than one model.  The record says so
+        in conditions, but a verdict quoted on its own later reads like it
+        came from the batch's model unless the row names its own.
+        """
+        wrong = []
+        for path in _records(MEASUREMENTS):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not _is_measurement(data):
+                continue
+            per_instance = data.get("conditions", {}).get("model_per_instance")
+            if not per_instance:
+                continue
+            for task in data.get("tasks", []):
+                instance_id = task.get("instance_id")
+                if instance_id not in per_instance:
+                    continue
+                if task.get("model") != per_instance[instance_id]:
+                    wrong.append(f"{path.name}: {instance_id} says "
+                                 f"{task.get('model')!r}, the record says "
+                                 f"{per_instance[instance_id]!r}")
+        self.assertEqual(wrong, [],
+                         "a verdict does not name the model that produced it: "
+                         + ", ".join(wrong))
+
     def test_every_measurement_record_says_which_environment_it_used(self):
         missing = []
         for path in _records(MEASUREMENTS):

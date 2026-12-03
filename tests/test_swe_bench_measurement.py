@@ -165,6 +165,21 @@ class MeasurementRecordTests(unittest.TestCase):
         self.assertEqual(record["conditions"]["harness"], "upstream swebench 5.0.2")
         self.assertIn("sample_sha256", record["conditions"])
 
+    def test_a_verdict_names_the_model_that_produced_it(self):
+        """A verdict quoted on its own must name its own model.
+
+        A batch can be solved by more than one model.  The record says so
+        in conditions, but a single verdict read later looks like it came
+        from the batch's model unless the row names its own.
+        """
+        record = RECORDER_MODULE.build_record(
+            _solve([{"instance_id": "a__b-1", "repo": "a/b", "patch_bytes": 10}]),
+            _eval([{"instance_id": "a__b-1", "outcome": "RESOLVED_FULL",
+                    "resolved": True, "model": "agnes-3.0-flash"}]),
+            ROOT / "benchmarks" / "swe-bench" / "verified-50.json",
+        )
+        self.assertEqual(record["tasks"][0]["model"], "agnes-3.0-flash")
+
     def test_disagreeing_halves_are_refused(self):
         with self.assertRaises(ValueError):
             RECORDER_MODULE.build_record(
