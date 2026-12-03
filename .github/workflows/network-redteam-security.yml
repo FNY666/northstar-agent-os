@@ -1,0 +1,49 @@
+name: Network red-team security gate
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  network-redteam-security:
+    name: Offline network red-team security scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NORTHSTAR_NETWORK_REDTEAM_OFFLINE: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile red-team implementation, tests, and evaluator
+        run: |
+          python -m py_compile \
+            components/northstar-agent-runtime/network_redteam.py \
+            components/northstar-agent-runtime/egress_enforcer.py \
+            components/northstar-agent-runtime/tests/test_network_redteam.py \
+            components/northstar-agent-runtime/tests/test_network_redteam_ci.py \
+            components/northstar-agent-runtime/tests/test_egress_enforcer.py \
+            scripts/run-network-redteam-ci.py
+      - name: Run offline AST gate, red-team matrix, and egress regression
+        run: |
+          mkdir -p artifacts/network-redteam
+          python scripts/run-network-redteam-ci.py \
+            --json artifacts/network-redteam/network-redteam-ci-report.json \
+            --junit artifacts/network-redteam/network-redteam-ci-junit.xml \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload machine-readable security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: network-redteam-security-reports
+          path: artifacts/network-redteam/
+          if-no-files-found: error
+          retention-days: 14
