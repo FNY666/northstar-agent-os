@@ -93,7 +93,8 @@
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-2905:latest"
-   }
+   },
+   "model": "agnes-3.0-flash"
   },
   {
    "instance_id": "pydata__xarray-3095",
@@ -106,7 +107,8 @@
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3095-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3095:latest"
-   }
+   },
+   "model": "gpt-5.6-luna"
   },
   {
    "instance_id": "pydata__xarray-3151",
@@ -119,7 +121,8 @@
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3151-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3151:latest"
-   }
+   },
+   "model": "gpt-5.6-luna"
   },
   {
    "instance_id": "pydata__xarray-3305",
@@ -132,7 +135,8 @@
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3305-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3305:latest"
-   }
+   },
+   "model": "gpt-5.6-luna"
   },
   {
    "instance_id": "pydata__xarray-3677",
@@ -145,7 +149,8 @@
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3677-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3677:latest"
-   }
+   },
+   "model": "gpt-5.6-luna"
   }
  ]
 }

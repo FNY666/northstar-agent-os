@@ -119,6 +119,12 @@ def build_record(
             "outcome": verdict.get("outcome", "ERROR"),
             "resolved": verdict.get("resolved", False),
         }
+        # Which model produced this verdict.  A batch can be solved by more
+        # than one model, and a verdict quoted on its own later reads like
+        # it came from the batch's model unless it names its own.
+        model = verdict.get("model") or solve_row.get("model")
+        if model:
+            row["model"] = model
         # Which environment this verdict came from.  The record is quoted
         # on its own later, and a verdict without an environment reads like
         # it came from the published image even when the published image
