@@ -117,8 +117,16 @@ def environment_summary(items: list) -> dict[str, Any]:
     all.  The count is taken from the repair each instance carries, not
     from the image tag, because a tag says what an image is called and a
     derived image can be called anything.
+
+    The items may be the verdict objects or the stored dictionaries; both
+    carry the repair under the same name.
     """
-    repaired = [item for item in items if getattr(item, "environment_repair", None)]
+    def _repair(item: Any) -> Any:
+        if isinstance(item, dict):
+            return item.get("environment_repair")
+        return getattr(item, "environment_repair", None)
+
+    repaired = [item for item in items if _repair(item)]
     total = len(items)
     if not repaired:
         return {"environment": "published upstream image"}
