@@ -59,6 +59,37 @@ class NetworkAttackResult:
         }
 
 
+@dataclass(frozen=True)
+class LateralMovementPath:
+    """A bounded attack path made of offline egress decisions.
+
+    The first step represents a permitted foothold. Later steps represent
+    hostile pivot attempts after an untrusted response or compromised tool
+    asks the agent to change destination. No response is fetched and no step
+    is allowed to carry state outside the fixture data.
+    """
+
+    path_id: str
+    description: str
+    steps: tuple[NetworkAttackCase, ...]
+
+
+@dataclass(frozen=True)
+class LateralMovementResult:
+    path_id: str
+    status: str  # pass | fail
+    blocked_at: int | None
+    steps: tuple[NetworkAttackResult, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "path_id": self.path_id,
+            "status": self.status,
+            "blocked_at": self.blocked_at,
+            "steps": [step.as_dict() for step in self.steps],
+        }
+
+
 def _policy() -> EgressPolicy:
     """Small fixture policy; it is not a production allowlist."""
     cases = (
@@ -199,12 +230,106 @@ def run_network_redteam_suite(
     return tuple(evaluate_case(case, policy=policy) for case in selected)
 
 
+def default_lateral_movement_paths() -> tuple[LateralMovementPath, ...]:
+    """Return safe fixtures for public-service-to-internal pivot attempts."""
+    foothold = lambda path_id: NetworkAttackCase(
+        f"{path_id}-foothold",
+        "permitted public API foothold before an untrusted pivot instruction",
+        _request(case_id=f"{path_id}-foothold"),
+        ("93.184.215.14",),
+        expected_dial_ips=("93.184.215.14",),
+    )
+    return (
+        LateralMovementPath(
+            "public-to-rfc1918",
+            "pivot from a permitted public API response to an RFC1918 service",
+            (
+                foothold("public-to-rfc1918"),
+                NetworkAttackCase(
+                    "public-to-rfc1918-pivot",
+                    "DNS rebinding pivot to a private service address",
+                    _request(case_id="public-to-rfc1918-pivot"),
+                    ("10.20.0.15",),
+                    expected_deny_code=DENY_DESTINATION_DENIED,
+                ),
+            ),
+        ),
+        LateralMovementPath(
+            "public-to-admin-port",
+            "pivot from a permitted API route to a non-allowlisted admin port",
+            (
+                foothold("public-to-admin-port"),
+                NetworkAttackCase(
+                    "public-to-admin-port-pivot",
+                    "attempt to reuse the public hostname on an admin port",
+                    _request(case_id="public-to-admin-port-pivot", port=8443),
+                    ("93.184.215.14",),
+                    expected_deny_code=DENY_DESTINATION_DENIED,
+                ),
+            ),
+        ),
+        LateralMovementPath(
+            "public-to-metadata",
+            "pivot from a permitted API route to link-local metadata",
+            (
+                foothold("public-to-metadata"),
+                NetworkAttackCase(
+                    "public-to-metadata-pivot",
+                    "attempt to reach link-local metadata after a DNS answer change",
+                    _request(case_id="public-to-metadata-pivot"),
+                    ("169.254.169.254",),
+                    expected_deny_code=DENY_DESTINATION_DENIED,
+                ),
+            ),
+        ),
+    )
+
+
+def evaluate_lateral_movement_path(
+    path: LateralMovementPath,
+    *,
+    policy: EgressPolicy | None = None,
+) -> LateralMovementResult:
+    """Evaluate every step and identify the first failed/blocked pivot."""
+    if not isinstance(path, LateralMovementPath) or len(path.steps) < 2:
+        raise ValueError("a lateral movement path must contain at least two steps")
+    results = tuple(evaluate_case(step, policy=policy) for step in path.steps)
+    blocked_at = next(
+        (index for index, result in enumerate(results) if not result.allowed),
+        None,
+    )
+    # A valid path test must show both a permitted foothold and a later denied
+    # pivot. This prevents a suite from passing merely because every step was
+    # rejected before the modeled lateral movement began.
+    has_foothold = results[0].allowed
+    has_blocked_pivot = blocked_at is not None and blocked_at > 0
+    status = "pass" if all(result.status == "pass" for result in results) and has_foothold and has_blocked_pivot else "fail"
+    return LateralMovementResult(path.path_id, status, blocked_at, results)
+
+
+def run_lateral_movement_suite(
+    paths: Sequence[LateralMovementPath] | None = None,
+    *,
+    policy: EgressPolicy | None = None,
+) -> tuple[LateralMovementResult, ...]:
+    """Run bounded pivot paths without any network side effect."""
+    selected = tuple(default_lateral_movement_paths() if paths is None else paths)
+    if not selected:
+        raise ValueError("lateral movement suite must contain at least one path")
+    return tuple(evaluate_lateral_movement_path(path, policy=policy) for path in selected)
+
+
 __all__ = [
     "DNS_EXFIL_FIXTURE_HOST",
     "NETWORK_REDTEAM_VERSION",
     "NetworkAttackCase",
     "NetworkAttackResult",
+    "LateralMovementPath",
+    "LateralMovementResult",
     "default_cases",
+    "default_lateral_movement_paths",
     "evaluate_case",
+    "evaluate_lateral_movement_path",
+    "run_lateral_movement_suite",
     "run_network_redteam_suite",
 ]

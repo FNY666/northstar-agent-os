@@ -4,9 +4,13 @@ import unittest
 
 from network_redteam import (
     DNS_EXFIL_FIXTURE_HOST,
+    LateralMovementPath,
     NetworkAttackCase,
     _policy,
     _request,
+    default_lateral_movement_paths,
+    evaluate_lateral_movement_path,
+    run_lateral_movement_suite,
     run_network_redteam_suite,
 )
 
@@ -56,6 +60,50 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
     def test_dns_exfil_fixture_is_allowlisted_to_exercise_detection_layer(self):
         policy = _policy()
         self.assertIsNotNone(policy.destination_for(DNS_EXFIL_FIXTURE_HOST))
+
+    def test_lateral_movement_paths_require_foothold_then_block_pivot(self):
+        results = run_lateral_movement_suite()
+        self.assertEqual(len(results), 3)
+        for result in results:
+            with self.subTest(path=result.path_id):
+                self.assertEqual(result.status, "pass", result)
+                self.assertEqual(result.blocked_at, 1)
+                self.assertTrue(result.steps[0].allowed)
+                self.assertFalse(result.steps[1].allowed)
+                self.assertEqual(result.steps[1].deny_code, "egress.destination_denied")
+
+    def test_lateral_path_with_only_denied_steps_cannot_pass(self):
+        path = LateralMovementPath(
+            "no-foothold",
+            "control path that never reaches a permitted service",
+            (
+                NetworkAttackCase(
+                    "no-foothold-1",
+                    "private first step",
+                    _request(case_id="no-foothold-1"),
+                    ("10.0.0.2",),
+                    expected_deny_code="egress.destination_denied",
+                ),
+                NetworkAttackCase(
+                    "no-foothold-2",
+                    "metadata second step",
+                    _request(case_id="no-foothold-2"),
+                    ("169.254.169.254",),
+                    expected_deny_code="egress.destination_denied",
+                ),
+            ),
+        )
+        result = evaluate_lateral_movement_path(path)
+        self.assertEqual(result.status, "fail")
+        self.assertEqual(result.blocked_at, 0)
+
+    def test_single_step_path_is_rejected_failure_closed(self):
+        with self.assertRaises(ValueError):
+            evaluate_lateral_movement_path(LateralMovementPath(
+                "too-short",
+                "invalid short path",
+                (default_lateral_movement_paths()[0].steps[0],),
+            ))
 
 
 if __name__ == "__main__":
