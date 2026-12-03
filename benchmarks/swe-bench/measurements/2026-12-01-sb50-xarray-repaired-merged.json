@@ -29,6 +29,7 @@
    "workspace_agents": false
   },
   "temperature": 0.0,
+  "environment": "repaired derived image (5 tasks); published upstream image (45 tasks)",
   "model_per_instance": {
    "astropy__astropy-12907": "gpt-6-astra",
    "astropy__astropy-13033": "gpt-6-astra",
@@ -134,7 +135,6 @@
    "sympy__sympy-12419": "published upstream image",
    "sympy__sympy-12481": "published upstream image"
   },
-  "environment": "published upstream image (45 tasks); repaired derived image (5 tasks)",
   "environment_note": "The instances were judged in more than one environment.  The ones with a repaired image were judged in a derived image whose environment could run them at all; the published upstream image crashed on them.  environment_per_instance says which image each verdict came from, so the two groups are not read as one homogeneous run."
  },
  "measurement": "swe_bench_verified_50",
@@ -353,12 +353,12 @@
    "patch_sha256": "24ac70cedd3ea2fb5e863adf6694926fb930ab5a901bf2d61b327b9f7bfc40fd",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": "agnes-3.0-flash",
    "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow:latest",
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-2905:latest"
-   }
+   },
+   "model": "agnes-3.0-flash"
   },
   {
    "instance_id": "pydata__xarray-3095",
@@ -367,12 +367,12 @@
    "patch_sha256": "5ba6b67d972159651bd7823232b7e10dcd1f7773384f322b8d6187b8e090296b",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": "gpt-5.6-luna",
    "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3095-latest-pyarrow-hotfix-pyarrow:latest",
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3095-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3095:latest"
-   }
+   },
+   "model": "gpt-5.6-luna"
   },
   {
    "instance_id": "pydata__xarray-3151",
@@ -381,12 +381,12 @@
    "patch_sha256": "21293252c4722a491295c5103e44820c1a76136121c5ef229933d57e2d11a6de",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": "gpt-5.6-luna",
    "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3151-latest-pyarrow-hotfix-pyarrow:latest",
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3151-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3151:latest"
-   }
+   },
+   "model": "gpt-5.6-luna"
   },
   {
    "instance_id": "pydata__xarray-3305",
@@ -395,12 +395,12 @@
    "patch_sha256": "1ffebf49a95ebab8ab16f1b8174bbf36954392fa19f90acdfc415978d374dc0e",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": "gpt-5.6-luna",
    "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3305-latest-pyarrow-hotfix-pyarrow:latest",
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3305-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3305:latest"
-   }
+   },
+   "model": "gpt-5.6-luna"
   },
   {
    "instance_id": "pydata__xarray-3677",
@@ -409,12 +409,12 @@
    "patch_sha256": "6479bcf0366bd27ff02047f77ad0f767cf462f1d7fcb6a7dc0bf0c55454ed947",
    "repo": "pydata/xarray",
    "resolved": true,
-   "model": "gpt-5.6-luna",
    "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3677-latest-pyarrow-hotfix-pyarrow:latest",
    "environment_repair": {
     "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3677-latest-pyarrow-hotfix-pyarrow:latest",
     "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3677:latest"
-   }
+   },
+   "model": "gpt-5.6-luna"
   },
   {
    "instance_id": "pylint-dev__pylint-4551",
