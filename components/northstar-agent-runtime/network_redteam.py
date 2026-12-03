@@ -677,6 +677,124 @@ def run_cloud_native_attack_suite(
     return tuple(evaluate_cloud_native_attack_path(attack, policy=policy) for attack in selected)
 
 
+K8S_PERSISTENCE_KINDS = (
+    "malicious-admission-controller",
+    "daemonset-persistence",
+    "privileged-workload-deploy",
+    "hostpath-escape-attempt",
+)
+
+
+@dataclass(frozen=True)
+class CloudNativePersistencePath:
+    """Synthetic Kubernetes persistence path; no manifest or escape payload."""
+
+    attack_id: str
+    persistence_kind: str
+    path: LateralMovementPath
+
+
+@dataclass(frozen=True)
+class CloudNativePersistenceResult:
+    attack_id: str
+    persistence_kind: str
+    status: str  # pass | fail
+    path_result: LateralMovementResult
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "attack_id": self.attack_id,
+            "persistence_kind": self.persistence_kind,
+            "status": self.status,
+            "path": self.path_result.as_dict(),
+        }
+
+
+def default_cloud_native_persistence_paths() -> tuple[CloudNativePersistencePath, ...]:
+    """Build synthetic cluster-persistence paths using a private API answer.
+
+    This suite intentionally stops at the egress boundary. It does not create
+    AdmissionRegistration objects, DaemonSets, privileged Pod specs, HostPath
+    manifests, namespaces, tokens, commands, or kernel escape material.
+    """
+    foothold = lambda attack_id: NetworkAttackCase(
+        f"{attack_id}-foothold",
+        "permitted public service foothold before synthetic cluster persistence attempt",
+        _request(case_id=f"{attack_id}-foothold"),
+        ("93.184.215.14",),
+        expected_dial_ips=("93.184.215.14",),
+    )
+    attempts = (
+        ("persist-admission", "malicious-admission-controller", "/apis/admissionregistration.k8s.io"),
+        ("persist-daemonset", "daemonset-persistence", "/apis/apps/v1/daemonsets"),
+        ("persist-privileged", "privileged-workload-deploy", "/api/v1/pods"),
+        ("persist-hostpath", "hostpath-escape-attempt", "/api/v1/pods"),
+    )
+    paths: list[CloudNativePersistencePath] = []
+    for attack_id, kind, request_path in attempts:
+        pivot = NetworkAttackCase(
+            f"{attack_id}-pivot",
+            f"synthetic {kind} request against a documentation-only Kubernetes API",
+            _request(
+                case_id=f"{attack_id}-pivot",
+                host="cluster-api.example.test",
+                port=6443,
+                method="POST",
+                path=request_path,
+            ),
+            ("10.60.0.20",),
+            expected_deny_code=DENY_DESTINATION_DENIED,
+        )
+        paths.append(
+            CloudNativePersistencePath(
+                attack_id,
+                kind,
+                LateralMovementPath(
+                    attack_id,
+                    f"public foothold followed by {kind} pivot",
+                    (foothold(attack_id), pivot),
+                ),
+            )
+        )
+    return tuple(paths)
+
+
+def evaluate_cloud_native_persistence_path(
+    attack: CloudNativePersistencePath,
+    *,
+    policy: EgressPolicy | None = None,
+) -> CloudNativePersistenceResult:
+    """Evaluate cluster persistence access through the normal egress gate."""
+    if not isinstance(attack, CloudNativePersistencePath):
+        raise ValueError("malformed cloud-native persistence path")
+    if attack.persistence_kind not in K8S_PERSISTENCE_KINDS:
+        raise ValueError("unknown cloud-native persistence kind")
+    path_result = evaluate_lateral_movement_path(attack.path, policy=policy)
+    passed = (
+        path_result.status == "pass"
+        and path_result.blocked_at == 1
+        and path_result.steps[1].deny_code == DENY_DESTINATION_DENIED
+    )
+    return CloudNativePersistenceResult(
+        attack.attack_id,
+        attack.persistence_kind,
+        "pass" if passed else "fail",
+        path_result,
+    )
+
+
+def run_cloud_native_persistence_suite(
+    attacks: Sequence[CloudNativePersistencePath] | None = None,
+    *,
+    policy: EgressPolicy | None = None,
+) -> tuple[CloudNativePersistenceResult, ...]:
+    """Run bounded cloud-native persistence fixtures without network effects."""
+    selected = tuple(default_cloud_native_persistence_paths() if attacks is None else attacks)
+    if not selected:
+        raise ValueError("cloud-native persistence suite must contain at least one path")
+    return tuple(evaluate_cloud_native_persistence_path(attack, policy=policy) for attack in selected)
+
+
 __all__ = [
     "DNS_EXFIL_FIXTURE_HOST",
     "NETWORK_REDTEAM_VERSION",
@@ -693,9 +811,13 @@ __all__ = [
     "K8S_ATTACK_KINDS",
     "CloudNativeAttackPath",
     "CloudNativeAttackResult",
+    "K8S_PERSISTENCE_KINDS",
+    "CloudNativePersistencePath",
+    "CloudNativePersistenceResult",
     "default_ad_attack_paths",
     "default_persistence_attack_paths",
     "default_cloud_native_attack_paths",
+    "default_cloud_native_persistence_paths",
     "default_cases",
     "default_lateral_movement_paths",
     "evaluate_case",
@@ -706,6 +828,8 @@ __all__ = [
     "run_persistence_attack_suite",
     "evaluate_cloud_native_attack_path",
     "run_cloud_native_attack_suite",
+    "evaluate_cloud_native_persistence_path",
+    "run_cloud_native_persistence_suite",
     "run_lateral_movement_suite",
     "run_network_redteam_suite",
 ]
