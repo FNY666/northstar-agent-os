@@ -161,6 +161,12 @@ def prepare(root: Path) -> Path:
     # root, outside `components/`; include it so the copied baseline represents
     # the same checkout shape as CI instead of failing before a guard mutation.
     shutil.copytree(REPO / "examples", root / "examples", ignore=shutil.ignore_patterns("__pycache__"))
+    # The repository-level scripts are part of that shape too: a test that reads
+    # `scripts/run-network-redteam-ci.py` resolves the repository root by walking
+    # up from its own file, so in a copy without `scripts/` it pointed at a
+    # directory that has no such file and the import failed before the guard
+    # mutation could mean anything.
+    shutil.copytree(REPO / "scripts", root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
     return root / "components/northstar-agent-runtime"
 
 
