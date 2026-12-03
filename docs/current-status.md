@@ -108,3 +108,18 @@ python3 tests/docbuild.py verify
 - 其中最后一条是 **bench 抓出来的**：分片检测器首版未排除超大 body，良性对照（一条合法 1 MB 上传 + 几条小的）累计越阈值被误报为分片。对照发现的是检测器真实假阳性，本批已修复并加回归测试。
 - CLI：`northstar security egress-watch --observations F [--window-seconds N] [--json]`，输入是 sidecar 视角的已发生决策、永不接受目标；退出码 0 / 5 / 64。
 - 验证：`tests/test_egress_watch.py` 35 项（五检测器各自配良性对照、窗口/判定/纪律规则、假阳性回归、审计脱敏），`tests/test_cli.py` 新增 7 项端到端（含 clean 不等于良性、重绑定 exit 5）；runtime 全量 **28,983 passed / 27 skipped / 0 failed**；离线 `python3 -m cli bench` 由 172/172 升至 **173/173**（新增 `metrics.egress_watch`），`BENCH_VERSION` 仍为 v40。
+
+## 2026-11-25 网络红队实弹：loopback 靶场 + 十条 OWASP 探测（live-fire）
+
+- 实测缺口：`dast_scanner.py` 只登记 "host-reported observations"，其自身文档写明 "never executes HTTP requests itself"——于是**仓库里没有任何东西真正发起过攻击**，DAST 账本里的每一条 finding 都是关于一场没发生过的扫描的声明。
+- 新增三个模块，安全模型是**结构性**而非流程性的：
+  - `loopback_range.py`：十个 OWASP 形态缺陷的夹具靶场，**每个都配修补版孪生**；只绑 `127.0.0.1`，`base_url` 读取时再断言一次字面量，不存在任何暴露非 loopback URL 的路径。
+  - `attack_engine.py`：真正发射。`AttackEngine.__init__` 在构造载荷之前就拒绝任何非 `127.0.0.1` 字面量的 origin，传输层每次请求前再校验完整 URL；没有构造参数、环境变量或属性可以把目标改指向第三方——能被改配置指向别人的红队工具是负债而非工具。**刻意不跟随重定向**：跟随重定向的扫描器等于攻击目标让它去的地方。
+  - `dast_join.py`：补上缺失的那一段管道。引擎 hit 变成 DAST observation；引擎 miss **变成空**（刻意），因为记账"这里没有"会让报告读起来像每页都被每种攻击探查过。
+- **双向断言**，因为只验一边几乎证明不了什么：漏洞版必须 10 条全中（漏报是假阴性，而满是假阴性的扫描器读起来像"干净"），修补版必须 0 条命中（误报是假阳性，而满是假阳性的扫描器会被关掉）。实测 **10/10 命中、0/10 误报**。
+- 判据设计成记账式扫描无法伪造：A03 要求载荷**未转义**地返回（修补版会 HTML 转义）；A04 读的是重复扣款事实而非状态码；A07 每个用户采样 7 次取中位数比较（单次采样是噪声）；A09 是**缺失**——读失败前后的 audit 路由差异。
+- **`dast_scanner.CATEGORIES` 被扩充**：原本只有八类，缺三个 OWASP Top-10 项 —— `insecure-design`、`integrity-failure`、`vulnerable-component`。缺了它们，finding 只能被塞进邻近类别，而那是一个下一个读者要继承的谎言。
+- 开发过程中配对靶场抓到两个**真实缺陷**（都在靶场而非探针里）：修补模式仍发漏洞组件版本（宣称打了补丁却没打），audit 路由报的是计数器而非日志（导致"日志失败"判据无法区分"记录了"和"没记录"）。均已修复，探针判断是对的。
+- CLI：`northstar security redteam --range vulnerable|patched [--attack ID] [--book] [--json]`，退出码 0 / 5 / 64。
+- 边界：攻击的是**夹具**，从不是产品。靶场不是可被真实攻击的应用，任何探针都不携带可用于夹具之外产品的有效利用，任何路径都不读靶场自身目录之外。
+- 验证：`tests/test_attack_engine.py` 20 项（范围守卫、双向、判据形态、清单 join），`tests/test_dast_join.py` 15 项（类别覆盖、hit 入账、miss 不入账），`tests/test_cli.py` 新增 9 项端到端；runtime 全量 **29,025 passed / 27 skipped / 0 failed**；离线 bench 由 173/173 升至 **174/174**（新增 `metrics.redteam_range`，bench 里第一个真正发请求的 case），`BENCH_VERSION` 仍为 v40。

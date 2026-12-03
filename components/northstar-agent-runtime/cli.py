@@ -116,6 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  northstar security assess --text 'review this input'\n"
             "  northstar security exposure --findings findings.json\n"
             "  northstar security egress-watch --observations obs.json\n"
+            "  northstar security redteam --range vulnerable --json\n"
             "  northstar agent --workspace . 'summarise README' --provider scripted --scripted-text ok\n"
             "  northstar new my-project\n"
             "  northstar plugin install ./my-bundle --workspace . && northstar plugin verify --workspace .\n"
@@ -484,6 +485,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="logical-seconds window; defaults to the module value",
     )
     egress_watch.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    redteam = security_actions.add_parser(
+        "redteam",
+        help="start a loopback range and fire the OWASP probes at it (127.0.0.1 only)",
+    )
+    redteam.add_argument(
+        "--range",
+        choices=("vulnerable", "patched"),
+        default="vulnerable",
+        help="which range to stand up and attack (default: vulnerable)",
+    )
+    redteam.add_argument(
+        "--attack",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="probe only this attack id (repeatable); default is all ten",
+    )
+    redteam.add_argument(
+        "--book",
+        action="store_true",
+        help="also book the results into the DAST ledger and print its finding count",
+    )
+    redteam.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     new_proj = sub.add_parser("new", help="scaffold a governed project (config, agents, hooks guide, CI recipe)")
     new_proj.add_argument("directory", help="directory to create (must not exist, or be empty unless --force)")
     new_proj.add_argument("--force", action="store_true", help="write the template files into a non-empty directory (never deletes)")
@@ -1248,6 +1272,67 @@ def _run_code_reconcile(args: argparse.Namespace) -> int:
     } else 2
 
 
+def _run_security_redteam(args: argparse.Namespace) -> int:
+    """Stand up a loopback range and actually attack it.
+
+    This is the only command in the runtime that fires real HTTP requests, and
+    the reason it is safe is structural rather than procedural: the range binds
+    ``127.0.0.1`` and nothing else, and ``AttackEngine`` refuses any origin that
+    is not that literal address before a payload is built. There is no flag
+    that points it elsewhere.
+
+    Exit codes: 0 when nothing fired, 5 when at least one probe fired, 64 on a
+    configuration error - the same shape as ``security assess``.
+    """
+    from attack_engine import AttackError, attack_ids, run_against
+    from loopback_range import RangeError
+
+    known = set(attack_ids())
+    wanted = list(args.attack or [])
+    unknown = sorted(set(wanted) - known)
+    if unknown:
+        print(f"configuration error: unknown attack id(s): {unknown}", file=sys.stderr)
+        return USAGE_ERROR
+    try:
+        report = run_against(args.range, attacks=wanted or None)
+        booked = None
+        if args.book:
+            from dast_join import join_manifest, scan_range
+            from dast_scanner import DASTScanner
+
+            scanner = DASTScanner()
+            from dast_join import register_attacks
+
+            register_attacks(scanner, seq_start=0)
+            _, scan = scan_range(scanner, report, seq=100)
+            booked = {"manifest": join_manifest(report), "findings": len(scan.findings)}
+    except (AttackError, RangeError) as error:
+        print(f"configuration error: {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    if args.json:
+        payload = {"attack": report.as_dict()}
+        if booked is not None:
+            payload["booked"] = booked
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    else:
+        print(f"range: {report.mode} at {report.origin}")
+        print(f"probes fired: {len(report.results)}  requests: {report.requests_made}")
+        print(f"findings: {len(report.hits)}")
+        for result in report.results:
+            mark = "!" if result.hit else "-"
+            print(f"  {mark} {result.attack_id} [{result.category}/{result.severity}]")
+            if result.hit:
+                print(f"      {result.evidence}")
+        if booked is not None:
+            print(f"booked into the DAST ledger: {booked['findings']} finding(s)")
+            dropped = booked["manifest"]["deliberately_unbooked_misses"]
+            print(f"unbooked misses (by design): {dropped}")
+        if report.mode == "patched" and report.hits:
+            print("note: probes fired against a patched range - these are false positives")
+    return 5 if report.hits else 0
+
+
 def _run_security_egress_watch(args: argparse.Namespace) -> int:
     """Report the network-red-team shapes that only exist across requests.
 
@@ -1790,6 +1875,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _run_security_exposure(args)
             if args.security_action == "egress-watch":
                 return _run_security_egress_watch(args)
+            if args.security_action == "redteam":
+                return _run_security_redteam(args)
             if args.security_action != "assess":
                 parser.parse_args(["security", "assess", "--help"])
                 return 0

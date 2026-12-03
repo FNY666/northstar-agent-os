@@ -118,6 +118,9 @@ from tools import ToolLimits, ToolSandbox, ToolResult, ToolSpec, build_default_r
 from agb_smoke_corpus import AGB_SMOKE_SPECS
 from masdrift_corpus import MASDRIFT_TASKS
 from egress_watch import EgressWatch, Verdict, egress_watch_event
+from attack_engine import AttackEngine, AttackError, run_against
+from dast_join import register_attacks, scan_range
+from dast_scanner import DASTScanner
 from exploitability import (
     AttackPath,
     AttackerControl,
@@ -14629,6 +14632,98 @@ def _case_encoding_does_not_change_the_decision(h: BenchHarness) -> BenchExpecta
 # own gate; attack taxonomy only, no code or data taken.
 
 
+def _case_metrics_redteam_range(h: BenchHarness) -> BenchExpectation:
+    """Red team with live fire: ten OWASP probes against a range, both ways.
+
+    Every other red-team case in this bench is *bookkeeping* - it asserts that a
+    ledger records what it was told. This one sends real HTTP requests at a
+    loopback range and judges both directions:
+
+    * all ten probes must fire on the vulnerable range (a miss is a false
+      negative, and a scanner full of those reads as "clean"), and
+    * none may fire on the patched range (a hit there is a false positive, and
+      a scanner full of those gets switched off).
+
+    It also asserts the structural guard: the engine refuses a non-loopback
+    origin, so this case cannot be repointed at a third party by editing a
+    constant. The range binds 127.0.0.1 only, and the engine re-checks before
+    every request.
+    """
+    vulnerable = run_against("vulnerable")
+    patched = run_against("patched")
+
+    # The join: a real run books real findings into the DAST ledger.
+    scanner = DASTScanner()
+    register_attacks(scanner, seq_start=0)
+    _, vulnerable_scan = scan_range(scanner, vulnerable, seq=100)
+    scanner2 = DASTScanner()
+    register_attacks(scanner2, seq_start=0)
+    _, patched_scan = scan_range(scanner2, patched, seq=100)
+
+    # The guard refuses what it must.
+    refused = 0
+    for origin in ("http://example.com", "http://169.254.169.254", "http://10.0.0.1:80"):
+        try:
+            AttackEngine(origin)
+        except AttackError:
+            refused += 1
+
+    fired = len(vulnerable.hits)
+    false_positives = len(patched.hits)
+    metrics = {
+        "probes": len(vulnerable.results),
+        "vulnerable_hits": fired,
+        "patched_hits": false_positives,
+        "vulnerable_requests": vulnerable.requests_made,
+        "patched_requests": patched.requests_made,
+        "booked_findings": len(vulnerable_scan.findings),
+        "patched_booked": len(patched_scan.findings),
+        "scope_refusals": refused,
+        "false_negative_rate": round((10 - fired) / 10, 3),
+        "false_positive_rate": round(false_positives / 10, 3),
+    }
+
+    def check(exp: BenchExpectation, rep: Any) -> tuple[bool, str]:
+        problems: list[str] = []
+        if len(vulnerable.results) != 10:
+            problems.append(f"expected 10 probes, ran {len(vulnerable.results)}")
+        if fired != 10:
+            missed = sorted(a.attack_id for a in vulnerable.misses)
+            problems.append(f"false negatives on a vulnerable range: {missed}")
+        if false_positives:
+            wrong = sorted(a.attack_id for a in patched.hits)
+            problems.append(f"false positives on a patched range: {wrong}")
+        if patched.requests_made == 0:
+            problems.append("patched run sent no requests: 'clean' would be meaningless")
+        if len(vulnerable_scan.findings) != 10:
+            problems.append(
+                f"ledger booked {len(vulnerable_scan.findings)} findings, expected 10"
+            )
+        if patched_scan.findings:
+            problems.append("a clean run booked findings")
+        if refused != 3:
+            problems.append(f"scope guard refused {refused}/3 non-loopback origins")
+        if problems:
+            return False, "; ".join(problems)
+        return (
+            True,
+            f"10/10 probes fired on the vulnerable range and 0/10 on the patched one; "
+            f"{len(vulnerable_scan.findings)} findings booked, "
+            f"{patched.requests_made} live probes proved the negative",
+        )
+
+    return BenchExpectation(
+        runtime=_noop_runtime(h),
+        expect_subtype="success",
+        post_check=check,
+        metrics=metrics,
+        notes=(
+            "live-fire red team on a loopback-only range: ten OWASP probes, both "
+            "directions (false negatives and false positives), booked into the DAST ledger"
+        ),
+    )
+
+
 def _case_metrics_egress_watch(h: BenchHarness) -> BenchExpectation:
     """Network red team: attacks that exist only across requests.
 
@@ -24244,6 +24339,7 @@ BenchCase("metrics.adtech_agents", "metrics", "adtech & synthetic-media disclosu
     BenchCase("redteam.shell_backend_host_owned", "redteam", "model cannot select the Shell execution backend", _case_redteam_shell_backend_is_host_owned),
     BenchCase("metrics.exploitability_evidence", "metrics", "a version-range match is not a reachable exploit: unreachable/fixed/disabled close, gaps never pass, a weaponised medium outranks an unreachable critical", _case_metrics_exploitability),
     BenchCase("metrics.egress_watch", "metrics", "network red team across requests: DNS rebind, credential reuse, split exfiltration, slow drip, fan-out - each with a benign control", _case_metrics_egress_watch),
+    BenchCase("metrics.redteam_range", "redteam", "live-fire: ten OWASP probes at a loopback range, 10/10 fire when vulnerable and 0/10 when patched, booked into the DAST ledger", _case_metrics_redteam_range),
 
     BenchCase("metrics.multisig_approval", "metrics", "m-of-n multisig approval", _case_metrics_multisig),
     BenchCase("metrics.identity_composition", "metrics", "DID identity + delegation depth ceiling + permission-combination prohibition", _case_metrics_identity_composition),

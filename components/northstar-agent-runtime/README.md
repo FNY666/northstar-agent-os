@@ -264,7 +264,47 @@ cries wolf on a deploy is worse than none: fan-out counts *destinations* (200
 requests to one host is a loop), split exfiltration excludes any body at or above
 the per-request threshold (that one request is what DLP already sees), slow drip
 requires bytes (polling is not exfiltration), and denied requests moved no bytes.
-Exit `0` when no pattern fired, `5` when one did, `64` on a configuration error. Findings keep
+Exit `0` when no pattern fired, `5` when one did, `64` on a configuration error.
+
+### Live-fire red team: a loopback range with ten real probes
+
+Every other security command in this runtime *books* what it was told. This one
+actually sends requests:
+
+```sh
+python3 -m cli security redteam --range vulnerable --book
+python3 -m cli security redteam --range patched          # expects 0 findings
+```
+
+`loopback_range.py` stands up a fixture Web range with ten OWASP-shaped flaws,
+each with a **patched twin**; `attack_engine.py` fires ten probes at it; and
+`dast_join.py` books the hits into the DAST ledger, which previously had nothing
+on the other end of the pipe.
+
+**The safety model is structural, not procedural.** The range binds `127.0.0.1`
+and nothing else, `AttackEngine.__init__` refuses any origin that is not that
+literal address before a payload exists, and the transport re-checks the full URL
+before every request. No flag, env var, or property repoints it at a third party.
+Redirects are not followed: a scanner that follows a redirect attacks wherever
+the target sends it.
+
+**Both directions are asserted**, because either alone proves little:
+
+| direction | what it means | measured |
+| --- | --- | --- |
+| vulnerable range | a miss is a false negative — the failure that reads as "clean" | **10/10 fire** |
+| patched range | a hit is a false positive — how a scanner gets switched off | **0/10 fire** |
+
+The tells cannot be faked by bookkeeping. Injection requires the payload back
+*unescaped* (the patched route HTML-escapes it), insecure design reads the double
+debit rather than the status code, auth failure samples seven attempts per user
+and compares medians because one sample is noise, and logging failure is an
+*absence* observed by reading the audit route before and after a real failure.
+
+Honest scope: this attacks a **fixture**, never a product. The range is not a
+vulnerable application, no probe carries a working exploit for anything outside
+the fixture, and no path reads outside the range's own tree. Exit `0` when
+nothing fired, `5` when a probe did, `64` on a configuration error. Findings keep
 rule identifiers, severities, spans, and masked values only; raw text,
 credentials, and URLs never cross the result boundary.
 

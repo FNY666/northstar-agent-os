@@ -1,3 +1,79 @@
+## Unreleased — live-fire red team: a loopback range and ten real OWASP probes
+
+`dast_scanner.py` books "host-reported observations" and its own docstring draws
+the line: it is *bookkeeping*, and it "never executes HTTP requests itself". That
+left the scanner-shaped gap: **nothing in the repository ever sent an attack**.
+Every finding in the DAST ledger was a claim about a scan that had not happened.
+
+Three modules close it, and the safety model is structural rather than procedural:
+
+* **`loopback_range.py`** — a fixture Web range with ten OWASP-shaped flaws,
+  each with a **patched twin**. The range binds `127.0.0.1` and refuses any other
+  mode; `base_url` re-asserts the literal at read time, so there is no path by
+  which it exposes a non-loopback URL.
+* **`attack_engine.py`** — actually fires the probes. `AttackEngine.__init__`
+  refuses any origin that is not the literal `127.0.0.1`, and the transport
+  re-checks the full URL before every request. There is no constructor argument,
+  env var, or property that repoints it; a red-team tool that can be aimed at a
+  third party by editing a config file is a liability, not a tool. Redirects are
+  deliberately **not** followed — a scanner that follows a redirect is attacking
+  wherever the target points it.
+* **`dast_join.py`** — the join that was missing. Engine hits become DAST
+  observations; engine misses become nothing, deliberately.
+
+**Both directions are asserted**, because either one alone proves little: on the
+vulnerable range all ten probes must fire (a miss is a false negative, and a
+scanner full of those reads as "clean"), and on the patched range none may (a hit
+is a false positive, and a scanner full of those gets switched off). Measured:
+**10/10 fire, 0/10 false positives**.
+
+| # | flaw | tell the detector uses |
+| --- | --- | --- |
+| A01 | admin trusts a client `role` cookie | 200 with the admin body |
+| A02 | secret leaks under a static salt | hash present **and** stable across a repeat request |
+| A03 | query reflected unescaped / concatenated | payload returns **unescaped**, not merely returned |
+| A04 | transfer is not idempotent | the replay is applied a second time |
+| A05 | repository config served from the web root | `[core]` in a 200 |
+| A06 | bundle ships a vulnerable component | a version with a declared advisory |
+| A07 | no attempt limit + enumeration oracle | never locked **and** timing ratio ≥ 1.8× |
+| A08 | artifact has no integrity manifest | no verifiable digest header |
+| A09 | failed logins leave no trace | the audit body **does not change** after a real failure |
+| A10 | fetch proxy follows internal URLs | the internal admin body comes back through it |
+
+The tells are chosen so a *bookkeeping* scan cannot fake them: A03 requires the
+payload back **unescaped** (the patched route returns it HTML-escaped), A04 reads
+the double debit rather than the status, A07 samples seven attempts per user and
+compares medians because one sample is noise, and A09 is an **absence** observed
+by reading the audit route before and after a failure.
+
+**`dast_scanner.CATEGORIES` was widened.** It named eight categories and was
+missing three OWASP Top-10 items — `insecure-design`, `integrity-failure`,
+`vulnerable-component`. Without them a finding could only be filed under a
+neighbouring category, which is a lie the next reader inherits; they are now part
+of the pinned vocabulary rather than coerced.
+
+Two real defects the paired range caught during development, both in the range
+rather than the probes: patched mode still served the vulnerable component
+version (advertising a fix it had not applied), and the audit route reported a
+counter instead of a log, so the "logging failure" tell could not distinguish a
+recorded failure from an unrecorded one. Both fixed; the probes were right.
+
+`cli.py` gains `northstar security redteam --range vulnerable|patched [--attack ID] [--book] [--json]`.
+Exit `0` when nothing fired, `5` when at least one probe did, `64` on a
+configuration error.
+
+Honest scope: this attacks a **fixture**, never a product. The range is not a
+vulnerable application and should never be interesting to attack for real, no
+probe carries a working exploit for anything shipped outside the fixture, and no
+payload reads outside the range's own tree.
+
+Verification: `tests/test_attack_engine.py` adds 20 tests (scope guard, both
+directions, detector shapes, manifest join), `tests/test_dast_join.py` adds 15
+(category coverage, hit booking, miss non-booking), `tests/test_cli.py` adds 9
+end-to-end. The governance bench gains `metrics.redteam_range` (**174/174**, was
+173/173) — the first bench case that sends real requests. `BENCH_VERSION`
+unchanged (v40, existing `redteam` track).
+
 ## Unreleased — network red team: the attacks that only exist across requests
 
 `egress_enforcer.authorize_egress` decides one request at a time and is

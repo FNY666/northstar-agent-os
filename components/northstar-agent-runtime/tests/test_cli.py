@@ -399,6 +399,62 @@ class ParserTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             build_parser().parse_args(["security", "egress-watch", "--help"])
 
+    def test_security_redteam_fires_all_ten_at_a_vulnerable_range(self):
+        code, out, err = run_cli("security", "redteam", "--range", "vulnerable")
+        self.assertEqual((code, err), (5, ""))
+        self.assertIn("probes fired: 10", out)
+        self.assertIn("findings: 10", out)
+        self.assertIn("owasp-a10-ssrf", out)
+        # The range it attacked is loopback, and the output says so.
+        self.assertIn("http://127.0.0.1:", out)
+
+    def test_security_redteam_reports_nothing_against_a_patched_range(self):
+        code, out, err = run_cli("security", "redteam", "--range", "patched")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("probes fired: 10", out)
+        self.assertIn("findings: 0", out)
+
+    def test_security_redteam_books_into_the_dast_ledger(self):
+        code, out, _ = run_cli(
+            "security", "redteam", "--range", "vulnerable", "--book"
+        )
+        self.assertEqual(code, 5)
+        self.assertIn("booked into the DAST ledger: 10 finding(s)", out)
+
+    def test_security_redteam_books_nothing_from_a_patched_range(self):
+        """A clean run must show the misses were skipped on purpose, not lost."""
+
+        code, out, _ = run_cli(
+            "security", "redteam", "--range", "patched", "--book"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("booked into the DAST ledger: 0 finding(s)", out)
+        self.assertIn("unbooked misses (by design): 10", out)
+
+    def test_security_redteam_rejects_an_unknown_attack_id(self):
+        code, _, err = run_cli("security", "redteam", "--attack", "owasp-a99-nope")
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("unknown attack id", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_security_redteam_json_carries_evidence_and_digests(self):
+        code, out, _ = run_cli(
+            "security", "redteam", "--range", "vulnerable",
+            "--attack", "owasp-a10-ssrf", "--json",
+        )
+        self.assertEqual(code, 5)
+        payload = json.loads(out)
+        self.assertEqual(payload["attack"]["mode"], "vulnerable")
+        self.assertEqual(len(payload["attack"]["hits"]), 1)
+        hit = payload["attack"]["hits"][0]
+        self.assertEqual(hit["attack_id"], "owasp-a10-ssrf")
+        self.assertTrue(hit["digest"].startswith("sha256:"))
+        self.assertIn("internal admin body", hit["evidence"])
+
+    def test_security_redteam_help_lists_the_contract(self):
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(["security", "redteam", "--help"])
+
     def test_an_unknown_flag_is_argparse_business(self):
         with self.assertRaises(SystemExit) as caught:
             build_parser().parse_args(["run", "--nope"])
