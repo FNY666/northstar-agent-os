@@ -395,9 +395,10 @@ def _default_runner(goal: str, worktree: Path, session_id: str, phases: CodePhas
 
 
 def _capture_resumed_patch(root: Path, worktree: Path, start_commit: str) -> Path:
-    from code_task import _current_patch
+    from code_task import _current_patch, _temporary_index
 
-    patch = _current_patch(worktree)
+    with _temporary_index(worktree) as index:
+        patch = _current_patch(worktree, index=index)
     path = root / "patch"
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(path, patch)
