@@ -33,6 +33,7 @@ from scripts.swe_bench_integrity import (  # noqa: E402
     InstanceIntegrity,
     IntegrityReport,
     _test_lists,
+    environment_summary,
     judge_instance,
 )
 
@@ -74,6 +75,10 @@ def rejudge(
                     entry.gold_failures_also_passing_when_empty
                 ),
                 failures_under_both=list(entry.failures_under_both),
+                # The repair is what the verdict was produced in.  A
+                # re-judged verdict that drops it reads as if the
+                # published image produced it.
+                environment_repair=entry.environment_repair,
             )
         else:
             item = judge_instance(
@@ -82,6 +87,7 @@ def rejudge(
                 entry.empty_outcome,
                 _test_lists(gold_report),
                 _test_lists(empty_report),
+                environment_repair=entry.environment_repair,
             )
         report.add(item)
     return report
@@ -89,8 +95,12 @@ def rejudge(
 
 def payload_of(report: IntegrityReport, sample: str = "") -> dict[str, Any]:
     """The stored form of the recomputed verdicts."""
+    conditions: dict[str, Any] = {}
+    conditions.update(environment_summary(report.instances))
     return {
+        "schema": "swebench/integrity/v1",
         "sample": sample,
+        "conditions": conditions,
         "summary": report.summary(),
         "instances": [item.to_json() for item in report.instances],
     }

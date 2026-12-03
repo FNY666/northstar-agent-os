@@ -77,6 +77,12 @@ def merge(
 
     merged["instances"] = [verdicts[i] for i in order if i in verdicts]
     merged["summary"] = _summary(merged["instances"])
+    # The grader reports of the probes are kept for every instance, from
+    # whichever side judged it last.  They are what a re-judgement reads,
+    # and the later side's report is the one that matches its verdict.
+    raw = dict(merged.get("raw", {}) or {})
+    raw.update(later.get("raw", {}) or {})
+    merged["raw"] = raw
     # The environment of the merged verdicts is recounted from the
     # instances themselves.  The earlier conditions describe the earlier
     # run, and a later run may have judged some of the instances in a

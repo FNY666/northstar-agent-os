@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from rejudge_integrity import rejudge  # noqa: E402
+from rejudge_integrity import payload_of, rejudge  # noqa: E402
 from swe_bench_integrity import CheckStore, InstanceIntegrity  # noqa: E402
 
 
@@ -134,6 +134,67 @@ class RejudgeTests(unittest.TestCase):
 
             rejudge(check, root, "run1")
             self.assertEqual(check.read_text(encoding="utf-8"), before)
+
+    def test_a_rejudged_verdict_keeps_the_repair_it_was_produced_in(self):
+        """Re-judging does not move a verdict into another environment.
+
+        The rules change and the verdicts are brought up to date; the
+        environment the verdicts came from did not change with them, and
+        a repair dropped here makes the verdict read as if the published
+        image produced it.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            check = root / "check.json"
+            store = CheckStore(check)
+            store.add(InstanceIntegrity(
+                instance_id="a",
+                verdict="trustworthy",
+                gold_outcome="RESOLVED_FULL",
+                empty_outcome="RESOLVED_NO",
+                environment_repair={"repaired_image": "local/derived:1",
+                                    "applied": True}))
+            store.flush()
+
+            report = rejudge(check, root, "run1")
+            self.assertIsNotNone(
+                report.instances[0].environment_repair,
+                "the repair was lost when the verdicts were re-judged")
+
+    def test_the_rejudged_record_says_which_environment_it_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            check = root / "check.json"
+            store = CheckStore(check)
+            store.add(InstanceIntegrity(
+                instance_id="a",
+                verdict="trustworthy",
+                gold_outcome="RESOLVED_FULL",
+                empty_outcome="RESOLVED_NO",
+                environment_repair={"repaired_image": "local/derived:1",
+                                    "applied": True}))
+            store.flush()
+
+            report = rejudge(check, root, "run1")
+            payload = payload_of(report, "sample.json")
+            self.assertIn("repaired derived image (1 tasks)",
+                          payload["conditions"]["environment"])
+
+    def test_the_rejudged_record_is_a_record_of_the_same_kind(self):
+        """A re-judged record is readable as the record it replaces.
+
+        It carries the schema the other records carry, so a reader does
+        not have to know which script produced the file.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            check = root / "check.json"
+            store = CheckStore(check)
+            store.add(InstanceIntegrity(instance_id="a", verdict="trustworthy"))
+            store.flush()
+
+            payload = payload_of(rejudge(check, root, "run1"), "sample.json")
+            self.assertEqual(payload["schema"], "swebench/integrity/v1")
 
 
 if __name__ == "__main__":

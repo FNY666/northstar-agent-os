@@ -89,12 +89,22 @@ class MergeIntegrityTests(unittest.TestCase):
         self.assertEqual(merged["conditions"]["environment"],
                          "published upstream image")
 
-    def test_the_script_runs_from_the_command_line(self):
-        """The merge can be run as a script.
+    def test_the_merged_record_keeps_the_grader_reports(self):
+        """The merged record keeps the reports of both sides.
 
-        The script reaches into the repository for a helper, and a script
-        that cannot be run is not one that gets run.
+        A re-judgement reads them, and the later side's report is the
+        one that matches the verdict it produced.
         """
+        earlier = _earlier()
+        earlier["raw"] = {"b": {"gold": {"resolved": True}}}
+        later = _later()
+        later["raw"] = {"a": {"gold": {"resolved": True},
+                              "empty": {"resolved": False}}}
+        merged = self.mod.merge(earlier, later)
+        self.assertIn("b", merged["raw"])
+        self.assertIn("a", merged["raw"])
+
+    def test_the_script_runs_from_the_command_line(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             earlier = directory / "earlier.json"
