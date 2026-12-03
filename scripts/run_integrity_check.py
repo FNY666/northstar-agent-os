@@ -31,7 +31,12 @@ from scripts.run_swe_bench_eval import (  # noqa: E402
     load_sample,
 )
 from scripts.swe_bench_infra import probe_infra_failure  # noqa: E402
-from scripts.swe_bench_integrity import CheckStore, _test_lists, judge_instance  # noqa: E402
+from scripts.swe_bench_integrity import (  # noqa: E402
+    CheckStore,
+    _test_lists,
+    environment_summary,
+    judge_instance,
+)
 
 
 def _conditions(arguments) -> dict:
@@ -324,6 +329,10 @@ def main(argv: list[str] | None = None) -> int:
         "instances": [item.to_json() for item in report.instances],
         "raw": raw,
     }
+    # The conditions say which environment the verdicts came from, so the
+    # verdicts can be traced back to the image that produced them.  The
+    # store computes it from the repairs the instances carry.
+    payload["conditions"].update(environment_summary(report.instances))
     Path(arguments.output).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(payload["summary"], indent=2))
     for item in report.instances:

@@ -109,6 +109,40 @@ class IntegrityReport:
         return [i.instance_id for i in self.trustworthy]
 
 
+def environment_summary(items: list) -> dict[str, Any]:
+    """Say which environment a set of verdicts came from.
+
+    A verdict from a repaired image is not the same thing as one from the
+    published upstream image: the upstream image could not run the task at
+    all.  The count is taken from the repair each instance carries, not
+    from the image tag, because a tag says what an image is called and a
+    derived image can be called anything.
+    """
+    repaired = [item for item in items if getattr(item, "environment_repair", None)]
+    total = len(items)
+    if not repaired:
+        return {"environment": "published upstream image"}
+    repaired_count = len(repaired)
+    upstream_count = total - repaired_count
+    kinds = []
+    if repaired_count:
+        kinds.append(f"repaired derived image ({repaired_count} tasks)")
+    if upstream_count:
+        kinds.append(f"published upstream image ({upstream_count} tasks)")
+    summary: dict[str, Any] = {"environment": "; ".join(kinds)}
+    if upstream_count:
+        summary["environment_note"] = (
+            "The instances were judged in more than one environment.  The "
+            "ones with a repaired image were judged in a derived image whose "
+            "environment could run them at all; the published upstream image "
+            "crashed on them.  The two groups are not one homogeneous run.")
+    else:
+        summary["environment_note"] = (
+            "Every instance was judged in a repaired derived image.  The "
+            "published upstream image could not run them at all.")
+    return summary
+
+
 class CheckStore:
     """The verdicts of a check, kept on disk as they arrive.
 
@@ -148,6 +182,12 @@ class CheckStore:
                         entry.get("gold_failures_also_passing_when_empty", [])
                     ),
                     failures_under_both=list(entry.get("failures_under_both", [])),
+                    # The repair has to survive a resume.  A check runs for
+                    # days and is written after every instance, so the
+                    # stored file is the only record of what happened; a
+                    # repair dropped here makes the verdict look like the
+                    # published image produced it.
+                    environment_repair=entry.get("environment_repair"),
                 )
             )
 
@@ -171,9 +211,11 @@ class CheckStore:
 
     def payload(self, sample: str = "") -> dict[str, Any]:
         report = self.report()
+        conditions = dict(self.conditions)
+        conditions.update(environment_summary(self.items))
         return {
             "sample": sample,
-            "conditions": self.conditions,
+            "conditions": conditions,
             "summary": report.summary(),
             "instances": [item.to_json() for item in self.items],
             "raw": self.raw,
