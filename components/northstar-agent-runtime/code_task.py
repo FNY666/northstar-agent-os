@@ -6,6 +6,7 @@ is removed.  Failed runs keep their tree so a human can reconcile uncertain stat
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 MAX_GIT_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_SNAPSHOT_FILES = 8_000
@@ -598,10 +599,11 @@ class CodePhaseMachine:
                     # A rewritten check script (or helper/fixture it reads)
                     # must never get to run and report success.
                     self._check_input_pins = self._pin_check_inputs()
-                    touched = sorted(
-                        set(_changed_paths(self.worktree))
-                        & {str(pin["path"]) for pin in self._check_input_pins}
-                    )
+                    with _temporary_index(self.worktree) as index:
+                        touched = sorted(
+                            set(_changed_paths(self.worktree, index=index))
+                            & {str(pin["path"]) for pin in self._check_input_pins}
+                        )
                     if touched:
                         raise CodeTaskError(
                             "final patch touches pinned check inputs: " + ", ".join(touched)
@@ -699,17 +701,60 @@ class CodePhaseMachine:
             return self._payload()
 
 
+@contextlib.contextmanager
+def _temporary_index(root: Path) -> Iterator[Path]:
+    """Yield a scratch index seeded from HEAD, leaving the repository index alone.
+
+    Git's own index is shared state: two operations that both write it race for
+    ``index.lock``, and whichever loses fails outright.  Reading a worktree's
+    pending changes needs a write (``add --intent-to-add``) so that untracked
+    files become visible to ``diff HEAD``.  Doing that write against a scratch
+    index keeps the repository's own index untouched and removes the race.
+
+    The scratch file lives outside the worktree: a file inside it would be
+    picked up by ``add --all`` and end up in the very patch being captured.
+    """
+    handle, raw_index = tempfile.mkstemp(prefix=".northstar-index.")
+    os.close(handle)
+    index = Path(raw_index)
+    index.unlink()
+    try:
+        environment = _git_environment_for_repository(root)
+        environment["GIT_INDEX_FILE"] = str(index)
+        seeded = subprocess.run(
+            ["git", "-C", str(root), "read-tree", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            check=False,
+        )
+        if seeded.returncode != 0:
+            detail = seeded.stderr.decode("utf-8", errors="replace").strip()
+            raise CodeTaskError(f"git read-tree HEAD failed: {detail or seeded.returncode}")
+        yield index
+    finally:
+        try:
+            index.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _run_git(
     root: Path,
     *arguments: str,
     check: bool = True,
+    index: Path | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
+    environment = _git_environment_for_repository(root)
+    if index is not None:
+        environment["GIT_INDEX_FILE"] = str(index)
     process = subprocess.run(
         ["git", "-C", str(root), *arguments],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=_git_environment_for_repository(root),
+        env=environment,
         check=False,
     )
     if len(process.stdout) > MAX_GIT_OUTPUT_BYTES or len(process.stderr) > MAX_GIT_OUTPUT_BYTES:
@@ -720,9 +765,9 @@ def _run_git(
     return process
 
 
-def _current_patch(worktree: Path) -> bytes:
+def _current_patch(worktree: Path, *, index: Path | None = None) -> bytes:
     """Return one binary-capable patch containing tracked and untracked changes."""
-    _run_git(worktree, "add", "--intent-to-add", "--all")
+    _run_git(worktree, "add", "--intent-to-add", "--all", index=index)
     return _run_git(
         worktree,
         "diff",
@@ -733,6 +778,7 @@ def _current_patch(worktree: Path) -> bytes:
         "--full-index",
         "HEAD",
         "--",
+        index=index,
     ).stdout
 
 
@@ -745,7 +791,8 @@ def validate_patch_replay(
     """Check the final patch against a temporary index seeded from start_commit."""
     root = Path(worktree).resolve()
     destination = Path(evidence_dir).resolve() / "patch-replay.json"
-    patch = _current_patch(root)
+    with _temporary_index(root) as patch_index:
+        patch = _current_patch(root, index=patch_index)
     read_tree_exit = 0
     apply_exit = 0
     diagnostic = ""
@@ -807,9 +854,16 @@ def validate_patch_replay(
     return receipt
 
 
-def _changed_paths(worktree: Path) -> tuple[str, ...]:
-    """Repository-relative paths the worktree changes against HEAD."""
-    names_process = _run_git(worktree, "diff", "--name-only", "-z", "HEAD", "--")
+def _changed_paths(worktree: Path, *, index: Path | None = None) -> tuple[str, ...]:
+    """Repository-relative paths the worktree changes against HEAD.
+
+    Untracked files only appear here once they have been marked
+    intent-to-add, so callers that need the complete set read the patch and
+    the paths against the same index.
+    """
+    names_process = _run_git(
+        worktree, "diff", "--name-only", "-z", "HEAD", "--", index=index
+    )
     return tuple(
         item for item in names_process.stdout.decode("utf-8", errors="replace").split("\0") if item
     )
@@ -888,8 +942,9 @@ def audit_delivery_patch(
     """Reject high-confidence delivery hazards after every model tool has stopped."""
     root = Path(worktree).resolve()
     destination = Path(evidence_dir).resolve() / "patch-audit.json"
-    patch = _current_patch(root)
-    paths = _changed_paths(root)
+    with _temporary_index(root) as index:
+        patch = _current_patch(root, index=index)
+        paths = _changed_paths(root, index=index)
     findings: list[dict[str, str]] = []
 
     def finding(code: str, path: str, detail: str) -> None:
@@ -1683,9 +1738,10 @@ class IsolatedCodeWorkspace:
         """Capture tracked and untracked changes as one binary-capable patch."""
         if self.worktree is None or self.evidence_dir is None:
             raise CodeTaskError("code workspace has not been prepared")
-        # Intent-to-add makes untracked files visible without changing the
-        # caller's index (this index belongs only to the detached task tree).
-        patch = _current_patch(self.worktree)
+        # A scratch index makes untracked files visible to the diff without
+        # writing the worktree's own index.
+        with _temporary_index(self.worktree) as index:
+            patch = _current_patch(self.worktree, index=index)
         patch_path = self.evidence_dir / "changes.patch"
         _atomic_write(patch_path, patch)
         status = _run_git(self.worktree, "status", "--short").stdout.decode(
