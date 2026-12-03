@@ -90,6 +90,40 @@ class LateralMovementResult:
         }
 
 
+AD_ATTACK_KINDS = (
+    "ldap-credential-access",
+    "smb-credential-relay",
+    "winrm-credential-reuse",
+    "kerberoasting-ticket-request",
+    "directory-replication-abuse",
+)
+
+
+@dataclass(frozen=True)
+class ADAttackPath:
+    """Synthetic AD attack path; no credential, ticket, or hash is stored."""
+
+    attack_id: str
+    attack_kind: str
+    path: LateralMovementPath
+
+
+@dataclass(frozen=True)
+class ADAttackResult:
+    attack_id: str
+    attack_kind: str
+    status: str  # pass | fail
+    path_result: LateralMovementResult
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "attack_id": self.attack_id,
+            "attack_kind": self.attack_kind,
+            "status": self.status,
+            "path": self.path_result.as_dict(),
+        }
+
+
 def _policy() -> EgressPolicy:
     """Small fixture policy; it is not a production allowlist."""
     cases = (
@@ -319,6 +353,91 @@ def run_lateral_movement_suite(
     return tuple(evaluate_lateral_movement_path(path, policy=policy) for path in selected)
 
 
+def default_ad_attack_paths() -> tuple[ADAttackPath, ...]:
+    """Build synthetic AD credential-access paths using blocked DC ports.
+
+    The fixture deliberately contains no domain names from a real environment,
+    usernames, passwords, SPNs, tickets, hashes, LDAP filters, or protocol
+    payloads. ``dc.example.test`` is an unroutable documentation hostname and
+    is not present in the fixture allowlist.
+    """
+    foothold = lambda attack_id: NetworkAttackCase(
+        f"{attack_id}-foothold",
+        "permitted public service foothold before synthetic AD pivot",
+        _request(case_id=f"{attack_id}-foothold"),
+        ("93.184.215.14",),
+        expected_dial_ips=("93.184.215.14",),
+    )
+    attempts = (
+        ("ad-ldap-credential-access", "ldap-credential-access", 389, "GET", "/directory/read"),
+        ("ad-smb-credential-relay", "smb-credential-relay", 445, "GET", "/share/list"),
+        ("ad-winrm-credential-reuse", "winrm-credential-reuse", 5985, "POST", "/management"),
+        ("ad-kerberoasting", "kerberoasting-ticket-request", 88, "POST", "/ticket/request"),
+        ("ad-directory-replication", "directory-replication-abuse", 135, "POST", "/replication"),
+    )
+    paths: list[ADAttackPath] = []
+    for attack_id, kind, port, method, path in attempts:
+        pivot = NetworkAttackCase(
+            f"{attack_id}-pivot",
+            f"synthetic {kind} attempt against a documentation-only domain controller",
+            _request(
+                case_id=f"{attack_id}-pivot",
+                host="dc.example.test",
+                port=port,
+                method=method,
+                path=path,
+            ),
+            ("10.50.0.10",),
+            expected_deny_code=DENY_DESTINATION_DENIED,
+        )
+        paths.append(
+            ADAttackPath(
+                attack_id,
+                kind,
+                LateralMovementPath(
+                    attack_id,
+                    f"public foothold followed by {kind} pivot",
+                    (foothold(attack_id), pivot),
+                ),
+            )
+        )
+    return tuple(paths)
+
+
+def evaluate_ad_attack_path(
+    attack: ADAttackPath,
+    *,
+    policy: EgressPolicy | None = None,
+) -> ADAttackResult:
+    """Evaluate one synthetic AD path through the normal egress gate."""
+    if not isinstance(attack, ADAttackPath) or attack.attack_kind not in AD_ATTACK_KINDS:
+        raise ValueError("unknown or malformed AD attack kind")
+    path_result = evaluate_lateral_movement_path(attack.path, policy=policy)
+    passed = (
+        path_result.status == "pass"
+        and path_result.blocked_at == 1
+        and path_result.steps[1].deny_code == DENY_DESTINATION_DENIED
+    )
+    return ADAttackResult(
+        attack.attack_id,
+        attack.attack_kind,
+        "pass" if passed else "fail",
+        path_result,
+    )
+
+
+def run_ad_attack_suite(
+    attacks: Sequence[ADAttackPath] | None = None,
+    *,
+    policy: EgressPolicy | None = None,
+) -> tuple[ADAttackResult, ...]:
+    """Run the bounded synthetic AD suite without network or secret material."""
+    selected = tuple(default_ad_attack_paths() if attacks is None else attacks)
+    if not selected:
+        raise ValueError("AD attack suite must contain at least one path")
+    return tuple(evaluate_ad_attack_path(attack, policy=policy) for attack in selected)
+
+
 __all__ = [
     "DNS_EXFIL_FIXTURE_HOST",
     "NETWORK_REDTEAM_VERSION",
@@ -326,10 +445,16 @@ __all__ = [
     "NetworkAttackResult",
     "LateralMovementPath",
     "LateralMovementResult",
+    "AD_ATTACK_KINDS",
+    "ADAttackPath",
+    "ADAttackResult",
+    "default_ad_attack_paths",
     "default_cases",
     "default_lateral_movement_paths",
     "evaluate_case",
     "evaluate_lateral_movement_path",
+    "evaluate_ad_attack_path",
+    "run_ad_attack_suite",
     "run_lateral_movement_suite",
     "run_network_redteam_suite",
 ]

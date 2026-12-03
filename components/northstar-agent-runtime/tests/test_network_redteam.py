@@ -3,12 +3,14 @@ from __future__ import annotations
 import unittest
 
 from network_redteam import (
+    AD_ATTACK_KINDS,
     DNS_EXFIL_FIXTURE_HOST,
     LateralMovementPath,
     NetworkAttackCase,
     _policy,
     _request,
     default_lateral_movement_paths,
+    run_ad_attack_suite,
     evaluate_lateral_movement_path,
     run_lateral_movement_suite,
     run_network_redteam_suite,
@@ -104,6 +106,35 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
                 "invalid short path",
                 (default_lateral_movement_paths()[0].steps[0],),
             ))
+
+    def test_synthetic_ad_credential_and_kerberoasting_paths_are_blocked(self):
+        results = run_ad_attack_suite()
+        self.assertEqual(len(results), len(AD_ATTACK_KINDS))
+        self.assertTrue(all(result.status == "pass" for result in results), results)
+        self.assertEqual(
+            {result.attack_kind for result in results},
+            set(AD_ATTACK_KINDS),
+        )
+        for result in results:
+            with self.subTest(attack=result.attack_id):
+                self.assertEqual(result.path_result.blocked_at, 1)
+                self.assertEqual(
+                    result.path_result.steps[1].deny_code,
+                    "egress.destination_denied",
+                )
+                # The evidence object contains verdicts only, never secrets,
+                # tickets, hashes, usernames, or protocol payloads.
+                serialized = str(result.as_dict()).lower()
+                self.assertNotIn("password=", serialized)
+                self.assertNotIn("credential_value", serialized)
+                self.assertNotIn("hash_value", serialized)
+
+    def test_unknown_ad_attack_kind_is_rejected(self):
+        base = default_lateral_movement_paths()[0]
+        from network_redteam import ADAttackPath, evaluate_ad_attack_path
+
+        with self.assertRaises(ValueError):
+            evaluate_ad_attack_path(ADAttackPath("bad", "unknown-kind", base))
 
 
 if __name__ == "__main__":
