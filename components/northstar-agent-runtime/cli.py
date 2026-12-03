@@ -114,6 +114,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  northstar sessions list --workspace .\n"
             "  northstar bench\n"
             "  northstar security assess --text 'review this input'\n"
+            "  northstar security exposure --findings findings.json\n"
+            "  northstar security egress-watch --observations obs.json\n"
+            "  northstar security redteam --range vulnerable --json\n"
             "  northstar agent --workspace . 'summarise README' --provider scripted --scripted-text ok\n"
             "  northstar new my-project\n"
             "  northstar plugin install ./my-bundle --workspace . && northstar plugin verify --workspace .\n"
@@ -447,6 +450,64 @@ def build_parser() -> argparse.ArgumentParser:
     assess.add_argument("--tool-name", default=None, metavar="NAME", help="declared tool name for URL inspection")
     assess.add_argument("--url", default=None, help="declared tool URL; inspected locally and never fetched")
     assess.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    exposure = security_actions.add_parser(
+        "exposure",
+        help="collapse matched CVEs into reachability/fix/attack-path evidence (read-only)",
+    )
+    exposure.add_argument(
+        "--findings",
+        default="-",
+        metavar="PATH",
+        help="JSON file with a \"findings\" array ({\"component_id\", \"cve_id\", \"severity\"}); '-' for stdin",
+    )
+    exposure.add_argument(
+        "--evidence",
+        default="",
+        metavar="PATH",
+        help="optional JSON file of host-recorded evidence (reachability/fix/attack_path arrays)",
+    )
+    exposure.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    egress_watch = security_actions.add_parser(
+        "egress-watch",
+        help="report cross-request egress patterns: DNS rebind, credential reuse, split exfil, drip, fan-out",
+    )
+    egress_watch.add_argument(
+        "--observations",
+        default="-",
+        metavar="PATH",
+        help="JSON file with an \"observations\" array of decided requests; '-' for stdin",
+    )
+    egress_watch.add_argument(
+        "--window-seconds",
+        type=float,
+        default=None,
+        metavar="N",
+        help="logical-seconds window; defaults to the module value",
+    )
+    egress_watch.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    redteam = security_actions.add_parser(
+        "redteam",
+        help="start a loopback range and fire the OWASP probes at it (127.0.0.1 only)",
+    )
+    redteam.add_argument(
+        "--range",
+        choices=("vulnerable", "patched"),
+        default="vulnerable",
+        help="which range to stand up and attack (default: vulnerable)",
+    )
+    redteam.add_argument(
+        "--attack",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="probe only this attack id (repeatable); default is all ten",
+    )
+    redteam.add_argument(
+        "--book",
+        action="store_true",
+        help="also book the results into the DAST ledger and print its finding count",
+    )
+    redteam.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     new_proj = sub.add_parser("new", help="scaffold a governed project (config, agents, hooks guide, CI recipe)")
     new_proj.add_argument("directory", help="directory to create (must not exist, or be empty unless --force)")
     new_proj.add_argument("--force", action="store_true", help="write the template files into a non-empty directory (never deletes)")
@@ -1211,6 +1272,258 @@ def _run_code_reconcile(args: argparse.Namespace) -> int:
     } else 2
 
 
+def _run_security_redteam(args: argparse.Namespace) -> int:
+    """Stand up a loopback range and actually attack it.
+
+    This is the only command in the runtime that fires real HTTP requests, and
+    the reason it is safe is structural rather than procedural: the range binds
+    ``127.0.0.1`` and nothing else, and ``AttackEngine`` refuses any origin that
+    is not that literal address before a payload is built. There is no flag
+    that points it elsewhere.
+
+    Exit codes: 0 when nothing fired, 5 when at least one probe fired, 64 on a
+    configuration error - the same shape as ``security assess``.
+    """
+    from attack_engine import AttackError, attack_ids, run_against
+    from loopback_range import RangeError
+
+    known = set(attack_ids())
+    wanted = list(args.attack or [])
+    unknown = sorted(set(wanted) - known)
+    if unknown:
+        print(f"configuration error: unknown attack id(s): {unknown}", file=sys.stderr)
+        return USAGE_ERROR
+    try:
+        report = run_against(args.range, attacks=wanted or None)
+        booked = None
+        if args.book:
+            from dast_join import join_manifest, scan_range
+            from dast_scanner import DASTScanner
+
+            scanner = DASTScanner()
+            from dast_join import register_attacks
+
+            register_attacks(scanner, seq_start=0)
+            _, scan = scan_range(scanner, report, seq=100)
+            booked = {"manifest": join_manifest(report), "findings": len(scan.findings)}
+    except (AttackError, RangeError) as error:
+        print(f"configuration error: {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    if args.json:
+        payload = {"attack": report.as_dict()}
+        if booked is not None:
+            payload["booked"] = booked
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    else:
+        print(f"range: {report.mode} at {report.origin}")
+        print(f"probes fired: {len(report.results)}  requests: {report.requests_made}")
+        print(f"findings: {len(report.hits)}")
+        for result in report.results:
+            mark = "!" if result.hit else "-"
+            print(f"  {mark} {result.attack_id} [{result.category}/{result.severity}]")
+            if result.hit:
+                print(f"      {result.evidence}")
+        if booked is not None:
+            print(f"booked into the DAST ledger: {booked['findings']} finding(s)")
+            dropped = booked["manifest"]["deliberately_unbooked_misses"]
+            print(f"unbooked misses (by design): {dropped}")
+        if report.mode == "patched" and report.hits:
+            print("note: probes fired against a patched range - these are false positives")
+    return 5 if report.hits else 0
+
+
+def _run_security_egress_watch(args: argparse.Namespace) -> int:
+    """Report the network-red-team shapes that only exist across requests.
+
+    Input is a list of *decisions that already happened* - the sidecar's own
+    view of each request - never a target. The monitor never decides anything:
+    a finding is evidence for a human, and turning a fan-out heuristic into a
+    hard deny is how an egress gateway starts refusing legitimate deploys.
+
+    Exit codes: 0 when no pattern fired, 5 when at least one did, 64 on a
+    configuration error. `clean` means the ledger was empty, never "benign".
+    """
+    from egress_watch import (
+        EgressWatch,
+        EgressWatchError,
+        egress_watch_event,
+    )
+
+    def _load(path: str) -> Any:
+        raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+        return json.loads(raw)
+
+    try:
+        payload = _load(args.observations)
+        if isinstance(payload, list):
+            observations = payload
+        elif isinstance(payload, dict):
+            observations = payload.get("observations")
+        else:
+            observations = None
+        if not isinstance(observations, list):
+            raise EgressWatchError(
+                "observations input must be a JSON array or an object with an "
+                "\"observations\" array"
+            )
+        watch = EgressWatch(
+            **({"window_seconds": args.window_seconds} if args.window_seconds else {})
+        )
+        for item in observations:
+            if not isinstance(item, dict):
+                raise EgressWatchError("each observation must be a JSON object")
+            watch.observe_decision(
+                agent_id=item["agent_id"],
+                host=item["host"],
+                port=int(item["port"]),
+                path=str(item.get("path", "/")),
+                at=float(item["at"]),
+                allowed=bool(item["allowed"]),
+                body_len=int(item.get("body_len", 0)),
+                body_digest=str(item.get("body_digest", "")),
+                credential_digest=str(item.get("credential_digest", "")),
+                resolved=item.get("resolved", ()),
+            )
+        report = watch.check(0)
+    except (EgressWatchError, ValueError, OSError, KeyError, TypeError) as error:
+        print(f"configuration error: {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "report": report.as_dict(),
+                    "audit": egress_watch_event(report, seq=0, actor="cli"),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"verdict: {report.verdict.value}")
+        print(f"observed: {report.observed}  findings: {len(report.findings)}")
+        for finding in report.findings:
+            print(
+                f"  ! {finding.agent_id} {finding.code} severity={finding.severity}"
+            )
+            for key in sorted(finding.detail):
+                value = finding.detail[key]
+                print(f"      {key}: {value}")
+        if report.verdict.value == "clean":
+            print("note: 'clean' means nothing was observed, not that traffic is benign")
+        elif report.verdict.value == "no_pattern":
+            print("note: 'no_pattern' means no configured shape fired, not that traffic is benign")
+    return 5 if report.findings else 0
+
+
+def _run_security_exposure(args: argparse.Namespace) -> int:
+    """Collapse matched CVEs into an evidence-based queue.
+
+    Input is the *output* of a scan, not a target: a JSON object with a
+    ``findings`` array of ``{component_id, cve_id, severity}`` (a
+    ``vuln_scanner`` report's ``findings`` drops in unchanged).  Evidence is
+    optional and host-recorded; anything not recorded stays a gap.
+
+    Exit codes match ``security assess``: 0 when nothing needs action, 5 when
+    at least one finding does, 64 on a configuration error.  ``unknown`` is
+    never treated as clean - a gap exits 5.
+    """
+    from exploitability import (
+        AttackPath,
+        AttackerControl,
+        ExploitabilityError,
+        ExploitabilityLedger,
+        FixState,
+        Reachability,
+        exploitability_audit_event,
+    )
+
+    def _load(path: str) -> Any:
+        raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+        return json.loads(raw)
+
+    try:
+        payload = _load(args.findings)
+        if isinstance(payload, list):
+            findings = payload
+        elif isinstance(payload, dict):
+            findings = payload.get("findings")
+        else:
+            findings = None
+        if not isinstance(findings, list):
+            raise ExploitabilityError(
+                "findings input must be a JSON array or an object with a \"findings\" array"
+            )
+        ledger = ExploitabilityLedger()
+        ledger.declare_from_scan(findings)
+
+        if args.evidence:
+            evidence = _load(args.evidence)
+            if not isinstance(evidence, dict):
+                raise ExploitabilityError("evidence input must be a JSON object")
+            for item in evidence.get("reachability", []):
+                ledger.record_reachability(
+                    item["component_id"],
+                    item["cve_id"],
+                    Reachability(item["reachability"]),
+                    AttackerControl(item.get("attacker_control", "unknown")),
+                    reference=item.get("reference", ""),
+                )
+            for item in evidence.get("fix_state", []):
+                ledger.record_fix_state(
+                    item["component_id"],
+                    item["cve_id"],
+                    FixState(item["fix_state"]),
+                    item.get("fixed_version", ""),
+                    reference=item.get("reference", ""),
+                )
+            for item in evidence.get("attack_path", []):
+                ledger.record_attack_path(
+                    item["component_id"],
+                    item["cve_id"],
+                    AttackPath(item["attack_path"]),
+                    mitigation_present=bool(item.get("mitigation_present", False)),
+                    public_exploit=bool(item.get("public_exploit", False)),
+                    weaponised=bool(item.get("weaponised", False)),
+                    reference=item.get("reference", ""),
+                )
+        report = ledger.assess(0)
+    except (ExploitabilityError, ValueError, OSError, KeyError, TypeError) as error:
+        print(f"configuration error: {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "report": report.as_dict(),
+                    "audit": exploitability_audit_event(report, seq=0, actor="cli"),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"posture: {report.posture.value}")
+        print(f"findings: {len(report.verdicts)}  needs action: {len(report.needs_action)}")
+        for verdict in report.verdicts:
+            mark = "!" if verdict.needs_action else "-"
+            print(
+                f"  {mark} {verdict.component_id}/{verdict.cve_id} "
+                f"severity={verdict.severity} exposure={verdict.exposure.value} "
+                f"disposition={verdict.disposition}"
+            )
+            if verdict.needs_action:
+                print(f"      reasons: {', '.join(verdict.reasons)}")
+        if report.needs_action:
+            print(
+                "note: 'unknown' means evidence was not recorded, not that the finding is safe"
+            )
+    return 5 if report.needs_action else 0
+
+
 def _run_security_assess(args: argparse.Namespace) -> int:
     from defensive_agent import assess
 
@@ -1558,6 +1871,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return run_bench_command(args)
             return handler(args)
         if args.command == "security":
+            if args.security_action == "exposure":
+                return _run_security_exposure(args)
+            if args.security_action == "egress-watch":
+                return _run_security_egress_watch(args)
+            if args.security_action == "redteam":
+                return _run_security_redteam(args)
             if args.security_action != "assess":
                 parser.parse_args(["security", "assess", "--help"])
                 return 0

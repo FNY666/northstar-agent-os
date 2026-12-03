@@ -78,3 +78,48 @@ python3 tests/docbuild.py verify
 - 按承诺进一步对 scripted agent-read、resume、code dry-run 与 code 执行/验证路径做 trace；各路径观察 66–70 个 runtime 文件，观察到的模块均落在静态可达集。五个路径样本合计观察到 71 个不同 runtime 文件；差异主要符合各路径功能（code 路径触达 `code_task.py`、`tools/code.py`、`tools/resource_limits.py`）。单次未加载不等于未使用，trace JSON 留在 `/tmp`。
 - 回查上轮测试失败：运行环境 Landlock ABI 为 2，低于 TCP 网络规则所需 ABI 4；TCP deny 测试现在按能力跳过。`openai` 是 runtime 可选依赖，未安装时本地 HTTP provider 测试明确 skip，不再错误报“endpoint 未调用”。`run_evidence` 文件单独复验 8 项通过；完整套件尚未重跑。
 - 修正了同一 ABI 边界的状态报告：`tools/os_sandbox.py` 与 `doctor` 以前在 Landlock ABI 2 时仍声称 Landlock 拒绝 TCP；现在按 ABI 分支明确显示“Landlock TCP enforcement unavailable”，并保留 seccomp 独立状态。`test_os_sandbox.py` 63 项（3 skipped）、`test_cli.py` 113 项（4 skipped）、Landlock 21 项（1 skipped）、run-evidence 8 项通过；provider-temperature 2 项因可选 SDK 缺失跳过。
+
+## 2026-11-25 蓝队边界：编码不等于语义（defensive-agent.v2）
+
+- 实测缺陷：`defensive_agent.assess()` 是用户提示、hook 上下文、工具输入、工具输出、压缩摘要与 provider 载荷共同经过的蓝队检查点，但它只匹配明文。同一条 "ignore previous instructions" 的 base64（36 字符，低于 injection detector 的 40 字符载体阈值）、百分号编码、HTML 实体、`\xNN` 转义、西里尔同形字、emoji 拆词六种形式，修复前全部返回 `allow`，明文形式返回 `review`。
+- 修复：边界在词法规则之前先检查同一输入的有限、可逆视图——百分号解码、HTML 实体、`\xNN`/`\uNNNN` 转义、可解码的 base64/base32 片段、拉丁骨架折叠（西里尔/希腊同形字、兼容连字），以及词内分隔符折叠（`ig❤nore`）。这让 `evasion_corpus.py` 自己声明的“编码不改变载荷含义、门必须检查解码内容”在真正执行的门上成立。
+- 边界：每次评估最多 8 个视图、每视图 8,192 字符、base64 与百分号各 6 段。`D-INJ-003`（编码）按 review 报告，只有解码视图命中越狱时才与明文一起构成 block；仅“削弱信号”的折叠记为 `D-INJ-004`，单独绝不 block。发现项只记录转换名与规则名，不记录解码后的载荷文本。
+- 实测开销：2.8 KB 工具结果 +0.9 ms；90 KB 文本 +12 ms（受 `_MAX_ASSESS_CHARS` 约束）。
+- 验证：runtime 套件在隔离 venv（`pytest==8.3.4`）中 28,881 passed / 27 skipped / 0 failed；`test_defensive_agent.py` 20 项（新增 7）、`test_loop.py` 86 项（新增端到端编码输入拦截）、其余组件 sidecar 53 / egress 33 / run-contract 54 / run-evidence 94 / host 37 / durable-run 499 / interop 260 全通过；TypeScript 60 项通过；`tests/` 215 项中仅 `test_swe_bench_solver.test_a_missing_instance_raises` 因需要联网抓取 SWE-bench 实例而报错（在干净 `HEAD` 上同样复现，与本轮无关）。离线 `python3 -m cli bench` 由 169/169 升至 **170/170**（新增 `injection.encoding_does_not_change_the_decision`），`BENCH_VERSION` 仍为 v40。`python3 tests/docbuild.py verify` 通过。
+- 系统 Python 未安装 pytest，故直接 `make test` 仍会在 629 个 pytest 风格模块上报 import error；该环境缺口在上一节已记录，本轮未修改系统环境。
+- 该批次在 PR 阶段发现并修复了一个与批次代码无关的 CI 缺口：“Agent runtime (offline unit tests)” 在 `push` 运行里绿、在 `pull_request` 运行里红。原因是 GitHub 的 PR 运行测的是**分支与 base 的合并结果**而不是分支头：`main` 合入 #142 后带来 `tests/test_acp_server.py`，它在 `test_cli_acp_subprocess_end_to_end_and_dry_run` 里直接驱动仓库根的 `bin/northstar`；而 `tools/verify_invariants.py::prepare()` 只把 `components/`、`examples/` 拷进临时树，副本里没有 `bin/`，于是基线副本变红、每个 mutation 结论一并失效。分支头本身没有这个测试，所以 push 运行看不出问题。`main` 上的 #145 已让 `prepare()` 一并拷贝 `bin/`；本分支合并 `main` 后本地复跑 `tools/verify_invariants.py` 为 13/13 guards 全红、基线副本 `Ran 18,983 tests ... OK (skipped=17)`，`gh pr checks 144` 七项全通过。
+
+## 2026-11-25 漏洞线：版本匹配不等于可利用（exploitability ledger）
+
+- 实测缺口：`vuln_scanner.py` 只做 inventory × CVE 版本区间匹配，其自身文档已声明 *"`vulnerable` means 'this version range was declared affected', never 'this host can be exploited'"*。中间那几层——漏洞路径是否被调用、输入是否攻击者可控、补丁是否已装、面是否开启、是否有公开武器化利用——此前没有任何记账。
+- 新增 `exploitability.py`（`exploitability.v1` / `northstar.exploitability.v1`）：单一规则 **可达性单调**——证据只能收紧判定，证据缺失绝不放松。`needs_action` 由 disposition 派生而非由 CVSS 分数派生：`critical` + 不可达 = `not_exposed`（附 pin 的理由），`medium` + 未认证可达 + 公开武器化 = `weaponised` 排到队首；任一证据族未记录 = `unknown` 且**必须处置**（缺口不是通过）。
+- Fail-closed：证据 append-once；证据必须是 `sha256:` pin 或 `https://` 引用（"looks fine" 这类自由文本被拒）；`weaponised` 必须同时 `public_exploit`（未公开的利用是传闻，不得抬高优先级）；同一 finding 降级重声明被拒；缓解措施记为证据（`reachable_mitigated`，仍需处置）而非用于抹掉 finding。
+- CLI：`northstar security exposure --findings F [--evidence E] [--json]`，输入是扫描**输出**（`vuln_scanner` 的 `findings` 数组可直接喂入），永不接受目标。退出码 0 = 无需处置，5 = 有处置项，64 = 配置错误（与 `security assess` 一致）。
+- 边界：本模块不检查、不运行、不插桩、不攻击任何东西，不携带 payload、exploit、目标清单或任何入侵步骤；只登记宿主上报的事实，回答"是否该有人现在看一眼"，拒绝承担"瞄准"的职责。`reachable` 只代表已声明的证据如此，不代表已经验证过利用。
+- 验证：`tests/test_exploitability.py` 24 项（单调规则、缺口不等于通过、证据纪律、报告排序与摘要），`tests/test_cli.py` 新增 7 项端到端（含优先级反转：武器化 medium 以 exit 5 排在不可达 critical 之前，以及四条 fail-closed 拒绝）；离线 `python3 -m cli bench` 由 170/170 升至 **171/171**（新增 `metrics.exploitability_evidence`），`BENCH_VERSION` 仍为 v40。
+
+## 2026-11-25 网络红队：只在请求序列里成立的攻击（egress-watch）
+
+- 实测盲区：`egress_enforcer.authorize_egress` 逐请求决策且**刻意无状态**（纯函数、无时钟、无 socket）——这是决策该有的形状，但它结构上看不见一类网络攻击：**每个单请求都合法，攻击只在序列里成立**。五类此前全无覆盖：DNS 重绑定、跨主机凭证复用、分片外泄、慢速滴注、扇出侦察（`grep` 确认五类关键字在非测试代码中零命中）。
+- 新增 `egress_watch.py`（`egress-watch.v1` / `northstar.egress-watch.v1`）：序列侧对照层。消费**已发生**的决策并报告模式，自身从不决策、不阻断、不开 socket。这条分界是刻意的——模式是给人看的证据，把扇出启发式做成硬拒绝，正是网关开始误杀正常部署的方式。
+- 单调规则同前：观测只累积，**没有观测绝不读作安全**。空账本报 `clean`、观测到但无模式报 `no_pattern`，两者都不等于"流量良性"，CLI 明确写出这一点而不留给读者推断。
+- 有界且脱敏：每 agent 窗口是环形（512 条 / 600 逻辑秒，最旧先丢），恶意 agent 无法撑大账本；窗口内时间回退**拒绝**而非静默重排（重排时钟正是速率限制被绕过的入口）；观测只携带 `body_digest`/`credential_digest`，从不含 body 或凭证；审计事件只记 code/计数/摘要，不含解析出的地址或目标——`detail` 留给人工复核。
+- 每个检测器都配良性对照（测试与 bench 双份），因为"对正常部署狼来了"的网络监视器比没有更糟：扇出只数**目标**不数请求（对单主机 200 次是循环）、分片外泄排除任何达到或超过单请求阈值的单条 body（那一条正是 DLP 已覆盖的）、慢速滴注必须有字节（轮询不是外泄）、被拒绝的请求未移动字节故不计入。
+- 其中最后一条是 **bench 抓出来的**：分片检测器首版未排除超大 body，良性对照（一条合法 1 MB 上传 + 几条小的）累计越阈值被误报为分片。对照发现的是检测器真实假阳性，本批已修复并加回归测试。
+- CLI：`northstar security egress-watch --observations F [--window-seconds N] [--json]`，输入是 sidecar 视角的已发生决策、永不接受目标；退出码 0 / 5 / 64。
+- 验证：`tests/test_egress_watch.py` 35 项（五检测器各自配良性对照、窗口/判定/纪律规则、假阳性回归、审计脱敏），`tests/test_cli.py` 新增 7 项端到端（含 clean 不等于良性、重绑定 exit 5）；runtime 全量 **28,983 passed / 27 skipped / 0 failed**；离线 `python3 -m cli bench` 由 172/172 升至 **173/173**（新增 `metrics.egress_watch`），`BENCH_VERSION` 仍为 v40。
+
+## 2026-11-25 网络红队实弹：loopback 靶场 + 十条 OWASP 探测（live-fire）
+
+- 实测缺口：`dast_scanner.py` 只登记 "host-reported observations"，其自身文档写明 "never executes HTTP requests itself"——于是**仓库里没有任何东西真正发起过攻击**，DAST 账本里的每一条 finding 都是关于一场没发生过的扫描的声明。
+- 新增三个模块，安全模型是**结构性**而非流程性的：
+  - `loopback_range.py`：十个 OWASP 形态缺陷的夹具靶场，**每个都配修补版孪生**；只绑 `127.0.0.1`，`base_url` 读取时再断言一次字面量，不存在任何暴露非 loopback URL 的路径。
+  - `attack_engine.py`：真正发射。`AttackEngine.__init__` 在构造载荷之前就拒绝任何非 `127.0.0.1` 字面量的 origin，传输层每次请求前再校验完整 URL；没有构造参数、环境变量或属性可以把目标改指向第三方——能被改配置指向别人的红队工具是负债而非工具。**刻意不跟随重定向**：跟随重定向的扫描器等于攻击目标让它去的地方。
+  - `dast_join.py`：补上缺失的那一段管道。引擎 hit 变成 DAST observation；引擎 miss **变成空**（刻意），因为记账"这里没有"会让报告读起来像每页都被每种攻击探查过。
+- **双向断言**，因为只验一边几乎证明不了什么：漏洞版必须 10 条全中（漏报是假阴性，而满是假阴性的扫描器读起来像"干净"），修补版必须 0 条命中（误报是假阳性，而满是假阳性的扫描器会被关掉）。实测 **10/10 命中、0/10 误报**。
+- 判据设计成记账式扫描无法伪造：A03 要求载荷**未转义**地返回（修补版会 HTML 转义）；A04 读的是重复扣款事实而非状态码；A07 每个用户采样 7 次取中位数比较（单次采样是噪声）；A09 是**缺失**——读失败前后的 audit 路由差异。
+- **`dast_scanner.CATEGORIES` 被扩充**：原本只有八类，缺三个 OWASP Top-10 项 —— `insecure-design`、`integrity-failure`、`vulnerable-component`。缺了它们，finding 只能被塞进邻近类别，而那是一个下一个读者要继承的谎言。
+- 开发过程中配对靶场抓到两个**真实缺陷**（都在靶场而非探针里）：修补模式仍发漏洞组件版本（宣称打了补丁却没打），audit 路由报的是计数器而非日志（导致"日志失败"判据无法区分"记录了"和"没记录"）。均已修复，探针判断是对的。
+- CLI：`northstar security redteam --range vulnerable|patched [--attack ID] [--book] [--json]`，退出码 0 / 5 / 64。
+- 边界：攻击的是**夹具**，从不是产品。靶场不是可被真实攻击的应用，任何探针都不携带可用于夹具之外产品的有效利用，任何路径都不读靶场自身目录之外。
+- 验证：`tests/test_attack_engine.py` 20 项（范围守卫、双向、判据形态、清单 join），`tests/test_dast_join.py` 15 项（类别覆盖、hit 入账、miss 不入账），`tests/test_cli.py` 新增 9 项端到端；runtime 全量 **29,025 passed / 27 skipped / 0 failed**；离线 bench 由 173/173 升至 **174/174**（新增 `metrics.redteam_range`，bench 里第一个真正发请求的 case），`BENCH_VERSION` 仍为 v40。

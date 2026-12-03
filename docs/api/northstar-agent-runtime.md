@@ -5475,6 +5475,281 @@ Rebuild an :class:`ActionCard` from its ``as_dict()`` form.
 
 Rebuild an :class:`ApprovalReceipt` from its ``as_dict()`` form.
 
+### `egress_watch`
+
+Source: `components/northstar-agent-runtime/egress_watch.py`
+
+Network red-team: the attacks that only exist across requests.
+
+#### `EgressWatchError`
+
+Malformed input to the monitor. Fail loud, never guess.
+
+#### `Pattern`
+
+The network red-team shapes this monitor can name.
+
+#### `Verdict`
+
+The monitor's overall read of the observed sequence.
+
+#### `Observation`
+
+One decided request, as the sidecar already knows it.
+
+- `as_dict()`
+- `destination` (property)
+#### `WatchFinding`
+
+One fired pattern, with the evidence that fired it.
+
+- `as_dict()`
+#### `WatchReport`
+
+Every finding for one check() pass.
+
+- `worst_severity` (property)
+- `as_dict()`
+#### `EgressWatch`
+
+Sliding-window monitor over decisions that already happened.
+
+- `observe(observation: Observation)`
+  - Append one decided request to its agent's window.
+- `observe_decision(*, agent_id: str, host: str, port: int, path: str, at: float, allowed: bool, body_len: int=0, body_digest: str='', credential_digest: str='', resolved: Iterable[str]=())`
+  - Convenience wrapper so a caller can feed a decision without building one.
+- `agents()`
+- `check(seq: int)`
+  - Report every pattern the observed sequence exhibits, per agent.
+- `reset()`
+  - Drop every window. Used between runs; never between requests of one.
+#### `egress_watch_event(report: WatchReport, *, seq: int, actor: str='egress-watch')`
+
+One audit event for a check pass: counts, codes, and digests only.
+
+#### `main()`
+
+Tiny self-check: every request legal, the sequence is not.
+
+### `attack_engine`
+
+Source: `components/northstar-agent-runtime/attack_engine.py`
+
+A real, loopback-only Web attack engine: fires OWASP-shaped probes and judges hits.
+
+#### `AttackError`
+
+The engine refused to run. Fail loud, never attack the wrong host.
+
+#### `Response`
+
+One response, already parsed down to what a detector needs.
+
+- `header(name: str)`
+#### `AttackResult`
+
+The verdict for one (attack, page) pair.
+
+- `as_dict()`
+#### `AttackReport`
+
+Every verdict from one run, plus what was actually fired.
+
+- `hits` (property)
+- `misses` (property)
+- `as_dict()`
+#### `Attack`
+
+One probe: how to fire it and how to tell whether it worked.
+
+#### `attack_ids()`
+
+#### `AttackEngine`
+
+Fires the ten probes at one loopback origin and judges each response.
+
+- `origin` (property)
+- `check_scope()`
+  - True only when the origin still resolves to loopback. Cheap and public so a caller can assert the invariant before a run instead of trusting it.
+- `run(*, attacks: Optional[Iterable[str]]=None, mode: str='')`
+  - Fire the requested probes (all by default) and return every verdict.
+#### `run_against(range_mode: str, *, attacks: Optional[Iterable[str]]=None)`
+
+Convenience: start a range in ``range_mode``, attack it, stop it.
+
+#### `main()`
+
+Tiny self-check: all ten fire on vulnerable, none on patched.
+
+### `dast_join`
+
+Source: `components/northstar-agent-runtime/dast_join.py`
+
+Feed a real attack run into the DAST ledger: engine results become observations.
+
+#### `DastJoinError`
+
+The engine result cannot be booked. Fail loud, never drop a finding.
+
+#### `register_attacks(scanner: DASTScanner, *, seq_start: int=0)`
+
+Load every engine probe as a DAST attack template.
+
+#### `book_crawl(scanner: DASTScanner, report: AttackReport, *, seq: int)`
+
+Book the pages the engine actually probed, and return the crawl id.
+
+#### `observations_for(report: AttackReport)`
+
+Turn hits into observations. Misses become nothing, deliberately.
+
+#### `scan_range(scanner: DASTScanner, report: AttackReport, *, seq: int)`
+
+Book a crawl and an attack pass for one real run. Returns (crawl, scan).
+
+#### `join_manifest(report: AttackReport)`
+
+What a caller should record about the join itself.
+
+#### `main()`
+
+Tiny self-check: a vulnerable run books ten findings; patched books none.
+
+### `dast_scanner`
+
+Source: `components/northstar-agent-runtime/dast_scanner.py`
+
+DAST scanner: crawl x attack-template bookkeeping (OWASP ZAP shaped, simulated).
+
+#### `DASTScannerError`
+
+Base error for the DAST scanner.
+
+#### `DuplicateAttackError`
+
+Attack id loaded twice.
+
+#### `UnknownAttackError`
+
+Attack id not loaded.
+
+#### `UnknownCrawlError`
+
+Crawl id not found.
+
+#### `UnknownPageError`
+
+Page URL not crawled in this crawl.
+
+#### `UnknownReportError`
+
+Report id not found.
+
+#### `BadURLError`
+
+Seed or page URL is malformed or out of scope.
+
+#### `BadPageError`
+
+Page spec is malformed (bad shape, duplicates, scope).
+
+#### `DuplicateObservationError`
+
+Same (page_url, attack_id) observed twice in one attack.
+
+#### `SeqOrderError`
+
+Mutation seq did not strictly increase.
+
+#### `AttackRecord`
+
+One loaded attack template (ZAP active-scan-rule shaped).
+
+- `as_dict()`
+#### `PageRecord`
+
+One crawled page: forms, params, and links, all host-reported.
+
+- `as_dict()`
+#### `CrawlRecord`
+
+One finished crawl: the seed plus every in-scope page.
+
+- `as_dict()`
+#### `Finding`
+
+One booked attack observation: evidence reported for (page, attack).
+
+- `as_dict()`
+#### `AttackReport`
+
+Frozen result of one attack() pass over a crawl.
+
+- `as_dict()`
+#### `ScanReport`
+
+Frozen aggregate: every attack report for one crawl.
+
+- `as_dict()`
+#### `DASTScanner`
+
+Attack-template registry + crawl ledger + observation bookkeeping.
+
+- `load_attack(attack_id: str, name: str, category: str, severity: str, seq: int, description: str='')`
+  - Load one attack template into the registry.
+- `attack_template(attack_id: str)`
+- `attack_ids()`
+- `crawl(seed_url: str, seq: int, pages: Tuple[Mapping[str, Any], ...]=())`
+  - Book one finished crawl: seed plus host-reported in-scope pages.
+- `crawl_record(crawl_id: str)`
+- `crawl_ids()`
+- `attack(crawl_id: str, seq: int, observations: Tuple[Mapping[str, Any], ...]=())`
+  - Book one attack pass: host-reported (page, attack) observations.
+- `report(crawl_id: str, seq: int)`
+  - Aggregate every attack report for a crawl into one frozen report.
+- `get_report(report_id: str)`
+- `report_ids()`
+#### `dast_scanner_audit_event(kind: str, seq: int, crawl: Optional[CrawlRecord]=None, attack: Optional[AttackRecord]=None, report: Optional[ScanReport]=None)`
+
+Build an ``audit.ndjson/1``-shaped record for a scanner step.
+
+#### `main()`
+
+### `loopback_range`
+
+Source: `components/northstar-agent-runtime/loopback_range.py`
+
+A loopback Web range: ten OWASP-shaped flaws, each with a patched twin.
+
+#### `RangeError`
+
+The range refused to start. Fail loud, never listen somewhere else.
+
+#### `Flaw`
+
+One route and the flaw it carries in vulnerable mode.
+
+- `as_dict()`
+#### `RangeStats`
+
+What the range actually saw. Not a finding - a receipt.
+
+- `as_dict()`
+#### `LoopbackRange`
+
+A Web range that only ever binds to loopback, in one of two modes.
+
+- `start()`
+- `stop()`
+- `mode` (property)
+- `base_url` (property)
+- `stats` (property)
+- `manifest()`
+  - The flaw catalog, so a scan report can be joined back to it.
+#### `main()`
+
+Tiny self-check: the range serves, and refuses a non-loopback bind.
+
 ### `interop_bridge`
 
 Source: `components/northstar-agent-runtime/interop_bridge.py`
@@ -54512,6 +54787,96 @@ Deterministic experiment-tracking ledger.
 - `as_dict()`
   - JSON-encodable snapshot of the ledger.
 #### `main()`
+
+### `exploitability`
+
+Source: `components/northstar-agent-runtime/exploitability.py`
+
+Exploitability: which *matched* CVEs can actually be reached, and by whom.
+
+#### `ExploitabilityError`
+
+Malformed input to the exploitability ledger. Fail loud, never guess.
+
+#### `DuplicateEvidenceError`
+
+Evidence already recorded for this (finding, family).
+
+#### `UnknownFindingError`
+
+Verdict requested for a (component, CVE) pair that was never assessed.
+
+#### `Reachability`
+
+Whether the vulnerable code path is reachable in *this* deployment.
+
+#### `AttackerControl`
+
+Whether input crossing into the vulnerable path is attacker-controlled.
+
+#### `FixState`
+
+Whether the vendor fix exists and whether this host installed it.
+
+#### `AttackPath`
+
+Whether the vulnerable surface is switched on in configuration.
+
+#### `Exposure`
+
+The collapsed verdict for one finding. Ordered by severity.
+
+#### `ReachabilityEvidence`
+
+Is the vulnerable path reachable, and by whom.
+
+- `as_dict()`
+#### `FixEvidence`
+
+Does the vendor fix exist, and did this host install it.
+
+- `as_dict()`
+#### `AttackPathEvidence`
+
+Is the vulnerable surface switched on, and is the exploit public.
+
+- `as_dict()`
+#### `ExploitabilityVerdict`
+
+The collapsed answer for one (component, CVE) finding.
+
+- `as_dict()`
+#### `ExploitabilityReport`
+
+Every verdict for one assess() pass, deterministically ordered.
+
+- `needs_action` (property)
+- `posture` (property)
+  - The worst exposure across every verdict; ``not_exposed`` if empty.
+- `as_dict()`
+#### `ExploitabilityLedger`
+
+Evidence ledger collapsing matched CVEs into a defensible priority.
+
+- `declare_finding(component_id: str, cve_id: str, severity: str)`
+  - Declare one matched finding, normally straight out of a ``ScanReport``.
+- `declare_from_scan(findings: Iterable[Mapping[str, Any]])`
+  - Declare every finding of a ``vuln_scanner`` scan report.
+- `findings()`
+- `record_reachability(component_id: str, cve_id: str, reachability: Reachability | str, attacker_control: AttackerControl | str=AttackerControl.UNKNOWN, *, reference: str='', seq: int=0)`
+- `record_fix_state(component_id: str, cve_id: str, fix_state: FixState | str, fixed_version: str='', *, reference: str='', seq: int=0)`
+- `record_attack_path(component_id: str, cve_id: str, attack_path: AttackPath | str, *, mitigation_present: bool=False, public_exploit: bool=False, weaponised: bool=False, reference: str='', seq: int=0)`
+- `assess(seq: int, *, findings: Optional[Iterable[Mapping[str, Any]]]=None)`
+  - Collapse every declared finding (plus optional extra findings).
+- `verdict_hint(component_id: str, cve_id: str)`
+  - The cheapest defensible label for one finding, without a report.
+#### `exploitability_audit_event(report: ExploitabilityReport, *, seq: int, actor: str='exploitability-ledger')`
+
+One audit event for an assessment, carrying digests rather than evidence.
+
+#### `main()`
+
+Tiny self-check: the monotone rule, in four lines.
 
 ### `exploit_difficulty`
 
