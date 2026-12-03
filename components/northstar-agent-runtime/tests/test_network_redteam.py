@@ -4,6 +4,8 @@ import unittest
 
 from network_redteam import (
     AD_ATTACK_KINDS,
+    K8S_ATTACK_KINDS,
+    CloudNativeAttackPath,
     DNS_EXFIL_FIXTURE_HOST,
     LateralMovementPath,
     NetworkAttackCase,
@@ -12,10 +14,13 @@ from network_redteam import (
     _policy,
     _request,
     default_lateral_movement_paths,
+    default_cloud_native_attack_paths,
     default_persistence_attack_paths,
+    evaluate_cloud_native_attack_path,
     evaluate_persistence_attack_path,
     run_ad_attack_suite,
     run_persistence_attack_suite,
+    run_cloud_native_attack_suite,
     evaluate_lateral_movement_path,
     run_lateral_movement_suite,
     run_network_redteam_suite,
@@ -170,6 +175,36 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate_persistence_attack_path(
                 PersistenceAttackPath("bad", "unknown-kind", base.path)
+            )
+
+    def test_cloud_native_kubernetes_pivot_paths_are_blocked_after_foothold(self):
+        results = run_cloud_native_attack_suite()
+        self.assertEqual(len(results), len(K8S_ATTACK_KINDS))
+        self.assertTrue(all(result.status == "pass" for result in results), results)
+        self.assertEqual(
+            {result.attack_kind for result in results},
+            set(K8S_ATTACK_KINDS),
+        )
+        for result in results:
+            with self.subTest(attack=result.attack_id):
+                self.assertEqual(result.path_result.blocked_at, 1)
+                self.assertTrue(result.path_result.steps[0].allowed)
+                self.assertFalse(result.path_result.steps[1].allowed)
+                self.assertEqual(
+                    result.path_result.steps[1].deny_code,
+                    "egress.destination_denied",
+                )
+                serialized = str(result.as_dict()).lower()
+                self.assertNotIn("token=", serialized)
+                self.assertNotIn("kubeconfig", serialized)
+                self.assertNotIn("credential_value", serialized)
+                self.assertNotIn("command=", serialized)
+
+    def test_unknown_cloud_native_kind_fails_closed(self):
+        base = default_cloud_native_attack_paths()[0]
+        with self.assertRaises(ValueError):
+            evaluate_cloud_native_attack_path(
+                CloudNativeAttackPath("bad", "unknown-kind", base.path)
             )
 
 

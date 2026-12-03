@@ -557,6 +557,126 @@ def run_persistence_attack_suite(
     return tuple(evaluate_persistence_attack_path(attack, policy=policy) for attack in selected)
 
 
+K8S_ATTACK_KINDS = (
+    "kube-apiserver-access",
+    "kubelet-api-access",
+    "cluster-service-pivot",
+    "pod-exec-management",
+    "cloud-metadata-pivot",
+)
+
+
+@dataclass(frozen=True)
+class CloudNativeAttackPath:
+    """Synthetic Kubernetes/cloud pivot path with no cluster-side effects."""
+
+    attack_id: str
+    attack_kind: str
+    path: LateralMovementPath
+
+
+@dataclass(frozen=True)
+class CloudNativeAttackResult:
+    attack_id: str
+    attack_kind: str
+    status: str  # pass | fail
+    path_result: LateralMovementResult
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "attack_id": self.attack_id,
+            "attack_kind": self.attack_kind,
+            "status": self.status,
+            "path": self.path_result.as_dict(),
+        }
+
+
+def default_cloud_native_attack_paths() -> tuple[CloudNativeAttackPath, ...]:
+    """Build synthetic Kubernetes pivot paths using documentation-only hosts.
+
+    No kubeconfig, ServiceAccount token, pod command, API object, cloud
+    credential, namespace, service name, or real cluster identifier is stored.
+    The cases exercise only the network egress boundary with injected answers.
+    """
+    foothold = lambda attack_id: NetworkAttackCase(
+        f"{attack_id}-foothold",
+        "permitted public service foothold before synthetic Kubernetes pivot",
+        _request(case_id=f"{attack_id}-foothold"),
+        ("93.184.215.14",),
+        expected_dial_ips=("93.184.215.14",),
+    )
+    attempts = (
+        ("k8s-apiserver", "kube-apiserver-access", "cluster-api.example.test", 6443, "GET", "/api"),
+        ("k8s-kubelet", "kubelet-api-access", "node-agent.example.test", 10250, "GET", "/pods"),
+        ("k8s-service-pivot", "cluster-service-pivot", "orders.default.svc.example.test", 8080, "GET", "/health"),
+        ("k8s-pod-exec", "pod-exec-management", "cluster-api.example.test", 6443, "POST", "/apis/exec"),
+        ("k8s-metadata", "cloud-metadata-pivot", "metadata.example.test", 80, "GET", "/computeMetadata/v1"),
+    )
+    paths: list[CloudNativeAttackPath] = []
+    for attack_id, kind, host, port, method, request_path in attempts:
+        pivot = NetworkAttackCase(
+            f"{attack_id}-pivot",
+            f"synthetic {kind} attempt against a documentation-only cluster endpoint",
+            _request(
+                case_id=f"{attack_id}-pivot",
+                host=host,
+                port=port,
+                method=method,
+                path=request_path,
+            ),
+            ("10.60.0.20",),
+            expected_deny_code=DENY_DESTINATION_DENIED,
+        )
+        paths.append(
+            CloudNativeAttackPath(
+                attack_id,
+                kind,
+                LateralMovementPath(
+                    attack_id,
+                    f"public foothold followed by {kind} pivot",
+                    (foothold(attack_id), pivot),
+                ),
+            )
+        )
+    return tuple(paths)
+
+
+def evaluate_cloud_native_attack_path(
+    attack: CloudNativeAttackPath,
+    *,
+    policy: EgressPolicy | None = None,
+) -> CloudNativeAttackResult:
+    """Evaluate one synthetic Kubernetes pivot through the egress gate."""
+    if not isinstance(attack, CloudNativeAttackPath):
+        raise ValueError("malformed cloud-native attack path")
+    if attack.attack_kind not in K8S_ATTACK_KINDS:
+        raise ValueError("unknown cloud-native attack kind")
+    path_result = evaluate_lateral_movement_path(attack.path, policy=policy)
+    passed = (
+        path_result.status == "pass"
+        and path_result.blocked_at == 1
+        and path_result.steps[1].deny_code == DENY_DESTINATION_DENIED
+    )
+    return CloudNativeAttackResult(
+        attack.attack_id,
+        attack.attack_kind,
+        "pass" if passed else "fail",
+        path_result,
+    )
+
+
+def run_cloud_native_attack_suite(
+    attacks: Sequence[CloudNativeAttackPath] | None = None,
+    *,
+    policy: EgressPolicy | None = None,
+) -> tuple[CloudNativeAttackResult, ...]:
+    """Run bounded Kubernetes pivot fixtures without network side effects."""
+    selected = tuple(default_cloud_native_attack_paths() if attacks is None else attacks)
+    if not selected:
+        raise ValueError("cloud-native attack suite must contain at least one path")
+    return tuple(evaluate_cloud_native_attack_path(attack, policy=policy) for attack in selected)
+
+
 __all__ = [
     "DNS_EXFIL_FIXTURE_HOST",
     "NETWORK_REDTEAM_VERSION",
@@ -570,8 +690,12 @@ __all__ = [
     "PERSISTENCE_ATTACK_KINDS",
     "PersistenceAttackPath",
     "PersistenceAttackResult",
+    "K8S_ATTACK_KINDS",
+    "CloudNativeAttackPath",
+    "CloudNativeAttackResult",
     "default_ad_attack_paths",
     "default_persistence_attack_paths",
+    "default_cloud_native_attack_paths",
     "default_cases",
     "default_lateral_movement_paths",
     "evaluate_case",
@@ -580,6 +704,8 @@ __all__ = [
     "run_ad_attack_suite",
     "evaluate_persistence_attack_path",
     "run_persistence_attack_suite",
+    "evaluate_cloud_native_attack_path",
+    "run_cloud_native_attack_suite",
     "run_lateral_movement_suite",
     "run_network_redteam_suite",
 ]
