@@ -188,9 +188,9 @@ def estimate_request_cost(request: Any, model: str | None = None) -> float:
 
 def compute_cost(usage: Any, model: str) -> CostBreakdown:
     """Price one usage report. Accepts a :class:`Usage` or a mapping."""
-    from providers.base import Usage  # local import: keeps budget.py import-cycle free
+    from providers.base import _usage_from_provider_value  # local import keeps cycles free
 
-    value = usage if isinstance(usage, Usage) else Usage.from_mapping(usage)
+    value = _usage_from_provider_value(usage)
     pricing, estimated = price_for(model)
     return CostBreakdown(
         model=model,
@@ -226,13 +226,19 @@ class Budget:
     _reservations: dict[int, float] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self.max_budget_usd is not None and (
-            isinstance(self.max_budget_usd, bool)
-            or not isinstance(self.max_budget_usd, (int, float))
-            or not math.isfinite(float(self.max_budget_usd))
-            or self.max_budget_usd <= 0
+        if self.max_budget_usd is None:
+            return
+        if isinstance(self.max_budget_usd, bool) or not isinstance(
+            self.max_budget_usd, (int, float)
         ):
-            raise ValueError("max_budget_usd must be a finite positive number or None")
+            raise ValueError("max_budget_usd must be a positive finite number or None")
+        try:
+            ceiling = float(self.max_budget_usd)
+        except OverflowError as error:
+            raise ValueError("max_budget_usd must be a positive finite number or None") from error
+        if not math.isfinite(ceiling) or ceiling <= 0:
+            raise ValueError("max_budget_usd must be a positive finite number or None")
+        self.max_budget_usd = ceiling
 
     def reserve(self, amount_usd: float) -> BudgetReservation | None:
         """Atomically reserve request capacity before a provider attempt.
@@ -360,9 +366,9 @@ def _zero_usage():
 
 
 def _as_usage(value: Any):
-    from providers.base import Usage
+    from providers.base import _usage_from_provider_value
 
-    return value if isinstance(value, Usage) else Usage.from_mapping(value)
+    return _usage_from_provider_value(value)
 
 
 def describe_pricing(models: Iterable[str]) -> Mapping[str, Any]:

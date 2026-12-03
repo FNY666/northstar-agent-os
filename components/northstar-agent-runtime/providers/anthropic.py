@@ -11,7 +11,9 @@ normalisation against a fake client is verified.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
+import os
 from typing import Any, Sequence
 
 from providers.base import (
@@ -24,6 +26,8 @@ from providers.base import (
     ThinkingBlock,
     ToolUseBlock,
     Usage,
+    _provider_usage_count,
+    _safe_provider_error_reason,
 )
 
 # Model families the adapter knows how to talk to. Unknown models are still
@@ -135,6 +139,17 @@ class AnthropicProvider(Provider):
         return payload
 
     # -- response normalisation -------------------------------------------
+    def _error_reason(self, error: Exception) -> str:
+        return _safe_provider_error_reason(
+            error,
+            (
+                self._client_kwargs.get("api_key", ""),
+                os.environ.get("ANTHROPIC_API_KEY", ""),
+                *self._client_kwargs.get("default_headers", {}).values(),
+            ),
+            limit=300,
+        )
+
     def generate(self, request: GenerationRequest) -> Generation:
         payload = self.build_payload(request)
         try:
@@ -142,7 +157,7 @@ class AnthropicProvider(Provider):
         except ProviderError:
             raise
         except Exception as error:  # noqa: BLE001 - must surface as an event
-            raise ProviderError(f"anthropic request failed: {_reason(error)}", **_classify(error)) from error
+            raise ProviderError(f"anthropic request failed: {self._error_reason(error)}", **_classify(error)) from None
         return self.normalise(response)
 
     def stream(self, request: GenerationRequest):  # type: ignore[override]
@@ -168,7 +183,7 @@ class AnthropicProvider(Provider):
         except ProviderError:
             raise
         except Exception as error:  # noqa: BLE001 - must surface as an event
-            raise ProviderError(f"anthropic stream failed: {_reason(error)}", **_classify(error)) from error
+            raise ProviderError(f"anthropic stream failed: {self._error_reason(error)}", **_classify(error)) from None
         yield self.normalise(response)
 
     @staticmethod
@@ -283,7 +298,7 @@ class AnthropicProvider(Provider):
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
-    if isinstance(obj, dict):
+    if isinstance(obj, Mapping):
         return obj.get(name, default)
     return getattr(obj, name, default)
 
@@ -292,28 +307,25 @@ def _usage_mapping(response: Any) -> dict[str, int]:
     usage = _field(response, "usage", None)
     if usage is None:
         return {}
-    if isinstance(usage, dict):
-        return {key: value for key, value in usage.items() if isinstance(value, int) and not isinstance(value, bool)}
-    mapping: dict[str, int] = {}
-    for key in (
+    fields = (
         "input_tokens",
         "output_tokens",
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
-    ):
-        value = getattr(usage, key, None)
-        if isinstance(value, int) and not isinstance(value, bool):
-            mapping[key] = value
+    )
+    if not isinstance(usage, Mapping) and not any(hasattr(usage, name) for name in fields):
+        raise ProviderError("anthropic returned a malformed usage object")
+    mapping: dict[str, int] = {}
+    for key in fields:
+        count = _provider_usage_count(
+            usage,
+            key,
+            f"usage.{key}",
+            optional_null=key in {"cache_read_input_tokens", "cache_creation_input_tokens"},
+        )
+        if count is not None:
+            mapping[key] = count
     return mapping
-
-
-def _reason(error: Exception) -> str:
-    """Short, secret-free reason string.
-
-    Provider exceptions can embed request bodies; never propagate them verbatim.
-    """
-    text = str(error) or type(error).__name__
-    return text if len(text) <= 300 else text[:297] + "..."
 
 
 def _classify(error: Exception) -> dict[str, Any]:

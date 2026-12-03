@@ -595,12 +595,17 @@ def _check_landlock(args: argparse.Namespace, findings: list[Finding], backend: 
                 )
             )
         return
+    network_detail = (
+        "TCP denied by Landlock"
+        if probe["abi"] >= 4
+        else f"Landlock TCP rights unavailable (requires ABI 4+, host ABI {probe['abi']})"
+    )
     findings.append(
         Finding(
             "landlock",
             "ok",
             f"mode={mode}, backend={backend}: path allowlist will be applied "
-            f"(Landlock ABI v{probe['abi']}, FS deny-by-default, TCP denied)",
+            f"(Landlock ABI v{probe['abi']}, FS deny-by-default; {network_detail})",
         )
     )
 
@@ -703,7 +708,7 @@ def _check_mcp_network(args: argparse.Namespace, findings: list[Finding]) -> Non
             Finding(
                 "mcp-network",
                 "warn",
-                "mode=allowed - MCP server processes run with full host network by operator choice",
+                "mode=allowed - MCP server processes have full host network by operator choice, including loopback/private destinations; stdio-to-HTTP OAuth bridges can follow server-supplied discovery URLs (SSRF risk)",
             )
         )
         return

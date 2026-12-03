@@ -1,0 +1,156 @@
+{
+ "conditions": {
+  "harness": "upstream swebench 5.0.2",
+  "model": "mixed: agnes-3.0-flash (1 tasks), gpt-5.6-luna (4 tasks)",
+  "model_per_instance": {
+   "pydata__xarray-2905": "agnes-3.0-flash",
+   "pydata__xarray-3095": "gpt-5.6-luna",
+   "pydata__xarray-3151": "gpt-5.6-luna",
+   "pydata__xarray-3305": "gpt-5.6-luna",
+   "pydata__xarray-3677": "gpt-5.6-luna"
+  },
+  "note": "These five instances were solved by two different models: the model chosen per instance is recorded in model_per_instance. The score is therefore a score of a mixed-model run, not of any single model.",
+  "provider": "minis",
+  "sample": {
+   "path": "benchmarks/swe-bench/verified-50.json",
+   "sample_sha256": "ae0513fc5949b619d70978de347b64dc57185d90c969b93f8755a14cc80bfaed",
+   "task_count": 5
+  },
+  "sample_sha256": "ae0513fc5949b619d70978de347b64dc57185d90c969b93f8755a14cc80bfaed",
+  "environment": "repaired derived image (5 tasks)",
+  "environment_per_instance": {
+   "pydata__xarray-2905": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow:latest",
+   "pydata__xarray-3095": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3095-latest-pyarrow-hotfix-pyarrow:latest",
+   "pydata__xarray-3151": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3151-latest-pyarrow-hotfix-pyarrow:latest",
+   "pydata__xarray-3305": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3305-latest-pyarrow-hotfix-pyarrow:latest",
+   "pydata__xarray-3677": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3677-latest-pyarrow-hotfix-pyarrow:latest"
+  },
+  "environment_note": "All five instances were judged in a repaired derived image.  The published upstream image crashed on them, so a derived image whose environment could run them at all was needed to get a verdict."
+ },
+ "cost": {
+  "cost_usd": 0.0,
+  "duration_ms": 0,
+  "instances_with_cost": 5,
+  "instances_without_cost": 5,
+  "instances_without_usage": 0,
+  "num_turns": 0,
+  "tool_calls": 0,
+  "usage": {
+   "cache_creation_input_tokens": 0,
+   "cache_read_input_tokens": 0,
+   "input_tokens": 199325,
+   "output_tokens": 9137
+  }
+ },
+ "measurement": "swe_bench_verified_50",
+ "real_model_evaluated": true,
+ "schema": "northstar.swe-bench-measurement.v1",
+ "summary": {
+  "checked": 5,
+  "cost_usd": 0.0,
+  "excluded_p2p": [],
+  "failed": 0,
+  "input_tokens": 199325,
+  "instances_with_cost": 5,
+  "instances_with_exclusions": 0,
+  "instances_without_cost": 5,
+  "not_a_verdict": 0,
+  "num_turns": 0,
+  "output_tokens": 9137,
+  "resolved_full": 5,
+  "resolved_partial": 0,
+  "resolved_rate": 1.0,
+  "resolved_rate_ci95": {
+   "ci95_high": 1.0,
+   "ci95_low": 0.5655,
+   "interval_method": "wilson",
+   "rate": 1.0,
+   "standard_error": 0.0,
+   "successes": 5,
+   "trials": 5
+  },
+  "resolved_rate_over_verdicts": 1.0,
+  "resolved_rate_over_verdicts_ci95": {
+   "ci95_high": 1.0,
+   "ci95_low": 0.5655,
+   "interval_method": "wilson",
+   "rate": 1.0,
+   "standard_error": 0.0,
+   "successes": 5,
+   "trials": 5
+  },
+  "tool_calls": 0
+ },
+ "tasks": [
+  {
+   "instance_id": "pydata__xarray-2905",
+   "outcome": "RESOLVED_FULL",
+   "patch_bytes": 741,
+   "patch_sha256": "24ac70cedd3ea2fb5e863adf6694926fb930ab5a901bf2d61b327b9f7bfc40fd",
+   "repo": "pydata/xarray",
+   "resolved": true,
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-2905-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-2905:latest"
+   },
+   "model": "agnes-3.0-flash"
+  },
+  {
+   "instance_id": "pydata__xarray-3095",
+   "outcome": "RESOLVED_FULL",
+   "patch_bytes": 688,
+   "patch_sha256": "5ba6b67d972159651bd7823232b7e10dcd1f7773384f322b8d6187b8e090296b",
+   "repo": "pydata/xarray",
+   "resolved": true,
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3095-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3095-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3095:latest"
+   },
+   "model": "gpt-5.6-luna"
+  },
+  {
+   "instance_id": "pydata__xarray-3151",
+   "outcome": "RESOLVED_FULL",
+   "patch_bytes": 596,
+   "patch_sha256": "21293252c4722a491295c5103e44820c1a76136121c5ef229933d57e2d11a6de",
+   "repo": "pydata/xarray",
+   "resolved": true,
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3151-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3151-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3151:latest"
+   },
+   "model": "gpt-5.6-luna"
+  },
+  {
+   "instance_id": "pydata__xarray-3305",
+   "outcome": "RESOLVED_FULL",
+   "patch_bytes": 1107,
+   "patch_sha256": "1ffebf49a95ebab8ab16f1b8174bbf36954392fa19f90acdfc415978d374dc0e",
+   "repo": "pydata/xarray",
+   "resolved": true,
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3305-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3305-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3305:latest"
+   },
+   "model": "gpt-5.6-luna"
+  },
+  {
+   "instance_id": "pydata__xarray-3677",
+   "outcome": "RESOLVED_FULL",
+   "patch_bytes": 532,
+   "patch_sha256": "6479bcf0366bd27ff02047f77ad0f767cf462f1d7fcb6a7dc0bf0c55454ed947",
+   "repo": "pydata/xarray",
+   "resolved": true,
+   "image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3677-latest-pyarrow-hotfix-pyarrow:latest",
+   "environment_repair": {
+    "repaired_image": "swebench_sweb.eval.x86_64.pydata_1776_xarray-3677-latest-pyarrow-hotfix-pyarrow:latest",
+    "published_image": "swebench/sweb.eval.x86_64.pydata_1776_xarray-3677:latest"
+   },
+   "model": "gpt-5.6-luna"
+  }
+ ]
+}

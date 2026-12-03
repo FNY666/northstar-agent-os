@@ -1,0 +1,29 @@
+{
+  "overall_resolved_rate": 0.782608695652174,
+  "overall_resolved_pool": 46,
+  "overall_unjudged": 4,
+  "trusted_resolved_rate": 0.7906976744186046,
+  "trusted_tasks": 43,
+  "breakdown": {
+    "trustworthy": {
+      "RESOLVED_FULL": 34,
+      "RESOLVED_NO": 9,
+      "no_patch_delivered": 1,
+      "evaluation_inconclusive": 1
+    },
+    "empty_patch_accepted": {
+      "RESOLVED_PARTIAL": 1,
+      "RESOLVED_FULL": 2,
+      "no_patch_delivered": 2
+    }
+  },
+  "tainted_tasks": [
+    "django__django-10097",
+    "psf__requests-1724",
+    "psf__requests-1921"
+  ],
+  "sample_sha256": "ae0513fc5949b619d70978de347b64dc57185d90c969b93f8755a14cc80bfaed",
+  "measurement_sha256": "028c0481086fa2155ad18e09790e207cfa426fcef5700a7b011c174c27d3701c",
+  "model": "agnes-3.0-flash (1 tasks); gpt-5.6-luna (4 tasks); gpt-6-astra (45 tasks)",
+  "environment": "repaired derived image (5 tasks); published upstream image (45 tasks)"
+}

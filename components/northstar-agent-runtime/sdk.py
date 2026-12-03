@@ -58,6 +58,7 @@ class RunOptions:
     scripted_turns: Sequence[Any] | None = None  # scripted provider turns; None -> one text reply
     permission_mode: str = "default"
     dataflow_policy: Any = None  # a validated dataflow_policy.DataflowPolicy; opt-in
+    can_use_tool: Any = None  # optional host approval callback (tool_name, tool_input, PermissionRequestContext) -> verdict
     allowed_tools: Sequence[str] = ()
     disallowed_tools: Sequence[str] = ()
     read_only: bool = False
@@ -70,6 +71,7 @@ class RunOptions:
     allow_nested_delegation: bool = False
     compaction_threshold_tokens: int | None = 60_000  # None disables compaction
     max_output_tokens: int = 4096
+    temperature: float | None = None  # sent to the provider when set; None leaves the endpoint default alone
     redact_tool_output: bool = False  # omit tool output bodies from the transcript
     redact_session_content: bool = False  # omit conversation bodies; disables transcript resume
     stream: bool = False  # yield stream_delta events while assistant text is produced (transcript unchanged)
@@ -79,6 +81,7 @@ class RunOptions:
     workspace_agents: bool = True  # register .northstar/agents/*.md definitions
     checkpoint_turns: int = 0  # append a resumable boundary record every N turns (0 = off)
     resume_from: str | None = None  # session id to fork from its latest checkpoint; the parent file is never written
+    allow_checkpoint_tool_replay: bool = False  # acknowledge possible replay of tools after the selected checkpoint
     verification_commands: Sequence[str] = ()  # host-owned checks run after the model stops
     require_verification: bool = False  # report success_unverified when no host-owned check exists
     code_tools: bool = False  # add the structured repository tool profile
@@ -143,7 +146,11 @@ def _build_provider(options: RunOptions) -> Any:
                     "the 'anthropic' provider needs the optional dependency; "
                     "pip install northstar-agent-runtime[anthropic]"
                 ) from error
-            return AnthropicProvider(model=options.model, max_tokens=options.max_output_tokens)
+            return AnthropicProvider(
+                model=options.model,
+                max_tokens=options.max_output_tokens,
+                temperature=options.temperature,
+            )
         raise ValueError(f"unknown provider {options.provider!r} (use 'scripted', 'anthropic' or a Provider instance)")
     return options.provider
 
@@ -221,6 +228,9 @@ def _build(options: RunOptions, resume: str | None = None) -> tuple[Any, Any, li
         )
     provider = _build_provider(options)
 
+    if options.allow_checkpoint_tool_replay and not options.resume_from:
+        raise ValueError("allow_checkpoint_tool_replay requires resume_from")
+
     # A checkpoint resume forks: new session id, new file, counters and cost carried
     # over from the parent, and the parent transcript never opened for writing.
     resume_transcript: list[Any] = []
@@ -245,6 +255,7 @@ def _build(options: RunOptions, resume: str | None = None) -> tuple[Any, Any, li
                 f"session {options.resume_from!r} has no checkpoints: run it with checkpoint_turns=N first"
             )
         config_kwargs["resume_from"] = checkpoint
+        config_kwargs["allow_checkpoint_tool_replay"] = options.allow_checkpoint_tool_replay
         config_kwargs["parent_session"] = options.resume_from
         config_kwargs["max_turns"] = max(int(options.max_turns), checkpoint.turns)
         budget = Budget(
@@ -281,6 +292,7 @@ def _build(options: RunOptions, resume: str | None = None) -> tuple[Any, Any, li
         provider=provider,
         config=RuntimeConfig(**config_kwargs),
         tools=registry,
+        can_use_tool=options.can_use_tool,
         sessions=store,
         agents=agents,
         budget=budget,
@@ -394,6 +406,7 @@ def run_code(
         plan_only=task.plan_only,
         worktree=isolated.worktree,
         start_commit=isolated.start_commit,
+        check_inputs=task.check_inputs,
     )
     phases.start()
 
@@ -475,6 +488,7 @@ def run_code(
         patch_replay_path=str(isolated.evidence_dir / "patch-replay.json") if (isolated.evidence_dir / "patch-replay.json").is_file() else "",
         patch_audit_path=str(isolated.evidence_dir / "patch-audit.json") if (isolated.evidence_dir / "patch-audit.json").is_file() else "",
         delivery_seal_path=str(isolated.evidence_dir / "delivery-seal.json") if (isolated.evidence_dir / "delivery-seal.json").is_file() else "",
+        admission_path=str(isolated.evidence_dir / "admission.json") if (isolated.evidence_dir / "admission.json").is_file() else "",
     )
 
 

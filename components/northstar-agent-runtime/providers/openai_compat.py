@@ -42,7 +42,10 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+from collections.abc import Mapping
 from typing import Any, Sequence
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from providers.base import (
     Generation,
@@ -54,6 +57,8 @@ from providers.base import (
     ToolResultBlock,
     ToolUseBlock,
     Usage,
+    _provider_usage_count,
+    _safe_provider_error_reason,
 )
 
 #: Model families that reject ``max_tokens`` and want the reasoning-era name.
@@ -113,7 +118,7 @@ def _text_of(content: Any) -> str:
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
     """Read an attribute or a mapping key, so a test double can be a plain dict."""
-    if isinstance(obj, dict):
+    if isinstance(obj, Mapping):
         value = obj.get(name, default)
         return default if value is None else value
     value = getattr(obj, name, default)
@@ -173,9 +178,11 @@ class OpenAICompatProvider(Provider):
             self._client_kwargs["base_url"] = base_url
         if api_key is not None:
             self._client_kwargs["api_key"] = api_key
-        elif base_url is not None:
+        elif base_url is not None and not os.environ.get("OPENAI_API_KEY"):
             # Local servers (vLLM, Ollama, LM Studio) usually ignore a key but the
-            # SDK still requires one, so a base_url alone must be enough to work.
+            # SDK still requires one, so a keyless base_url alone must work.
+            # When an environment key exists, leave it to the SDK rather than
+            # replacing a credentialed gateway's key with this placeholder.
             self._client_kwargs["api_key"] = "not-needed"
         if timeout is not None:
             self._client_kwargs["timeout"] = timeout
@@ -309,6 +316,20 @@ class OpenAICompatProvider(Provider):
         return payload
 
     # -- response normalisation -------------------------------------------
+    def _error_reason(self, error: Exception) -> str:
+        base_url = self._client_kwargs.get("base_url", "")
+        env_base_url = os.environ.get("OPENAI_BASE_URL", "")
+        return _reason(
+            error,
+            (
+                self._client_kwargs.get("api_key", ""),
+                os.environ.get("OPENAI_API_KEY", ""),
+                *_endpoint_secrets(base_url),
+                *_endpoint_secrets(env_base_url),
+                *self._client_kwargs.get("default_headers", {}).values(),
+            ),
+        )
+
     def generate(self, request: GenerationRequest) -> Generation:
         payload = self.build_payload(request)
         try:
@@ -316,7 +337,7 @@ class OpenAICompatProvider(Provider):
         except ProviderError:
             raise
         except Exception as error:  # noqa: BLE001 - must surface as an event
-            raise ProviderError(f"chat completions request failed: {_reason(error)}", **_classify(error)) from error
+            raise ProviderError(f"chat completions request failed: {self._error_reason(error)}", **_classify(error)) from None
         return self.normalise(response)
 
     def stream(self, request: GenerationRequest):  # type: ignore[override]
@@ -410,7 +431,7 @@ class OpenAICompatProvider(Provider):
         except ProviderError:
             raise
         except Exception as error:  # noqa: BLE001 - must surface as an event
-            raise ProviderError(f"chat completions stream failed: {_reason(error)}", **_classify(error)) from error
+            raise ProviderError(f"chat completions stream failed: {self._error_reason(error)}", **_classify(error)) from None
         message: dict[str, Any] = {"role": "assistant", "content": "".join(pieces)}
         if calls:
             message["tool_calls"] = [calls[index] for index in sorted(calls)]
@@ -557,23 +578,81 @@ def _classify(error: Exception) -> dict[str, Any]:
 
 
 def _usage(response: Any) -> Usage:
-    raw = _field(response, "usage", {}) or {}
-    details = _field(raw, "prompt_tokens_details", {}) or {}
+    raw = _field(response, "usage", None)
+    if raw is None:
+        return Usage()
+    fields = ("prompt_tokens", "completion_tokens", "prompt_tokens_details")
+    if not isinstance(raw, Mapping) and not any(hasattr(raw, name) for name in fields):
+        raise ProviderError("openai-compatible provider returned a malformed usage object")
+    details = _field(raw, "prompt_tokens_details", None)
+    if details is not None:
+        if not isinstance(details, Mapping) and not hasattr(details, "cached_tokens"):
+            raise ProviderError("openai-compatible provider returned malformed usage details")
+    input_tokens = _provider_usage_count(raw, "prompt_tokens", "usage.prompt_tokens")
+    output_tokens = _provider_usage_count(raw, "completion_tokens", "usage.completion_tokens")
+    # Providers that do server-side prefix caching report it here; mapping it
+    # onto the cache fields keeps the cost view comparable across backends.
+    cached_count = (
+        _provider_usage_count(
+            details,
+            "cached_tokens",
+            "usage.prompt_tokens_details.cached_tokens",
+            optional_null=True,
+        )
+        if details is not None
+        else None
+    )
     return Usage(
-        input_tokens=int(_field(raw, "prompt_tokens", 0) or 0),
-        output_tokens=int(_field(raw, "completion_tokens", 0) or 0),
-        # Providers that do server-side prefix caching report it here; mapping it
-        # onto the cache fields keeps the cost view comparable across backends.
-        cache_read_input_tokens=int(_field(details, "cached_tokens", 0) or 0),
+        input_tokens=0 if input_tokens is None else input_tokens,
+        output_tokens=0 if output_tokens is None else output_tokens,
+        cache_read_input_tokens=0 if cached_count is None else cached_count,
     )
 
 
-def _reason(error: Exception) -> str:
+def _endpoint_secrets(endpoint: str) -> tuple[str, ...]:
+    """Return endpoint components that must not escape through an SDK error.
+
+    Some transports echo only a parsed URL field rather than the configured URL
+    verbatim, so exact-URL redaction alone does not protect userinfo, path tokens,
+    or query values. Keep the hostname available for useful diagnostics.
+    """
+    if not isinstance(endpoint, str) or not endpoint:
+        return ()
+    try:
+        parts = urlsplit(endpoint)
+    except ValueError:
+        return (endpoint,)
+
+    candidates = [endpoint]
+    for credential in (parts.username, parts.password):
+        if credential:
+            candidates.extend((credential, unquote(credential)))
+    if "@" in parts.netloc:
+        userinfo = parts.netloc.rsplit("@", 1)[0]
+        candidates.extend((userinfo, unquote(userinfo)))
+    for component in (parts.path, parts.query, parts.fragment):
+        candidates.extend((component, unquote(component)))
+    for segment in parts.path.split("/"):
+        candidates.extend((segment, unquote(segment)))
+    try:
+        query_pairs = parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        query_pairs = []
+    for key, value in query_pairs:
+        candidates.extend((key, unquote(key), value, unquote(value)))
+    return tuple(candidate for candidate in candidates if candidate)
+
+
+def _reason(error: Exception, secrets: Sequence[str] = ()) -> str:
+    text = str(error) or type(error).__name__
     for attribute in ("status_code", "code"):
         value = getattr(error, attribute, None)
         if value not in (None, ""):
-            return f"{type(error).__name__}({attribute}={value}): {str(error)[:200]}"
-    return f"{type(error).__name__}: {str(error)[:200]}"
+            text = f"{type(error).__name__}({attribute}={value}): {text}"
+            break
+    else:
+        text = f"{type(error).__name__}: {text}"
+    return _safe_provider_error_reason(error=text, secrets=secrets, limit=200)
 
 
 __all__ = ["DEFAULT_MODEL", "OpenAICompatProvider"]

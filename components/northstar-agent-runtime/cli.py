@@ -47,6 +47,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -113,6 +114,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  northstar sessions list --workspace .\n"
             "  northstar bench\n"
             "  northstar security assess --text 'review this input'\n"
+            "  northstar security exposure --findings findings.json\n"
+            "  northstar security egress-watch --observations obs.json\n"
+            "  northstar security redteam --range vulnerable --json\n"
             "  northstar agent --workspace . 'summarise README' --provider scripted --scripted-text ok\n"
             "  northstar new my-project\n"
             "  northstar plugin install ./my-bundle --workspace . && northstar plugin verify --workspace .\n"
@@ -222,6 +226,94 @@ def build_parser() -> argparse.ArgumentParser:
     )
     code_reconcile.add_argument("evidence_dir", help="one northstar code run evidence directory")
 
+    acp = sub.add_parser(
+        "acp",
+        help="serve Northstar as a governed Agent Client Protocol (ACP v1) stdio agent",
+        description=(
+            "Expose Northstar over JSON-RPC 2.0 NDJSON stdin/stdout following ACP v1 "
+            "(for Zed, JetBrains IDEs, and other ACP hosts) while strictly enforcing "
+            "Northstar's host permission ceiling, tool budgets, workspace confinement, "
+            "and fail-closed rejection of client-supplied MCP servers."
+        ),
+    )
+    acp.add_argument(
+        "--workspace",
+        default="",
+        help="pin an outer workspace root; every ACP session cwd must stay inside this directory",
+    )
+    acp.add_argument("--provider", choices=("scripted", "anthropic", "openai"), default="scripted")
+    acp.add_argument("--model", default="", help="model name; empty selects the provider default")
+    acp.add_argument("--base-url", default="", help="custom OpenAI-compatible base URL (openai provider)")
+    acp.add_argument("--temperature", type=float, default=None, help="sampling temperature")
+    acp.add_argument("--script", default="", help="JSON file of scripted turns (scripted provider only)")
+    acp.add_argument("--scripted-text", default="", help="single scripted reply (scripted provider only)")
+    acp.add_argument(
+        "--permission-mode",
+        choices=("plan", "default", "acceptEdits"),
+        default="default",
+        help="operator permission ceiling exposed over ACP (policy may only tighten; bypassPermissions is never exposed)",
+    )
+    acp.add_argument(
+        "--interactive-permissions",
+        action="store_true",
+        help=(
+            "opt-in: route per-call host approvals (mutating tools in default mode and dataflow "
+            "escalations) to ACP session/request_permission instead of denying immediately; "
+            "hard denials (plan/--read-only/--deny-tool/path bounds) still never ask"
+        ),
+    )
+    acp.add_argument(
+        "--permission-timeout-seconds",
+        type=float,
+        default=60.0,
+        help="seconds to wait for a client response to session/request_permission before failing closed",
+    )
+    acp.add_argument(
+        "--dataflow-policy",
+        default="",
+        metavar="PRESET_OR_PATH",
+        help="enable deterministic dataflow / CaMeL taint policy: default, camel, camel-strict, or a TOML path",
+    )
+    acp.add_argument("--read-only", action="store_true", help="lock ACP sessions to plan (read-only) mode")
+    acp.add_argument("--allow-tool", dest="allowed_tools", action="append", default=[], metavar="SPEC")
+    acp.add_argument("--deny-tool", dest="disallowed_tools", action="append", default=[], metavar="SPEC")
+    acp.add_argument("--max-turns", type=int, default=25, help="turn ceiling per session/prompt")
+    acp.add_argument("--max-tool-calls", type=int, default=50, help="tool call ceiling per session/prompt (0 disables)")
+    acp.add_argument("--max-budget-usd", type=float, default=None, help="USD ceiling per session/prompt")
+    acp.add_argument("--max-output-tokens", type=int, default=4096)
+    acp.add_argument("--sandbox", choices=("auto", "bwrap", "process"), default="auto")
+    acp.add_argument("--seccomp", choices=("auto", "on", "off"), default="auto")
+    acp.add_argument("--capdrop", default="on")
+    acp.add_argument("--session-dir", default="", help="override transcript directory (default: <cwd>/.northstar/sessions)")
+    acp.add_argument("--no-session", action="store_true", help="do not persist ACP session transcripts")
+    acp.add_argument(
+        "--run-evidence-dir",
+        default="",
+        metavar="PATH",
+        help="write a sealed digest-first evidence bundle per ACP turn under <PATH>/<sessionId>/turn-NNNN",
+    )
+    acp.add_argument(
+        "--evidence-required",
+        action="store_true",
+        help="fail a turn if evidence bundle capture fails (requires --run-evidence-dir)",
+    )
+    acp.add_argument(
+        "--code-worktree",
+        action="store_true",
+        help=(
+            "isolate each ACP session inside a detached Git worktree with an admission.json "
+            "preflight receipt and per-turn delivery patch audit (leaves main checkout clean)"
+        ),
+    )
+    acp.add_argument(
+        "--keep-worktree",
+        action="store_true",
+        help="preserve isolated ACP worktrees after server exit for manual review (requires --code-worktree)",
+    )
+    acp.add_argument("--no-workspace-agents", action="store_true", help="ignore .northstar/agents/*.md in the session cwd")
+    acp.add_argument("--no-code-tools", action="store_true", help="disable the structured code tool profile")
+    acp.add_argument("--dry-run", action="store_true", help="validate configuration, print the ACP governance stance, and exit")
+
     resume = sub.add_parser(
         "resume",
         help="product path: fork from a prior session's checkpoint (budget/turns inherited)",
@@ -260,6 +352,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="kernel path: one agent loop, every default explicit")
     _add_run_arguments(run)
+
+    code_resume = sub.add_parser(
+        "code-resume",
+        help="continue an interrupted code run from its evidence directory",
+        description=(
+            "Continue a ``northstar code`` run that was interrupted. The run keeps "
+            "its original isolated worktree, starting commit and declared checks, "
+            "and forks from the interrupted session's checkpoint. A run whose "
+            "evidence does not authorise a resume is refused: reconcile it instead."
+        ),
+    )
+    code_resume.add_argument(
+        "evidence_dir",
+        help="evidence directory of the interrupted run (contains manifest.json)",
+    )
+    code_resume.add_argument(
+        "--keep-worktree",
+        action="store_true",
+        default=True,
+        help="keep the isolated worktree after the resumed run (default)",
+    )
+    _add_run_arguments(code_resume)
 
     sub.add_parser("tools", help="list the built-in tools and their classification")
     agents = sub.add_parser("agents", help="list the built-in subagent definitions")
@@ -336,6 +450,64 @@ def build_parser() -> argparse.ArgumentParser:
     assess.add_argument("--tool-name", default=None, metavar="NAME", help="declared tool name for URL inspection")
     assess.add_argument("--url", default=None, help="declared tool URL; inspected locally and never fetched")
     assess.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    exposure = security_actions.add_parser(
+        "exposure",
+        help="collapse matched CVEs into reachability/fix/attack-path evidence (read-only)",
+    )
+    exposure.add_argument(
+        "--findings",
+        default="-",
+        metavar="PATH",
+        help="JSON file with a \"findings\" array ({\"component_id\", \"cve_id\", \"severity\"}); '-' for stdin",
+    )
+    exposure.add_argument(
+        "--evidence",
+        default="",
+        metavar="PATH",
+        help="optional JSON file of host-recorded evidence (reachability/fix/attack_path arrays)",
+    )
+    exposure.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    egress_watch = security_actions.add_parser(
+        "egress-watch",
+        help="report cross-request egress patterns: DNS rebind, credential reuse, split exfil, drip, fan-out",
+    )
+    egress_watch.add_argument(
+        "--observations",
+        default="-",
+        metavar="PATH",
+        help="JSON file with an \"observations\" array of decided requests; '-' for stdin",
+    )
+    egress_watch.add_argument(
+        "--window-seconds",
+        type=float,
+        default=None,
+        metavar="N",
+        help="logical-seconds window; defaults to the module value",
+    )
+    egress_watch.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    redteam = security_actions.add_parser(
+        "redteam",
+        help="start a loopback range and fire the OWASP probes at it (127.0.0.1 only)",
+    )
+    redteam.add_argument(
+        "--range",
+        choices=("vulnerable", "patched"),
+        default="vulnerable",
+        help="which range to stand up and attack (default: vulnerable)",
+    )
+    redteam.add_argument(
+        "--attack",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="probe only this attack id (repeatable); default is all ten",
+    )
+    redteam.add_argument(
+        "--book",
+        action="store_true",
+        help="also book the results into the DAST ledger and print its finding count",
+    )
+    redteam.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     new_proj = sub.add_parser("new", help="scaffold a governed project (config, agents, hooks guide, CI recipe)")
     new_proj.add_argument("directory", help="directory to create (must not exist, or be empty unless --force)")
     new_proj.add_argument("--force", action="store_true", help="write the template files into a non-empty directory (never deletes)")
@@ -368,6 +540,12 @@ def _add_prompt_provider_arguments(parser: argparse.ArgumentParser) -> None:
         provider.add_argument("--script", default="", help="JSON file of scripted turns (scripted provider only)")
         provider.add_argument("--scripted-text", default="", help="single scripted answer; shorthand for a one-turn script")
         provider.add_argument("--max-output-tokens", type=int, default=4096, help="generation cap")
+        provider.add_argument(
+            "--temperature",
+            type=float,
+            default=None,
+            help="sampling temperature; omitted leaves the endpoint default alone",
+        )
         provider.add_argument("--system-prompt", default="", help="override the runtime system prompt")
 
 def _add_limits_transport_arguments(parser: argparse.ArgumentParser) -> None:
@@ -534,6 +712,7 @@ def _add_mcp_arguments(parser: argparse.ArgumentParser) -> None:
         mcp.add_argument("--mcp-max-rounds", type=int, default=3, help="how many times one tool call may be re-asked for input before the client gives up")
         mcp.add_argument("--mcp-seccomp", choices=("auto", "on", "off"), default="auto", help="seccomp-BPF denylist for MCP server processes on Linux (same escape-primitive denylist as the Shell process backend): auto applies it where loadable, on refuses to start where it is not, off runs the server command as-is")
         mcp.add_argument("--mcp-network", choices=("denied", "allowed"), default="denied", help="network for MCP server processes: denied (default) confines the server with Landlock TCP denial like the Shell process backend and refuses to start where that cannot be enforced; allowed runs the server with full host network (explicit opt-in for servers that need it)")
+        mcp.add_argument("--mcp-filesystem", choices=("unconfined", "workspace"), default="unconfined", help="filesystem for MCP server processes: unconfined preserves compatibility; workspace applies a fail-closed Landlock boundary granting system/runtime paths read/execute, /etc and /proc read-only, minimal device access, and the current workspace read/write")
 
 def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
         execution = parser.add_argument_group("execution delegation")
@@ -638,6 +817,14 @@ def _add_output_arguments(parser: argparse.ArgumentParser) -> None:
             metavar="INDEX",
             help="with --resume-from: resume from the checkpoint at this transcript record index (default: the latest)",
         )
+        output.add_argument(
+            "--allow-checkpoint-tool-replay",
+            action="store_true",
+            help=(
+                "acknowledge that tools after the selected checkpoint may be called again; "
+                "their effects are not rolled back and calls still pass current policy"
+            ),
+        )
         output.add_argument("--redact-tool-output", action="store_true", help="record tool results in the session without output bodies")
         output.add_argument(
             "--redact-session-content",
@@ -711,7 +898,11 @@ def _build_provider(args: argparse.Namespace) -> Any:
     if args.provider == "anthropic":
         from providers.anthropic import AnthropicProvider
 
-        return AnthropicProvider(model=args.model, max_tokens=args.max_output_tokens)
+        return AnthropicProvider(
+            model=args.model,
+            max_tokens=args.max_output_tokens,
+            temperature=args.temperature,
+        )
     if args.provider == "openai":
         import os
 
@@ -724,6 +915,7 @@ def _build_provider(args: argparse.Namespace) -> Any:
             model=args.model,
             base_url=base_url,
             max_tokens=args.max_output_tokens,
+            temperature=args.temperature,
         )
     raise ValueError(f"unknown provider {args.provider!r}")
 
@@ -982,6 +1174,94 @@ def _run_code(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _run_code_resume(args: argparse.Namespace) -> int:
+    """Continue an interrupted code run from its durable evidence."""
+    import json as _json
+
+    from code_resume import prepare_code_resume, write_resume_receipt
+    from code_task import CodeTaskError
+
+    evidence_dir = Path(args.evidence_dir).expanduser()
+    try:
+        report = prepare_code_resume(evidence_dir)
+    except CodeTaskError as error:
+        print(f"[code-resume] {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    if args.dry_run:
+        payload = _json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2)
+        print(payload)
+        return 0 if report["resumable"] else 1
+
+    if not report["resumable"]:
+        write_resume_receipt(evidence_dir, report)
+        print(
+            f"[code-resume] not resumable: {report['reason']}"
+            + (f" ({report['detail']})" if report.get("detail") else "")
+            + " -- reconcile the evidence instead",
+            file=sys.stderr,
+        )
+        return 1
+
+    from code_resume import resume_code_run
+
+    def runner(goal, worktree, session_id, phases):
+        # Reuse the ordinary run path so a resumed run sees exactly the same
+        # permission, policy and provider resolution as any other run.
+        args.prompt = goal
+        args.workspace = str(worktree)
+        args.checks = list(report["checks"])
+        args._code_requires_verification = True
+        args._code_default_accept_edits = True
+        args._code_phase_machine = phases
+        args.session_dir = str(Path(report["evidence_dir"]) / "sessions")
+        args.resume_from = session_id
+        args.command = "code"
+        # A fork at the newest checkpoint discards the parent's tail; any tool
+        # call in it may already have changed the worktree, so the replay has
+        # to be acknowledged rather than assumed.
+        if report.get("discarded_tool_calls"):
+            if not getattr(args, "allow_checkpoint_tool_replay", False):
+                raise CodeTaskError(
+                    "resuming would discard "
+                    f"{report['discarded_tool_calls']} tool call(s) the interrupted run "
+                    "already made; their effects may have changed the worktree. Re-run "
+                    "with --allow-checkpoint-tool-replay only when that replay is intentional"
+                )
+            args.allow_checkpoint_tool_replay = True
+        exit_code = _run(args)
+
+        class _Resumed:
+            def __init__(self):
+                self.exit_code = int(exit_code)
+                self.subtype = "success" if self.exit_code == 0 else "error_during_execution"
+                self.events = ()
+
+        return _Resumed()
+
+    try:
+        result = resume_code_run(
+            evidence_dir,
+            runner=runner,
+            keep_worktree=bool(getattr(args, "keep_worktree", True)),
+        )
+    except CodeTaskError as error:
+        print(f"[code-resume] {error}", file=sys.stderr)
+        return 1
+    except Exception as error:  # pragma: no cover - defensive
+        print(f"[code-resume] resume failed: {error}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(_json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True, indent=2))
+    else:
+        print(
+            f"[code-resume] evidence={result.evidence_dir} patch={result.patch_path} "
+            f"start={result.start_commit[:12]} subtype={result.subtype}"
+        )
+    return result.exit_code
+
+
 def _run_code_reconcile(args: argparse.Namespace) -> int:
     from code_task import reconcile_code_evidence
 
@@ -990,6 +1270,258 @@ def _run_code_reconcile(args: argparse.Namespace) -> int:
     return 0 if receipt["classification"] in {
         "terminal", "interrupted_before_effects", "interrupted_after_receipted_effects"
     } else 2
+
+
+def _run_security_redteam(args: argparse.Namespace) -> int:
+    """Stand up a loopback range and actually attack it.
+
+    This is the only command in the runtime that fires real HTTP requests, and
+    the reason it is safe is structural rather than procedural: the range binds
+    ``127.0.0.1`` and nothing else, and ``AttackEngine`` refuses any origin that
+    is not that literal address before a payload is built. There is no flag
+    that points it elsewhere.
+
+    Exit codes: 0 when nothing fired, 5 when at least one probe fired, 64 on a
+    configuration error - the same shape as ``security assess``.
+    """
+    from attack_engine import AttackError, attack_ids, run_against
+    from loopback_range import RangeError
+
+    known = set(attack_ids())
+    wanted = list(args.attack or [])
+    unknown = sorted(set(wanted) - known)
+    if unknown:
+        print(f"configuration error: unknown attack id(s): {unknown}", file=sys.stderr)
+        return USAGE_ERROR
+    try:
+        report = run_against(args.range, attacks=wanted or None)
+        booked = None
+        if args.book:
+            from dast_join import join_manifest, scan_range
+            from dast_scanner import DASTScanner
+
+            scanner = DASTScanner()
+            from dast_join import register_attacks
+
+            register_attacks(scanner, seq_start=0)
+            _, scan = scan_range(scanner, report, seq=100)
+            booked = {"manifest": join_manifest(report), "findings": len(scan.findings)}
+    except (AttackError, RangeError) as error:
+        print(f"configuration error: {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    if args.json:
+        payload = {"attack": report.as_dict()}
+        if booked is not None:
+            payload["booked"] = booked
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    else:
+        print(f"range: {report.mode} at {report.origin}")
+        print(f"probes fired: {len(report.results)}  requests: {report.requests_made}")
+        print(f"findings: {len(report.hits)}")
+        for result in report.results:
+            mark = "!" if result.hit else "-"
+            print(f"  {mark} {result.attack_id} [{result.category}/{result.severity}]")
+            if result.hit:
+                print(f"      {result.evidence}")
+        if booked is not None:
+            print(f"booked into the DAST ledger: {booked['findings']} finding(s)")
+            dropped = booked["manifest"]["deliberately_unbooked_misses"]
+            print(f"unbooked misses (by design): {dropped}")
+        if report.mode == "patched" and report.hits:
+            print("note: probes fired against a patched range - these are false positives")
+    return 5 if report.hits else 0
+
+
+def _run_security_egress_watch(args: argparse.Namespace) -> int:
+    """Report the network-red-team shapes that only exist across requests.
+
+    Input is a list of *decisions that already happened* - the sidecar's own
+    view of each request - never a target. The monitor never decides anything:
+    a finding is evidence for a human, and turning a fan-out heuristic into a
+    hard deny is how an egress gateway starts refusing legitimate deploys.
+
+    Exit codes: 0 when no pattern fired, 5 when at least one did, 64 on a
+    configuration error. `clean` means the ledger was empty, never "benign".
+    """
+    from egress_watch import (
+        EgressWatch,
+        EgressWatchError,
+        egress_watch_event,
+    )
+
+    def _load(path: str) -> Any:
+        raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+        return json.loads(raw)
+
+    try:
+        payload = _load(args.observations)
+        if isinstance(payload, list):
+            observations = payload
+        elif isinstance(payload, dict):
+            observations = payload.get("observations")
+        else:
+            observations = None
+        if not isinstance(observations, list):
+            raise EgressWatchError(
+                "observations input must be a JSON array or an object with an "
+                "\"observations\" array"
+            )
+        watch = EgressWatch(
+            **({"window_seconds": args.window_seconds} if args.window_seconds else {})
+        )
+        for item in observations:
+            if not isinstance(item, dict):
+                raise EgressWatchError("each observation must be a JSON object")
+            watch.observe_decision(
+                agent_id=item["agent_id"],
+                host=item["host"],
+                port=int(item["port"]),
+                path=str(item.get("path", "/")),
+                at=float(item["at"]),
+                allowed=bool(item["allowed"]),
+                body_len=int(item.get("body_len", 0)),
+                body_digest=str(item.get("body_digest", "")),
+                credential_digest=str(item.get("credential_digest", "")),
+                resolved=item.get("resolved", ()),
+            )
+        report = watch.check(0)
+    except (EgressWatchError, ValueError, OSError, KeyError, TypeError) as error:
+        print(f"configuration error: {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "report": report.as_dict(),
+                    "audit": egress_watch_event(report, seq=0, actor="cli"),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"verdict: {report.verdict.value}")
+        print(f"observed: {report.observed}  findings: {len(report.findings)}")
+        for finding in report.findings:
+            print(
+                f"  ! {finding.agent_id} {finding.code} severity={finding.severity}"
+            )
+            for key in sorted(finding.detail):
+                value = finding.detail[key]
+                print(f"      {key}: {value}")
+        if report.verdict.value == "clean":
+            print("note: 'clean' means nothing was observed, not that traffic is benign")
+        elif report.verdict.value == "no_pattern":
+            print("note: 'no_pattern' means no configured shape fired, not that traffic is benign")
+    return 5 if report.findings else 0
+
+
+def _run_security_exposure(args: argparse.Namespace) -> int:
+    """Collapse matched CVEs into an evidence-based queue.
+
+    Input is the *output* of a scan, not a target: a JSON object with a
+    ``findings`` array of ``{component_id, cve_id, severity}`` (a
+    ``vuln_scanner`` report's ``findings`` drops in unchanged).  Evidence is
+    optional and host-recorded; anything not recorded stays a gap.
+
+    Exit codes match ``security assess``: 0 when nothing needs action, 5 when
+    at least one finding does, 64 on a configuration error.  ``unknown`` is
+    never treated as clean - a gap exits 5.
+    """
+    from exploitability import (
+        AttackPath,
+        AttackerControl,
+        ExploitabilityError,
+        ExploitabilityLedger,
+        FixState,
+        Reachability,
+        exploitability_audit_event,
+    )
+
+    def _load(path: str) -> Any:
+        raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+        return json.loads(raw)
+
+    try:
+        payload = _load(args.findings)
+        if isinstance(payload, list):
+            findings = payload
+        elif isinstance(payload, dict):
+            findings = payload.get("findings")
+        else:
+            findings = None
+        if not isinstance(findings, list):
+            raise ExploitabilityError(
+                "findings input must be a JSON array or an object with a \"findings\" array"
+            )
+        ledger = ExploitabilityLedger()
+        ledger.declare_from_scan(findings)
+
+        if args.evidence:
+            evidence = _load(args.evidence)
+            if not isinstance(evidence, dict):
+                raise ExploitabilityError("evidence input must be a JSON object")
+            for item in evidence.get("reachability", []):
+                ledger.record_reachability(
+                    item["component_id"],
+                    item["cve_id"],
+                    Reachability(item["reachability"]),
+                    AttackerControl(item.get("attacker_control", "unknown")),
+                    reference=item.get("reference", ""),
+                )
+            for item in evidence.get("fix_state", []):
+                ledger.record_fix_state(
+                    item["component_id"],
+                    item["cve_id"],
+                    FixState(item["fix_state"]),
+                    item.get("fixed_version", ""),
+                    reference=item.get("reference", ""),
+                )
+            for item in evidence.get("attack_path", []):
+                ledger.record_attack_path(
+                    item["component_id"],
+                    item["cve_id"],
+                    AttackPath(item["attack_path"]),
+                    mitigation_present=bool(item.get("mitigation_present", False)),
+                    public_exploit=bool(item.get("public_exploit", False)),
+                    weaponised=bool(item.get("weaponised", False)),
+                    reference=item.get("reference", ""),
+                )
+        report = ledger.assess(0)
+    except (ExploitabilityError, ValueError, OSError, KeyError, TypeError) as error:
+        print(f"configuration error: {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "report": report.as_dict(),
+                    "audit": exploitability_audit_event(report, seq=0, actor="cli"),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"posture: {report.posture.value}")
+        print(f"findings: {len(report.verdicts)}  needs action: {len(report.needs_action)}")
+        for verdict in report.verdicts:
+            mark = "!" if verdict.needs_action else "-"
+            print(
+                f"  {mark} {verdict.component_id}/{verdict.cve_id} "
+                f"severity={verdict.severity} exposure={verdict.exposure.value} "
+                f"disposition={verdict.disposition}"
+            )
+            if verdict.needs_action:
+                print(f"      reasons: {', '.join(verdict.reasons)}")
+        if report.needs_action:
+            print(
+                "note: 'unknown' means evidence was not recorded, not that the finding is safe"
+            )
+    return 5 if report.needs_action else 0
 
 
 def _run_security_assess(args: argparse.Namespace) -> int:
@@ -1015,6 +1547,180 @@ def _run_security_assess(args: argparse.Namespace) -> int:
         for finding in result.findings:
             print(f"{finding.rule_id} severity={finding.severity} category={finding.category} {finding.detail}")
     return 0 if result.decision.value != "block" else 5
+
+
+_JSON_VALUE_BOUNDARIES = frozenset(b" \t\r\n[]{}:,")
+
+
+def _sanitize_local_session_nonfinite_json(raw: bytes) -> bytes:
+    """Map legacy bare non-finite values in a local transcript to JSON ``null``.
+
+    This is deliberately a display-only compatibility path.  It recognises only
+    Python's non-standard JSON constants outside string values; the temporary
+    transcript is subsequently read by :func:`sessions.load_jsonl`, whose strict
+    decoder still rejects duplicate keys and every other malformed construct.
+    Model JSON never calls this helper.
+    """
+    sanitized = bytearray()
+    in_string = False
+    escaped = False
+    cursor = 0
+    constants = ((b"-Infinity", b"null"), (b"Infinity", b"null"), (b"NaN", b"null"))
+
+    def is_boundary(position: int) -> bool:
+        return position < 0 or position >= len(raw) or raw[position] in _JSON_VALUE_BOUNDARIES
+
+    while cursor < len(raw):
+        character = raw[cursor]
+        if in_string:
+            sanitized.append(character)
+            if escaped:
+                escaped = False
+            elif character == ord("\\"):
+                escaped = True
+            elif character == ord('"'):
+                in_string = False
+            cursor += 1
+            continue
+        if character == ord('"'):
+            in_string = True
+            sanitized.append(character)
+            cursor += 1
+            continue
+        for constant, replacement in constants:
+            end = cursor + len(constant)
+            if raw.startswith(constant, cursor) and is_boundary(cursor - 1) and is_boundary(end):
+                sanitized.extend(replacement)
+                cursor = end
+                break
+        else:
+            sanitized.append(character)
+            cursor += 1
+    return bytes(sanitized)
+
+
+def _read_local_session_ui_source(path: Path) -> bytes:
+    """Read one UI source transcript with the session reader's no-follow bounds."""
+    from sessions import MAX_SESSION_FILE_BYTES, SessionIntegrityError, _open_regular_nofollow
+
+    descriptor = _open_regular_nofollow(path, os.O_RDONLY)
+    with os.fdopen(descriptor, "rb") as stream:
+        raw = stream.read(MAX_SESSION_FILE_BYTES + 1)
+    if len(raw) > MAX_SESSION_FILE_BYTES:
+        raise SessionIntegrityError(
+            f"{path.name}: transcript exceeds the {MAX_SESSION_FILE_BYTES}-byte read limit"
+        )
+    return raw
+
+
+def _run_sessions_ui(args: argparse.Namespace) -> int:
+    """Write a replay page while preserving strict parsing for local history.
+
+    Older host-written transcripts can contain Python's ``NaN``/``Infinity``
+    spellings.  Only this read-only UI export turns those values into ``null``;
+    the regular strict loader then validates the result before rendering it.
+    """
+    from session_ui import open_replay_page, write_replay_page
+    from session_view import _resolve_session_arg, resolve_view_session_dir
+    from sessions import SESSION_FILE_SUFFIX, SessionIntegrityError
+
+    try:
+        directory = resolve_view_session_dir(args)
+    except Exception as error:  # noqa: BLE001 - path math only
+        print(f"sessions: {error}", file=sys.stderr)
+        return USAGE_ERROR
+    try:
+        session_id = _resolve_session_arg(args.session_id, directory)
+    except ValueError as error:
+        print(f"sessions: {error}", file=sys.stderr)
+        return USAGE_ERROR
+
+    source = directory / f"{session_id}{SESSION_FILE_SUFFIX}"
+    try:
+        raw = _read_local_session_ui_source(source)
+        sanitized = _sanitize_local_session_nonfinite_json(raw)
+        if sanitized == raw:
+            output = write_replay_page(directory, session_id, getattr(args, "output", None))
+        else:
+            # The renderer owns secure output creation.  The input copy merely
+            # confines legacy-value normalisation to this one UI export, after
+            # which its normal strict JSONL loader re-validates every record.
+            with tempfile.TemporaryDirectory(prefix="northstar-session-ui-") as staging:
+                staged = Path(staging) / f"{session_id}{SESSION_FILE_SUFFIX}"
+                staged.write_bytes(sanitized)
+                output = write_replay_page(staging, session_id, getattr(args, "output", None))
+    except (OSError, SessionIntegrityError) as error:
+        print(f"sessions: {error}", file=sys.stderr)
+        return 1
+
+    print(f"sessions ui: wrote {output} (owner-only permissions: 0600)")
+    if getattr(args, "open", False) and not open_replay_page(output):
+        print("sessions ui: no default browser could be opened; use the HTML file path above", file=sys.stderr)
+    return 0
+
+
+def _run_acp(args: argparse.Namespace) -> int:
+    """Validate host operator bounds and run the ACP v1 stdio adapter."""
+    from acp_server import AcpServerConfig, format_dry_run, serve_stdio
+
+    if args.script and args.scripted_text:
+        raise ValueError("--script and --scripted-text are mutually exclusive")
+    if args.max_turns < 1:
+        raise ValueError("--max-turns must be >= 1")
+    if args.max_tool_calls < 0:
+        raise ValueError("--max-tool-calls must be >= 0")
+    if args.max_budget_usd is not None and args.max_budget_usd <= 0:
+        raise ValueError("--max-budget-usd must be > 0")
+    if args.evidence_required and not args.run_evidence_dir:
+        raise ValueError("--evidence-required needs --run-evidence-dir")
+    if args.permission_timeout_seconds <= 0:
+        raise ValueError("--permission-timeout-seconds must be > 0")
+    if args.keep_worktree and not args.code_worktree:
+        raise ValueError("--keep-worktree requires --code-worktree")
+
+    scripted_turns: tuple[Any, ...] | None = None
+    if args.provider == "scripted":
+        from providers.scripted import ScriptedTurn
+
+        if args.script:
+            scripted_turns = tuple(_load_script(args.script))
+        elif args.scripted_text:
+            scripted_turns = (ScriptedTurn.text(args.scripted_text),)
+
+    config = AcpServerConfig(
+        workspace=args.workspace or None,
+        provider=args.provider,
+        model=args.model,
+        base_url=args.base_url,
+        temperature=args.temperature,
+        permission_mode=args.permission_mode,
+        read_only=bool(args.read_only),
+        allowed_tools=tuple(args.allowed_tools),
+        disallowed_tools=tuple(args.disallowed_tools),
+        max_turns=args.max_turns,
+        max_tool_calls=args.max_tool_calls if args.max_tool_calls > 0 else None,
+        max_budget_usd=args.max_budget_usd,
+        max_output_tokens=args.max_output_tokens,
+        shell_backend=args.sandbox,
+        shell_seccomp=args.seccomp,
+        shell_capdrop=args.capdrop,
+        session_dir=args.session_dir or None,
+        persist_sessions=not bool(args.no_session),
+        evidence_dir=args.run_evidence_dir or None,
+        evidence_required=bool(args.evidence_required),
+        code_worktree=bool(args.code_worktree),
+        keep_worktree=bool(args.keep_worktree),
+        dataflow_policy=args.dataflow_policy or None,
+        interactive_permissions=bool(args.interactive_permissions),
+        permission_timeout_seconds=float(args.permission_timeout_seconds),
+        workspace_agents=not bool(args.no_workspace_agents),
+        code_tools=not bool(args.no_code_tools),
+        scripted_turns=scripted_turns,
+    )
+    if args.dry_run:
+        print(format_dry_run(config))
+        return 0
+    return serve_stdio(config)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1072,6 +1778,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"created {path}")
         print(f"governed project scaffolded; start with `{PROG_NAME} doctor --workspace <dir>`")
         return 0
+    if args.command == "acp":
+        try:
+            return _run_acp(args)
+        except ValueError as error:
+            print(f"configuration error: {error}", file=sys.stderr)
+            return USAGE_ERROR
+    if args.command == "code-resume":
+        return _run_code_resume(args)
     if args.command == "code":
         try:
             return _run_code(args)
@@ -1094,6 +1808,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "doctor":
             return run_doctor(args)
         if args.command == "sessions":
+            if args.session_command == "ui":
+                return _run_sessions_ui(args)
             from session_view import run_sessions
 
             return run_sessions(args)
@@ -1155,6 +1871,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return run_bench_command(args)
             return handler(args)
         if args.command == "security":
+            if args.security_action == "exposure":
+                return _run_security_exposure(args)
+            if args.security_action == "egress-watch":
+                return _run_security_egress_watch(args)
+            if args.security_action == "redteam":
+                return _run_security_redteam(args)
             if args.security_action != "assess":
                 parser.parse_args(["security", "assess", "--help"])
                 return 0
@@ -1350,6 +2072,8 @@ def _mcp_stance_note(args: argparse.Namespace) -> str:
             f"roots={'on' if getattr(args, 'mcp_allow_roots', False) else 'off'}",
             f"sensitive_input={'on' if getattr(args, 'mcp_allow_sensitive_input', False) else 'off'}",
             f"rounds={getattr(args, 'mcp_max_rounds', 3)}",
+            f"network={getattr(args, 'mcp_network', 'denied')}",
+            f"filesystem={getattr(args, 'mcp_filesystem', 'unconfined')}",
         ]
     )
 
@@ -1406,6 +2130,7 @@ def _connect_mcp_clients(
             "max_input_rounds": getattr(args, "mcp_max_rounds", 3),
             "seccomp": getattr(args, "mcp_seccomp", "auto"),
             "network": getattr(args, "mcp_network", "denied"),
+            "filesystem": getattr(args, "mcp_filesystem", "unconfined"),
             "workspace_root": Path(args.workspace).resolve(),
         }
     clients: list[Any] = []
@@ -1711,11 +2436,14 @@ def _run(args: argparse.Namespace) -> int:
         try:
             from dataflow_policy import DataflowPolicy, DataflowPolicyError
 
-            config_kwargs["dataflow_policy"] = (
-                DataflowPolicy.default()
-                if args.dataflow_policy == "default"
-                else DataflowPolicy.from_toml_file(args.dataflow_policy)
-            )
+            if args.dataflow_policy == "default":
+                config_kwargs["dataflow_policy"] = DataflowPolicy.default()
+            elif args.dataflow_policy == "camel":
+                config_kwargs["dataflow_policy"] = DataflowPolicy.camel_default()
+            elif args.dataflow_policy == "camel-strict":
+                config_kwargs["dataflow_policy"] = DataflowPolicy.camel_strict()
+            else:
+                config_kwargs["dataflow_policy"] = DataflowPolicy.from_toml_file(args.dataflow_policy)
         except (DataflowPolicyError, OSError) as error:
             raise RunConfigurationError(f"invalid dataflow policy: {error}") from error
     if postconditions:

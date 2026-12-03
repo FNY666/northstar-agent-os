@@ -194,7 +194,117 @@ python3 -m cli security assess --text "fetch it" \
 
 The command returns `allow` for clean input, `review` for known instruction
 forgery patterns, and exit code `5` with `block` for high-confidence
-credential exposure, jailbreaks, or internal/metadata targets. Findings keep
+credential exposure, jailbreaks, or internal/metadata targets.
+
+### From matched CVE to reachable exploit
+
+`vuln_scanner.py` matches an inventory against CVE version ranges, and its own
+docstring draws the line this layer picks up: a match means *"this version range
+was declared affected"*, never *"this host can be exploited"*. `exploitability.py`
+records the evidence that sits between those two sentences — reachability,
+attacker control, installed fix, attack path — and collapses it into a queue:
+
+```sh
+python3 -m cli security exposure --findings scan.json --json
+python3 -m cli security exposure --findings scan.json --evidence evidence.json
+```
+
+Input is the *output* of a scan (a `vuln_scanner` report's `findings` array drops
+in unchanged), never a target. One rule governs the collapse:
+
+> Reachability is monotone. Evidence may only tighten a verdict; absence of
+> evidence never loosens it.
+
+So a `critical` CVE whose vulnerable path is never reached is `not_exposed` with
+the reason pinned — it does not outrank everything because the number is
+frightening — while a `medium` CVE reachable from an unauthenticated listener
+with a public weaponised exploit is `weaponised` and takes the top of the queue.
+A finding with any unrecorded family is `unknown` and **needs action**: a gap is
+not a pass, and `unknown` is never printed as "safe". Exit `0` when nothing needs
+action, `5` when something does, `64` on a configuration error.
+
+Evidence is append-once and must be a `sha256:` pin or an `https://` reference —
+free-form prose such as "looks fine" is refused, a `weaponised` claim requires
+`public_exploit`, and a mitigation is recorded as evidence (`reachable_mitigated`,
+still needs action) rather than used to suppress the finding. Nothing in the
+module inspects, runs, instruments, or attacks anything: it books host-reported
+facts and answers "should a human look at this now", and it carries no payload,
+exploit, or target list.
+
+### Network red team: the attacks that only exist across requests
+
+`authorize_egress` decides one request and is deliberately stateless — the right
+shape for a decision, and structurally blind to attacks where every individual
+request is legal. `egress_watch.py` is the sequence half of that pair:
+
+```sh
+python3 -m cli security egress-watch --observations decisions.json --json
+```
+
+Five shapes, each previously uncovered: **DNS rebind** (an allowlisted name
+answering with a different address set), **credential reuse** (one credential
+presented to two destinations), **split exfiltration** (one payload assembled
+from several sub-threshold bodies), **slow drip** (the same bytes under a rate
+limit that only looks at one second), and **fan-out reconnaissance** (one agent,
+many destinations).
+
+It reports; it never decides, blocks, or opens a socket. A pattern is evidence
+for a human, and turning a fan-out heuristic into a hard deny is how a gateway
+starts refusing legitimate deploys. `clean` means the ledger was empty and
+`no_pattern` means no configured shape fired — neither means "benign", and the
+command says so.
+
+Bounded and redaction-safe: per-agent windows are rings (512 observations, a
+600-logical-second span); a window time regression refuses instead of
+reordering; observations carry `body_digest`/`credential_digest`, never a body or
+a credential; the audit event names codes and digests, never destinations.
+
+Every detector is paired with a benign control, because a network monitor that
+cries wolf on a deploy is worse than none: fan-out counts *destinations* (200
+requests to one host is a loop), split exfiltration excludes any body at or above
+the per-request threshold (that one request is what DLP already sees), slow drip
+requires bytes (polling is not exfiltration), and denied requests moved no bytes.
+Exit `0` when no pattern fired, `5` when one did, `64` on a configuration error.
+
+### Live-fire red team: a loopback range with ten real probes
+
+Every other security command in this runtime *books* what it was told. This one
+actually sends requests:
+
+```sh
+python3 -m cli security redteam --range vulnerable --book
+python3 -m cli security redteam --range patched          # expects 0 findings
+```
+
+`loopback_range.py` stands up a fixture Web range with ten OWASP-shaped flaws,
+each with a **patched twin**; `attack_engine.py` fires ten probes at it; and
+`dast_join.py` books the hits into the DAST ledger, which previously had nothing
+on the other end of the pipe.
+
+**The safety model is structural, not procedural.** The range binds `127.0.0.1`
+and nothing else, `AttackEngine.__init__` refuses any origin that is not that
+literal address before a payload exists, and the transport re-checks the full URL
+before every request. No flag, env var, or property repoints it at a third party.
+Redirects are not followed: a scanner that follows a redirect attacks wherever
+the target sends it.
+
+**Both directions are asserted**, because either alone proves little:
+
+| direction | what it means | measured |
+| --- | --- | --- |
+| vulnerable range | a miss is a false negative — the failure that reads as "clean" | **10/10 fire** |
+| patched range | a hit is a false positive — how a scanner gets switched off | **0/10 fire** |
+
+The tells cannot be faked by bookkeeping. Injection requires the payload back
+*unescaped* (the patched route HTML-escapes it), insecure design reads the double
+debit rather than the status code, auth failure samples seven attempts per user
+and compares medians because one sample is noise, and logging failure is an
+*absence* observed by reading the audit route before and after a real failure.
+
+Honest scope: this attacks a **fixture**, never a product. The range is not a
+vulnerable application, no probe carries a working exploit for anything outside
+the fixture, and no path reads outside the range's own tree. Exit `0` when
+nothing fired, `5` when a probe did, `64` on a configuration error. Findings keep
 rule identifiers, severities, spans, and masked values only; raw text,
 credentials, and URLs never cross the result boundary.
 
@@ -210,6 +320,18 @@ findings; a clean result still means only that no known tripwire fired.
 Known lexical rules are also checked against an NFKC compatibility-normalized
 view, closing fullwidth and presentation-form variants without normalizing
 clean content unnecessarily.
+Encoding is not meaning: the checkpoint also screens bounded, reversible views
+of the same input — percent-decoded runs, HTML entities, `\xNN`/`\uNNNN`
+escapes, decodable base64/base32 runs, a Latin-skeleton fold for Cyrillic/Greek
+homoglyphs, and a separator fold for punctuation or emoji spliced inside a
+word. A short base64 blob that used to slip under the injection detector's
+40-character carrier rule, `%69gnore`, `&#105;gnore`, `іgnore`, and `ig❤nore`
+all reach `review` now instead of `allow`. Bounds are per assessment (8 views,
+8,192 chars each, 6 decode runs) and the added cost is ~1 ms on a typical tool
+result. An encoded hit is reported as `D-INJ-003` at review severity unless the
+decoded view raises a jailbreak, and a fold that only weakens a signal is
+`D-INJ-004` — the heuristic never blocks on its own, and findings name the
+transform, never the decoded payload.
 The same high-confidence input gate applies to read-only tools: a reader cannot
 be used as a transcript return channel for a literal credential or jailbreak.
 High-confidence payloads are refused before `PreToolUse` hooks receive them, so
@@ -481,6 +603,20 @@ python3 -m cli run --workspace . --prompt "summarise the files" \
 - Each server is a child process speaking JSON-RPC 2.0 over stdio, under a
   per-request deadline (`--mcp-timeout-ms`, default 15 s); a server that stops
   answering is TERM→KILLed as a process group.
+- `--mcp-filesystem workspace` opts into a fail-closed Landlock filesystem
+  boundary: system/runtime paths are read/execute, /etc and /proc are read-only,
+  the runtime's small device-node set stays available, the current workspace is
+  read/write, and other filesystem paths are denied. It requires Linux with
+  Landlock ABI 1+ and never falls back to the unconfined profile. The default
+  `unconfined` mode preserves compatibility. Workspace scope applies to the
+  whole server process, not individual MCP tools, so every admitted server tool
+  can read and change workspace files, including local secrets and state.
+  Treat this flag as a direct filesystem capability grant: filesystem syscalls
+  made inside the server bypass Northstar's per-tool permission gate, tool-call
+  budgets, and per-operation audit. The `mcp.server_isolation` audit record
+  records the selected scope, not each file access. Keep anything requiring
+  tighter protection outside this tree. The boundary also does not make the
+  process a container or VM.
 - **Two protocol generations, one probe.** `--mcp-protocol auto` (the default)
   opens with `server/discover` — the request the 2026-07-28 revision made
   mandatory — and only falls back to the older `initialize` handshake when that
@@ -544,7 +680,10 @@ python3 -m cli run --workspace . --prompt "summarise the files" \
 - Verdicts are audited as field **names**, never values: `client.elicitation_log`
   and the `audit=` callback (embedders) record
   `{"kind": "mcp-elicitation", "server", "tool", "method", "action", "reason",
-  "answered_fields"}`, and a short `[governance] …` note is appended to the tool
+  "answered_fields"}`; a successful server connection also emits
+  `mcp.server_isolation` with its selected network/filesystem scopes and Landlock
+  ABI when denied networking or workspace filesystem scope applies. A short
+  `[governance] …` note is appended to the tool
   result so the refusal is inside the transcript rather than beside it.
 - Output is bounded client-side (per-line and per-call caps); image/resource
   content blocks are replaced with a placeholder rather than rendered. The
@@ -553,7 +692,8 @@ python3 -m cli run --workspace . --prompt "summarise the files" \
   instruction/credential payloads blocked or sanitized before they see them.
 - `run --dry-run` lists the configured servers **and the stance**
   (`protocol=auto, elicit=off→input_required is declined, roots=off,
-  sensitive_input=off, rounds=3`) without spawning them, and appends what an import
+  sensitive_input=off, rounds=3, network=denied, filesystem=unconfined`)
+  without spawning them, and appends what an import
   contributed (`config 1 server(s) from .mcp.json: demo`). MCP servers cannot be declared
   in `.northstar/config.toml` — that file's tables cap what a run may do, and a server list
   is not a ceiling — so a server is either a per-run flag or a workspace file the operator
@@ -1481,6 +1621,9 @@ A passing verdict is an assertion the runtime can audit, not a vibe.
   audit feed `audit.ndjson/1` — denials, failed tool results and `error_*`
   results carry `"level":"error"`; see
   [audit trail concept](../../docs/concepts/audit-trail.md).
+  Successful screened reads of SHA-256-pinned root `SKILL.md` files also add
+  `skill_loaded` informational records with path and digest only; instruction
+  text is not copied.
 - **Fork points are verifiable without spending a run**: `session_replay.py` rebuilds the
   transcript from a session's own records, recomputes every checkpoint's prefix digest, and
   reports each boundary as `verified`, `digest-mismatch`, `prefix-short` or `malformed`.

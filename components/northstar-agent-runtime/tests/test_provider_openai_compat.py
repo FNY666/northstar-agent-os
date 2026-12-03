@@ -12,6 +12,7 @@ import importlib.util
 import json
 import sys
 import unittest
+from unittest.mock import patch
 
 import support  # noqa: F401  (bootstraps sys.path)
 from support import RuntimeTestCase, tool_turn
@@ -174,6 +175,19 @@ class NormaliseTests(unittest.TestCase):
         self.assertEqual(usage.cache_read_input_tokens, 40, "server-side prefix caching must stay visible to the budget")
         self.assertEqual(usage.cache_creation_input_tokens, 0)
 
+    def test_malformed_provider_usage_fails_closed(self):
+        for value in ("not-a-count", True, 1.5, -1):
+            with self.subTest(value=type(value).__name__):
+                with self.assertRaises(ProviderError):
+                    OpenAICompatProvider.normalise(_assistant("x", usage={"prompt_tokens": value}))
+
+        with self.assertRaises(ProviderError):
+            OpenAICompatProvider.normalise(
+                _assistant("x", usage={"prompt_tokens_details": {"cached_tokens": "secret-count"}})
+            )
+        with self.assertRaises(ProviderError):
+            OpenAICompatProvider.normalise(_assistant("x", usage="malformed"))
+
     def test_finish_reason_mapping(self):
         for finish, expected in (("stop", "end_turn"), ("tool_calls", "tool_use"), ("length", "max_tokens"), ("content_filter", "refusal")):
             with self.subTest(finish=finish):
@@ -297,9 +311,110 @@ class NormaliseTests(unittest.TestCase):
 
 class ClientConstructionTests(unittest.TestCase):
     def test_a_local_endpoint_needs_no_real_key(self):
-        provider = OpenAICompatProvider(base_url="http://127.0.0.1:11434/v1")
+        with patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
+            provider = OpenAICompatProvider(base_url="http://127.0.0.1:11434/v1")
         self.assertEqual(provider._client_kwargs["base_url"], "http://127.0.0.1:11434/v1")
         self.assertEqual(provider._client_kwargs["api_key"], "not-needed", "the SDK requires a key; local servers ignore it")
+
+    def test_a_credentialed_gateway_keeps_sdk_environment_authentication(self):
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture-env-key"}):
+            provider = OpenAICompatProvider(base_url="https://gateway.example.invalid/v1")
+        self.assertNotIn("api_key", provider._client_kwargs, "the SDK must read the environment key, not a placeholder")
+        self.assertEqual(provider._client_kwargs["base_url"], "https://gateway.example.invalid/v1")
+
+    def test_an_explicit_key_wins_over_environment_and_placeholder(self):
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture-env-key"}):
+            provider = OpenAICompatProvider(base_url="https://gateway.example.invalid/v1", api_key="fixture-explicit-key")
+        self.assertEqual(provider._client_kwargs["api_key"], "fixture-explicit-key")
+
+    def test_an_explicit_key_also_works_without_an_environment_key(self):
+        with patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
+            provider = OpenAICompatProvider(base_url="http://127.0.0.1:11434/v1", api_key="fixture-explicit-key")
+        self.assertEqual(provider._client_kwargs["api_key"], "fixture-explicit-key")
+
+    def test_sdk_failure_redacts_environment_key_and_endpoint(self):
+        secret = "opaque_custom_credential_6Dq9vX3N1p"
+        base_url = "https://user:dummy-url-secret@gateway.example.invalid/v1?tenant=dummy-query-secret"
+
+        class FailingClient:
+            def __init__(self):
+                self.chat = type("Chat", (), {"completions": self})()
+
+            def create(self, **kwargs):
+                raise RuntimeError(f"gateway echoed {secret}; request URL {base_url}")
+
+        with patch.dict("os.environ", {"OPENAI_API_KEY": secret}):
+            provider = OpenAICompatProvider(client=FailingClient(), base_url=base_url)
+            with self.assertRaises(ProviderError) as caught:
+                provider.generate(request())
+
+        message = str(caught.exception)
+        self.assertIn("[REDACTED]", message)
+        self.assertNotIn(secret, message)
+        self.assertNotIn(base_url, message)
+        self.assertNotIn("dummy-url-secret", message)
+        self.assertNotIn("dummy-query-secret", message)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_sdk_failure_redacts_split_endpoint_components(self):
+        base_url = (
+            "https://dummy%2Dendpoint%2Duser:dummy%2Dendpoint%2Dpass@gateway.example.invalid/"
+            "tenant/dummy%2Dpath%2Dsecret/v1?api_key=dummy%2Dquery%2Dsecret&token=dummy%2Dtoken%2Dsecret"
+        )
+        echoed_fields = (
+            "transport failed: user=dummy-endpoint-user pass=dummy-endpoint-pass "
+            "path=/tenant/dummy-path-secret/v1 segment=dummy-path-secret "
+            "query=api_key=dummy-query-secret&token=dummy-token-secret query-value=dummy-token-secret"
+        )
+
+        class FailingClient:
+            def __init__(self):
+                self.chat = type("Chat", (), {"completions": self})()
+
+            def create(self, **kwargs):
+                raise RuntimeError(echoed_fields)
+
+        provider = OpenAICompatProvider(client=FailingClient(), base_url=base_url)
+        with self.assertRaises(ProviderError) as caught:
+            provider.generate(request())
+
+        message = str(caught.exception)
+        self.assertIn("[REDACTED]", message)
+        for secret in (
+            "dummy-endpoint-user",
+            "dummy-endpoint-pass",
+            "dummy-path-secret",
+            "dummy-query-secret",
+            "dummy-token-secret",
+        ):
+            self.assertNotIn(secret, message)
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_sdk_failure_redacts_custom_default_header_values(self):
+        headers = {
+            "Authorization": "Bearer fixture-openai-auth-secret",
+            "X-API-Key": "fixture-openai-x-api-secret",
+            "X-Org-Session": "fixture-openai-custom-header-secret",
+        }
+
+        class FailingClient:
+            def __init__(self):
+                self.chat = type("Chat", (), {"completions": self})()
+
+            def create(self, **kwargs):
+                raise RuntimeError("gateway echoed " + "; ".join(
+                    f"{name}: {value}" for name, value in headers.items()
+                ))
+
+        provider = OpenAICompatProvider(client=FailingClient(), extra_headers=headers)
+        with self.assertRaises(ProviderError) as caught:
+            provider.generate(request())
+
+        message = str(caught.exception)
+        self.assertIn("[REDACTED]", message)
+        for value in headers.values():
+            self.assertNotIn(value, message)
 
     @unittest.skipIf(importlib.util.find_spec("openai") is not None, "the openai package is installed here")
     def test_a_missing_sdk_is_reported_as_a_provider_error(self):

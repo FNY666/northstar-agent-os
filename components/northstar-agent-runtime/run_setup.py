@@ -289,8 +289,8 @@ def resolve_agent(
     return definition, registry, allowed
 
 
-def tighten(cli_value: int | None, file_value: int | None) -> int | None:
-    """Policy-file ceilings may only lower; when both are set, the lower wins."""
+def tighten(cli_value: int | float | None, file_value: int | float | None) -> int | float | None:
+    """Configuration ceilings may only lower; when multiple are set, the lower wins."""
     candidates = [value for value in (cli_value, file_value) if value is not None]
     return min(candidates) if candidates else None
 
@@ -319,7 +319,11 @@ def resolve_ceilings(args: argparse.Namespace, definition: Any, policy: Any, plu
         tighten(base_tool_calls, policy.max_tool_calls if policy is not None else None), plugin_policy.get("max_tool_calls")
     )
     max_budget_usd = tighten(
-        tighten(args.max_budget_usd, policy.max_budget_usd if policy is not None else None), plugin_policy.get("max_budget_usd")
+        tighten(
+            tighten(args.max_budget_usd, definition.max_budget_usd if definition else None),
+            policy.max_budget_usd if policy is not None else None,
+        ),
+        plugin_policy.get("max_budget_usd"),
     )
     compaction_threshold = tighten(
         args.compaction_threshold_tokens,
@@ -365,7 +369,13 @@ def compose_system_prompt(args: argparse.Namespace, definition: Any, policy: Any
     """
     from loop import DEFAULT_SYSTEM_PROMPT
     from policy_file import append_project_context, discover_project_context
-    from skills import SkillError, discover_skill_resource_digests, discover_skills, skill_listing
+    from skills import (
+        SkillError,
+        discover_skill_resource_digests,
+        discover_skills,
+        model_visible_skills,
+        skill_listing,
+    )
 
     system_prompt: str | None = None
     if args.system_prompt:
@@ -407,6 +417,7 @@ def compose_system_prompt(args: argparse.Namespace, definition: Any, policy: Any
             )
         except SkillError as error:
             raise RunConfigurationError(str(error)) from error
+    model_skills = model_visible_skills(skills)
     skill_digests = {
         Path(skill.path).relative_to(Path(args.workspace).resolve()).as_posix(): skill.digest
         for skill in skills
@@ -415,22 +426,25 @@ def compose_system_prompt(args: argparse.Namespace, definition: Any, policy: Any
         skill_digests.update(discover_skill_resource_digests(args.workspace, skills))
     except SkillError as error:
         raise RunConfigurationError(str(error)) from error
-    if skills:
+    if model_skills:
         base_prompt = system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT
-        system_prompt = base_prompt + skill_listing(skills, args.workspace)
-        # Skill-bundled scripts: listed for progressive disclosure; execution is
-        # only via Shell (still default-deny). Discovery never runs them.
+        system_prompt = base_prompt + skill_listing(model_skills, args.workspace)
+
+    if skills:
+        # Discover and pin scripts for every skill, including manual-only skills.
+        # Only scripts from model-invocable skills enter the model's catalog.
         try:
             from tools.skill_scripts import discover_skill_scripts, skill_scripts_listing
 
             skill_scripts = discover_skill_scripts(args.workspace, skills)
         except SkillError as error:
             raise RunConfigurationError(str(error)) from error
-        if skill_scripts:
-            for script in skill_scripts:
-                skill_digests[script.relative] = script.digest
+        for script in skill_scripts:
+            skill_digests[script.relative] = script.digest
+        model_scripts = tuple(script for script in skill_scripts if script.model_invocable)
+        if model_scripts:
             base_prompt = system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT
-            system_prompt = base_prompt + skill_scripts_listing(skill_scripts)
+            system_prompt = base_prompt + skill_scripts_listing(model_scripts)
 
     # Workspace memory (P4): workspace-scoped only, digest-labelled, opt-out.
     # Never a user-home / global MEMORY store (blueprint C7).
@@ -514,6 +528,8 @@ def validate_session_flags(args: argparse.Namespace, ceilings: Ceilings) -> None
         )
     if args.resume_record is not None and not args.resume_from:
         raise RunConfigurationError("--resume-record only means something with --resume-from")
+    if getattr(args, "allow_checkpoint_tool_replay", False) and not args.resume_from:
+        raise RunConfigurationError("--allow-checkpoint-tool-replay only means something with --resume-from")
     if args.resume and args.resume_from:
         raise RunConfigurationError(
             "choose one of --resume (append to the same transcript) or "
@@ -558,6 +574,7 @@ def resolve_session(args: argparse.Namespace, ceilings: Ceilings) -> SessionSetu
                 f"(run it with --checkpoint-turns N to make boundaries resumable)",
             )
         config_kwargs["resume_from"] = checkpoint
+        config_kwargs["allow_checkpoint_tool_replay"] = bool(getattr(args, "allow_checkpoint_tool_replay", False))
         # A fork gets its own id and its own file; the parent stays byte-for-byte
         # what it was. --resume keeps the older append-in-place behaviour.
         config_kwargs["parent_session"] = args.resume_from

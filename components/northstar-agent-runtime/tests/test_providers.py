@@ -10,6 +10,7 @@ import sys
 import types
 import unittest
 from dataclasses import dataclass
+from unittest.mock import patch
 
 import support  # noqa: F401
 from support import RuntimeTestCase, text_turn, tool_turn
@@ -283,6 +284,17 @@ class AnthropicNormaliseTests(unittest.TestCase):
         )
         self.assertEqual(generation.stop_reason, "tool_use", "inferred from the presence of a tool_use block")
 
+    def test_malformed_provider_usage_fails_closed(self):
+        for value in ("secret-count", True, 1.5, -1):
+            with self.subTest(value=type(value).__name__):
+                response = {"content": [], "usage": {"input_tokens": value}}
+                with self.assertRaises(ProviderError) as caught:
+                    AnthropicProvider.normalise(response)
+                self.assertNotIn("secret-count", str(caught.exception))
+
+        with self.assertRaises(ProviderError):
+            AnthropicProvider.normalise({"content": [], "usage": "malformed"})
+
     def test_stop_reason_defaults_to_end_turn(self):
         self.assertEqual(AnthropicProvider.normalise(FakeResponse(content=[{"type": "text", "text": "x"}])).stop_reason, "end_turn")
         self.assertEqual(AnthropicProvider.normalise({"content": []}).stop_reason, "end_turn")
@@ -333,7 +345,39 @@ class AnthropicNormaliseTests(unittest.TestCase):
         self.assertIn("anthropic request failed", message)
         self.assertLessEqual(len(message), 400, "a provider error must not carry a whole request body")
         self.assertNotIn("x" * 500, message)
-        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_sdk_failure_redacts_an_opaque_environment_key(self):
+        secret = "opaque_custom_credential_6Dq9vX3N1p"
+        client = FakeClient([RuntimeError(f"gateway echoed credential {secret}")])
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": secret}):
+            with self.assertRaises(ProviderError) as caught:
+                AnthropicProvider(client=client).generate(
+                    GenerationRequest(system="", messages=(), tools=(), model="", max_tokens=10)
+                )
+        self.assertIn("[REDACTED]", str(caught.exception))
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_sdk_failure_redacts_custom_default_header_values(self):
+        headers = {
+            "Authorization": "Bearer fixture-anthropic-auth-secret",
+            "X-API-Key": "fixture-anthropic-x-api-secret",
+            "X-Org-Session": "fixture-anthropic-custom-header-secret",
+        }
+        client = FakeClient([RuntimeError("gateway echoed " + "; ".join(
+            f"{name}: {value}" for name, value in headers.items()
+        ))])
+        provider = AnthropicProvider(client=client, extra_headers=headers)
+
+        with self.assertRaises(ProviderError) as caught:
+            provider.generate(GenerationRequest(system="", messages=(), tools=(), model="", max_tokens=10))
+
+        message = str(caught.exception)
+        self.assertIn("[REDACTED]", message)
+        for value in headers.values():
+            self.assertNotIn(value, message)
 
     def test_provider_errors_are_not_double_wrapped(self):
         client = FakeClient([ProviderError("already normalised")])
@@ -396,7 +440,9 @@ class ProviderThroughTheRuntimeTests(RuntimeTestCase):
         client = FakeClient([object(), object()])
         runtime = self.runtime(provider=AnthropicProvider(client=client))
         report = self.drive(runtime, "go")
-        self.assertEqual(report.subtype, "success")
+        result = self.assertExactlyOneResult(report)
+        self.assertEqual(report.subtype, "error_during_execution")
+        self.assertTrue(result.is_error)
         self.assertEqual(report.final_text, "")
         self.assertEqual(report.tool_calls, ())
 

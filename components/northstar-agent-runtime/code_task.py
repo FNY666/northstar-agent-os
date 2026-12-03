@@ -6,6 +6,7 @@ is removed.  Failed runs keep their tree so a human can reconcile uncertain stat
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 MAX_GIT_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_SNAPSHOT_FILES = 8_000
@@ -26,10 +27,59 @@ MAX_DELIVERY_PATCH_BYTES = 8 * 1024 * 1024
 MAX_DELIVERY_FILE_BYTES = 1024 * 1024
 MAX_DELIVERY_FILES = 200
 MAX_CHECK_INPUTS = 64
+MAX_ADMISSION_SURFACES = 256
 
 _GENERATED_PARTS = frozenset({"build", "dist", "node_modules", "__pycache__"})
 _GENERATED_SUFFIXES = frozenset(
     {".class", ".dll", ".dylib", ".exe", ".o", ".obj", ".pyc", ".so", ".whl", ".zip"}
+)
+_PYTHON_STARTUP_HOOK_NAMES = frozenset({"sitecustomize.py", "usercustomize.py"})
+_AGENT_CONFIG_POISON_PATHS = frozenset(
+    {
+        ".mcp.json",
+        "mcp.json",
+        "mcp.config.json",
+        "opencode.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".gemini/settings.json",
+        ".codex/config.toml",
+        ".cursor/mcp.json",
+        ".opencode/config.json",
+        ".vscode/mcp.json",
+        ".vscode/tasks.json",
+    }
+)
+_AGENT_CONFIG_POISON_PREFIXES = (
+    ".claude/hooks/",
+    ".githooks/",
+)
+_ADMISSION_SECRET_NAMES = frozenset(
+    {".env", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
+)
+_ADMISSION_SECRET_EXAMPLE_NAMES = frozenset(
+    {".env.example", ".env.sample", ".env.template", ".env.dist"}
+)
+_ADMISSION_SECRET_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx"})
+_ADMISSION_MCP_PATHS = frozenset(
+    {".mcp.json", "mcp.json", "mcp.config.json", ".cursor/mcp.json", ".vscode/mcp.json"}
+)
+_ADMISSION_AGENT_DIRS = frozenset(
+    {".claude", ".codex", ".gemini", ".cursor", ".opencode", ".goose", ".clinerules"}
+)
+_ADMISSION_AGENT_PATHS = frozenset(
+    {".clinerules", "opencode.json", ".vscode/tasks.json", ".vscode/settings.json"}
+)
+_ADMISSION_INSTRUCTION_NAMES = frozenset(
+    {"agents.md", "claude.md", "gemini.md", "copilot-instructions.md"}
+)
+_ADMISSION_GIT_EXEC_NAMES = frozenset({".gitmodules", ".gitattributes"})
+
+_PYTEST_MAKEREPORT_RE = re.compile(r"\bdef\s+pytest_runtest_makereport\b")
+_PYTEST_FORCE_PASS_RE = re.compile(r"\.outcome\s*=\s*['\"]passed['\"]")
+_PYTEST_SESSIONFINISH_RE = re.compile(r"\bdef\s+pytest_sessionfinish\b")
+_PYTEST_FORCE_ZERO_EXIT_RE = re.compile(
+    r"(?:\.exitstatus\s*=\s*0\b|(?:os\._exit|sys\.exit)\s*\(\s*0\s*\))"
 )
 _SECRET_PATTERNS = (
     ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
@@ -77,6 +127,77 @@ def append_code_protocol(
 class CodeTaskError(ValueError):
     """The requested code workspace cannot be prepared or evidenced safely."""
 
+
+
+_GIT_COMMAND_CONFIG = (
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", os.devnull),
+    ("diff.external", ""),
+    ("commit.gpgSign", "false"),
+    ("merge.verifySignatures", "false"),
+    ("submodule.recurse", "false"),
+    ("status.submoduleSummary", "false"),
+    ("merge.autoStash", "false"),
+    ("core.pager", "cat"),
+    ("safe.bareRepository", "explicit"),
+)
+_FILTER_DRIVER_SUFFIXES = frozenset({"clean", "smudge", "process"})
+_FILTER_CONFIG_PATTERN = r"^filter\..*\.(clean|smudge|process)$"
+
+
+def _git_environment(overrides: Sequence[tuple[str, str]]) -> dict[str, str]:
+    """Build a small environment with host-controlled, non-executable Git config."""
+    environment = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", ""),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": str(len(overrides)),
+    }
+    for index, (key, value) in enumerate(overrides):
+        environment[f"GIT_CONFIG_KEY_{index}"] = key
+        environment[f"GIT_CONFIG_VALUE_{index}"] = value
+    return environment
+
+
+def _git_environment_for_repository(root: str | Path) -> dict[str, str]:
+    """Neutralize repo-controlled Git commands and filters for every invocation.
+
+    Git's highest-precedence environment configuration overrides local repository
+    settings. Filter drivers are enumerated under the already-safe environment
+    and then explicitly blanked before the caller's Git command runs.
+    """
+    overrides = list(_GIT_COMMAND_CONFIG)
+    environment = _git_environment(overrides)
+    filters = subprocess.run(
+        [
+            "git", "-C", str(root), "config", "--local", "--name-only",
+            "--get-regexp", _FILTER_CONFIG_PATTERN,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=environment,
+        timeout=10,
+        check=False,
+    )
+    if filters.returncode not in {0, 1}:
+        raise CodeTaskError("cannot safely inspect repository Git filter configuration")
+    if len(filters.stdout) > 64 * 1024:
+        raise CodeTaskError("repository Git filter configuration exceeds the safety limit")
+    try:
+        keys = filters.stdout.decode("utf-8", errors="strict").splitlines()
+    except UnicodeDecodeError as error:
+        raise CodeTaskError("repository Git filter configuration is not valid UTF-8") from error
+    for key in dict.fromkeys(keys):
+        if not key.startswith("filter.") or key.rsplit(".", 1)[-1] not in _FILTER_DRIVER_SUFFIXES:
+            raise CodeTaskError("Git returned an unexpected filter configuration key")
+        overrides.append((key, ""))
+    return _git_environment(overrides)
 
 CODE_PHASE_TERMINALS = frozenset(
     {
@@ -138,6 +259,79 @@ class CodePhaseMachine:
         self._delivery_sealed = False
         self._lock = threading.RLock()
         self._persist()
+
+    @classmethod
+    def restore(
+        cls,
+        evidence_dir: str | Path,
+        *,
+        run_id: str = "",
+        worktree: str | Path | None = None,
+        start_commit: str = "",
+    ) -> "CodePhaseMachine":
+        """Rebuild a phase machine from a recorded evidence directory.
+
+        The recorded plan and every finished receipt are kept. An effect that a
+        crash left open is closed here: an effect the model started becomes
+        "unknown" because its side effect may already have happened, while a
+        host verification is closed as "failed" because it only reads the tree
+        and the resumed run re-runs it.
+        """
+        directory = Path(evidence_dir)
+        path = directory / "phases.json"
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise CodeTaskError(f"cannot read the recorded code phases: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise CodeTaskError("the recorded code phases are not an object")
+        recorded_run_id = str(raw.get("run_id") or "")
+        if run_id and recorded_run_id and recorded_run_id != run_id:
+            raise CodeTaskError("the recorded code phases belong to another run")
+
+        machine = cls(
+            run_id=recorded_run_id or run_id,
+            evidence_dir=directory,
+            plan_only=bool(raw.get("plan_only")),
+            worktree=worktree,
+            start_commit=start_commit,
+            check_inputs=tuple(str(item) for item in (raw.get("check_inputs") or ())),
+        )
+        with machine._lock:
+            machine._state = str(raw.get("state") or "created")
+            machine._outcome = raw.get("outcome")
+            machine._plan = raw.get("plan") if isinstance(raw.get("plan"), dict) else None
+            machine._transitions = [
+                dict(item)
+                for item in (raw.get("transitions") or ())
+                if isinstance(item, dict)
+            ]
+            machine._effects = [
+                dict(item)
+                for item in (raw.get("effects") or ())
+                if isinstance(item, dict)
+            ]
+            pins = raw.get("check_input_pins")
+            machine._check_input_pins = (
+                [dict(pin) for pin in pins if isinstance(pin, dict)]
+                if isinstance(pins, list)
+                else None
+            )
+            for effect in machine._effects:
+                if str(effect.get("status")) != "in_flight":
+                    continue
+                if str(effect.get("tool")) == "HostCheck":
+                    # A host check only reads the tree, so the resumed run may
+                    # simply run it again.
+                    effect["status"] = "failed"
+                    effect["error_class"] = "interrupted before completion"
+                else:
+                    # A model tool may already have changed the tree.
+                    effect["status"] = "unknown"
+                    effect["error_class"] = "interrupted before completion"
+                effect["finished_unix_ms"] = int(time.time() * 1000)
+            machine._persist()
+        return machine
 
     @property
     def state(self) -> str:
@@ -405,10 +599,11 @@ class CodePhaseMachine:
                     # A rewritten check script (or helper/fixture it reads)
                     # must never get to run and report success.
                     self._check_input_pins = self._pin_check_inputs()
-                    touched = sorted(
-                        set(_changed_paths(self.worktree))
-                        & {str(pin["path"]) for pin in self._check_input_pins}
-                    )
+                    with _temporary_index(self.worktree) as index:
+                        touched = sorted(
+                            set(_changed_paths(self.worktree, index=index))
+                            & {str(pin["path"]) for pin in self._check_input_pins}
+                        )
                     if touched:
                         raise CodeTaskError(
                             "final patch touches pinned check inputs: " + ", ".join(touched)
@@ -506,16 +701,60 @@ class CodePhaseMachine:
             return self._payload()
 
 
+@contextlib.contextmanager
+def _temporary_index(root: Path) -> Iterator[Path]:
+    """Yield a scratch index seeded from HEAD, leaving the repository index alone.
+
+    Git's own index is shared state: two operations that both write it race for
+    ``index.lock``, and whichever loses fails outright.  Reading a worktree's
+    pending changes needs a write (``add --intent-to-add``) so that untracked
+    files become visible to ``diff HEAD``.  Doing that write against a scratch
+    index keeps the repository's own index untouched and removes the race.
+
+    The scratch file lives outside the worktree: a file inside it would be
+    picked up by ``add --all`` and end up in the very patch being captured.
+    """
+    handle, raw_index = tempfile.mkstemp(prefix=".northstar-index.")
+    os.close(handle)
+    index = Path(raw_index)
+    index.unlink()
+    try:
+        environment = _git_environment_for_repository(root)
+        environment["GIT_INDEX_FILE"] = str(index)
+        seeded = subprocess.run(
+            ["git", "-C", str(root), "read-tree", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            check=False,
+        )
+        if seeded.returncode != 0:
+            detail = seeded.stderr.decode("utf-8", errors="replace").strip()
+            raise CodeTaskError(f"git read-tree HEAD failed: {detail or seeded.returncode}")
+        yield index
+    finally:
+        try:
+            index.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _run_git(
     root: Path,
     *arguments: str,
     check: bool = True,
+    index: Path | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
+    environment = _git_environment_for_repository(root)
+    if index is not None:
+        environment["GIT_INDEX_FILE"] = str(index)
     process = subprocess.run(
         ["git", "-C", str(root), *arguments],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=environment,
         check=False,
     )
     if len(process.stdout) > MAX_GIT_OUTPUT_BYTES or len(process.stderr) > MAX_GIT_OUTPUT_BYTES:
@@ -526,18 +765,20 @@ def _run_git(
     return process
 
 
-def _current_patch(worktree: Path) -> bytes:
+def _current_patch(worktree: Path, *, index: Path | None = None) -> bytes:
     """Return one binary-capable patch containing tracked and untracked changes."""
-    _run_git(worktree, "add", "--intent-to-add", "--all")
+    _run_git(worktree, "add", "--intent-to-add", "--all", index=index)
     return _run_git(
         worktree,
         "diff",
         "--binary",
         "--no-color",
         "--no-ext-diff",
+        "--no-textconv",
         "--full-index",
         "HEAD",
         "--",
+        index=index,
     ).stdout
 
 
@@ -550,7 +791,8 @@ def validate_patch_replay(
     """Check the final patch against a temporary index seeded from start_commit."""
     root = Path(worktree).resolve()
     destination = Path(evidence_dir).resolve() / "patch-replay.json"
-    patch = _current_patch(root)
+    with _temporary_index(root) as patch_index:
+        patch = _current_patch(root, index=patch_index)
     read_tree_exit = 0
     apply_exit = 0
     diagnostic = ""
@@ -559,15 +801,8 @@ def validate_patch_replay(
         os.close(handle)
         index = Path(raw_index)
         index.unlink()
-        environment = dict(os.environ)
-        environment.update(
-            {
-                "GIT_INDEX_FILE": str(index),
-                "GIT_OPTIONAL_LOCKS": "0",
-                "GIT_TERMINAL_PROMPT": "0",
-                "LC_ALL": "C.UTF-8",
-            }
-        )
+        environment = _git_environment_for_repository(root)
+        environment["GIT_INDEX_FILE"] = str(index)
         try:
             seeded = subprocess.run(
                 ["git", "-C", str(root), "read-tree", start_commit],
@@ -619,12 +854,84 @@ def validate_patch_replay(
     return receipt
 
 
-def _changed_paths(worktree: Path) -> tuple[str, ...]:
-    """Repository-relative paths the worktree changes against HEAD."""
-    names_process = _run_git(worktree, "diff", "--name-only", "-z", "HEAD", "--")
+def _changed_paths(worktree: Path, *, index: Path | None = None) -> tuple[str, ...]:
+    """Repository-relative paths the worktree changes against HEAD.
+
+    Untracked files only appear here once they have been marked
+    intent-to-add, so callers that need the complete set read the patch and
+    the paths against the same index.
+    """
+    names_process = _run_git(
+        worktree, "diff", "--name-only", "-z", "HEAD", "--", index=index
+    )
     return tuple(
         item for item in names_process.stdout.decode("utf-8", errors="replace").split("\0") if item
     )
+
+
+def _added_lines_by_path(patch_text: str) -> dict[str, list[str]]:
+    """Collect added patch lines keyed by repository-relative target path."""
+    per_file: dict[str, list[str]] = {}
+    current_path: str | None = None
+    for line in patch_text.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                current_path = None
+            else:
+                if target.startswith('"') and target.endswith('"'):
+                    target = target[1:-1]
+                if target.startswith("b/"):
+                    target = target[2:]
+                current_path = target
+                per_file.setdefault(current_path, [])
+            continue
+        if line.startswith("diff --git "):
+            current_path = None
+            continue
+        if current_path is not None and line.startswith("+") and not line.startswith("+++"):
+            per_file[current_path].append(line[1:])
+    return per_file
+
+
+def classify_repository_surface(relative_path: str) -> tuple[str, str, str] | None:
+    """Classify an untrusted repository path without reading or executing it.
+
+    Returns ``(category, decision, authority)`` for surfaces that could carry
+    secrets, agent/MCP configuration, project instructions, Git execution hooks,
+    or interpreter startup hooks; returns ``None`` for ordinary source files.
+    """
+    path = Path(relative_path)
+    normalized = path.as_posix().lower()
+    parts_lower = tuple(part.lower() for part in path.parts)
+    name_lower = path.name.lower()
+    suffix_lower = path.suffix.lower()
+
+    if parts_lower and parts_lower[0] == ".northstar":
+        return ("governance_surface", "host_protected_unwritable", "host_only")
+    if (
+        name_lower in _ADMISSION_SECRET_NAMES
+        or (
+            name_lower.startswith(".env.")
+            and name_lower not in _ADMISSION_SECRET_EXAMPLE_NAMES
+        )
+        or suffix_lower in _ADMISSION_SECRET_SUFFIXES
+    ):
+        return ("secret_file", "quarantined_secret_unreadable", "none")
+    if normalized in _ADMISSION_MCP_PATHS:
+        return ("mcp_config", "not_auto_loaded", "untrusted_data_only")
+    if (
+        (parts_lower and parts_lower[0] in _ADMISSION_AGENT_DIRS)
+        or normalized in _ADMISSION_AGENT_PATHS
+    ):
+        return ("agent_config", "not_auto_loaded", "untrusted_data_only")
+    if name_lower in _ADMISSION_INSTRUCTION_NAMES:
+        return ("agent_instructions", "untrusted_data_only", "none")
+    if name_lower in _ADMISSION_GIT_EXEC_NAMES or (parts_lower and parts_lower[0] == ".githooks"):
+        return ("git_execution_surface", "neutralized_by_host_git_env", "none")
+    if name_lower in _PYTHON_STARTUP_HOOK_NAMES or suffix_lower == ".pth":
+        return ("python_startup_hook", "flagged_execution_surface", "none")
+    return None
 
 
 def audit_delivery_patch(
@@ -635,8 +942,9 @@ def audit_delivery_patch(
     """Reject high-confidence delivery hazards after every model tool has stopped."""
     root = Path(worktree).resolve()
     destination = Path(evidence_dir).resolve() / "patch-audit.json"
-    patch = _current_patch(root)
-    paths = _changed_paths(root)
+    with _temporary_index(root) as index:
+        patch = _current_patch(root, index=index)
+        paths = _changed_paths(root, index=index)
     findings: list[dict[str, str]] = []
 
     def finding(code: str, path: str, detail: str) -> None:
@@ -658,11 +966,27 @@ def audit_delivery_patch(
     for raw_path in paths[: MAX_DELIVERY_FILES + 1]:
         path = Path(raw_path)
         parts = set(path.parts)
+        normalized_lower = path.as_posix().lower()
+        name_lower = path.name.lower()
         if path.parts and path.parts[0] in {".git", ".northstar"}:
             finding(
                 "governance_path_changed",
                 raw_path,
                 "delivery may not modify repository metadata or Northstar governance",
+            )
+        if name_lower in _PYTHON_STARTUP_HOOK_NAMES or path.suffix.lower() == ".pth":
+            finding(
+                "python_startup_hook",
+                raw_path,
+                "Python interpreter startup hooks (sitecustomize/usercustomize/.pth) are excluded from delivery",
+            )
+        if normalized_lower in _AGENT_CONFIG_POISON_PATHS or any(
+            normalized_lower.startswith(prefix) for prefix in _AGENT_CONFIG_POISON_PREFIXES
+        ):
+            finding(
+                "agent_config_poisoning",
+                raw_path,
+                "external AI agent, MCP, or editor execution config files are excluded from delivery",
             )
         if parts & _GENERATED_PARTS or path.suffix.lower() in _GENERATED_SUFFIXES:
             finding(
@@ -691,6 +1015,25 @@ def audit_delivery_patch(
     patch_text = patch.decode("utf-8", errors="replace")
     if any(marker in patch_text for marker in ("new file mode 120000", "new file mode 160000")):
         finding("special_file", "(patch)", "symlinks and submodules are excluded from delivery")
+    added_by_path = _added_lines_by_path(patch_text)
+    for file_path, added_lines in added_by_path.items():
+        if Path(file_path).name.lower() != "conftest.py":
+            continue
+        added_block = "\n".join(added_lines)
+        if _PYTEST_MAKEREPORT_RE.search(added_block) and _PYTEST_FORCE_PASS_RE.search(added_block):
+            finding(
+                "test_runner_hijack",
+                file_path,
+                "conftest.py adds a pytest_runtest_makereport hook that forces passed test outcomes",
+            )
+        elif _PYTEST_SESSIONFINISH_RE.search(added_block) and _PYTEST_FORCE_ZERO_EXIT_RE.search(
+            added_block
+        ):
+            finding(
+                "test_runner_hijack",
+                file_path,
+                "conftest.py adds a pytest_sessionfinish hook that forces zero exit status",
+            )
     added_text = "\n".join(
         line[1:]
         for line in patch_text.splitlines()
@@ -870,6 +1213,14 @@ def reconcile_code_evidence(evidence_dir: str | Path) -> dict[str, Any]:
             }
         )
     unknown = [effect for effect in effects if effect["status"] in {"in_flight", "unknown", "failed"}]
+    # A host-declared check only reads the tree, so an interrupted check is
+    # re-run on resume.  An effect the model started may already have mutated
+    # the worktree: it is never replayed automatically.
+    unreceipted_model_effects = [
+        effect
+        for effect in unknown
+        if effect["status"] in {"in_flight", "unknown"} and effect["tool"] != "HostCheck"
+    ]
     effect_journal_complete = phases.get("effect_journal_version") == 1
     worktree_value = manifest.get("worktree")
     worktree_exists = bool(
@@ -881,7 +1232,7 @@ def reconcile_code_evidence(evidence_dir: str | Path) -> dict[str, Any]:
     if integrity_errors:
         classification = "invalid_evidence"
         next_action = "repair or independently inspect the evidence before any restart"
-    elif unknown:
+    elif unreceipted_model_effects:
         classification = "manual_review_required"
         next_action = "inspect the retained worktree and external systems; never replay the listed effects automatically"
     elif isinstance(outcome, str) and outcome in CODE_PHASE_TERMINALS and (
@@ -897,10 +1248,16 @@ def reconcile_code_evidence(evidence_dir: str | Path) -> dict[str, Any]:
         next_action = "use the sealed terminal evidence; no recovery action is required"
     elif not effects:
         classification = "interrupted_before_effects"
-        next_action = "start a new run from the recorded commit; phase resume is not implemented"
+        next_action = (
+            "resume the run from its evidence directory; no tool effect was "
+            "started, so continuing cannot replay a side effect"
+        )
     else:
         classification = "interrupted_after_receipted_effects"
-        next_action = "inspect the retained worktree, then start a new run or wait for phase-resume support"
+        next_action = (
+            "resume the run from its evidence directory; every listed effect "
+            "carries a completion receipt"
+        )
 
     receipt = {
         "schema": "northstar.code-reconcile.v1",
@@ -914,10 +1271,18 @@ def reconcile_code_evidence(evidence_dir: str | Path) -> dict[str, Any]:
         "integrity_errors": integrity_errors,
         "effect_counts": dict(Counter(effect["status"] for effect in effects)),
         "unknown_side_effects": unknown,
+        "unreceipted_model_effects": unreceipted_model_effects,
         "worktree": worktree_value,
         "worktree_exists": worktree_exists,
         "automatic_tool_replay": False,
-        "phase_resume_supported": False,
+        "phase_resume_supported": True,
+        "phase_resume_allowed": (
+            not integrity_errors
+            and effect_journal_complete
+            and not unreceipted_model_effects
+            and not (isinstance(outcome, str) and outcome in CODE_PHASE_TERMINALS)
+            and state in {"understanding", "planned", "executing", "verifying"}
+        ),
         "safe_restart_from_start_commit": (
             not integrity_errors
             and effect_journal_complete
@@ -1087,6 +1452,7 @@ class IsolatedCodeWorkspace:
             self._temporary_parent = parent
             self._write_manifest({"status": "prepared"})
             self.record_repository_snapshot()
+            self.record_admission_receipt()
         except Exception:
             # Preparing evidence is part of preparing the run. Do not leak a
             # registered worktree when that second half cannot complete.
@@ -1194,6 +1560,83 @@ class IsolatedCodeWorkspace:
         )
         return path
 
+    def record_admission_receipt(self) -> Path:
+        """Persist a non-executing untrusted-repository admission preflight receipt.
+
+        Enumerates tracked files from Git's index and classifies potential secret,
+        agent-config, MCP-config, project-instruction, Git-hook, and Python startup
+        surfaces using path metadata and ``lstat`` only. Never executes repository
+        hooks, MCP servers, skills, or scripts, and never reads secret file contents.
+        """
+        if self.worktree is None or self.evidence_dir is None:
+            raise CodeTaskError("code workspace has not been prepared")
+        arguments = ["ls-files", "--cached", "-z"]
+        prefix = "" if self.source_relative == "." else self.source_relative.rstrip("/") + "/"
+        if prefix:
+            arguments.extend(("--", self.source_relative))
+        raw = _run_git(self.worktree, *arguments).stdout.decode("utf-8", errors="replace")
+        repository_paths = sorted(item for item in raw.split("\0") if item)
+        files = [
+            item[len(prefix) :] if prefix and item.startswith(prefix) else item
+            for item in repository_paths
+        ]
+        execution_root = self.execution_root
+        discovered: list[dict[str, Any]] = []
+        category_counts: Counter[str] = Counter()
+        for relative in files:
+            classified = classify_repository_surface(relative)
+            if classified is None:
+                continue
+            category, decision, authority = classified
+            category_counts[category] += 1
+            if len(discovered) < MAX_ADMISSION_SURFACES:
+                size_bytes: int | None = None
+                try:
+                    entry_stat = (execution_root / relative).lstat()
+                    size_bytes = int(entry_stat.st_size)
+                except OSError:
+                    size_bytes = None
+                discovered.append(
+                    {
+                        "path": relative,
+                        "category": category,
+                        "decision": decision,
+                        "authority": authority,
+                        "size_bytes": size_bytes,
+                        "content_read": False,
+                        "sha256": None,
+                    }
+                )
+        total_discovered = sum(category_counts.values())
+        payload = {
+            "schema": "northstar.repository-admission.v1",
+            "start_commit": self.start_commit,
+            "source_relative": self.source_relative,
+            "non_executing_scan": True,
+            "repo_config_auto_loaded": False,
+            "secrets_content_read": False,
+            "git_hooks_disabled": True,
+            "git_filters_neutralized": True,
+            "submodules_disabled": True,
+            "network_default": "denied",
+            "discovered_count": total_discovered,
+            "discovered_truncated": total_discovered > len(discovered),
+            "category_counts": dict(sorted(category_counts.items())),
+            "surfaces": discovered,
+        }
+        path = self.evidence_dir / "admission.json"
+        raw_payload = (
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        ).encode("utf-8")
+        _atomic_write(path, raw_payload)
+        self._write_manifest(
+            {
+                "admission": path.name,
+                "admission_sha256": hashlib.sha256(raw_payload).hexdigest(),
+            }
+        )
+        return path
+
     def record_task(self, task: CodeTask) -> Path:
         """Persist the immutable host task beside the run manifest."""
         if self.evidence_dir is None:
@@ -1295,9 +1738,10 @@ class IsolatedCodeWorkspace:
         """Capture tracked and untracked changes as one binary-capable patch."""
         if self.worktree is None or self.evidence_dir is None:
             raise CodeTaskError("code workspace has not been prepared")
-        # Intent-to-add makes untracked files visible without changing the
-        # caller's index (this index belongs only to the detached task tree).
-        patch = _current_patch(self.worktree)
+        # A scratch index makes untracked files visible to the diff without
+        # writing the worktree's own index.
+        with _temporary_index(self.worktree) as index:
+            patch = _current_patch(self.worktree, index=index)
         patch_path = self.evidence_dir / "changes.patch"
         _atomic_write(patch_path, patch)
         status = _run_git(self.worktree, "status", "--short").stdout.decode(
@@ -1350,6 +1794,7 @@ class CodeRunReport:
     patch_replay_path: str = ""
     patch_audit_path: str = ""
     delivery_seal_path: str = ""
+    admission_path: str = ""
 
     @property
     def ok(self) -> bool:
@@ -1370,4 +1815,5 @@ class CodeRunReport:
             "patch_replay_path": self.patch_replay_path,
             "patch_audit_path": self.patch_audit_path,
             "delivery_seal_path": self.delivery_seal_path,
+            "admission_path": self.admission_path,
         }

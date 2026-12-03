@@ -15,6 +15,7 @@ Northstar is for people who want to **hand work to an AI coworker** that operate
 
 - **Programming path:** `northstar code "…" --check "…"` — isolated worktree, a host-enforced `SubmitPlan` phase gate, structured repository tools, completion checks, patch and evidence bundle.
 - **General product path:** `northstar agent "…"` — session transcript and per-turn checkpoints on by default.
+- **Skill audit:** persisted transcripts record successful reads of SHA-256-pinned root `SKILL.md` files as `skill_loaded` events (path and digest only; no instruction body).
 - **Kernel path:** `northstar run …` — every default explicit (embedding, CI, advanced operators).
 - **Invariant:** every tool call crosses the permission gate, hooks, budget ceilings, and the audit trail. Policy may only tighten.
 
@@ -22,8 +23,9 @@ Product spine and roadmap: [docs/next-gen-agent-os.zh-CN.md](docs/next-gen-agent
 Capability benchmark vs top agents: [docs/benchmark-top-agents-2026-09.zh-CN.md](docs/benchmark-top-agents-2026-09.zh-CN.md).  
 Absorb / refuse rules: [docs/next-gen-agent-blueprint.zh-CN.md](docs/next-gen-agent-blueprint.zh-CN.md).
 
-## What ships today
+2026-11 ecosystem scan: [docs/ecosystem-survey-2026-11-25.zh-CN.md](docs/ecosystem-survey-2026-11-25.zh-CN.md).
 
+## What ships today
 | Layer | What | Role |
 | --- | --- | --- |
 | **Product entry** | `northstar` / `bin/northstar` | Agent OS CLI (`code`, `agent`, `resume`, plus kernel commands) |
