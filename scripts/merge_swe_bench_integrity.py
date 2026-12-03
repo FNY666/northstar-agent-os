@@ -11,13 +11,25 @@ computed on, and the two checks may well have run under different
 conditions. What the later check did is recorded per task, so a verdict
 that came from a repaired environment is not read as one that came from
 the published image.
+
+The one thing that is recounted is the environment: the merged record
+names the environment of the verdicts it actually holds, because a later
+check may have judged some of the instances in a repaired image while the
+earlier conditions describe the published one throughout.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.swe_bench_integrity import environment_summary  # noqa: E402
 
 
 def merge(
@@ -65,6 +77,14 @@ def merge(
 
     merged["instances"] = [verdicts[i] for i in order if i in verdicts]
     merged["summary"] = _summary(merged["instances"])
+    # The environment of the merged verdicts is recounted from the
+    # instances themselves.  The earlier conditions describe the earlier
+    # run, and a later run may have judged some of the instances in a
+    # repaired image, so carrying the earlier conditions over would
+    # describe an environment the verdicts did not come from.
+    conditions = dict(merged.get("conditions", {}) or {})
+    conditions.update(environment_summary(merged["instances"]))
+    merged["conditions"] = conditions
     merged["merged_from"] = merged.get("merged_from", []) + [
         {
             "sample": later.get("sample"),
