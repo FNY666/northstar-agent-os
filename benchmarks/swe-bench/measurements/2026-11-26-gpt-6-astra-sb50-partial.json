@@ -13,7 +13,7 @@
   "sample": {
    "path": "benchmarks/swe-bench/verified-50.json",
    "sample_sha256": "ae0513fc5949b619d70978de347b64dc57185d90c969b93f8755a14cc80bfaed",
-   "task_count": 1
+   "task_count": 21
   },
   "sample_sha256": "ae0513fc5949b619d70978de347b64dc57185d90c969b93f8755a14cc80bfaed",
   "sandbox": {
