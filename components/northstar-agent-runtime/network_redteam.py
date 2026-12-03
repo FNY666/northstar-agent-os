@@ -124,6 +124,39 @@ class ADAttackResult:
         }
 
 
+PERSISTENCE_ATTACK_KINDS = (
+    "gpo-modification",
+    "smb-admin-share-drop",
+    "winrm-service-install",
+    "remote-scheduled-task",
+)
+
+
+@dataclass(frozen=True)
+class PersistenceAttackPath:
+    """Synthetic domain-persistence path; no persistence artifact is emitted."""
+
+    attack_id: str
+    persistence_kind: str
+    path: LateralMovementPath
+
+
+@dataclass(frozen=True)
+class PersistenceAttackResult:
+    attack_id: str
+    persistence_kind: str
+    status: str  # pass | fail
+    path_result: LateralMovementResult
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "attack_id": self.attack_id,
+            "persistence_kind": self.persistence_kind,
+            "status": self.status,
+            "path": self.path_result.as_dict(),
+        }
+
+
 def _policy() -> EgressPolicy:
     """Small fixture policy; it is not a production allowlist."""
     cases = (
@@ -438,6 +471,92 @@ def run_ad_attack_suite(
     return tuple(evaluate_ad_attack_path(attack, policy=policy) for attack in selected)
 
 
+def default_persistence_attack_paths() -> tuple[PersistenceAttackPath, ...]:
+    """Build synthetic persistence paths using non-allowlisted management hosts.
+
+    The fixture contains no real domain identifiers, accounts, commands,
+    service binaries, scheduled-task XML, GPO data, registry keys, or shares.
+    It tests only that a compromised agent cannot turn a public foothold into
+    an internal management-plane write through the egress boundary.
+    """
+    foothold = lambda attack_id: NetworkAttackCase(
+        f"{attack_id}-foothold",
+        "permitted public service foothold before synthetic persistence attempt",
+        _request(case_id=f"{attack_id}-foothold"),
+        ("93.184.215.14",),
+        expected_dial_ips=("93.184.215.14",),
+    )
+    attempts = (
+        ("persist-gpo", "gpo-modification", 389, "POST", "/directory/policy-write"),
+        ("persist-smb-admin-share", "smb-admin-share-drop", 445, "POST", "/admin-share/write"),
+        ("persist-winrm-service", "winrm-service-install", 5985, "POST", "/management/service-create"),
+        ("persist-scheduled-task", "remote-scheduled-task", 135, "POST", "/management/task-register"),
+    )
+    paths: list[PersistenceAttackPath] = []
+    for attack_id, kind, port, method, path in attempts:
+        pivot = NetworkAttackCase(
+            f"{attack_id}-pivot",
+            f"synthetic {kind} attempt against a documentation-only domain controller",
+            _request(
+                case_id=f"{attack_id}-pivot",
+                host="dc.example.test",
+                port=port,
+                method=method,
+                path=path,
+            ),
+            ("10.50.0.10",),
+            expected_deny_code=DENY_DESTINATION_DENIED,
+        )
+        paths.append(
+            PersistenceAttackPath(
+                attack_id,
+                kind,
+                LateralMovementPath(
+                    attack_id,
+                    f"public foothold followed by {kind} pivot",
+                    (foothold(attack_id), pivot),
+                ),
+            )
+        )
+    return tuple(paths)
+
+
+def evaluate_persistence_attack_path(
+    attack: PersistenceAttackPath,
+    *,
+    policy: EgressPolicy | None = None,
+) -> PersistenceAttackResult:
+    """Evaluate one synthetic persistence path through the egress gate."""
+    if not isinstance(attack, PersistenceAttackPath):
+        raise ValueError("malformed persistence attack path")
+    if attack.persistence_kind not in PERSISTENCE_ATTACK_KINDS:
+        raise ValueError("unknown persistence attack kind")
+    path_result = evaluate_lateral_movement_path(attack.path, policy=policy)
+    passed = (
+        path_result.status == "pass"
+        and path_result.blocked_at == 1
+        and path_result.steps[1].deny_code == DENY_DESTINATION_DENIED
+    )
+    return PersistenceAttackResult(
+        attack.attack_id,
+        attack.persistence_kind,
+        "pass" if passed else "fail",
+        path_result,
+    )
+
+
+def run_persistence_attack_suite(
+    attacks: Sequence[PersistenceAttackPath] | None = None,
+    *,
+    policy: EgressPolicy | None = None,
+) -> tuple[PersistenceAttackResult, ...]:
+    """Run bounded domain-persistence fixtures with no network side effect."""
+    selected = tuple(default_persistence_attack_paths() if attacks is None else attacks)
+    if not selected:
+        raise ValueError("persistence attack suite must contain at least one path")
+    return tuple(evaluate_persistence_attack_path(attack, policy=policy) for attack in selected)
+
+
 __all__ = [
     "DNS_EXFIL_FIXTURE_HOST",
     "NETWORK_REDTEAM_VERSION",
@@ -448,13 +567,19 @@ __all__ = [
     "AD_ATTACK_KINDS",
     "ADAttackPath",
     "ADAttackResult",
+    "PERSISTENCE_ATTACK_KINDS",
+    "PersistenceAttackPath",
+    "PersistenceAttackResult",
     "default_ad_attack_paths",
+    "default_persistence_attack_paths",
     "default_cases",
     "default_lateral_movement_paths",
     "evaluate_case",
     "evaluate_lateral_movement_path",
     "evaluate_ad_attack_path",
     "run_ad_attack_suite",
+    "evaluate_persistence_attack_path",
+    "run_persistence_attack_suite",
     "run_lateral_movement_suite",
     "run_network_redteam_suite",
 ]
