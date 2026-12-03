@@ -38,6 +38,12 @@ def build_record(
         "conditions": conditions or {},
         "summary": payload.get("summary", {}),
         "instances": payload.get("instances", []),
+        # The grader reports of the two probes.  They are what a
+        # re-judgement reads: without them the verdicts can only be
+        # recomputed coarsely, and the rule that separates a task with a
+        # broken fail-to-pass list from one whose pass-to-pass list cannot
+        # pass is exactly the rule that needs them.
+        "raw": payload.get("raw", {}) or {},
     }
 
 

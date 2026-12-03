@@ -30,6 +30,27 @@ class RecordTests(unittest.TestCase):
         record = mod.build_record({}, "sample.json", "")
         self.assertEqual(record["schema"], "northstar.swe-bench.integrity.v1")
 
+    def test_the_record_keeps_the_grader_reports(self):
+        """The stored record keeps what a re-judgement reads.
+
+        The grader reports of the two probes are what the rule that
+        separates a task with a broken fail-to-pass list from one whose
+        pass-to-pass list cannot pass works from.  A record that drops
+        them can only be re-judged coarsely.
+        """
+        payload = {
+            "summary": {"instances": 1},
+            "instances": [{"instance_id": "a", "verdict": "trustworthy"}],
+            "raw": {"a": {"gold": {"resolved": True}, "empty": {"resolved": False}}},
+        }
+        record = mod.build_record(payload, "sample.json", "")
+        self.assertIn("a", record["raw"])
+        self.assertIn("gold", record["raw"]["a"])
+
+    def test_a_record_without_reports_still_has_the_key(self):
+        record = mod.build_record({}, "sample.json", "")
+        self.assertEqual(record["raw"], {})
+
 
 if __name__ == "__main__":
     unittest.main()
