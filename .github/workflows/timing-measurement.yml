@@ -1,0 +1,40 @@
+name: Timing oracle measurement
+
+# A measurement job, not a gate. It collects raw timing samples for the
+# user-enumeration oracle on the runner that CI actually uses, so that the
+# judge can be chosen against the environment it has to survive in rather
+# than against a desktop machine.
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "Rounds per range mode"
+        default: "12"
+      repeat:
+        description: "How many independent repetitions"
+        default: "6"
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Collect timing samples
+        run: |
+          python scripts/collect_timing_samples.py \
+            --rounds "${{ github.event.inputs.rounds }}" \
+            --output "timing-samples-${{ matrix.repetition }}.json"
+      - name: Load
+        uses: actions/upload-artifact@v4
+        with:
+          name: timing-samples-${{ matrix.repetition }}
+          path: timing-samples-${{ matrix.repetition }}.json
+          retention-days: 7
