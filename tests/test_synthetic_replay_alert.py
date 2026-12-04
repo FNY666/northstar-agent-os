@@ -3,9 +3,15 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import sys
 import unittest
+from pathlib import Path
 
-from examples.observability.synthetic_replay_alert import build_alert, main
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from examples.observability.synthetic_replay_alert import build_alert, main  # noqa: E402
 
 
 class SyntheticReplayAlertTests(unittest.TestCase):

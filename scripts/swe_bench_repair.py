@@ -19,10 +19,16 @@ that differs from the official one in exactly one stated way.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from scripts.swe_bench_stub import stub_payload, stub_plan
+try:  # imported as ``scripts.swe_bench_repair``
+    from scripts.swe_bench_stub import stub_payload, stub_plan
+except ImportError:  # imported as a top-level module with scripts/ on sys.path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from swe_bench_stub import stub_payload, stub_plan
 
 
 #: The modules whose import has been observed to crash the interpreter

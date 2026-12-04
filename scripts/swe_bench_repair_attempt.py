@@ -50,7 +50,10 @@ def verdict_with_repair(verdict: dict[str, Any], attempt: RepairAttempt) -> dict
 
 def needs_repair(verdict: dict[str, Any], crash_output: str) -> bool:
     """Whether a verdict that carries no tests can be repaired and retried."""
-    from swe_bench_repair import is_removable, crashing_module
+    try:  # imported as ``scripts.swe_bench_repair_attempt``
+        from scripts.swe_bench_repair import is_removable, crashing_module
+    except ImportError:  # imported with scripts/ on sys.path
+        from swe_bench_repair import is_removable, crashing_module
 
     if verdict.get("outcome") != "inconclusive":
         return False
