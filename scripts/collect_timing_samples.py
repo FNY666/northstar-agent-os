@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -52,17 +53,38 @@ def sample_block(transport):
     return known, unknown
 
 
+def _spin():
+    """A busy loop, so the measurement can be taken under CPU pressure."""
+    while True:
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--load",
+        type=int,
+        default=0,
+        help="number of busy loops to run alongside the measurement",
+    )
     args = parser.parse_args()
+
+    loaders = []
+    for _ in range(args.load):
+        loaders.append(threading.Thread(target=_spin, daemon=True))
+    for loader in loaders:
+        loader.start()
 
     result = {"patched": [], "vulnerable": []}
     for target in ("patched", "vulnerable"):
         with LoopbackRange(target) as range_:
-            transport = _Transport(range_.base_url)
             for _ in range(args.rounds):
+                # A fresh transport per round: the request ceiling is a per
+                # transport guard, and one long run would hit it long before
+                # the samples are worth anything.
+                transport = _Transport(range_.base_url)
                 inter_known, inter_unknown = sample_interleaved(transport)
                 block_known, block_unknown = sample_block(transport)
                 result[target].append(
