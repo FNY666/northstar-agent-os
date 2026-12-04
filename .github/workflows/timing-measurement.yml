@@ -13,6 +13,9 @@ on:
       repeat:
         description: "How many independent repetitions"
         default: "6"
+      load:
+        description: "Busy loops to run alongside the measurement"
+        default: "0"
 
 jobs:
   collect:
@@ -31,10 +34,11 @@ jobs:
         run: |
           python scripts/collect_timing_samples.py \
             --rounds "${{ github.event.inputs.rounds }}" \
+            --load "${{ github.event.inputs.load }}" \
             --output "timing-samples-${{ matrix.repetition }}.json"
       - name: Load
         uses: actions/upload-artifact@v4
         with:
-          name: timing-samples-${{ matrix.repetition }}
+          name: timing-samples-load${{ github.event.inputs.load }}-${{ matrix.repetition }}
           path: timing-samples-${{ matrix.repetition }}.json
           retention-days: 7

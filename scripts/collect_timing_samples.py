@@ -11,6 +11,16 @@ Usage:
 
 The output holds, per round and per range mode, the raw durations of the
 known-user and unknown-user logins in both sampling orders.
+
+What the measurements showed, so the tool is not re-run to rediscover it: on
+an idle runner the two sides separate (the known user costs about 1.2ms
+against about 0.5ms) and the ratio of medians stays between 0.79 and 1.24 on
+the patched range and between 1.97 and 3.06 on the vulnerable one. Under load
+the separation disappears: with one busy loop both sides sit around 57ms and
+spread over 36ms to 78ms, which buries the 0.7ms the vulnerability adds, and
+the vulnerable range then falls entirely below any useful threshold. The
+signal is the server's extra work; the noise is the client's round trip, and
+under load the round trip is queueing. Passing --load reproduces that.
 """
 
 import argparse

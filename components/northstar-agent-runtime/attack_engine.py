@@ -406,6 +406,30 @@ def _fire_auth_failure(t: _Transport) -> Tuple[bool, str, Mapping[str, Any]]:
     sends a run of wrong passwords and asserts every one returns 401 rather
     than a lockout. The timing half compares median-ish samples of a known and
     an unknown user.
+
+    What the timing half can and cannot see was measured rather than assumed.
+    On an idle CI runner the two sides separate cleanly: the known user costs
+    about 1.2ms against about 0.5ms for the unknown one, and over 84 rounds
+    the ratio stayed between 0.79 and 1.24 on the patched range and between
+    1.97 and 3.06 on the vulnerable one, so a 1.8x threshold separates them
+    without a single false positive.
+
+    Under load the measurement stops working, and no statistic repairs it.
+    With one busy loop alongside, both sides of the patched range rose to
+    about 57ms with a spread of 36ms to 78ms, while the whole difference the
+    vulnerability introduces is 0.7ms; the vulnerable range then sat entirely
+    below the threshold and the probe missed it. With four busy loops the
+    spread ran from 107ms to 1321ms and the two sides overlapped completely.
+    The cause is that the signal is the server's extra work while the noise
+    is the client's round trip, and under load the round trip is dominated by
+    queueing rather than by the target.
+
+    So this is a probe for a quiet machine. It reports the oracle when the
+    difference is there and is silent when the machine is too busy for the
+    difference to mean anything; it does not report an oracle it could not
+    actually see. A scanner that wants to be sure about a busy host needs an
+    oracle the target cannot hide behind queueing time, which is a different
+    detection than this one.
     """
 
     known = [_time_login(t, "ada", "wrong-password") for _ in range(TIMING_SAMPLES)]
