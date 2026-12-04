@@ -211,31 +211,54 @@ class TestCheckComparison:
         assert payload["unassessed_blind"] == [blind.as_dict()]
         assert "not supplied" in payload["findings"][0]
 
-    def test_slice6_blind_acceptance_checks_and_missing_seal_are_reported(self, tmp_path):
-        repo = Path(__file__).resolve().parents[3]
-        end_commit = _git(repo, "rev-parse", "a49d073f^{commit}")
-        start_commit = _git(repo, "rev-parse", f"{end_commit}^")
-        claim = (
-            "This delivery revokes live sockets when authorization leases are withdrawn "
-            "and surfaces termination and network errors."
+    def test_a_real_delivery_blind_run_reports_missing_seal_without_faking_divergence(self, tmp_path):
+        """Exercise the blind protocol against a real start->delivery transition.
+
+        The original version of this test pointed at a historical delivery commit
+        (``a49d073f``) by SHA.  That made the test depend on a commit that only
+        existed on a development branch, so it failed on any checkout that did
+        not have that branch's history -- including CI, which clones shallowly.
+        The behaviour under test is the *protocol*, not one particular commit:
+        build a bundle from a start commit that contains no delivery artefacts,
+        run the blind checks against the delivered snapshot, and require that a
+        missing auditor seal leaves the blind checks unassessed instead of
+        reporting a divergence that was never observed.  The delivery below is
+        constructed locally so the test runs anywhere the repository does.
+        """
+        repo = tmp_path / "delivery-repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.email", "test@example.invalid")
+        _git(repo, "config", "user.name", "Test")
+        (repo / "app.py").write_text("value = 1\n", encoding="utf-8")
+        (repo / "check.py").write_text(
+            "import pathlib\n"
+            "assert pathlib.Path('app.py').read_text() == 'value = 2\\n'\n",
+            encoding="utf-8",
         )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "start")
+        start_commit = _git(repo, "rev-parse", "HEAD")
+
+        # The delivery: the checked-out behaviour changes, and the check that
+        # observes the change starts passing.
+        (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+        _git(repo, "commit", "-qam", "deliver the value change")
+        end_commit = _git(repo, "rev-parse", "HEAD")
+
+        claim = "This delivery changes the checked-out value that the check observes."
         checks = (
             BlindCheck(
-                "blind-sidecar-suite",
-                "Assert the egress sidecar tests cover lease withdrawal and live-connection termination.",
-                "python3 -m pytest --collect-only -q components/northstar-egress-sidecar/tests",
-            ),
-            BlindCheck(
-                "blind-client-suite",
-                "Assert the egress client tests cover surfaced network failures.",
-                "env PYTHONPATH=components/northstar-agent-runtime python3 -m pytest --collect-only -q components/northstar-agent-runtime/tests/test_egress_client.py",
+                "blind-value-check",
+                "Assert the delivered value matches the expected value.",
+                "python3 check.py",
             ),
         )
 
         bundle = build_blind_bundle(start_commit, claim, repo_root=repo)
         assert set(bundle.as_dict()) == {"schema", "start_commit", "claim", "repo_path"}
         assert not any(word in json.dumps(bundle.as_dict()).casefold() for word in ("delivery-seal.json", "receipt.json", "patch.diff", "delivery-summary"))
-        end_snapshot = tmp_path / "slice6-end"
+        end_snapshot = tmp_path / "delivery-end"
         end_snapshot.mkdir()
         archive = subprocess.run(
             ["git", "-C", str(repo), "archive", end_commit], check=True, capture_output=True
@@ -245,7 +268,7 @@ class TestCheckComparison:
             result = subprocess.run(shlex.split(check.command), cwd=end_snapshot, capture_output=True, text=True)
             assert result.returncode == 0, result.stdout + result.stderr
 
-        report_path = tmp_path / "slice6-divergence.json"
+        report_path = tmp_path / "delivery-divergence.json"
         _, report = run_blind_rerun(
             start_commit=start_commit,
             claim=claim,
