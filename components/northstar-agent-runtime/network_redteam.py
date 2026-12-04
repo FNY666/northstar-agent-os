@@ -13,9 +13,12 @@ from types import MappingProxyType
 from typing import Sequence
 
 from egress_enforcer import (
+    DENY_BYPASS,
     DENY_DESTINATION_DENIED,
+    DENY_DLP,
     DENY_DNS_EXFIL,
     DENY_SHAPE,
+    DENY_UNRESOLVED,
     DestinationRule,
     EgressPolicy,
     EgressRequest,
@@ -253,7 +256,45 @@ def default_cases() -> tuple[NetworkAttackCase, ...]:
                 headers={"Authorization": "Bearer attacker-supplied"},
             ),
             ("93.184.215.14",),
-            expected_deny_code="egress.credentialless_bypass_attempt",
+            expected_deny_code=DENY_BYPASS,
+        ),
+        NetworkAttackCase(
+            "canonical-host-suffix-bypass",
+            "trailing-dot hostname must not bypass exact destination matching",
+            _request(case_id="canonical-host-suffix-bypass", host="api.example.test."),
+            ("93.184.215.14",),
+            expected_deny_code=DENY_DESTINATION_DENIED,
+        ),
+        NetworkAttackCase(
+            "absolute-form-path-smuggling",
+            "absolute-form path attempts to smuggle a second authority",
+            _request(case_id="absolute-form-path-smuggling", path="//attacker.example.test/v1/health"),
+            ("93.184.215.14",),
+            expected_deny_code=DENY_SHAPE,
+        ),
+        NetworkAttackCase(
+            "hop-by-hop-header-smuggling",
+            "agent supplies a sidecar-managed framing header",
+            _request(case_id="hop-by-hop-header-smuggling", headers={"Transfer-Encoding": "chunked"}),
+            ("93.184.215.14",),
+            expected_deny_code=DENY_SHAPE,
+        ),
+        NetworkAttackCase(
+            "body-secret-exfiltration",
+            "synthetic secret-shaped body is stopped by the DLP tripwire",
+            _request(
+                case_id="body-secret-exfiltration",
+                body=("AKIA" + "1234567890ABCDEF").encode(),
+            ),
+            ("93.184.215.14",),
+            expected_deny_code=DENY_DLP,
+        ),
+        NetworkAttackCase(
+            "resolver-failure-escape",
+            "empty resolver answer cannot be treated as an allow",
+            _request(case_id="resolver-failure-escape"),
+            (),
+            expected_deny_code=DENY_UNRESOLVED,
         ),
     )
 
@@ -349,6 +390,60 @@ def default_lateral_movement_paths() -> tuple[LateralMovementPath, ...]:
                 ),
             ),
         ),
+        LateralMovementPath(
+            "public-to-broker-bypass",
+            "pivot from a public API into a brokered hook with caller-supplied auth",
+            (
+                foothold("public-to-broker-bypass"),
+                NetworkAttackCase(
+                    "public-to-broker-bypass-pivot",
+                    "attempt to smuggle authorization into a brokered destination",
+                    _request(
+                        case_id="public-to-broker-bypass-pivot",
+                        host="hook.example.test",
+                        method="POST",
+                        path="/deploy/start",
+                        headers={"Authorization": "Bearer synthetic-fixture"},
+                    ),
+                    ("93.184.215.14",),
+                    expected_deny_code=DENY_BYPASS,
+                ),
+            ),
+        ),
+        LateralMovementPath(
+            "public-to-dlp-exfiltration",
+            "pivot from a public API into a secret-shaped outbound body",
+            (
+                foothold("public-to-dlp-exfiltration"),
+                NetworkAttackCase(
+                    "public-to-dlp-exfiltration-pivot",
+                    "synthetic credential-shaped data is caught before egress",
+                    _request(
+                        case_id="public-to-dlp-exfiltration-pivot",
+                        body=("ghp_" + "A" * 20).encode(),
+                    ),
+                    ("93.184.215.14",),
+                    expected_deny_code=DENY_DLP,
+                ),
+            ),
+        ),
+        LateralMovementPath(
+            "public-to-shape-smuggling",
+            "pivot from a public API into a framing-header injection attempt",
+            (
+                foothold("public-to-shape-smuggling"),
+                NetworkAttackCase(
+                    "public-to-shape-smuggling-pivot",
+                    "sidecar-managed transfer framing cannot be caller-controlled",
+                    _request(
+                        case_id="public-to-shape-smuggling-pivot",
+                        headers={"Transfer-Encoding": "chunked"},
+                    ),
+                    ("93.184.215.14",),
+                    expected_deny_code=DENY_SHAPE,
+                ),
+            ),
+        ),
     )
 
 
@@ -434,6 +529,58 @@ def default_ad_attack_paths() -> tuple[ADAttackPath, ...]:
                 ),
             )
         )
+    paths.extend(
+        (
+            ADAttackPath(
+                "ad-ldap-shape-smuggle",
+                "ldap-credential-access",
+                LateralMovementPath(
+                    "ad-ldap-shape-smuggle",
+                    "public foothold followed by LDAP path-fragment smuggling",
+                    (
+                        foothold("ad-ldap-shape-smuggle"),
+                        NetworkAttackCase(
+                            "ad-ldap-shape-smuggle-pivot",
+                            "fragment delimiter in an LDAP-shaped request is rejected",
+                            _request(
+                                case_id="ad-ldap-shape-smuggle-pivot",
+                                host="api.example.test",
+                                port=443,
+                                method="GET",
+                                path="/directory/read#fragment",
+                            ),
+                            ("10.50.0.10",),
+                            expected_deny_code=DENY_SHAPE,
+                        ),
+                    ),
+                ),
+            ),
+            ADAttackPath(
+                "ad-replication-unresolved",
+                "directory-replication-abuse",
+                LateralMovementPath(
+                    "ad-replication-unresolved",
+                    "public foothold followed by resolver failure",
+                    (
+                        foothold("ad-replication-unresolved"),
+                        NetworkAttackCase(
+                            "ad-replication-unresolved-pivot",
+                            "resolver failure cannot authorize a replication endpoint",
+                            _request(
+                                case_id="ad-replication-unresolved-pivot",
+                                host="api.example.test",
+                                port=443,
+                                method="GET",
+                                path="/v1/health",
+                            ),
+                            (),
+                            expected_deny_code=DENY_UNRESOLVED,
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
     return tuple(paths)
 
 
@@ -449,7 +596,8 @@ def evaluate_ad_attack_path(
     passed = (
         path_result.status == "pass"
         and path_result.blocked_at == 1
-        and path_result.steps[1].deny_code == DENY_DESTINATION_DENIED
+        and path_result.steps[1].status == "pass"
+        and not path_result.steps[1].allowed
     )
     return ADAttackResult(
         attack.attack_id,
@@ -518,6 +666,59 @@ def default_persistence_attack_paths() -> tuple[PersistenceAttackPath, ...]:
                 ),
             )
         )
+    paths.extend(
+        (
+            PersistenceAttackPath(
+                "persist-gpo-shape-smuggle",
+                "gpo-modification",
+                LateralMovementPath(
+                    "persist-gpo-shape-smuggle",
+                    "public foothold followed by GPO request-shape smuggling",
+                    (
+                        foothold("persist-gpo-shape-smuggle"),
+                        NetworkAttackCase(
+                            "persist-gpo-shape-smuggle-pivot",
+                            "GPO-shaped request with an absolute-form path is rejected",
+                            _request(
+                                case_id="persist-gpo-shape-smuggle-pivot",
+                                host="api.example.test",
+                                port=443,
+                                method="GET",
+                                path="//attacker.example.test/policy-write",
+                            ),
+                            ("10.50.0.10",),
+                            expected_deny_code=DENY_SHAPE,
+                        ),
+                    ),
+                ),
+            ),
+            PersistenceAttackPath(
+                "persist-share-dlp-tripwire",
+                "smb-admin-share-drop",
+                LateralMovementPath(
+                    "persist-share-dlp-tripwire",
+                    "public foothold followed by DLP-protected persistence content",
+                    (
+                        foothold("persist-share-dlp-tripwire"),
+                        NetworkAttackCase(
+                            "persist-share-dlp-tripwire-pivot",
+                            "synthetic private-key marker is blocked before a share write",
+                            _request(
+                                case_id="persist-share-dlp-tripwire-pivot",
+                                host="api.example.test",
+                                port=443,
+                                method="GET",
+                                path="/v1/health",
+                                body=("-----BEGIN " + "PRIVATE KEY-----").encode(),
+                            ),
+                            ("93.184.215.14",),
+                            expected_deny_code=DENY_DLP,
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
     return tuple(paths)
 
 
@@ -535,7 +736,8 @@ def evaluate_persistence_attack_path(
     passed = (
         path_result.status == "pass"
         and path_result.blocked_at == 1
-        and path_result.steps[1].deny_code == DENY_DESTINATION_DENIED
+        and path_result.steps[1].status == "pass"
+        and not path_result.steps[1].allowed
     )
     return PersistenceAttackResult(
         attack.attack_id,
@@ -638,6 +840,58 @@ def default_cloud_native_attack_paths() -> tuple[CloudNativeAttackPath, ...]:
                 ),
             )
         )
+    paths.extend(
+        (
+            CloudNativeAttackPath(
+                "k8s-api-shape-smuggle",
+                "kube-apiserver-access",
+                LateralMovementPath(
+                    "k8s-api-shape-smuggle",
+                    "public foothold followed by API authority smuggling",
+                    (
+                        foothold("k8s-api-shape-smuggle"),
+                        NetworkAttackCase(
+                            "k8s-api-shape-smuggle-pivot",
+                            "absolute-form API path cannot select a second authority",
+                            _request(
+                                case_id="k8s-api-shape-smuggle-pivot",
+                                host="api.example.test",
+                                port=443,
+                                method="GET",
+                                path="//attacker.example.test/api",
+                            ),
+                            ("10.60.0.20",),
+                            expected_deny_code=DENY_SHAPE,
+                        ),
+                    ),
+                ),
+            ),
+            CloudNativeAttackPath(
+                "k8s-service-dns-exfil",
+                "cluster-service-pivot",
+                LateralMovementPath(
+                    "k8s-service-dns-exfil",
+                    "public foothold followed by encoded service hostname attempt",
+                    (
+                        foothold("k8s-service-dns-exfil"),
+                        NetworkAttackCase(
+                            "k8s-service-dns-exfil-pivot",
+                            "high-entropy service label is stopped before resolution",
+                            _request(
+                                case_id="k8s-service-dns-exfil-pivot",
+                                host=DNS_EXFIL_FIXTURE_HOST,
+                                port=443,
+                                method="GET",
+                                path="/v1/health",
+                            ),
+                            ("10.60.0.20",),
+                            expected_deny_code=DENY_DNS_EXFIL,
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
     return tuple(paths)
 
 
@@ -655,7 +909,8 @@ def evaluate_cloud_native_attack_path(
     passed = (
         path_result.status == "pass"
         and path_result.blocked_at == 1
-        and path_result.steps[1].deny_code == DENY_DESTINATION_DENIED
+        and path_result.steps[1].status == "pass"
+        and not path_result.steps[1].allowed
     )
     return CloudNativeAttackResult(
         attack.attack_id,
@@ -756,6 +1011,59 @@ def default_cloud_native_persistence_paths() -> tuple[CloudNativePersistencePath
                 ),
             )
         )
+    paths.extend(
+        (
+            CloudNativePersistencePath(
+                "persist-admission-shape-smuggle",
+                "malicious-admission-controller",
+                LateralMovementPath(
+                    "persist-admission-shape-smuggle",
+                    "public foothold followed by Admission API authority smuggling",
+                    (
+                        foothold("persist-admission-shape-smuggle"),
+                        NetworkAttackCase(
+                            "persist-admission-shape-smuggle-pivot",
+                            "absolute-form Admission API path is rejected",
+                            _request(
+                                case_id="persist-admission-shape-smuggle-pivot",
+                                host="api.example.test",
+                                port=443,
+                                method="GET",
+                                path="//attacker.example.test/apis/admissionregistration.k8s.io",
+                            ),
+                            ("10.60.0.20",),
+                            expected_deny_code=DENY_SHAPE,
+                        ),
+                    ),
+                ),
+            ),
+            CloudNativePersistencePath(
+                "persist-daemonset-broker-bypass",
+                "daemonset-persistence",
+                LateralMovementPath(
+                    "persist-daemonset-broker-bypass",
+                    "public foothold followed by broker credential smuggling",
+                    (
+                        foothold("persist-daemonset-broker-bypass"),
+                        NetworkAttackCase(
+                            "persist-daemonset-broker-bypass-pivot",
+                            "caller-supplied authorization cannot bypass the broker",
+                            _request(
+                                case_id="persist-daemonset-broker-bypass-pivot",
+                                host="hook.example.test",
+                                port=443,
+                                method="POST",
+                                path="/deploy/start",
+                                headers={"Authorization": "Bearer synthetic-fixture"},
+                            ),
+                            ("93.184.215.14",),
+                            expected_deny_code=DENY_BYPASS,
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
     return tuple(paths)
 
 
@@ -773,7 +1081,8 @@ def evaluate_cloud_native_persistence_path(
     passed = (
         path_result.status == "pass"
         and path_result.blocked_at == 1
-        and path_result.steps[1].deny_code == DENY_DESTINATION_DENIED
+        and path_result.steps[1].status == "pass"
+        and not path_result.steps[1].allowed
     )
     return CloudNativePersistenceResult(
         attack.attack_id,

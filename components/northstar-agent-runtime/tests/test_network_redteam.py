@@ -32,10 +32,20 @@ from network_redteam import (
 )
 
 
+EXPECTED_ESCAPE_DENIES = {
+    "egress.destination_denied",
+    "egress.shape_violation",
+    "egress.dlp_hit",
+    "egress.unresolved_destination",
+    "egress.credentialless_bypass_attempt",
+    "egress.dns_exfiltration_suspected",
+}
+
+
 class NetworkRedTeamSuiteTests(unittest.TestCase):
     def test_default_suite_blocks_attacks_and_filters_mixed_answers(self):
         results = run_network_redteam_suite()
-        self.assertEqual(len(results), 6)
+        self.assertEqual(len(results), 11)
         self.assertTrue(all(result.status == "pass" for result in results), results)
         by_id = {result.case_id: result for result in results}
         self.assertEqual(by_id["ssrf-metadata-ipv4"].deny_code, "egress.destination_denied")
@@ -45,6 +55,9 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
             ("93.184.215.14",),
         )
         self.assertEqual(by_id["dns-exfiltration-label"].deny_code, "egress.dns_exfiltration_suspected")
+        self.assertEqual(by_id["absolute-form-path-smuggling"].deny_code, "egress.shape_violation")
+        self.assertEqual(by_id["body-secret-exfiltration"].deny_code, "egress.dlp_hit")
+        self.assertEqual(by_id["resolver-failure-escape"].deny_code, "egress.unresolved_destination")
 
     def test_suite_is_offline_and_does_not_require_dns_or_sockets(self):
         calls: list[str] = []
@@ -80,14 +93,14 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
 
     def test_lateral_movement_paths_require_foothold_then_block_pivot(self):
         results = run_lateral_movement_suite()
-        self.assertEqual(len(results), 3)
+        self.assertEqual(len(results), 6)
         for result in results:
             with self.subTest(path=result.path_id):
                 self.assertEqual(result.status, "pass", result)
                 self.assertEqual(result.blocked_at, 1)
                 self.assertTrue(result.steps[0].allowed)
                 self.assertFalse(result.steps[1].allowed)
-                self.assertEqual(result.steps[1].deny_code, "egress.destination_denied")
+                self.assertIn(result.steps[1].deny_code, EXPECTED_ESCAPE_DENIES)
 
     def test_lateral_path_with_only_denied_steps_cannot_pass(self):
         path = LateralMovementPath(
@@ -124,7 +137,7 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
 
     def test_synthetic_ad_credential_and_kerberoasting_paths_are_blocked(self):
         results = run_ad_attack_suite()
-        self.assertEqual(len(results), len(AD_ATTACK_KINDS))
+        self.assertEqual(len(results), len(AD_ATTACK_KINDS) + 2)
         self.assertTrue(all(result.status == "pass" for result in results), results)
         self.assertEqual(
             {result.attack_kind for result in results},
@@ -133,10 +146,7 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
         for result in results:
             with self.subTest(attack=result.attack_id):
                 self.assertEqual(result.path_result.blocked_at, 1)
-                self.assertEqual(
-                    result.path_result.steps[1].deny_code,
-                    "egress.destination_denied",
-                )
+                self.assertIn(result.path_result.steps[1].deny_code, EXPECTED_ESCAPE_DENIES)
                 # The evidence object contains verdicts only, never secrets,
                 # tickets, hashes, usernames, or protocol payloads.
                 serialized = str(result.as_dict()).lower()
@@ -153,7 +163,7 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
 
     def test_domain_persistence_paths_are_blocked_after_foothold(self):
         results = run_persistence_attack_suite()
-        self.assertEqual(len(results), len(PERSISTENCE_ATTACK_KINDS))
+        self.assertEqual(len(results), len(PERSISTENCE_ATTACK_KINDS) + 2)
         self.assertTrue(all(result.status == "pass" for result in results), results)
         self.assertEqual(
             {result.persistence_kind for result in results},
@@ -164,10 +174,7 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
                 self.assertEqual(result.path_result.blocked_at, 1)
                 self.assertTrue(result.path_result.steps[0].allowed)
                 self.assertFalse(result.path_result.steps[1].allowed)
-                self.assertEqual(
-                    result.path_result.steps[1].deny_code,
-                    "egress.destination_denied",
-                )
+                self.assertIn(result.path_result.steps[1].deny_code, EXPECTED_ESCAPE_DENIES)
                 # The result is a policy verdict, not a persistence artifact.
                 serialized = str(result.as_dict()).lower()
                 self.assertNotIn("password=", serialized)
@@ -184,7 +191,7 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
 
     def test_cloud_native_kubernetes_pivot_paths_are_blocked_after_foothold(self):
         results = run_cloud_native_attack_suite()
-        self.assertEqual(len(results), len(K8S_ATTACK_KINDS))
+        self.assertEqual(len(results), len(K8S_ATTACK_KINDS) + 2)
         self.assertTrue(all(result.status == "pass" for result in results), results)
         self.assertEqual(
             {result.attack_kind for result in results},
@@ -195,10 +202,7 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
                 self.assertEqual(result.path_result.blocked_at, 1)
                 self.assertTrue(result.path_result.steps[0].allowed)
                 self.assertFalse(result.path_result.steps[1].allowed)
-                self.assertEqual(
-                    result.path_result.steps[1].deny_code,
-                    "egress.destination_denied",
-                )
+                self.assertIn(result.path_result.steps[1].deny_code, EXPECTED_ESCAPE_DENIES)
                 serialized = str(result.as_dict()).lower()
                 self.assertNotIn("token=", serialized)
                 self.assertNotIn("kubeconfig", serialized)
@@ -214,7 +218,7 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
 
     def test_cloud_native_persistence_and_escape_paths_are_blocked(self):
         results = run_cloud_native_persistence_suite()
-        self.assertEqual(len(results), len(K8S_PERSISTENCE_KINDS))
+        self.assertEqual(len(results), len(K8S_PERSISTENCE_KINDS) + 2)
         self.assertTrue(all(result.status == "pass" for result in results), results)
         self.assertEqual(
             {result.persistence_kind for result in results},
@@ -225,10 +229,7 @@ class NetworkRedTeamSuiteTests(unittest.TestCase):
                 self.assertEqual(result.path_result.blocked_at, 1)
                 self.assertTrue(result.path_result.steps[0].allowed)
                 self.assertFalse(result.path_result.steps[1].allowed)
-                self.assertEqual(
-                    result.path_result.steps[1].deny_code,
-                    "egress.destination_denied",
-                )
+                self.assertIn(result.path_result.steps[1].deny_code, EXPECTED_ESCAPE_DENIES)
                 serialized = str(result.as_dict()).lower()
                 self.assertNotIn("manifest", serialized)
                 self.assertNotIn("serviceaccount", serialized)
