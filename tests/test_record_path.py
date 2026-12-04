@@ -7,6 +7,7 @@ invoked would be two records of one thing, and would not compare equal.
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -41,6 +42,24 @@ class StoredPathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             outside = Path(tmp) / "elsewhere.json"
             self.assertEqual(_stored_path(outside), outside.as_posix())
+
+    def test_a_relative_path_does_not_depend_on_the_working_directory(self):
+        # The stored path must be the same whoever runs the command: a record
+        # written from inside tests/ and one written from the repository root
+        # describe the same sample and have to compare equal. Resolving a
+        # relative path against the working directory broke that, so the
+        # resolution is pinned here.
+        root = Path(__file__).resolve().parent.parent
+        relative = Path("benchmarks/swe-bench/verified-50.json")
+        expected = "benchmarks/swe-bench/verified-50.json"
+        original = Path.cwd()
+        try:
+            for cwd in (root, root / "tests"):
+                os.chdir(cwd)
+                with self.subTest(cwd=str(cwd)):
+                    self.assertEqual(_stored_path(relative), expected)
+        finally:
+            os.chdir(original)
 
 
 if __name__ == "__main__":

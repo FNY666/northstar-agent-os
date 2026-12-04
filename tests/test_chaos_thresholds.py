@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import sys
 import unittest
+from pathlib import Path
 
-from examples.observability.chaos_thresholds import ABORT, PASS, WARN, evaluate
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from examples.observability.chaos_thresholds import ABORT, PASS, WARN, evaluate  # noqa: E402
 
 
 class ChaosThresholdTests(unittest.TestCase):

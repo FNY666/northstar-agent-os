@@ -54,10 +54,18 @@ def _stored_path(sample_path: Path) -> str:
     one is the same sample, and the record should not depend on where the
     command was run from. The repository root is the reference: a path
     inside it is stored relative to it, whatever the working directory was.
+
+    A relative path is therefore resolved against the repository root, not
+    against the current working directory. Resolving against the working
+    directory made the stored path depend on where the command happened to
+    run: the same sample was stored as ``benchmarks/...`` from the
+    repository root and as ``tests/benchmarks/...`` from inside ``tests/``,
+    so two records of one sample did not compare equal.
     """
     root = Path(__file__).resolve().parent.parent
+    candidate = sample_path if sample_path.is_absolute() else root / sample_path
     try:
-        inside = sample_path.resolve().relative_to(root)
+        inside = candidate.resolve().relative_to(root)
         return inside.as_posix()
     except ValueError:
         return sample_path.as_posix()
