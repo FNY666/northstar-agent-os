@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -17,9 +18,14 @@ from code_task import (
     CodeTaskError,
     IsolatedCodeWorkspace,
     audit_delivery_patch,
-    classify_repository_surface,
+build_delivery_dissent,
+classify_repository_surface,
+find_orphan_dissents,
+load_delivery_dissent,
     reconcile_code_evidence,
+    write_delivery_dissent,
     validate_check_inputs,
+    validate_check_exclusions,
 )
 
 
@@ -481,6 +487,75 @@ class CheckInputPinningTests(unittest.TestCase):
             }
         )
 
+    def test_dissent_artifact_and_forward_sealing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            _, isolated, phases = self._setup(parent, check_inputs=())
+            try:
+                assert isolated.worktree is not None and isolated.evidence_dir is not None
+                (isolated.worktree / "app.py").write_text("value = 2\n", encoding="utf-8")
+                phases.start()
+                phases.submit_plan({"files": ["app.py"], "steps": ["edit"]})
+                phases.begin_verification()
+                phases.seal_verification()
+                seal_path = isolated.evidence_dir / "delivery-seal.json"
+                seal_bytes = seal_path.read_bytes()
+                seal = json.loads(seal_bytes)
+                self.assertEqual(seal["verifier_rule"], phases.verifier_rule)
+                self.assertEqual(seal["verifier_rule_version"], "v1")
+                self.assertEqual(seal["verifier_rule_hash"], hashlib.sha256(phases.verifier_rule.encode()).hexdigest())
+                self.assertEqual(seal["verifier_set"], [])
+
+                with self.assertRaises(CodeTaskError):
+                    build_delivery_dissent(seal_path=seal_path, dissenter="reviewer", rule_hash="", rule_version="v1", corpus_hash="a" * 64, verdict="pin_disputed", reason="missing rule")
+                with self.assertRaises(CodeTaskError):
+                    build_delivery_dissent(seal_path=seal_path, dissenter="reviewer", rule_hash="a" * 64, rule_version="v1", corpus_hash="", verdict="pin_disputed", reason="missing corpus")
+                dissent = build_delivery_dissent(
+                    seal_path=seal_path, dissenter="reviewer", rule_hash="a" * 64,
+                    rule_version="v1", corpus_hash="b" * 64, verdict="pin_disputed",
+                    reason="the declared check inputs omitted a helper",
+                )
+                dissent_path = write_delivery_dissent(isolated.evidence_dir, dissent)
+                loaded = load_delivery_dissent(dissent_path)
+                self.assertEqual(loaded["seal_sha256"], hashlib.sha256(seal_bytes).hexdigest())
+                self.assertEqual(seal_path.read_bytes(), seal_bytes)
+                self.assertEqual(json.loads(seal_path.read_bytes())["ok"], seal["ok"])
+                self.assertEqual(seal["dissents_pinned"], [])
+
+                later = CodePhaseMachine(
+                    run_id="later", evidence_dir=parent / "later-evidence",
+                    worktree=isolated.worktree, start_commit=isolated.start_commit,
+                    prior_dissents=(dissent_path,),
+                    verifiers=(("reviewer", "https://example.invalid/dissent-feed"),),
+                )
+                (isolated.worktree / "app.py").write_text("value = 3\n", encoding="utf-8")
+                later.start()
+                later.submit_plan({"files": ["app.py"], "steps": ["edit"]})
+                later.begin_verification()
+                later.seal_verification()
+                later_seal = json.loads((parent / "later-evidence" / "delivery-seal.json").read_text())
+                self.assertEqual(later_seal["verifier_set"], [{"id": "reviewer", "dissent_feed": "https://example.invalid/dissent-feed"}])
+                digest = hashlib.sha256(dissent_path.read_bytes()).hexdigest()
+                self.assertEqual(later_seal["dissents_pinned"][0]["dissent_sha256"], digest)
+                records = [{"dissent_sha256": digest}, {"dissent_sha256": "c" * 64}]
+                self.assertEqual(find_orphan_dissents(records, [later_seal]), [records[1]])
+            finally:
+                isolated.cleanup()
+
+    def test_malformed_dissent_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dissent.json"
+            for value in (
+                {"schema": "wrong"},
+                {"schema": "northstar.delivery-dissent.v1"},
+                {"schema": "northstar.delivery-dissent.v1", "seal_sha256": "z" * 64,
+                 "dissenter": "x", "rule_hash": "a" * 64, "rule_version": "v1",
+                 "corpus_hash": "b" * 64, "verdict": "no", "reason": "bad hash"},
+            ):
+                path.write_text(json.dumps(value), encoding="utf-8")
+                with self.assertRaises(CodeTaskError):
+                    load_delivery_dissent(path)
+
     def _run_check(self, worktree: Path) -> int:
         # PYTHONDONTWRITEBYTECODE keeps the run from leaving __pycache__
         # artifacts in the worktree, which the delivery audit would flag.
@@ -823,6 +898,238 @@ class AdmissionAndDeliveryHardeningTests(unittest.TestCase):
             )
             receipt = audit_delivery_patch(source, evidence_dir=parent / "evidence")
             self.assertTrue(receipt["ok"], receipt["findings"])
+
+class DeliverySealV2Tests(unittest.TestCase):
+    """Tests for delivery seal v2: tree hash and check exclusions."""
+
+    def make_check_repository(self, parent: Path) -> Path:
+        root = parent / "repo"
+        root.mkdir()
+        git(root, "init")
+        git(root, "config", "user.email", "northstar-tests@example.invalid")
+        git(root, "config", "user.name", "Northstar Tests")
+        (root / "app.py").write_text("value = 1\n", encoding="utf-8")
+        (root / "checks").mkdir()
+        (root / "checks" / "helper.py").write_text("EXPECTED = 2\n", encoding="utf-8")
+        (root / "checks" / "run_check.py").write_text(
+            "import sys\nsys.exit(0)\n", encoding="utf-8"
+        )
+        (root / "docs").mkdir()
+        (root / "docs" / "readme.md").write_text("# README\n", encoding="utf-8")
+        git(root, "add", "app.py", "checks/helper.py", "checks/run_check.py", "docs/readme.md")
+        git(root, "commit", "-m", "initial")
+        return root
+
+    def test_seal_includes_tree_hash(self):
+        """Tree hash in the seal equals git rev-parse <start_commit>^{tree}."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            source = self.make_check_repository(parent)
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                assert isolated.worktree is not None
+                assert isolated.evidence_dir is not None
+                (isolated.worktree / "app.py").write_text("value = 2\n", encoding="utf-8")
+
+                phases = CodePhaseMachine(
+                    run_id=isolated.run_id,
+                    evidence_dir=isolated.evidence_dir,
+                    worktree=isolated.worktree,
+                    start_commit=isolated.start_commit,
+                    check_inputs=("checks/run_check.py",),
+                )
+                phases.start()
+                phases.submit_plan({"files": ["app.py"], "steps": ["edit"], "check_indices": [0]})
+                phases.begin_verification()
+                phases.seal_verification()
+
+                seal = json.loads(
+                    (isolated.evidence_dir / "delivery-seal.json").read_text(encoding="utf-8")
+                )
+                expected_tree_hash = git(isolated.worktree, "rev-parse", f"{isolated.start_commit}^{{tree}}")
+                self.assertEqual(seal["start_tree_hash"], expected_tree_hash)
+            finally:
+                isolated.cleanup()
+
+    def test_seal_schema_is_v2(self):
+        """Seal schema field is northstar.delivery-seal.v2."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            source = self.make_check_repository(parent)
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                assert isolated.worktree is not None
+                assert isolated.evidence_dir is not None
+                (isolated.worktree / "app.py").write_text("value = 2\n", encoding="utf-8")
+
+                phases = CodePhaseMachine(
+                    run_id=isolated.run_id,
+                    evidence_dir=isolated.evidence_dir,
+                    worktree=isolated.worktree,
+                    start_commit=isolated.start_commit,
+                )
+                phases.start()
+                phases.submit_plan({"files": ["app.py"], "steps": ["edit"]})
+                phases.begin_verification()
+                phases.seal_verification()
+
+                seal = json.loads(
+                    (isolated.evidence_dir / "delivery-seal.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(seal["schema"], "northstar.delivery-seal.v2")
+            finally:
+                isolated.cleanup()
+
+    def test_empty_exclusion_list_is_explicit(self):
+        """Seal with empty exclusion list records explicit empty list."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            source = self.make_check_repository(parent)
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                assert isolated.worktree is not None
+                assert isolated.evidence_dir is not None
+                (isolated.worktree / "app.py").write_text("value = 2\n", encoding="utf-8")
+
+                phases = CodePhaseMachine(
+                    run_id=isolated.run_id,
+                    evidence_dir=isolated.evidence_dir,
+                    worktree=isolated.worktree,
+                    start_commit=isolated.start_commit,
+                    check_exclusions=(),
+                )
+                phases.start()
+                phases.submit_plan({"files": ["app.py"], "steps": ["edit"]})
+                phases.begin_verification()
+                phases.seal_verification()
+
+                seal = json.loads(
+                    (isolated.evidence_dir / "delivery-seal.json").read_text(encoding="utf-8")
+                )
+                self.assertIn("check_exclusions", seal)
+                self.assertEqual(seal["check_exclusions"], [])
+            finally:
+                isolated.cleanup()
+
+    def test_exclusion_list_round_trips(self):
+        """Exclusion list round-trips path + reason into the seal."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            source = self.make_check_repository(parent)
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                assert isolated.worktree is not None
+                assert isolated.evidence_dir is not None
+                (isolated.worktree / "app.py").write_text("value = 2\n", encoding="utf-8")
+
+                exclusions = (
+                    ("docs/readme.md", "documentation not pinned"),
+                    ("checks/helper.py", "test data varies"),
+                )
+                phases = CodePhaseMachine(
+                    run_id=isolated.run_id,
+                    evidence_dir=isolated.evidence_dir,
+                    worktree=isolated.worktree,
+                    start_commit=isolated.start_commit,
+                    check_inputs=("checks/run_check.py",),
+                    check_exclusions=exclusions,
+                )
+                phases.start()
+                phases.submit_plan({"files": ["app.py"], "steps": ["edit"]})
+                phases.begin_verification()
+                phases.seal_verification()
+
+                seal = json.loads(
+                    (isolated.evidence_dir / "delivery-seal.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(len(seal["check_exclusions"]), 2)
+                self.assertEqual(seal["check_exclusions"][0]["path"], "docs/readme.md")
+                self.assertEqual(seal["check_exclusions"][0]["reason"], "documentation not pinned")
+                self.assertEqual(seal["check_exclusions"][1]["path"], "checks/helper.py")
+                self.assertEqual(seal["check_exclusions"][1]["reason"], "test data varies")
+            finally:
+                isolated.cleanup()
+
+    def test_exclusion_overlapping_check_input_fails(self):
+        """Exclusion overlapping a pinned check input fails closed."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            source = self.make_check_repository(parent)
+            with self.assertRaisesRegex(
+                CodeTaskError, "is also a declared check input"
+            ):
+                CodePhaseMachine(
+                    run_id="test",
+                    evidence_dir=parent / "evidence",
+                    worktree=source,
+                    start_commit="HEAD",
+                    check_inputs=("checks/run_check.py",),
+                    check_exclusions=(("checks/run_check.py", "contradiction"),),
+                )
+
+    def test_exclusion_missing_at_start_fails(self):
+        """Exclusion naming a path missing at the start commit fails closed."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            source = self.make_check_repository(parent)
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                assert isolated.worktree is not None
+                assert isolated.evidence_dir is not None
+
+                phases = CodePhaseMachine(
+                    run_id=isolated.run_id,
+                    evidence_dir=isolated.evidence_dir,
+                    worktree=isolated.worktree,
+                    start_commit=isolated.start_commit,
+                    check_exclusions=(("missing.txt", "does not exist"),),
+                )
+                phases.start()
+                phases.submit_plan({"files": ["app.py"], "steps": ["edit"]})
+                with self.assertRaisesRegex(
+                    CodeTaskError, "check exclusion is missing at the starting commit: missing.txt"
+                ):
+                    phases.begin_verification()
+            finally:
+                isolated.cleanup()
+
+    def test_exclusion_naming_directory_fails(self):
+        """Exclusion naming a directory/tree (not a file) fails closed."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            source = self.make_check_repository(parent)
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                assert isolated.worktree is not None
+                assert isolated.evidence_dir is not None
+
+                phases = CodePhaseMachine(
+                    run_id=isolated.run_id,
+                    evidence_dir=isolated.evidence_dir,
+                    worktree=isolated.worktree,
+                    start_commit=isolated.start_commit,
+                    check_exclusions=(("checks", "directory not allowed"),),
+                )
+                phases.start()
+                phases.submit_plan({"files": ["app.py"], "steps": ["edit"]})
+                with self.assertRaisesRegex(
+                    CodeTaskError, "check exclusion is not a file at the starting commit: checks"
+                ):
+                    phases.begin_verification()
+            finally:
+                isolated.cleanup()
 
 
 if __name__ == "__main__":

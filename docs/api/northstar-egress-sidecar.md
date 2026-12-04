@@ -34,6 +34,11 @@ Persistent, append-only JSONL feed of egress receipts.
 Everything the sidecar needs beyond one request.
 
 - `resolve(host: str)`
+- `refresh_leases(*, force: bool=False)`
+- `lease_for(run_id: str, session_id: str, destination: str)`
+- `mint_lease(run_id: str, session_id: str, destination: str, now: float)`
+- `revoke_lease(lease_id: str, revoked_by: str)`
+- `expire_lease(lease_id: str)`
 #### `classify_request(value: Any)`
 
 Validate the wire request. Narrow by construction: only the declared fields are read; shell commands, environment data, and tool declarations are not accepted from the caller.
@@ -42,7 +47,7 @@ Validate the wire request. Narrow by construction: only the declared fields are 
 
 Handle one wire request and persist receipts not already prewritten.
 
-#### `build_context(*, policy_dir: str | Path, approver_keys: dict[str, bytes] | None=None, enforcer_seed: bytes | None=None, key_id: str | None=None, trusted_public_keys: Mapping[str, bytes] | None=None, receipt_feed_path: str | Path | None=None)`
+#### `build_context(*, policy_dir: str | Path, approver_keys: dict[str, bytes] | None=None, enforcer_seed: bytes | None=None, key_id: str | None=None, trusted_public_keys: Mapping[str, bytes] | None=None, receipt_feed_path: str | Path | None=None, lease_table_path: str | Path | None=None, lease_ttl_seconds: float=300.0, lease_refresh_interval_s: float=5.0)`
 
 Build the sidecar context from on-disk config + environment.
 
@@ -91,3 +96,48 @@ Length-bounded JSONL primitives for the egress sidecar transport.
 #### `encode_response(value: dict[str, Any])`
 
 #### `decode_request(line: str)`
+
+### `lease_table`
+
+Source: `components/northstar-egress-sidecar/lease_table.py`
+
+Persistent, thread-safe network-session leases for the egress sidecar.
+
+#### `LeaseTableError`
+
+The lease source of truth could not be read or durably updated.
+
+#### `LeaseTable`
+
+Atomic JSON lease table. The on-disk table is the source of truth.
+
+- `key(run_id: str, session_id: str, destination: str)`
+- `read()`
+- `mint(run_id: str, session_id: str, destination: str, *, now: float | None=None)`
+- `revoke(lease_id: str, revoked_by: str)`
+- `expire(lease_id: str)`
+### `retry_contract_egress`
+
+Source: `components/northstar-egress-sidecar/retry_contract_egress.py`
+
+The retry/idempotency contract, wired onto the egress sidecar's real call.
+
+#### `payload_digest(method: str, path: str, body: bytes)`
+
+The digest that pins "this is the same operation" across attempts.
+
+#### `operation_for_request(value: Mapping[str, Any], *, idempotency_key: str | None=None, config: RetryContractConfig | None=None)`
+
+Build the :class:`Operation` describing one wire request.
+
+#### `outcome_state(outcome: RetryOutcome)`
+
+The caller's actionable state after a governed call.
+
+#### `outcome_fields(outcome: RetryOutcome)`
+
+The wire fields describing a governed call's outcome.
+
+#### `governed_egress_call(operation: Operation, attempt: Callable[[Operation], Any], *, classify_result: Callable[[Any], Failure | None] | None=None, config: RetryContractConfig | None=None, sleep: Callable[[float], None] | None=None)`
+
+Run one upstream egress call under the retry/idempotency contract.

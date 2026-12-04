@@ -332,14 +332,105 @@ def _validate_delivery(manifest: dict[str, Any], artifacts: dict[str, bytes]) ->
     if not _integer(audit.get("changed_files")) or audit["changed_files"] < 0:
         _fail("patch audit changed_files is invalid")
     seal = _parse_object(artifacts["delivery_seal"], "delivery seal")
-    required_seal = {"schema", "start_commit", "precheck_patch_sha256", "patch_sha256", "unchanged_during_verification", "patch_audit_ok", "ok"}
-    if set(seal) != required_seal or seal.get("schema") != "northstar.delivery-seal.v1":
+    _validate_delivery_seal(seal, manifest, patch_hash)
+    return patch_hash, len(patch)
+
+
+def _nonempty_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_delivery_seal(seal: dict[str, Any], manifest: dict[str, Any], patch_hash: str) -> None:
+    """Check the delivery seal against the guarantees it claims.
+
+    Two schemas exist.  v1 carried the patch digests and the audit marker.
+    v2 adds the start tree hash, the pinned check inputs, the declared check
+    exclusions, the verifier rule triple and the pinned prior dissents.  Every
+    field a schema declares is verified: a field that is present but unchecked
+    would let a seal claim a guarantee nobody confirmed.
+    """
+    schema = seal.get("schema")
+    if schema == "northstar.delivery-seal.v1":
+        required = {"schema", "start_commit", "precheck_patch_sha256", "patch_sha256",
+                    "unchanged_during_verification", "patch_audit_ok", "ok"}
+        if set(seal) != required:
+            _fail("delivery seal receipt has an unexpected structure")
+        expected_ok = True
+    elif schema == "northstar.delivery-seal.v2":
+        required = {
+            "schema", "start_commit", "start_tree_hash", "precheck_patch_sha256",
+            "patch_sha256", "unchanged_during_verification", "patch_audit_ok",
+            "check_inputs_pinned", "check_input_pins", "check_inputs_unchanged",
+            "check_exclusions", "verifier_set", "verifier_rule", "verifier_rule_version",
+            "verifier_rule_hash", "dissents_pinned", "ok",
+        }
+        if set(seal) != required:
+            _fail("delivery seal receipt has an unexpected structure")
+        expected_ok = _check_delivery_seal_v2_fields(seal)
+    else:
         _fail("delivery seal receipt has an unexpected structure")
+        return
     if seal.get("start_commit") != manifest["start_commit"] or seal.get("precheck_patch_sha256") != patch_hash or seal.get("patch_sha256") != patch_hash:
         _fail("delivery seal does not bind actual patch bytes and start commit")
     if seal.get("unchanged_during_verification") is not True or seal.get("patch_audit_ok") is not True or seal.get("ok") is not True:
         _fail("delivery seal does not prove an unchanged audited patch")
-    return patch_hash, len(patch)
+    if seal.get("ok") is not expected_ok:
+        _fail("delivery seal ok marker is inconsistent with the guarantees it records")
+
+
+def _check_delivery_seal_v2_fields(seal: dict[str, Any]) -> bool:
+    """Verify the v2-only fields; return the ok marker they imply."""
+    tree_hash = seal.get("start_tree_hash")
+    if not _nonempty_text(tree_hash) or len(tree_hash) not in {40, 64} or not all(c in "0123456789abcdef" for c in tree_hash):
+        _fail("delivery seal start_tree_hash is not a git object id")
+    pins = seal.get("check_input_pins")
+    if not isinstance(pins, list):
+        _fail("delivery seal check_input_pins is invalid")
+        pins = []
+    for index, pin in enumerate(pins):
+        if not isinstance(pin, dict):
+            _fail(f"delivery seal check input pin {index} is invalid")
+        if not _nonempty_text(pin.get("path")):
+            _fail(f"delivery seal check input pin {index} has no path")
+        blob = pin.get("baseline_blob_sha")
+        if not _nonempty_text(blob) or len(blob) not in {40, 64} or not all(c in "0123456789abcdef" for c in blob):
+            _fail(f"delivery seal check input pin {index} has a non-git-object baseline")
+        if not isinstance(pin.get("unchanged"), bool):
+            _fail(f"delivery seal check input pin {index} lacks an unchanged marker")
+    if not isinstance(seal.get("check_inputs_pinned"), bool):
+        _fail("delivery seal check_inputs_pinned marker is invalid")
+    if seal.get("check_inputs_pinned") != bool(pins):
+        _fail("delivery seal check_inputs_pinned marker disagrees with the pin list")
+    inputs_unchanged = seal.get("check_inputs_unchanged")
+    if not isinstance(inputs_unchanged, bool):
+        _fail("delivery seal check_inputs_unchanged marker is invalid")
+    if inputs_unchanged and any(p.get("unchanged") is not True for p in pins if isinstance(p, dict)):
+        _fail("delivery seal claims the check inputs are unchanged but a pin says otherwise")
+    exclusions = seal.get("check_exclusions")
+    if not isinstance(exclusions, list):
+        _fail("delivery seal check_exclusions is invalid")
+    else:
+        for index, exclusion in enumerate(exclusions):
+            if not isinstance(exclusion, dict) or not _nonempty_text(exclusion.get("path")) or not _nonempty_text(exclusion.get("reason")):
+                _fail(f"delivery seal check exclusion {index} is invalid")
+    verifier_set = seal.get("verifier_set")
+    if not isinstance(verifier_set, list) or not all(_nonempty_text(entry) for entry in verifier_set):
+        _fail("delivery seal verifier_set is invalid")
+    if not _nonempty_text(seal.get("verifier_rule")) or not _nonempty_text(seal.get("verifier_rule_version")):
+        _fail("delivery seal verifier rule is invalid")
+    rule_hash = seal.get("verifier_rule_hash")
+    if not _nonempty_text(rule_hash) or len(rule_hash) != 64:
+        _fail("delivery seal verifier_rule_hash is not a SHA-256")
+    if rule_hash != hashlib.sha256(seal.get("verifier_rule", "").encode("utf-8")).hexdigest():
+        _fail("delivery seal verifier_rule_hash does not match the declared rule")
+    dissents = seal.get("dissents_pinned")
+    if not isinstance(dissents, list):
+        _fail("delivery seal dissents_pinned is invalid")
+    else:
+        for index, dissent in enumerate(dissents):
+            if not isinstance(dissent, dict) or not _nonempty_text(dissent.get("dissent_sha256")) or len(dissent["dissent_sha256"]) != 64:
+                _fail(f"delivery seal pinned dissent {index} is invalid")
+    return bool(inputs_unchanged)
 
 
 def _validate_code_evidence(code_evidence_dir: str | Path) -> dict[str, Any]:

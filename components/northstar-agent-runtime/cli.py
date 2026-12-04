@@ -1053,6 +1053,7 @@ def _run_code(args: argparse.Namespace) -> int:
     repository lifecycle and evidence artifacts, then delegates to :func:`_run`.
     """
     from code_task import CodePhaseMachine, CodeTask, IsolatedCodeWorkspace, validate_check_inputs
+    from alert_trigger_registry import REGISTRY_PATH
     from verification import validate_commands
 
     task_text = _read_prompt(args)
@@ -1063,7 +1064,20 @@ def _run_code(args: argparse.Namespace) -> int:
         )
         return USAGE_ERROR
     checks = validate_commands(tuple(getattr(args, "checks", ()) or ()))
-    check_inputs = validate_check_inputs(tuple(getattr(args, "check_inputs", ()) or ()))
+    # The alert trigger registry is host-owned verifier input.  Pin it in the
+    # delivery seal even when the operator did not list it explicitly: changing,
+    # disabling, or removing a trigger must produce a visible seal diff.
+    # Only pin when the registry is present in this workspace: pinning resolves
+    # inputs at the starting commit and fails closed on a missing input, so a
+    # workspace without the runtime component must not inherit the pin.
+    registry_pin = (
+        (REGISTRY_PATH,)
+        if (Path(args.workspace) / REGISTRY_PATH).is_file()
+        else ()
+    )
+    check_inputs = validate_check_inputs(
+        tuple(dict.fromkeys((*(getattr(args, "check_inputs", ()) or ()), *registry_pin)))
+    )
     task = CodeTask(
         goal=task_text.strip(),
         workspace=args.workspace,
@@ -1887,6 +1901,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return _run(args)
     except ValueError as error:
+        # A store that refuses a resume gets its own line: the command was
+        # well-formed, and the *stored history* is what cannot be trusted. It
+        # must not read as a typo, and it must never fall through to "run it
+        # anyway as if the session were clean".
+        from sessions import ResumeRefusedError
+
+        if isinstance(error, ResumeRefusedError):
+            print(f"resume refused: {error}", file=sys.stderr)
+            return USAGE_ERROR
         print(f"configuration error: {error}", file=sys.stderr)
         return USAGE_ERROR
     except FileNotFoundError as error:
@@ -2605,7 +2628,10 @@ def _print_event(event: Any, *, quiet: bool = False, stream_open: bool = False) 
     if kind == "UserMessage":
         for block in event.content:
             if type(block).__name__ == "ToolResultBlock":
-                marker = "error" if block.is_error else "ok"
+                if getattr(block, "synthetic", False):
+                    marker = "interrupted"
+                else:
+                    marker = "error" if block.is_error else "ok"
                 text = " ".join(block.display_text().split())
                 print(f"← {marker}: {text[:160]}" + ("..." if len(text) > 160 else ""))
         return

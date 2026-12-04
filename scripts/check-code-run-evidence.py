@@ -170,6 +170,102 @@ def _bounded_strings(value: Any, prefix: str, errors: list[str], maximum: int, *
     return answer
 
 
+def _validate_delivery_seal_v2(seal: dict[str, Any], expected_seal_ok: bool) -> list[str]:
+    """Check the delivery seal v2 receipt against the guarantees it claims.
+
+    v2 adds the start tree hash, the pinned check inputs, the declared check
+    exclusions, the verifier rule triple and the pinned prior dissents on top of
+    the v1 patch digests.  Each new field is a promise the seal makes about the
+    delivery, so each one is verified here rather than trusted: a seal that
+    cannot be checked is not evidence.
+    """
+    errors: list[str] = []
+
+    tree_hash = seal.get("start_tree_hash")
+    if not _string(tree_hash, max_chars=128, nonempty=True):
+        errors.append("delivery seal start_tree_hash is invalid")
+    elif len(tree_hash) not in {40, 64} or not all(char in "0123456789abcdef" for char in tree_hash):
+        errors.append("delivery seal start_tree_hash is not a git object id")
+
+    pinned = seal.get("check_inputs_pinned")
+    if not _is_bool(pinned):
+        errors.append("delivery seal check_inputs_pinned marker is invalid")
+    pins = seal.get("check_input_pins")
+    if not isinstance(pins, list) or len(pins) > MAX_DELIVERY_FILES:
+        errors.append("delivery seal check_input_pins is invalid")
+        pins = []
+    for index, pin in enumerate(pins):
+        if not isinstance(pin, dict):
+            errors.append(f"delivery seal check input pin {index} is invalid")
+            continue
+        if not _string(pin.get("path"), max_chars=MAX_PATH_CHARS, nonempty=True):
+            errors.append(f"delivery seal check input pin {index} has no path")
+        for key in ("baseline_blob_sha",):
+            value = pin.get(key)
+            if not _string(value, max_chars=128, nonempty=True):
+                errors.append(f"delivery seal check input pin {index} has an invalid {key}")
+            elif len(value) not in {40, 64} or not all(char in "0123456789abcdef" for char in value):
+                errors.append(f"delivery seal check input pin {index} has a non-git-object {key}")
+        if not _is_bool(pin.get("unchanged")):
+            errors.append(f"delivery seal check input pin {index} lacks an unchanged marker")
+    if _is_bool(pinned) and pinned != bool(pins):
+        errors.append("delivery seal check_inputs_pinned marker disagrees with the pin list")
+
+    inputs_unchanged = seal.get("check_inputs_unchanged")
+    if not _is_bool(inputs_unchanged):
+        errors.append("delivery seal check_inputs_unchanged marker is invalid")
+    elif inputs_unchanged and any(pin.get("unchanged") is not True for pin in pins if isinstance(pin, dict)):
+        errors.append("delivery seal claims the check inputs are unchanged but a pin says otherwise")
+
+    exclusions = seal.get("check_exclusions")
+    if not isinstance(exclusions, list) or len(exclusions) > MAX_DELIVERY_FILES:
+        errors.append("delivery seal check_exclusions is invalid")
+    else:
+        for index, exclusion in enumerate(exclusions):
+            if not isinstance(exclusion, dict):
+                errors.append(f"delivery seal check exclusion {index} is invalid")
+                continue
+            if not _string(exclusion.get("path"), max_chars=MAX_PATH_CHARS, nonempty=True):
+                errors.append(f"delivery seal check exclusion {index} has no path")
+            if not _string(exclusion.get("reason"), max_chars=MAX_TEXT_CHARS, nonempty=True):
+                errors.append(f"delivery seal check exclusion {index} has no reason")
+
+    verifier_set = seal.get("verifier_set")
+    if not isinstance(verifier_set, list) or len(verifier_set) > MAX_DELIVERY_FILES:
+        errors.append("delivery seal verifier_set is invalid")
+    else:
+        for index, entry in enumerate(verifier_set):
+            if not _string(entry, max_chars=MAX_PATH_CHARS, nonempty=True):
+                errors.append(f"delivery seal verifier_set entry {index} is invalid")
+
+    for key in ("verifier_rule", "verifier_rule_version"):
+        if not _string(seal.get(key), max_chars=MAX_TEXT_CHARS, nonempty=True):
+            errors.append(f"delivery seal {key} is invalid")
+    rule_hash = seal.get("verifier_rule_hash")
+    if not _digest(rule_hash):
+        errors.append("delivery seal verifier_rule_hash is not a SHA-256")
+    else:
+        expected_rule_hash = hashlib.sha256(seal.get("verifier_rule", "").encode("utf-8")).hexdigest()
+        if rule_hash != expected_rule_hash:
+            errors.append("delivery seal verifier_rule_hash does not match the declared rule")
+
+    dissents = seal.get("dissents_pinned")
+    if not isinstance(dissents, list) or len(dissents) > MAX_DELIVERY_FILES:
+        errors.append("delivery seal dissents_pinned is invalid")
+    else:
+        for index, dissent in enumerate(dissents):
+            if not isinstance(dissent, dict):
+                errors.append(f"delivery seal pinned dissent {index} is invalid")
+                continue
+            digest = dissent.get("dissent_sha256")
+            if not _digest(digest):
+                errors.append(f"delivery seal pinned dissent {index} has an invalid digest")
+
+    expected_v2_ok = expected_seal_ok and inputs_unchanged is True
+    if not _is_bool(seal.get("ok")) or seal.get("ok") != expected_v2_ok:
+        errors.append("delivery seal ok is inconsistent")
+    return errors
+
 class Checker:
     def __init__(self, evidence_dir: str | Path) -> None:
         self.input = Path(evidence_dir).expanduser()
@@ -770,7 +866,8 @@ class Checker:
                     errors.append(f"patch audit finding {index} is invalid")
         if not _is_bool(audit.get("ok")) or audit.get("ok") != (not findings):
             errors.append("patch audit ok is inconsistent with findings")
-        if seal.get("schema") != "northstar.delivery-seal.v1":
+        seal_schema = seal.get("schema")
+        if seal_schema not in {"northstar.delivery-seal.v1", "northstar.delivery-seal.v2"}:
             errors.append("unsupported delivery seal schema")
         if seal.get("start_commit") != self.manifest.get("start_commit"):
             errors.append("delivery seal start_commit does not match manifest")
@@ -782,8 +879,11 @@ class Checker:
         if seal.get("patch_audit_ok") != audit.get("ok") or not _is_bool(seal.get("patch_audit_ok")):
             errors.append("delivery seal audit marker does not match patch audit")
         expected_seal_ok = bool(unchanged) and audit.get("ok") is True
-        if not _is_bool(seal.get("ok")) or seal.get("ok") != expected_seal_ok:
-            errors.append("delivery seal ok is inconsistent")
+        if seal_schema == "northstar.delivery-seal.v2":
+            errors.extend(_validate_delivery_seal_v2(seal, expected_seal_ok))
+        else:
+            if not _is_bool(seal.get("ok")) or seal.get("ok") != expected_seal_ok:
+                errors.append("delivery seal ok is inconsistent")
         for key, actual in (("patch_replay_ok", replay.get("ok")), ("patch_audit_ok", audit.get("ok")), ("delivery_seal_ok", seal.get("ok"))):
             if self.manifest.get(key) is not actual:
                 errors.append(f"manifest {key} does not match its receipt")
