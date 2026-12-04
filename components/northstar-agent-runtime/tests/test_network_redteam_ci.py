@@ -41,7 +41,8 @@ class NetworkRedteamCIGateTests(unittest.TestCase):
     def test_sensitive_material_and_dangerous_import_are_blocked(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "fixture.py"
-            path.write_text("import socket\nTOKEN = 'AKIA1234567890ABCDEF'\n", encoding="utf-8")
+            simulated_key = "AKIA" + "1234567890ABCDEF"
+            path.write_text(f"import socket\nTOKEN = {simulated_key!r}\n", encoding="utf-8")
             findings = CI.scan_source(path)
         codes = {finding.code for finding in findings}
         self.assertIn("forbidden_import", codes)

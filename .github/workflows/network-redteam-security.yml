@@ -32,13 +32,22 @@ jobs:
             components/northstar-agent-runtime/tests/test_network_redteam_ci.py \
             components/northstar-agent-runtime/tests/test_egress_enforcer.py \
             scripts/run-network-redteam-ci.py
+      - name: Run egress sidecar regression (local fixtures only)
+        working-directory: components/northstar-egress-sidecar
+        run: python -m unittest discover -s tests -p 'test_*.py' -v
       - name: Run offline AST gate, red-team matrix, and egress regression
         run: |
           mkdir -p artifacts/network-redteam
           python scripts/run-network-redteam-ci.py \
             --json artifacts/network-redteam/network-redteam-ci-report.json \
             --junit artifacts/network-redteam/network-redteam-ci-junit.xml \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary artifacts/network-redteam/network-redteam-ci-summary.md
+      - name: Publish Step Summary
+        if: always()
+        run: |
+          if [ -f artifacts/network-redteam/network-redteam-ci-summary.md ]; then
+            cat artifacts/network-redteam/network-redteam-ci-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Upload machine-readable security reports
         if: always()
         uses: actions/upload-artifact@v4

@@ -31,7 +31,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "components" / "northstar-agent-runtime"
 RUNTIME_TESTS = RUNTIME / "tests"
-SCAN_TARGETS = (RUNTIME / "network_redteam.py", RUNTIME_TESTS / "test_network_redteam.py")
+SCAN_TARGETS = (
+    RUNTIME / "network_redteam.py",
+    RUNTIME_TESTS / "test_network_redteam.py",
+    RUNTIME_TESTS / "test_network_redteam_ci.py",
+    RUNTIME_TESTS / "test_egress_enforcer.py",
+)
 FORBIDDEN_IMPORTS = {"socket", "subprocess", "requests", "urllib", "httpx", "scapy"}
 FORBIDDEN_CALL_NAMES = {
     "connect",
