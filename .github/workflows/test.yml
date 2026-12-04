@@ -246,6 +246,18 @@ jobs:
         # and every internal markdown link must resolve. Pure standard library,
         # so this runs offline with no dependency install.
         run: python3 tests/docbuild.py verify
+      - name: Delivery seal tool
+        # The seal producer must compile, and the committed Slice 6 seal must
+        # still verify against this checkout's Git history. A shallow checkout
+        # does not carry the start commit, so the verification is skipped
+        # there rather than failing on a commit that is genuinely absent.
+        run: |
+          python3 -m py_compile scripts/seal-delivery.py
+          if git rev-parse --verify --quiet 38d175e9565c8ae46ee5ef7a8be8d874ea3038f0^{commit}; then
+            python3 scripts/seal-delivery.py verify --evidence-dir docs/delivery/slice6
+          else
+            echo "shallow checkout: the Slice 6 start commit is absent, skipping the seal verification"
+          fi
 
   agent-runtime-pytest-files:
     name: Agent runtime (pytest-style tests)

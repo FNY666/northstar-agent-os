@@ -54,6 +54,12 @@ RECORD_TYPES: tuple[str, ...] = (
     "subagent",
     "result",
     "session_end",
+    # A cancellation tombstone (cancellation_tombstone.py): the sticky
+    # revocation state that must outlive compaction.  It is a record of its
+    # own type because a tombstone is never prose -- it lives beside the
+    # transcript, so a summary that drops the words "stop, don't publish"
+    # cannot drop the stop itself.
+    "cancellation",
 )
 
 SESSION_FILE_SUFFIX = ".jsonl"
@@ -107,6 +113,19 @@ def _redact_session_payload(value: Any) -> Any:
 
 class SessionIntegrityError(ValueError):
     """Raised for corruption that is not explainable by a crash at the tail."""
+
+
+class ResumeRefusedError(SessionIntegrityError):
+    """A resume was refused; the run must not continue as if the session were clean.
+
+    A store that cannot vouch for a transcript's history says so out loud. The
+    refusal is not a configuration mistake and not a crash: it is the store
+    declining to let a broken lineage continue under the name of a successful
+    run. It is a ``SessionIntegrityError`` because that is what it is - the
+    stored history cannot be trusted - but it has its own name because a caller
+    that resumes needs to tell "this transcript is damaged" from "this
+    transcript is a redacted one" and from "this transcript is fine".
+    """
 
 
 def _open_regular_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
@@ -263,7 +282,7 @@ class SessionStore:
         fd = _open_regular_nofollow(path, os.O_RDONLY)
         with os.fdopen(fd, "rb") as fh:
             if os.fstat(fh.fileno()).st_size > MAX_SESSION_FILE_BYTES:
-                raise SessionIntegrityError(
+                raise ResumeRefusedError(
                     f"{path.name}: transcript exceeds the {MAX_SESSION_FILE_BYTES}-byte resume limit"
                 )
             last: dict[str, Any] | None = None
@@ -289,7 +308,7 @@ class SessionStore:
                             f"{path.name}: transcript exceeds the {MAX_SESSION_FILE_BYTES}-byte resume limit"
                         )
                     if len(raw_line) > MAX_SESSION_LINE_BYTES:
-                        raise SessionIntegrityError(
+                        raise ResumeRefusedError(
                             f"{path.name}: record {record_count - 1} exceeds the {MAX_SESSION_LINE_BYTES}-byte resume line limit"
                         )
                     if not raw_line.strip():
@@ -319,16 +338,16 @@ class SessionStore:
             if last is None and record_count == 0:
                 return self._genesis_hash(), True, CHAIN_VERSION_V2, (0, 0)
             if not verification.ok or last is None or first_record is None:
-                raise SessionIntegrityError(
+                raise ResumeRefusedError(
                     f"{path.name}: refusing to resume; session chain verification failed: {verification.reason}"
                 )
             head = last.get("chain_hash")
             if not isinstance(head, str) or len(head) != 64:
-                raise SessionIntegrityError(f"{path.name}: last transcript record has no valid chain head")
+                raise ResumeRefusedError(f"{path.name}: last transcript record has no valid chain head")
             genesis = first_record.get("genesis")
             version = genesis.get("chain") if isinstance(genesis, dict) else CHAIN_VERSION
             if version not in {CHAIN_VERSION, CHAIN_VERSION_V2}:
-                raise SessionIntegrityError(f"{path.name}: unknown session chain version")
+                raise ResumeRefusedError(f"{path.name}: unknown session chain version")
             return head, False, version, hlc_state
 
     # -- shape ------------------------------------------------------------
@@ -528,6 +547,93 @@ class SessionStore:
         self.append("session_end", {"subtype": message.subtype})
         return record
 
+    # -- cancellation tombstones ------------------------------------------
+    def record_cancellation(self, tombstone: Any) -> dict[str, Any] | None:
+        """Record one cancellation tombstone in this session's transcript.
+
+        The tombstone is a record, not prose: it is written beside the
+        conversation, so the compressed summary can drop every word of the
+        original "stop, don't publish" and the stop still survives.  This is
+        the whole survival mechanism -- there is nothing clever about it.
+
+        The record carries the tombstone's canonical form (so a reader can
+        reconstruct the exact state) plus its digest (so a handoff can carry
+        a pin instead of a blob).
+        """
+        from cancellation_tombstone import Tombstone, TombstoneError
+
+        if not isinstance(tombstone, Tombstone):
+            raise TombstoneError("only a Tombstone can be recorded as a cancellation")
+        return self.append(
+            "cancellation",
+            {
+                "tombstone": tombstone.to_dict(),
+                "digest": tombstone.digest(),
+                "kind": tombstone.kind,
+            },
+        )
+
+    def tombstones(self, session_id: str | None = None) -> tuple[Any, ...]:
+        """The live tombstones of this session, in declaration order.
+
+        A tombstone that was lifted is not live: the lift is a record too,
+        and it is ordered against the tombstone in the *store* rather than
+        by comparing timestamps -- a later timestamp is a clock claim, and
+        clocks lie.  So the live set is the set of tombstones whose
+        declaration is not followed by a valid named lift.
+
+        The result is a ``TombstoneSet``, so the caller can ask it
+        ``is_blocked(grant_id, action, subject)`` and get the same answer
+        the sealed ledger gets at commit.
+        """
+        from cancellation_tombstone import Tombstone, TombstoneSet
+
+        records, _dropped = self.read(session_id)
+        live = TombstoneSet()
+        for record in records:
+            if record.get("type") != "cancellation":
+                continue
+            payload = record.get("tombstone")
+            if not isinstance(payload, dict):
+                continue
+            try:
+                tombstone = Tombstone.from_dict(payload)
+            except Exception:
+                continue
+            live.add(tombstone)
+            lift = record.get("lift")
+            if isinstance(lift, dict):
+                from cancellation_tombstone import Lift
+
+                try:
+                    live.lift(Lift.from_dict(lift))
+                except Exception:
+                    # A lift that does not hold leaves the tombstone standing.
+                    pass
+        return live
+
+    def record_cancellation_lift(self, tombstone: Any, lift: Any) -> dict[str, Any] | None:
+        """Record a named lift of a tombstone.
+
+        The lift is written as its own record, carrying the tombstone it
+        lifts and the instruction that authorized it, so the sealed record
+        and the session record agree about what was lifted and why.
+        """
+        from cancellation_tombstone import Lift, Tombstone, TombstoneError, check_lift
+
+        if not isinstance(tombstone, Tombstone) or not isinstance(lift, Lift):
+            raise TombstoneError("a lift is recorded against a tombstone")
+        check_lift(tombstone, lift)
+        return self.append(
+            "cancellation",
+            {
+                "tombstone": tombstone.to_dict(),
+                "digest": tombstone.digest(),
+                "kind": tombstone.kind,
+                "lift": lift.to_dict(),
+            },
+        )
+
     # -- reading ----------------------------------------------------------
     def read(self, session_id: str | None = None, *, strict: bool = True) -> tuple[list[dict[str, Any]], int]:
         if session_id is not None:
@@ -538,7 +644,22 @@ class SessionStore:
         return load_jsonl(path, strict=strict)
 
     def transcript(self, session_id: str | None = None, *, require_integrity: bool = False) -> list[Any]:
-        records, _dropped = self.read(session_id)
+        """The provider transcript rebuilt from this session's records.
+
+        Every refusal here is a *resume* refusal - a redacted transcript, an
+        unsealed one, or one whose chain does not verify - so each raises
+        :class:`ResumeRefusedError`. That is a ``SessionIntegrityError`` (so a
+        caller that already catches that still catches this), but it has its own
+        name because a resumed run must be able to say "the store refused"
+        rather than "something went wrong reading a file".
+        """
+        try:
+            records, _dropped = self.read(session_id)
+        except SessionIntegrityError as error:
+            # The reader's refusals (a torn line, a transcript over a limit) are
+            # refusals to resume this history, so the caller that resumes sees
+            # the explicit name rather than a generic integrity error.
+            raise ResumeRefusedError(str(error)) from error
         redacted_mode = any(
             record.get("type") == "session_start"
             and isinstance(record.get("data"), dict)
@@ -546,12 +667,12 @@ class SessionStore:
             for record in records
         )
         if redacted_mode or any(record.get("content_redacted") is True for record in records):
-            raise SessionIntegrityError(
+            raise ResumeRefusedError(
                 f"{session_id or self.session_id}: transcript content was intentionally redacted and cannot be resumed"
             )
         has_chain = any(any(key in record for key in ("chain_hash", "prev_hash", "genesis")) for record in records)
         if require_integrity and records and not has_chain:
-            raise SessionIntegrityError(f"{session_id or self.session_id}: refusing to resume an unsealed transcript")
+            raise ResumeRefusedError(f"{session_id or self.session_id}: refusing to resume an unsealed transcript")
         if has_chain:
             from audit_chain import verify_lines
 
@@ -564,10 +685,51 @@ class SessionStore:
                 expect_session_id=session_id or self.session_id,
             )
             if not verification.ok:
-                raise SessionIntegrityError(
+                raise ResumeRefusedError(
                     f"{session_id or self.session_id}: session chain verification failed: {verification.reason}"
                 )
         return transcript_from_records(records)
+
+    def resume_transcript(
+        self,
+        session_id: str | None = None,
+        *,
+        require_integrity: bool = False,
+    ) -> tuple[list[Any], Any]:
+        """The transcript a resumed run starts from, plus the unwind outcome.
+
+        Reads the stored history and then runs the shutdown unwind pass: every
+        ``tool_use`` that never got a ``tool_result`` (the signature of a turn
+        that was killed mid-flight) gets a synthesised, explicitly interrupted
+        result, and the resume is classified ``interrupted_turn`` or ``clean``.
+
+        The transcript is the *prose*.  The live cancellation tombstones are
+        not in it and must not be: they are state, and they travel in the
+        session's records, so a resume (or a fork) inherits them without
+        anyone re-reading a summary.  Use :meth:`tombstones` for them.
+
+        A store that refuses the transcript raises :class:`ResumeRefusedError`
+        rather than returning something the run would continue from as if it
+        were sound.
+        """
+        from shutdown_unwind import unwind
+
+        transcript = self.transcript(session_id, require_integrity=require_integrity)
+        return unwind(transcript)
+
+    def unwound_calls(self, session_id: str | None = None) -> tuple[tuple[str, str], ...]:
+        """The calls the shutdown unwind pass says never ran.
+
+        The unwind pass is the runtime's own verdict on which calls were cut
+        short, so the durable layer reads it from here rather than
+        re-deriving it: a call that never ran has no committed effect, and a
+        resume must not replay it as a success.  Returns ``(tool_use_id,
+        tool_name)`` in the order the calls were asked.
+        """
+        from shutdown_unwind import pending_tool_uses
+
+        transcript = self.transcript(session_id)
+        return pending_tool_uses(transcript)
 
     def list_sessions(self) -> tuple[str, ...]:
         if self.directory is None:
@@ -772,6 +934,7 @@ def resolve_session_id(session_id: str | None, store: SessionStore | None) -> st
 __all__ = [
     "RECORD_TYPES",
     "SESSION_FILE_SUFFIX",
+    "ResumeRefusedError",
     "SessionIntegrityError",
     "SessionStore",
     "load_jsonl",

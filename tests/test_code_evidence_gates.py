@@ -199,6 +199,52 @@ class CodeEvidenceGateTests(unittest.TestCase):
         self.assertFalse(report["verified_success"])
         self.assertIn("delivery seal", " ".join(report["layers"]["verified_completion"]["reasons"]))
 
+    def test_35_the_produced_delivery_seal_is_the_v2_schema(self):
+        """The live CLI writes a v2 seal; the gate must recognise it."""
+        run = self.fresh()
+        seal = read_json(run / "delivery-seal.json")
+        self.assertEqual(seal["schema"], "northstar.delivery-seal.v2")
+        report = GATES.inspect(run)
+        self.assertTrue(report["verified_success"])
+
+    def test_36_a_v2_seal_with_a_tampered_rule_hash_is_rejected(self):
+        run = self.fresh()
+        seal = read_json(run / "delivery-seal.json")
+        seal["verifier_rule_hash"] = "0" * 64
+        write_json(run / "delivery-seal.json", seal)
+        reseal(run, "delivery_seal", "delivery-seal.json")
+        report = GATES.inspect(run)
+        self.assertFalse(report["verified_success"])
+        self.assertIn(
+            "verifier_rule_hash",
+            " ".join(report["layers"]["verified_completion"]["reasons"]),
+        )
+
+    def test_37_a_v2_seal_that_claims_unchanged_pins_while_a_pin_says_otherwise_is_rejected(self):
+        run = self.fresh()
+        seal = read_json(run / "delivery-seal.json")
+        pins = seal.get("check_input_pins")
+        if not isinstance(pins, list) or not pins:
+            self.skipTest("this fixture pins no check input")
+        pins[0]["unchanged"] = False
+        write_json(run / "delivery-seal.json", seal)
+        reseal(run, "delivery_seal", "delivery-seal.json")
+        report = GATES.inspect(run)
+        self.assertFalse(report["verified_success"])
+
+    def test_38_a_v2_seal_with_an_invalid_tree_hash_is_rejected(self):
+        run = self.fresh()
+        seal = read_json(run / "delivery-seal.json")
+        seal["start_tree_hash"] = "not-a-git-object"
+        write_json(run / "delivery-seal.json", seal)
+        reseal(run, "delivery_seal", "delivery-seal.json")
+        report = GATES.inspect(run)
+        self.assertFalse(report["verified_success"])
+        self.assertIn(
+            "start_tree_hash",
+            " ".join(report["layers"]["verified_completion"]["reasons"]),
+        )
+
     def test_08_summary_only_fabricated_success_is_rejected(self):
         run = self.fresh()
         phases = read_json(run / "phases.json")

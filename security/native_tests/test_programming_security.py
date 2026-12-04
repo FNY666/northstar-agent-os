@@ -25,11 +25,39 @@ sys.modules[_SPEC.name] = bridge
 _SPEC.loader.exec_module(bridge)
 
 
+def _delivery_seal_v2(start: str, patch_sha: str, **overrides: object) -> dict:
+    """A v2 delivery seal: the patch digests plus the v2-only guarantees."""
+    rule = "the declared check_inputs manifest is the verifier set"
+    seal: dict = {
+        "schema": "northstar.delivery-seal.v2",
+        "start_commit": start,
+        "start_tree_hash": "b" * 40,
+        "precheck_patch_sha256": patch_sha,
+        "patch_sha256": patch_sha,
+        "unchanged_during_verification": True,
+        "patch_audit_ok": True,
+        "check_inputs_pinned": True,
+        "check_input_pins": [
+            {"path": "checks/run_check.py", "baseline_blob_sha": "c" * 40, "unchanged": True},
+        ],
+        "check_inputs_unchanged": True,
+        "check_exclusions": [{"path": "checks/run_check.py", "reason": "contradiction"}],
+        "verifier_set": ["checks/run_check.py"],
+        "verifier_rule": rule,
+        "verifier_rule_version": "v1",
+        "verifier_rule_hash": hashlib.sha256(rule.encode("utf-8")).hexdigest(),
+        "dissents_pinned": [],
+        "ok": True,
+    }
+    seal.update(overrides)
+    return seal
+
+
 def _json_bytes(value: dict) -> bytes:
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 
-def _receipt_artifacts(patch: bytes, *, host_exit: int = 0, host_claims_success: bool | None = None) -> dict[str, bytes]:
+def _receipt_artifacts(patch: bytes, *, host_exit: int = 0, host_claims_success: bool | None = None, seal_schema: str = "v1", seal_overrides: dict | None = None) -> dict[str, bytes]:
     start = "a" * 40
     patch_sha = sha(patch)
     checks = ["python -m unittest"]
@@ -119,6 +147,12 @@ def _receipt_artifacts(patch: bytes, *, host_exit: int = 0, host_claims_success:
         "patch_audit_ok": True,
         "ok": True,
     }
+    if seal_schema == "v2":
+        seal = _delivery_seal_v2(start, patch_sha)
+        if seal_overrides:
+            seal.update(seal_overrides)
+    elif seal_schema != "v1":
+        raise ValueError(f"unknown seal schema {seal_schema!r}")
     return {
         "task": _json_bytes(task),
         "repository_snapshot": _json_bytes(snapshot),
@@ -131,9 +165,9 @@ def _receipt_artifacts(patch: bytes, *, host_exit: int = 0, host_claims_success:
     }
 
 
-def make_code_evidence(root: Path, *, patch: bytes = b"patch", status: str = "success", host_exit: int = 0, host_claims_success: bool | None = None) -> Path:
+def make_code_evidence(root: Path, *, patch: bytes = b"patch", status: str = "success", host_exit: int = 0, host_claims_success: bool | None = None, seal_schema: str = "v1", seal_overrides: dict | None = None) -> Path:
     root.mkdir()
-    artifacts = _receipt_artifacts(patch, host_exit=host_exit, host_claims_success=host_claims_success)
+    artifacts = _receipt_artifacts(patch, host_exit=host_exit, host_claims_success=host_claims_success, seal_schema=seal_schema, seal_overrides=seal_overrides)
     names = {
         "task": "task.json",
         "repository_snapshot": "repository-snapshot.json",
@@ -198,6 +232,40 @@ class ProgrammingSecurityBridgeTests(unittest.TestCase):
         self.assertTrue(report["bindings"]["start_commit"])
         self.assertTrue(report["bindings"]["patch_sha256"])
         self.assertFalse(report["bindings"]["candidate_manifest_rebuilt"])
+
+    def test_a_v2_delivery_seal_is_accepted(self) -> None:
+        """The v2 seal carries the same guarantees plus pins, so it verifies."""
+        code = make_code_evidence(self.root / "code-v2", seal_schema="v2")
+        report = self.report(code)
+        self.assertTrue(report["verified_success"], report)
+        self.assertEqual(report["classification"], "verified_programming_security_bridge")
+
+    def test_a_v2_seal_whose_pin_is_not_unchanged_is_rejected(self) -> None:
+        code = make_code_evidence(
+            self.root / "code-v2-tampered",
+            seal_schema="v2",
+            seal_overrides={"check_input_pins": [{"path": "checks/run_check.py", "baseline_blob_sha": "c" * 40, "unchanged": False}]},
+        )
+        report = self.report(code)
+        self.assertFalse(report["verified_success"])
+
+    def test_a_v2_seal_whose_rule_hash_does_not_match_its_rule_is_rejected(self) -> None:
+        code = make_code_evidence(
+            self.root / "code-v2-rule",
+            seal_schema="v2",
+            seal_overrides={"verifier_rule_hash": "d" * 64},
+        )
+        report = self.report(code)
+        self.assertFalse(report["verified_success"])
+
+    def test_a_v2_seal_missing_a_field_is_rejected(self) -> None:
+        code = make_code_evidence(
+            self.root / "code-v2-missing",
+            seal_schema="v2",
+            seal_overrides={"dissents_pinned": None},
+        )
+        report = self.report(code)
+        self.assertFalse(report["verified_success"])
 
     def test_success_unverified_with_exit_zero_is_not_verified(self) -> None:
         code = make_code_evidence(self.root / "code-evidence", status="success_unverified")

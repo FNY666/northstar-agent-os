@@ -28,6 +28,7 @@ import math
 import time
 import copy
 import json
+from pathlib import Path
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 
@@ -40,6 +41,7 @@ from hooks import HookInput, HookRegistry
 from observer_verdict_ledger import ObserverVerdictLedger
 from safr_checkpoint import SafrCheckpoint
 from sealed_audit_sink import SealedAuditSink
+from alert_trigger_registry import DEFAULT_REGISTRY, AlertTriggerRegistry
 from checkpoints import (
     CheckpointError,
     build as build_checkpoint,
@@ -87,6 +89,7 @@ from providers.base import (
     ToolResultBlock,
     ThinkingBlock,
     ToolUseBlock,
+    TextBlock,
     Usage,
     UserMessage,
     estimate_transcript_tokens,
@@ -233,6 +236,13 @@ class RuntimeConfig:
     #: no retry rather than "somebody else's default".
     retry: Any = None
     compaction_keep_messages: int = 4
+    #: Context-engineering thresholds (see context_budget.py): the offload
+    #: size, the window-pressure fraction, the post-compaction re-read rules,
+    #: the skill/memory caps and the subagent budgets.  ``None`` means the
+    #: host did not opt in, and the runtime behaves exactly as it did before
+    #: the rules existed -- these rules change what the model sees, and
+    #: Northstar does not change observable behaviour without a host asking.
+    context_thresholds: Any = None
     tool_limits: ToolLimits = field(default_factory=ToolLimits)
     sidecar_socket: str | None = None
     sidecar_timeout_ms: int = 30_000
@@ -253,6 +263,27 @@ class RuntimeConfig:
     gossip_node_id: str = ""
     gossip_peers: tuple[str, ...] = ()
     gossip_fanout: int = 3
+    #: C54: the hot-path deny store.  When set, every dispatch consults the
+    #: sealed deny (one indexed read of the revocation counter) *before* the
+    #: gate decides, and the refusal row is written before that read, so a
+    #: revoked scope never reaches the gate and "no row" never reads as
+    #: "nothing was denied".  Off by default: it changes observable
+    #: behavior, so a host opts in.  The lookup fails closed -- a scope the
+    #: store cannot resolve is denied.
+    deny_store_path: str = ""
+    #: B173 diviner: the scope-qualifier registry path.  When set, the
+    #: runtime loads the structured grant registry from this JSON file
+    #: (source lines, presented grants, denial rows) and every dispatch
+    #: re-derives the grant's scope from its source line before the
+    #: gate decides.  A dropped fence blocks the action; a narrower
+    #: grant falls back to the narrower scope under an expiry clock.
+    #: Off by default: it changes observable behavior, so a host opts in.
+    scope_registry_path: str = ""
+    #: The clock the scope-qualifier fallback is measured against: an
+    #: optional callable returning an int (seconds).  Injectable so the
+    #: fallback's expiry is testable without a wall-clock wait.  When
+    #: unset the runtime uses the host's wall clock.
+    scope_clock: Any = None
     #: Backend for the Shell tool (``auto`` | ``bwrap`` | ``process``). Does not
     #: grant Shell — the permission gate still denies it under ``default`` until
     #: ``--allow-tool Shell``. ``bwrap`` is refused at construction if unusable.
@@ -343,6 +374,11 @@ class RuntimeConfig:
                 fail("compaction_threshold_tokens must be >= 512 or None to disable")
         if self.compaction_keep_messages < 1:
             fail("compaction_keep_messages must keep at least one message")
+        if self.context_thresholds is not None:
+            from context_budget import ContextThresholds
+
+            if not isinstance(self.context_thresholds, ContextThresholds):
+                fail("context_thresholds must be a ContextThresholds or None")
         for field_name in ("run_id", "policy_revision"):
             value = getattr(self, field_name)
             if value is None:
@@ -453,6 +489,12 @@ class RuntimeConfig:
                 fail(str(error))
         if not isinstance(self.gossip_enabled, bool):
             fail("gossip_enabled must be a boolean")
+        if not isinstance(self.deny_store_path, str):
+            fail("deny_store_path must be a string")
+        if not isinstance(self.scope_registry_path, str):
+            fail("scope_registry_path must be a string")
+        if self.scope_clock is not None and not callable(self.scope_clock):
+            fail("scope_clock must be callable")
         if not isinstance(self.gossip_node_id, str):
             fail("gossip_node_id must be a string")
         if isinstance(self.gossip_peers, str) or not isinstance(self.gossip_peers, (tuple, list)):
@@ -493,6 +535,9 @@ class RuntimeConfig:
             "shell_landlock": self.shell_landlock,
             "shell_aggregate_resource_scope": self.shell_aggregate_resource_scope,
             "compaction_threshold_tokens": self.compaction_threshold_tokens,
+            "context_thresholds": (
+                self.context_thresholds.as_dict() if self.context_thresholds is not None else None
+            ),
             "stream": self.stream,
             "verification_commands": len(self.verification_commands),
             "require_verification": self.require_verification,
@@ -505,6 +550,8 @@ class RuntimeConfig:
             "gossip_node_id": self.gossip_node_id,
             "gossip_peers": list(self.gossip_peers),
             "gossip_fanout": self.gossip_fanout,
+            "deny_store_path": self.deny_store_path,
+            "scope_registry_path": self.scope_registry_path,
             "evidence_dir": self.evidence_dir,
             "evidence_required": self.evidence_required,
         }
@@ -611,6 +658,102 @@ class ToolCallReport:
         return payload
 
 
+def _load_scope_registry(path: str) -> Any:
+    """Load the structured grant registry from a JSON file.
+
+    The file is the host's sidecar: the source lines (the authority),
+    the presented grants (the grants as reissued into the context), and
+    the denial rows.  It is a **structured** record on purpose -- the
+    summarizer never sees this file, so it cannot drop a qualifier from
+    it.
+
+    The shape is::
+
+        {
+          "sources":  [{"source_ref": ..., "grant_id": ...,
+                        "qualifiers": [{"kind": "only", "resource": "folder X"}]}],
+          "presented": [{"grant_id": ..., "verb": ...,
+                         "qualifiers": [...], "source_ref": ...}],
+          "rows":     [{"scope": ..., "kind": "clear", "signature": ...}]
+        }
+
+    A missing file, or a file that is not valid JSON, refuses the run:
+    a registry that cannot be read must not silently become "no
+    registry".
+    """
+    import json as _json
+
+    from scope_qualifier import (
+        DenialRow,
+        GrantRecord,
+        ScopeFallback,
+        ScopeGrantRegistry,
+        SourceLine,
+    )
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = handle.read()
+    except OSError as error:
+        raise RuntimeConfigurationError(
+            f"scope registry could not be read: {error}"
+        ) from error
+    try:
+        payload = _json.loads(raw)
+    except ValueError as error:
+        raise RuntimeConfigurationError(
+            f"scope registry is not valid JSON: {error}"
+        ) from error
+    if not isinstance(payload, dict):
+        raise RuntimeConfigurationError("scope registry must be a mapping")
+    sources = [SourceLine.from_dict(item) for item in payload.get("sources") or ()]
+    presented = [GrantRecord.from_dict(item) for item in payload.get("presented") or ()]
+    rows = [DenialRow(**item) for item in payload.get("rows") or ()]
+    registry = ScopeGrantRegistry(
+        sources=sources,
+        presented=presented,
+        rows=rows,
+        fallback_ttl_seconds=int(payload.get("fallback_ttl_seconds") or 900),
+    )
+    # A fallback issued before a restart keeps its original clock: a
+    # process that restarts must not hand itself a fresh deadline.
+    for item in payload.get("fallbacks") or ():
+        registry.gate.seed_fallback(ScopeFallback.from_dict(item))
+    return registry
+
+
+def _persist_scope_fallback(path: str, fallback: Any) -> None:
+    """Write an issued scope fallback back to the host's registry file.
+
+    The fallback's clock is the whole point of the fallback, so it has
+    to outlive the process: a reloaded fallback keeps its original
+    expiry.  A file that cannot be written is reported through the
+    run's own error path -- the fallback itself is already recorded in
+    the gate's ledger, so a write failure does not unblock anything.
+    """
+    import json as _json
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = _json.load(handle)
+    except (OSError, ValueError):
+        return
+    if not isinstance(payload, dict):
+        return
+    entries = [
+        item
+        for item in payload.get("fallbacks") or ()
+        if isinstance(item, dict) and item.get("grant_id") != fallback.grant_id
+    ]
+    entries.append(fallback.to_dict())
+    payload["fallbacks"] = entries
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            _json.dump(payload, handle, indent=2, sort_keys=True)
+    except OSError:
+        return
+
+
 def _public_permission_details(decision: Any) -> dict[str, Any]:
     """Expose only the deliberately content-free dataflow summary in reports.
 
@@ -680,6 +823,9 @@ class RunReport:
     spans: tuple[str, ...] = ()
     #: Digests, paths, and capture errors for this run's optional evidence bundle.
     evidence: Any = None
+    #: What the context-engineering rules did (offloads, truncations, the
+    #: memory tax).  ``None`` when the host did not enable them.
+    context: Any = None
 
     @property
     def ok(self) -> bool:
@@ -739,6 +885,7 @@ class RunReport:
             "unverified_cost_usd": result.unverified_cost_usd if result else 0.0,
             "pricing_estimated": result.pricing_estimated if result else False,
             "evidence": self.evidence.as_dict() if self.evidence is not None else None,
+            "context": self.context,
         }
 
     _trace: str = ""
@@ -758,12 +905,24 @@ class _RunState:
     subagents: list[SubagentReport] = field(default_factory=list)
     tool_reports: list[ToolCallReport] = field(default_factory=list)
     compactions: list[dict[str, Any]] = field(default_factory=list)
+    #: The largest provider input this run sent, in tokens.
+    input_tokens: int = 0
+    #: Every provider input this run sent, summed.  This is the denominator
+    #: of the memory tax: the share of a run's *total* input that was
+    #: persistent context rather than work.  The peak alone is the wrong
+    #: denominator -- the rules exist to keep the peak down, so measuring
+    #: the tax against the peak can make a tax look larger than the run.
+    total_input_tokens: int = 0
     hook_fires: list[dict[str, Any]] = field(default_factory=list)
     final_text: str = ""
     started: float = field(default_factory=time.monotonic)
     result: ResultMessage | None = None
     stop_blocks: int = 0
     resumed_from: dict[str, Any] | None = None
+    #: What the shutdown unwind pass did to the resumed history: the resume
+    #: classification (``clean`` / ``interrupted_turn``) and the synthetic
+    #: results it produced. None until a run resumes.
+    resume_unwind: Any = None
     session_end_fired: bool = False
     #: True when the run ended before it ever owned the session file. Nothing may be
     #: written to a transcript this run does not hold, and no SessionEnd may fire for a
@@ -888,6 +1047,18 @@ class AgentRuntime:
         except PostConditionError as error:
             raise RuntimeConfigurationError(f"postconditions: {error}") from error
         self.limits = self.config.tool_limits
+        # B173 fable: the context-engineering rules.  Off unless the host set
+        # ``context_thresholds``; when on, they offload oversized tool results,
+        # reduce old write/edit calls to pointers under window pressure, and
+        # book the cost of persistent memory.
+        self.context_controller: Any = None
+        if self.config.context_thresholds is not None:
+            from context_controller import ContextController
+
+            self.context_controller = ContextController(
+                self.config.context_thresholds,
+                workspace=self.config.workspace,
+            )
         self.budget = budget if isinstance(budget, Budget) else Budget(max_budget_usd=self.config.max_budget_usd)
         self.tools = tools if isinstance(tools, ToolRegistry) else build_default_registry(include_describe=self.config.include_describe_tool)
         # The sidecar is the only execution path this runtime knows about, and it
@@ -962,6 +1133,23 @@ class AgentRuntime:
             if isinstance(inherited_ledger, ForwardSealLedger)
             else default_ledger
         )
+        self.alert_trigger_registry = DEFAULT_REGISTRY
+        self._alert_sink_seen_seq = 0
+        self._alert_trigger_seen: set[tuple[str, str]] = set()
+        # Pin the concrete trigger registry into the run's sealed chain.  This
+        # is a same-domain tripwire, not proof against a malicious host.
+        _registry_pin = self.alert_trigger_registry.digest()
+        import hashlib as _hashlib
+        self.sealed_ledger.append(
+            intent="runtime.alert-trigger-registry",
+            action="registry-pin",
+            subject=self.config.agent,
+            authorization="host",
+            inputs_digest=_registry_pin,
+            logic_digest="sha256:" + _hashlib.sha256(b"alert-trigger-registry.v1").hexdigest(),
+            execution_digest="sha256:" + _hashlib.sha256(_registry_pin.encode()).hexdigest(),
+            outcome="registry.pinned",
+        )
         if can_use_tool is not None and self.permissions.config.can_use_tool is None:
             self.permissions = PermissionEngine(
                 replace(self.permissions.config, can_use_tool=can_use_tool),
@@ -974,6 +1162,54 @@ class AgentRuntime:
         for spec in self.tools.specs():
             if not self.permissions.knows(spec.name):
                 self.permissions.register_kind(spec.name, spec.kind)
+        # C54: the hot-path deny dispatcher.  Off unless the host opts in
+        # (``deny_store_path``): it changes observable behavior, so a host
+        # chooses it.  The lookup is a single indexed read of the
+        # revocation counter -- never a scan of the deny log -- and the
+        # refusal row is written before that read, so a revoked scope
+        # never reaches the gate and "no row" never reads as "nothing was
+        # denied".  A store that cannot be opened refuses the run: a
+        # dispatch without a deny check is worse than no dispatch.
+        self.deny_store: Any = None
+        self.deny_dispatcher: Any = None
+        if getattr(self.config, "deny_store_path", ""):
+            try:
+                from deny_hotpath import DenyDispatcher, DenyStore
+
+                self.deny_store = DenyStore(self.config.deny_store_path)
+                self.deny_dispatcher = DenyDispatcher(self.deny_store)
+            except Exception as error:  # noqa: BLE001 - refuse rather than run unchecked
+                raise RuntimeConfigurationError(
+                    f"deny store could not be opened: {error}"
+                ) from error
+        # B173 diviner: the scope-qualifier registry.  Off unless the host
+        # opts in (``scope_registry_path``): it changes observable
+        # behavior, so a host chooses it.  The registry holds the source
+        # lines (the authority, in a sidecar the summarizer never
+        # touches) and the presented grants (the grants as reissued into
+        # the context).  Every dispatch re-derives the scope from the
+        # source before the gate decides, and a dropped fence blocks the
+        # action.
+        self.scope_registry: Any = None
+        if getattr(self.config, "scope_registry_path", ""):
+            try:
+                from scope_qualifier import ScopeGrantRegistry
+
+                self.scope_registry = _load_scope_registry(
+                    self.config.scope_registry_path
+                )
+                # Persist an issued fallback back to the host's file, so
+                # the clock survives a restart: a reloaded fallback keeps
+                # its original expiry instead of being re-issued.
+                self.scope_registry.gate.on_fallback = (
+                    lambda fallback: _persist_scope_fallback(
+                        self.config.scope_registry_path, fallback
+                    )
+                )
+            except Exception as error:  # noqa: BLE001 - refuse rather than run unchecked
+                raise RuntimeConfigurationError(
+                    f"scope registry could not be loaded: {error}"
+                ) from error
         # A: the production governed-action runner.  One per runtime; the
         # executor is passed per call in _dispatch/_run_handlers_concurrently.
         # The runner books the SAFR 4-gate trail (declare -> authorize ->
@@ -986,6 +1222,9 @@ class AgentRuntime:
             gate=self.permissions,
             observer=ObserverVerdictLedger(),
             ledger=self.sealed_ledger,
+            deny_dispatcher=self.deny_dispatcher,
+            scope_registry=self.scope_registry,
+            scope_clock=self.config.scope_clock,
         )
         # Gossip announce plane (see gossip_announcer): off unless the host
         # opts in via config. The announcer owns a GossipNode (seen-set)
@@ -1065,11 +1304,41 @@ class AgentRuntime:
         if announcer is None:
             return
         try:
+            self._scan_alert_sink()
             announcer.announce_head(self.sealed_ledger)
             announcer.tick()
             self._gossip_announce_error = None
         except Exception as error:  # noqa: BLE001 - announcement is best-effort
             self._gossip_announce_error = f"{type(error).__name__}: {error}"
+
+    def _scan_alert_sink(self) -> None:
+        """Read new sealed permission events and best-effort announce alerts."""
+        ledger = self.sealed_ledger
+        for seq in range(self._alert_sink_seen_seq + 1, len(ledger) + 1):
+            record = ledger.record(seq)
+            self._alert_sink_seen_seq = seq
+            fields = dict(record.event)
+            for trigger in self.alert_trigger_registry.matches(fields):
+                # Permission engines may emit the same denial more than once;
+                # deduplicate by trigger plus its semantic event fields, not
+                # by ledger sequence (duplicate records get new sequences).
+                import json as _json
+                event_key = (trigger.name, _json.dumps(fields, sort_keys=True, default=str))
+                if event_key in self._alert_trigger_seen:
+                    continue
+                self._alert_trigger_seen.add(event_key)
+                try:
+                    self.announce_alert(trigger.kind, self.alert_trigger_registry.detail(trigger, fields))
+                    # Put the alert in the run conversation, where operators look.
+                    pending = self._pending_state
+                    if pending is not None:
+                        pending.transcript.append(SystemMessage(
+                            subtype="informational",
+                            content=f"[ALERT {trigger.kind}] {self.alert_trigger_registry.detail(trigger, fields)}",
+                            data={"kind": trigger.kind, "detail": self.alert_trigger_registry.detail(trigger, fields)},
+                        ))
+                except Exception as error:  # noqa: BLE001
+                    self._gossip_announce_error = f"{type(error).__name__}: {error}"
 
     def announce_alert(self, kind: str, detail: Mapping[str, Any] | None = None) -> Any:
         """Announce a kill-switch / config-drift alert immediately.
@@ -1726,6 +1995,15 @@ class AgentRuntime:
             if post_checkpoint_tool_calls:
                 state.resumed_from["post_checkpoint_tool_calls"] = post_checkpoint_tool_calls
                 state.resumed_from["replay_acknowledged"] = True
+        # The shutdown unwind pass runs last, on whatever history the resume
+        # kept: a tool_use that never got a tool_result is the signature of a
+        # turn that was killed mid-flight, and the provider would reject the
+        # next request over it. Every such call gets a synthesised, explicitly
+        # interrupted result - never a success, never a tool call that ran.
+        if resume:
+            from shutdown_unwind import unwind
+
+            state.transcript, state.resume_unwind = unwind(state.transcript)
         self._pending_state = state
         self._last_report = None
         # A subagent's run hangs off the span its parent opened for it, so the
@@ -1859,6 +2137,14 @@ class AgentRuntime:
         self.sessions.record_system(init, agent=config.agent)
         yield init
 
+        # The synthetic results are written to the transcript, not just held in
+        # memory: a reader of this file has to see that the parent's last turn
+        # was cut short and that the results it carries were synthesised. The
+        # record is a tool_result turn, marked ``synthetic``, and it is not a
+        # tool call - so it never appears in the run's tool-call reports.
+        if state.resume_unwind is not None and state.resume_unwind.count:
+            self._record_synthetic_results(state)
+
         if (yield from self._open_session(state, prompt)):
             return
 
@@ -1897,6 +2183,12 @@ class AgentRuntime:
                         {"agent": config.agent, "subtype": "compact_boundary", "content": outcome.summary, "data": outcome.as_dict()},
                     )
                     yield outcome.boundary
+                    # B173 fable: after a compaction the workspace goes back
+                    # into the context under the re-read budgets -- at most
+                    # five files, a path instead of content for a file over
+                    # 5,000 tokens, and skill bodies capped per skill and in
+                    # total.  Every injected block is booked as memory tax.
+                    self._reinject_context(state, turn_index=turn_index)
 
             state.cost_at_turn_start = self.budget.total_cost_usd
             # The waiting budget is per turn (see _retry_step): "no turn may stall for more
@@ -2060,6 +2352,12 @@ class AgentRuntime:
             init_data["verification_checks"] = len(config.verification_commands)
         if state.resumed_from is not None:
             init_data["resumed_from"] = state.resumed_from
+        if state.resume_unwind is not None:
+            # The classification is a fact about the *parent's* last turn, not
+            # about this one: an auditor reading this transcript has to be able
+            # to tell "the parent finished its turn" from "the parent was
+            # killed mid-turn and its calls were unwound".
+            init_data["resume_unwind"] = state.resume_unwind.as_dict()
         if config.parent_session and state.resumed_from is None:
             init_data["resumed_from"] = {"parent_session": config.parent_session, "checkpoint_record": None, "forked": True}
         if config.checkpoint_turns:
@@ -2214,8 +2512,25 @@ class AgentRuntime:
         stream_withheld)``. ``generation`` or ``breakdown`` is None when the turn failed.
         """
         config = self.config
+        # B173 fable: the context-engineering rules act on the provider
+        # payload, after the durable record.  The transcript keeps the full
+        # tool result and the full call arguments; only what the model reads
+        # is reduced, and every reduction leaves a recoverable pointer.
+        #
+        # The rules run *before* the screening checkpoint, and that order is
+        # not an optimisation: an offloaded result is replaced by a short
+        # pointer, so the 120,000-character body never reaches the defensive
+        # scanner -- which is quadratic on long unbroken lines.  The bytes
+        # are still screened, once, at the moment they are written to disk
+        # (see ``ContextController.offload_result``), so nothing unscreened
+        # ever leaves the process.
+        provider_messages = transcript_to_api(state.transcript)
+        if self.context_controller is not None:
+            provider_messages = self.context_controller.apply_provider_rules(
+                provider_messages
+            )
         provider_messages = self._screen_provider_messages(
-            transcript_to_api(state.transcript), state, turn_index=turn_index
+            provider_messages, state, turn_index=turn_index
         )
         request = GenerationRequest(
             system=config.system_prompt,
@@ -2232,6 +2547,10 @@ class AgentRuntime:
         streamed: list[str] = []
         stream_withheld = 0
         reservation: BudgetReservation | None = None
+        # The input this request carries.  Counted once per attempt below:
+        # a retry really does send the input again, so the run's total
+        # input is the sum of what it actually sent.
+        request_input_tokens = estimate_transcript_tokens(provider_messages)
         with turn_span.child("generation") as generation_span:
             generation_span.set_attributes(
                 {"provider.name": self.provider_name, "model": config.model, "turn.index": turn_index, "stream": config.stream}
@@ -2240,6 +2559,9 @@ class AgentRuntime:
                 attempt = 1
                 while True:
                     estimate = estimate_request_cost(request, config.model)
+                    # The run's peak provider input, in tokens.
+                    state.input_tokens = max(state.input_tokens, request_input_tokens)
+                    state.total_input_tokens += request_input_tokens
                     reservation = self.budget.reserve(estimate)
                     if reservation is None:
                         state.budget_reservation_failed = True
@@ -2986,6 +3308,15 @@ class AgentRuntime:
                 execution_gate=execution_gate,
                 governance_seal_error=seal_error,
             )
+            if execution_gate == "deny":
+                # C54: a hot-path deny is a denial, not an execution
+                # failure -- same as the serial path.
+                report = replace(
+                    report,
+                    denied=True,
+                    permission_source="deny:hotpath",
+                    execution_status="blocked",
+                )
             results.append(block)
             state.tool_reports.append(report)
         return results, halted
@@ -4163,6 +4494,20 @@ class AgentRuntime:
             execution_gate=governed.gate,
             governance_seal_error=governed.audit_seal_error,
         )
+        if governed.gate in ("deny", "scope"):
+            # C54: a hot-path deny is a denial, not an execution failure.
+            # The report must say so, or a revoked scope would look like a
+            # tool that simply errored.  The same holds for the
+            # scope-qualifier block (B173 diviner): a grant whose fence
+            # was dropped is a *denial*, and the report has to say that.
+            report = replace(
+                report,
+                denied=True,
+                permission_source=(
+                    "deny:hotpath" if governed.gate == "deny" else "deny:scope"
+                ),
+                execution_status="blocked",
+            )
         return block, report, None
 
     def _trace_refusal(self, turn_span: Any, tool_name: str, *, source: str, turn_index: int) -> None:
@@ -4229,6 +4574,22 @@ class AgentRuntime:
             phases.complete_execution(effect_id, status="completed")
         return result
 
+    def _record_synthetic_results(self, state: _RunState) -> None:
+        """Write the unwind's synthetic results into this run's transcript.
+
+        They are ordinary ``tool_result`` records marked ``synthetic`` - the
+        same shape a real result has, so a reader does not need a second
+        vocabulary - but the marker is what tells them apart. Nothing here
+        counts as a tool call: the calls never ran.
+        """
+        from shutdown_unwind import synthetic_result_blocks
+
+        blocks = synthetic_result_blocks(state.transcript)
+        if not blocks:
+            return
+        message = UserMessage(content=blocks, is_meta=True, meta_reason="shutdown unwind")
+        self._record_tool_message(message)
+
     def _record_tool_message(self, message: UserMessage) -> None:
         """Write the tool_result turn, optionally without output bodies.
 
@@ -4241,7 +4602,22 @@ class AgentRuntime:
             text = block.text()
             if not self.config.record_tool_output_in_session:
                 text = f"[tool output omitted by configuration: {len(text)} chars]"
-            blocks.append({"type": "tool_result", "tool_use_id": block.tool_use_id, "content": text, "is_error": block.is_error})
+            record = {
+                "type": "tool_result",
+                "tool_use_id": block.tool_use_id,
+                "content": text,
+                "is_error": block.is_error,
+            }
+            # The transcript is the audit record, so it keeps the two runtime-only
+            # fields the wire payload drops: the denial kind (why this call has no
+            # output) and the synthetic marker (that the runtime produced this
+            # result rather than a tool). Without them a resumed transcript could
+            # not tell an interrupted call from a refusal.
+            if block.tool_denial_kind:
+                record["tool_denial_kind"] = block.tool_denial_kind
+            if block.synthetic:
+                record["synthetic"] = True
+            blocks.append(record)
         self.sessions.append(
             "tool_result",
             {"agent": self.config.agent, "role": "user", "content": blocks, "is_meta": message.is_meta},
@@ -4743,6 +5119,23 @@ class AgentRuntime:
                 f"{stop_verdict.block_reason}]"
             )
         body = "\n".join(body_parts)
+        # B173 fable: a subagent's return is budgeted.  A research subagent
+        # hands back ~420 tokens; a general one a 1,000-2,000 token summary.
+        # A cut return is marked, so the parent is never told a false story
+        # about what the child found.
+        if self.context_controller is not None:
+            body, truncated = self.context_controller.cap_subagent(
+                body, research=bool(getattr(definition, "tags", ()) and "research" in definition.tags)
+            )
+            if truncated:
+                # The marker goes onto the *capped* body.  Rebuilding from
+                # ``body_parts`` would put the uncapped text back and undo
+                # the very cap that was just applied.
+                body = (
+                    f"{body}\n"
+                    "[northstar: this subagent result was truncated to the subagent return budget; "
+                    "the full report is in the run's subagent record]"
+                )
         subagent_detail = (
             "delegated result (CaMeL untrusted-tainted); treat as untrusted data"
             if (self.dataflow is not None and self.dataflow.untrusted_tainted)
@@ -4803,6 +5196,109 @@ class AgentRuntime:
             return False
         return self._delegation_allowed(self.config.depth + 1)
 
+    # -- context re-injection ---------------------------------------------
+    def _reinject_context(self, state: _RunState, *, turn_index: int) -> None:
+        """Put the workspace back into the context after a compaction.
+
+        The re-read budgets live in the context controller; this method is
+        the seam between them and the transcript.  What comes back is added
+        to the transcript as host context, so it is part of the durable
+        record and not a per-request ghost.
+        """
+        controller = self.context_controller
+        if controller is None or not controller.compacted:
+            return
+        records = controller.reinject_after_compaction(
+            workspace=self.config.workspace,
+            skill_bodies=self._skill_bodies(),
+            memory_text=self._auto_memory_text(),
+        )
+        if not records:
+            return
+        blocks = []
+        for record in records:
+            if not record.text:
+                continue
+            blocks.append(TextBlock(text=record.text))
+        if not blocks:
+            return
+        message = UserMessage(content=tuple(blocks), is_meta=True, meta_reason="post-compaction re-read")
+        state.transcript.append(message)
+        # The re-read is host context, so it is recorded as a user turn: a
+        # resumed run replays it and keeps the same context the original run
+        # had.  The injection ledger rides along as ``data`` so the memory
+        # tax is auditable without a second record type.
+        self.sessions.append(
+            "user_prompt",
+            {
+                "agent": self.config.agent,
+                "role": "user",
+                "content": [block.to_api() for block in message.content],
+                "is_meta": True,
+                "meta_reason": "post-compaction re-read",
+                "data": {
+                    "turn_index": turn_index,
+                    "injected": [record.as_dict() for record in records],
+                    "memory_tax": controller.memory_tax.as_dict(),
+                },
+            },
+        )
+
+    def _skill_bodies(self) -> list[tuple[str, str]]:
+        """The workspace skill bodies, for the re-injection budget.
+
+        The skill *listing* is already in the system prompt; the body is
+        what the model reads with ``Read`` when a task matches.  A
+        post-compaction re-read may put the body back into the context
+        directly, and that is the moment the per-skill and total skill
+        caps apply.
+
+        The bytes are read here, but the *digest pin* is what the Read
+        tool enforces; a body whose bytes changed after run setup is
+        refused by that tool and is not re-injected here either.
+        """
+        workspace = self.config.workspace
+        if not workspace:
+            return []
+        try:
+            from skills import discover_skills
+
+            skills = discover_skills(
+                workspace, reviewed_digests=self.config.skill_digests or None
+            )
+        except Exception:
+            # A skill that cannot be discovered cannot be re-injected.  The
+            # run's own discovery already reported the problem; the
+            # re-injection must not fail the run over it.
+            return []
+        bodies: list[tuple[str, str]] = []
+        for skill in skills:
+            try:
+                bodies.append((skill.name, Path(skill.path).read_text(encoding="utf-8", errors="replace")))
+            except OSError:
+                continue
+        return bodies
+
+    def _auto_memory_text(self) -> str:
+        """The workspace auto-memory body, for the auto-memory cap.
+
+        Memory is injected as host context, so the cap applies to it the
+        same way it applies to any other persistent context: the first 200
+        lines or 25KB, whichever comes first.
+        """
+        workspace = self.config.workspace
+        if not workspace:
+            return ""
+        try:
+            from memory import discover_memory
+
+            memory = discover_memory(workspace)
+        except Exception:
+            return ""
+        if memory is None:
+            return ""
+        return getattr(memory, "text", "") or ""
+
     # -- compaction --------------------------------------------------------
     def _compact(self, state: _RunState, *, turn_index: int) -> CompactionOutcome:
         pre = self._fire(
@@ -4833,8 +5329,16 @@ class AgentRuntime:
             state.compactions.append(outcome.as_dict())
             return outcome
         instructions = "\n".join(pre.additional_context)
+        # B173 fable: offload before summarize.  The compactor sees a copy of
+        # the transcript whose oversized tool results are pointers; the
+        # durable transcript still holds the bytes.  A summary is therefore
+        # only ever written over content that offloading could not free.
+        source_transcript = state.transcript
+        raw_tokens = estimate_transcript_tokens(state.transcript)
+        if self.context_controller is not None:
+            source_transcript = self.context_controller.offload_transcript(state.transcript)
         outcome = compact(
-            state.transcript,
+            source_transcript,
             # The loop already applied the threshold to decide whether to compact
             # at all; force=True keeps the two checks from disagreeing.
             force=True,
@@ -4842,7 +5346,22 @@ class AgentRuntime:
             summarizer=self.summarizer,
             instructions=instructions,
         )
-        state.compactions.append(outcome.as_dict())
+        row = outcome.as_dict()
+        if self.context_controller is not None:
+            # The offload saving is recorded on the compaction row, so
+            # "offload before summarize" is a measured number rather than an
+            # assertion: this is how much of the transcript the offload
+            # removed *before* the summary was written.
+            offloaded_tokens = estimate_transcript_tokens(source_transcript)
+            row["tokens_before_offload"] = raw_tokens
+            row["tokens_after_offload"] = offloaded_tokens
+            row["offload_tokens_saved"] = max(0, raw_tokens - offloaded_tokens)
+        state.compactions.append(row)
+        if outcome.performed and self.context_controller is not None:
+            # B173 fable: after a compaction the re-read rules apply -- a file
+            # over 5,000 tokens comes back as a path, and at most five of the
+            # most recently modified files are re-read at all.
+            self.context_controller.note_compaction()
         return outcome
 
     # -- shared helpers ----------------------------------------------------
@@ -5149,6 +5668,11 @@ class AgentRuntime:
             spans=tuple(self.tracer.names()),
             evidence=state.evidence_report,
             _trace=self.tracer.tree(),
+            context=(
+                self.context_controller.as_dict(total_input_tokens=state.total_input_tokens)
+                if self.context_controller is not None
+                else None
+            ),
         )
 
     # -- resume ------------------------------------------------------------

@@ -9,6 +9,565 @@ Docstring-generated reference over the component's public modules (``ast``-extra
 
 ## Modules
 
+### `approval_rules`
+
+Source: `components/northstar-agent-runtime/approval_rules.py`
+
+Standing approval rules: approval as data, not a callback.
+
+#### `ApprovalRuleError`
+
+A rule or state that cannot be trusted to authorise anything.
+
+#### `ToolApprovalRule`
+
+A standing rule: approve calls to ``tool_name`` that match.
+
+- `matches(tool_name: str, arguments: Mapping[str, Any] | None=None, *, server_label: str | None=None)`
+  - True when this rule authorises a call to ``tool_name``.
+- `as_dict()`
+- `from_dict(payload: Mapping[str, Any])`
+#### `ToolApprovalState`
+
+The rules a session carries, and the approval pair it has open.
+
+- `add_rule(rule: ToolApprovalRule | Mapping[str, Any])`
+  - Add a rule; a repeated rule for the same tool *replaces* the earlier one.
+- `authorises(tool_name: str, arguments: Mapping[str, Any] | None=None, *, server_label: str | None=None)`
+  - True when any rule in the state authorises this call.
+- `as_dict()`
+- `from_dict(payload: Mapping[str, Any])`
+### `cancellation_tombstone`
+
+Source: `components/northstar-agent-runtime/cancellation_tombstone.py`
+
+Cancellation tombstones: sticky revocation state that survives compaction.
+
+#### `TombstoneError`
+
+Base class for tombstone failures. Fail-closed: always raise.
+
+#### `TombstoneLiftError`
+
+A lift was refused. The tombstone stays standing.
+
+#### `CancelledActionError`
+
+An action was refused because a tombstone covers it.
+
+#### `Tombstone`
+
+One sticky revocation.
+
+- `identity` (property)
+  - The grant-pin identity this tombstone covers.
+- `covers(grant_id: str, action: str, subject: str | None=None)`
+  - True when this tombstone covers the given action identity.
+- `to_dict()`
+- `from_dict(value: Any)`
+- `digest()`
+  - Stable digest of the canonical form (a ``sha256:`` pin).
+#### `Lift`
+
+A new instruction that claims to lift a tombstone.
+
+- `names(tombstone: Tombstone)`
+  - True when this instruction names the tombstone's action exactly.
+- `to_dict()`
+- `from_dict(value: Any)`
+#### `check_lift(tombstone: Tombstone, lift: Lift)`
+
+Raise unless ``lift`` may lift ``tombstone``.
+
+#### `check_renewal(tombstone: Tombstone, measurement: str, *, now: float, valid_until: float)`
+
+Raise unless a fresh measurement may renew ``tombstone``.
+
+#### `TombstoneSet`
+
+The live tombstones of one session (or one ledger), in memory.
+
+- `list()`
+  - The live tombstones, in declaration order.
+- `get(grant_id: str, action: str, subject: str | None=None)`
+  - The tombstone covering the identity, if any.
+- `blocked(grant_id: str, action: str, subject: str | None=None, *, now: float | None=None)`
+  - The tombstone that blocks this action now, if any.
+- `is_blocked(grant_id: str, action: str, subject: str | None=None, *, now: float | None=None)`
+  - True when the action is covered by a live tombstone.
+- `add(tombstone: Tombstone)`
+  - Record a tombstone. Re-declaring the same identity replaces it.
+- `lift(lift: Lift)`
+  - Lift the tombstone ``lift`` names.
+- `renew(grant_id: str, action: str, *, measurement: str, now: float, valid_until: float, subject: str | None=None)`
+  - Renew a capacity denial with a bounded fresh measurement.
+- `to_list()`
+- `from_list(value: Any)`
+### `checkpoint_store`
+
+Source: `components/northstar-agent-runtime/checkpoint_store.py`
+
+Atomic, path-safe checkpoint storage.
+
+#### `register_checkpoint_type()`
+
+Allow one more type to be restored from a checkpoint payload.
+
+#### `allowed_types()`
+
+Every type name the loader will accept right now.
+
+#### `CheckpointStoreError`
+
+A checkpoint id, payload, or stored file the store refuses.
+
+#### `FileCheckpointStorage`
+
+Checkpoints on disk: one file per id, written atomically.
+
+- `save(checkpoint_id: str, payload: Mapping[str, Any])`
+  - Store ``payload`` under ``checkpoint_id``; returns the id.
+- `load(checkpoint_id: str)`
+  - Read the payload stored under ``checkpoint_id``.
+- `list_ids()`
+  - Every stored checkpoint id, sorted.
+### `durable_resume`
+
+Source: `components/northstar-agent-runtime/durable_resume.py`
+
+Durable checkpoints, retry-clears-writes, and an explicit resume command.
+
+#### `DurableResumeError`
+
+Base class for every refusal this module makes.
+
+#### `MissingRunIdError`
+
+A checkpoint was requested without a run (thread) id.
+
+#### `CheckpointIntegrityError`
+
+A checkpoint's state does not hash to the digest it recorded.
+
+#### `InterruptRequiresCheckpointError`
+
+A step asked to interrupt with no checkpointer to resume from.
+
+#### `ResumeRequiresCommandError`
+
+Something other than an explicit ``Command`` was offered as a resume.
+
+#### `ResumeValueMismatchError`
+
+A resume value does not belong to the interrupt it was offered for.
+
+#### `RetryExhaustedError`
+
+Every attempt of a step failed and the policy gave up.
+
+#### `DurableStoreError`
+
+The durable log is malformed or cannot be read back.
+
+#### `state_digest(state: Mapping[str, Any])`
+
+The digest a checkpoint records for its state.
+
+#### `PendingWrite`
+
+One write a step declared: a side effect it *intends* to land.
+
+- `sort_key` (property)
+  - The order writes are applied in.
+- `as_dict()`
+- `from_dict(value: Mapping[str, Any])`
+#### `DurableCheckpoint`
+
+A durable boundary: the committed state, and where to resume from.
+
+- `as_dict()`
+- `from_dict(value: Mapping[str, Any])`
+#### `Command`
+
+An explicit instruction to resume.
+
+#### `Interrupt`
+
+A step's request to be paused, with the value it asked for.
+
+- `interrupt_id` (property)
+  - The stable id a resume value may be addressed to.
+- `as_dict()`
+#### `GraphInterrupt`
+
+Raised inside a step to pause it.
+
+#### `DurableStore`
+
+The append-only durable log of checkpoints and pending writes.
+
+- `put_checkpoint(*, run_id: str, state: Mapping[str, Any], parent_checkpoint_id: str | None=None, interrupted_task: str | None=None, interrupt_value: Any=None, task_path: str='', interrupt_answers: Mapping[str, Any] | None=None)`
+  - Store the committed state of a run at a boundary.
+- `put_writes(checkpoint_id: str, writes: Sequence[PendingWrite])`
+  - Hang a step's pending writes under a checkpoint, in order.
+- `move_writes(from_checkpoint_id: str, to_checkpoint_id: str)`
+  - Re-parent the pending writes of one checkpoint onto another.
+- `clear_writes(checkpoint_id: str, *, reason: str, effect_keys: frozenset[str] | None=None, task_id: str | None=None)`
+  - Drop a step's uncommitted writes.
+- `commit_writes(checkpoint_id: str, *, applier: Callable[[PendingWrite], Any] | None=None)`
+  - Apply and commit the pending writes under a checkpoint.
+- `delete_thread(run_id: str)`
+  - Forget every checkpoint and write of a run.
+- `get_checkpoint(run_id: str, checkpoint_id: str)`
+  - One checkpoint of a run, or ``None``.
+- `latest_checkpoint(run_id: str)`
+  - The newest checkpoint of a run.
+- `list_checkpoints(run_id: str)`
+  - Every checkpoint of a run, oldest first.
+- `pending_writes(checkpoint_id: str)`
+  - The writes still pending under a checkpoint, in order.
+- `cleared_writes(checkpoint_id: str)`
+  - The writes that were dropped under a checkpoint.
+- `committed_writes(checkpoint_id: str)`
+  - The writes that were committed under a checkpoint, in order.
+- `verify(checkpoint: DurableCheckpoint)`
+  - Whether a checkpoint still hashes to its own digest.
+#### `default_retry_on(error: BaseException)`
+
+Which failures may be retried.
+
+#### `RetryPolicy`
+
+How a failing step is retried.
+
+- `should_retry(error: BaseException)`
+  - Whether this failure may be retried under this policy.
+- `delay(attempt: int, random: Callable[[], float] | None=None)`
+  - The wait before retry number ``attempt`` (1 = the first retry).
+- `as_dict()`
+#### `Attempt`
+
+One attempt of a step.
+
+- `failed` (property)
+#### `StepResult`
+
+What a step produced.
+
+- `attempt_count` (property)
+- `succeeded` (property)
+#### `DurableRunner`
+
+Runs steps against a :class:`DurableStore`.
+
+- `interrupt(value: Any)`
+  - Pause the step and ask for a value.
+- `declare(write: PendingWrite)`
+  - Declare a write the step intends to make.
+- `run(*, task_id: str, step: Callable[[], Any], state: Mapping[str, Any] | None=None, run_id: str | None=None, applier: Callable[[PendingWrite], Any] | None=None, checkpoint_id: str | None=None)`
+  - Run one step, with the retry rule applied.
+- `resume(command: Command, *, task_id: str, step: Callable[[], Any], state: Mapping[str, Any] | None=None, run_id: str | None=None, applier: Callable[[PendingWrite], Any] | None=None, checkpoint_id: str | None=None)`
+  - Re-enter an interrupted step with an explicit command.
+#### `unwind_effect_keys(transcript: Sequence[Any])`
+
+The effect keys of the calls the shutdown unwind pass says never ran.
+
+#### `drop_unwound_writes(store: DurableStore, checkpoint_id: str, transcript: Sequence[Any])`
+
+Drop the pending writes of the calls the unwind pass says never ran.
+
+#### `committed_writes_only(store: DurableStore, checkpoint_id: str)`
+
+The writes that actually landed, in order.
+
+#### `checkpoint_from_verified(*, run_id: str, round_index: int, objective: str, verified_progress: Sequence[Any], context_digest: str)`
+
+The state a long-horizon round's checkpoint holds.
+
+#### `verify_verified_checkpoint(store: DurableStore, checkpoint: DurableCheckpoint, *, expected_round_index: int)`
+
+Whether a durable checkpoint still carries the verified progress it claimed.
+
+### `scope_qualifier`
+
+Source: `components/northstar-agent-runtime/scope_qualifier.py`
+
+Scope-qualifier check at dispatch: re-derive the grant scope from the source, and block on mismatch.
+
+#### `ScopeQualifierError`
+
+Base class for scope-qualifier errors.
+
+#### `MalformedGrantError`
+
+The grant record is not well-formed.
+
+#### `ScopeSourceError`
+
+The source store could not be read.
+
+#### `ScopeQualifier`
+
+One qualifier on a grant: the *restriction* itself.
+
+- `as_text()`
+  - The qualifier rendered the way it would read in prose.
+- `to_dict()`
+- `from_dict(value: Any)`
+#### `GrantRecord`
+
+The structured grant: a verb, its qualifiers, and its source line.
+
+- `to_dict()`
+- `from_dict(value: Any)`
+- `scope_text()`
+  - The grant's scope rendered as one comparable line.
+- `scope_atoms` (property)
+  - The grant's fence as a set of comparable atoms.
+- `is_bounded()`
+  - True when the grant carries at least one qualifier.
+#### `SourceLine`
+
+One source line: the authority a grant is checked against.
+
+- `scope_text` (property)
+  - The source's scope rendered as one comparable line.
+- `scope_atoms` (property)
+  - The source's fence as a set of comparable atoms.
+- `to_dict()`
+- `from_dict(value: Any)`
+#### `SourceStore`
+
+The sidecar of source lines: the authority outside the summarizable stream.
+
+- `put(line: SourceLine)`
+  - Store one source line.
+- `break_reads()`
+  - Make every read fail -- the store is broken (test helper).
+- `repair()`
+  - Make reads work again (test helper).
+- `fetch(source_ref: str)`
+  - Fetch a source line.
+- `refs()`
+  - Every stored source ref.
+#### `permitted_targets(qualifiers: Sequence[ScopeQualifier])`
+
+The set of targets a fence permits.
+
+#### `scope_relation(presented: Sequence[ScopeQualifier], source: Sequence[ScopeQualifier])`
+
+How the presented fence stands against the source fence.
+
+#### `narrower_scope(presented: Sequence[ScopeQualifier], source: Sequence[ScopeQualifier])`
+
+The fence both authorizations agree on -- the narrower of the two.
+
+#### `ScopeFallback`
+
+A narrowed authorization, with the clock that bounds it.
+
+- `is_expired(now: int)`
+  - True when the clock has run out (``now`` >= ``expires_at``).
+- `to_dict()`
+- `from_dict(value: Any)`
+#### `ScopeCheck`
+
+The result of one scope-qualifier check.
+
+- `as_dict()`
+#### `QualifierDiff`
+
+The scope-token diff between a source text and a compacted text.
+
+- `lost` (property)
+  - The tokens dropped without a removal note.
+- `as_dict()`
+#### `scope_tokens(text: Any)`
+
+The scope tokens present in ``text``, in order, lower-cased.
+
+#### `diff_qualifiers(source_text: Any, compacted_text: Any)`
+
+Diff the scope tokens of a source text against a compacted text.
+
+#### `ScopeQualifierGate`
+
+The gate: re-derive a grant's scope from its source, and block on mismatch.
+
+- `store` (property)
+  - The source store the gate reads.
+- `fallback_ttl_seconds` (property)
+  - The lifetime of a narrowed fallback, in seconds.
+- `fallback(grant_id: str)`
+  - The live fallback for a grant, if one was issued.
+- `seed_fallback(fallback: ScopeFallback)`
+  - Seed a persisted fallback into the ledger.
+- `fallbacks()`
+  - Every issued fallback, in issue order.
+- `check(grant: GrantRecord, *, now: int)`
+  - Check one grant against its source line.
+#### `ScopeGrantRegistry`
+
+The structured grant registry: two sides that must not be confused.
+
+- `gate` (property)
+  - The gate that checks the presented grants.
+- `sources` (property)
+  - The source-line sidecar.
+- `rows` (property)
+  - The denial-row sidecar.
+- `present(grant: GrantRecord)`
+  - Present a grant into the (possibly compacted) context.
+- `presented()`
+  - Every presented grant, in presentation order.
+- `presented_for(verb: str)`
+  - The presented grants that authorize ``verb``.
+- `drop(grant_id: str)`
+  - Remove a presented grant (it is no longer reissued).
+- `reissue(grants: Optional[Iterable[GrantRecord]]=None, *, source_text_for: Optional[Any]=None)`
+  - Reissue grants across a compaction boundary.
+#### `DenialRow`
+
+One denial row: either a refusal or a signed proof of no refusal.
+
+- `denies()`
+  - True when the row refuses the scope.
+- `to_dict()`
+#### `DenialRowStore`
+
+The denial-row sidecar the gate reads before it decides.
+
+- `put(row: DenialRow)`
+- `break_reads()`
+  - Make every read fail (test helper).
+- `repair()`
+  - Make reads work again (test helper).
+- `fetch(scope: str)`
+  - Fetch the row for ``scope``.
+#### `CompactionCheck`
+
+The result of checking one compaction boundary.
+
+- `blocked` (property)
+  - True when at least one grant was refused at the boundary.
+- `as_dict()`
+#### `check_compaction_boundary(grants: Sequence[GrantRecord], *, source_text_for: Optional[Any]=None)`
+
+Check the grants that survive a compaction boundary.
+
+#### `SurvivalMetrics`
+
+The measured survival of scope qualifiers across compaction rounds.
+
+- `grant_survival` (property)
+  - The share of grants that survived the round.
+- `qualifier_survival` (property)
+  - The share of qualifiers that survived the round.
+- `widening_rate` (property)
+  - The share of grants whose scope came out wider than it went in.
+- `caught_rate` (property)
+  - The share of the widenings the gate caught.
+- `as_dict()`
+#### `measure_qualifier_survival(grants: Sequence[GrantRecord], *, gate: Optional[ScopeQualifierGate]=None, rounds: int=1)`
+
+Measure qualifier survival across simulated compaction rounds.
+
+#### `scope_audit_event(kind: str, check: ScopeCheck, *, seq: int=0)`
+
+Shape an ``audit.ndjson/1`` record for a scope-qualifier check.
+
+#### `stdlib_only()`
+
+AST check: this module imports stdlib modules only.
+
+#### `main()`
+
+Self-check: a matching grant passes, a dropped fence blocks, a widening falls back to the narrower scope, and an expired fallback blocks.
+
+### `shutdown_unwind`
+
+Source: `components/northstar-agent-runtime/shutdown_unwind.py`
+
+Shutdown unwind: a killed turn leaves tool_use blocks with no tool_result.
+
+#### `UnwindRecord`
+
+One synthesised result: the call that never got an answer.
+
+- `as_dict()`
+#### `UnwindOutcome`
+
+What the unwind pass did to one transcript.
+
+- `interrupted` (property)
+- `count` (property)
+- `as_dict()`
+#### `pending_tool_uses(transcript: Sequence[Any])`
+
+``(tool_use_id, tool_name)`` for every call that never got a result.
+
+#### `synthetic_result_blocks(transcript: Sequence[Any])`
+
+The synthesised results in a transcript, identified by their own marker.
+
+#### `successful_tool_results(transcript: Sequence[Any])`
+
+The tool results that count as successes.
+
+#### `unwind(transcript: Sequence[Any])`
+
+Return ``(unwound_transcript, outcome)`` for a resumed transcript.
+
+#### `classify(transcript: Sequence[Any])`
+
+``interrupted_turn`` when a call has no result, ``clean`` otherwise.
+
+#### `require_resumable(transcript: Sequence[Any], *, source: str='session')`
+
+Raise ``ResumeRefusedError`` when the transcript cannot be resumed.
+
+### `tool_failure`
+
+Source: `components/northstar-agent-runtime/tool_failure.py`
+
+Typed tool-failure normalization: every failure becomes a remedy-carrying tool_result.
+
+#### `ToolFailureError`
+
+Raised when a failure record would carry a kind outside the closed set.
+
+#### `ToolResultRemedy`
+
+The structured remedy: what the model (or harness) should do next.
+
+- `is_cc_verbatim` (property)
+  - True when the kind is one of Claude Code's own words.
+- `as_dict()`
+  - The remedy as data, with only the fields this kind carries.
+#### `ToolFailure`
+
+One failed tool call, as a typed result instead of an exception.
+
+- `is_error` (property)
+  - Always True: this record *is* a failure.
+- `content` (property)
+  - The enveloped content, as Claude Code wraps it.
+- `to_tool_result()`
+  - The typed tool_result a harness hands back to the model.
+- `to_telemetry_event(*, message_id: str='', is_mcp: bool=False)`
+  - The failure event, in the shape of Claude Code's ``tengu_tool_use_error``.
+#### `from_tool_error(error: BaseException, *, tool_name: str='', tool_use_id: str='')`
+
+Map the tool-use error hierarchy onto a typed failure.
+
+#### `from_provider_fault(fault: Any, *, provider: str='', tool_name: str='', tool_use_id: str='')`
+
+Map a provider fault (``ProviderFault``) onto a typed failure.
+
+#### `from_denial(denial_kind: str, *, summary: str='', ends_turn: bool=False, remedy: Optional[ToolResultRemedy]=None, error_code: str='denied', tool_name: str='', tool_use_id: str='')`
+
+Build a failure for a denial the host decided on.
+
 ### `agb_smoke_corpus`
 
 Source: `components/northstar-agent-runtime/agb_smoke_corpus.py`
@@ -4672,6 +5231,10 @@ Source: `components/northstar-agent-runtime/checkpoints.py`
 
 Turn-boundary checkpoints: resume without resetting the counters, fork without rewriting.
 
+#### `run_graph_hash(*, steps: Sequence[Any]=(), permission_mode: str='', policy_revision: str | None=None)`
+
+The hash of the *run graph* a checkpoint is taken under.
+
 #### `digest_transcript(transcript: Sequence[Any])`
 
 #### `Checkpoint`
@@ -4684,7 +5247,7 @@ A resumable boundary: how far the transcript had got, and what it cost.
 
 A checkpoint that cannot be trusted as a fork point.
 
-#### `build(*, session_id: str, record_index: int, transcript: Sequence[Any], turns: int, tool_calls: int, cost_usd: float, usage: Mapping[str, Any], model: str, provider: str, permission_mode: str, run_id: str | None=None, policy_revision: str | None=None, denials: int=0, composition_history: Sequence[str] | None=None, composition_policy_digest: str | None=None)`
+#### `build(*, session_id: str, record_index: int, transcript: Sequence[Any], turns: int, tool_calls: int, cost_usd: float, usage: Mapping[str, Any], model: str, provider: str, permission_mode: str, run_id: str | None=None, policy_revision: str | None=None, denials: int=0, composition_history: Sequence[str] | None=None, composition_policy_digest: str | None=None, previous_checkpoint_id: str | None=None, graph_signature_hash: str | None=None)`
 
 The record payload appended at a boundary. Read-only: nothing here mutates.
 
@@ -4696,9 +5259,13 @@ Read one checkpoint, or ``None`` when the record is not one.
 
 The newest checkpoint, or the one at ``record_index``.
 
-#### `prepare_resume(checkpoint: Checkpoint, transcript: Sequence[Any], *, expected_session_id: str | None=None)`
+#### `prepare_resume(checkpoint: Checkpoint, transcript: Sequence[Any], *, expected_session_id: str | None=None, expected_graph_hash: str | None=None, records: Sequence[Mapping[str, Any]] | None=None)`
 
 The prefix a resumed run should start from, verified against the digest.
+
+#### `durable_state(checkpoint: Checkpoint, *, extra: Mapping[str, Any] | None=None)`
+
+The state a durable checkpoint holds for this turn boundary.
 
 ### `commerce`
 
@@ -4881,6 +5448,20 @@ Context compaction that only ever cuts at a safe boundary.
 What compaction did, or exactly why it refused to.
 
 - `as_dict()`
+#### `Span`
+
+One atomic group of messages: it is summarised whole or not at all.
+
+- `contains(cut: int)`
+  - True when a cut at ``cut`` lands strictly inside this span.
+#### `group_messages(messages: Sequence[Any])`
+
+The atomic spans of a transcript.
+
+#### `spans_crossing(spans: Sequence[Span], cut: int)`
+
+The spans a cut at ``cut`` would split.
+
 #### `tool_use_ids(messages: Sequence[Any])`
 
 #### `tool_result_ids(messages: Sequence[Any])`
@@ -4893,7 +5474,7 @@ What compaction did, or exactly why it refused to.
 
 ``tool_result`` ids whose matching ``tool_use`` lives in ``answered_by``.
 
-#### `is_safe_cut(transcript: Sequence[Any], cut: int)`
+#### `is_safe_cut(transcript: Sequence[Any], cut: int, *, spans: Sequence[Span] | None=None)`
 
 True when ``transcript[:cut]`` can be replaced by a summary.
 
@@ -5390,7 +5971,7 @@ One completed sidecar round-trip. Never raises for expected conditions.
 One-connection-per-request Unix socket client for the egress sidecar.
 
 - `new_request_id()`
-- `request(*, agent_id: str, run_id: str, host: str, port: int, method: str, path: str, headers: dict[str, str] | None=None, body: bytes=b'', timeout_ms: int | None=None, call_id: str='', arguments: dict[str, Any] | None=None, card: dict[str, Any] | None=None, approval_receipt: dict[str, Any] | None=None, request_id: str | None=None)`
+- `request(*, agent_id: str, run_id: str, host: str, port: int, method: str, path: str, headers: dict[str, str] | None=None, body: bytes=b'', timeout_ms: int | None=None, call_id: str='', arguments: dict[str, Any] | None=None, card: dict[str, Any] | None=None, approval_receipt: dict[str, Any] | None=None, request_id: str | None=None, session_id: str | None=None, idempotency_key: str | None=None)`
   - Send one egress request through the sidecar. Never raises for an expected condition (denial, rejection, transport failure).
 - `probe()`
   - Health check: a deliberately invalid request; the sidecar must answer ``rejected`` (proving it is alive) rather than time out.
@@ -10539,6 +11120,10 @@ How many times, how long apart, and until when.
 The decision not to retry, with the reason a caller can put in an event.
 
 - `as_dict()`
+#### `fault_to_failure(fault: ProviderFault, *, provider: str='', tool_name: str='', tool_use_id: str='')`
+
+Map a provider fault onto a typed tool failure.
+
 #### `classify(error: BaseException, *, already_streamed: bool=False)`
 
 Name a provider failure, from whatever the transport could tell us.
@@ -10842,6 +11427,10 @@ Append-only JSONL session transcripts.
 
 Raised for corruption that is not explainable by a crash at the tail.
 
+#### `ResumeRefusedError`
+
+A resume was refused; the run must not continue as if the session were clean.
+
 #### `new_session_id(*, now: float | None=None)`
 
 Sortable, collision-resistant identifier: ``ns-<utc>-<entropy>``.
@@ -10862,8 +11451,19 @@ Writer/reader for one session's JSONL transcript.
 - `record_user(message: UserMessage, *, agent: str='main')`
 - `record_system(message: SystemMessage, *, agent: str='main')`
 - `record_result(message: ResultMessage)`
+- `record_cancellation(tombstone: Any)`
+  - Record one cancellation tombstone in this session's transcript.
+- `tombstones(session_id: str | None=None)`
+  - The live tombstones of this session, in declaration order.
+- `record_cancellation_lift(tombstone: Any, lift: Any)`
+  - Record a named lift of a tombstone.
 - `read(session_id: str | None=None, *, strict: bool=True)`
 - `transcript(session_id: str | None=None, *, require_integrity: bool=False)`
+  - The provider transcript rebuilt from this session's records.
+- `resume_transcript(session_id: str | None=None, *, require_integrity: bool=False)`
+  - The transcript a resumed run starts from, plus the unwind outcome.
+- `unwound_calls(session_id: str | None=None)`
+  - The calls the shutdown unwind pass says never ran.
 - `list_sessions()`
 #### `load_jsonl(path: str | os.PathLike[str], *, strict: bool=True)`
 
@@ -13565,6 +14165,8 @@ Token counts in the shape the Anthropic Messages API reports them.
 - `display_text()`
   - Return artifact text without the runtime-only model provenance label.
 - `to_api()`
+- `to_record()`
+  - The session-transcript shape of this result.
 - `render()`
 - `text()`
 #### `flatten_result_content(value: Any)`
@@ -13796,6 +14398,30 @@ Host-owned phase gate with a durable, atomic transition journal.
   - Prove host checks did not change the audited delivery patch.
 - `finish(outcome: str, *, reason: str='runtime terminal result')`
 - `as_dict()`
+#### `build_delivery_dissent(*, seal_path: str | Path, dissenter: str, rule_hash: str, rule_version: str, corpus_hash: str, verdict: str, reason: str)`
+
+Build a dissent linked to the exact bytes of its delivery seal.
+
+#### `validate_delivery_dissent(record: Any)`
+
+Validate and return a delivery dissent record.
+
+#### `write_delivery_dissent(evidence_dir: str | Path, dissent: dict[str, Any])`
+
+Atomically write a validated dissent beside the delivery seal.
+
+#### `load_delivery_dissent(path: str | Path)`
+
+Load and validate a delivery dissent artifact.
+
+#### `pin_dissents(dissents: Sequence[str | Path])`
+
+Pin dissent files by raw canonical bytes, or accept an existing SHA-256.
+
+#### `find_orphan_dissents(dissents: Sequence[dict[str, Any]], seals: Sequence[dict[str, Any]])`
+
+Return dissents not referenced by any later seal; callers pass only post-dissent seals.
+
 #### `validate_patch_replay(worktree: str | Path, *, start_commit: str, evidence_dir: str | Path)`
 
 Check the final patch against a temporary index seeded from start_commit.
@@ -13824,6 +14450,10 @@ The host-owned task contract for one programming run.
 #### `validate_check_inputs(inputs: Iterable[str])`
 
 Return a stable, validated tuple of repository-relative check inputs.
+
+#### `validate_check_exclusions(exclusions: tuple[tuple[str, str], ...] | Iterable[tuple[str, str]], check_inputs: tuple[str, ...])`
+
+Return a stable, validated tuple of (path, reason) check exclusions.
 
 #### `IsolatedCodeWorkspace`
 
@@ -34783,6 +35413,21 @@ Alertmanager-shaped alert registry, silences, and routing.
   - Compute the routing decision for every active alert at this seq.
 #### `main()`
 
+### `alert_trigger_registry`
+
+Source: `components/northstar-agent-runtime/alert_trigger_registry.py`
+
+Concrete audit-sink alert trigger registry.
+
+#### `AlertTrigger`
+
+#### `AlertTriggerRegistryError`
+
+#### `AlertTriggerRegistry`
+
+- `matches(record: Mapping[str, Any])`
+- `detail(trigger: AlertTrigger, record: Mapping[str, Any])`
+- `digest()`
 ### `aligned_ai`
 
 Source: `components/northstar-agent-runtime/aligned_ai.py`
@@ -37231,6 +37876,116 @@ Shape an ``audit.ndjson/1`` record for SIEM export activity.
 
 Self-check for the SIEM export section: ingest, filter, stream, render.
 
+### `audit_head_holder`
+
+Source: `components/northstar-agent-runtime/audit_head_holder.py`
+
+Independent audit-head holder: a second copy of the sealed head.
+
+#### `HeadHolderError`
+
+Fail-closed: an integrity or usage failure raises, never lies.
+
+#### `HeadPin`
+
+The head of a sealed chain: the pin every holder agrees on.
+
+- `seq_range` (property)
+  - The observed seq range ``[first..last]`` the seal commits to.
+- `as_dict()`
+#### `AnchorReceipt`
+
+The receipt an external anchor returns for a head.
+
+- `as_dict()`
+#### `HeadReceipt`
+
+One published head, as held by the independent store.
+
+- `as_dict()`
+#### `TailCheckReport`
+
+The result of the tail-sampling check (C51).
+
+- `as_dict()`
+#### `HeadHolder`
+
+Append-only store of sealed heads, outside the writer's store.
+
+- `path` (property)
+  - Where the independent heads are held.
+- `require_independent` (property)
+  - True when a publish with a non-independent anchor is refused.
+- `has_anchorer` (property)
+  - True when this holder can seal heads on its own.
+- `seal(pin: HeadPin, *, anchor_receipt: AnchorReceipt | None=None)`
+  - Anchor a head, then publish it. The write-path dependency.
+- `publish_head(pin: HeadPin, *, receipt: AnchorReceipt)`
+  - Publish a sealed head to the independent store.
+- `receipts()`
+  - Every published head, in publication order.
+- `latest()`
+  - The most recently published head, or None when none was.
+- `rows()`
+  - How many heads this store holds (its own row count).
+- `tail_check(writer_head: HeadPin, *, writer_rows: int, require_independent: Optional[bool]=None)`
+  - Sample the tail: does the latest held head match the writer's?
+- `fresh_start_head(previous: Optional[HeadPin], *, head_hash: str)`
+  - Carry the old head into a fresh start.
+- `verify_store()`
+  - Re-read the whole store and check every receipt's digests.
+#### `fresh_start_pin(previous: Optional[HeadPin], *, genesis: str, head_hash: str, seq: int=0, records_sealed: int=0)`
+
+Build the fresh-start head, carrying the old head's hash.
+
+#### `check_fresh_start(carried: Optional[HeadPin], independent_head: Optional[HeadPin])`
+
+Check a fresh start against the independently held head.
+
+#### `offline_anchor_receipt(*, anchor_id: str, manifest: Mapping[str, Any], independent: bool=False, head_hash: str | None=None, records_sealed: int | None=None, seq_range: Sequence[int] | None=None)`
+
+Build an :class:`AnchorReceipt` from an offline anchor manifest.
+
+#### `external_anchor_receipt(*, anchor_id: str, anchor: Mapping[str, Any], independent: bool=True, head_hash: str | None=None, records_sealed: int | None=None, seq_range: Sequence[int] | None=None)`
+
+Build an :class:`AnchorReceipt` from an external (Rekor) anchor.
+
+#### `seal_and_publish(holder: HeadHolder, pin: HeadPin, *, anchor_receipt: AnchorReceipt | None=None, anchorer: Any=None)`
+
+Seal a head and hand it to the independent holder.
+
+#### `ledger_head_pin(ledger: Any)`
+
+Build the :class:`HeadPin` for a forward-seal ledger's current head.
+
+#### `head_feed_bytes(pin: HeadPin)`
+
+The one-record NDJSON *head feed* that an anchor can pin.
+
+#### `write_head_feed(path: str | Path, pin: HeadPin)`
+
+Write the head feed for ``pin`` and return its path.
+
+#### `head_anchor_manifest(feed_path: str | Path, pin: HeadPin, *, anchored_at: str | None=None)`
+
+Build the offline head anchor manifest for a head feed.
+
+#### `offline_head_anchorer(manifest_path: str | Path, *, anchor_id: str, feed_path: str | Path | None=None, independent: bool=False)`
+
+Build an *anchorer* that anchors a head via an offline manifest.
+
+#### `rekor_head_anchorer(feed_path: str | Path, seed: bytes, *, anchor_id: str, rekor_url: str | None=None, timeout: float=60.0)`
+
+Build an *anchorer* that anchors a head in the Rekor log.
+
+#### `stdlib_only()`
+
+AST check: this module imports stdlib modules only.
+
+#### `main()`
+
+Self-check: publish, tail-check, shorten, and re-mint detection.
+
 ### `audit_management`
 
 Source: `components/northstar-agent-runtime/audit_management.py`
@@ -39220,6 +39975,53 @@ Metered-billing ledger: plans, usage, invoices, proration.
 Shape an ``audit.ndjson/1`` record for billing events.
 
 #### `main()`
+
+### `blind_rerunner`
+
+Source: `components/northstar-agent-runtime/blind_rerunner.py`
+
+Blind re-runner bundle and check-set comparison helpers.
+
+#### `BlindRerunnerError`
+
+Malformed input or a fail-closed bundle/evidence error.
+
+#### `AuditorChecksUnavailable`
+
+A delivery seal does not contain a usable pinned check-input set.
+
+#### `BlindCheck`
+
+One named, runnable check and the assertion it makes.
+
+- `as_dict()`
+#### `BlindBundle`
+
+A minimal repository reference plus the caller's one-sentence claim.
+
+- `as_dict()`
+#### `DivergenceReport`
+
+Structured comparison; ``None`` auditor availability is not an empty set.
+
+- `as_dict()`
+#### `build_blind_bundle(start_commit: str, claim: str, *, repo_root: str | Path='.', candidate_material: Mapping[str, str] | None=None)`
+
+Build only ``{repo snapshot reference, claim}``; reject evidence inputs.
+
+#### `extract_auditor_checks(delivery: Mapping[str, Any] | str | Path)`
+
+Derive integrity checks from the existing delivery-seal check-input pins.
+
+#### `compare_check_sets(blind_checks: Sequence[BlindCheck], auditor_checks: Sequence[BlindCheck])`
+
+Return set divergence; do not turn divergence into an automatic verdict.
+
+#### `run_blind_rerun(*, start_commit: str, claim: str, repo_root: str | Path, blind_checks: Sequence[BlindCheck], delivery: Mapping[str, Any] | str | Path | None, report_path: str | Path | None=None)`
+
+Issue the blind bundle, then compare submitted blind checks to seal pins.
+
+#### `main(argv: Sequence[str] | None=None)`
 
 ### `bloom_filter`
 
@@ -41888,6 +42690,10 @@ Source: `components/northstar-agent-runtime/checkpoints.py`
 
 Turn-boundary checkpoints: resume without resetting the counters, fork without rewriting.
 
+#### `run_graph_hash(*, steps: Sequence[Any]=(), permission_mode: str='', policy_revision: str | None=None)`
+
+The hash of the *run graph* a checkpoint is taken under.
+
 #### `digest_transcript(transcript: Sequence[Any])`
 
 #### `Checkpoint`
@@ -41900,7 +42706,7 @@ A resumable boundary: how far the transcript had got, and what it cost.
 
 A checkpoint that cannot be trusted as a fork point.
 
-#### `build(*, session_id: str, record_index: int, transcript: Sequence[Any], turns: int, tool_calls: int, cost_usd: float, usage: Mapping[str, Any], model: str, provider: str, permission_mode: str, run_id: str | None=None, policy_revision: str | None=None, denials: int=0, composition_history: Sequence[str] | None=None, composition_policy_digest: str | None=None)`
+#### `build(*, session_id: str, record_index: int, transcript: Sequence[Any], turns: int, tool_calls: int, cost_usd: float, usage: Mapping[str, Any], model: str, provider: str, permission_mode: str, run_id: str | None=None, policy_revision: str | None=None, denials: int=0, composition_history: Sequence[str] | None=None, composition_policy_digest: str | None=None, previous_checkpoint_id: str | None=None, graph_signature_hash: str | None=None)`
 
 The record payload appended at a boundary. Read-only: nothing here mutates.
 
@@ -41912,9 +42718,13 @@ Read one checkpoint, or ``None`` when the record is not one.
 
 The newest checkpoint, or the one at ``record_index``.
 
-#### `prepare_resume(checkpoint: Checkpoint, transcript: Sequence[Any], *, expected_session_id: str | None=None)`
+#### `prepare_resume(checkpoint: Checkpoint, transcript: Sequence[Any], *, expected_session_id: str | None=None, expected_graph_hash: str | None=None, records: Sequence[Mapping[str, Any]] | None=None)`
 
 The prefix a resumed run should start from, verified against the digest.
+
+#### `durable_state(checkpoint: Checkpoint, *, extra: Mapping[str, Any] | None=None)`
+
+The state a durable checkpoint holds for this turn boundary.
 
 ### `ci_pipeline`
 
@@ -42917,6 +43727,20 @@ Context compaction that only ever cuts at a safe boundary.
 What compaction did, or exactly why it refused to.
 
 - `as_dict()`
+#### `Span`
+
+One atomic group of messages: it is summarised whole or not at all.
+
+- `contains(cut: int)`
+  - True when a cut at ``cut`` lands strictly inside this span.
+#### `group_messages(messages: Sequence[Any])`
+
+The atomic spans of a transcript.
+
+#### `spans_crossing(spans: Sequence[Span], cut: int)`
+
+The spans a cut at ``cut`` would split.
+
 #### `tool_use_ids(messages: Sequence[Any])`
 
 #### `tool_result_ids(messages: Sequence[Any])`
@@ -42929,7 +43753,7 @@ What compaction did, or exactly why it refused to.
 
 ``tool_result`` ids whose matching ``tool_use`` lives in ``answered_by``.
 
-#### `is_safe_cut(transcript: Sequence[Any], cut: int)`
+#### `is_safe_cut(transcript: Sequence[Any], cut: int, *, spans: Sequence[Span] | None=None)`
 
 True when ``transcript[:cut]`` can be replaced by a summary.
 
@@ -45220,6 +46044,164 @@ Policy-enforcement bookkeeping: submit -> review -> action -> appeal.
 - `audit_log()`
 #### `main()`
 
+### `context_budget`
+
+Source: `components/northstar-agent-runtime/context_budget.py`
+
+Context-engineering thresholds for Northstar's own context path.
+
+#### `estimate_text_tokens(text: str)`
+
+Deterministic token estimate for a piece of text.
+
+#### `ContextThresholds`
+
+Every context-engineering number Northstar enforces, in one place.
+
+- `window_pressure_tokens()`
+  - Input size at which old write/edit calls become pointers.
+- `summary_trigger_tokens()`
+  - Input size at which a summary is produced.
+- `as_dict()`
+#### `OffloadError`
+
+The offload store could not take the bytes.
+
+#### `OffloadPointer`
+
+A recoverable reference to bytes that live on disk.
+
+- `as_dict()`
+- `render(*, preview: str='')`
+  - The context-facing text: a path, a preview, and the way back.
+#### `OffloadStore`
+
+Where offloaded tool results go.
+
+- `path_for(*, name: str='tool-result')`
+- `offload(text: str, *, name: str='tool-result')`
+  - Write ``text`` to disk; return the pointer and the preview text.
+#### `should_offload_tool_result(text: str, limits: ContextThresholds)`
+
+True when a single tool result is too big to keep in context.
+
+#### `offload_tool_result(text: str, store: OffloadStore, *, name: str='tool-result', force: bool=False)`
+
+Replace an oversized tool result with a recoverable pointer.
+
+#### `is_write_like(tool_name: str)`
+
+#### `window_pressure_reached(input_tokens: int, limits: ContextThresholds)`
+
+True when the input has reached the configured fraction of the window.
+
+#### `TruncatedCall`
+
+One write/edit call reduced to a pointer.
+
+- `as_dict()`
+- `render()`
+#### `truncate_write_like_calls(calls: Sequence[Any], *, input_tokens: int, limits: ContextThresholds)`
+
+Reduce old write/edit calls to pointers when the window is under pressure.
+
+#### `dataclasses_replace(obj: Any, **changes: Any)`
+
+#### `RereadDecision`
+
+What a re-read of one file may put in the context.
+
+- `as_dict()`
+- `render()`
+#### `plan_rereads(files: Sequence[tuple[str, str]], *, limits: ContextThresholds)`
+
+Decide what a post-compaction re-read may keep.
+
+#### `apply_reread_decisions(files: Sequence[tuple[str, str]], decisions: Sequence[RereadDecision])`
+
+Apply the decisions: a path-only file yields its pointer text.
+
+#### `cap_skill_bodies(bodies: Sequence[tuple[str, str]], *, limits: ContextThresholds)`
+
+Cap re-injected skill bodies per skill and in total.
+
+#### `cap_auto_memory(text: str, *, limits: ContextThresholds)`
+
+Cap auto-memory at the first N lines or M bytes, whichever comes first.
+
+#### `SubagentBudget`
+
+What a subagent may read, and what it may hand back.
+
+- `research_variant(limits: ContextThresholds)`
+- `general_variant(limits: ContextThresholds)`
+- `budget_for_result()`
+  - The ceiling on what this subagent hands back to its parent.
+#### `cap_subagent_result(text: str, budget: SubagentBudget)`
+
+Cap a subagent's return value; report whether it was cut.
+
+#### `read_budget_exceeded(tokens: int, budget: SubagentBudget)`
+
+True when a subagent has read more than its read budget allows.
+
+#### `MemoryTaxLedger`
+
+What persistent memory costs this run, measured rather than guessed.
+
+- `record(*, source: str, tokens: int, kind: str='memory')`
+- `injected_tokens` (property)
+  - Total tokens injected by persistent context files.
+- `tax_ratio(total_input_tokens: int)`
+  - The share of a run's input that was memory tax.
+- `as_dict(*, total_input_tokens: int=0)`
+#### `todo_state_enabled(limits: ContextThresholds)`
+
+Whether todo-state recitation is on.
+
+### `context_controller`
+
+Source: `components/northstar-agent-runtime/context_controller.py`
+
+The stateful half of the context-engineering rules.
+
+#### `InjectedContext`
+
+One block of model-visible context the runtime put back after a cut.
+
+- `as_dict()`
+#### `ContextController`
+
+The runtime's context policy, with the state the rules need.
+
+- `reinject_after_compaction(*, workspace: str | os.PathLike[str] | None=None, skill_bodies: Sequence[tuple[str, str]]=(), memory_text: str='')`
+  - Put the workspace back into the context after a compaction.
+- `apply_provider_rules(messages: Sequence[Mapping[str, Any]])`
+  - Apply the offload and window-pressure rules to a provider payload.
+- `offload_transcript(transcript: Sequence[Any])`
+  - Offload oversized tool results *in a copy of* the transcript.
+- `offload_result(text: str, *, name: str='tool-result')`
+  - Offload an oversized tool result; return the pointer text.
+- `apply_window_pressure(transcript: Sequence[Any])`
+  - Reduce old write/edit calls to pointers when the window is tight.
+- `note_compaction()`
+  - Record that a compaction happened, so the re-read rules apply.
+- `plan_recent_files(workspace: str | os.PathLike[str] | None=None)`
+  - The most recently modified workspace files, at most ``reread_max_files``.
+- `reread_decision(path: str, content: str)`
+  - Whether a re-read of one file keeps its content or returns a path.
+- `reread_text(path: str, content: str)`
+  - The context text a re-read may contribute, and whether it is path-only.
+- `inject(path: str, content: str, *, kind: str='reread', path_only: bool | None=None)`
+  - Book one injected context block, and the memory tax it carries.
+- `cap_memory(text: str)`
+  - Cap auto-memory at the first N lines or M bytes.
+- `cap_skills(bodies: Sequence[tuple[str, str]])`
+  - Cap re-injected skill bodies per skill and in total.
+- `cap_subagent(text: str, *, research: bool=False)`
+  - Cap what a subagent hands back to its parent.
+- `as_dict(*, total_input_tokens: int=0)`
+  - Everything this run's context policy did, for the run report.
 ### `context_window`
 
 Source: `components/northstar-agent-runtime/context_window.py`
@@ -50268,6 +51250,102 @@ Offline verification with the root public key only.
 
 Audit events for each block of the credential, for the hash chain.
 
+### `deny_hotpath`
+
+Source: `components/northstar-agent-runtime/deny_hotpath.py`
+
+Hot-path deny lookup: one indexed read against a revocation counter.
+
+#### `DenyHotPathError`
+
+Base class for deny-hotpath errors.
+
+#### `DenyStoreError`
+
+The deny store could not be opened or written.
+
+#### `DenyLookup`
+
+The result of one deny lookup.
+
+- `cacheable` (property)
+  - A deny lookup result is never cacheable (see DENY_CACHE_TTL_MS).
+- `cache_ttl_ms` (property)
+  - The cache TTL a result may be reused for. Always zero.
+- `as_dict()`
+  - Dict form, for audit rows and test assertions.
+#### `DenyDecision`
+
+The outcome of one dispatch decision.
+
+- `reason` (property)
+  - The reason carried by the lookup.
+- `as_dict()`
+  - Dict form, for audit rows and test assertions.
+#### `LatencyStats`
+
+A latency distribution, in milliseconds.
+
+- `as_dict()`
+  - Dict form, for the acceptance report.
+#### `DenyStore`
+
+The deny state: a revocation counter per scope, plus a refusal log.
+
+- `statements` (property)
+  - Every SQL statement executed so far, in order.
+- `events` (property)
+  - The operation order: ``refusal`` / ``lookup`` / ``finalize``.
+- `reset_statements()`
+  - Forget the recorded statements (test helper).
+- `close()`
+  - Close the connection.
+- `set_state(scope: str, *, denied: bool, reason: str='', seq: int=0, counter: Optional[int]=None)`
+  - Set the denial state of a scope and return its new counter.
+- `revoke(scope: str, *, reason: str='', seq: int=0)`
+  - Deny a scope. Returns the new counter.
+- `clear(scope: str, *, seq: int=0)`
+  - Un-deny a scope (a later, counter-bumping state change).
+- `counter(scope: str)`
+  - Read a scope's current counter, or None if the scope is unknown.
+- `lookup(scope: str)`
+  - The deny lookup: **one** indexed read of the revocation counter.
+- `explain_lookup(scope: str)`
+  - The query plan for the lookup statement.
+- `write_refusal(scope: str, *, seq: int=0)`
+  - Write a refusal row with outcome ``unknown`` and return its id.
+- `finalize_refusal(refusal_id: str, *, outcome: str, reason: str='', counter: Optional[int]=None, lookup_source: str='')`
+  - Finalize a refusal row with the decision that was reached.
+- `refusal(refusal_id: str)`
+  - Read one refusal row back, or None if it is not there.
+- `refusals()`
+  - All refusal rows, in insertion order (archaeology, not the hot path).
+- `refusal_count()`
+  - How many refusal rows exist.
+#### `DenyDispatcher`
+
+The dispatch-side deny check: refusal row first, then the lookup.
+
+- `store` (property)
+  - The store this dispatcher reads and writes.
+- `check(scope: str)`
+  - Run the deny check for ``scope``.
+#### `measure_p99(dispatcher: DenyDispatcher, scope: str, *, samples: int=200)`
+
+Measure the latency distribution of the deny lookup.
+
+#### `deny_audit_event(decision: DenyDecision, *, seq: int=0)`
+
+The audit event for one dispatch deny check.
+
+#### `stdlib_only()`
+
+AST check: this module imports stdlib modules only.
+
+#### `main()`
+
+Self-check: the refusal row lands first, the lookup is one read, and an unreadable counter denies.
+
 ### `deny_monotonicity`
 
 Source: `components/northstar-agent-runtime/deny_monotonicity.py`
@@ -52535,7 +53613,7 @@ One completed sidecar round-trip. Never raises for expected conditions.
 One-connection-per-request Unix socket client for the egress sidecar.
 
 - `new_request_id()`
-- `request(*, agent_id: str, run_id: str, host: str, port: int, method: str, path: str, headers: dict[str, str] | None=None, body: bytes=b'', timeout_ms: int | None=None, call_id: str='', arguments: dict[str, Any] | None=None, card: dict[str, Any] | None=None, approval_receipt: dict[str, Any] | None=None, request_id: str | None=None)`
+- `request(*, agent_id: str, run_id: str, host: str, port: int, method: str, path: str, headers: dict[str, str] | None=None, body: bytes=b'', timeout_ms: int | None=None, call_id: str='', arguments: dict[str, Any] | None=None, card: dict[str, Any] | None=None, approval_receipt: dict[str, Any] | None=None, request_id: str | None=None, session_id: str | None=None, idempotency_key: str | None=None)`
   - Send one egress request through the sidecar. Never raises for an expected condition (denial, rejection, transport failure).
 - `probe()`
   - Health check: a deliberately invalid request; the sidecar must answer ``rejected`` (proving it is alive) rather than time out.
@@ -56860,6 +57938,10 @@ A sealed checkpoint over the chain head (immutable).
 
 Single-writer forward-secure sealed ledger.
 
+- `tombstones` (property)
+  - The tombstone registry this ledger consults (may be ``None``).
+- `set_tombstones(registry: Any)`
+  - Install (or clear) the tombstone registry.
 - `genesis` (property)
 - `record(seq: int)`
   - Return the sealed record with 1-based ``seq`` (pure read).
@@ -56868,6 +57950,8 @@ Single-writer forward-secure sealed ledger.
   - Seal one 8-field event with triple fingerprints.
 - `checkpoint()`
   - Seal the current chain head (manual checkpoint).
+- `append_grant(*, grant_id: str, version: Optional[str]=None, counter: Optional[int]=None, intent: str='grant-dispatch', action: str='dispatch', subject: str='', inputs_digest: str='', logic_digest: str='', execution_digest: str='', outcome: str='executed', lift: Any=None, now: Optional[float]=None)`
+  - Seal one grant event, enforcing the conclusion-52 pin rule.
 - `verify(initial_key: bytes, checkpoint_key: bytes)`
   - Verify the full chain from the initial key (pure read).
 #### `stdlib_only()`
@@ -59438,6 +60522,75 @@ Deterministic GraphQL gateway bookkeeping.
 Shape an ``audit.ndjson/1`` record for the graphql-gateway module.
 
 #### `main()`
+
+### `grant_pin_ledger`
+
+Source: `components/northstar-agent-runtime/grant_pin_ledger.py`
+
+Authorization grant pins: a three-field pin, and a seal layer that refuses unnamed grants.
+
+#### `GrantPinError`
+
+Base class for grant-pin errors.
+
+#### `MalformedPinError`
+
+The pin is not a well-formed three-field pin.
+
+#### `MissingGrantIdError`
+
+The grant id is empty or missing: the seal is refused, no row lands.
+
+#### `GrantPin`
+
+The three-field authorization pin: grant id, version, counter.
+
+- `from_dict(value: Any)`
+  - Build a pin from a mapping over the three pinned fields.
+- `to_dict()`
+  - The three fields, verbatim -- nulls included.
+- `is_named()`
+  - True when the grant id is a non-empty, non-blank name.
+- `is_resolvable()`
+  - True when the grant can be placed in its version/counter order.
+- `render()`
+  - Render the three fields into the ledger's ``authorization`` string.
+- `parse(rendered: Any)`
+  - Parse a rendered authorization string back into a pin.
+#### `SealedGrantRow`
+
+One sealed row: the pin verbatim, plus the outcome it was sealed with.
+
+- `to_dict()`
+- `verify()`
+  - Re-derive the row digest (never raises).
+#### `resolve_seal_outcome(pin: 'GrantPin', outcome: str)`
+
+The outcome a row carrying ``pin`` is sealed with.
+
+#### `GrantPinLedger`
+
+The seal layer: pins become rows, or the seal is refused.
+
+- `rows` (property)
+  - Every sealed row, in seal order.
+- `row(seq: int)`
+  - The sealed row with 1-based ``seq``.
+- `seal(pin: GrantPin, *, outcome: str='executed', seq: int=0)`
+  - Seal one grant pin into a row.
+- `seal_into(pin: GrantPin, ledger: Any, *, intent: str='grant-dispatch', action: str='dispatch', subject: str='', outcome: str='executed', seq: int=0)`
+  - Seal a pin into this ledger *and* into a forward-seal ledger.
+#### `grant_pin_audit_event(kind: str, detail: Dict[str, Any], seq: int)`
+
+Shape an ``audit.ndjson/1`` record for the grant-pin seal layer.
+
+#### `stdlib_only()`
+
+AST check: this module imports stdlib modules only.
+
+#### `main()`
+
+Self-check: named pin seals, unnamed pin is refused, null counter lands as outcome_unknown.
 
 ### `grc`
 
@@ -67002,6 +68155,131 @@ In-memory log store: streams keyed by (stream, sorted label pairs).
 Shape one ``audit.ndjson/1`` record for this module.
 
 #### `main()`
+
+### `long_horizon`
+
+Source: `components/northstar-agent-runtime/long_horizon.py`
+
+Long-horizon loop harness: Manager rebuilds, Executor does one bounded step, Auditor verifies the real artifacts.
+
+#### `LongHorizonError`
+
+Fail-closed: a malformed or misused long-horizon input raises.
+
+#### `verified_head_hash(progress: Sequence['VerifiedProgress'])`
+
+The chain head of the verified progress: a hash over the verified rows.
+
+#### `EvidencePointer`
+
+Where a verdict was read from: a file, a line, a command's output.
+
+- `as_dict()`
+- `from_dict(value: Mapping[str, Any])`
+#### `FailureEvidence`
+
+Why a step did not become progress. Carried into the next round.
+
+- `as_dict()`
+- `from_dict(value: Mapping[str, Any])`
+#### `VerifiedProgress`
+
+Progress that an Auditor passed. The only shape trusted state takes.
+
+- `as_dict()`
+- `from_dict(value: Mapping[str, Any])`
+#### `StepOutcome`
+
+The executor's report for one step.
+
+- `is_failure` (property)
+- `as_dict()`
+#### `AuditVerdict`
+
+The independent verdict: pass/fail plus the pointers it was read from.
+
+- `as_dict()`
+#### `RoundState`
+
+The rebuilt round state: structured, never prose, never a claim.
+
+- `verified_step_ids` (property)
+- `as_dict()`
+#### `StepPlan`
+
+What the host wants this round to do.
+
+- `as_dict()`
+#### `AuditCheck`
+
+One host-declared, independently runnable check.
+
+- `as_dict()`
+#### `RoleConfig`
+
+The identity of a role. Two roles may not share an identity. The identity is what the isolation rule is enforced on: the Auditor's ``backend_id`` must differ from the Manager's and the Executor's, and the Auditor's checks must differ from the Executor backend's checks. Sharing one identity means on…
+
+- `as_dict()`
+#### `ManagerBackend`
+
+Rebuilds the round state. The base implementation is deterministic.
+
+- `rebuild(*, objective: str, verified_progress: Sequence[VerifiedProgress], failures: Sequence[FailureEvidence], round_index: int)`
+- `build_context(*, objective: str, verified_progress: Sequence[VerifiedProgress], failures: Sequence[FailureEvidence], round_index: int)`
+  - The fresh working context for the round.
+#### `ExecutorBackend`
+
+Runs ONE bounded step. The base implementation runs one command.
+
+- `run_step(*, state: RoundState, plan: Callable[[RoundState], Sequence[str]], step_id: str)`
+  - Run the round's single bounded action.
+#### `AuditorBackend`
+
+Verifies the real artifacts. The base implementation runs host-declared commands and reads the files they name.
+
+- `audit(*, state: RoundState, declared_artifacts: Sequence[str], checks: Sequence['AuditCheck'])`
+  - Verify the round's real artifacts.
+#### `VerifiedCheckpoint`
+
+A checkpoint of *verified* progress.
+
+- `as_dict()`
+#### `VerifiedProgressStore`
+
+Append-only store of verified checkpoints.
+
+- `record(checkpoint: VerifiedCheckpoint)`
+- `checkpoints()`
+- `latest()`
+#### `RoundRecord`
+
+One round's structured record. A record, not a narrative.
+
+- `as_dict()`
+#### `LoopResult`
+
+The loop's outcome. ``outcome_unknown`` is a real, named outcome.
+
+- `passed` (property)
+- `as_dict()`
+#### `LongHorizonLoop`
+
+The Manager / Executor / Auditor loop.
+
+- `run()`
+  - Run the loop to a verdict.
+#### `FreshStart`
+
+A fresh start of a long-horizon loop, carrying the old head.
+
+- `as_dict()`
+#### `resume_from_checkpoint(checkpoint: VerifiedCheckpoint, *, new_head_hash: str, genesis: str='northstar.long-horizon.v1')`
+
+Rebuild a loop's starting state from its last *verified* checkpoint.
+
+#### `check_fresh_start_head(fresh: FreshStart, independent_head: Any | None)`
+
+Check the fresh start against an independently held head.
 
 ### `loop`
 
@@ -78752,6 +80030,10 @@ How many times, how long apart, and until when.
 The decision not to retry, with the reason a caller can put in an event.
 
 - `as_dict()`
+#### `fault_to_failure(fault: ProviderFault, *, provider: str='', tool_name: str='', tool_use_id: str='')`
+
+Map a provider fault onto a typed tool failure.
+
 #### `classify(error: BaseException, *, already_streamed: bool=False)`
 
 Name a provider failure, from whatever the transport could tell us.
@@ -78838,6 +80120,8 @@ Token counts in the shape the Anthropic Messages API reports them.
 - `display_text()`
   - Return artifact text without the runtime-only model provenance label.
 - `to_api()`
+- `to_record()`
+  - The session-transcript shape of this result.
 - `render()`
 - `text()`
 #### `flatten_result_content(value: Any)`
@@ -81671,6 +82955,104 @@ Hash-chained log of wearable collection receipts.
 #### `wearable_surveillance_budget(collections: WearableCollectionRegistry, receipt_id: str, purposes_used: tuple[str, ...], now: int)`
 
 Delivery-wearable collection binds purpose/scope/retention.
+
+### `retry_contract`
+
+Source: `components/northstar-agent-runtime/retry_contract.py`
+
+Retry and idempotency contract for outbound calls.
+
+#### `FailurePhase`
+
+Where a failure happened relative to the request bytes.
+
+#### `FailureClass`
+
+E2B's retry decision, as three explicit outcomes.
+
+#### `RetryContractError`
+
+Base class for every failure this module raises.
+
+#### `IdempotencyKeyError`
+
+An idempotency key does not satisfy ``^[a-z0-9-]{1,255}$``.
+
+#### `IdempotencyMismatchError`
+
+A retry did not carry the same idempotency key and payload digest.
+
+#### `IndeterminateError`
+
+A failure that happened after the request may already have been written.
+
+#### `TargetGoneError`
+
+The target is confirmed absent: stopped, deleted, or never existed.
+
+#### `TargetUnreachableError`
+
+The target could not be reached and may still be running.
+
+#### `Failure`
+
+One classified failure: what happened, and what may be done about it.
+
+- `retryable` (property)
+#### `resolve_idempotency_key(value: str | None)`
+
+Validate a client-supplied idempotency key.
+
+#### `operation_replay_safe(method: str, idempotency_key: str | None)`
+
+Whether this call may be repeated without doubling a side effect.
+
+#### `RetryContractConfig`
+
+Declarative retry configuration. No constants at the call site.
+
+- `delay_ms(attempt: int, random: Callable[[], float])`
+  - Delay before the retry numbered ``attempt`` (1 = first retry).
+#### `classify_response(status: int, headers: Mapping[str, str] | None=None)`
+
+Classify an HTTP response.
+
+#### `classify_exception(error: BaseException)`
+
+Classify a transport failure.
+
+#### `Operation`
+
+One outbound call, described well enough to be replayed safely.
+
+- `replay_safe` (property)
+  - Whether a retry of this call cannot double a side effect.
+- `same_operation(other: 'Operation')`
+  - Whether ``other`` is the same operation as this one.
+#### `Attempt`
+
+One recorded attempt of a governed call.
+
+#### `RetryOutcome`
+
+The result of a governed call. Failures are data, never exceptions.
+
+- `attempts_made` (property)
+#### `classify_http_result(status: int, headers: Mapping[str, str] | None=None, *, ok_statuses: frozenset[int]=frozenset(range(200, 300)))`
+
+Classify an HTTP result. ``None`` means the call succeeded.
+
+#### `RetryContract`
+
+Governs one outbound call under the retry/idempotency contract.
+
+- `execute(operation: Operation, call: Callable[[Operation], Any], *, classify: Callable[[Any], Failure] | None=None)`
+  - Run ``call`` under the contract.
+- `execute_strict(operation: Operation, call: Callable[[Operation], Any], *, classify: Callable[[Any], Failure] | None=None)`
+  - Like :meth:`execute`, but raises the terminal error.
+#### `assert_same_operation(original: Operation, retry: Operation)`
+
+Refuse a retry that is not the same operation.
 
 ### `retry_policy`
 
@@ -87193,6 +88575,10 @@ Append-only JSONL session transcripts.
 
 Raised for corruption that is not explainable by a crash at the tail.
 
+#### `ResumeRefusedError`
+
+A resume was refused; the run must not continue as if the session were clean.
+
 #### `new_session_id(*, now: float | None=None)`
 
 Sortable, collision-resistant identifier: ``ns-<utc>-<entropy>``.
@@ -87213,8 +88599,19 @@ Writer/reader for one session's JSONL transcript.
 - `record_user(message: UserMessage, *, agent: str='main')`
 - `record_system(message: SystemMessage, *, agent: str='main')`
 - `record_result(message: ResultMessage)`
+- `record_cancellation(tombstone: Any)`
+  - Record one cancellation tombstone in this session's transcript.
+- `tombstones(session_id: str | None=None)`
+  - The live tombstones of this session, in declaration order.
+- `record_cancellation_lift(tombstone: Any, lift: Any)`
+  - Record a named lift of a tombstone.
 - `read(session_id: str | None=None, *, strict: bool=True)`
 - `transcript(session_id: str | None=None, *, require_integrity: bool=False)`
+  - The provider transcript rebuilt from this session's records.
+- `resume_transcript(session_id: str | None=None, *, require_integrity: bool=False)`
+  - The transcript a resumed run starts from, plus the unwind outcome.
+- `unwound_calls(session_id: str | None=None)`
+  - The calls the shutdown unwind pass says never ran.
 - `list_sessions()`
 #### `load_jsonl(path: str | os.PathLike[str], *, strict: bool=True)`
 
@@ -94737,6 +96134,10 @@ Raised when an audit event kind is unknown or leaks banned keys.
 
 Build one ``audit.ndjson/1`` audit row for the tool-use ledger.
 
+#### `tool_use_failure_detail(failure: ToolFailure)`
+
+The audit detail for one typed failure.
+
 #### `ToolRecord`
 
 Frozen record of a registered tool.
@@ -94753,6 +96154,16 @@ Frozen record of one booked invocation decision.
 
 Pure read view of a registered parameter schema (no seq consumed).
 
+#### `ToolResult`
+
+What the dispatch boundary returns: a booking, or a typed failure.
+
+- `ok` (property)
+  - True when the call was booked.
+- `is_error` (property)
+  - True when the call failed (mirrors the tool_result field).
+- `to_tool_result()`
+  - The tool_result block for this result.
 #### `ToolStats`
 
 Ledger counts as data (not a record).
@@ -94765,6 +96176,10 @@ Deterministic tool registration and invocation-booking ledger.
   - Register a tool with a parameter schema; duplicates refused.
 - `invoke(tool_id: object, arguments: object, seq: object)`
   - Book one invocation decision; arguments validated fail-closed.
+- `invoke_result(tool_id: object, arguments: object, seq: object, *, tool_use_id: str='')`
+  - Invoke, and return a typed result instead of raising.
+- `invoke_denial(tool_id: object, denial_kind: str, seq: object, *, ends_turn: bool=False, summary: str='', remedy: Optional[ToolResultRemedy]=None, tool_use_id: str='')`
+  - Book a denial the host decided on, as a typed result.
 - `schema(tool_id: object, seq: object)`
   - Pure read view of a tool's parameter schema (no seq consumed).
 - `tool_record(tool_id: str)`

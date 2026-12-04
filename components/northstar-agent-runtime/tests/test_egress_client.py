@@ -163,5 +163,77 @@ class EgressResponseBoundaryTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 client._round_trip({"request_id": "r"})
 
+    def test_client_stores_and_resends_lease_per_session(self):
+        client = EgressClient("/var/run/northstar-egress/egress.sock")
+        wires = []
+        responses = iter((
+            json.dumps({"request_id": "r1", "status": "ok", "lease_id": "lease-one"}),
+            json.dumps({"request_id": "r2", "status": "ok", "lease_id": "lease-one"}),
+        ))
+        client._round_trip = lambda wire: (wires.append(dict(wire)) or next(responses))  # type: ignore[method-assign]
+        common = dict(agent_id="a", run_id="run", session_id="s", host="example.com", port=443, method="GET", path="/")
+        first = client.request(request_id="r1", **common)
+        client.request(request_id="r2", **common)
+        self.assertEqual(first.lease_id, "lease-one")
+        self.assertNotIn("lease_id", wires[0])
+        self.assertEqual(wires[1]["lease_id"], "lease-one")
+
+    def test_revoked_lease_stays_network_error_naming_lease(self):
+        client = self._client(json.dumps({"request_id": "r", "status": "error", "deny_code": "lease_revoked",
+                                          "reason": "lease lease-one revoked: network session terminated", "lease_id": "lease-one"}))
+        result = client.request(agent_id="a", run_id="run", session_id="s", host="example.com", port=443,
+                                method="GET", path="/", request_id="r")
+        self.assertEqual((result.status, result.deny_code), ("error", "lease_revoked"))
+        self.assertIn(result.lease_id, result.reason)
+
+    def test_malformed_lease_id_is_protocol_error(self):
+        client = self._client(json.dumps({"request_id": "r", "status": "ok", "lease_id": 7}))
+        result = client.request(agent_id="a", run_id="run", host="example.com", port=443,
+                                method="GET", path="/", request_id="r")
+        self.assertEqual(result.status, "protocol_error")
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdempotencyKeyBoundaryTests(unittest.TestCase):
+    """The agent may name the key; it may not smuggle the upstream header."""
+
+    def _client(self, response: str) -> EgressClient:
+        client = EgressClient("/var/run/northstar-egress/egress.sock")
+        client._round_trip = lambda _wire: response  # type: ignore[method-assign]
+        return client
+
+    def _request(self, client: EgressClient, **kwargs):
+        request_kwargs = {
+            "agent_id": "a", "run_id": "run", "host": "example.com", "port": 443,
+            "method": "POST", "path": "/", "request_id": "r",
+        }
+        request_kwargs.update(kwargs)
+        return client.request(**request_kwargs)
+
+    def test_a_valid_key_is_sent_as_a_wire_field(self):
+        sent: dict = {}
+        client = EgressClient("/var/run/northstar-egress/egress.sock")
+        client._round_trip = lambda wire: sent.update(wire) or json.dumps(  # type: ignore[method-assign]
+            {"request_id": "r", "status": "ok"}
+        )
+        self._request(client, idempotency_key="call-1")
+        self.assertEqual(sent.get("idempotency_key"), "call-1")
+
+    def test_a_malformed_key_is_rejected_before_transport(self):
+        client = self._client(json.dumps({"request_id": "r", "status": "ok"}))
+        for key in ("", "CALL-1", "call_1", "a" * 256):
+            with self.subTest(key=key[:16]):
+                result = self._request(client, idempotency_key=key)
+                self.assertEqual(result.status, "rejected")
+                self.assertIn("idempotency key", result.errors[0])
+
+    def test_no_key_means_no_wire_field(self):
+        sent: dict = {}
+        client = EgressClient("/var/run/northstar-egress/egress.sock")
+        client._round_trip = lambda wire: sent.update(wire) or json.dumps(  # type: ignore[method-assign]
+            {"request_id": "r", "status": "ok"}
+        )
+        self._request(client)
+        self.assertNotIn("idempotency_key", sent)
