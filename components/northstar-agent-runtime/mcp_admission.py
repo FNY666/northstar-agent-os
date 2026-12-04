@@ -151,6 +151,10 @@ KNOWN_VULNERABLE_PACKAGE_RANGES: dict[str, tuple[tuple[int, int, tuple[str, ...]
 #: Evidence: https://github.com/playb0t/mcp-remote-oauth-security/blob/main/docs/research-2026-11-19/README.md
 MCP_REMOTE_REVIEW_VERSION_RANGE = ((0, 1, 39), (0, 16, 7))
 
+#: Exact PyPI fixed release from the upstream mcp-server-git advisories.
+#: Match date-style exact pins only; the released fix is 2026.11.27.
+MCP_SERVER_GIT_FIXED_VERSION = (2026, 11, 27)
+
 #: Env var names that look like forwarded credentials (same shape as
 #: supply-chain-guard's CREDENTIAL_ENV_REGEX).
 CREDENTIAL_ENV_REGEX = re.compile(r"TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL", re.IGNORECASE)
@@ -384,6 +388,21 @@ def _mcp_remote_needs_review(spec: _PackageSpec) -> bool:
     return first <= version <= last
 
 
+def _mcp_server_git_is_affected(spec: _PackageSpec) -> bool:
+    """Whether an exact PyPI mcp-server-git date pin predates its published fix."""
+    if spec.ecosystem != "pypi" or spec.name != "mcp-server-git" or spec.version is None:
+        return False
+    match = re.fullmatch(r"(20\d{2})\.(\d{1,2})\.(\d{1,2})", spec.version)
+    if match is None:
+        return False
+    try:
+        time.strptime(spec.version, "%Y.%m.%d")
+    except ValueError:
+        return False
+    version = tuple(int(part) for part in match.groups())
+    return version < MCP_SERVER_GIT_FIXED_VERSION
+
+
 def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFinding, ...]:
     """Scan one server entry. Pure function: no IO, no network, no model."""
     findings: list[AdmissionFinding] = []
@@ -430,6 +449,23 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                             "Review the pinned release against upstream security notices before admission. "
                             "This advisory warning is based on bounded public tests and does not establish "
                             "production exploitability."
+                        ),
+                    )
+                )
+            elif _mcp_server_git_is_affected(spec):
+                findings.append(
+                    AdmissionFinding(
+                        rule="MCP_VULNERABLE_SERVER_PACKAGE",
+                        severity="high",
+                        server=name,
+                        message=(
+                            f'server "{name}" pins mcp-server-git@{spec.version}, listed as affected '
+                            "by upstream GHSA-6663-fm5v-gqm5 for repository-controlled Git LFS "
+                            "command execution"
+                        ),
+                        recommendation=(
+                            "Upgrade to the upstream fixed mcp-server-git release 2026.11.27 "
+                            "and verify the selected release before admission."
                         ),
                     )
                 )
