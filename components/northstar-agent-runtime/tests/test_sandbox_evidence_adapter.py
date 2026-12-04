@@ -94,6 +94,28 @@ class SandboxEvidenceAdapterTests(unittest.TestCase):
         with self.assertRaises(EvidenceError):
             verify_evidence(self.plan, raw)
 
+    def test_cgroup_snapshot_overrides_requested_limits(self):
+        raw = evidence_from_sandbox_result(
+            self.plan, self.request, self.result(), runtime_facts=self.facts,
+            cgroup_facts={
+                "cgroup_path": "/sys/fs/cgroup/northstar/run-1",
+                "effective_memory_max_bytes": 256 * 1024 * 1024,
+                "effective_pids_max": 128,
+                "effective_cpu_max_percent": 50,
+                "cgroup_enforced": True,
+            },
+        )
+        verified = verify_evidence(self.plan, raw, require_os_isolation=True)
+        self.assertEqual(verified.effective_memory_max_bytes, 256 * 1024 * 1024)
+        self.assertEqual(verified.effective_cpu_max_percent, 50)
+
+    def test_incomplete_cgroup_snapshot_is_refused(self):
+        with self.assertRaises(SandboxEvidenceAdapterError):
+            evidence_from_sandbox_result(
+                self.plan, self.request, self.result(), runtime_facts=self.facts,
+                cgroup_facts={"cgroup_path": "/sys/fs/cgroup/northstar/run-1"},
+            )
+
     def test_real_process_result_is_adapted_but_not_promoted(self):
         request = SandboxRequest(
             argv=("true",), cwd=self.workspace, workspace=self.workspace,

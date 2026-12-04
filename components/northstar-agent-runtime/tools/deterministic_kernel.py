@@ -30,6 +30,8 @@ _ALLOWED_NETWORK = {"none"}
 _ALLOWED_SECCOMP = {"required", "auto"}
 _MAX_ARG_BYTES = 64 * 1024
 _MAX_EVENT_BYTES = 256 * 1024
+_EVENT_FIELDS = {"schema", "run_id", "sequence", "kind", "payload", "previous_digest", "digest"}
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 class KernelError(ValueError):
@@ -64,6 +66,15 @@ def _safe_text(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value or "\x00" in value or "\n" in value:
         raise PolicyError(f"{field} must be a non-empty single-line string")
     return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object key: {key}")
+        result[key] = value
+    return result
 
 
 def _inside(child: Path, parent: Path) -> bool:
@@ -176,12 +187,19 @@ class DeterministicKernel:
         self.path = Path(event_path).absolute()
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
+    @classmethod
+    def read_only(cls, event_path: str | Path) -> list[dict[str, Any]]:
+        """Read and validate history without creating directories or writing files."""
+        instance = cls.__new__(cls)
+        instance.path = Path(event_path).absolute()
+        return instance._read()
+
     def _read(self) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
         try:
             lines = self.path.read_text(encoding="utf-8").splitlines()
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise EventIntegrityError("event history could not be read") from exc
         events: list[dict[str, Any]] = []
         previous = ""
@@ -189,11 +207,30 @@ class DeterministicKernel:
             if not line or len(line.encode("utf-8")) > _MAX_EVENT_BYTES:
                 raise EventIntegrityError(f"invalid event line {line_number}")
             try:
-                event = json.loads(line)
-            except json.JSONDecodeError as exc:
+                event = json.loads(line, object_pairs_hook=_reject_duplicate_json_keys)
+            except (json.JSONDecodeError, ValueError) as exc:
                 raise EventIntegrityError(f"invalid JSON at line {line_number}") from exc
-            if not isinstance(event, dict) or event.get("schema") != EVENT_SCHEMA:
+            if (
+                not isinstance(event, dict)
+                or set(event) != _EVENT_FIELDS
+                or event.get("schema") != EVENT_SCHEMA
+                or not isinstance(event.get("payload"), dict)
+            ):
                 raise EventIntegrityError(f"invalid event schema at line {line_number}")
+            run_id = event.get("run_id")
+            kind = event.get("kind")
+            sequence = event.get("sequence")
+            previous_digest = event.get("previous_digest")
+            digest = event.get("digest")
+            if (
+                not isinstance(run_id, str) or not run_id or "\x00" in run_id or "\n" in run_id
+                or not isinstance(kind, str) or not kind or "\x00" in kind or "\n" in kind
+                or isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1
+                or not isinstance(previous_digest, str)
+                or (previous_digest != "" and not _DIGEST_RE.fullmatch(previous_digest))
+                or not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest)
+            ):
+                raise EventIntegrityError(f"invalid event envelope at line {line_number}")
             expected_sequence = len(events) + 1
             if event.get("sequence") != expected_sequence or event.get("previous_digest") != previous:
                 raise EventIntegrityError(f"event chain discontinuity at line {line_number}")

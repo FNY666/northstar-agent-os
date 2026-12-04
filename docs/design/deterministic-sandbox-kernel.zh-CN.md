@@ -30,7 +30,9 @@ components/northstar-agent-runtime/tools/deterministic_kernel.py
 components/northstar-agent-runtime/tests/test_deterministic_kernel.py
 components/northstar-agent-runtime/tools/sandbox_evidence.py
 components/northstar-agent-runtime/tools/sandbox_evidence_adapter.py
+components/northstar-agent-runtime/tools/cgroup_v2_evidence.py
 components/northstar-agent-runtime/tests/test_sandbox_evidence.py
+components/northstar-agent-runtime/tests/test_cgroup_v2_evidence.py
 ```
 
 ## 威胁模型
@@ -120,6 +122,8 @@ descendant_pids
 验证器拒绝以下情况：计划摘要不匹配、有效资源限制比计划更宽、rootless 或只读挂载未证明、network 不是 `none`、required seccomp 未加载、cgroup 未生效、仍有 descendant PID，或证据自身摘要损坏。证据验证成功也只表示“宿主报告的边界与计划一致”，不替代内核实测；生产 verifier 仍应读取 cgroup、`/proc`、seccomp 状态和运行时返回的 profile 摘要。
 
 `sandbox_evidence_adapter.py` 将 `os_sandbox.SandboxResult` 和 `SandboxRequest` 转换为该合同的原始 JSON。它要求宿主显式提供 runtime/profile 摘要、rootless、只读挂载、cgroup 路径和 descendant 数量，不从退出码猜测这些事实。process backend 可以被记录用于诊断，但 `verify_evidence()` 永远拒绝它作为 OS 沙箱；只有 bwrap 或其他经过批准的强隔离 backend 才能进入 kernel completion gate。
+
+`cgroup_v2_evidence.py` 只读采集 delegated subtree 的 `memory.max`、`pids.max`、`cpu.max`、`memory.events`、`memory.pressure`、`pids.events` 和 `cgroup.procs`。它拒绝未限制的 `max`、缺失或格式错误的控制文件、越过允许 subtree 的路径和非法 PID。采集结果通过适配器的 `cgroup_facts` 参数覆盖请求中的期望值；因此完成门禁比较的是实际报告限制，而不是调用方自己声明的限制。
 
 ### `DeterministicKernel`
 

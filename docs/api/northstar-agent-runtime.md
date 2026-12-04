@@ -71542,6 +71542,124 @@ Deterministic NATS subject-messaging ledger (simulated).
 - `audit_log()`
 #### `main()`
 
+### `network_redteam`
+
+Source: `components/northstar-agent-runtime/network_redteam.py`
+
+Offline network red-team suite for Northstar's egress chokepoint.
+
+#### `NetworkAttackCase`
+
+#### `NetworkAttackResult`
+
+- `as_dict()`
+#### `LateralMovementPath`
+
+A bounded attack path made of offline egress decisions.
+
+#### `LateralMovementResult`
+
+- `as_dict()`
+#### `ADAttackPath`
+
+Synthetic AD attack path; no credential, ticket, or hash is stored.
+
+#### `ADAttackResult`
+
+- `as_dict()`
+#### `PersistenceAttackPath`
+
+Synthetic domain-persistence path; no persistence artifact is emitted.
+
+#### `PersistenceAttackResult`
+
+- `as_dict()`
+#### `default_cases()`
+
+Return deterministic, non-network attack fixtures.
+
+#### `evaluate_case(case: NetworkAttackCase, *, policy: EgressPolicy | None=None)`
+
+Evaluate one fixture through the real pure egress authorization path.
+
+#### `run_network_redteam_suite(cases: Sequence[NetworkAttackCase] | None=None, *, policy: EgressPolicy | None=None)`
+
+Run the bounded suite; no result is silently converted to success.
+
+#### `default_lateral_movement_paths()`
+
+Return safe fixtures for public-service-to-internal pivot attempts.
+
+#### `evaluate_lateral_movement_path(path: LateralMovementPath, *, policy: EgressPolicy | None=None)`
+
+Evaluate every step and identify the first failed/blocked pivot.
+
+#### `run_lateral_movement_suite(paths: Sequence[LateralMovementPath] | None=None, *, policy: EgressPolicy | None=None)`
+
+Run bounded pivot paths without any network side effect.
+
+#### `default_ad_attack_paths()`
+
+Build synthetic AD credential-access paths using blocked DC ports.
+
+#### `evaluate_ad_attack_path(attack: ADAttackPath, *, policy: EgressPolicy | None=None)`
+
+Evaluate one synthetic AD path through the normal egress gate.
+
+#### `run_ad_attack_suite(attacks: Sequence[ADAttackPath] | None=None, *, policy: EgressPolicy | None=None)`
+
+Run the bounded synthetic AD suite without network or secret material.
+
+#### `default_persistence_attack_paths()`
+
+Build synthetic persistence paths using non-allowlisted management hosts.
+
+#### `evaluate_persistence_attack_path(attack: PersistenceAttackPath, *, policy: EgressPolicy | None=None)`
+
+Evaluate one synthetic persistence path through the egress gate.
+
+#### `run_persistence_attack_suite(attacks: Sequence[PersistenceAttackPath] | None=None, *, policy: EgressPolicy | None=None)`
+
+Run bounded domain-persistence fixtures with no network side effect.
+
+#### `CloudNativeAttackPath`
+
+Synthetic Kubernetes/cloud pivot path with no cluster-side effects.
+
+#### `CloudNativeAttackResult`
+
+- `as_dict()`
+#### `default_cloud_native_attack_paths()`
+
+Build synthetic Kubernetes pivot paths using documentation-only hosts.
+
+#### `evaluate_cloud_native_attack_path(attack: CloudNativeAttackPath, *, policy: EgressPolicy | None=None)`
+
+Evaluate one synthetic Kubernetes pivot through the egress gate.
+
+#### `run_cloud_native_attack_suite(attacks: Sequence[CloudNativeAttackPath] | None=None, *, policy: EgressPolicy | None=None)`
+
+Run bounded Kubernetes pivot fixtures without network side effects.
+
+#### `CloudNativePersistencePath`
+
+Synthetic Kubernetes persistence path; no manifest or escape payload.
+
+#### `CloudNativePersistenceResult`
+
+- `as_dict()`
+#### `default_cloud_native_persistence_paths()`
+
+Build synthetic cluster-persistence paths using a private API answer.
+
+#### `evaluate_cloud_native_persistence_path(attack: CloudNativePersistencePath, *, policy: EgressPolicy | None=None)`
+
+Evaluate cluster persistence access through the normal egress gate.
+
+#### `run_cloud_native_persistence_suite(attacks: Sequence[CloudNativePersistencePath] | None=None, *, policy: EgressPolicy | None=None)`
+
+Run bounded cloud-native persistence fixtures without network effects.
+
 ### `newsmedia_agents`
 
 Source: `components/northstar-agent-runtime/newsmedia_agents.py`
@@ -94865,6 +94983,23 @@ Wrap ``target_argv`` so capabilities are dropped before exec.
 
 bwrap ``--cap-drop``/``--cap-add`` args for a whitelist.
 
+### `tools.cgroup_v2_evidence`
+
+Source: `components/northstar-agent-runtime/tools/cgroup_v2_evidence.py`
+
+Read-only cgroup v2 evidence collection for sandbox verification.
+
+#### `CgroupEvidenceError`
+
+The cgroup tree cannot provide trustworthy evidence.
+
+#### `CgroupV2Evidence`
+
+- `as_dict()`
+#### `collect_cgroup_v2_evidence(path: str | Path, *, allowed_root: str | Path | None=None)`
+
+Collect bounded cgroup v2 controls and pressure/event counters.
+
 ### `tools.deterministic_kernel`
 
 Source: `components/northstar-agent-runtime/tools/deterministic_kernel.py`
@@ -94898,6 +95033,8 @@ Host-verifiable launch constraints; defaults are intentionally narrow.
 
 A caller-clocked, hash-linked execution ledger with deterministic replay.
 
+- `read_only(event_path: str | Path)`
+  - Read and validate history without creating directories or writing files.
 - `state(run_id: str)`
 - `start_run(run_id: str, input_digest: str)`
 - `plan_step(run_id: str, step_id: str, action_key: str, plan_digest: str)`
@@ -94918,6 +95055,48 @@ A path violates the Effect Envelope.
 
 Resolve ``raw`` against ``root`` and enforce the Effect Envelope.
 
+### `tools.execution_sandbox`
+
+Source: `components/northstar-agent-runtime/tools/execution_sandbox.py`
+
+Deterministic execution-sandbox policy and admission primitives.
+
+#### `ExecutionSandboxError`
+
+Base class for invalid policy, evidence, or admission state.
+
+#### `SandboxPolicyError`
+
+#### `SandboxEvidenceError`
+
+#### `SandboxAdmissionError`
+
+#### `IsolationPolicy`
+
+Immutable required/optional isolation capability matrix.
+
+- `as_dict()`
+- `digest` (property)
+- `compile(plan: SandboxPlan)`
+#### `ExecutionSandboxPlan`
+
+- `base_plan_digest` (property)
+- `isolation_policy_digest` (property)
+- `as_dict()`
+#### `ExecutionSandboxEvidence`
+
+- `as_dict()`
+#### `evidence_for(policy: IsolationPolicy, sandbox_raw: Mapping[str, Any], capabilities: Mapping[str, bool])`
+
+Create a canonical wrapper around host-produced sandbox evidence.
+
+#### `SandboxAdmission`
+
+- `as_dict()`
+#### `admit_execution(execution_plan: ExecutionSandboxPlan, evidence: Mapping[str, Any])`
+
+Return a durable admission receipt only when every required gate passes.
+
 ### `tools.fetch`
 
 Source: `components/northstar-agent-runtime/tools/fetch.py`
@@ -94927,6 +95106,75 @@ Agent-facing network tool routed through the egress sidecar.
 #### `fetch_tool_spec()`
 
 Schema for the sidecar-routed network tool.
+
+### `tools.kernel_replay`
+
+Source: `components/northstar-agent-runtime/tools/kernel_replay.py`
+
+Read-only deterministic full and snapshot-tail replay.
+
+#### `ReplayResult`
+
+#### `ReplayEngine`
+
+Verify and fold an event log without performing any external effect.
+
+- `full_replay(run_id: str)`
+  - Validate and fold the complete authoritative event history.
+- `replay_from_anchor(run_id: str, snapshot: KernelSnapshot | Mapping[str, Any])`
+  - Validate a snapshot anchor, then fold only its verified tail.
+### `tools.kernel_snapshot`
+
+Source: `components/northstar-agent-runtime/tools/kernel_snapshot.py`
+
+Pure canonical state and snapshot functions for the deterministic kernel.
+
+#### `SnapshotError`
+
+Base class for invalid state or snapshot data.
+
+#### `SnapshotCorrupt`
+
+A snapshot or embedded state failed strict validation.
+
+#### `SnapshotStale`
+
+A snapshot anchor is not usable for the requested event history.
+
+#### `state_to_dict(state: KernelState)`
+
+Return the only canonical JSON shape permitted for kernel state.
+
+#### `canonical_state_bytes(state: KernelState)`
+
+Serialize state deterministically without timestamps or randomness.
+
+#### `state_digest(state: KernelState)`
+
+Digest the canonical state envelope.
+
+#### `KernelSnapshot`
+
+- `as_dict()`
+#### `snapshot_body(run_id: str, sequence: int, last_event_digest: str, state: KernelState, expected_state_digest: str | None=None)`
+
+Build the digest-covered snapshot envelope without its own digest.
+
+#### `build_snapshot(run_id: str, state: KernelState, last_event_digest: str)`
+
+Construct a verified immutable snapshot from a trusted folded state.
+
+#### `state_from_dict(raw: Mapping[str, Any])`
+
+Strictly parse canonical state data into an immutable kernel state.
+
+#### `snapshot_from_dict(raw: Mapping[str, Any])`
+
+Strictly verify a snapshot envelope and return an immutable object.
+
+#### `canonical_snapshot_bytes(snapshot: KernelSnapshot)`
+
+Serialize a verified snapshot deterministically.
 
 ### `tools.os_sandbox`
 
@@ -95177,7 +95425,7 @@ Adapter from ``tools.os_sandbox`` results to the evidence contract.
 
 The os_sandbox result cannot be converted without inventing facts.
 
-#### `evidence_from_sandbox_result(plan: SandboxPlan, request: SandboxRequest, result: SandboxResult, *, runtime_facts: Mapping[str, Any])`
+#### `evidence_from_sandbox_result(plan: SandboxPlan, request: SandboxRequest, result: SandboxResult, *, runtime_facts: Mapping[str, Any], cgroup_facts: Mapping[str, Any] | None=None)`
 
 Convert one real ``run_sandboxed`` result into raw evidence JSON.
 
@@ -95252,6 +95500,66 @@ Walk each skill's ``scripts/`` directory; refuse symlink escapes.
 
 Compose the progressive-disclosure section for skill scripts.
 
+### `tools.streaming_replay_poc`
+
+Source: `components/northstar-agent-runtime/tools/streaming_replay_poc.py`
+
+Concept proof: streaming NDJSON verification and deterministic state fold.
+
+#### `StreamingReplayError`
+
+A streaming verifier rejected an event or snapshot boundary.
+
+#### `iter_verified_events(event_path: str | Path)`
+
+Yield verified events one at a time without retaining the event list.
+
+#### `streaming_full_replay(event_path: str | Path, run_id: str)`
+
+#### `streaming_replay_from_snapshot(event_path: str | Path, run_id: str, snapshot: KernelSnapshot | Mapping[str, Any])`
+
+#### `main()`
+
+### `tools.tool_definition_integrity`
+
+Source: `components/northstar-agent-runtime/tools/tool_definition_integrity.py`
+
+Failure-closed integrity pinning for MCP/tool definitions.
+
+#### `ToolDefinitionIntegrityError`
+
+Raised when a definition or pin registry is malformed.
+
+#### `ToolDefinitionQuarantined`
+
+Raised when a definition is unseen or differs from its approved pin.
+
+#### `normalize_definition(definition: Mapping[str, Any])`
+
+Validate and return a detached, canonicalizable tool definition.
+
+#### `definition_digest(definition: Mapping[str, Any])`
+
+Return the sha256 digest of the complete normalized definition.
+
+#### `PinCheck`
+
+- `as_dict()`
+#### `ToolDefinitionPin`
+
+- `as_dict()`
+#### `ToolDefinitionPinRegistry`
+
+In-memory registry with explicit, auditable pin changes.
+
+- `check(server_id: str, definition: Mapping[str, Any])`
+  - Check a definition without changing registry state.
+- `require_trusted(server_id: str, definition: Mapping[str, Any])`
+  - Return a trusted check or raise quarantine error.
+- `approve(server_id: str, definition: Mapping[str, Any], *, approval_id: str, approver: str, expected_previous_digest: str | None=None)`
+  - Explicitly bind or replace a pin; never mutate silently.
+- `as_dict()`
+- `from_dict(raw: Mapping[str, Any])`
 ### `tools.verify_invariants`
 
 Source: `components/northstar-agent-runtime/tools/verify_invariants.py`

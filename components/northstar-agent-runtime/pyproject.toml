@@ -1036,6 +1036,7 @@ py-modules = [
     "mvcc_store",
     "nats_server",
     "negotiation_corpus_probes",
+    "network_redteam",
     "newsmedia_agents",
     "nist_csf",
     "no_token_monitor",
