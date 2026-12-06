@@ -53,6 +53,7 @@ _CODE_TERMINALS = frozenset(
         "error_permission_denied",
         "error_postconditions_failed",
         "error_session_busy",
+        "error_cancelled",
     }
 )
 _FORWARD = {

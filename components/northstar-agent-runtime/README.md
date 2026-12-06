@@ -1490,6 +1490,7 @@ condition arrives as an event, never as a raised exception:
 | `error_postconditions_failed` | the model stopped, but a declared workspace check did not hold |
 | `error_session_busy` | another live run holds this session's transcript; nothing was written |
 | `error_evidence_incomplete` | required evidence capture failed; the run may have had effects |
+| `error_cancelled` | the host requested cancellation and the run stopped at a governed boundary |
 | `error_during_execution`    | provider failure, malformed tool input, internal bug |
 
 The three ceilings are independent, each with its own subtype, so an operator can
@@ -1720,7 +1721,7 @@ size (`result_chars`), so truncation is visible instead of inferred.
 `0` success · `1` error_during_execution · `2` error_max_turns ·
 `3` error_max_tool_calls · `4` error_max_budget_usd · `5` error_permission_denied ·
 `6` error_postconditions_failed · `7` error_session_busy · `8` error_evidence_incomplete ·
-`64` usage or configuration error (nothing was run). Result errors and refusals
+`9` error_cancelled · `64` usage or configuration error (nothing was run). Result errors and refusals
 are printed to stderr; `--json` emits one object per event.
 
 `7` is separated from `1` on purpose, and from `64` too: `7` means the command was

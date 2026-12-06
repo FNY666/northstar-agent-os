@@ -22,6 +22,8 @@ exit code, so the shell can tell the outcomes apart:
 5      error_permission_denied
 6      error_postconditions_failed (a --verify / [[verify]] check did not hold)
 7      error_session_busy (another live run holds the session transcript)
+8      error_evidence_incomplete (required evidence could not be captured)
+9      error_cancelled (the host requested cancellation and the run stopped)
 64     usage or configuration error (nothing was run)
 =====  ==============================================
 

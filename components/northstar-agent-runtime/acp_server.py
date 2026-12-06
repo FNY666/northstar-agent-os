@@ -358,6 +358,8 @@ def _map_stop_reason(subtype: str) -> str | None:
         return "max_tokens"
     if subtype in {"error_permission_denied", "error_postconditions_failed"}:
         return "refusal"
+    if subtype == "error_cancelled":
+        return "cancelled"
     return None
 
 

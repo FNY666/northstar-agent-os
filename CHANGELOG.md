@@ -1,3 +1,26 @@
+## Unreleased — cooperative cancellation: a host can ask a run to stop
+
+Until now the only way to stop a run was to kill the process, which ends the
+transcript mid-write. `AgentRuntime` now exposes `request_cancel()`,
+`clear_cancel()` and `cancel_requested`, and the loop observes the request at
+three governed boundaries:
+
+* before the next generation — the model is not asked at all;
+* after the assistant returns without tool calls;
+* before each tool is dispatched, serial and parallel alike — the tool never
+  runs, and the refusal is in the denial ledger like every other declined action.
+
+**Cancellation is cooperative and says so.** A request never interrupts a provider
+call or a tool that is already in flight: a Python thread cannot safely kill
+arbitrary work, and pretending otherwise would corrupt the transcript rather than
+end it. A host that needs hard process cancellation must run the runtime in a
+separately supervised process.
+
+The run ends in a new terminal subtype, `error_cancelled` (exit `9`). The code
+is new on purpose: `6` is `error_postconditions_failed` and `7` is
+`error_session_busy`, and a consumer that reads `6` as "the claim did not hold"
+must not start reading it as "the caller went away".
+
 ## Unreleased — live-fire red team: a loopback range and ten real OWASP probes
 
 `dast_scanner.py` books "host-reported observations" and its own docstring draws

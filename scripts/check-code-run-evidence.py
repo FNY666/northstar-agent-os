@@ -32,13 +32,13 @@ MAX_DELIVERY_FILES = 200
 TERMINALS = {
     "success", "success_unverified", "error_max_turns", "error_max_tool_calls",
     "error_max_budget_usd", "error_during_execution", "error_permission_denied",
-    "error_postconditions_failed", "error_session_busy",
+    "error_postconditions_failed", "error_session_busy", "error_cancelled",
 }
 EXIT_CODES = {
     "success": 0, "success_unverified": 0, "error_during_execution": 1,
     "error_max_turns": 2, "error_max_tool_calls": 3, "error_max_budget_usd": 4,
     "error_permission_denied": 5, "error_postconditions_failed": 6,
-    "error_session_busy": 7,
+    "error_session_busy": 7, "error_cancelled": 9,
 }
 ACTIVE = {"created", "understanding", "planned", "executing", "verifying"}
 FORWARD = {
