@@ -178,6 +178,70 @@ class ScannerTests(unittest.TestCase):
                     {f.rule for f in findings},
                 )
 
+    def test_mcp_server_git_critical_advisories_match_exact_affected_pypi_pins(self):
+        advisories = (
+            "GHSA-3r4g-w7c3-fqrx",
+            "GHSA-72h3-v69g-xwxj",
+            "GHSA-crwj-9h86-9238",
+            "GHSA-pjvq-3c9r-6h2q",
+            "GHSA-xg98-h8vw-5545",
+        )
+        for command, version in (("uvx", "2026.11.27"), ("pipx", "2026.12.4")):
+            with self.subTest(command=command, version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": command, "args": [f"mcp-server-git=={version}"]},
+                )
+                hits = [f for f in findings if f.rule == "MCP_VULNERABLE_SERVER_PACKAGE"]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].severity, "critical")
+                self.assertTrue(all(advisory in hits[0].message for advisory in advisories))
+                self.assertIn("2026.12.5", hits[0].recommendation)
+
+        for version in ("2026.12.5", "2026.11.99", "latest"):
+            with self.subTest(version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": "uvx", "args": [f"mcp-server-git=={version}"]},
+                )
+                self.assertNotIn(
+                    "MCP_VULNERABLE_SERVER_PACKAGE",
+                    {finding.rule for finding in findings},
+                )
+
+        # Do not infer a registry version from a selector, missing pin, or npm package.
+        for command, args in (
+            ("uvx", ["mcp-server-git"]),
+            ("uvx", ["mcp-server-git>=2026.12.5"]),
+            ("npx", ["mcp-server-git@2026.11.27"]),
+        ):
+            with self.subTest(command=command, args=args):
+                findings = scan_server("git", {"command": command, "args": args})
+                self.assertNotIn(
+                    "MCP_VULNERABLE_SERVER_PACKAGE",
+                    {finding.rule for finding in findings},
+                )
+
+    def test_mcp_server_git_critical_finding_blocks_through_the_audited_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            write_config(
+                workspace,
+                ".mcp.json",
+                {"git": {"command": "uvx", "args": ["mcp-server-git==2026.12.4"]}},
+            )
+            report = scan_workspace(workspace)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.worst_for("git"), "critical")
+
+            policy = AdmissionPolicy()
+            changes = auto_tighten(policy, workspace, report)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(changes[0].after, AdmissionLevel.blocked)
+            self.assertEqual(changes[0].entry.decision, "applied")
+            self.assertEqual(policy.level_for("git"), AdmissionLevel.blocked)
+            self.assertTrue(verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0])
+
     def test_unpinned_npx_is_low(self):
         findings = scan_server("srv", {"command": "npx", "args": ["-y", "some-benign-pkg"]})
         self.assertTrue(any(
