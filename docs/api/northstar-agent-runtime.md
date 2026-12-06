@@ -9,6 +9,60 @@ Docstring-generated reference over the component's public modules (``ast``-extra
 
 ## Modules
 
+### `app_server`
+
+Source: `components/northstar-agent-runtime/app_server.py`
+
+Host-controlled local app-server for background Northstar runs.
+
+#### `AppServerError`
+
+A protocol, authorization, idempotency, or local app-server failure.
+
+- `as_dict()`
+#### `RunContext`
+
+Host-only context passed to a context-aware runtime factory.
+
+#### `RunManager`
+
+Bounded in-process background run manager.
+
+- `start(*, request_id: str, actor_id: str, prompt: str)`
+- `status(*, run_id: str, actor_id: str)`
+- `events(*, run_id: str, actor_id: str, from_sequence: int=0, limit: int=MAX_EVENT_PAGE)`
+- `cancel(*, run_id: str, actor_id: str)`
+- `wait(*, run_id: str, actor_id: str, timeout: float=10.0)`
+- `shutdown(*, timeout: float=10.0)`
+  - Request cooperative cancellation for active runs and wait boundedly.
+#### `validate_capabilities(capabilities: Mapping[str, Any])`
+
+Fail closed when a consumer receives an incompatible capability projection.
+
+#### `AppServer`
+
+Authenticated dispatcher plus an optional private Unix socket.
+
+- `handle_wire_line(line: bytes | str)`
+- `serve_forever()`
+- `start()`
+- `wait_ready(*, timeout: float=5.0)`
+  - Wait for ``start()`` to bind its socket or report startup failure.
+- `close()`
+  - Stop accepting socket traffic without changing run lifecycle.
+- `shutdown(*, timeout: float=10.0)`
+  - Close the transport, then request bounded cooperative run shutdown.
+#### `AppClient`
+
+Small authenticated client for the experimental Unix app-server.
+
+- `call(operation: str, *, request_id: str, actor_id: str, **fields: Any)`
+- `describe(*, request_id: str, actor_id: str)`
+- `start(*, request_id: str, actor_id: str, prompt: str)`
+- `status(*, request_id: str, actor_id: str, run_id: str)`
+- `events(*, request_id: str, actor_id: str, run_id: str, from_sequence: int=0, limit: int=MAX_EVENT_PAGE)`
+- `cancel(*, request_id: str, actor_id: str, run_id: str)`
+- `wait(*, request_id: str, actor_id: str, run_id: str, timeout_ms: int=DEFAULT_WAIT_MS)`
 ### `approval_rules`
 
 Source: `components/northstar-agent-runtime/approval_rules.py`

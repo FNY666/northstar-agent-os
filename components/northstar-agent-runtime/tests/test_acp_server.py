@@ -498,7 +498,7 @@ class AcpProtocolAndGovernanceTests(unittest.TestCase):
         manifest = json.loads((ev_path / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_version"], "northstar.runtime-evidence-manifest.v1")
         self.assertEqual(manifest["capture_policy"]["storage"], "digest-and-metadata-only")
-        self.assertTrue(manifest["ok"])
+        self.assertTrue(manifest["ok"], f"evidence capture reported errors: {manifest.get('errors')}")
         self.assertTrue(manifest["ledger"]["head_digest"])
         self.assertGreaterEqual(manifest["ledger"]["entry_count"], 2)
         self.assertTrue((ev_path / "ledger.jsonl").is_file())
