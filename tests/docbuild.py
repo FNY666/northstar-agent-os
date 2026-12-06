@@ -108,6 +108,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
     "northstar-codex-sidecar": ("sidecar", "transport", "service", "sidecar_socket"),
     "northstar-egress-sidecar": ("egress_sidecar", "egress_socket", "transport", "lease_table", "retry_contract_egress"),
     "northstar-agent-runtime": (
+        "app_server",
         "approval_rules",
         "cancellation_tombstone",
         "checkpoint_store",

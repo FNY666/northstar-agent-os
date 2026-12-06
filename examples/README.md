@@ -15,6 +15,7 @@ of the product.
 | [sdk](sdk/README.md) | embed one governed run in your own Python via `sdk.run()` — no subprocess, no API key; same gate refuses an unallowed Write | `python3 examples/sdk/run_sdk_demo.py` |
 | [ci-readonly-review](ci-readonly-review/README.md) | consumer CI recipe: governed, read-only agent review of a pull request, capped and audited; a template for *your* pipeline, not wired into this repository's CI | copy `run_review.sh` into your repo and read its comments |
 | [six-agent-team](six-agent-team/README.md) | bounded manager + five optional specialist profiles, using existing Task delegation; sequential children, shared parent budget, no new runtime code | follow its dry-run command; live model calls require an API key |
+| [app-server](app-server/README.md) | local host-owned control plane for background runs — HMAC-authenticated Unix-socket JSON-lines protocol, bounded prompts, cooperative cancellation | `python3 examples/app-server/run_offline.py` |
 
 Picking the right starting point:
 

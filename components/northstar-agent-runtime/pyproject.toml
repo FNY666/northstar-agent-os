@@ -50,6 +50,7 @@ northstar-agent-runtime = "cli:main"
 py-modules = [
     "_domain_base",
     "_version",
+    "app_server",
     "a2a_budget_combo",
     "a2a_gates",
     "a2abreak_probes",

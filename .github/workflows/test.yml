@@ -174,6 +174,7 @@ jobs:
           python -m cli run --workspace . --prompt smoke --scripted-text ok --dry-run | grep -q "no request was sent"
           python -m cli bench --json | python -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["failed"]==0, r'
           sh ../../examples/demo/run_offline.sh >/dev/null
+          python ../../examples/app-server/run_offline.py >/dev/null
       - name: Packaging smoke
         # `pip install .` must yield a working console script and importable
         # modules from any directory (lazy SDK imports keep this offline-safe).

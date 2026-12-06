@@ -1,3 +1,33 @@
+## Unreleased — the local app-server: a host-owned control plane for background runs
+
+The runtime could run a turn, but a host had no way to *own* a run: start one
+in the background, watch its events, wait for it with a bound, and stop it.
+`app_server.py` adds that surface, and it is deliberately narrow.
+
+**The wire can submit a prompt and nothing else.** A host constructs
+`RunManager` with a `runtime_factory`; the client can only send a bounded
+prompt and observe or cancel that host-owned run. It cannot choose a provider,
+workspace, Python callable, tool, or filesystem path — those are the host's
+seam, not the client's.
+
+**The optional Unix socket adds a versioned JSON-lines protocol** —
+`app.describe`, `run.start`, `run.status`, `run.events`, `run.wait`,
+`run.cancel`. Every request and response is HMAC-authenticated (compared in
+constant time), a completed response can be replayed by request id within a
+bounded in-memory cache, event pages are bounded, and the socket is private to
+the local filesystem (`chmod 0600`, and the path must be absolute and named
+`app.sock`).
+
+**Cancellation is cooperative.** A `run.cancel` asks the runtime to stop; a
+provider call or tool already in flight is allowed to finish, and the loop
+stops at its next governed boundary (see the cooperative-cancellation entry
+above). The manager never force-kills a thread.
+
+The registry is in memory. A real host that needs a durable transcript should
+configure the runtime's append-only session store. This is not a scheduler, a
+crash-recovery service, a public listener, an mTLS transport, or hosted
+execution.
+
 ## Unreleased — cooperative cancellation: a host can ask a run to stop
 
 Until now the only way to stop a run was to kill the process, which ends the
