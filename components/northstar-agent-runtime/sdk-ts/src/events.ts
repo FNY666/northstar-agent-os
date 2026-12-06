@@ -163,7 +163,8 @@ export const KNOWN_EVENT_TYPES = ["result", "system", "assistant", "user", "stre
  *
  * Only 0 is "the run did what you asked". 64 means nothing ran and the command needs fixing -
  * the one code a caller should never treat as a failed attempt - and 7 means another process
- * owns the session, which is a wait-and-retry rather than an error.
+ * owns the session, which is a wait-and-retry rather than an error. 9 means the host asked
+ * the run to stop and it stopped, which is neither success nor failure.
  */
 export const EXIT_CODES = {
   success: 0,
@@ -176,6 +177,7 @@ export const EXIT_CODES = {
   error_postconditions_failed: 6,
   error_session_busy: 7,
   error_evidence_incomplete: 8,
+  error_cancelled: 9,
 } as const;
 
 export type ResultSubtype = keyof typeof EXIT_CODES;

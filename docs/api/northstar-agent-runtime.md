@@ -7574,6 +7574,12 @@ One configured governed loop.
 - `api_tools()`
 - `describe()`
 - `pricing()`
+- `request_cancel()`
+  - Request cooperative cancellation at the next governed boundary.
+- `clear_cancel()`
+  - Clear a prior cancellation request before explicitly reusing a runtime.
+- `cancel_requested` (property)
+  - True once a cancellation has been requested and not yet cleared.
 - `run(prompt: str, *, resume: Sequence[Any] | None=None)`
   - Stream events for one run. Terminates in exactly one ResultMessage.
 - `run_collect(prompt: str, *, resume: Sequence[Any] | None=None)`
@@ -68348,6 +68354,12 @@ One configured governed loop.
 - `api_tools()`
 - `describe()`
 - `pricing()`
+- `request_cancel()`
+  - Request cooperative cancellation at the next governed boundary.
+- `clear_cancel()`
+  - Clear a prior cancellation request before explicitly reusing a runtime.
+- `cancel_requested` (property)
+  - True once a cancellation has been requested and not yet cleared.
 - `run(prompt: str, *, resume: Sequence[Any] | None=None)`
   - Stream events for one run. Terminates in exactly one ResultMessage.
 - `run_collect(prompt: str, *, resume: Sequence[Any] | None=None)`

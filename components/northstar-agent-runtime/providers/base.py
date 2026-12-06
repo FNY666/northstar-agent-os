@@ -41,6 +41,9 @@ ResultSubtype = Literal[
     # Ordered evidence capture was requested but could not produce a complete,
     # structurally valid bundle. Existing effects are never replayed or undone.
     "error_evidence_incomplete",
+    # The host asked the run to stop and the run reached a governed cancellation
+    # boundary. The work that had already happened stands; it is never rolled back.
+    "error_cancelled",
 ]
 
 RESULT_SUBTYPES: tuple[str, ...] = (
@@ -54,6 +57,7 @@ RESULT_SUBTYPES: tuple[str, ...] = (
     "error_postconditions_failed",
     "error_session_busy",
     "error_evidence_incomplete",
+    "error_cancelled",
 )
 
 SYSTEM_SUBTYPES: tuple[str, ...] = (
@@ -62,7 +66,7 @@ SYSTEM_SUBTYPES: tuple[str, ...] = (
 
 BlockKind = Literal["text", "tool_use", "tool_result", "thinking"]
 
-StopReason = Literal["end_turn", "tool_use", "max_tokens", "stop_sequence", "refusal"]
+StopReason = Literal["end_turn", "tool_use", "max_tokens", "stop_sequence", "refusal", "cancelled"]
 
 
 class ProviderError(RuntimeError):

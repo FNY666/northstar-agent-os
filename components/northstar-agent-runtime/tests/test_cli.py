@@ -814,6 +814,7 @@ class CeilingTests(unittest.TestCase):
                 # pipeline that reads 1 as "the run failed" and 7 as "try again".
                 "error_session_busy": 7,
                 "error_evidence_incomplete": 8,
+                "error_cancelled": 9,
             },
         )
 

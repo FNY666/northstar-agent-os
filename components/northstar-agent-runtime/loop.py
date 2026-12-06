@@ -28,6 +28,7 @@ import math
 import time
 import copy
 import json
+import threading
 from pathlib import Path
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Generator, Iterable, Iterator, Mapping, Sequence
@@ -1032,6 +1033,13 @@ class AgentRuntime:
                 "that quietly prints nothing is how a demo becomes a lie."
             )
         self.provider = provider
+        # Cooperative cancellation is the only safe cancellation boundary the
+        # runtime can promise: an in-flight provider request or tool is never
+        # force-killed from inside the loop. A host that needs hard process
+        # cancellation must run the runtime in a separately supervised process.
+        # The flag is observed before the next generation, after the assistant
+        # returns without tool calls, and before each tool is dispatched.
+        self._cancel_requested = threading.Event()
         self.providers: dict[str, Any] = dict(providers or {})
         self.hooks = hooks if isinstance(hooks, HookRegistry) else HookRegistry()
         self.agents = agents if isinstance(agents, AgentRegistry) else builtin_registry()
@@ -1608,6 +1616,26 @@ class AgentRuntime:
         pricing, estimated = price_for(self.config.model)
         return {"model": self.config.model, **pricing.as_dict(), "estimated": estimated}
 
+    def request_cancel(self) -> None:
+        """Request cooperative cancellation at the next governed boundary.
+
+        This never interrupts a provider request or a tool that is already in
+        flight. A host that needs hard process cancellation must place the
+        runtime in a separately supervised process: a Python thread cannot
+        safely kill arbitrary work, and pretending otherwise would corrupt the
+        run transcript instead of ending it.
+        """
+        self._cancel_requested.set()
+
+    def clear_cancel(self) -> None:
+        """Clear a prior cancellation request before explicitly reusing a runtime."""
+        self._cancel_requested.clear()
+
+    @property
+    def cancel_requested(self) -> bool:
+        """True once a cancellation has been requested and not yet cleared."""
+        return self._cancel_requested.is_set()
+
     # -- public entry points ----------------------------------------------
     def _retry_step(self, state: "_RunState", turn_index: int, error: BaseException, *, attempt: int, already_streamed: bool, span: Any):
         """Decide what a provider fault costs, and whether the turn gets another request.
@@ -2174,6 +2202,10 @@ class AgentRuntime:
                     )
                 yield self._finish(state, stop)
                 return
+            if self.cancel_requested:
+                state.errors.append("run cancellation requested before the next generation boundary")
+                yield self._finish(state, "error_cancelled")
+                return
             if should_compact(state.transcript, config.compaction_threshold_tokens):
                 outcome = self._compact(state, turn_index=turn_index)
                 if outcome.performed and outcome.boundary is not None:
@@ -2271,6 +2303,10 @@ class AgentRuntime:
 
                 calls = assistant.tool_uses
                 if not calls:
+                    if self.cancel_requested:
+                        state.errors.append("run cancellation requested after the generation boundary")
+                        yield self._finish(state, "error_cancelled")
+                        return
                     if (yield from self._finish_without_tools(state, turn_index, assistant)):
                         return
                     self._announce_audit_head()
@@ -3045,6 +3081,37 @@ class AgentRuntime:
         )
         return block, report
 
+    def _cancelled_block(
+        self, call: ToolUseBlock, state: _RunState, turn_index: int
+    ) -> tuple[ToolResultBlock, ToolCallReport]:
+        """The result a call gets when a cancellation was requested before it was dispatched.
+
+        The tool is never executed and never billed; the report records the call
+        as refused, and the refusal is in the denial ledger like every other
+        action the runtime declined to take.
+        """
+        reason = f"not executed: run cancellation was requested before {call.name} was dispatched"
+        state.denials.append(
+            Denial(
+                tool=call.name,
+                source="cancel:requested",
+                reason=reason,
+                agent=self.config.agent,
+                turn_index=turn_index,
+            )
+        )
+        block = ToolResultBlock(tool_use_id=call.id, content=reason, is_error=True)
+        report = ToolCallReport(
+            name=call.name,
+            call_id=call.id,
+            is_error=True,
+            denied=True,
+            permission_source="cancel:requested",
+            turn_index=turn_index,
+            agent=self.config.agent,
+        )
+        return block, report
+
     # -- tool dispatch -----------------------------------------------------
     def _run_tool_batch(
         self,
@@ -3106,6 +3173,12 @@ class AgentRuntime:
                 state.tool_reports.append(report)
                 halted = "error_max_tool_calls"
                 continue
+            if self.cancel_requested:
+                block, report = self._cancelled_block(call, state, turn_index)
+                results.append(block)
+                state.tool_reports.append(report)
+                halted = "error_cancelled"
+                continue
             block, report, fatal = self._dispatch(call, state, turn_index=turn_index, span=span)
             results.append(block)
             state.tool_reports.append(report)
@@ -3160,6 +3233,12 @@ class AgentRuntime:
                 early.append((block, report, "error_max_tool_calls"))
                 prepared.append(None)
                 halted = "error_max_tool_calls"
+                continue
+            if self.cancel_requested:
+                block, report = self._cancelled_block(call, state, turn_index)
+                early.append((block, report, "error_cancelled"))
+                prepared.append(None)
+                halted = "error_cancelled"
                 continue
             outcome = self._authorize_tool(call, spec, state, turn_index=turn_index, span=span)
             # A parallel batch never holds a delegation call (batch_is_parallel_safe

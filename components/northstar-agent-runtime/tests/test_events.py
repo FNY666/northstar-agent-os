@@ -54,6 +54,7 @@ class EventTypeTests(unittest.TestCase):
                 "error_postconditions_failed",
                 "error_session_busy",
                 "error_evidence_incomplete",
+                "error_cancelled",
             ),
         )
         # Pinned against the exit-code table as well: a subtype with no code is a result

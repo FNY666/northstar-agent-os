@@ -23,9 +23,10 @@ from __future__ import annotations
 from typing import Any
 
 #: Terminal convention for each result subtype (0 success … 5 permission, 6 postconditions,
-#: 7 session contention, 8 incomplete required evidence). Only 64 means "nothing was run
-#: and the operator should fix the command"; 8 means the run happened but its evidence
-#: could not be captured completely.
+#: 7 session contention, 8 incomplete required evidence, 9 cancelled). Only 64 means
+#: "nothing was run and the operator should fix the command"; 8 means the run happened
+#: but its evidence could not be captured completely; 9 means the host asked the run to
+#: stop and it stopped at a governed boundary.
 EXIT_CODES: dict[str, int] = {
     "success": 0,
     "success_unverified": 0,
@@ -39,6 +40,10 @@ EXIT_CODES: dict[str, int] = {
     "error_session_busy": 7,
     # Required evidence capture failed or left an unverifiable bundle.
     "error_evidence_incomplete": 8,
+    # The host requested cancellation and the run reached a governed boundary.
+    # 9 is a new code on purpose: reusing 6 (postconditions) or 7 (session busy)
+    # would make "the caller went away" indistinguishable from a failed claim.
+    "error_cancelled": 9,
 }
 
 
