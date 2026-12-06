@@ -1,3 +1,10 @@
+## Unreleased — refuse affected mcp-server-git pins
+
+The MCP Servers v2.7.0 release lists five critical `mcp-server-git`
+advisories and marks versions below `2026.12.5` as affected. The admission
+scanner now matches exact PyPI date pins below that fixed release. Critical
+findings use the existing audited, raise-only gate to block the server.
+
 ## Unreleased — the local app-server: a host-owned control plane for background runs
 
 The runtime could run a turn, but a host had no way to *own* a run: start one
