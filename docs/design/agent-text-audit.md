@@ -27,6 +27,23 @@ what the audit set out expecting:
    goal.  The file-level view said the opposite, and the file-level view
    was wrong.
 
+And one the ablation produced, which the brief should have anticipated
+and this audit's own tooling made hard to see:
+
+3. **The score saturated, so the pruning verdict is uninformative.**
+   Eighteen runs — two tasks × three conditions × three replicates — and
+   every one of them earned every public check and every hidden check.
+   The metric's spread across the whole experiment is **zero**, so the
+   pre-registered rule's verdict of "prune" (margin 0.0 against a
+   threshold of 2) is a statement about the instrument as much as about
+   the text.  The rule is applied and recorded; what it licenses is
+   scoped to what the measurement actually supports (section 5).
+
+   The measurement that *does* discriminate is the leak audit, and it is
+   unambiguous: **three skill bodies, eighteen runs, zero opens.**  Every
+   skill catalogue row was loaded into every context window and never
+   used.
+
 ---
 
 ## 1. The inventory
@@ -846,7 +863,7 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 355 tests) | 354 pass, 1 fail |
+| `tests/` (repository documentation, 357 tests) | 356 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
