@@ -296,6 +296,7 @@ jobs:
         run: |
           python3 tests/agent_text_vocabulary.py
           python3 tests/agent_text_rules.py
+          python3 tests/agent_text_measurements.py
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.

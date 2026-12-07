@@ -15,7 +15,7 @@ rules that the prose states and cannot enforce are now checks.
 Two results are worth stating up front, because both are the opposite of
 what the audit set out expecting:
 
-1. **Converting prose into checks saved 596 bytes out of 21883 — 2.7%.**
+1. **Converting prose into checks saved 739 bytes out of 21883 — 3.4%.**
    A pointer to a check costs about what the prose it replaces cost.  The
    value of the conversion is not the tokens; it is that the rules stop
    being *stated* and start being *true*.
@@ -210,6 +210,30 @@ Both were proven to fail on a clean worktree, not merely to pass:
 The worktree was then restored and both went green again, so the red was
 the defect and not the environment.
 
+### The audit's own numbers, as a check
+
+The audit kept hitting one failure mode: **a document that quotes a
+number drifts from the code that produced it.**  The pruning table's
+after-sizes were hand-typed; the total under them was hand-typed; the
+test count in the results table was hand-typed.  Each is a copy of
+something the tree can compute, and each can rot.
+
+So the copy is checked.  `tests/agent_text_measurements.py` reads the
+report's pruning table and compares every `after` size against the file
+on disk, and compares the stated total against the sum of the rows above
+it.  It is in CI next to the other two checks.
+
+It earned its keep immediately: it found that the report's "after" total
+said **21287** while the rows summed to **21144** — the total was wrong
+by 143 bytes, because the `northstar-verify` row had been written before
+that file's final size was settled.  The corrected saving is **739
+bytes (3.4%)**, not the 596 (2.7%) the report claimed.  The prose was
+not wrong in its argument; it was wrong in its arithmetic, and only a
+check could have said so.
+
+This is the brief's step 4 pointed at the audit itself: a recurring
+failure mode became a test, not another paragraph of prose.
+
 ### The test-file convention
 
 The logic lives in modules, not in test files, and the tests exercise
@@ -387,11 +411,11 @@ deleting.
 | `skills/security-audit/SKILL.md` | 12364 | 11896 | −468 |
 | `.claude/skills/northstar-batch/SKILL.md` | 2741 | 2671 | −70 |
 | `.claude/skills/northstar-verify/SKILL.md` | 2153 | 2090 | −63 |
-| **Total** | **21883** | **21287** | **−596** |
+| **Total** | **21883** | **21144** | **−739** |
 
 ### The finding the measurement produced
 
-**Converting prose into checks saved 596 bytes out of 21883 — 2.7%.**  An
+**Converting prose into checks saved 739 bytes out of 21883 — 3.4%.**  An
 earlier attempt saved only 519, because it replaced the deleted prose
 with pointers to the checks.
 
@@ -528,10 +552,11 @@ model run.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 339 tests) | 338 pass, 1 fail |
+| `tests/` (repository documentation, 346 tests) | 345 pass, 1 fail |
 | `components/northstar-agent-runtime` | pass |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
+| `tests/agent_text_measurements.py` | OK |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
 The bench's six failures are `denial.seccomp_filter_live_on_process`,
@@ -568,4 +593,6 @@ the diff and their baseline was already recorded.)
 | `tests/test_agent_text_vocabulary.py` | Its tests. |
 | `tests/agent_text_rules.py` | The root instructions' executable rules. |
 | `tests/test_agent_text_rules.py` | Its tests. |
+| `tests/agent_text_measurements.py` | The audit's own stated numbers, checked against the tree. |
+| `tests/test_agent_text_measurements.py` | Its tests. |
 | `.github/workflows/test.yml` | The "Agent-text checks" CI step. |

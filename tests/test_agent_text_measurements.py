@@ -1,0 +1,106 @@
+"""Tests for the audit's own measurement check.
+
+The check that reads the audit's stated numbers must itself be tested
+twice over: once on the real tree, and once on a tree where the numbers
+are wrong.  A check that has only ever passed is not a check.
+"""
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import agent_text_measurements as measurements  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class MeasurementDriftTests(unittest.TestCase):
+    """The check fires on drift, and stays quiet when there is none."""
+
+    def _copy_tree(self) -> Path:
+        """A throwaway copy of the repository's report and text files."""
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-measurements-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            ROOT / measurements.REPORT, directory / measurements.REPORT
+        )
+        for relative in (
+            "CLAUDE.md",
+            "skills/security-audit/SKILL.md",
+            ".claude/skills/northstar-batch/SKILL.md",
+            ".claude/skills/northstar-verify/SKILL.md",
+        ):
+            target = directory / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / relative, target)
+        return directory
+
+    def test_the_real_tree_has_no_drift(self):
+        self.assertEqual(measurements.all_problems(ROOT), [])
+
+    def test_the_pruning_table_is_read(self):
+        rows = measurements.pruning_table(ROOT)
+        self.assertIn("CLAUDE.md", rows)
+        self.assertIn("skills/security-audit/SKILL.md", rows)
+
+    def test_a_stale_after_size_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("| `CLAUDE.md` | 4625 | 4487 |", "| `CLAUDE.md` | 4625 | 9999 |"),
+            encoding="utf-8",
+        )
+        problems = measurements.pruning_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("CLAUDE.md", problems[0])
+        self.assertIn("9999", problems[0])
+
+    def test_a_total_that_does_not_sum_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("**21883** | **21144**", "**21883** | **21287**"),
+            encoding="utf-8",
+        )
+        problems = measurements.total_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("21287", problems[0])
+
+    def test_a_file_that_is_not_in_the_tree_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| `CLAUDE.md` | 4625 | 4487 |",
+                "| `docs/gone.md` | 100 | 50 |",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.pruning_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("not in the tree", problems[0])
+
+    def test_the_section_lookup_ignores_other_tables(self):
+        """The inventory table has the same shape and must not be read."""
+        rows = measurements.pruning_table(ROOT)
+        self.assertNotIn("examples/demo/workspace/AGENTS.md", rows)
+
+    def test_the_section_lookup_strips_the_section_number(self):
+        section = measurements._section(
+            measurements._report_text(ROOT), "What was pruned"
+        )
+        self.assertIn("**Total**", section)
+        self.assertNotIn("| File | Kind | Load | Bytes |", section)
+
+
+if __name__ == "__main__":
+    unittest.main()
