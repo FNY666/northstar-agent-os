@@ -152,6 +152,23 @@ artefacts (the template and the schema), not to dated records — a check
 that fails forever on a dated artefact is a check that gets deleted, and
 rewriting a record of what a past run actually did would falsify it.
 
+### Do the checks actually fire?
+
+A check that cannot fail is worse than no check: it is a false assurance.
+Both were proven to fail on a clean worktree, not merely to pass:
+
+* **The vocabulary check.**  Changing one boundary in the skill's prose
+  from `agent→permission-gate` to `agent→permission-gate-X` produced
+  `boundary in the prose but not the canonical list` — and the reverse
+  error, so the check is bidirectional.  A second boundary was broken the
+  same way, and the check named the right one.
+* **The rules check.**  A commit whose subject does not name the slice
+  produced `subject does not name the slice: 'a commit that does not name
+  its slice'`.
+
+The worktree was then restored and both went green again, so the red was
+the defect and not the environment.
+
 ### The test-file convention
 
 The logic lives in modules, not in test files, and the tests exercise
