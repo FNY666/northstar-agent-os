@@ -414,7 +414,28 @@ has a cost that is certain.
 
 ---
 
-## 8. Files
+## 8. Test results
+
+| Suite | Result |
+|---|---|
+| `tests/` (repository documentation, 333 tests) | 332 pass, 1 fail |
+| `components/northstar-agent-runtime` | pass |
+| `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
+| `tests/agent_text_rules.py` | OK |
+
+The one failure is
+`test_code_task_pack.CodeTaskPackTests::test_northstar_delivered_patch_passes_clean_fixture_evaluation`.
+It is **pre-existing relative to this slice**: it fails identically in a
+detached worktree at `1be3b896`, this branch's base commit, before any
+audit commit.  It is not this work's failure and is not reported as one.
+
+(The runtime component suite and the repository-documentation suite are the
+two the audit touched; the other six component suites were unchanged by
+the diff and their baseline was already recorded.)
+
+---
+
+## 9. Files
 
 | Path | What it is |
 |---|---|
