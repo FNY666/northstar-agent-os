@@ -206,6 +206,33 @@ config for the duration of the measurement.  Because it is identical
 across arms, it cannot bias the comparison; but it must be stated, and
 it is stated here.
 
+### Three harness bugs that looked like model failures
+
+The first runs of the ablation all scored **0.0**, with the subtype
+`error_postconditions_failed`.  That reads like "the model could not do
+the task", and it would have been the easiest thing in the world to
+publish that as a finding — that the full instructions hurt.  It was
+false.  The transcripts showed three separate harness bugs:
+
+1. **`max_output_tokens` truncated the turn.**  `sdk.RunOptions` defaults
+   to 4096, and `loop.py` passes it as the request's `max_tokens`, which
+   **overrides** the provider's own limit (`request.max_tokens or
+   self.max_tokens`).  The turns that hit the ceiling ended with
+   `stop_reason=max_tokens` and their tool call was dropped — so the
+   model could never reach `SubmitPlan`, and every run failed
+   identically.  Fixed at 16384.
+2. **The allow-list omitted the code-task tools.**  `allowed_tools`
+   decides what the permission gate auto-approves; a list without
+   `RepoMap`, `SearchCode`, `GitInspect`, `SubmitPlan`, `ApplyPatch` and
+   `RunCheck` makes the code-task protocol unsatisfiable.
+3. **The turn ceiling was too tight.**  25 turns was not enough to
+   explore, plan, edit and verify; 40 is.
+
+The lesson is the one the brief cares about: **a zero that is
+reproducible across every condition is a harness bug, not a result.**
+The check is to read the transcript — `stop_reason` on every assistant
+turn says which.
+
 ---
 
 ## 4. The scorecard
