@@ -546,6 +546,12 @@ audit's answer to "can a reader check this?": a reader with the patches
 and the task pack can reproduce the scorecard without spending a single
 model run.
 
+The harness itself ships, in
+`research/agent-text-ablation-2026-12/` — the task specs, the run
+driver, the merger, the scorecard, the blind judge, the transport, and
+the pre-pruning text snapshot the conditions are built from.  A report
+whose measurement cannot be re-run is an assertion, not a measurement.
+
 ---
 
 ## 8. Test results
@@ -595,4 +601,5 @@ the diff and their baseline was already recorded.)
 | `tests/test_agent_text_rules.py` | Its tests. |
 | `tests/agent_text_measurements.py` | The audit's own stated numbers, checked against the tree. |
 | `tests/test_agent_text_measurements.py` | Its tests. |
+| `research/agent-text-ablation-2026-12/` | The ablation harness and the pre-pruning text snapshot. |
 | `.github/workflows/test.yml` | The "Agent-text checks" CI step. |
