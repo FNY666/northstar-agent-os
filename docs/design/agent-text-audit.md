@@ -846,7 +846,7 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 353 tests) | 352 pass, 1 fail |
+| `tests/` (repository documentation, 355 tests) | 354 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
@@ -882,9 +882,17 @@ It is **pre-existing relative to this slice**: it fails identically in a
 detached worktree at `1be3b896`, this branch's base commit, before any
 audit commit.  It is not this work's failure and is not reported as one.
 
-(The runtime component suite and the repository-documentation suite are the
-two the audit touched; the other six component suites were unchanged by
-the diff and their baseline was already recorded.)
+The other seven component suites — `northstar-codex-sidecar` (53),
+`northstar-egress-sidecar` (57), `northstar-run-contract` (54),
+`northstar-run-evidence` (94), `northstar-host` (37),
+`northstar-durable-run` (231) and `northstar-agent-interop` (67) — are
+**all green** at this branch's HEAD.  The diff touches none of them.
+
+The claim that the diff changes nothing under `components/` is itself a
+check: `tests/agent_text_measurements.py` reads the base commit the
+report names and diffs it against HEAD, and fails if any component file
+changed.  A report that says "the component suite is a control" is only
+worth saying if the control is real.
 
 ---
 

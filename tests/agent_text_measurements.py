@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Sequence
 
@@ -471,6 +472,60 @@ def condition_drift(root: Path = ROOT) -> list[str]:
     return problems
 
 
+def component_diff_drift(root: Path = ROOT) -> list[str]:
+    """The report's claim that the diff touches no component code.
+
+    The runtime suite's 26 failures are described in the report as a
+    CONTROL -- the same failures at the base commit and at HEAD -- and
+    that is only true if the branch changes nothing under `components/`.
+    The claim is therefore checkable: the diff against the base commit
+    must not touch the component tree.
+
+    The git commands run against the real repository and the report is
+    read from ``root``, so the check can be exercised on a copy of the
+    report without a second clone.
+    """
+    section = _section(_report_text(root), "Test results")
+    if "changes nothing under" not in section:
+        return []
+    base = _base_commit(root)
+    if base is None:
+        return []
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "diff", "--name-only", base, "HEAD", "--", "components/"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    changed = [line for line in result.stdout.splitlines() if line.strip()]
+    if changed:
+        return [
+            "the report says the diff changes nothing under components/, "
+            "but these changed: " + ", ".join(changed[:5])
+        ]
+    return []
+
+
+def _base_commit(root: Path) -> str | None:
+    """The commit the branch's diff is measured against.
+
+    The report names its base commit explicitly, so the check reads the
+    name from the report rather than guessing: a check that guessed the
+    base would be checking a different thing than the report claims.
+    """
+    text = _report_text(root)
+    match = re.search(r"`([0-9a-f]{7,40})`, this branch's base commit", text)
+    if not match:
+        return None
+    sha = match.group(1)
+    exists = subprocess.run(
+        ["git", "-C", str(ROOT), "cat-file", "-e", f"{sha}^{{commit}}"],
+        capture_output=True,
+        timeout=60,
+    )
+    return sha if exists.returncode == 0 else None
+
+
 def all_problems(root: Path = ROOT) -> list[str]:
     """Every drift between the audit's stated numbers and the tree's."""
     problems: list[str] = []
@@ -480,6 +535,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(scorecard_drift(root))
     problems.extend(condition_drift(root))
     problems.extend(saturation_drift(root))
+    problems.extend(component_diff_drift(root))
     return problems
 
 

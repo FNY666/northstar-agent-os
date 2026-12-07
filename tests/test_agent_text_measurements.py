@@ -229,6 +229,28 @@ class MeasurementDriftTests(unittest.TestCase):
         self.assertTrue(problems)
         self.assertIn("recorded in both", " ".join(problems))
 
+    def test_a_diff_that_touches_a_component_is_reported(self):
+        """The report says the diff changes nothing under components/."""
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        # Point the report at a base commit that DID change a component
+        # file, so the guard has something to catch.
+        report.write_text(
+            text.replace(
+                "`1be3b896`, this branch's base commit",
+                "`1aecc029`, this branch's base commit",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.component_diff_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("changes nothing under components", " ".join(problems))
+
+    def test_the_component_diff_is_clean_at_the_reported_base(self):
+        """The guard does not fire against the base the report names."""
+        self.assertEqual(measurements.component_diff_drift(ROOT), [])
+
     def test_the_scorecard_is_read(self):
         rows = measurements.scorecard_rows(ROOT)
         self.assertIn("A-full", rows)
