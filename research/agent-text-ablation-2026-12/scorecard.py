@@ -122,20 +122,36 @@ def never_opened(
     and never opened cost context and bought nothing.
 
     The comparison is on the BASENAME, because the catalogue names a skill
-    by its path (``CLAUDE.md``, ``.claude/skills/<name>/SKILL.md``) while
+    by its path (``CLAUDE.md``, ``.northstar/skills/<name>/SKILL.md``) while
     the transcript records the path the model actually opened inside the
     workspace.  Matching on the basename keeps the two comparable without
     pretending the prefix is the same.
+
+    The basename is only sound when it is UNIQUE.  Three different skills
+    are all called ``SKILL.md``, so a bare basename match would mark all
+    three as opened the moment one of them was opened -- and the leak
+    audit would under-report exactly what it exists to find.  A basename
+    that more than one listed file shares is therefore matched on the
+    skill's own DIRECTORY NAME instead, which is the distinctive part of
+    the path.
     """
     opened: set[str] = set()
     for entry in grouped.values():
         for path in entry.opened_files:
             opened.add(path)
             opened.add(path.rsplit("/", 1)[-1])
+    basenames = [path.rsplit("/", 1)[-1] for path in listed_in_prompt]
+    shared = {base for base in basenames if basenames.count(base) > 1}
     never: list[str] = []
     for path in listed_in_prompt:
         base = path.rsplit("/", 1)[-1]
-        if path in opened or base in opened:
+        if base in shared:
+            # A shared basename: match on the skill's own directory name,
+            # which is the distinctive part of the path.
+            folder = path.rsplit("/", 2)[-2] if "/" in path else path
+            if any(folder in opened_path for opened_path in opened):
+                continue
+        elif path in opened or base in opened:
             continue
         never.append(path)
     return sorted(never)

@@ -145,8 +145,8 @@ class MeasurementDriftTests(unittest.TestCase):
         text = report.read_text(encoding="utf-8")
         report.write_text(
             text.replace(
-                "| **A-full** | root instructions + skill catalogue | 5803 | 1444 |",
-                "| **A-full** | root instructions + skill catalogue | 9999 | 1444 |",
+                "| **A-full** | root instructions + skill catalogue | 5853 | 1456 |",
+                "| **A-full** | root instructions + skill catalogue | 9999 | 1456 |",
             ),
             encoding="utf-8",
         )

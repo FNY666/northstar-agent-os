@@ -392,14 +392,14 @@ def _condition_text(root: Path, condition: str) -> str | None:
     catalogue: list[str] = []
     for skill_file in sorted(snapshot.rglob("SKILL.md")):
         name, description = _frontmatter(skill_file)
-        relative = skill_file.relative_to(snapshot).as_posix()
+        folder = name or skill_file.parent.name
         catalogue.append(
             json.dumps(
                 {
                     "description": description,
-                    "name": name or skill_file.parent.name,
-                    "path": relative,
-                    "source": "workspace",
+                    "name": folder,
+                    "path": f".northstar/skills/{folder}/SKILL.md",
+                    "source": "workspace:.northstar",
                     "trust": "low",
                 },
                 ensure_ascii=False,

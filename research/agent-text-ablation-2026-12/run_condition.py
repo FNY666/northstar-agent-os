@@ -155,18 +155,24 @@ def _catalogue_rows() -> list[str]:
     same fields, so the model sees the same catalogue it would see in a
     real run -- and so the paths in it are the paths the leak audit
     watches for.
+
+    The paths are the ones the runtime would report: a skill discovered
+    under the workspace's ``.northstar/skills`` tree.  The snapshot keeps
+    the repository's own layout (``.claude/skills/...``, ``skills/...``)
+    so the snapshot is byte-identical to the pre-pruning tree, and the
+    path is rewritten here to the installed location.
     """
     rows: list[str] = []
     for skill_file in sorted(_TEXTSETS.rglob("SKILL.md")):
         name, description = _frontmatter(skill_file)
-        relative = skill_file.relative_to(_TEXTSETS).as_posix()
+        folder = name or skill_file.parent.name
         rows.append(
             json.dumps(
                 {
                     "description": description,
                     "name": name or skill_file.parent.name,
-                    "path": relative,
-                    "source": "workspace",
+                    "path": f".northstar/skills/{folder}/SKILL.md",
+                    "source": "workspace:.northstar",
                     "trust": "low",
                 },
                 ensure_ascii=False,
@@ -183,7 +189,15 @@ def install_skills(condition: str, workspace: Path) -> tuple[str, ...]:
     A skill is only reachable if it exists on disk at the path the
     catalogue names.  The runtime loads a skill body through the Read tool
     at that path, so the audit installs the snapshot's skills under the
-    workspace's ``.claude/skills/`` and the model opens them there.
+    workspace's ``.northstar/skills/`` and the model opens them there.
+
+    ``.northstar/skills`` is the directory the runtime actually scans
+    (``skills.SKILLS_DIRECTORY``).  The repository's own skills live
+    under ``.claude/skills`` and ``skills/``, which the runtime's
+    *discovery* does not read -- those trees are for the host's skill
+    tooling.  Installing here instead of there keeps the catalogue's
+    paths the ones a real run would carry, which is what makes the leak
+    audit's paths meaningful.
 
     Condition C installs nothing: "0 skills / extra documents" is the
     point of that arm.
@@ -193,7 +207,7 @@ def install_skills(condition: str, workspace: Path) -> tuple[str, ...]:
     installed: list[str] = []
     for skill_file in sorted(_TEXTSETS.rglob("SKILL.md")):
         name, _description = _frontmatter(skill_file)
-        target_dir = workspace / ".claude" / "skills" / (name or skill_file.parent.name)
+        target_dir = workspace / ".northstar" / "skills" / (name or skill_file.parent.name)
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / "SKILL.md"
         shutil.copy2(skill_file, target)

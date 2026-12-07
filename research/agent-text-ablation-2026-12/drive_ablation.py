@@ -37,9 +37,9 @@ DEFAULT_TASKS = ("py-sec-001-archive-path", "py-bug-001-bounded-retry")
 #: was only listed cost its listing row and bought nothing.
 LISTED_IN_PROMPT = (
     "CLAUDE.md",
-    ".claude/skills/northstar-batch/SKILL.md",
-    ".claude/skills/northstar-verify/SKILL.md",
-    ".claude/skills/security-audit/SKILL.md",
+    ".northstar/skills/northstar-batch/SKILL.md",
+    ".northstar/skills/northstar-verify/SKILL.md",
+    ".northstar/skills/security-audit/SKILL.md",
 )
 
 

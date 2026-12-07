@@ -298,8 +298,8 @@ experiment measured and the arm the report describes are the same text.
 
 | Condition | Instructions | Bytes | Tokens |
 |---|---|---|---|
-| **A-full** | root instructions + skill catalogue | 5803 | 1444 |
-| **B-domain** | skill catalogue only | 1176 | 294 |
+| **A-full** | root instructions + skill catalogue | 5853 | 1456 |
+| **B-domain** | skill catalogue only | 1226 | 306 |
 | **C-minimal** | one paragraph, no skills | 240 | 60 |
 
 ### A host constraint that applies equally to all three
@@ -391,6 +391,46 @@ scorecard is recomputable from the artefact the run left behind.
 
 The corrected score for that first run is **100.0**, not 50.0.
 
+### A fifth bug: a catalogue the runtime would never emit
+
+The catalogue the harness put in the system prompt named skills at
+`.claude/skills/<name>/SKILL.md` and `skills/security-audit/SKILL.md`,
+with `"source": "workspace"`.  The runtime's own skill discovery
+(`skills.discover_skills`) scans **`.northstar/skills`** and nothing
+else.  A skill in `.claude/skills/` — which is where this repository
+keeps its own — is **never discovered**, never listed, and never offered
+to a model.
+
+So the harness was measuring a catalogue of three rows that a real run
+would not have shown the model at all, at paths the model could not have
+opened.  The runs were still valid — the model was still offered three
+descriptions, and it still opened none of them, which is the leak
+audit's finding — but the catalogue was fabricated rather than
+reproduced, and the byte counts did not describe the text a real run
+carries.
+
+The fix installs the snapshot's skills under `.northstar/skills/` and
+names them there, so the catalogue is what
+`skills.skill_listing` would actually emit, including its
+`"source": "workspace:.northstar"`.  The arms' sizes move accordingly:
+`A-full` 5803 → **5853** bytes (1444 → **1456** tokens), `B-domain`
+1176 → **1226** bytes (294 → **306** tokens), `C-minimal` unchanged at
+240.
+
+A related bug sat in the leak audit itself.  `never_opened` matched the
+catalogue's paths against the transcript's opens **by basename**, and
+all three skills are called `SKILL.md` — so the moment the model opened
+*one* skill, all three would have been marked opened and the audit
+would have under-reported the very thing it exists to find.  It now
+matches a shared basename on the skill's directory name instead.
+
+Both bugs are of the same family as the first four: **the experiment
+measured something the product does not do**, and only reading the
+runtime's code rather than its documentation revealed it.  The rule for
+the reader is the one this audit has used all along: when the harness's
+story and the product's code disagree, the code wins, and the
+difference is a bug until proven otherwise.
+
 ---
 
 ## 4. The scorecard
@@ -401,8 +441,8 @@ Pre-registered rule, fixed before any run: **the larger text set is deleted unle
 
 | Condition | Runs | Median score | Mean | Public checks | Hidden suite | Per-test counts | Blind judge (median) | Instruction tokens |
 |---|---|---|---|---|---|---|---|---|
-| `A-full` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 1444 |
-| `B-domain` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 294 |
+| `A-full` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 1456 |
+| `B-domain` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 306 |
 | `C-minimal` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 60 |
 
 #### The rule, applied
@@ -414,9 +454,9 @@ Pre-registered rule, fixed before any run: **the larger text set is deleted unle
 
 #### Listed in the prompt, never opened
 
-* `.claude/skills/northstar-batch/SKILL.md`
-* `.claude/skills/northstar-verify/SKILL.md`
-* `.claude/skills/security-audit/SKILL.md`
+* `.northstar/skills/northstar-batch/SKILL.md`
+* `.northstar/skills/northstar-verify/SKILL.md`
+* `.northstar/skills/security-audit/SKILL.md`
 * `CLAUDE.md`
 
 ### How to read it
@@ -486,7 +526,7 @@ Every arm's blind-judge median was **94.0**.  The pre-registered margin
 was **0.0 points** in both comparisons, against a threshold of 2.
 
 The rule, applied mechanically, says: **prune**.  The full instruction
-set (1444 tokens) did not beat a single paragraph (60 tokens) by the
+set (1456 tokens) did not beat a single paragraph (60 tokens) by the
 margin the rule requires.  It did not beat it at all.
 
 **But the instrument had no dynamic range to lose.**  The score's
@@ -537,7 +577,7 @@ use them.
 **What this does not show.**  Two tasks are not a general claim about
 agent text, and a saturated score is not a general claim about
 anything.  What the experiment establishes is *bounded*: for tasks of
-this shape, 1444 tokens of root instructions and a skill catalogue did
+this shape, 1456 tokens of root instructions and a skill catalogue did
 not measurably improve a score that could not have shown it either way.
 
 The catalogue rows are the clearest cost in the whole audit: they are
