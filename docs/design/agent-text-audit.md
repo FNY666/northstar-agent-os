@@ -422,6 +422,13 @@ has a cost that is certain.
 | `components/northstar-agent-runtime` | pass |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
+| `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
+
+The bench's two failures are `denial.seccomp_filter_live_on_process` and
+`denial.seccomp_payload_cannot_loosen` — both the same host kernel
+limitation the ablation hit (no `CONFIG_SECCOMP_FILTER`, so the seccomp
+layer cannot initialise).  Neither is caused by this work, and the
+per-track numbers match the baseline exactly.
 
 The one failure is
 `test_code_task_pack.CodeTaskPackTests::test_northstar_delivered_patch_passes_clean_fixture_evaluation`.
