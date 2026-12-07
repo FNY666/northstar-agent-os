@@ -6,6 +6,7 @@ are wrong.  A check that has only ever passed is not a check.
 """
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 import tempfile
@@ -131,6 +132,32 @@ class MeasurementDriftTests(unittest.TestCase):
         rows = measurements.classification_table(ROOT)
         self.assertIn("CLAUDE.md", rows)
         self.assertIn("skills/security-audit/SKILL.md", rows)
+
+    def test_a_scorecard_that_does_not_match_the_runs_is_reported(self):
+        """The report's scorecard must be the one the runs produce."""
+        tree = self._copy_tree()
+        runs = tree / measurements.RUNS
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / "recorded.raw.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "condition": "A-full",
+                        "task_id": "py-sec-001-archive-path",
+                        "replicate": 1,
+                        "score": 42.0,
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.scorecard_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("42.0", " ".join(problems))
+
+    def test_the_scorecard_is_read(self):
+        rows = measurements.scorecard_rows(ROOT)
+        self.assertIn("A-full", rows)
 
     def test_the_section_lookup_strips_the_section_number(self):
         section = measurements._section(

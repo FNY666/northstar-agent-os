@@ -17,6 +17,7 @@ failure mode becomes a test, not another paragraph of prose.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from pathlib import Path
 from typing import Sequence
@@ -205,12 +206,104 @@ def classification_drift(root: Path = ROOT) -> list[str]:
     return problems
 
 
+#: The scorecard's row format:
+#: ``| `condition` | runs | median | mean | ... |``.
+_SCORECARD_ROW = re.compile(
+    r"^\|\s*`(?P<condition>[A-C]-[a-z]+)`\s*\|\s*(?P<runs>\d+)\s*\|\s*"
+    r"(?P<median>[\d.]+)\s*\|\s*(?P<mean>[\d.]+)\s*\|",
+    re.MULTILINE,
+)
+
+#: Where the measured runs live, relative to the repository root.
+RUNS = Path("research/agent-text-ablation-2026-12/runs")
+
+
+def scorecard_rows(root: Path = ROOT) -> dict[str, tuple[int, float, float]]:
+    """The report's scorecard rows: condition -> (runs, median, mean)."""
+    section = _section(_report_text(root), "The scorecard")
+    rows: dict[str, tuple[int, float, float]] = {}
+    for match in _SCORECARD_ROW.finditer(section):
+        rows[match.group("condition")] = (
+            int(match.group("runs")),
+            float(match.group("median")),
+            float(match.group("mean")),
+        )
+    return rows
+
+
+def _measured_conditions(root: Path = ROOT) -> dict[str, list[float]]:
+    """The scores per condition, from the recorded runs."""
+    runs = root / RUNS
+    if not runs.is_dir():
+        return {}
+    scores: dict[str, list[float]] = {}
+    for path in sorted(runs.glob("*.raw.json")):
+        try:
+            documents = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        for document in documents:
+            condition = document.get("condition")
+            if not condition:
+                continue
+            scores.setdefault(condition, []).append(float(document.get("score") or 0.0))
+    return scores
+
+
+def scorecard_drift(root: Path = ROOT) -> list[str]:
+    """The report's scorecard does not match the recorded runs.
+
+    The scorecard is generated from the runs by the ablation harness, so
+    it is checkable like every other measurement in the report: the run
+    count, the median and the mean must be the ones the recorded runs
+    produce.
+    """
+    measured = _measured_conditions(root)
+    if not measured:
+        return []
+    problems: list[str] = []
+    for condition, (runs, median, mean) in sorted(scorecard_rows(root).items()):
+        scores = measured.get(condition)
+        if not scores:
+            problems.append(
+                f"the scorecard reports {condition} but no recorded run produced it"
+            )
+            continue
+        if runs != len(scores):
+            problems.append(
+                f"the scorecard says {condition} has {runs} runs; "
+                f"{len(scores)} are recorded"
+            )
+        actual_median = _median(scores)
+        actual_mean = round(sum(scores) / len(scores), 2)
+        if median != actual_median:
+            problems.append(
+                f"the scorecard says {condition} has median {median}; "
+                f"the runs give {actual_median}"
+            )
+        if mean != actual_mean:
+            problems.append(
+                f"the scorecard says {condition} has mean {mean}; "
+                f"the runs give {actual_mean}"
+            )
+    return problems
+
+
+def _median(values: Sequence[float]) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[middle])
+    return (float(ordered[middle - 1]) + float(ordered[middle])) / 2.0
+
+
 def all_problems(root: Path = ROOT) -> list[str]:
     """Every drift between the audit's stated numbers and the tree's."""
     problems: list[str] = []
     problems.extend(pruning_drift(root))
     problems.extend(total_drift(root))
     problems.extend(classification_drift(root))
+    problems.extend(scorecard_drift(root))
     return problems
 
 
