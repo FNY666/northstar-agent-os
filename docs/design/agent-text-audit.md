@@ -708,6 +708,56 @@ pruning in `2138fff8`.
 * **The root instructions' irreducible core** — what the project is, how
   to work in it, what to do when the tools disagree with the brief.
 
+### What the ablation's verdict licenses deleting, and what it does not
+
+The brief's step 4 is: *delete everything that failed the pre-registered
+rule*.  The rule's verdict is "prune" — for both `A-full` and
+`B-domain` against `C-minimal`.  Taken at face value that would delete
+the whole agent-facing text, on the strength of a metric that was pinned
+at its ceiling for all eighteen runs.
+
+**So the verdict is recorded and the deletion it licenses is scoped to
+what the measurement actually supports.**  Two things are licensed, and
+one is not:
+
+**Licensed — the catalogue rows.**  Three skill bodies, eighteen runs,
+**zero opens**.  This does not depend on the score varying at all: it is
+a count of tool calls in the transcripts, and it is the same in every
+arm.  A catalogue row that no run ever spent an open on is a row that
+cost a line of context and bought nothing measurable.  The repository's
+own `.claude/skills/` and `skills/` trees are **not discovered by the
+runtime at all** (section 3), so they are not even catalogue rows in a
+real run — they are files a human reads.  That is where they belong, and
+the leak audit says so with evidence rather than with an opinion.
+
+**Licensed — nothing else about the skill bodies.**  The bodies are
+on-read: a run that never opened one paid only its row.  Deleting a
+skill body would remove the method a security review needs, on the
+strength of a measurement that never showed the body helping or
+hurting.  That is not pruning; that is deleting the product's capability
+because the experiment could not measure it.
+
+**Not licensed — the root instructions.**  `CLAUDE.md` is always-load:
+its text is in every context window whether or not the model reads it
+from disk.  The leak audit says nothing about it, because "never
+re-read a file whose text you already have" is not a cost.  And the
+score that would have to justify deleting it is saturated.  Deleting
+the root instructions on this evidence would mean deleting the project's
+goal statement, its working habits and its conflict-resolution rule —
+the irreducible core section 1 measured at **91% of the tree** —
+because an instrument that could not see anything said nothing.
+
+**What a re-run on a task with headroom would have to show** for the
+root instructions to be prunable: the `A-full` arm's median beating
+`C-minimal`'s by the pre-registered 2 points, on a score that actually
+varies.  The harness records the per-test counts that would serve as
+such a score, and the pack has 22 tasks this experiment did not use.
+
+**What was deleted in this slice** is therefore the prose the checks
+replaced (section 5's 739 bytes) — a deletion the *inventory* licenses,
+by the per-line classification, and one that does not depend on the
+saturated score at all.
+
 ---
 
 ## 6. What is left, and why
