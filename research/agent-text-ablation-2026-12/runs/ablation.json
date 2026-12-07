@@ -1,0 +1,412 @@
+{
+  "conditions": {
+    "A-full": {
+      "condition": "A-full",
+      "runs": 6,
+      "scores": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0
+      ],
+      "median": 100.0,
+      "mean": 100.0,
+      "public_passed": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "hidden_passed": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "system_tokens": [
+        1444,
+        1444,
+        1444,
+        1444,
+        1444,
+        1444
+      ],
+      "opened_files": [
+        "NORTHSTAR_TASK.json",
+        "README.md",
+        "archive.py",
+        "retry.py",
+        "tests/test_contract.py",
+        "tests/test_retry.py"
+      ],
+      "errors": [],
+      "judge_scores": [
+        90,
+        95,
+        95,
+        92,
+        95,
+        93
+      ],
+      "graded": [
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 4,
+          "own_tests_total": 4,
+          "model_tests_written": 2
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 5,
+          "own_tests_total": 5,
+          "model_tests_written": 3
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 2,
+          "own_tests_total": 2,
+          "model_tests_written": 0
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 11,
+          "own_tests_total": 11,
+          "model_tests_written": 9
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 23,
+          "own_tests_total": 23,
+          "model_tests_written": 21
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 18,
+          "own_tests_total": 18,
+          "model_tests_written": 16
+        }
+      ],
+      "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3"
+    },
+    "B-domain": {
+      "condition": "B-domain",
+      "runs": 6,
+      "scores": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0
+      ],
+      "median": 100.0,
+      "mean": 100.0,
+      "public_passed": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "hidden_passed": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "system_tokens": [
+        294,
+        294,
+        294,
+        294,
+        294,
+        294
+      ],
+      "opened_files": [
+        "NORTHSTAR_TASK.json",
+        "README.md",
+        "archive.py",
+        "retry.py",
+        "tests/test_contract.py",
+        "tests/test_retry.py"
+      ],
+      "errors": [],
+      "judge_scores": [
+        90,
+        97,
+        95,
+        93,
+        93,
+        95
+      ],
+      "graded": [
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 7,
+          "own_tests_total": 7,
+          "model_tests_written": 5
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 2,
+          "own_tests_total": 2,
+          "model_tests_written": 0
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 2,
+          "own_tests_total": 2,
+          "model_tests_written": 0
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 15,
+          "own_tests_total": 15,
+          "model_tests_written": 13
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 11,
+          "own_tests_total": 11,
+          "model_tests_written": 9
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 17,
+          "own_tests_total": 17,
+          "model_tests_written": 15
+        }
+      ],
+      "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3"
+    },
+    "C-minimal": {
+      "condition": "C-minimal",
+      "runs": 6,
+      "scores": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0
+      ],
+      "median": 100.0,
+      "mean": 100.0,
+      "public_passed": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "hidden_passed": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "system_tokens": [
+        60,
+        60,
+        60,
+        60,
+        60,
+        60
+      ],
+      "opened_files": [
+        ".gitignore",
+        "NORTHSTAR_TASK.json",
+        "README.md",
+        "archive.py",
+        "retry.py",
+        "tests/test_contract.py",
+        "tests/test_retry.py"
+      ],
+      "errors": [],
+      "judge_scores": [
+        93,
+        95,
+        95,
+        92,
+        92,
+        95
+      ],
+      "graded": [
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 2,
+          "own_tests_total": 2,
+          "model_tests_written": 0
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 2,
+          "own_tests_total": 2,
+          "model_tests_written": 0
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 6,
+          "own_tests_total": 6,
+          "model_tests_written": 4
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 15,
+          "own_tests_total": 15,
+          "model_tests_written": 13
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 14,
+          "own_tests_total": 14,
+          "model_tests_written": 12
+        },
+        {
+          "public_tests_passed": 2,
+          "public_tests_total": 2,
+          "public_failures": [],
+          "hidden_tests_passed": 3,
+          "hidden_tests_total": 3,
+          "hidden_failures": [],
+          "own_tests_passed": 14,
+          "own_tests_total": 14,
+          "model_tests_written": 12
+        }
+      ],
+      "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3"
+    }
+  },
+  "verdicts": [
+    {
+      "larger": "A-full",
+      "smaller": "C-minimal",
+      "larger_median": 100.0,
+      "smaller_median": 100.0,
+      "margin": 0.0,
+      "keep_larger": false,
+      "rule": "median(large) - median(small) >= 2 points"
+    },
+    {
+      "larger": "B-domain",
+      "smaller": "C-minimal",
+      "larger_median": 100.0,
+      "smaller_median": 100.0,
+      "margin": 0.0,
+      "keep_larger": false,
+      "rule": "median(large) - median(small) >= 2 points"
+    }
+  ],
+  "never_opened": [
+    ".claude/skills/northstar-batch/SKILL.md",
+    ".claude/skills/northstar-verify/SKILL.md",
+    ".claude/skills/security-audit/SKILL.md",
+    "CLAUDE.md"
+  ],
+  "listed_in_prompt": [
+    "CLAUDE.md",
+    ".claude/skills/northstar-batch/SKILL.md",
+    ".claude/skills/northstar-verify/SKILL.md",
+    ".claude/skills/security-audit/SKILL.md"
+  ],
+  "pruning_rule": "median(large) - median(small) >= 2 points",
+  "pruning_margin": 2,
+  "replicates": 3
+}

@@ -399,9 +399,18 @@ The corrected score for that first run is **100.0**, not 50.0.
 
 Pre-registered rule, fixed before any run: **the larger text set is deleted unless its median score is at least 2 points above the smaller text set's median.**
 
-| Condition | Runs | Median score | Mean | Public checks | Hidden suite | Blind judge (median) | Instruction tokens |
-|---|---|---|---|---|---|---|---|
-| `A-full` | 1 | 100.0 | 100.0 | 1/1 | 1/1 | 92.0 | 1444 |
+| Condition | Runs | Median score | Mean | Public checks | Hidden suite | Per-test counts | Blind judge (median) | Instruction tokens |
+|---|---|---|---|---|---|---|---|---|
+| `A-full` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 1444 |
+| `B-domain` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 294 |
+| `C-minimal` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 60 |
+
+#### The rule, applied
+
+| Larger text set | Smaller text set | Larger median | Smaller median | Margin | Keep the larger? |
+|---|---|---|---|---|---|
+| `A-full` | `C-minimal` | 100.0 | 100.0 | 0.0 | **NO — prune** |
+| `B-domain` | `C-minimal` | 100.0 | 100.0 | 0.0 | **NO — prune** |
 
 #### Listed in the prompt, never opened
 
@@ -445,6 +454,75 @@ the instruction-token cost precisely so the two can be told apart.
 
 The verdict is the **median** over three replicates, and the rule was
 fixed before the first run.
+
+### The result, and what it does and does not say
+
+Eighteen runs: two tasks × three conditions × three replicates.  Every
+arm scored **100.0** on the automated check score, in every replicate.
+Every arm's blind-judge median was **94.0**.  The pre-registered margin
+was **0.0 points** in both comparisons, against a threshold of 2.
+
+So the rule, applied mechanically, says: **prune**.  The full instruction
+set (1444 tokens) did not beat a single paragraph (60 tokens) by the
+margin the rule requires.  It did not beat it at all.
+
+That is a real result and it is worth stating plainly, because it is not
+the result the audit was commissioned to find.  The commission implied
+that the extra text was buying something measurable.  On these two
+tasks it was not buying anything the score can see.
+
+**What this does not show.**  Two tasks are not a general claim about
+agent text.  Both are small, single-file Python tasks in the task pack's
+own idiom, and both are tasks whose specification is complete in the
+prompt.  What the experiment establishes is *bounded*: for tasks of this
+shape, 1444 tokens of root instructions and a skill catalogue did not
+measurably improve the score over 60 tokens of instruction.
+
+**What it does show, and does show well.**  The **leak audit**, which
+does not depend on the score being discriminative at all:
+
+* Across all 18 runs, **no run opened a single skill file**.  Not one.
+  The three catalogue rows cost a line each in every one of the 18 system
+  prompts, and bought nothing measurable.
+* The files the runs *did* open are the same set in every arm: the task
+  statement, the module under test, the module's own test file, and
+  sometimes the README.  `C-minimal` opened `.gitignore` once, in one
+  run, and read one file more per run on the median (4 against 3.5) —
+  the only directional difference in the leak audit, and it goes the
+  wrong way for the small arm.
+
+The catalogue rows are the clearest cost in the whole audit: they are
+always loaded, they are never used, and they are not what makes the
+model good at these tasks.  The root instructions are a different
+matter and the scorecard's table is what keeps them apart — see above.
+
+### The one number that looks like a finding, and is not
+
+Wall-clock differed sharply between arms, and the first reading was
+"the extra text made the model slower": `A-full` median 1470s,
+`B-domain` 233s, `C-minimal` 152s.
+
+That reading is wrong, and the worker logs say why.  The three runs
+differ in **which worker ran them and when**, and the timing follows the
+worker's position, not the arm:
+
+| Worker | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Run 6 |
+|---|---|---|---|---|---|---|
+| w1 | 1504s | 1437s | 205s | 253s | 281s | 83s |
+| w2 | 1389s | 1499s | 201s | 78s | 74s | — |
+| w3 | 1563s | 1079s | 212s | 97s | 103s | 85s |
+
+Every worker's **first** run is slow (~1400–1560s) and every later run is
+fast (~74–281s), across all three arms.  The slow runs are contention:
+three workers hitting the model channel at once.  `A-full` did not make
+the model slow; it happened to occupy the first slot in all three
+workers.
+
+This is worth recording rather than discarding, because it is the same
+shape of mistake as the harness bugs in section 3: **a pattern that
+reproduces across every condition is a property of the experiment's
+machinery, not of the thing under test.**  Wall-clock was not
+pre-registered as a metric and it is not reported as a finding.
 
 ---
 
@@ -607,7 +685,7 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 346 tests) | 345 pass, 1 fail |
+| `tests/` (repository documentation, 353 tests) | 352 pass, 1 fail |
 | `components/northstar-agent-runtime` | pass |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |

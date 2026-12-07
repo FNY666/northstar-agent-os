@@ -231,23 +231,44 @@ def scorecard_rows(root: Path = ROOT) -> dict[str, tuple[int, float, float]]:
     return rows
 
 
-def _measured_conditions(root: Path = ROOT) -> dict[str, list[float]]:
-    """The scores per condition, from the recorded runs."""
+def _measured_conditions(root: Path = ROOT) -> tuple[dict[str, list[float]], list[str]]:
+    """The scores per condition, from the recorded runs.
+
+    A run key that appears in two files is a problem, not a run counted
+    twice: the ablation's merger refuses it for the same reason.  Two
+    files claiming the same measurement mean the replicates are not
+    independent, and every number below would be wrong.
+    """
     runs = root / RUNS
     if not runs.is_dir():
-        return {}
+        return {}, []
     scores: dict[str, list[float]] = {}
+    problems: list[str] = []
+    seen: dict[tuple[str, str, int], str] = {}
     for path in sorted(runs.glob("*.raw.json")):
         try:
             documents = json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
+            problems.append(f"{path.name} is not valid JSON")
             continue
         for document in documents:
             condition = document.get("condition")
             if not condition:
                 continue
+            key = (
+                document.get("task_id", ""),
+                condition,
+                document.get("replicate", 0),
+            )
+            if key in seen:
+                problems.append(
+                    f"run {key[0]}/{key[1]}/r{key[2]} is recorded in both "
+                    f"{seen[key]} and {path.name}"
+                )
+                continue
+            seen[key] = path.name
             scores.setdefault(condition, []).append(float(document.get("score") or 0.0))
-    return scores
+    return scores, problems
 
 
 def scorecard_drift(root: Path = ROOT) -> list[str]:
@@ -258,10 +279,9 @@ def scorecard_drift(root: Path = ROOT) -> list[str]:
     count, the median and the mean must be the ones the recorded runs
     produce.
     """
-    measured = _measured_conditions(root)
+    measured, problems = _measured_conditions(root)
     if not measured:
-        return []
-    problems: list[str] = []
+        return problems
     for condition, (runs, median, mean) in sorted(scorecard_rows(root).items()):
         scores = measured.get(condition)
         if not scores:

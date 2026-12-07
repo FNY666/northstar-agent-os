@@ -163,6 +163,9 @@ class MeasurementDriftTests(unittest.TestCase):
         """The report's scorecard must be the one the runs produce."""
         tree = self._copy_tree()
         runs = tree / measurements.RUNS
+        # The tree carries the real runs; the check reads every file in
+        # the directory, so the copy's runs are replaced, not joined.
+        shutil.rmtree(runs, ignore_errors=True)
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "recorded.raw.json").write_text(
             json.dumps(
@@ -180,6 +183,22 @@ class MeasurementDriftTests(unittest.TestCase):
         problems = measurements.scorecard_drift(tree)
         self.assertTrue(problems)
         self.assertIn("42.0", " ".join(problems))
+
+    def test_a_run_recorded_twice_is_reported(self):
+        """The same run key in two files is a problem, not two runs."""
+        tree = self._copy_tree()
+        runs = tree / measurements.RUNS
+        document = {
+            "condition": "A-full",
+            "task_id": "py-sec-001-archive-path",
+            "replicate": 1,
+            "score": 100.0,
+        }
+        (runs / "one.raw.json").write_text(json.dumps([document]), encoding="utf-8")
+        (runs / "two.raw.json").write_text(json.dumps([document]), encoding="utf-8")
+        problems = measurements.scorecard_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("recorded in both", " ".join(problems))
 
     def test_the_scorecard_is_read(self):
         rows = measurements.scorecard_rows(ROOT)
