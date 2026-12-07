@@ -154,6 +154,35 @@ class MeasurementDriftTests(unittest.TestCase):
         self.assertTrue(problems)
         self.assertIn("9999", problems[0])
 
+    def test_a_saturated_score_is_reported(self):
+        """The report's dynamic-range claim must match the runs."""
+        tree = self._copy_tree()
+        runs = tree / measurements.RUNS
+        shutil.rmtree(runs, ignore_errors=True)
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / "one.raw.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "condition": "A-full",
+                        "task_id": "py-sec-001-archive-path",
+                        "replicate": 1,
+                        "score": 50.0,
+                    },
+                    {
+                        "condition": "A-full",
+                        "task_id": "py-sec-001-archive-path",
+                        "replicate": 2,
+                        "score": 100.0,
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.saturation_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("spread is zero", " ".join(problems))
+
     def test_the_conditions_table_is_read(self):
         rows = measurements.condition_table(ROOT)
         self.assertIn("A-full", rows)

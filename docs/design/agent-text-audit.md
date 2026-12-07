@@ -455,6 +455,29 @@ the instruction-token cost precisely so the two can be told apart.
 The verdict is the **median** over three replicates, and the rule was
 fixed before the first run.
 
+### Which documents were never opened
+
+The brief asks for this list explicitly.  It is a list of documents the
+model was *offered* and never *read* — not a list of documents that are
+worthless.
+
+| Document | Offered as | Opened | Cost per run |
+|---|---|---|---|
+| `.claude/skills/northstar-batch/SKILL.md` | catalogue row | **never** (0/18) | one row |
+| `.claude/skills/northstar-verify/SKILL.md` | catalogue row | **never** (0/18) | one row |
+| `skills/security-audit/SKILL.md` | catalogue row | **never** (0/18) | one row |
+| `CLAUDE.md` | inlined into the system prompt | n/a — already in context | 1157 tokens |
+
+Three skill bodies, **zero opens across all eighteen runs**.  The
+catalogue is the cheapest thing in the audit to delete and the one with
+the clearest evidence: three rows, always loaded, never used, on every
+task tried.
+
+`CLAUDE.md` is on the list for a different reason and needs the caveat
+below: in the `A-full` arm it is *inlined*, so the model had its text
+whether or not it ever issued a `Read`.  Its "never opened" entry says
+only that it was never re-read from disk, which it had no reason to do.
+
 ### The result, and what it does and does not say
 
 Eighteen runs: two tasks × three conditions × three replicates.  Every
@@ -462,34 +485,60 @@ arm scored **100.0** on the automated check score, in every replicate.
 Every arm's blind-judge median was **94.0**.  The pre-registered margin
 was **0.0 points** in both comparisons, against a threshold of 2.
 
-So the rule, applied mechanically, says: **prune**.  The full instruction
+The rule, applied mechanically, says: **prune**.  The full instruction
 set (1444 tokens) did not beat a single paragraph (60 tokens) by the
 margin the rule requires.  It did not beat it at all.
 
-That is a real result and it is worth stating plainly, because it is not
-the result the audit was commissioned to find.  The commission implied
-that the extra text was buying something measurable.  On these two
-tasks it was not buying anything the score can see.
+**But the instrument had no dynamic range to lose.**  The score's
+observed spread across all eighteen runs is **zero**: every run earned
+every public check and every hidden check (2/2 and 3/3 in every case).
+A metric pinned at its ceiling cannot show a difference between
+conditions, no matter how large the difference in the underlying
+quality is.  The 0.0 margin is therefore **a statement about the
+instrument as much as about the text** — and reporting it as a clean
+finding would be the exact mistake this audit was commissioned to
+catch, in the one direction it was not looking for.
+
+So the honest reading has two halves, and they point in opposite
+directions:
+
+* **The score cannot support a pruning decision.**  It is saturated, so
+  it cannot discriminate.  The pre-registered rule's verdict of "prune"
+  is applied, recorded, and reported — but a reader should treat it as
+  *uninformative*, not as *evidence that the extra text is worthless*.
+  The rule was pre-registered and it is applied mechanically; that is
+  what pre-registration buys.  It does not buy a valid instrument.
+* **The leak audit can.**  It does not depend on the score varying, and
+  it is unambiguous: **three skill bodies, eighteen runs, zero opens.**
+
+**What the leak audit shows.**  The files the runs *did* open are the
+same set in every arm: the task statement, the module under test, the
+module's own test file, and sometimes the README.  `C-minimal` opened
+`.gitignore` once, in one run, and read one file more per run on the
+median (4 against 3.5) — the only directional difference in the leak
+audit, and it goes the wrong way for the small arm.
+
+**What the saturated score hides.**  The two tasks were too easy for
+the pack's own evaluator.  Both are single-file Python tasks whose
+specification is complete in the prompt, and the pack's hidden suites
+are 3 tests each — enough to catch a wrong fix, not enough to separate
+a good fix from a better one.  A measurement of "does this text help?"
+needs a task where the text can change the outcome.  These two cannot.
+
+**What would make the experiment informative.**  Three changes, none of
+them to the rule: harder tasks (the pack has 24, and its `py-build-*`
+and `py-refactor-*` entries are harder than the two used here), a score
+with headroom (the per-test counts already recorded alongside the
+command-level score are the natural candidate — the model wrote 0 to 21
+of its own tests per run, and that spread is real), and enough
+replicates to matter.  The harness records all three; the runs did not
+use them.
 
 **What this does not show.**  Two tasks are not a general claim about
-agent text.  Both are small, single-file Python tasks in the task pack's
-own idiom, and both are tasks whose specification is complete in the
-prompt.  What the experiment establishes is *bounded*: for tasks of this
-shape, 1444 tokens of root instructions and a skill catalogue did not
-measurably improve the score over 60 tokens of instruction.
-
-**What it does show, and does show well.**  The **leak audit**, which
-does not depend on the score being discriminative at all:
-
-* Across all 18 runs, **no run opened a single skill file**.  Not one.
-  The three catalogue rows cost a line each in every one of the 18 system
-  prompts, and bought nothing measurable.
-* The files the runs *did* open are the same set in every arm: the task
-  statement, the module under test, the module's own test file, and
-  sometimes the README.  `C-minimal` opened `.gitignore` once, in one
-  run, and read one file more per run on the median (4 against 3.5) —
-  the only directional difference in the leak audit, and it goes the
-  wrong way for the small arm.
+agent text, and a saturated score is not a general claim about
+anything.  What the experiment establishes is *bounded*: for tasks of
+this shape, 1444 tokens of root instructions and a skill catalogue did
+not measurably improve a score that could not have shown it either way.
 
 The catalogue rows are the clearest cost in the whole audit: they are
 always loaded, they are never used, and they are not what makes the
@@ -686,11 +735,22 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 | Suite | Result |
 |---|---|
 | `tests/` (repository documentation, 353 tests) | 352 pass, 1 fail |
-| `components/northstar-agent-runtime` | pass |
+| `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
+
+The runtime component suite is **not green**, and did not become red
+here.  It reports 14 failures and 12 errors at the base commit `1be3b896`
+in a detached worktree and the identical 26 items at this branch's HEAD,
+over the same 21531 tests.  This branch changes nothing under
+`components/` — the whole diff is `CLAUDE.md`, three skill files, the
+report, the audit's own tests, and the ablation harness under
+`research/` — so the runtime suite is a control, not a target, and its
+failure set is compared rather than counted.  A suite's failure count
+that is identical at the base commit and at HEAD is not a result about
+the change; it is the baseline.
 
 The bench's six failures are `denial.seccomp_filter_live_on_process`,
 `denial.seccomp_payload_cannot_loosen`, `metrics.capdrop_deny_all_live`,
@@ -704,7 +764,7 @@ capdrop legs need the host's capability-drop path, and the redteam leg
 needs the bwrap path.  None is caused by this work, and the per-track
 numbers match the baseline exactly (163/169, 6 failed).
 
-The one failure is
+The one failure in `tests/` is
 `test_code_task_pack.CodeTaskPackTests::test_northstar_delivered_patch_passes_clean_fixture_evaluation`.
 It is **pre-existing relative to this slice**: it fails identically in a
 detached worktree at `1be3b896`, this branch's base commit, before any

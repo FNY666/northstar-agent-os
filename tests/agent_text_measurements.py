@@ -309,6 +309,38 @@ def scorecard_drift(root: Path = ROOT) -> list[str]:
     return problems
 
 
+def saturation_drift(root: Path = ROOT) -> list[str]:
+    """The report's dynamic-range claim does not match the recorded runs.
+
+    The audit's own scorecard says the score saturated -- every run
+    earned every check -- and that the resulting margin is therefore
+    uninformative.  A claim like that rots exactly like the prose the
+    audit was commissioned to prune, so it is checked: the report's
+    stated spread must be the spread the runs have.
+    """
+    section = _section(_report_text(root), "The result, and what it does")
+    if "dynamic range" not in section:
+        return []
+    measured, _problems = _measured_conditions(root)
+    if not measured:
+        return []
+    scores = [score for values in measured.values() for score in values]
+    if not scores:
+        return []
+    spread = max(scores) - min(scores)
+    stated = re.search(
+        r"spread\s+across\s+all\s+(?:eighteen|\d+)\s+runs\s+is\s+\*\*zero\*\*",
+        section,
+    )
+    if not stated:
+        return []
+    if spread != 0.0:
+        return [
+            f"the report says the score's spread is zero; the runs give {spread}"
+        ]
+    return []
+
+
 def _median(values: Sequence[float]) -> float:
     ordered = sorted(values)
     middle = len(ordered) // 2
@@ -447,6 +479,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(classification_drift(root))
     problems.extend(scorecard_drift(root))
     problems.extend(condition_drift(root))
+    problems.extend(saturation_drift(root))
     return problems
 
 
