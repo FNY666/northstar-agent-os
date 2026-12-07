@@ -276,13 +276,14 @@ config for the duration of the measurement.  Because it is identical
 across arms, it cannot bias the comparison; but it must be stated, and
 it is stated here.
 
-### Three harness bugs that looked like model failures
+### Four harness bugs that looked like model failures
 
 The first runs of the ablation all scored **0.0**, with the subtype
 `error_postconditions_failed`.  That reads like "the model could not do
 the task", and it would have been the easiest thing in the world to
 publish that as a finding — that the full instructions hurt.  It was
-false.  The transcripts showed three separate harness bugs:
+false.  The transcripts showed three separate harness bugs, and a fourth
+turned up later in the scorer:
 
 1. **`max_output_tokens` truncated the turn.**  `sdk.RunOptions` defaults
    to 4096, and `loop.py` passes it as the request's `max_tokens`, which
@@ -304,12 +305,41 @@ The check is to read the transcript — `stop_reason` on every assistant
 turn says which.
 
 After the three fixes the pipeline runs end to end: a run now explores,
-plans, edits, verifies and is scored.  The first completed run scored
-50.0 (public checks 1/1, hidden suite failed) with a blind judge score of
-70, and the leak audit reported exactly the four files the model opened
-(`NORTHSTAR_TASK.json`, `README.md`, `archive.py`,
-`tests/test_contract.py`) — and **no skill file**, which is the first
-real leak-audit datum.
+plans, edits, verifies and is scored.  The first completed run opened
+exactly four files (`NORTHSTAR_TASK.json`, `README.md`, `archive.py`,
+`tests/test_contract.py`) and **no skill file** — the first real
+leak-audit datum.
+
+### A fourth bug: the scorer, not the model
+
+The first run's score was recorded as **50.0** — public checks 1/1,
+hidden suite failed.  Applying the same patch to the same fixture by
+hand, the hidden suite **passed**.  The two disagreed, so one of them
+was wrong, and the harness was.
+
+The pack copies each hidden suite to `.northstar_evaluator` (underscore)
+and the suite's own command looks for it there.  The harness copied it to
+`.northstar-evaluator` (hyphen).  The suite file was never where the
+command looked for it, so every hidden check failed — including the
+checks that should have passed.
+
+The damage this would have done is worth spelling out, because it is
+worse than a crash.  A uniform 50-point haircut applied to every arm
+**erases exactly the discrimination the experiment exists to measure**:
+the public checks are visible to the model, the hidden suite is not, and
+the gap between them is the whole point.  A scoring bug that flattens
+both arms identically produces a clean, plausible, entirely fictitious
+"the extra text made no difference" finding.
+
+The fix is to use the pack's own `run_code_task_pack.EVALUATOR_DIR`
+constant rather than a literal string.  The deeper fix is structural:
+**the patch is the expensive artefact and the scoring is cheap**, so the
+harness grew a `--rescore` path that recomputes every recorded run's
+score from its saved patch.  A scoring bug now costs minutes to fix
+instead of another full set of model runs, and every score in the
+scorecard is recomputable from the artefact the run left behind.
+
+The corrected score for that first run is **100.0**, not 50.0.
 
 ---
 
@@ -477,6 +507,13 @@ opened is a file a model wanted; a file that was never opened is a file
 that cost its listing row and nothing else.  Neither is the same as
 "useful" — but only the second is measurable here, and only the second
 has a cost that is certain.
+
+**Every score is recomputable from the artefact.**  The delivered patch
+is kept with each run, and the harness can re-score every recorded run
+from it.  That is what caught the fourth harness bug, and it is also the
+audit's answer to "can a reader check this?": a reader with the patches
+and the task pack can reproduce the scorecard without spending a single
+model run.
 
 ---
 
