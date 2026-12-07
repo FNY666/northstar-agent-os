@@ -303,6 +303,14 @@ reproducible across every condition is a harness bug, not a result.**
 The check is to read the transcript — `stop_reason` on every assistant
 turn says which.
 
+After the three fixes the pipeline runs end to end: a run now explores,
+plans, edits, verifies and is scored.  The first completed run scored
+50.0 (public checks 1/1, hidden suite failed) with a blind judge score of
+70, and the leak audit reported exactly the four files the model opened
+(`NORTHSTAR_TASK.json`, `README.md`, `archive.py`,
+`tests/test_contract.py`) — and **no skill file**, which is the first
+real leak-audit datum.
+
 ---
 
 ## 4. The scorecard
