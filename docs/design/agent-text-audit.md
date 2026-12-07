@@ -21,6 +21,9 @@ of the prose is still prose, because it is still irreducible.
 tree, so a file that escapes the inventory is a failure rather than a
 silent gap, and `tests/test_agent_text_inventory.py` pins that.
 
+The table is the tree **as it stood before the pruning** — the
+pruning's own effect is measured in section 5.
+
 | File | Kind | Load | Bytes | Tokens | Claims |
 |---|---|---|---|---|---|
 | `CLAUDE.md` | root instructions | always | 4625 | 1157 | mechanically-checkable, restates-code |
@@ -33,6 +36,15 @@ silent gap, and `tests/test_agent_text_inventory.py` pins that.
 
 **Total: 22761 bytes, 5694 tokens.**  Always-load: 4860 bytes (1215
 tokens).  On-read: 17901 bytes (4476 tokens).
+
+> **A note on the numbers.**  The first version of the inventory counted
+> `.poteto-scratch/` — the audit's own scratch tree, which holds COPIES of
+> the agent text (the pre-prune snapshots and the ablation's per-run
+> skill installs).  That inflated the total to 28 KB and put three files
+> in the table that are not part of the product.  The inventory now skips
+> the scratch tree, `build/`, `__pycache__` and the like, and the
+> coverage test uses the same rule — a test and the thing it tests must
+> agree about what counts.
 
 ### The load distinction is the whole ballgame
 
@@ -238,6 +250,25 @@ turn says which.
 ## 4. The scorecard
 
 <!-- SCORECARD -->
+
+### How to read it
+
+Three numbers per cell:
+
+* **score** — the automated score: public share × 50 + hidden × 50, from
+  the task pack's own evaluator replaying the delivered patch.
+* **judge** — an independent model's blind verdict on the transcript,
+  with the condition name, the branch name, the commit SHA and the
+  free-text notes stripped.  It is a *separate measurement*, not the
+  score: the pruning rule is applied to the automated score, because
+  that one does not need a judge to be reproducible.
+* **opened** — the files the run actually opened, read from the
+  transcript's tool-use records.  This is the leak audit: a document
+  that was only *listed* in the system prompt cost its listing row and
+  bought nothing.
+
+The verdict is the **median** over three replicates, and the rule was
+fixed before the first run.
 
 ---
 
