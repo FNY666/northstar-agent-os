@@ -35,6 +35,9 @@ class MeasurementDriftTests(unittest.TestCase):
             "skills/security-audit/SKILL.md",
             ".claude/skills/northstar-batch/SKILL.md",
             ".claude/skills/northstar-verify/SKILL.md",
+            "examples/demo/workspace/AGENTS.md",
+            "examples/demo/workspace/.northstar/skills/demo-orientation/SKILL.md",
+            "examples/demo/workspace/.northstar/agents/summariser.md",
         ):
             target = directory / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -93,6 +96,41 @@ class MeasurementDriftTests(unittest.TestCase):
         """The inventory table has the same shape and must not be read."""
         rows = measurements.pruning_table(ROOT)
         self.assertNotIn("examples/demo/workspace/AGENTS.md", rows)
+
+    def test_a_stale_classification_size_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| `CLAUDE.md` | 4487 | 0 | 435 | 3692 |",
+                "| `CLAUDE.md` | 9999 | 0 | 435 | 3692 |",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.classification_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("9999", problems[0])
+
+    def test_a_wrong_class_column_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| `CLAUDE.md` | 4487 | 0 | 435 | 3692 |",
+                "| `CLAUDE.md` | 4487 | 0 | 999 | 3692 |",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.classification_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("classifier says", problems[0])
+
+    def test_the_classification_table_is_read(self):
+        rows = measurements.classification_table(ROOT)
+        self.assertIn("CLAUDE.md", rows)
+        self.assertIn("skills/security-audit/SKILL.md", rows)
 
     def test_the_section_lookup_strips_the_section_number(self):
         section = measurements._section(

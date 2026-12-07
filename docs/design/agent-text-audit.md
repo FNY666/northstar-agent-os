@@ -113,6 +113,19 @@ applied to that line alone, and the bytes are totalled per class:
 | `examples/demo/workspace/.northstar/skills/demo-orientation/SKILL.md` | 358 | 0 | 0 | 350 |
 | `examples/demo/workspace/.northstar/agents/summariser.md` | 285 | 0 | 0 | 276 |
 
+The three class columns do not sum to the file's size, and they are not
+meant to.  They count **asserting lines only** — a line that makes a
+claim a machine could check or that the code already states.  Headings,
+blank lines, table scaffolding, code fences and the connecting prose
+carry no claim, so they are in none of the three columns.  The
+remainder is structural text, not unclassified assertion.
+
+The columns are the tree as it stands **after** the pruning, so this
+table and the inventory table above it measure the same tree at two
+different moments, and the difference between them is the pruning's
+effect.  `tests/agent_text_measurements.py` checks that the byte column
+here still matches the files on disk.
+
 This is the sharper finding, and it is the opposite of what the
 file-level view suggested.  The security-audit skill *looked* like the
 most checkable file in the tree — it had a module in it — but only
@@ -167,7 +180,7 @@ exactly.
 
 ### `tests/agent_text_vocabulary.py` — the security-audit skill's vocabulary
 
-The skill names twenty canonical subsystems, nine trust boundaries and
+The skill names nineteen canonical subsystems, nine trust boundaries and
 sixteen attack classes, and says each coverage unit is keyed
 `surface::boundary::subsystem::attack_class`.  That is a closed set, and
 the modules it names are files on disk.  So it is now a check.

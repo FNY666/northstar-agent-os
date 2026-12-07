@@ -35,26 +35,35 @@ def _report_text(root: Path = ROOT) -> str:
 
 
 def _section(text: str, heading: str) -> str:
-    """The text of one ``##`` section, up to the next ``##`` heading.
+    """The text of one section, up to the next heading of the same level.
 
     Scoping matters: the report carries several tables with similar
     shapes, and a check that reads the whole document will pick up the
     wrong rows.  The section is located by its own heading, so the check
     reads what it means to read.
+
+    The heading's LEVEL is found first, so a ``###`` subsection is found
+    as reliably as a ``##`` section, and the search stops at the next
+    heading of that level rather than running to the end of the file.
     """
     lines = text.splitlines()
+    level = None
     collected: list[str] = []
     inside = False
     for line in lines:
-        if line.startswith("## "):
-            if inside:
+        match = re.match(r"^(#{2,6})\s+(.*)$", line)
+        if match:
+            marks, title = match.group(1), match.group(2).strip()
+            if level is None:
+                # The first heading that names what we want sets the level.
+                title = re.sub(r"^\d+\.\s*", "", title)
+                if not title.startswith(heading):
+                    continue
+                level = len(marks)
+                inside = True
+                continue
+            if len(marks) <= level:
                 break
-            title = line[3:].strip()
-            # The report numbers its sections ("## 5. What was pruned"),
-            # so the number is stripped before the title is matched.
-            title = re.sub(r"^\d+\.\s*", "", title)
-            inside = title.startswith(heading)
-            continue
         if inside:
             collected.append(line)
     return "\n".join(collected)
@@ -128,11 +137,80 @@ def total_drift(root: Path = ROOT) -> list[str]:
     return problems
 
 
+#: The per-line classification table's row format:
+#: ``| `path` | bytes | restates | checkable | irreducible |``.
+_CLASS_ROW = re.compile(
+    r"^\|\s*`(?P<path>[^`]+)`\s*\|\s*(?P<bytes>\d+)\s*\|\s*(?P<restates>\d+)\s*\|\s*"
+    r"(?P<checkable>\d+)\s*\|\s*(?P<irreducible>\d+)\s*\|",
+    re.MULTILINE,
+)
+
+
+def classification_table(root: Path = ROOT) -> dict[str, tuple[int, int, int, int]]:
+    """The report's per-line classification table."""
+    section = _section(_report_text(root), "The classification is per LINE")
+    rows: dict[str, tuple[int, int, int, int]] = {}
+    for match in _CLASS_ROW.finditer(section):
+        rows[match.group("path")] = (
+            int(match.group("bytes")),
+            int(match.group("restates")),
+            int(match.group("checkable")),
+            int(match.group("irreducible")),
+        )
+    return rows
+
+
+def classification_drift(root: Path = ROOT) -> list[str]:
+    """Rows whose byte count no longer matches the file on disk.
+
+    The class columns are recomputed here too, from the same classifier
+    the audit used.  A class column that drifts is worse than a stale
+    byte count: it is the audit's central claim about the tree, and it
+    would be wrong in the direction that matters.
+    """
+    problems: list[str] = []
+    try:
+        import agent_text_inventory as inventory
+    except ImportError:  # pragma: no cover - the module ships beside this one
+        return ["the inventory module is not importable"]
+
+    for path, (size, restates, checkable, irreducible) in sorted(
+        classification_table(root).items()
+    ):
+        target = root / path
+        if not target.is_file():
+            problems.append(f"classification table names a missing file: {path}")
+            continue
+        actual_size = target.stat().st_size
+        if actual_size != size:
+            problems.append(
+                f"classification table says {path} is {size} bytes; "
+                f"the tree says {actual_size}"
+            )
+        text = target.read_text(encoding="utf-8")
+        computed = {"restates-code": 0, "mechanically-checkable": 0, "irreducible": 0}
+        for assertion in inventory.assertions(text):
+            computed[assertion.claim] = computed.get(assertion.claim, 0) + assertion.bytes
+        actual = (
+            computed.get(inventory.RESTATES_CODE, 0),
+            computed.get(inventory.MECHANICALLY_CHECKABLE, 0),
+            computed.get(inventory.IRREDUCIBLE, 0),
+        )
+        claimed = (restates, checkable, irreducible)
+        if actual != claimed:
+            problems.append(
+                f"classification table for {path}: report says {claimed}; "
+                f"the classifier says {actual}"
+            )
+    return problems
+
+
 def all_problems(root: Path = ROOT) -> list[str]:
     """Every drift between the audit's stated numbers and the tree's."""
     problems: list[str] = []
     problems.extend(pruning_drift(root))
     problems.extend(total_drift(root))
+    problems.extend(classification_drift(root))
     return problems
 
 
