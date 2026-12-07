@@ -42,9 +42,9 @@ def render_section(data: dict) -> str:
     lines.append("")
     lines.append(
         "| Condition | Runs | Median score | Mean | Public checks | Hidden suite "
-        "| Blind judge (median) | Instruction tokens |"
+        "| Per-test counts | Blind judge (median) | Instruction tokens |"
     )
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
     order = (
         ablation.CONDITION_FULL,
         ablation.CONDITION_DOMAIN,
@@ -59,11 +59,12 @@ def render_section(data: dict) -> str:
         public = entry["public_passed"]
         hidden = entry["hidden_passed"]
         tokens = entry["system_tokens"]
+        graded = entry.get("graded_summary") or "—"
         lines.append(
             f"| `{name}` | {entry['runs']} | {entry['median']} | {entry['mean']} | "
             f"{sum(public)}/{len(public) if public else 0} | "
-            f"{sum(1 for h in hidden if h)}/{len(hidden)} | {judge_median} | "
-            f"{tokens[0] if tokens else 0} |"
+            f"{sum(1 for h in hidden if h)}/{len(hidden)} | {graded} | "
+            f"{judge_median} | {tokens[0] if tokens else 0} |"
         )
     lines.append("")
     if data.get("verdicts"):

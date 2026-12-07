@@ -40,10 +40,34 @@ class ConditionScore:
     opened_files: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     judge_scores: list[int] = field(default_factory=list)
+    #: The per-test counts, when the run recorded them.  A run's score
+    #: is the pack's command-level outcome, so it can only be 0, 50 or
+    #: 100; the per-test counts are the finer measurement that can tell
+    #: two arms apart when both of them pass every command.
+    graded: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def median(self) -> float:
         return ablation.median(self.scores)
+
+    @property
+    def graded_summary(self) -> str:
+        """The per-test counts, as one cell: ``14/14, 3/3``."""
+        if not self.graded:
+            return "—"
+        parts: list[str] = []
+        for entry in self.graded:
+            public = entry.get("public_tests_total")
+            hidden = entry.get("hidden_tests_total")
+            if not public and not hidden:
+                continue
+            pieces = []
+            if public:
+                pieces.append(f"{entry.get('public_tests_passed', 0)}/{public}")
+            if hidden:
+                pieces.append(f"{entry.get('hidden_tests_passed', 0)}/{hidden}")
+            parts.append(", ".join(pieces))
+        return "; ".join(parts) if parts else "—"
 
     @property
     def mean(self) -> float:
@@ -62,6 +86,8 @@ class ConditionScore:
             "opened_files": sorted(set(self.opened_files)),
             "errors": self.errors,
             "judge_scores": self.judge_scores,
+            "graded": self.graded,
+            "graded_summary": self.graded_summary,
         }
 
 
@@ -78,6 +104,9 @@ def aggregate(outcomes: Iterable[ablation.RunOutcome]) -> dict[str, ConditionSco
         judge = outcome.notes.get("judge_score")
         if isinstance(judge, int):
             entry.judge_scores.append(judge)
+        graded = outcome.notes.get("graded")
+        if isinstance(graded, dict):
+            entry.graded.append(graded)
         if outcome.error:
             entry.errors.append(outcome.error)
     return grouped

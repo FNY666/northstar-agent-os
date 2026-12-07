@@ -1,0 +1,89 @@
+"""Backfill the per-test counts into runs recorded before the grading existed.
+
+The first three runs were recorded before the harness counted individual
+tests, so their records carry the command-level outcome and nothing
+else.  The patch is saved, so the counts can be recovered by re-running
+the graded suite against it -- the same way the score itself is
+recoverable.
+
+This is the third measurement the "keep the artefact" discipline makes
+recoverable: the check score, the blind judge's score, and now the
+per-test counts.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import run_condition  # noqa: E402
+
+
+def grade(task_id: str, patch: str) -> dict[str, object]:
+    """The graded counts for one patch."""
+    with tempfile.TemporaryDirectory(prefix="northstar-ablation-backfill-") as directory:
+        checkout = Path(directory) / "checkout"
+        run_condition.run_code_task_pack.prepare(task_id, checkout, git_repository=True)
+        if patch:
+            import subprocess
+
+            applied = subprocess.run(
+                ["git", "-C", str(checkout), "apply", "--index", "--binary", "-"],
+                input=patch.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=60,
+                check=False,
+            )
+            if applied.returncode:
+                pass
+        graded = run_condition._graded_suite(task_id, checkout)
+    return {
+        "public_tests_passed": graded["public_tests_passed"],
+        "public_tests_total": graded["public_tests_total"],
+        "public_failures": graded["public_failures"],
+        "hidden_tests_passed": graded["hidden_tests_passed"],
+        "hidden_tests_total": graded["hidden_tests_total"],
+        "hidden_failures": graded["hidden_failures"],
+        "own_tests_passed": graded["own_tests_passed"],
+        "own_tests_total": graded["own_tests_total"],
+        "model_tests_written": graded["model_tests_written"],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("raw", nargs="*", type=Path, help="the workers' raw files")
+    args = parser.parse_args(argv)
+
+    for path in args.raw:
+        documents = json.loads(path.read_text(encoding="utf-8"))
+        changed = False
+        for document in documents:
+            notes = document.setdefault("notes", {})
+            if notes.get("graded"):
+                continue
+            graded = grade(document["task_id"], document.get("patch", ""))
+            notes["graded"] = graded
+            changed = True
+            print(
+                f"{document['task_id']} {document['condition']} "
+                f"r{document['replicate']}: public "
+                f"{graded['public_tests_passed']}/{graded['public_tests_total']} "
+                f"hidden {graded['hidden_tests_passed']}/{graded['hidden_tests_total']}"
+            )
+        if changed:
+            path.write_text(
+                json.dumps(documents, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

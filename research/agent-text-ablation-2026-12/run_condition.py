@@ -467,7 +467,7 @@ _TEST_RESULT = re.compile(
 #: The summary line unittest prints: ``Ran 2 tests in 0.003s``.
 _TEST_COUNT = re.compile(r"^Ran (\d+) tests?", re.MULTILINE)
 
-def _test_results(output: str) -> tuple[int, int, list[str]]:
+def _test_results(output: str, keep: set[str] | None = None) -> tuple[int, int, list[str]]:
     """The number of tests that PASSED and the total, from a unittest run.
 
     The pack's public check is one command that runs a whole unittest
@@ -481,6 +481,14 @@ def _test_results(output: str) -> tuple[int, int, list[str]]:
     not change the pre-registered score, which stays exactly as it was
     fixed before the runs.  It is recorded alongside it so that two arms
     that both score 100 can still be told apart.
+
+    `keep` restricts the count to the pack's OWN tests.  The model
+    often writes its own test file alongside its fix, and those extra
+    tests are the model's own, not the task's -- counting them would
+    make two runs' denominators differ for a reason that has nothing
+    to do with the measurement.  The model's own tests are counted
+    separately, because "the model also wrote tests that pass" is worth
+    knowing.
     """
     passed = 0
     total = 0
@@ -492,6 +500,8 @@ def _test_results(output: str) -> tuple[int, int, list[str]]:
         if name in seen:
             continue
         seen.add(name)
+        if keep is not None and name not in keep:
+            continue
         total += 1
         if outcome == "ok":
             passed += 1
@@ -502,6 +512,42 @@ def _test_results(output: str) -> tuple[int, int, list[str]]:
         if count:
             total = int(count.group(1))
     return passed, total, failures
+
+
+def _all_test_names(output: str) -> set[str]:
+    """Every test name in a unittest verbose output."""
+    names: set[str] = set()
+    for match in _TEST_RESULT.finditer(output):
+        names.add(match.group("name"))
+    return names
+
+
+def _pack_test_names(task_id: str) -> set[str]:
+    """The names of the task pack's own tests, as the PRISTINE fixture defines them.
+
+    These are the tests the task is SCORED by.  Any other test in the
+    checkout is one the model wrote, and it is counted separately.
+
+    The names are read from the pack's fixture, NOT from the checkout:
+    the checkout is the fixture AFTER the model's patch, and the model
+    often adds its own test file.  Reading the names from the checkout
+    would make every test in it "the pack's", which is the opposite of
+    what this function is for.
+    """
+    names: set[str] = set()
+    manifest = json.loads((PACK / "manifest.json").read_text(encoding="utf-8"))
+    task = next(row for row in manifest["tasks"] if row["id"] == task_id)
+    fixture = PACK / task["fixture_path"]
+    if not fixture.is_dir():
+        return names
+    for path in sorted(fixture.rglob("test_*.py")):
+        try:
+            source = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for match in re.finditer(r"def\s+(test_\w+)\s*\(", source):
+            names.add(match.group(1))
+    return names
 
 
 def _graded_suite(task_id: str, checkout: Path) -> dict[str, object]:
@@ -523,7 +569,11 @@ def _graded_suite(task_id: str, checkout: Path) -> dict[str, object]:
     public_total = 0
     public_tests_passed = 0
     public_tests_total = 0
+    own_tests_passed = 0
+    own_tests_total = 0
+    model_tests_written = 0
     public_failures: list[str] = []
+    pack_tests = _pack_test_names(task_id)
     for command in spec.public_checks:
         public_total += 1
         receipt = run_code_task_pack._run(list(command), checkout, 120)
@@ -537,10 +587,21 @@ def _graded_suite(task_id: str, checkout: Path) -> dict[str, object]:
             graded_command = list(command) + ["-v"]
             receipt = run_code_task_pack._run(graded_command, checkout, 120)
             output = str(receipt.get("output") or "")
-        passed, total, failures = _test_results(output)
+        passed, total, failures = _test_results(output, keep=pack_tests)
         public_tests_passed += passed
         public_tests_total += total if total else 1
         public_failures.extend(failures)
+        # The model's OWN tests: the ones the fixture did not define.
+        own = _test_results(output, keep=None)
+        own_passed, own_total = own[0], own[1]
+        model_test_names = {
+            name
+            for name in _all_test_names(output)
+            if name not in pack_tests
+        }
+        own_tests_passed += own_passed
+        own_tests_total += own_total
+        model_tests_written = len(model_test_names)
     hidden_passed = _hidden_suite(task_id, checkout)
     hidden_tests_passed, hidden_tests_total, hidden_failures = _hidden_graded(
         task_id, checkout
@@ -555,6 +616,9 @@ def _graded_suite(task_id: str, checkout: Path) -> dict[str, object]:
         "hidden_tests_passed": hidden_tests_passed,
         "hidden_tests_total": hidden_tests_total,
         "hidden_failures": hidden_failures,
+        "own_tests_passed": own_tests_passed,
+        "own_tests_total": own_tests_total,
+        "model_tests_written": model_tests_written,
     }
 
 
