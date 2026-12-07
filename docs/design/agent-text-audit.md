@@ -520,15 +520,20 @@ worthless.
 
 | Document | Offered as | Opened | Cost per run |
 |---|---|---|---|
-| `.claude/skills/northstar-batch/SKILL.md` | catalogue row | **never** (0/18) | one row |
-| `.claude/skills/northstar-verify/SKILL.md` | catalogue row | **never** (0/18) | one row |
-| `skills/security-audit/SKILL.md` | catalogue row | **never** (0/18) | one row |
+| `.northstar/skills/northstar-batch/SKILL.md` (repo copy at `.claude/skills/northstar-batch/SKILL.md`) | catalogue row | **never** (0/18) | one row |
+| `.northstar/skills/northstar-verify/SKILL.md` (repo copy at `.claude/skills/northstar-verify/SKILL.md`) | catalogue row | **never** (0/18) | one row |
+| `.northstar/skills/security-audit/SKILL.md` (repo copy at `skills/security-audit/SKILL.md`) | catalogue row | **never** (0/18) | one row |
 | `CLAUDE.md` | inlined into the system prompt | n/a — already in context | 1157 tokens |
 
 Three skill bodies, **zero opens across all eighteen runs**.  The
 catalogue is the cheapest thing in the audit to delete and the one with
 the clearest evidence: three rows, always loaded, never used, on every
 task tried.
+
+The paths are the ones the runtime emits (`skills.discover_skills` scans
+`.northstar/skills`); the repository keeps its own copies elsewhere,
+and section 3 explains why that matters.  Either way the answer is the
+same, because no run opened a skill under any spelling.
 
 `CLAUDE.md` is on the list for a different reason and needs the caveat
 below: in the `A-full` arm it is *inlined*, so the model had its text
