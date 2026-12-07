@@ -46,7 +46,7 @@ class InventoryCoverageTests(unittest.TestCase):
     def test_every_skill_body_in_the_tree_is_inventoried(self):
         paths = {entry.path for entry in inventory.inventory()}
         for path in sorted(ROOT.rglob(inventory.SKILL_FILE_NAME)):
-            if ".git" in path.parts:
+            if not inventory._is_agent_text_path(path):
                 continue
             relative = path.relative_to(ROOT).as_posix()
             self.assertIn(
@@ -58,7 +58,7 @@ class InventoryCoverageTests(unittest.TestCase):
     def test_every_project_context_file_in_the_tree_is_inventoried(self):
         paths = {entry.path for entry in inventory.inventory()}
         for path in sorted(ROOT.rglob(inventory.PROJECT_CONTEXT_NAME)):
-            if ".git" in path.parts:
+            if not inventory._is_agent_text_path(path):
                 continue
             relative = path.relative_to(ROOT).as_posix()
             self.assertIn(
@@ -119,14 +119,29 @@ class ClaimClassTests(unittest.TestCase):
     def test_a_file_naming_a_real_module_restates_code(self):
         # The classification must be DERIVED: a document that names a module
         # that exists in the tree is restating code, whatever it says.
-        source = ROOT / "CLAUDE.md"
+        # The security-audit skill names `audit_cli.py`, which lives in
+        # the runtime component.
+        source = ROOT / "skills" / "security-audit" / "SKILL.md"
         self.assertTrue(source.is_file())
         text = source.read_text(encoding="utf-8")
         symbols = inventory.named_symbols(text)
         self.assertTrue(
             any(inventory._is_importable_symbol(symbol) for symbol in symbols),
-            "the root instructions name no importable symbol, so the "
-            "restates-code classification cannot fire on them",
+            "the skill names no importable symbol, so the "
+            "restates-code classification cannot fire on it",
+        )
+
+    def test_a_document_naming_nothing_importable_is_not_restating_code(self):
+        # The root instructions after pruning name only commands and
+        # paths -- no module.  They therefore cannot be classified as
+        # restating code, which is the point of the pruning.
+        source = ROOT / "CLAUDE.md"
+        text = source.read_text(encoding="utf-8")
+        symbols = inventory.named_symbols(text)
+        self.assertFalse(
+            any(inventory._is_importable_symbol(symbol) for symbol in symbols),
+            "the root instructions still name a module, so the pruning "
+            "did not remove the restated code",
         )
 
     def test_the_irreducible_set_is_small(self):

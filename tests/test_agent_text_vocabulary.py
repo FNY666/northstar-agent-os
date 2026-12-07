@@ -74,16 +74,22 @@ class DriftDetectionTests(unittest.TestCase):
                 "every subsystem should be reported missing in an empty tree",
             )
 
-    def test_a_subsection_absent_from_the_prose_is_reported(self):
-        # Take the real skill and remove one subsystem name from its
-        # paragraph.  The prose/canonical drift must notice.
+    def test_a_subsection_absent_from_a_prose_that_carries_the_list_is_reported(self):
+        # A prose that presents itself as carrying the subsystem list
+        # and then drops one name is drift: the hunter is told to use
+        # the canonical module name for a subsystem the prose never
+        # names.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             target = root / "skills" / "security-audit"
             target.mkdir(parents=True)
-            text = vocabulary.skill_text()
             victim = sorted(vocabulary.SUBSYSTEMS)[0]
-            text = text.replace(victim, "removed-subsystem")
+            text = "**Subsystems** (use the canonical module name):\n\n"
+            text += "".join(
+                "- `%s`\n" % name
+                for name in sorted(vocabulary.SUBSYSTEMS)
+                if name != victim
+            )
             (target / "SKILL.md").write_text(text, encoding="utf-8")
             original = vocabulary.SKILL
             vocabulary.SKILL = target / "SKILL.md"
@@ -95,6 +101,50 @@ class DriftDetectionTests(unittest.TestCase):
                 any(victim in problem for problem in problems),
                 "the drift detector did not notice the missing subsystem: "
                 + "; ".join(problems),
+            )
+
+    def test_a_prose_that_points_at_the_check_may_omit_the_list(self):
+        # The pruned form: the prose names no subsystem at all and
+        # points at the canonical module instead.  That is the saving
+        # the audit is after, so it must not be reported as drift.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "skills" / "security-audit"
+            target.mkdir(parents=True)
+            text = (
+                "The canonical vocabulary is in `tests/agent_text_vocabulary.py`.\n"
+            )
+            (target / "SKILL.md").write_text(text, encoding="utf-8")
+            original = vocabulary.SKILL
+            vocabulary.SKILL = target / "SKILL.md"
+            try:
+                problems = vocabulary.vocabulary_drift(root)
+            finally:
+                vocabulary.SKILL = original
+            self.assertEqual(
+                problems, [], "a pointer to the canonical list must not be drift"
+            )
+
+    def test_a_name_the_prose_carries_but_the_canonical_list_lacks_is_drift(self):
+        # Direction that always holds, whichever form the prose takes.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "skills" / "security-audit"
+            target.mkdir(parents=True)
+            text = (
+                "**Subsystems** (use the canonical module name):\n\n"
+                "- `not-a-subsystem`\n"
+            )
+            (target / "SKILL.md").write_text(text, encoding="utf-8")
+            original = vocabulary.SKILL
+            vocabulary.SKILL = target / "SKILL.md"
+            try:
+                problems = vocabulary.vocabulary_drift(root)
+            finally:
+                vocabulary.SKILL = original
+            self.assertTrue(
+                any("not-a-subsystem" in problem for problem in problems),
+                "an unknown name in the prose must be drift: " + "; ".join(problems),
             )
 
     def test_an_attack_class_absent_from_the_prose_is_reported(self):

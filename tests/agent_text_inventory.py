@@ -321,12 +321,35 @@ def classify(text: str, symbols: tuple[str, ...], checked: tuple[str, ...]) -> t
 
 # -- the inventory -----------------------------------------------------------
 
+#: Directories that hold no agent-facing text: version-control data,
+#: dependencies, build output, and the audit's own scratch tree.  The
+#: scratch tree in particular contains COPIES of the agent text -- the
+#: pre-prune snapshots and the ablation runs -- and counting those would
+#: inflate every measurement the audit reports.
+NON_TEXT_DIRECTORIES = (
+    ".git",
+    "node_modules",
+    "__pycache__",
+    "build",
+    "dist",
+    ".venv",
+    ".poteto-scratch",
+)
+
+
+def _is_agent_text_path(path: Path) -> bool:
+    """Whether a path is a tracked, agent-facing text file."""
+    if any(part in NON_TEXT_DIRECTORIES for part in path.parts):
+        return False
+    return True
+
+
 def _skill_body_paths() -> list[Path]:
     """Every ``SKILL.md`` in the tree."""
     return sorted(
         path
         for path in ROOT.rglob(SKILL_FILE_NAME)
-        if ".git" not in path.parts and "node_modules" not in path.parts
+        if _is_agent_text_path(path)
     )
 
 
@@ -335,8 +358,7 @@ def _agent_definition_paths() -> list[Path]:
     return sorted(
         path
         for path in ROOT.rglob("*.md")
-        if ".git" not in path.parts
-        and "node_modules" not in path.parts
+        if _is_agent_text_path(path)
         and len(path.parts) > 1
         and ".northstar" in path.parts
         and "agents" in path.parts
@@ -348,7 +370,7 @@ def _project_context_paths() -> list[Path]:
     return sorted(
         path
         for path in ROOT.rglob(PROJECT_CONTEXT_NAME)
-        if ".git" not in path.parts and "node_modules" not in path.parts
+        if _is_agent_text_path(path)
     )
 
 

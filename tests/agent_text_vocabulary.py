@@ -132,20 +132,45 @@ def subsystem_drift(root: Path = ROOT) -> list[str]:
     return missing
 
 
-def _subsystem_names_in_prose(text: str) -> set[str]:
-    """The subsystem names the prose uses, read from the skill's own list.
+def _subsystem_section(text: str) -> str | None:
+    """The prose's subsystem section, or None when it does not carry one.
 
-    The prose lists the subsystems as a comma-separated run of
-    backticked names inside one bullet-free paragraph, so the names are
-    extracted from that paragraph rather than from the whole document --
-    otherwise every word in the skill would look like a candidate.
+    The prose that carries the list has a ``**Subsystems**`` heading
+    followed by a run of backticked names.  The prose that points at
+    this module instead has no such heading, and there the absence is
+    the point.
+
+    Section-scoped rather than whole-document-scoped on purpose: the
+    skill mentions commands, module names and field names in backticks
+    all over, and every word in the document is not a candidate
+    subsystem.
     """
-    names: set[str] = set()
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("`"):
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.lstrip().startswith("**Subsystems**"):
             continue
-        for token in re.findall(r"`([a-z][a-z0-9-]+)`", stripped):
+        body: list[str] = []
+        for following in lines[index + 1 :]:
+            stripped = following.strip()
+            if stripped.startswith("**"):
+                break
+            body.append(stripped)
+        return "\n".join(body)
+    return None
+
+
+def _subsystem_names_in_prose(text: str) -> set[str]:
+    """The subsystem names the prose's subsystem section uses.
+
+    An empty set when the prose carries no subsystem section -- that is
+    the pruned form, where the vocabulary lives in this module.
+    """
+    section = _subsystem_section(text)
+    if section is None:
+        return set()
+    names: set[str] = set()
+    for line in section.splitlines():
+        for token in re.findall(r"`([a-z][a-z0-9-]+)`", line):
             names.add(token)
     return names
 
@@ -153,22 +178,34 @@ def _subsystem_names_in_prose(text: str) -> set[str]:
 def vocabulary_drift(root: Path = ROOT) -> list[str]:
     """Names the prose and the canonical list disagree about.
 
-    Two directions matter, and both are drift:
+    The canonical list in this module is the authority.  The prose may
+    either CARRY the list or POINT at this module, and both are correct
+    -- but if the prose carries it, it must agree.
 
-    * a name the canonical list has but the prose dropped -- the prose no
-      longer tells the hunter what to look for;
-    * a name the prose has but the canonical list does not -- the prose
-      asks for a unit keyed by a name nothing validates.
+    So the rule is conditional on what the prose does:
+
+    * a name the prose uses that the canonical list does not have -- the
+      prose asks for a unit keyed by a name nothing validates.  Always
+      drift.
+    * a canonical name the prose does not have -- drift ONLY when the
+      prose still presents itself as carrying the list.  When the prose
+      points here instead, the absence is the point.
+
+    The distinction matters because the two states are different
+    artefacts: a prose list that has drifted from the code is a lie, and
+    a prose pointer is a saving.
     """
     text = skill_text()
     prose = _subsystem_names_in_prose(text)
     canonical = set(SUBSYSTEMS)
-    missing_from_prose = sorted(canonical - prose)
-    unknown_in_prose = sorted(name for name in prose - canonical if _looks_like_subsystem(name))
-    return [
-        *("subsystem not in the prose: " + name for name in missing_from_prose),
-        *("subsystem in the prose but not canonical: " + name for name in unknown_in_prose),
+    problems = [
+        "subsystem in the prose but not canonical: " + name
+        for name in sorted(name for name in prose - canonical if _looks_like_subsystem(name))
     ]
+    if _subsystem_section(text) is not None:
+        for name in sorted(canonical - prose):
+            problems.append("subsystem not in the prose: " + name)
+    return problems
 
 
 #: The subsystem names are lowercase with hyphens; other backticked words
@@ -180,21 +217,76 @@ def _looks_like_subsystem(name: str) -> bool:
 def boundary_drift(root: Path = ROOT) -> list[str]:
     """Boundaries the prose and the canonical list disagree about.
 
-    The prose writes the boundaries with an arrow (``agent → permission
-    gate``); the canonical list uses the slug the coverage ledger uses
-    (``agent→permission-gate``).  The comparison normalises whitespace
-    and the arrow's spacing, then checks that every B-number in the prose
-    has a canonical boundary and vice versa.
+    Two shapes of prose are accepted, and both are checked the same
+    way:
+
+    * an arrow list (``agent→permission-gate``) -- the boundary names
+      themselves, which must agree with the canonical list in both
+      directions;
+    * a numbered table (``| B1 | agent → permission gate |``) -- the
+      numbers are read for the numbering check, and the table's
+      boundary column is read for the names.
+
+    Either way, a boundary the prose names that nothing canonical knows
+    is drift, and a canonical boundary the prose names nowhere is
+    drift when the prose is carrying the list.  A prose that carries
+    neither -- the pruned form, which points at this module -- is not
+    asked to carry anything.
     """
     text = skill_text()
+    canonical = {_slugify(boundary) for boundary in BOUNDARIES}
+    prose_slugs = _boundary_slugs_in_prose(text)
+    problems: list[str] = []
+
+    for slug in sorted(prose_slugs - canonical):
+        problems.append("boundary in the prose but not the canonical list: " + slug)
+
     prose_numbers = set(re.findall(r"^\| (B\d+) \|", text, flags=re.MULTILINE))
     canonical_numbers = {"B%d" % (index + 1) for index in range(len(BOUNDARIES))}
-    problems: list[str] = []
-    for number in sorted(canonical_numbers - prose_numbers):
-        problems.append("boundary in the canonical list but not the prose: " + number)
     for number in sorted(prose_numbers - canonical_numbers):
-        problems.append("boundary in the prose but not the canonical list: " + number)
+        problems.append("boundary number in the prose but not canonical: " + number)
+
+    # The completeness requirement applies only while the prose carries
+    # the boundary list.  Once it points at this module, the list is the
+    # authority and its absence from the prose is the saving.
+    if prose_slugs or prose_numbers:
+        for slug in sorted(canonical - prose_slugs):
+            problems.append("boundary in the canonical list but not the prose: " + slug)
+        # The numbering is optional in the arrow form -- the prose does
+        # not need B-numbers to say which boundary is which.  When the
+        # prose does use them, the numbering must cover the list.
+        if prose_numbers:
+            for number in sorted(canonical_numbers - prose_numbers):
+                problems.append(
+                    "boundary number in the canonical list but not the prose: " + number
+                )
     return problems
+
+
+#: The prose writes the boundary's direction with a placeholder
+#: (``lower→higher``) to explain the arrow.  That is a description of
+#: the notation, not a boundary.
+_BOUNDARY_PLACEHOLDERS = {"lower-to-higher"}
+
+
+def _boundary_slugs_in_prose(text: str) -> set[str]:
+    """The boundary slugs the prose names, in comparison form.
+
+    The prose writes a boundary with an arrow (``agent→permission-gate``)
+    and the canonical list uses the same shape.  Both are normalised to
+    one dash and no arrow before comparison, so ``agent → permission
+    gate`` and ``agent→permission-gate`` are the same boundary.
+
+    Two forms are read: the backticked arrow list, and the numbered
+    table's boundary column.
+    """
+    slugs: set[str] = set()
+    for token in re.findall(r"`([^`]*→[^`]*)`", text):
+        slugs.add(_slugify(token))
+    for row in re.findall(r"^\| (B\d+) \| ([^|]+) \|", text, flags=re.MULTILINE):
+        for token in re.findall(r"([^|]*→[^|]*)", row[1]):
+            slugs.add(_slugify(token))
+    return slugs - _BOUNDARY_PLACEHOLDERS
 
 
 def attack_class_drift(root: Path = ROOT) -> list[str]:
