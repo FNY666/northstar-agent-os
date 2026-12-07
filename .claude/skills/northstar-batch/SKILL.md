@@ -18,8 +18,6 @@ push `main`.
   modules. Don't stack new modules.
 - Token efficiency: search the web / read the code before guessing.
 
-Version, tag, Release and bundle rules: `tests/agent_text_rules.py`, in CI.
-
 ## Steps
 
 1. **Confirm the starting point.** `git branch --show-current` (must be the

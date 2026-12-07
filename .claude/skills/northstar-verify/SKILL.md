@@ -24,10 +24,6 @@ goes to `main`. Never verify in the working tree that produced the work.
    - No unrelated files swept in; no leftover debug/probe scripts.
    - Executable files keep their mode (`git ls-tree <commit> -- <path>`).
    - Tests actually cover the change (not just renamed or skipped).
-
-   The version, tag, Release and bundle rules are settled by
-   `tests/agent_text_rules.py`; run it rather than reading the diff for
-   them.
 5. **Confirm the bundle.** `git bundle verify` clean, heads match, and the
    branch fast-forwards cleanly from `main` (no merge conflicts, no
    divergent history).

@@ -216,7 +216,96 @@ it is stated here.
 
 ## 5. What was pruned, and what was not
 
-<!-- PRUNING -->
+The brief's rule was: move the executable rules into CI first, then delete
+the dead prose.  The moving came first, in section 2.  This is the
+deleting.
+
+| File | Before | After | Δ |
+|---|---|---|---|
+| `CLAUDE.md` | 4625 | 4487 | −138 |
+| `skills/security-audit/SKILL.md` | 12364 | 11896 | −468 |
+| `.claude/skills/northstar-batch/SKILL.md` | 2741 | 2671 | −70 |
+| `.claude/skills/northstar-verify/SKILL.md` | 2153 | 2090 | −63 |
+| **Total** | **21883** | **21287** | **−596** |
+
+### The finding the measurement produced
+
+**Converting prose into checks saved 596 bytes out of 21883 — 2.7%.**  An
+earlier attempt saved only 519, because it replaced the deleted prose
+with pointers to the checks.
+
+This is the most useful thing the audit learned, and it is the opposite of
+what the brief expected.  The reason is that a pointer is not free:
+
+* `CLAUDE.md` lost three bullets totalling about 130 bytes, and gained a
+  line naming the check that settles them.  The two costs are the same
+  size.  The prose is *replaced*, not *removed*.
+* `northstar-batch` and `northstar-verify` each lost their duplicated iron
+  rules.  A first attempt *replaced* them with a pointer to the check,
+  and both files came out **longer** (2748 and 2233 bytes).  Deleting the
+  duplication outright, with no pointer, is what actually shrinks them
+  (2671 and 2090).
+
+So the mechanical conversion of agent text into executable checks, done
+for its own sake, buys almost nothing in context-window terms.  What it
+buys is different and larger: the rules stop being *stated* and start
+being *true*, and they cannot rot.  The token saving is not the argument.
+
+The honest conclusion is therefore **not** "prune everything the machine
+can check".  It is:
+
+> Convert a rule into a check when the check is worth having.  Delete the
+> prose only when the check's pointer is no longer than the prose it
+> replaces.
+
+By that rule, the two `northstar-*` skills' duplicated iron rules are
+deleted outright, because the root instructions already carry them and CI
+enforces them.  A pointer is the wrong shape there: it costs bytes and it
+points at a check the agent has no reason to run.  The first attempt used
+pointers and both files grew; the correction is the deletion.
+
+### What was deleted, and what replaced it
+
+* **`CLAUDE.md`** — the "No version changes", "No tags, no Releases, no
+  publishing" and "Never delete branches" bullets, and the verification
+  section's restatement of them.  Settled by `tests/agent_text_rules.py`:
+  the version **string** compared at the batch's base, no tag at HEAD, no
+  `.bundle` in the tree, and — the one the prose could not express — no
+  batch commit that is an ancestor of `origin/main`.
+* **`skills/security-audit/SKILL.md`** — the nineteen-name subsystem list
+  and the nine-row boundary table.  The boundaries survive as an arrow
+  list, because a hunter needs the names; the subsystems do not, because
+  the skill no longer claims to carry them.  The canonical vocabulary
+  lives in `tests/agent_text_vocabulary.py`, which settles that the
+  modules it names exist on disk.
+* **`.claude/skills/northstar-batch/SKILL.md`** and
+  **`.claude/skills/northstar-verify/SKILL.md`** — the iron rules that
+  duplicate the root instructions, deleted outright rather than pointed
+  at.
+
+### The check that had to change first
+
+The vocabulary check originally required the skill's prose to name every
+subsystem and every boundary.  That is the right rule while the prose
+carries the list, and it is the *wrong* rule once the pruning removed it
+— the check failed on its own pruning, which is how a check earns deletion.
+
+So the authority was inverted: **the canonical list in the module is the
+authority.**  The prose may carry the list or point at the module; if it
+carries the list, the two must agree in both directions, and a boundary
+the prose names is compared by slug whether the prose writes it as an
+arrow list or as a numbered table.  This is in `cfd554fb`, before the
+pruning in `2138fff8`.
+
+### What was not pruned
+
+* **The attack classes.**  The sixteen names and their one-line
+  definitions are what a hunter looks for.  They are irreducible: no
+  check can tell a model what to hunt for.
+* **The skill's method** — the six phases, the operating modes, the
+  verdict schemas.  The schemas are checked; the method is not.
+* **The root instructions' irreducible core** — what the project is, how
+  to work in it, what to do when the tools disagree with the brief.
 
 ---
 
