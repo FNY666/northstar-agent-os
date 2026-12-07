@@ -73,7 +73,7 @@ python3 drive_ablation.py --rescore --out results.json
 
 ## Three things that went wrong, and what they teach
 
-This harness produced four bugs that all looked like findings about the
+This harness produced five bugs that all looked like findings about the
 model.  They are worth knowing about, because each one would have
 produced a clean, plausible, false result:
 
@@ -87,6 +87,12 @@ produced a clean, plausible, false result:
    including the ones that should have passed.  A uniform 50-point
    haircut across every arm erases exactly the discrimination the
    experiment exists to measure.
+5. The skill catalogue named skills at the repository's own paths
+   (`.claude/skills/<name>/SKILL.md`).  `skills.discover_skills` scans
+   `.northstar/skills` and nothing else, so those paths are never
+   discovered and never offered to a model — the experiment was
+   measuring a catalogue a real run would not have shown.  The skills
+   are now installed under `.northstar/skills` and named there.
 
 The general rule: **a result that reproduces identically across every
 condition is a harness bug, not a finding.**  Read the transcript before
@@ -95,3 +101,28 @@ believing it.
 The `--rescore` path exists because of the fourth bug: the patch is the
 expensive artefact and the scoring is cheap, so every score in the
 scorecard is recomputable from the artefact the run left behind.
+
+## What the eighteen recorded runs say
+
+`runs/ablation.raw.json` holds every run with its patch.  Two tasks ×
+three conditions × three replicates.
+
+**The score saturated.**  Every run earned every public check and every
+hidden check, so the metric's spread across the whole experiment is
+zero.  The pre-registered rule's verdict is "prune" with a margin of
+0.0, and that verdict is *uninformative* rather than decisive: a metric
+pinned at its ceiling cannot show a difference between conditions.
+
+**The leak audit is the measurement that does discriminate.**  Across
+all eighteen runs, no run opened a skill file.  Three catalogue rows,
+always loaded, never used.
+
+**The catalogue paths were corrected after the runs.**  `runs/ablation.raw.json`
+carries the paths the runtime would actually emit.  The descriptions the
+model read are byte-identical to the ones it read during the runs; only
+the paths differ, and the rewrite asserts that before it writes.
+
+**Wall-clock is not a finding.**  Three workers hitting the model
+channel at once made every worker's first run ~1400–1560s and every
+later run ~74–281s, across all three arms.  The timing tracks the
+worker's queue position, not the condition.

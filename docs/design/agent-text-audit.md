@@ -326,14 +326,14 @@ config for the duration of the measurement.  Because it is identical
 across arms, it cannot bias the comparison; but it must be stated, and
 it is stated here.
 
-### Four harness bugs that looked like model failures
+### Five harness bugs that looked like model failures
 
 The first runs of the ablation all scored **0.0**, with the subtype
 `error_postconditions_failed`.  That reads like "the model could not do
 the task", and it would have been the easiest thing in the world to
 publish that as a finding — that the full instructions hurt.  It was
-false.  The transcripts showed three separate harness bugs, and a fourth
-turned up later in the scorer:
+false.  The transcripts showed three separate harness bugs, a fourth
+turned up later in the scorer, and a fifth in the catalogue:
 
 1. **`max_output_tokens` truncated the turn.**  `sdk.RunOptions` defaults
    to 4096, and `loop.py` passes it as the request's `max_tokens`, which
@@ -783,11 +783,21 @@ judge:
 
 ## 7. Method notes and limits
 
+**The score saturated, and that is the experiment's biggest limit.**  All
+eighteen runs earned every public check and every hidden check, so the
+metric's spread across the whole experiment is zero.  A rule applied to
+a metric with no dynamic range produces a number without information.
+The verdict is recorded because the rule was pre-registered, and it is
+reported as uninformative because the instrument was.
+
 **The tasks are small.**  Two tasks from the offline code-task pack, one
 security and one bug fix, each with a hidden suite.  They are real
 tasks with objective scores, and they are what the brief asked for; they
 are not a sample of the repository's whole work.  A result here is a
-result about *these* tasks.
+result about *these* tasks — and these two turned out to be easy enough
+that the pack's own evaluator could not separate the arms.  The pack has
+22 more; the `py-build-*` and `py-refactor-*` entries are the ones a
+re-run should use.
 
 **Three replicates cannot separate a small effect from noise.**  The
 rule was written to be honest about that: a median over three runs is a
@@ -797,13 +807,25 @@ weak instrument, and the rule's 2-point margin is large on purpose.
 strips the condition name, the branch name, the commit SHA and the free
 -text notes before grading.  The score that the pruning rule is applied
 to is the automated one, because it does not need a judge to be
-reproducible.
+reproducible.  The judge's own spread was small too (90–97), which is
+consistent with the score's: nothing distinguished the arms.
 
 **The leak audit measures opens, not usefulness.**  A file that was
 opened is a file a model wanted; a file that was never opened is a file
 that cost its listing row and nothing else.  Neither is the same as
 "useful" — but only the second is measurable here, and only the second
 has a cost that is certain.
+
+**The catalogue was corrected after the runs.**  The runs put the
+catalogue's skills at the repository's own paths; the runtime discovers
+only `.northstar/skills`, so the catalogue a real run carries names
+different paths (section 3).  The recorded runs were rewritten with the
+corrected paths, and the rewrite **asserts** that the descriptions the
+model actually read are byte-identical before it writes.  The
+descriptions are the content; the paths are the address.  The
+consequence for the finding is checked: the arms' sizes move from 5803
+to 5853 bytes and from 1176 to 1226, and the leak audit's answer does
+not change, because no run opened a skill in either spelling.
 
 **Every score is recomputable from the artefact.**  The delivered patch
 is kept with each run, and the harness can re-score every recorded run
@@ -879,4 +901,6 @@ the diff and their baseline was already recorded.)
 | `tests/agent_text_measurements.py` | The audit's own stated numbers, checked against the tree. |
 | `tests/test_agent_text_measurements.py` | Its tests. |
 | `research/agent-text-ablation-2026-12/` | The ablation harness and the pre-pruning text snapshot. |
+| `research/agent-text-ablation-2026-12/runs/ablation.raw.json` | The eighteen recorded runs, with each run's patch. |
+| `research/agent-text-ablation-2026-12/runs/ablation.json` | The scorecard the runs produce. |
 | `.github/workflows/test.yml` | The "Agent-text checks" CI step. |
