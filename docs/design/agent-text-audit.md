@@ -3,15 +3,28 @@
 **Batch 173, slice `agent-text-audit`.**
 
 This is the audit the brief asked for: an inventory of every agent-facing
-text in the repository, a classification of every claim in it, a blind
-ablation that measured whether the text changed any outcome, and a
+text in the repository, a classification of every **assertion** in it, a
+blind ablation that measures whether the text changed any outcome, and a
 pruning decision made by a rule that was fixed **before** the runs.
 
 The short version: the repository's agent-facing text is 22.7 KB across
 seven files.  Two thirds of it is on-read, not always-load, which
 matters because on-read text costs nothing until a model opens it.  The
-rules that the prose states and cannot enforce are now checks.  The rest
-of the prose is still prose, because it is still irreducible.
+rules that the prose states and cannot enforce are now checks.
+
+Two results are worth stating up front, because both are the opposite of
+what the audit set out expecting:
+
+1. **Converting prose into checks saved 596 bytes out of 21883 — 2.7%.**
+   A pointer to a check costs about what the prose it replaces cost.  The
+   value of the conversion is not the tokens; it is that the rules stop
+   being *stated* and start being *true*.
+2. **Only about 8% of the agent text is mechanically checkable at all.**
+   Classified per line rather than per file, `CLAUDE.md` has 435
+   checkable bytes out of 4487, and the security-audit skill has 967 out
+   of 11896.  The rest is irreducible — the method, the judgement, the
+   goal.  The file-level view said the opposite, and the file-level view
+   was wrong.
 
 ---
 
