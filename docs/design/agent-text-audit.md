@@ -8,7 +8,7 @@ blind ablation that measures whether the text changed any outcome, and a
 pruning decision made by a rule that was fixed **before** the runs.
 
 The short version: the repository's agent-facing text is 22.7 KB across
-seven files.  Two thirds of it is on-read, not always-load, which
+seven files.  Four fifths of it is on-read, not always-load, which
 matters because on-read text costs nothing until a model opens it.  The
 rules that the prose states and cannot enforce are now checks.
 
@@ -21,8 +21,9 @@ what the audit set out expecting:
    being *stated* and start being *true*.
 2. **Only about 8% of the agent text is mechanically checkable at all.**
    Classified per line rather than per file, `CLAUDE.md` has 435
-   checkable bytes out of 4487, and the security-audit skill has 967 out
-   of 11896.  The rest is irreducible — the method, the judgement, the
+   checkable bytes out of 4487 (9.7%), and the security-audit skill has
+   967 out of 11896 (8.1%) — and that 967 is 891 checkable plus 76 that
+   restate code.  The rest is irreducible: the method, the judgement, the
    goal.  The file-level view said the opposite, and the file-level view
    was wrong.
 
@@ -137,6 +138,11 @@ says "prune these 800 bytes and keep 10 KB of method".
 
 The root instructions tell the same story: 435 of 4487 bytes are
 checkable.  Everything else is judgement.
+
+Across the whole tree, 1676 of 22022 bytes (7.6%) are restated code or
+checkable prose.  The other 91% is irreducible — which is the whole
+answer to "how much of this can a machine settle?": not much, and the
+audit had better say so than pretend otherwise.
 
 ---
 
