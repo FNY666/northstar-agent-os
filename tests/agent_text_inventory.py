@@ -96,6 +96,22 @@ LOAD_CLASSES = (LOAD_ALWAYS, LOAD_ON_READ, LOAD_CATALOGUE)
 
 
 @dataclass(frozen=True)
+class Assertion:
+    """One asserting line, and what the repository knows about it."""
+
+    line: int          #: 1-indexed line number in the source document
+    text: str          #: the asserting line, stripped
+    claim: str         #: one of CLAIM_CLASSES
+    symbols: tuple[str, ...] = ()     #: code symbols this line names
+    checked_by: tuple[str, ...] = ()  #: repository checks covering this line
+
+    @property
+    def bytes(self) -> int:
+        """Bytes this assertion costs."""
+        return len(self.text.encode("utf-8"))
+
+
+@dataclass(frozen=True)
 class AgentText:
     """One agent-facing text file and what the repository knows about it."""
 
@@ -107,11 +123,25 @@ class AgentText:
     claims: tuple[str, ...] = ()      #: the distinct claim classes found
     symbols: tuple[str, ...] = ()     #: code symbols the file names
     checked_by: tuple[str, ...] = ()  #: repository checks covering it
+    assertions: tuple[Assertion, ...] = ()  #: every asserting line, classified
 
     @property
     def tokens(self) -> int:
         """Estimated tokens."""
         return (self.bytes + BYTES_PER_TOKEN - 1) // BYTES_PER_TOKEN
+
+    @property
+    def bytes_by_class(self) -> dict[str, int]:
+        """Bytes of asserting text, per claim class.
+
+        This is the number that says where the bytes ARE, which the file
+        total does not: a document can be large because of one irreducible
+        paragraph or because every line of it restates code.
+        """
+        totals: dict[str, int] = {name: 0 for name in CLAIM_CLASSES}
+        for assertion in self.assertions:
+            totals[assertion.claim] += assertion.bytes
+        return totals
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -124,6 +154,7 @@ class AgentText:
             "claims": list(self.claims),
             "symbols": list(self.symbols),
             "checked_by": list(self.checked_by),
+            "bytes_by_class": self.bytes_by_class,
         }
 
 
@@ -374,6 +405,62 @@ def _project_context_paths() -> list[Path]:
     )
 
 
+def classify_assertion(
+    text: str,
+    symbols: tuple[str, ...],
+    checked: tuple[str, ...],
+) -> str:
+    """The claim class of ONE asserting line.
+
+    Same derivation as :func:`classify`, applied to a single line: a line
+    that names code that exists is restating code; a line whose subject a
+    repository check already governs is mechanically checkable; anything
+    else is irreducible.
+
+    Per-line classification is what makes the pruning decision actionable.
+    A document-level class can only say "this file is mostly checkable",
+    which does not say WHICH PARAGRAPH to delete.  Line-level does.
+    """
+    if any(_is_importable_symbol(symbol) for symbol in symbols):
+        return RESTATES_CODE
+    if checked:
+        return MECHANICALLY_CHECKABLE
+    return IRREDUCIBLE
+
+
+def assertions(text: str) -> tuple[Assertion, ...]:
+    """Every asserting line of a document, classified.
+
+    The lines are classified individually, so a document can hold an
+    irreducible paragraph and a restated-code paragraph side by side --
+    which is exactly the shape the audit needs in order to delete one and
+    keep the other.
+    """
+    found: list[Assertion] = []
+    in_fence = False
+    for number, raw in enumerate(text.splitlines(), start=1):
+        if raw.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        stripped = raw.strip()
+        if not stripped or _SKIP_LINE.match(raw):
+            continue
+        line_symbols = named_symbols(stripped)
+        line_checked = checks_covering(stripped)
+        found.append(
+            Assertion(
+                line=number,
+                text=stripped,
+                claim=classify_assertion(stripped, line_symbols, line_checked),
+                symbols=line_symbols,
+                checked_by=line_checked,
+            )
+        )
+    return tuple(found)
+
+
 def _make(path: Path, kind: str, load: str) -> AgentText:
     text = _read(path)
     symbols = named_symbols(text)
@@ -387,6 +474,7 @@ def _make(path: Path, kind: str, load: str) -> AgentText:
         claims=classify(text, symbols, checked),
         symbols=symbols,
         checked_by=checked,
+        assertions=assertions(text),
     )
 
 

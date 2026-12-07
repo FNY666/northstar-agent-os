@@ -207,3 +207,78 @@ class MeasurementTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AssertionClassificationTests(unittest.TestCase):
+    """Every asserting LINE is classified, not just every document.
+
+    The brief asks for every assertion classified.  A document-level class
+    cannot say WHICH PARAGRAPH to delete; a line-level class can, and it
+    is what makes the pruning decision actionable.
+    """
+
+    def test_every_asserting_line_is_classified(self):
+        for entry in inventory.inventory():
+            self.assertTrue(
+                entry.assertions,
+                f"{entry.path}: no asserting line was extracted",
+            )
+            for assertion in entry.assertions:
+                self.assertIn(
+                    assertion.claim,
+                    inventory.CLAIM_CLASSES,
+                    f"{entry.path}:{assertion.line}: unknown claim class",
+                )
+                self.assertTrue(
+                    assertion.text.strip(),
+                    f"{entry.path}:{assertion.line}: empty assertion text",
+                )
+
+    def test_the_assertion_count_matches_the_claim_lines(self):
+        # The extraction must not lose or invent lines.
+        for entry in inventory.inventory():
+            path = inventory.ROOT / entry.path
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(
+                len(entry.assertions),
+                len(inventory.claim_lines(text)),
+                f"{entry.path}: the assertion list and the claim lines disagree",
+            )
+
+    def test_a_line_naming_a_real_module_is_restating_code(self):
+        line = "See `audit_cli.py` for the audit chain."
+        symbols = inventory.named_symbols(line)
+        self.assertTrue(
+            any(inventory._is_importable_symbol(symbol) for symbol in symbols),
+            "the fixture line names no importable symbol",
+        )
+        self.assertEqual(
+            inventory.classify_assertion(line, symbols, ()),
+            inventory.RESTATES_CODE,
+        )
+
+    def test_a_line_with_no_code_and_no_check_is_irreducible(self):
+        line = "Ask one focused question before creating files."
+        self.assertEqual(
+            inventory.classify_assertion(line, (), ()),
+            inventory.IRREDUCIBLE,
+        )
+
+    def test_the_bytes_by_class_sum_to_the_asserting_text(self):
+        for entry in inventory.inventory():
+            totals = entry.bytes_by_class
+            self.assertEqual(
+                sum(totals.values()),
+                sum(assertion.bytes for assertion in entry.assertions),
+                f"{entry.path}: the per-class byte totals do not add up",
+            )
+
+    def test_the_root_instructions_hold_both_classes(self):
+        # The point of the line-level view: a document can carry an
+        # irreducible core and a checkable rule side by side.
+        entry = next(
+            item for item in inventory.inventory() if item.path == "CLAUDE.md"
+        )
+        classes = {assertion.claim for assertion in entry.assertions}
+        self.assertIn(inventory.IRREDUCIBLE, classes)
+        self.assertIn(inventory.MECHANICALLY_CHECKABLE, classes)
