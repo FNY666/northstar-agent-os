@@ -246,6 +246,13 @@ files, the audit's own step 2 would change the experiment halfway
 through it, and the three arms would no longer differ only in the text
 that was measured.
 
+The snapshot is byte-identical to commit `80d8eef6` (`test(skills): cover
+the verified skill read path`), the last commit before any pruning:
+4625 bytes for `CLAUDE.md`, 12364 for the security-audit skill, 2741 for
+northstar-batch and 2153 for northstar-verify.  Those are the sizes the
+audit's own pruning report quotes as the "before" numbers, so the arm the
+experiment measured and the arm the report describes are the same text.
+
 | Condition | Instructions | Bytes | Tokens |
 |---|---|---|---|
 | **A-full** | root instructions + skill catalogue | 5773 | 1444 |
@@ -521,7 +528,7 @@ model run.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 333 tests) | 332 pass, 1 fail |
+| `tests/` (repository documentation, 339 tests) | 338 pass, 1 fail |
 | `components/northstar-agent-runtime` | pass |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
