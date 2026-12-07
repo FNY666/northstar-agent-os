@@ -84,6 +84,34 @@ subjects a repository check already governs is mechanically-checkable.
 The test pins that the irreducible set stays small, because a large
 irreducible set means the classifier has stopped discriminating.
 
+### The classification is per LINE, not per file
+
+A file-level class sorts the tree; it does not say what to delete.  So
+every asserting line is classified on its own, with the same derivation
+applied to that line alone, and the bytes are totalled per class:
+
+| File | Bytes | restates-code | mechanically-checkable | irreducible |
+|---|---|---|---|---|
+| `CLAUDE.md` | 4487 | 0 | 435 | 3692 |
+| `skills/security-audit/SKILL.md` | 11896 | 76 | 891 | 10196 |
+| `.claude/skills/northstar-batch/SKILL.md` | 2671 | 0 | 204 | 2247 |
+| `.claude/skills/northstar-verify/SKILL.md` | 2090 | 0 | 70 | 1888 |
+| `examples/demo/workspace/AGENTS.md` | 235 | 0 | 0 | 202 |
+| `examples/demo/workspace/.northstar/skills/demo-orientation/SKILL.md` | 358 | 0 | 0 | 350 |
+| `examples/demo/workspace/.northstar/agents/summariser.md` | 285 | 0 | 0 | 276 |
+
+This is the sharper finding, and it is the opposite of what the
+file-level view suggested.  The security-audit skill *looked* like the
+most checkable file in the tree — it had a module in it — but only
+**967 of its 11896 bytes** are restated code or checkable prose.  The
+other 10196 bytes are irreducible: the six-phase method, the attack
+class definitions, the operating modes.  A file-level class would have
+said "this file is mostly checkable, prune it"; the line-level class
+says "prune these 800 bytes and keep 10 KB of method".
+
+The root instructions tell the same story: 435 of 4487 bytes are
+checkable.  Everything else is judgement.
+
 ---
 
 ## 2. What became checks
