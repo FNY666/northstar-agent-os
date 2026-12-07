@@ -65,6 +65,11 @@ class CleanTreeTests(unittest.TestCase):
     def test_every_batch_commit_names_its_slice(self):
         self.assertEqual(rules.subject_problems(ROOT), [])
 
+    def test_no_batch_commit_reached_origin_main(self):
+        # The "never push main yourself" rule, checked after the fact.
+        # Nothing of this batch's should be an ancestor of origin/main.
+        self.assertEqual(rules.pushed_to_main(ROOT), [])
+
     def test_the_batch_is_not_empty(self):
         # If the batch range were empty, every check above would pass
         # vacuously -- which is how a guard silently stops guarding.

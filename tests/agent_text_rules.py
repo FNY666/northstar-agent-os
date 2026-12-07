@@ -194,6 +194,35 @@ def tags_on_the_branch(root: Path = ROOT) -> list[str]:
     return sorted(tags)
 
 
+def pushed_to_main(root: Path = ROOT) -> list[str]:
+    """Batch commits that are already on ``origin/main``.
+
+    The rule "never push ``main`` yourself" is otherwise unfalsifiable
+    after the fact: by the time anyone looks, the push has happened and
+    the branch looks fine.  But the evidence is still in the object
+    store -- if a commit the batch authored is an ancestor of
+    ``origin/main``, the batch's work reached ``main``.
+
+    This reads ``origin/main`` only.  A commit that is merely ON the
+    remote main because it was merged by the parent is still worth
+    knowing about, so the report is about the FACT, not about blame.
+    """
+    remote = git("rev-parse", "--verify", "--quiet", "origin/main", root=root).strip()
+    if not remote:
+        return []
+    pushed: list[str] = []
+    for sha, subject in batch_commits(root):
+        contained = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", sha, remote],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if contained.returncode == 0:
+            pushed.append("%s: %s" % (sha[:8], subject))
+    return pushed
+
+
 def subject_problems(root: Path = ROOT) -> list[str]:
     """Commits whose subject does not name the slice, or is malformed."""
     problems: list[str] = []
@@ -253,6 +282,9 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend("the branch carries a tag: " + tag for tag in tags_on_the_branch(root))
     problems.extend("the tree carries a delivery bundle: " + path for path in bundle_files(root))
     problems.extend(subject_problems(root))
+    problems.extend(
+        "batch commit reached origin/main: " + item for item in pushed_to_main(root)
+    )
     problems.extend("scratch file in the tree: " + path for path in scratch_files(root))
     return problems
 
