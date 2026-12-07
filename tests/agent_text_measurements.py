@@ -297,6 +297,128 @@ def _median(values: Sequence[float]) -> float:
     return (float(ordered[middle - 1]) + float(ordered[middle])) / 2.0
 
 
+#: The conditions table's row format:
+#: ``| **A-full** | ... | 5803 | 1444 |``.
+_CONDITION_ROW = re.compile(
+    r"^\|\s*\*\*(?P<condition>[ABC]-[a-z]+)\*\*\s*\|[^|]*\|\s*"
+    r"(?P<bytes>\d+)\s*\|\s*(?P<tokens>\d+)\s*\|",
+    re.MULTILINE,
+)
+
+
+def condition_table(root: Path = ROOT) -> dict[str, tuple[int, int]]:
+    """The report's conditions table: condition -> (bytes, tokens)."""
+    section = _section(_report_text(root), "The conditions")
+    rows: dict[str, tuple[int, int]] = {}
+    for match in _CONDITION_ROW.finditer(section):
+        rows[match.group("condition")] = (
+            int(match.group("bytes")),
+            int(match.group("tokens")),
+        )
+    return rows
+
+
+def _condition_text(root: Path, condition: str) -> str | None:
+    """The instruction text the harness builds for one condition.
+
+    The harness's own module is not imported here: it pulls in the task
+    pack, which needs the whole repository.  The three arms are built
+    from the text snapshot and the catalogue rows, and both are simple
+    enough to reproduce here -- which is the point, because a second
+    implementation of the same construction is a SECOND opinion on the
+    numbers, not a copy of them.
+    """
+    snapshot = root / Path(
+        "research/agent-text-ablation-2026-12/textsets"
+    )
+    if not snapshot.is_dir():
+        return None
+    root_instructions = snapshot / "CLAUDE.md"
+    if not root_instructions.is_file():
+        return None
+
+    catalogue: list[str] = []
+    for skill_file in sorted(snapshot.rglob("SKILL.md")):
+        name, description = _frontmatter(skill_file)
+        relative = skill_file.relative_to(snapshot).as_posix()
+        catalogue.append(
+            json.dumps(
+                {
+                    "description": description,
+                    "name": name or skill_file.parent.name,
+                    "path": relative,
+                    "source": "workspace",
+                    "trust": "low",
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+
+    if condition == "A-full":
+        parts = [root_instructions.read_text(encoding="utf-8"), "", "== Available skills =="]
+        parts.extend(catalogue)
+        return "\n".join(parts).strip() + "\n"
+    if condition == "B-domain":
+        parts = ["== Available skills =="]
+        parts.extend(catalogue)
+        return "\n".join(parts).strip() + "\n"
+    if condition == "C-minimal":
+        return (
+            "You are a Northstar Agent OS coworker running inside a governed runtime.\n"
+            "Read before you write. Prefer the narrowest tool call that answers the "
+            "question.\n"
+            "Finish with a short report: what you did, what you verified, what you did "
+            "not verify.\n"
+        )
+    return None
+
+
+def _frontmatter(path: Path) -> tuple[str, str]:
+    """A SKILL.md's frontmatter name and description."""
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith("---"):
+        return "", ""
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return "", ""
+    fields: dict[str, str] = {}
+    for line in parts[1].splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip().strip('"').strip("'")
+    return fields.get("name", ""), fields.get("description", "")
+
+
+def condition_drift(root: Path = ROOT) -> list[str]:
+    """The conditions table does not match what the harness builds.
+
+    The table says what each arm's instruction text weighs.  The harness
+    builds that text, so the table is checkable: the bytes and the
+    tokens must be what the harness actually produces.
+    """
+    problems: list[str] = []
+    for condition, (size, tokens) in sorted(condition_table(root).items()):
+        instructions = _condition_text(root, condition)
+        if instructions is None:
+            continue
+        actual_bytes = len(instructions.encode("utf-8"))
+        actual_tokens = (len(instructions) + 3) // 4
+        if actual_bytes != size:
+            problems.append(
+                f"the conditions table says {condition} is {size} bytes; "
+                f"the text is {actual_bytes}"
+            )
+        if actual_tokens != tokens:
+            problems.append(
+                f"the conditions table says {condition} is {tokens} tokens; "
+                f"the text is {actual_tokens}"
+            )
+    return problems
+
+
 def all_problems(root: Path = ROOT) -> list[str]:
     """Every drift between the audit's stated numbers and the tree's."""
     problems: list[str] = []
@@ -304,6 +426,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(total_drift(root))
     problems.extend(classification_drift(root))
     problems.extend(scorecard_drift(root))
+    problems.extend(condition_drift(root))
     return problems
 
 

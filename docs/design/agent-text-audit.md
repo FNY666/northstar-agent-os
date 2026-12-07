@@ -298,8 +298,8 @@ experiment measured and the arm the report describes are the same text.
 
 | Condition | Instructions | Bytes | Tokens |
 |---|---|---|---|
-| **A-full** | root instructions + skill catalogue | 5773 | 1444 |
-| **B-domain** | skill catalogue only | 1174 | 294 |
+| **A-full** | root instructions + skill catalogue | 5803 | 1444 |
+| **B-domain** | skill catalogue only | 1176 | 294 |
 | **C-minimal** | one paragraph, no skills | 240 | 60 |
 
 ### A host constraint that applies equally to all three

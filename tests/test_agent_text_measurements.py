@@ -43,6 +43,11 @@ class MeasurementDriftTests(unittest.TestCase):
             target = directory / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / relative, target)
+        # The conditions check builds the arm's text with the harness, so
+        # the harness has to be present for the check to say anything.
+        harness = ROOT / "research/agent-text-ablation-2026-12"
+        if harness.is_dir():
+            shutil.copytree(harness, directory / "research/agent-text-ablation-2026-12")
         return directory
 
     def test_the_real_tree_has_no_drift(self):
@@ -132,6 +137,27 @@ class MeasurementDriftTests(unittest.TestCase):
         rows = measurements.classification_table(ROOT)
         self.assertIn("CLAUDE.md", rows)
         self.assertIn("skills/security-audit/SKILL.md", rows)
+
+    def test_a_wrong_condition_size_is_reported(self):
+        """The conditions table must match what the harness builds."""
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| **A-full** | root instructions + skill catalogue | 5803 | 1444 |",
+                "| **A-full** | root instructions + skill catalogue | 9999 | 1444 |",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.condition_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("9999", problems[0])
+
+    def test_the_conditions_table_is_read(self):
+        rows = measurements.condition_table(ROOT)
+        self.assertIn("A-full", rows)
+        self.assertIn("C-minimal", rows)
 
     def test_a_scorecard_that_does_not_match_the_runs_is_reported(self):
         """The report's scorecard must be the one the runs produce."""
