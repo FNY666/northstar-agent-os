@@ -12,12 +12,13 @@ push `main`.
 
 ## Iron rules (also in CLAUDE.md — they outrank the brief)
 
-- No version changes, no tags, no Releases, no publishing.
-- Never `git push origin main`, never force-push, never delete branches.
+- Never push `main`, never force-push, never delete branches.
 - Baseline first, re-verify after. No batch is done without a re-check.
 - Code first, not docs. Prove the existing end-to-end path before adding
   modules. Don't stack new modules.
 - Token efficiency: search the web / read the code before guessing.
+
+Version, tag, Release and bundle rules: `tests/agent_text_rules.py`, in CI.
 
 ## Steps
 

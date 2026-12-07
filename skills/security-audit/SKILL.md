@@ -38,20 +38,12 @@ creating files or starting the complete workflow.
 
 ## Northstar trust boundaries
 
-Every candidate must name the crossed boundary from this map. The lower-trust
-principal is on the left:
+Every candidate must name the crossed boundary. The lower-trust principal is
+on the left, and the boundary is written `lower→higher`:
 
-| # | Boundary | Lower-trust side → higher-trust side |
-|---|----------|--------------------------------------|
-| B1 | agent → permission gate | agent tool call → gate decision |
-| B2 | gate → host callback | gate escalation → human/owner approval |
-| B3 | tool → effect | tool invocation → real-world effect (fs, net, exec) |
-| B4 | MCP server → client | remote tool definition → client trust |
-| B5 | skill → loader | skill script/content → host process |
-| B6 | session → lease holder | session actor → lease-protected state |
-| B7 | provider → retry policy | provider response → retry/amplification decision |
-| B8 | plugin → host | plugin bundle → runtime |
-| B9 | audit writer → verifier | event emission → chained, anchored record |
+`agent→permission-gate`, `gate→host-callback`, `tool→effect`,
+`mcp-server→client`, `skill→loader`, `session→lease-holder`,
+`provider→retry-policy`, `plugin→host`, `audit-writer→verifier`.
 
 A same-principal effect (the agent harming only its own scratch state) is not
 a cross-boundary result.
@@ -62,12 +54,12 @@ Coverage units are keyed `surface::boundary::subsystem::attack_class`
 (`::lifecycle` appended when the same tuple is audited in distinct lifecycle
 modes, e.g. `run` vs `replay`).
 
-**Subsystems** (use the canonical module name):
-
-`permission-gate`, `approval-binding`, `consent`, `budget`, `audit-chain`,
-`audit-export`, `durable-gateway`, `mcp-client`, `mcp-config`, `plugin-load`,
-`skill-scripts`, `session-lease`, `provider-retry`, `os-sandbox`, `seccomp`,
-`checkpoints`, `memory`, `compaction`, `cli`.
+The **canonical vocabulary** — the boundary list above, the subsystem list
+(the canonical module name for each), and the attack classes — is in
+`tests/agent_text_vocabulary.py`, and `python3 tests/agent_text_vocabulary.py`
+fails if this skill and the tree disagree about any of it. That check is the
+authority: where this prose and the check differ, the check is right and this
+file is stale.
 
 **Attack classes** (Northstar-specific):
 

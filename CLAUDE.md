@@ -1,8 +1,8 @@
 # CLAUDE.md — Northstar AgentOS
 
-Project memory for Claude Code sessions working on this repo. Read this first,
-every session. Facts here outrank anything in a one-off brief; if a brief
-contradicts this file, follow this file and flag the conflict.
+Project memory for Claude Code sessions working in this repo. Facts here
+outrank anything in a one-off brief; if a brief contradicts this file,
+follow this file and flag the conflict.
 
 ## What this is
 
@@ -23,23 +23,25 @@ verifiable/auditable, and keeps learning. Absorption priority, in order:
 - The repo's git remote is GitHub `FNY666/northstar-agent-os`, deploy key
   "Muse VM northstar push" (read/write, repo-scoped).
 
-## Iron rules — never break these
+## Iron rules
 
-- **No version changes**: never edit `_version.py` / version strings, never
-  bump a formal version.
-- **No tags, no Releases, no publishing.**
-- **Never push `main` yourself, never force-push.** Delivery is a git bundle
-  (`git bundle create <name>.bundle <branch>`), handed to the parent for
-  review; the parent pushes. Committing on your batch branch is fine.
-- **Never delete branches** (`git branch -D` / `--delete` are blocked).
+These are the rules that hold regardless of the brief.
+
+- **Delivery is a git bundle** (`git bundle create <name>.bundle <branch>`),
+  handed to the parent for review; the parent pushes. Never push `main`
+  yourself, never force-push, never delete branches. Committing on your batch
+  branch is fine.
 - **Baseline first, re-verify after**: run the relevant tests / bench before
   changing anything, then run them again after. A batch without a re-check is
   not done.
 - **Code first, not docs**: read the actual code, not just documentation.
   Prove the existing end-to-end path works before adding modules.
+- **Don't add new modules to stack features**; prove the current path first.
 - **Token efficiency**: if you don't know something, search the web / read the
   code first. Don't guess and burn tokens on trial-and-error loops.
-- **Don't add new modules to stack features**; prove the current path first.
+
+The rules a machine can settle are checks, not prose: `tests/agent_text_rules.py`,
+in CI.
 
 ## How a batch works (see also `/northstar-batch`)
 
@@ -58,9 +60,8 @@ verifiable/auditable, and keeps learning. Absorption priority, in order:
 ## Verification (see also `/northstar-verify`)
 
 Verify in a fresh clone/worktree, never in the working tree that produced the
-work. Re-run the tests yourself; check the diff commit by commit; confirm no
-version/tag/release changes; confirm the bundle verifies and its HEAD matches
-the reported commit.
+work. Re-run the tests yourself; check the diff commit by commit; confirm the
+bundle verifies and its HEAD matches the reported commit.
 
 ## Commands
 
