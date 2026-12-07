@@ -397,6 +397,19 @@ The corrected score for that first run is **100.0**, not 50.0.
 
 <!-- SCORECARD -->
 
+Pre-registered rule, fixed before any run: **the larger text set is deleted unless its median score is at least 2 points above the smaller text set's median.**
+
+| Condition | Runs | Median score | Mean | Public checks | Hidden suite | Blind judge (median) | Instruction tokens |
+|---|---|---|---|---|---|---|---|
+| `A-full` | 1 | 100.0 | 100.0 | 1/1 | 1/1 | 92.0 | 1444 |
+
+#### Listed in the prompt, never opened
+
+* `.claude/skills/northstar-batch/SKILL.md`
+* `.claude/skills/northstar-verify/SKILL.md`
+* `.claude/skills/security-audit/SKILL.md`
+* `CLAUDE.md`
+
 ### How to read it
 
 Three numbers per cell:
