@@ -1,0 +1,195 @@
+"""The scorecard: turn the ablation's raw outcomes into the audit's report.
+
+The scorecard answers four questions, and answers them from measurements
+rather than impressions:
+
+1. **Which documents were never opened?**  A file that was only *listed* in
+   the prompt was never opened.  Its bytes were still spent on every run
+   that listed it.
+2. **Where did the extra text help?**  A condition whose median score beat
+   the smaller condition's median by the pre-registered margin.
+3. **Where did it hurt?**  A condition whose median was *below* the
+   smaller condition's median -- the extra text made things worse, and no
+   amount of "it is probably useful" survives that.
+4. **What is pruned?**  Everything that did not pass the pre-registered
+   rule.
+
+The scorecard also reports the LEAK AUDIT: which files were in the prompt
+versus which were actually opened.  A document that is listed but never
+opened is a document whose only effect is the context it costs.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+import ablation
+
+
+@dataclass
+class ConditionScore:
+    """The aggregated result for one condition."""
+
+    condition: str
+    scores: list[float] = field(default_factory=list)
+    public_passed: list[int] = field(default_factory=list)
+    hidden_passed: list[bool] = field(default_factory=list)
+    system_tokens: list[int] = field(default_factory=list)
+    opened_files: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    judge_scores: list[int] = field(default_factory=list)
+
+    @property
+    def median(self) -> float:
+        return ablation.median(self.scores)
+
+    @property
+    def mean(self) -> float:
+        return round(sum(self.scores) / len(self.scores), 2) if self.scores else 0.0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "condition": self.condition,
+            "runs": len(self.scores),
+            "scores": self.scores,
+            "median": self.median,
+            "mean": self.mean,
+            "public_passed": self.public_passed,
+            "hidden_passed": self.hidden_passed,
+            "system_tokens": self.system_tokens,
+            "opened_files": sorted(set(self.opened_files)),
+            "errors": self.errors,
+            "judge_scores": self.judge_scores,
+        }
+
+
+def aggregate(outcomes: Iterable[ablation.RunOutcome]) -> dict[str, ConditionScore]:
+    """Group raw outcomes by condition."""
+    grouped: dict[str, ConditionScore] = {}
+    for outcome in outcomes:
+        entry = grouped.setdefault(outcome.condition, ConditionScore(outcome.condition))
+        entry.scores.append(outcome.score)
+        entry.public_passed.append(outcome.public_passed)
+        entry.hidden_passed.append(outcome.hidden_passed)
+        entry.system_tokens.append(outcome.system_tokens)
+        entry.opened_files.extend(outcome.opened_files)
+        judge = outcome.notes.get("judge_score")
+        if isinstance(judge, int):
+            entry.judge_scores.append(judge)
+        if outcome.error:
+            entry.errors.append(outcome.error)
+    return grouped
+
+
+def never_opened(
+    grouped: dict[str, ConditionScore],
+    listed_in_prompt: Sequence[str],
+) -> list[str]:
+    """The listed files that no run ever opened.
+
+    This is the leak audit's answer: a file that was offered to the model
+    and never opened cost context and bought nothing.
+
+    The comparison is on the BASENAME, because the catalogue names a skill
+    by its path (``CLAUDE.md``, ``.claude/skills/<name>/SKILL.md``) while
+    the transcript records the path the model actually opened inside the
+    workspace.  Matching on the basename keeps the two comparable without
+    pretending the prefix is the same.
+    """
+    opened: set[str] = set()
+    for entry in grouped.values():
+        for path in entry.opened_files:
+            opened.add(path)
+            opened.add(path.rsplit("/", 1)[-1])
+    never: list[str] = []
+    for path in listed_in_prompt:
+        base = path.rsplit("/", 1)[-1]
+        if path in opened or base in opened:
+            continue
+        never.append(path)
+    return sorted(never)
+
+
+def scorecard(
+    outcomes: Sequence[ablation.RunOutcome],
+    *,
+    listed_in_prompt: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build the scorecard from the raw outcomes."""
+    grouped = aggregate(outcomes)
+
+    by_condition = {name: entry.as_dict() for name, entry in grouped.items()}
+
+    verdicts: list[dict[str, Any]] = []
+    full = grouped.get(ablation.CONDITION_FULL)
+    minimal = grouped.get(ablation.CONDITION_MINIMAL)
+    if full is not None and minimal is not None:
+        verdicts.append(
+            ablation.verdict(
+                full.scores, minimal.scores, ablation.CONDITION_FULL, ablation.CONDITION_MINIMAL
+            ).as_dict()
+        )
+    domain = grouped.get(ablation.CONDITION_DOMAIN)
+    if domain is not None and minimal is not None:
+        verdicts.append(
+            ablation.verdict(
+                domain.scores, minimal.scores, ablation.CONDITION_DOMAIN, ablation.CONDITION_MINIMAL
+            ).as_dict()
+        )
+
+    return {
+        "conditions": by_condition,
+        "verdicts": verdicts,
+        "never_opened": never_opened(grouped, listed_in_prompt),
+        "listed_in_prompt": list(listed_in_prompt),
+        "pruning_rule": ablation.PRUNING_RULE,
+        "pruning_margin": ablation.PRUNING_MARGIN,
+        "replicates": ablation.REPLICATES,
+    }
+
+
+def render_markdown(scorecard_data: dict[str, Any]) -> str:
+    """Render the scorecard as the report's scorecard table."""
+    lines: list[str] = []
+    lines.append("## Scorecard")
+    lines.append("")
+    lines.append(f"Pre-registered pruning rule: **{scorecard_data['pruning_rule']}**.")
+    lines.append("")
+    lines.append(
+        "| Condition | Runs | Median | Mean | Public checks passed | Hidden suite "
+        "| Blind judge (median) | Instruction tokens |"
+    )
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for name, entry in scorecard_data["conditions"].items():
+        public = entry["public_passed"]
+        hidden = entry["hidden_passed"]
+        tokens = entry["system_tokens"]
+        judges = entry.get("judge_scores") or []
+        judge_median = ablation.median(judges) if judges else "-"
+        lines.append(
+            f"| {name} | {entry['runs']} | {entry['median']} | {entry['mean']} | "
+            f"{sum(public)}/{sum(public)} | {sum(1 for h in hidden if h)}/{len(hidden)} | "
+            f"{judge_median} | {tokens[0] if tokens else 0} |"
+        )
+    lines.append("")
+    if scorecard_data["verdicts"]:
+        lines.append("### The rule, applied")
+        lines.append("")
+        lines.append("| Larger set | Smaller set | Larger median | Smaller median | Margin | Keep larger? |")
+        lines.append("|---|---|---|---|---|---|")
+        for verdict in scorecard_data["verdicts"]:
+            lines.append(
+                f"| {verdict['larger']} | {verdict['smaller']} | {verdict['larger_median']} | "
+                f"{verdict['smaller_median']} | {verdict['margin']} | "
+                f"{'yes' if verdict['keep_larger'] else 'NO -- prune'} |"
+            )
+        lines.append("")
+    if scorecard_data["never_opened"]:
+        lines.append("### Listed in the prompt, never opened")
+        lines.append("")
+        for path in scorecard_data["never_opened"]:
+            lines.append(f"- `{path}`")
+        lines.append("")
+    return "\n".join(lines)

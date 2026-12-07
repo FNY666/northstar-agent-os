@@ -1,0 +1,97 @@
+# Agent-text ablation — December 2026
+
+This is the harness that produced the ablation in
+`docs/design/agent-text-audit.md`.  It is kept in the repository so the
+measurement can be re-run and re-checked rather than taken on trust.
+
+## What it measures
+
+Whether the repository's agent-facing text changed any outcome.  Three
+conditions, each run three times against real tasks from the offline
+code-task pack:
+
+| Condition | Instructions |
+|---|---|
+| `A-full` | the root instructions plus the skill catalogue |
+| `B-domain` | the skill catalogue only |
+| `C-minimal` | one paragraph, no skills |
+
+The score is the task pack's own evaluator replayed against the
+delivered patch: the public checks' fractional credit (50) plus the
+hidden suite's (50).  A separate blind judge scores the same artefact
+with every identifier stripped, and the leak audit reads the runtime's
+own transcript for which files were actually **opened** rather than
+merely listed.
+
+The pruning rule was fixed **before** any run:
+
+> The larger text set is deleted unless its median score is at least 2
+> points above the smaller text set's median.
+
+## What is here
+
+| File | What it is |
+|---|---|
+| `ablation.py` | The task specs, the score function, the pre-registered rule. |
+| `run_condition.py` | One run: build the condition, run the agent loop, score the patch. |
+| `drive_ablation.py` | The driver.  `--only` selects disjoint run keys for parallel workers. |
+| `merge_workers.py` | Merges the workers' raw files; refuses a key that appears twice. |
+| `scorecard.py` | The scorecard: medians, the rule's verdict, the never-opened list. |
+| `blind_judge.py` | The independent judge, and the blinding it applies. |
+| `messages_provider.py` | The Messages API transport, in place of an SDK. |
+| `model_channel.py` | The scriptable model channel the judge uses. |
+| `textsets/` | The pre-pruning text snapshot the conditions are built from. |
+
+## The text snapshot
+
+`textsets/` is byte-identical to commit `80d8eef6`, the last commit before
+the audit's pruning.  The conditions read the snapshot, never the live
+files: if they read the live files, the audit's own step 2 would change
+the experiment halfway through it, and the arms would no longer differ
+only in the text that was measured.
+
+## Running it
+
+Credentials come from the environment (`ANTHROPIC_API_KEY` or
+`ANTHROPIC_AUTH_TOKEN`, and `ANTHROPIC_BASE_URL`); nothing is written to
+disk.
+
+```sh
+# One condition, one replicate.
+python3 drive_ablation.py --tasks py-sec-001-archive-path \
+    --conditions A-full --replicates 1 --out results.json
+
+# Disjoint workers, in parallel, then merge.
+python3 drive_ablation.py ... --only py-sec-001-archive-path/A-full/r2 \
+    --out w1.json
+python3 merge_workers.py w1.json w2.json w3.json --out results.json
+
+# Re-score every recorded run from its saved patch, without re-running
+# the model.  The patch is the expensive artefact; the scoring is cheap.
+python3 drive_ablation.py --rescore --out results.json
+```
+
+## Three things that went wrong, and what they teach
+
+This harness produced four bugs that all looked like findings about the
+model.  They are worth knowing about, because each one would have
+produced a clean, plausible, false result:
+
+1. `max_output_tokens` truncated the turn mid tool-call, so the model
+   could never reach `SubmitPlan`.
+2. The tool allow-list omitted the code-task tools, making the protocol
+   unsatisfiable.
+3. The turn ceiling was too tight to explore, plan, edit and verify.
+4. The hidden suite was copied to `.northstar-evaluator` when the pack
+   puts it in `.northstar_evaluator`, so every hidden check failed —
+   including the ones that should have passed.  A uniform 50-point
+   haircut across every arm erases exactly the discrimination the
+   experiment exists to measure.
+
+The general rule: **a result that reproduces identically across every
+condition is a harness bug, not a finding.**  Read the transcript before
+believing it.
+
+The `--rescore` path exists because of the fourth bug: the patch is the
+expensive artefact and the scoring is cheap, so every score in the
+scorecard is recomputable from the artefact the run left behind.
