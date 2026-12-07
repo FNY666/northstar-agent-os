@@ -291,8 +291,10 @@ jobs:
         # security-audit skill's vocabulary must match the tree it names;
         # the root instructions' executable rules (no version change, no
         # tag, no bundle in the tree, every commit naming its slice, no
-        # scratch file) must hold. Both are the rules the prose used to
-        # state and could not enforce.
+        # scratch file) must hold; and the audit report's own numbers --
+        # the inventory, the pruning table, the conditions table, the
+        # scorecard -- must match the tree and the recorded runs. These
+        # are the rules the prose used to state and could not enforce.
         run: |
           python3 tests/agent_text_vocabulary.py
           python3 tests/agent_text_rules.py

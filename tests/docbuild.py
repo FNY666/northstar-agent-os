@@ -1241,13 +1241,19 @@ def stale_pages() -> list[str]:
 # at files here), so checking them would report the source site's navigation as broken links.
 LINK_CHECK_EXCLUDED_ROOTS: frozenset[str] = frozenset({"research"})
 
+# Directory names whose markdown is never this repository's documentation. A scratch
+# tree (`.poteto-scratch/`) holds verbatim copies of third-party captures and the audit's
+# own working files; checking those reports the source site's navigation as broken links.
+LINK_CHECK_EXCLUDED_NAMES: frozenset[str] = frozenset(
+    {".poteto-scratch", "node_modules", ".git"}
+)
+
 
 def markdown_files() -> list[Path]:
     return sorted(
         path
         for path in ROOT.rglob("*.md")
-        if ".git" not in path.parts
-        and "node_modules" not in path.parts
+        if not any(part in LINK_CHECK_EXCLUDED_NAMES for part in path.parts)
         and path.relative_to(ROOT).parts[0] not in LINK_CHECK_EXCLUDED_ROOTS
     )
 
