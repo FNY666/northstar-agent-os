@@ -534,11 +534,17 @@ model run.
 | `tests/agent_text_rules.py` | OK |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
-The bench's two failures are `denial.seccomp_filter_live_on_process` and
-`denial.seccomp_payload_cannot_loosen` — both the same host kernel
-limitation the ablation hit (no `CONFIG_SECCOMP_FILTER`, so the seccomp
-layer cannot initialise).  Neither is caused by this work, and the
-per-track numbers match the baseline exactly.
+The bench's six failures are `denial.seccomp_filter_live_on_process`,
+`denial.seccomp_payload_cannot_loosen`, `metrics.capdrop_deny_all_live`,
+`metrics.capdrop_escalation_eperm`, `metrics.capdrop_payload_cannot_loosen`
+and `redteam.context_stale_approval_not_replayable`.  All six are the
+same class of thing: a **live-privilege leg** whose required artefact the
+host never produced, so the case reports "required path missing".  Two of
+them are the same host kernel limitation the ablation hit (no
+`CONFIG_SECCOMP_FILTER`, so the seccomp layer cannot initialise); the
+capdrop legs need the host's capability-drop path, and the redteam leg
+needs the bwrap path.  None is caused by this work, and the per-track
+numbers match the baseline exactly (163/169, 6 failed).
 
 The one failure is
 `test_code_task_pack.CodeTaskPackTests::test_northstar_delivered_patch_passes_clean_fixture_evaluation`.
