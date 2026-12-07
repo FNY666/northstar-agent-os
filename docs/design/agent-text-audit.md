@@ -413,6 +413,23 @@ Three numbers per cell:
   that was only *listed* in the system prompt cost its listing row and
   bought nothing.
 
+### What "never opened" does and does not mean for the root instructions
+
+`CLAUDE.md` appears in the never-opened list, and it would be easy to
+read that as "the root instructions were worthless".  They were not
+wasted: in the `A-full` condition the root instructions are **inlined
+into the system prompt**, so the model had them in every turn whether or
+not it ever issued a `Read`.  What "never opened" says about `CLAUDE.md`
+is only that the model did not *re-read* the file from disk — which it
+had no reason to, because it already had the text.
+
+The leak audit is therefore informative about the **skill catalogue**
+rows, where the body is reachable only by opening the file, and it is
+not informative about the always-load text.  The two kinds of text cost
+different things — a catalogue row costs a line, an always-load document
+costs its whole body on every run — and the scorecard's table reports
+the instruction-token cost precisely so the two can be told apart.
+
 The verdict is the **median** over three replicates, and the rule was
 fixed before the first run.
 
