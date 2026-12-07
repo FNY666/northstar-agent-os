@@ -15,6 +15,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -317,11 +318,22 @@ def run_condition(
 
     # Score with the pack's own evaluator: the patch replayed onto a clean
     # fixture, then the public checks and the hidden suite.
-    public_passed, public_total, hidden_passed = _score(report, task_id, fixture)
+    graded = _grade(report, task_id, fixture)
+    public_passed = graded["public_passed"]
+    public_total = graded["public_total"]
+    hidden_passed = graded["hidden_passed"]
     outcome.public_passed = public_passed
     outcome.public_total = public_total
     outcome.hidden_passed = hidden_passed
     outcome.score = ablation.score_from_checks(public_passed, public_total, hidden_passed)
+    outcome.notes["graded"] = {
+        "public_tests_passed": graded["public_tests_passed"],
+        "public_tests_total": graded["public_tests_total"],
+        "public_failures": graded["public_failures"],
+        "hidden_tests_passed": graded["hidden_tests_passed"],
+        "hidden_tests_total": graded["hidden_tests_total"],
+        "hidden_failures": graded["hidden_failures"],
+    }
     return outcome
 
 
@@ -380,12 +392,16 @@ def _read_patch(report: Any) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def _score(report: Any, task_id: str, fixture: Path) -> tuple[int, int, bool]:
-    """Score a run with the pack's evaluator: public checks and hidden suite."""
+def _grade(report: Any, task_id: str, fixture: Path) -> dict[str, Any]:
+    """Score a run with the pack's evaluator: public checks and hidden suite.
+
+    The pre-registered score is the pack's boolean outcome -- the public
+    checks as one command and the hidden suite as one command.  The
+    per-test counts are recorded alongside it, because a boolean cannot
+    tell two arms apart when both of them pass, and the rule's 2-point
+    margin needs a score that can land in between.
+    """
     patch = _read_patch(report)
-    public_passed = 0
-    public_total = 0
-    hidden_passed = False
     spec = ablation.TaskSpec.load(task_id)
 
     with tempfile.TemporaryDirectory(prefix="northstar-ablation-score-") as directory:
@@ -401,16 +417,11 @@ def _score(report: Any, task_id: str, fixture: Path) -> tuple[int, int, bool]:
                 check=False,
             )
             if applied.returncode:
-                # The patch does not apply: the public checks run against the
+                # The patch does not apply: the checks run against the
                 # untouched fixture, which is what an unfixed task looks like.
                 pass
-        for command in spec.public_checks:
-            public_total += 1
-            receipt = run_code_task_pack._run(list(command), checkout, 120)
-            if receipt["exit_code"] == 0:
-                public_passed += 1
-        hidden_passed = _hidden_suite(task_id, checkout)
-    return public_passed, public_total, hidden_passed
+        graded = _graded_suite(task_id, checkout)
+    return graded
 
 
 def rescore_patch(task_id: str, patch: str) -> tuple[int, int, bool]:
@@ -421,10 +432,6 @@ def rescore_patch(task_id: str, patch: str) -> tuple[int, int, bool]:
     recorded run without re-running the model, and it means a run's score
     can always be recomputed from the artefact the run left behind.
     """
-    spec = ablation.TaskSpec.load(task_id)
-    public_passed = 0
-    public_total = 0
-    hidden_passed = False
     with tempfile.TemporaryDirectory(prefix="northstar-ablation-rescore-") as directory:
         checkout = Path(directory) / "checkout"
         run_code_task_pack.prepare(task_id, checkout, git_repository=True)
@@ -439,13 +446,159 @@ def rescore_patch(task_id: str, patch: str) -> tuple[int, int, bool]:
             )
             if applied.returncode:
                 pass
-        for command in spec.public_checks:
-            public_total += 1
-            receipt = run_code_task_pack._run(list(command), checkout, 120)
-            if receipt["exit_code"] == 0:
-                public_passed += 1
-        hidden_passed = _hidden_suite(task_id, checkout)
-    return public_passed, public_total, hidden_passed
+        graded = _graded_suite(task_id, checkout)
+    return (
+        graded["public_passed"],
+        graded["public_total"],
+        graded["hidden_passed"],
+    )
+
+
+
+#: A unittest verbose result line.  The format is
+#: ``test_name (module.Class.test_name) ... ok`` -- the outcome comes
+#: AFTER the ellipsis, not before the name.
+_TEST_RESULT = re.compile(
+    r"^(?P<name>\S+)\s+\([^)]*\)\s+\.\.\.\s+"
+    r"(?P<outcome>ok|FAIL|ERROR|skipped[^\s]*)\s*$",
+    re.MULTILINE,
+)
+
+#: The summary line unittest prints: ``Ran 2 tests in 0.003s``.
+_TEST_COUNT = re.compile(r"^Ran (\d+) tests?", re.MULTILINE)
+
+def _test_results(output: str) -> tuple[int, int, list[str]]:
+    """The number of tests that PASSED and the total, from a unittest run.
+
+    The pack's public check is one command that runs a whole unittest
+    suite, so its outcome is a single boolean.  A boolean is not enough
+    resolution to tell two arms apart when both of them pass: the
+    pre-registered rule's 2-point margin needs a score that can land
+    between "one edge case missed" and "everything right".
+
+    The per-test counts are read out of unittest's own verbose output,
+    which names each test.  This is a SECONDARY measurement -- it does
+    not change the pre-registered score, which stays exactly as it was
+    fixed before the runs.  It is recorded alongside it so that two arms
+    that both score 100 can still be told apart.
+    """
+    passed = 0
+    total = 0
+    failures: list[str] = []
+    seen: set[str] = set()
+    for match in _TEST_RESULT.finditer(output):
+        outcome = match.group("outcome")
+        name = match.group("name")
+        if name in seen:
+            continue
+        seen.add(name)
+        total += 1
+        if outcome == "ok":
+            passed += 1
+        else:
+            failures.append(name)
+    if not total:
+        count = _TEST_COUNT.search(output)
+        if count:
+            total = int(count.group(1))
+    return passed, total, failures
+
+
+def _graded_suite(task_id: str, checkout: Path) -> dict[str, object]:
+    """Run the task's public and hidden suites, counting the tests.
+
+    The `public_passed`/`public_total`/`hidden_passed` this returns are
+    the COMMAND-level outcomes -- the same thing the pre-registered
+    score is computed from, unchanged.  The `*_tests_*` fields are the
+    per-test counts: a SECONDARY measurement that can tell two arms
+    apart when both of them pass every command.
+
+    The two are kept apart deliberately.  The score is what the rule was
+    applied to, and the rule was fixed before the runs; changing the
+    score's definition after seeing the runs would be changing the rule
+    after the fact.
+    """
+    spec = ablation.TaskSpec.load(task_id)
+    public_passed = 0
+    public_total = 0
+    public_tests_passed = 0
+    public_tests_total = 0
+    public_failures: list[str] = []
+    for command in spec.public_checks:
+        public_total += 1
+        receipt = run_code_task_pack._run(list(command), checkout, 120)
+        output = str(receipt.get("output") or "")
+        if receipt["exit_code"] == 0:
+            public_passed += 1
+        if "-v" not in list(command):
+            # The flag goes after the arguments, for the same reason as
+            # in _hidden_graded: `python3 -v ...` is Python's verbose
+            # import mode, not unittest's verbose mode.
+            graded_command = list(command) + ["-v"]
+            receipt = run_code_task_pack._run(graded_command, checkout, 120)
+            output = str(receipt.get("output") or "")
+        passed, total, failures = _test_results(output)
+        public_tests_passed += passed
+        public_tests_total += total if total else 1
+        public_failures.extend(failures)
+    hidden_passed = _hidden_suite(task_id, checkout)
+    hidden_tests_passed, hidden_tests_total, hidden_failures = _hidden_graded(
+        task_id, checkout
+    )
+    return {
+        "public_passed": public_passed,
+        "public_total": public_total,
+        "hidden_passed": hidden_passed,
+        "public_tests_passed": public_tests_passed,
+        "public_tests_total": public_tests_total,
+        "public_failures": public_failures,
+        "hidden_tests_passed": hidden_tests_passed,
+        "hidden_tests_total": hidden_tests_total,
+        "hidden_failures": hidden_failures,
+    }
+
+
+#: The directory the GRADED hidden suite is copied into.  It is a
+#: different name from the pack's own, so the graded run and the
+#: boolean run do not fight over the same path -- the boolean run
+#: refuses to copy over an existing evaluator directory, and would
+#: otherwise grade an empty checkout.
+_GRADED_EVALUATOR_DIR = ".northstar_evaluator_graded"
+
+
+def _hidden_graded(task_id: str, checkout: Path) -> tuple[int, int, list[str]]:
+    """The hidden suite's per-test counts, from its own copy."""
+    manifest = json.loads((PACK / "manifest.json").read_text(encoding="utf-8"))
+    task = next(row for row in manifest["tasks"] if row["id"] == task_id)
+    evaluator = checkout / _GRADED_EVALUATOR_DIR
+    if evaluator.exists() or evaluator.is_symlink():
+        shutil.rmtree(evaluator)
+    shutil.copytree(PACK / task["evaluator_suite"], evaluator)
+    suite = json.loads((evaluator / "suite.json").read_text(encoding="utf-8"))
+    # The suite's command names the pack's directory, so the graded copy
+    # is made under the name the command expects, and run from a
+    # checkout where the pack's own directory does not yet exist.
+    command = [
+        str(checkout / _GRADED_EVALUATOR_DIR / "test_hidden.py")
+        if part == ".northstar_evaluator/test_hidden.py"
+        else part
+        for part in suite["command"]
+    ]
+    # The suite's own command does not ask unittest to be verbose, so it
+    # prints only the summary.  The graded run adds -v, which names every
+    # test, so a run that fails ONE of three hidden tests can be told
+    # apart from a run that fails all three.
+    #
+    # The flag goes AFTER the script path.  `python3 -v script.py` is
+    # Python's own verbose IMPORT mode, not unittest's verbose mode: it
+    # floods the output with import traces, which pushes the test
+    # results past the retained-output limit and loses them.
+    if "-v" not in command:
+        command = command + ["-v"]
+    receipt = run_code_task_pack._run(command, checkout, 120)
+    passed, total, failures = _test_results(str(receipt.get("output") or ""))
+    shutil.rmtree(evaluator, ignore_errors=True)
+    return passed, total, failures
 
 
 def _hidden_suite(task_id: str, checkout: Path) -> bool:
