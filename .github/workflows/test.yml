@@ -286,6 +286,16 @@ jobs:
         # and every internal markdown link must resolve. Pure standard library,
         # so this runs offline with no dependency install.
         run: python3 tests/docbuild.py verify
+      - name: Agent-text checks
+        # The agent-facing text's own rules, as executable checks. The
+        # security-audit skill's vocabulary must match the tree it names;
+        # the root instructions' executable rules (no version change, no
+        # tag, no bundle in the tree, every commit naming its slice, no
+        # scratch file) must hold. Both are the rules the prose used to
+        # state and could not enforce.
+        run: |
+          python3 tests/agent_text_vocabulary.py
+          python3 tests/agent_text_rules.py
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.
