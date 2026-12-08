@@ -68,7 +68,7 @@ from typing import Any, Mapping, Sequence
 #: records the rule version it ran under, so "no findings" from an older rule
 #: set is reported as drift rather than trusted (same habit as
 #: ``skill_audit.RULES_VERSION``).
-RULES_VERSION = "mcp-admission-rules/3"
+RULES_VERSION = "mcp-admission-rules/5"
 
 #: Identity of admission decisions, reported in scan/policy dicts so a log line
 #: can say which rules produced it.
@@ -150,6 +150,27 @@ KNOWN_VULNERABLE_PACKAGE_RANGES: dict[str, tuple[tuple[int, int, tuple[str, ...]
 #: checked upstream release, v0.16.7; revisit it when new evidence appears.
 #: Evidence: https://github.com/playb0t/mcp-remote-oauth-security/blob/main/docs/research-2026-11-19/README.md
 MCP_REMOTE_REVIEW_VERSION_RANGE = ((0, 1, 39), (0, 16, 7))
+
+#: The upstream v2.7.0 release lists five critical mcp-server-git advisories;
+#: each advisory marks every version below 2026.12.5 as affected.
+#: https://github.com/modelcontextprotocol/servers/releases/tag/v2.7.0
+MCP_SERVER_GIT_FIXED_VERSION = (2026, 12, 5)
+MCP_SERVER_GIT_CRITICAL_ADVISORIES: tuple[str, ...] = (
+    "GHSA-3r4g-w7c3-fqrx",
+    "GHSA-72h3-v69g-xwxj",
+    "GHSA-crwj-9h86-9238",
+    "GHSA-pjvq-3c9r-6h2q",
+    "GHSA-xg98-h8vw-5545",
+)
+
+#: The latest published and reviewed mcp-server-git release. Future exact date
+#: pins get a high-severity review finding while the upstream v2/main line has
+#: removed defenses against repository-supplied Git configuration and content.
+#: The current v2.7.0 release remains 2026.12.5; later versions are not
+#: characterized here as published vulnerabilities.
+#: Upstream threat-model decision: https://github.com/modelcontextprotocol/servers/issues/5839
+#: Release-note follow-up: https://github.com/modelcontextprotocol/servers/issues/5846
+MCP_SERVER_GIT_LAST_REVIEWED_VERSION = (2026, 12, 5)
 
 #: Env var names that look like forwarded credentials (same shape as
 #: supply-chain-guard's CREDENTIAL_ENV_REGEX).
@@ -358,8 +379,9 @@ def _published_package_cves(spec: _PackageSpec) -> tuple[str, ...]:
     """CVEs matching a registry package's exact pinned version, if any."""
     if spec.ecosystem != "npm" or spec.version is None:
         return ()
-    # The only current range is mcp-remote 0.1.N; do not interpret arbitrary
+    # The CVE table currently names mcp-remote 0.1.N; do not interpret arbitrary
     # semver selectors as exact evidence about what a registry will install.
+    # mcp-server-git's date pins are handled by _mcp_server_git_is_affected.
     match = re.fullmatch(r"0\.1\.(\d+)", spec.version)
     if match is None:
         return ()
@@ -384,6 +406,30 @@ def _mcp_remote_needs_review(spec: _PackageSpec) -> bool:
     return first <= version <= last
 
 
+def _mcp_server_git_version(spec: _PackageSpec) -> tuple[int, int, int] | None:
+    """Parse a valid exact PyPI mcp-server-git CalVer pin."""
+    if spec.ecosystem != "pypi" or spec.name != "mcp-server-git" or spec.version is None:
+        return None
+    match = re.fullmatch(r"(20\d{2})\.(\d{1,2})\.(\d{1,2})", spec.version)
+    if match is None:
+        return None
+    try:
+        time.strptime(spec.version, "%Y.%m.%d")
+    except ValueError:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def _mcp_server_git_is_affected(spec: _PackageSpec) -> bool:
+    """Whether an exact PyPI mcp-server-git date pin predates the upstream fix."""
+    version = _mcp_server_git_version(spec)
+    return version is not None and version < MCP_SERVER_GIT_FIXED_VERSION
+
+
+def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
+    """Whether an exact pin is newer than the last release reviewed for repo trust."""
+    version = _mcp_server_git_version(spec)
+    return version is not None and version > MCP_SERVER_GIT_LAST_REVIEWED_VERSION
 def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFinding, ...]:
     """Scan one server entry. Pure function: no IO, no network, no model."""
     findings: list[AdmissionFinding] = []
@@ -430,6 +476,42 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                             "Review the pinned release against upstream security notices before admission. "
                             "This advisory warning is based on bounded public tests and does not establish "
                             "production exploitability."
+                        ),
+                    )
+                )
+            elif _mcp_server_git_is_affected(spec):
+                findings.append(
+                    AdmissionFinding(
+                        rule="MCP_VULNERABLE_SERVER_PACKAGE",
+                        severity="critical",
+                        server=name,
+                        message=(
+                            f'server "{name}" pins mcp-server-git@{spec.version}, affected by upstream critical advisories: '
+                            + ", ".join(MCP_SERVER_GIT_CRITICAL_ADVISORIES)
+                        ),
+                        recommendation=(
+                            "Upgrade to the upstream fixed mcp-server-git release 2026.12.5. "
+                            "The v2.7.0 release marks earlier versions as affected."
+                        ),
+                    )
+                )
+            elif _mcp_server_git_needs_trust_model_review(spec):
+                findings.append(
+                    AdmissionFinding(
+                        rule="MCP_SERVER_GIT_TRUST_MODEL_REVIEW",
+                        severity="high",
+                        server=name,
+                        message=(
+                            f'server "{name}" pins mcp-server-git@{spec.version}, newer than the '
+                            "latest reviewed upstream release 2026.12.5; the upstream v2/main "
+                            "line has adopted a trusted-repository model and removed repository-content "
+                            "and program-execution hardening"
+                        ),
+                        recommendation=(
+                            "Review this exact release and its trust boundary before admission. "
+                            "This is a forward-looking review warning, not a published vulnerability "
+                            "claim. For untrusted repositories, require host approval and process-level "
+                            "filesystem isolation before use."
                         ),
                     )
                 )
