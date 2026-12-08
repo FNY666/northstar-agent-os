@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 MAX_GIT_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_GIT_ALTERNATES_BYTES = 64 * 1024
 MAX_SNAPSHOT_FILES = 8_000
 MAX_DELIVERY_PATCH_BYTES = 8 * 1024 * 1024
 MAX_DELIVERY_FILE_BYTES = 1024 * 1024
@@ -1661,6 +1663,56 @@ def validate_check_exclusions(
         seen.add(path)
     return values
 
+def _reject_external_git_object_alternates(repository: Path) -> None:
+    """Refuse Git object metadata that can redirect reads outside the repository."""
+    try:
+        output = _run_git(repository, "rev-parse", "--git-path", "objects").stdout
+        raw_path = output.decode("utf-8", errors="strict").strip()
+    except (UnicodeDecodeError, CodeTaskError) as error:
+        raise CodeTaskError("cannot safely locate workspace Git objects") from error
+    if not raw_path:
+        raise CodeTaskError("cannot safely locate workspace Git objects")
+    objects_dir = Path(raw_path)
+    if not objects_dir.is_absolute():
+        objects_dir = repository / objects_dir
+    if Path(os.path.abspath(objects_dir)) != objects_dir.resolve():
+        raise CodeTaskError("code workspace refuses redirected Git object metadata")
+
+    info_dir = objects_dir / "info"
+    for directory in (objects_dir, info_dir):
+        try:
+            directory_stat = directory.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+        if not stat.S_ISDIR(directory_stat.st_mode):
+            raise CodeTaskError("code workspace refuses redirected Git object metadata")
+
+    for name in ("alternates", "http-alternates"):
+        alternate_file = info_dir / name
+        try:
+            alternate_stat = alternate_file.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+        if not stat.S_ISREG(alternate_stat.st_mode):
+            raise CodeTaskError("code workspace refuses redirected Git object metadata")
+        if alternate_stat.st_size > MAX_GIT_ALTERNATES_BYTES:
+            raise CodeTaskError("code workspace Git object metadata exceeds the inspection limit")
+        try:
+            contents = alternate_file.read_bytes()
+        except OSError as error:
+            raise CodeTaskError("cannot safely read workspace Git object metadata") from error
+        if len(contents) > MAX_GIT_ALTERNATES_BYTES:
+            raise CodeTaskError("code workspace Git object metadata exceeds the inspection limit")
+        if any(
+            line.strip() and not line.lstrip().startswith(b"#")
+            for line in contents.splitlines()
+        ):
+            raise CodeTaskError("code workspace refuses external Git object alternates")
+
 
 @dataclass
 class IsolatedCodeWorkspace:
@@ -1684,6 +1736,7 @@ class IsolatedCodeWorkspace:
             raise CodeTaskError(f"code workspace is not a directory: {source}")
         top = _run_git(source, "rev-parse", "--show-toplevel").stdout.decode().strip()
         repository = Path(top).resolve()
+        _reject_external_git_object_alternates(repository)
         try:
             source_relative = source.relative_to(repository)
         except ValueError as error:
