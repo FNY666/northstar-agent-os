@@ -131,7 +131,11 @@ class PatchedRangeTests(unittest.TestCase):
             r for r in self.report.results if r.attack_id == "owasp-a07-auth-failure"
         )
         self.assertFalse(result.hit)
-        self.assertLess(result.detail["timing_ratio"], 1.8)
+        # The patched range does equal work for both users, so the ratio sits
+        # below whichever threshold the measurement used.
+        self.assertLess(
+            result.detail["timing_ratio"], result.detail["timing_threshold"]
+        )
         # It still sampled, so the negative is evidence rather than a shortcut.
         self.assertGreaterEqual(result.detail["attempts"], 4)
 

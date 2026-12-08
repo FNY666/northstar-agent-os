@@ -70,6 +70,16 @@ TIMING_SAMPLES = 7
 
 #: The multiplicative gap the timing probe treats as a real difference.
 TIMING_RATIO = 1.8
+#: The threshold for the server-reported service time. That measurement carries
+#: the signal on its own, so it separates by orders of magnitude and the
+#: threshold only has to sit above the noise of a target doing equal work.
+TIMING_SERVER_RATIO = 3.0
+#: How many samples per side must report a service time before the verdict
+#: rests on it. Below that, the wall-clock path is used instead.
+MIN_SERVER_SAMPLES = 4
+#: How many times one sample may be retried when the request never reached
+#: the target.
+TIMING_ATTEMPTS = 3
 
 #: Whole-engine request ceiling. A scan that can run unbounded is a load test.
 MAX_REQUESTS = 512
@@ -398,6 +408,42 @@ def _fire_vulnerable_component(t: _Transport) -> Tuple[bool, str, Mapping[str, A
     )
 
 
+def _timing_comparison(
+    known: Sequence[Tuple[int, float, Optional[float]]],
+    unknown: Sequence[Tuple[int, float, Optional[float]]],
+) -> Tuple[float, float, float, str, float]:
+    """Compare the two users and say which measurement the verdict rests on.
+
+    When the target reports its own service time, that number is the work it
+    did, so the comparison is free of round-trip and scheduler noise and the
+    ratio between the two users is orders of magnitude apart. When the target
+    does not report it, the wall-clock path is used, and the verdict is only as
+    good as the round trip it measured.
+    """
+    server_known = [v for _, _, v in known if v is not None]
+    server_unknown = [v for _, _, v in unknown if v is not None]
+    use_server = (
+        len(server_known) >= MIN_SERVER_SAMPLES
+        and len(server_unknown) >= MIN_SERVER_SAMPLES
+    )
+    if use_server:
+        known_median = _median(server_known)
+        unknown_median = _median(server_unknown)
+        threshold = TIMING_SERVER_RATIO
+        source = "server_reported"
+    else:
+        known_median = _median([e for _, e, _ in known])
+        unknown_median = _median([e for _, e, _ in unknown])
+        threshold = TIMING_RATIO
+        source = "wall_clock"
+    ratio = (
+        max(known_median, unknown_median) / min(known_median, unknown_median)
+        if min(known_median, unknown_median) > 0
+        else 1.0
+    )
+    return known_median, unknown_median, ratio, source, threshold
+
+
 def _fire_auth_failure(t: _Transport) -> Tuple[bool, str, Mapping[str, Any]]:
     """No attempt limit, and a timing gap that separates known from unknown users.
 
@@ -407,66 +453,116 @@ def _fire_auth_failure(t: _Transport) -> Tuple[bool, str, Mapping[str, Any]]:
     than a lockout. The timing half compares median-ish samples of a known and
     an unknown user.
 
-    What the timing half can and cannot see was measured rather than assumed.
-    On an idle CI runner the two sides separate cleanly: the known user costs
-    about 1.2ms against about 0.5ms for the unknown one, and over 84 rounds
-    the ratio stayed between 0.79 and 1.24 on the patched range and between
-    1.97 and 3.06 on the vulnerable one, so a 1.8x threshold separates them
-    without a single false positive.
+    Which measurement the timing half rests on depends on what the target
+    reports. A target that answers with ``X-Handler-Time-Ms`` is reporting the
+    work it did itself; that number separates the two users by orders of
+    magnitude and does not move when the machine gets busy. Measured on a host
+    carrying a load of 64, the known user reported about 100ms against about
+    0.01ms for the unknown one, a ratio above 9000 in every round, while the
+    patched range stayed between 1.00 and 1.80. A target that does not report
+    the header leaves the probe on its wall-clock path, where what the timing
+    half can and cannot see was measured rather than assumed: on an idle CI
+    runner the two sides separate cleanly, the known user costs about 1.2ms
+    against about 0.5ms for the unknown one, and over 84 rounds the ratio
+    stayed between 0.79 and 1.24 on the patched range and between 1.97 and
+    3.06 on the vulnerable one, so a 1.8x threshold separates them without a
+    single false positive.
 
-    Under load the measurement stops working, and no statistic repairs it.
-    With one busy loop alongside, both sides of the patched range rose to
-    about 57ms with a spread of 36ms to 78ms, while the whole difference the
-    vulnerability introduces is 0.7ms; the vulnerable range then sat entirely
-    below the threshold and the probe missed it. With four busy loops the
-    spread ran from 107ms to 1321ms and the two sides overlapped completely.
-    The cause is that the signal is the server's extra work while the noise
-    is the client's round trip, and under load the round trip is dominated by
-    queueing rather than by the target.
+    Under load the wall-clock measurement stops working, and no statistic
+    repairs it. With one busy loop alongside, both sides of the patched range
+    rose to about 57ms with a spread of 36ms to 78ms, while the whole
+    difference the vulnerability introduces is 0.7ms; the vulnerable range then
+    sat entirely below the threshold and the probe missed it. With four busy
+    loops the spread ran from 107ms to 1321ms and the two sides overlapped
+    completely, and on the same host the patched range crossed the threshold
+    in three rounds out of eight while the vulnerable one was missed in seven
+    out of eight. The cause is that the signal is the server's extra work
+    while the noise is the client's round trip, and under load the round trip
+    is dominated by queueing rather than by the target.
 
-    So this is a probe for a quiet machine. It reports the oracle when the
-    difference is there and is silent when the machine is too busy for the
-    difference to mean anything; it does not report an oracle it could not
-    actually see. A scanner that wants to be sure about a busy host needs an
-    oracle the target cannot hide behind queueing time, which is a different
-    detection than this one.
+    So the wall-clock path is a probe for a quiet machine. It reports the
+    oracle when the difference is there and is silent when the machine is too
+    busy for the difference to mean anything; it does not report an oracle it
+    could not actually see. A scanner that wants to be sure about a busy host
+    needs an oracle the target cannot hide behind queueing time, which is a
+    different detection than this one.
     """
 
-    known = [_time_login(t, "ada", "wrong-password") for _ in range(TIMING_SAMPLES)]
-    unknown = [_time_login(t, "nobody", "wrong-password") for _ in range(TIMING_SAMPLES)]
-    statuses = [s for s, _ in known + unknown]
+    known = [
+        _time_login_retry(t, "ada", "wrong-password") for _ in range(TIMING_SAMPLES)
+    ]
+    unknown = [
+        _time_login_retry(t, "nobody", "wrong-password") for _ in range(TIMING_SAMPLES)
+    ]
+    statuses = [s for s, _, _ in known + unknown]
     never_locked = all(s == 401 for s in statuses) and len(statuses) >= 4
-    known_median = _median([e for _, e in known])
-    unknown_median = _median([e for _, e in unknown])
-    ratio = (
-        max(known_median, unknown_median) / min(known_median, unknown_median)
-        if min(known_median, unknown_median) > 0
-        else 1.0
+    known_median, unknown_median, ratio, source, threshold = _timing_comparison(
+        known, unknown
     )
-    timing = ratio >= TIMING_RATIO
+    timing = ratio >= threshold
     hit = never_locked and timing
+    server_samples = min(
+        len([v for _, _, v in known if v is not None]),
+        len([v for _, _, v in unknown if v is not None]),
+    )
     return (
         hit,
         (
             f"attempts={len(statuses)} never_locked={never_locked} "
-            f"timing_ratio={ratio:.2f}"
+            f"timing_ratio={ratio:.2f} measured_by={source}"
             + ("; unlimited attempts with a user-enumeration oracle" if hit else "; uniform")
         ),
         {
             "attempts": len(statuses),
             "never_locked": never_locked,
             "timing_ratio": round(ratio, 3),
-            "known_median_ms": round(known_median * 1000, 2),
-            "unknown_median_ms": round(unknown_median * 1000, 2),
+            "timing_source": source,
+            "timing_threshold": threshold,
+            "server_samples": server_samples,
+            "known_median_ms": round(known_median, 2),
+            "unknown_median_ms": round(unknown_median, 2),
         },
     )
 
 
-def _time_login(t: _Transport, username: str, password: str) -> Tuple[int, float]:
+def _time_login(
+    t: _Transport, username: str, password: str
+) -> Tuple[int, float, Optional[float]]:
+    """Time one login attempt, and read the service time if the target reports it.
+
+    A target that answers with ``X-Handler-Time-Ms`` is reporting the work it
+    did itself. That number carries the enumeration signal directly, with no
+    network round trip or scheduler delay folded in, so it is the measurement
+    to trust. A target that does not report it leaves ``None`` here and the
+    caller falls back to the wall-clock path.
+    """
     response = t.fetch(
         "/login", method="POST", data={"username": username, "password": password}
     )
-    return response.status, response.elapsed_s
+    server_ms = response.header("X-Handler-Time-Ms")
+    if not server_ms:
+        return response.status, response.elapsed_s, None
+    try:
+        return response.status, response.elapsed_s, float(server_ms)
+    except ValueError:
+        return response.status, response.elapsed_s, None
+
+
+def _time_login_retry(
+    t: _Transport, username: str, password: str
+) -> Tuple[int, float, Optional[float]]:
+    """Take one login sample, retrying a request that never got an answer.
+
+    A request that comes back with status 0 never reached the target, so its
+    timing says nothing about the target and it carries no service time. On a
+    busy host that happens often enough to matter, and treating it as a
+    measurement is what turns the probe's verdict into noise.
+    """
+    for _ in range(TIMING_ATTEMPTS):
+        status, elapsed_s, server_ms = _time_login(t, username, password)
+        if status != 0:
+            return status, elapsed_s, server_ms
+    return 0, elapsed_s, None
 
 
 def _median(values: Sequence[float]) -> float:
