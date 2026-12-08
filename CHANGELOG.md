@@ -26,6 +26,21 @@ be sampled as if it were, which is how a busy host turned the probe's verdict
 into noise; such a sample is now retried and, if it never lands, reported as
 a failure instead of a timing.
 
+## Unreleased — review future mcp-server-git trust-model pins
+
+Upstream's `v2/main` has merged changes from [the trusted-repository
+threat-model decision](https://github.com/modelcontextprotocol/servers/issues/5839)
+that remove program-execution and repository-content hardening. Those changes
+are not in the latest published `mcp-server-git` release (`2026.12.5`);
+upstream still has a release-note follow-up open
+([#5846](https://github.com/modelcontextprotocol/servers/issues/5846)).
+
+Northstar now gives exact PyPI pins newer than `2026.12.5` a high-severity
+review finding. It uses the existing audited admission path to require
+per-tool approval until the published release's behavior and repository trust
+boundary are reviewed. This is a forward-looking review warning, not a claim
+that upstream has published a vulnerable version.
+
 ## Unreleased — refuse affected mcp-server-git pins
 
 The MCP Servers v2.7.0 release lists five critical `mcp-server-git`

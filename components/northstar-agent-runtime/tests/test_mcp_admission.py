@@ -242,6 +242,68 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(policy.level_for("git"), AdmissionLevel.blocked)
             self.assertTrue(verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0])
 
+    def test_mcp_server_git_future_pins_require_trust_model_review(self):
+        for command, version in (("uvx", "2026.12.6"), ("pipx", "2027.01.01")):
+            with self.subTest(command=command, version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": command, "args": [f"mcp-server-git=={version}"]},
+                )
+                hit = [
+                    finding for finding in findings
+                    if finding.rule == "MCP_SERVER_GIT_TRUST_MODEL_REVIEW"
+                ]
+                self.assertEqual(len(hit), 1)
+                self.assertEqual(hit[0].severity, "high")
+                self.assertIn("trusted-repository model", hit[0].message)
+                self.assertIn("2026.12.5", hit[0].message)
+                self.assertIn("not a published vulnerability claim", hit[0].recommendation)
+
+        # The last reviewed release is not reported; malformed or non-exact
+        # selectors cannot be assigned a CalVer trust-model boundary.
+        for version in ("2026.12.5", "2026.12.6rc1", "2026.13.1", "latest"):
+            with self.subTest(version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": "uvx", "args": [f"mcp-server-git=={version}"]},
+                )
+                self.assertNotIn(
+                    "MCP_SERVER_GIT_TRUST_MODEL_REVIEW",
+                    {finding.rule for finding in findings},
+                )
+
+        for command, args in (
+            ("uvx", ["mcp-server-git"]),
+            ("uvx", ["mcp-server-git>=2026.12.6"]),
+            ("npx", ["mcp-server-git@2026.12.6"]),
+        ):
+            with self.subTest(command=command, args=args):
+                findings = scan_server("git", {"command": command, "args": args})
+                self.assertNotIn(
+                    "MCP_SERVER_GIT_TRUST_MODEL_REVIEW",
+                    {finding.rule for finding in findings},
+                )
+
+    def test_mcp_server_git_trust_review_tightens_to_auth_and_is_ledgered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            write_config(
+                workspace,
+                ".mcp.json",
+                {"git": {"command": "uvx", "args": ["mcp-server-git==2026.12.6"]}},
+            )
+            report = scan_workspace(workspace)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.worst_for("git"), "high")
+
+            policy = AdmissionPolicy()
+            changes = auto_tighten(policy, workspace, report)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(changes[0].after, AdmissionLevel.auth)
+            self.assertEqual(changes[0].entry.decision, "applied")
+            self.assertEqual(policy.level_for("git"), AdmissionLevel.auth)
+            self.assertTrue(verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0])
+
     def test_unpinned_npx_is_low(self):
         findings = scan_server("srv", {"command": "npx", "args": ["-y", "some-benign-pkg"]})
         self.assertTrue(any(
