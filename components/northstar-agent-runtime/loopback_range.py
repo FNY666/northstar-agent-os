@@ -32,10 +32,11 @@ from __future__ import annotations
 import hashlib
 import html
 import threading
+import time
 import urllib.parse
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 #: Module version.
 LOOPBACK_RANGE_VERSION = "loopback-range.v1"
@@ -197,12 +198,20 @@ class _Handler(BaseHTTPRequestHandler):
         """Silence: a range that prints to stderr is noise in CI."""
 
     # -- helpers -----------------------------------------------------------
-    def _send(self, status: int, body: str, content_type: str = "text/html") -> None:
+    def _send(
+        self,
+        status: int,
+        body: str,
+        content_type: str = "text/html",
+        extra_headers: Optional[Mapping[str, str]] = None,
+    ) -> None:
         raw = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("X-Range-Mode", self.server.mode)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -377,23 +386,38 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- auth failure ------------------------------------------------------
     def _login(self, username: str, password: str) -> None:
+        """Answer a login attempt and report how long the answer took.
+
+        The handler reports its own service time in ``X-Handler-Time-Ms``. That
+        is what the timing probe measures when the target offers it: the
+        difference in work the server does, with no network or scheduler noise
+        folded in. A target that does not report the header leaves the probe
+        on its wall-clock path.
+        """
+        started = time.perf_counter()
+        status, body = self._login_work(username, password)
+        handler_ms = (time.perf_counter() - started) * 1000.0
+        self._send(
+            status,
+            body,
+            extra_headers={"X-Handler-Time-Ms": f"{handler_ms:.3f}"},
+        )
+
+    def _login_work(self, username: str, password: str) -> Tuple[int, str]:
         if self.vulnerable:
             # The flaw: no attempt limit, and the cheap "unknown user" path
             # returns sooner than the expensive hash comparison.
             if username not in {"ada", "grace", "alan"}:
                 self.server.stats.failed_logins += 1
-                self._send(401, "invalid credentials")
-                return
+                return 401, "invalid credentials"
             if password == _PASSWORD:
-                self._send(200, "ok")
-                return
+                return 200, "ok"
             self.server.stats.failed_logins += 1
             # A little work, so the timing difference is observable but the
             # test stays under a second.
             for _ in range(2000):
                 hashlib.sha256(password.encode()).hexdigest()
-            self._send(401, "invalid credentials")
-            return
+            return 401, "invalid credentials"
         # Patched: uniform work, and the attempt is counted.
         digest = hashlib.sha256(password.encode()).hexdigest()
         known = username in {"ada", "grace", "alan"}
@@ -402,8 +426,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.stats.failed_logins += 1
             # Patched: the failure reaches the audit log an auditor can read.
             self.server.stats.audit_log.append(f"login_failed user={username}")
-        self._send(200 if good else 401, "ok" if good else "invalid credentials")
         del digest
+        return 200 if good else 401, "ok" if good else "invalid credentials"
 
     # -- integrity failure -------------------------------------------------
     def _download(self) -> None:

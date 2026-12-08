@@ -1,3 +1,31 @@
+## Unreleased — the A07 timing probe measures the work the target did
+
+The user-enumeration probe was measuring the wrong thing. It compared the
+round trip of a login for a known user with the round trip for an unknown
+one, and on a busy machine the client's queueing delay swamped the difference
+the vulnerability introduces. Measured on a host carrying a load of 64, the
+patched range crossed the threshold in three rounds out of eight while the
+vulnerable one was missed in seven out of eight, in both directions at once.
+
+**The probe now prefers the service time the target reports.** A target that
+answers with `X-Handler-Time-Ms` is reporting the work it did itself; that
+number separates the two users by orders of magnitude and does not move when
+the machine gets busy. The range reports it, and on the same loaded host the
+known user measured about 100ms against about 0.01ms for the unknown one — a
+ratio above 9000 in every round — while the patched range stayed between 1.00
+and 1.80.
+
+**A target that reports no service time keeps the wall-clock path**, and the
+verdict records which of the two it rested on (`timing_source`), so a report
+never leaves the reader guessing what was measured. The wall-clock path is
+still the probe for a quiet machine and is still silent when the machine is
+too busy for the difference to mean anything.
+
+**A request that never reached the target is not a measurement.** It used to
+be sampled as if it were, which is how a busy host turned the probe's verdict
+into noise; such a sample is now retried and, if it never lands, reported as
+a failure instead of a timing.
+
 ## Unreleased — the local app-server: a host-owned control plane for background runs
 
 The runtime could run a turn, but a host had no way to *own* a run: start one
