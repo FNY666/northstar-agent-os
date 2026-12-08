@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,123 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
                 git(source, "worktree", "list", "--porcelain").count("worktree "),
                 2,
             )
+
+    def test_workspace_refuses_gitfile_pointing_at_an_external_repository(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            external = parent / "external"
+            external.mkdir()
+            git(external, "init")
+            git(external, "config", "user.email", "northstar-tests@example.invalid")
+            git(external, "config", "user.name", "Northstar Tests")
+            (external / "private.py").write_text("PRIVATE = True\n", encoding="utf-8")
+            git(external, "add", "private.py")
+            git(external, "commit", "-m", "private repository")
+
+            shutil.rmtree(source / ".git")
+            (source / ".git").write_text(
+                f"gitdir: {external / '.git'}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(CodeTaskError, "refuses a .git pointer"):
+                IsolatedCodeWorkspace(
+                    source, evidence_root=parent / "evidence"
+                ).prepare()
+            self.assertFalse((parent / "evidence").exists())
+
+    def test_workspace_refuses_a_pointer_that_names_another_worktree(self):
+        # A pointer that names a real linked worktree is only usable by that
+        # worktree. A different workspace must not be able to borrow the
+        # directory to read the linked worktree's objects.
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            linked = parent / "linked-worktree"
+            git(source, "worktree", "add", "--detach", str(linked), "HEAD")
+            borrowed = parent / "borrowed"
+            borrowed.mkdir()
+            (borrowed / ".git").write_text(
+                f"gitdir: {source / '.git' / 'worktrees' / 'linked-worktree'}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(CodeTaskError, "belongs to another worktree"):
+                IsolatedCodeWorkspace(
+                    borrowed, evidence_root=parent / "evidence"
+                ).prepare()
+            self.assertFalse((parent / "evidence").exists())
+
+    def test_workspace_refuses_a_pointer_that_names_the_main_git_directory(self):
+        # The main repository's own .git is not a linked worktree: a pointer to
+        # it must not let a nested workspace read the whole repository.
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            nested = parent / "nested"
+            nested.mkdir()
+            (nested / ".git").write_text(
+                f"gitdir: {source / '.git'}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(CodeTaskError, "refuses a .git pointer"):
+                IsolatedCodeWorkspace(
+                    nested, evidence_root=parent / "evidence"
+                ).prepare()
+            self.assertFalse((parent / "evidence").exists())
+
+    def test_workspace_refuses_a_pointer_into_a_worktrees_directory_it_does_not_own(self):
+        # A pointer that names some repository's ``.git/worktrees/<name>``
+        # directory is refused when that directory does not record this
+        # workspace as its worktree, even though the path looks like one.
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            other = parent / "other"
+            other.mkdir()
+            git(other, "init")
+            git(other, "config", "user.email", "northstar-tests@example.invalid")
+            git(other, "config", "user.name", "Northstar Tests")
+            (other / "file.py").write_text("value = 1\n", encoding="utf-8")
+            git(other, "add", "file.py")
+            git(other, "commit", "-m", "other")
+            worktrees = other / ".git" / "worktrees" / "forged"
+            worktrees.mkdir(parents=True)
+            # The directory is shaped like a linked worktree's Git directory, but
+            # it records no worktree of its own.
+            forged = parent / "forged"
+            forged.mkdir()
+            (forged / ".git").write_text(
+                f"gitdir: {worktrees}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(CodeTaskError, "refuses a .git pointer"):
+                IsolatedCodeWorkspace(
+                    forged, evidence_root=parent / "evidence"
+                ).prepare()
+            self.assertFalse((parent / "evidence").exists())
+
+    def test_workspace_refuses_a_pointer_whose_git_directory_is_not_a_worktrees_directory(self):
+        # A pointer may name a directory that even records a worktree of its
+        # own, and it is still refused: a linked worktree's Git directory is
+        # always under some repository's ``.git/worktrees/``.
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            standalone = parent / "standalone-git-dir"
+            standalone.mkdir()
+            (standalone / "gitdir").write_text(
+                str(parent / "forged" / ".git") + "\n",
+                encoding="utf-8",
+            )
+            forged = parent / "forged"
+            forged.mkdir()
+            (forged / ".git").write_text(
+                f"gitdir: {standalone}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(CodeTaskError, "refuses a .git pointer"):
+                IsolatedCodeWorkspace(
+                    forged, evidence_root=parent / "evidence"
+                ).prepare()
+            self.assertFalse((parent / "evidence").exists())
 
     def test_task_requires_a_goal(self):
         with self.assertRaises(CodeTaskError):

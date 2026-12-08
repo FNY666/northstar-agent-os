@@ -1714,6 +1714,105 @@ def _reject_external_git_object_alternates(repository: Path) -> None:
             raise CodeTaskError("code workspace refuses external Git object alternates")
 
 
+def _linked_worktree_git_dir(marker: Path, workspace: Path) -> Path | None:
+    """Return the Git directory of a linked worktree that legitimately claims ``workspace``.
+
+    A linked worktree's ``.git`` is a regular file holding ``gitdir: <path>``, and
+    Git keeps that directory under the main repository's ``.git/worktrees/``. The
+    directory Git creates there records the worktree's own path in its ``gitdir``
+    file, so a pointer is only accepted when that record points back at the
+    workspace being admitted. A pointer that names any other directory - another
+    repository, or the main repository's own ``.git`` - is refused.
+    """
+    try:
+        contents = marker.read_text(encoding="utf-8", errors="strict").strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+    if not contents.startswith("gitdir:"):
+        raise CodeTaskError(
+            "code workspace requires a real .git directory; pointer files and symlinks are refused"
+        )
+    raw_target = contents[len("gitdir:"):].strip()
+    if not raw_target:
+        raise CodeTaskError("code workspace requires a real .git directory; pointer files and symlinks are refused")
+    target = Path(raw_target)
+    if not target.is_absolute():
+        target = workspace / target
+    try:
+        git_dir = target.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+
+    # A linked worktree's Git directory always lives in ``<main>/.git/worktrees/<name>``.
+    # Anything else - including a nested repository naming the main repository's own
+    # ``.git`` - is refused.
+    worktrees_dir = git_dir.parent
+    main_git_dir = worktrees_dir.parent
+    if worktrees_dir.name != "worktrees" or main_git_dir.name != ".git":
+        raise CodeTaskError(
+            "code workspace refuses a .git pointer outside the main repository's linked worktrees"
+        )
+    # The worktree directory Git maintains records the path of the worktree it
+    # belongs to. Only the workspace that owns this Git directory may use it.
+    record = git_dir / "gitdir"
+    try:
+        record_stat = record.lstat()
+    except FileNotFoundError as error:
+        raise CodeTaskError(
+            "code workspace refuses a .git pointer outside the main repository's linked worktrees"
+        ) from error
+    except OSError as error:
+        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+    if not stat.S_ISREG(record_stat.st_mode):
+        raise CodeTaskError(
+            "code workspace refuses a .git pointer outside the main repository's linked worktrees"
+        )
+    try:
+        recorded = Path(record.read_text(encoding="utf-8", errors="strict").strip())
+    except (OSError, UnicodeDecodeError) as error:
+        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+    try:
+        recorded_worktree = recorded.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+    if recorded_worktree != marker.resolve(strict=True):
+        raise CodeTaskError(
+            "code workspace refuses a .git pointer that belongs to another worktree"
+        )
+    return git_dir
+
+
+def _find_real_git_directory_root(source: Path) -> Path:
+    """Find the repository root of a workspace, refusing unlinked .git pointers.
+
+    A workspace whose ``.git`` is a regular directory is admitted. A workspace
+    whose ``.git`` is a pointer file is admitted only when it names a linked
+    worktree of a real repository, as :func:`_linked_worktree_git_dir` decides.
+    """
+    current = source
+    while True:
+        marker = current / ".git"
+        try:
+            marker_stat = marker.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+        else:
+            if stat.S_ISDIR(marker_stat.st_mode):
+                return current
+            if stat.S_ISREG(marker_stat.st_mode):
+                _linked_worktree_git_dir(marker, current)
+                return current
+            raise CodeTaskError(
+                "code workspace requires a real .git directory; pointer files and symlinks are refused"
+            )
+        if current.parent == current:
+            break
+        current = current.parent
+    raise CodeTaskError("code workspace is not inside a repository with a real .git directory")
+
+
 @dataclass
 class IsolatedCodeWorkspace:
     """Lifecycle of a detached task worktree and its durable evidence directory."""
@@ -1734,8 +1833,11 @@ class IsolatedCodeWorkspace:
         source = Path(self.source).expanduser().resolve()
         if not source.is_dir():
             raise CodeTaskError(f"code workspace is not a directory: {source}")
+        repository_root = _find_real_git_directory_root(source)
         top = _run_git(source, "rev-parse", "--show-toplevel").stdout.decode().strip()
         repository = Path(top).resolve()
+        if repository != repository_root:
+            raise CodeTaskError("Git resolved a repository root outside its real .git directory")
         _reject_external_git_object_alternates(repository)
         try:
             source_relative = source.relative_to(repository)
