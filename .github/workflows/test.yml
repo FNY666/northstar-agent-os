@@ -25,6 +25,14 @@ jobs:
       - name: Egress policy and real HTTP tests
         # Standard library only; loopback fixtures, no production credentials or endpoints.
         run: python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Early egress blocking timing tests
+        # These assertions prove high-entropy DNS and authority smuggling stop before
+        # resolver use or upstream dialing; all endpoints remain local test fixtures.
+        run: |
+          cd tests
+          python -m unittest -v \
+            test_egress_sidecar.SidecarTests.test_high_entropy_dns_is_denied_before_resolution_or_dial \
+            test_egress_sidecar.SidecarTests.test_authority_smuggling_is_rejected_before_resolution_or_dial
 
   test:
     name: Sidecar and run contract
