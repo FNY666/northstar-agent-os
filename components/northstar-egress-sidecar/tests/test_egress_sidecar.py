@@ -58,6 +58,14 @@ path_prefixes = ["/deploy"]
 credential = "hook-token"
 allow_private_ips = true
 tls = false
+
+[destinations.dns-fixture]
+hosts = ["0123456789abcdef0123456789abcdef0123456789abcdef.example.test"]
+ports = [18090]
+methods = ["POST"]
+path_prefixes = ["/api"]
+allow_private_ips = true
+tls = false
 """
 
 
@@ -288,6 +296,25 @@ class SidecarTests(unittest.TestCase):
         self.assertEqual(resp["status"], "denied")
         self.assertEqual(resp["deny_code"], "egress.destination_denied")
         self.assertIn("deny_code", resp["receipt"])
+
+    def test_high_entropy_dns_is_denied_before_resolution_or_dial(self):
+        ctx = self._ctx()
+        ctx._resolver = mock.Mock(side_effect=AssertionError("DNS resolver must not run"))
+        request = wire(host="0123456789abcdef0123456789abcdef0123456789abcdef.example.test")
+        with mock.patch.object(egress_sidecar, "_perform_http", side_effect=AssertionError("dial must not run")):
+            resp = run_one(request, ctx)
+        self.assertEqual(resp["status"], "denied")
+        self.assertEqual(resp["deny_code"], "egress.dns_exfiltration_suspected")
+        ctx._resolver.assert_not_called()
+
+    def test_authority_smuggling_is_rejected_before_resolution_or_dial(self):
+        ctx = self._ctx()
+        ctx._resolver = mock.Mock(side_effect=AssertionError("DNS resolver must not run"))
+        with mock.patch.object(egress_sidecar, "_perform_http", side_effect=AssertionError("dial must not run")):
+            resp = run_one(wire(path="//attacker.example/api"), ctx)
+        self.assertEqual(resp["status"], "rejected")
+        self.assertTrue(any("path must start" in error for error in resp["errors"]))
+        ctx._resolver.assert_not_called()
 
     def test_credential_injected_server_side(self):
         req = wire(host="hook.local", port=18091, path="/deploy")
