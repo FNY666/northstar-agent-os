@@ -1631,11 +1631,11 @@ def _duplicate_scan_files(root: Path = ROOT) -> list[Path]:
       defect was in the guard module, so the guard has to read the
       guard module.
     * It is FAST ENOUGH to be a check.  Parsing every Python file in
-      the repository takes two to three MINUTES -- measured, twice,
-      at 133 s and 181 s -- which is
-      not a price a CI step should pay to re-derive what the
-      repository-wide scan in ``tests/test_duplicate_definitions.py``
-      already derives once, as a test.
+      the repository takes two to three MINUTES -- measured, twice, at
+      133 s and 181 s -- which is not a price a CI step should pay to
+      re-derive what the repository-wide scan in
+      ``tests/test_duplicate_definitions.py`` already derives once, as a
+      test.
 
     The whole-tree coverage is not lost, it is HELD ELSEWHERE: that
     scan now reaches ``research/`` and ``benchmarks/`` as well, and it
