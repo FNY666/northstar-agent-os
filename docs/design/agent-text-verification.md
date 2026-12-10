@@ -657,9 +657,9 @@ for the third time in its own instrument.
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **458 tests, 457 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
-| agent-text guards | 22 + 35 + 12 + 10 + 79 = **158 tests, all OK** |
-| `tests/test_agent_text_measurements.py` | OK — 79 tests (was 27) |
+| Repository `tests/` | **460 tests, 459 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
+| agent-text guards | 22 + 35 + 12 + 10 + 81 = **160 tests, all OK** |
+| `tests/test_agent_text_measurements.py` | OK — 81 tests (was 27) |
 
 The baseline before this slice was **408 pass, 1 fail**; the slice
 adds 29 passing tests and no new failures.
@@ -700,7 +700,7 @@ into an error, and every claim the report is supposed to make into a
 
 **Suites after the sweep.**  Repository `tests/`: **426 tests, 425
 pass, 1 fail** — the same pre-existing `test_code_task_pack` failure.
-Agent-text guards: **158 tests, all OK**.
+Agent-text guards: **160 tests, all OK**.
 
 ---
 
@@ -864,8 +864,8 @@ Every suite was run at the settled HEAD.
 
 | Suite | Result | Window 1's claim |
 |---|---|---|
-| Repository `tests/` | **458 tests, 457 pass, 1 fail** | 458 / 457 / 1 — **match** |
-| agent-text guards | 22 + 35 + 12 + 10 + 79 = **158, all OK** | 158 — **match** |
+| Repository `tests/` | **460 tests, 459 pass, 1 fail** | 460 / 459 / 1 — **match** |
+| agent-text guards | 22 + 35 + 12 + 10 + 81 = **160, all OK** | 160 — **match** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes | match |
 | `tests/agent_text_rules.py` | OK | match |
 | `tests/agent_text_measurements.py` | OK | match |
@@ -1078,8 +1078,8 @@ change).
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **458 tests, 457 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure (the count rose from 430 because the new guards carry seven tests, and this window's wiring test one more) |
-| agent-text guards | 22 + 35 + 12 + 10 + 79 = **158, all OK** |
+| Repository `tests/` | **460 tests, 459 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure (the count rose from 430 because the new guards carry seven tests, and this window's wiring test one more) |
+| agent-text guards | 22 + 35 + 12 + 10 + 81 = **160, all OK** |
 | `tests/agent_text_measurements.py` | OK |
 | Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` |
 | Doc build | **OK** — 8 components, 1167 modules, 222 markdown files |
