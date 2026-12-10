@@ -1176,3 +1176,46 @@ its own tests.
 | 6 | The report's enumeration of the diff omits `.github/workflows` | `docs/design/agent-text-audit.md` §8 | **REPORTED, not fixed** — Window 1 is mid-commit on the file |
 | 7 | The scorecard's blind-judge and instruction-token columns are read by no guard | `tests/agent_text_measurements.py` | **REPORTED, not fixed** — §10.8 |
 | 8 | `snapshot_path_drift` was in the silent-pass sweep but **not wired into `all_problems`**, so CI never ran it | `tests/agent_text_measurements.py` | **FIXED here** — §11.7 |
+
+### 11.9 Window 1 closed the two gaps this window reported
+
+`1651ed0d` and `ff0fa82d` landed while this pass was running, and they
+close the two gaps §10.8 and §11.5 reported:
+
+| Gap reported | Closed by | How |
+|---|---|---|
+| The scorecard's blind-judge and instruction-token columns are read by no guard (§10.8) | `1651ed0d` | `scorecard_columns_drift` reads both columns out of the scorecard and holds them to the runs |
+| The report's enumeration of the diff omits `.github/workflows` (§11.5) | `ff0fa82d` | `diff_scope_drift` derives the top-level AREAS the diff touches and requires each to be named |
+
+Both were measured here, and both are non-vacuous:
+
+| Guard | Planted | Caught? |
+|---|---|---|
+| `scorecard_columns_drift` | `A-full`'s blind-judge median 94.0 → 95.0 | yes — "the runs give 94.0" |
+| `scorecard_columns_drift` | `A-full`'s instruction tokens 1456 → 1457 | yes — "the runs record 1456" |
+| `diff_scope_drift` | the report stops naming "CI workflow" | yes — "the diff touches .github" |
+| `diff_scope_drift` | the report stops naming "ablation harness" | yes — "the diff touches research" |
+| `diff_scope_drift` | the report stops naming "the audit's own tests" | yes — "the diff touches tests" |
+| `pruning_before_drift` | `CLAUDE.md`'s before-size 4625 → 4626 | yes — "commit 80d8eef6 says 4625" |
+| `pruning_breakdown_drift` | the three bullets' total 216 → 130 | yes — "the diff says 216" |
+| `pruning_breakdown_drift` | the pointer's cost 90 → 60 | yes — "the diff says 90" |
+
+`1651ed0d`'s "the before column was hand-typed and checked by nobody"
+is also a real defect that was real: the "after" column was checked
+against the working tree, and the "before" column — the number the
+reader has no other way to confirm — was not checked at all.  The
+guard reads the commit the report names (`80d8eef6`) rather than
+guessing it, so it cannot drift from the claim.
+
+**The wiring invariant now holds.**  Measured against the source:
+
+| | count |
+|---|---|
+| checks in the silent-pass sweep | 17 |
+| checks wired into `all_problems` | 19 |
+| explicitly not sweepable | 2 (`component_diff_drift`, `harness_duplicate_definitions`) |
+| **in the sweep but not wired** | **none** |
+| **wired but neither swept nor exempt** | **none** |
+
+The fix in §11.7 is what made this measurable: the two lists are now
+held to each other by a test, so they cannot drift apart again.
