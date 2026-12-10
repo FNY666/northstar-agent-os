@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+# Northstar Agent OS — kernel entry (checkout, no pip install).
+#
+# Runs the standalone kernel package next to this repository.  The kernel
+# manages local POSIX child processes; it does not replace the runtime's
+# sandbox or permission gates.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+KERNEL="$ROOT/components/northstar-kernel"
+
+if [ ! -d "$KERNEL/northstar_kernel" ]; then
+  echo "northstar-kernel: cannot find components/northstar-kernel under $ROOT" >&2
+  exit 64
+fi
+
+export PYTHONPATH="$KERNEL${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m northstar_kernel "$@"

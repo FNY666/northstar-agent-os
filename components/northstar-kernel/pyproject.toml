@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "northstar-kernel"
+version = "0.1.0.dev0"
+description = "Northstar Agent OS kernel: POSIX process table, scheduler and supervisor."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Northstar Agent OS contributors" }]
+dependencies = []
+
+[project.scripts]
+northstar-kernel = "northstar_kernel.cli:main"
+
+[tool.setuptools]
+packages = ["northstar_kernel"]

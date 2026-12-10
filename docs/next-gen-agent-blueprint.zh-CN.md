@@ -320,6 +320,7 @@ M0/M1 先交付独立的编程安全脚本入口：攻击载荷仅作用于临�
 ### M2：可靠长任务
 
 - 后台进程与日志游标；
+- 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复与可选 cgroup v2 限额/记账（见 [进程内核设计](architecture/agent-os-kernel.zh-CN.md)）；当前是独立组件，尚未接入 `northstar run`；
 - 阶段恢复、未知副作用 reconcile、磁盘配额；
 - 可选 LSP/tree-sitter 适配器；
 - 大仓库渐进索引和上下文选择评测。

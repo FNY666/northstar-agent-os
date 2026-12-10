@@ -14,6 +14,7 @@ help:
 	@echo "  make security-lab   fixed local paired evidence attack-defense lab"
 	@echo "  make code-security-lab  local coding attacks + paired benign controls (fixture-only)"
 	@echo "  make radar-check  validate + re-render the ecosystem radar inventory"
+	@echo "  bin/northstar-kernel  process-table/scheduler/supervisor (see components/northstar-kernel)"
 	@echo ""
 	@echo "product entry (checkout, no pip):"
 	@echo "  bin/northstar --version"
@@ -29,6 +30,7 @@ help:
 	@echo "  cd components/northstar-host            && python3 -m unittest discover -s tests"
 	@echo "  cd components/northstar-durable-run     && python3 -m unittest discover -s tests"
 	@echo "  cd components/northstar-agent-interop   && python3 -m unittest discover -s tests"
+	@echo "  cd components/northstar-kernel          && python3 -m unittest discover -s tests"
 	@echo ""
 	@echo "TypeScript face (no npm install, no build: node runs the .ts sources directly):"
 	@echo "  cd components/northstar-agent-runtime/sdk-ts && node --experimental-strip-types --test \"test/*.test.ts\""
@@ -49,7 +51,7 @@ test:
 	@set -e; \
 	for c in northstar-codex-sidecar northstar-egress-sidecar northstar-run-contract northstar-run-evidence \
 	         northstar-host \
-	         northstar-durable-run northstar-agent-interop northstar-agent-runtime; do \
+	         northstar-durable-run northstar-agent-interop northstar-kernel northstar-agent-runtime; do \
 		echo "== $$c =="; \
 		(cd components/$$c && python3 -m unittest discover -s tests -p 'test_*.py'); \
 	done; \
@@ -78,6 +80,7 @@ install:
 	./.venv/bin/pip install ./components/northstar-host
 	./.venv/bin/pip install ./components/northstar-durable-run
 	./.venv/bin/pip install ./components/northstar-agent-interop
+	./.venv/bin/pip install ./components/northstar-kernel
 	./.venv/bin/pip install ./components/northstar-agent-runtime
 	@echo "installed into .venv:"
 	@./.venv/bin/pip list 2>/dev/null | grep -i northstar

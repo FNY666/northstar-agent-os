@@ -17,7 +17,7 @@ Northstar 面向希望**把活交给 AI 同事**、并要求其在明确边界�
 
 - **编程路径：** `northstar code "…" --check "…"` — 隔离 worktree、宿主强制的 `SubmitPlan` 阶段闸门、结构化代码工具、完成检查、补丁与证据包
 - **通用产品路径：** `northstar agent "…"` — 默认开启会话落盘与每 turn 检查点
-- **内核路径：** `northstar run …` — 每个默认都显式（嵌入、CI、高阶用法）  
+- **治理循环路径：** `northstar run …` — 每个默认都显式（嵌入、CI、高阶用法）
 - **不变量：** 每次工具调用穿过权限门、hooks、预算天花板与审计；策略只能收紧  
 
 产品脊梁与路线图：[next-gen-agent-os.zh-CN.md](next-gen-agent-os.zh-CN.md)。  
@@ -25,8 +25,9 @@ Northstar 面向希望**把活交给 AI 同事**、并要求其在明确边界�
 
 ## 当前发布了什么
 
-- **产品入口** `northstar` / `bin/northstar` — Agent OS CLI（`code` / `agent` / `resume` + 内核命令）
+- **产品入口** `northstar` / `bin/northstar` — Agent OS CLI（`code` / `agent` / `resume`；`run` 是显式治理循环路径）
 - `../components/northstar-agent-runtime/` — 受治理智能体循环（事件、hooks、三层权限门、预算、子智能体、仅追加会话、MCP、skills、插件）  
+- `../components/northstar-kernel/`（`bin/northstar-kernel`）— 本地进程内核：SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、可选 cgroup v2 限额与记账
 - `../components/northstar-codex-sidecar/` — **Northstar Codex Sidecar**，本地 Unix socket 服务：校验请求，以 read-only 模式运行 Codex，限制 I/O，脱敏错误，清理超时进程组
 - `../components/northstar-run-contract/` — 版本化 Run Request/Receipt、HMAC Run Binding、严格适配边界  
 - 以及 host / durable-run / agent-interop 等内核子系统（见英文 README 全表）
@@ -66,6 +67,17 @@ bin/northstar agent --workspace . --provider scripted --scripted-text "ok" --pro
 bin/northstar resume latest --workspace . --prompt "continue" --scripted-text "ok"
 bin/northstar sessions list --workspace .
 bin/northstar bench                  # 公开治理基准（离线）
+```
+
+进程内核（独立本地 OS 层，不调用模型）：
+
+设计与保证：[agent-os-kernel.zh-CN.md](architecture/agent-os-kernel.zh-CN.md)。
+
+```sh
+bin/northstar-kernel --root /tmp/ns-kernel submit \
+  --argv '["python3","-c","print(\"hello from kernel\")"]' --cwd /tmp/ns-kernel
+bin/northstar-kernel --root /tmp/ns-kernel up
+bin/northstar-kernel --root /tmp/ns-kernel ps
 ```
 
 Sidecar 本地验证：

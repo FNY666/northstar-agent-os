@@ -28,8 +28,9 @@ Absorb / refuse rules: [docs/next-gen-agent-blueprint.zh-CN.md](docs/next-gen-ag
 ## What ships today
 | Layer | What | Role |
 | --- | --- | --- |
-| **Product entry** | `northstar` / `bin/northstar` | Agent OS CLI (`code`, `agent`, `resume`, plus kernel commands) |
-| **Kernel** | `components/northstar-agent-runtime/` | Governed loop: events, lifecycle hooks, three-layer permission gate, turn/tool/USD ceilings, subagents, append-only sessions, safe-boundary compaction, span tracing, MCP, skills, plugins |
+| **Product entry** | `northstar` / `bin/northstar` | Agent OS CLI (`code`, `agent`, `resume`; `run` is the explicit governed-loop path) |
+| **Runtime** | `components/northstar-agent-runtime/` | Governed loop: events, lifecycle hooks, three-layer permission gate, turn/tool/USD ceilings, subagents, append-only sessions, safe-boundary compaction, span tracing, MCP, skills, plugins |
+| **Process kernel** | `components/northstar-kernel/` (`bin/northstar-kernel`) | SQLite process table, priority admission, POSIX process-group supervision, singleton lock, crash recovery, optional cgroup v2 limits/accounting |
 | **Execution adapter** | `components/northstar-codex-sidecar/` | Local Unix-socket worker: validates requests, runs Codex read-only, bounds I/O, redacts errors, cleans up timed-out process groups |
 | **Contract** | `components/northstar-run-contract/` | Versioned Run Request/Receipt, expiring HMAC Run Binding, strict adapter boundary |
 | **Host candidate** | `components/northstar-host/` | Explicit host policy grants and opaque private workspaces (local; not production identity) |
@@ -60,13 +61,24 @@ bin/northstar sessions list --workspace .
 bin/northstar bench                  # public governance scorecard (offline)
 ```
 
+**Process kernel (separate local OS layer, no model calls):**
+
+Design and guarantees: [docs/architecture/agent-os-kernel.zh-CN.md](docs/architecture/agent-os-kernel.zh-CN.md).
+
+```sh
+bin/northstar-kernel --root /tmp/ns-kernel submit \
+  --argv '["python3","-c","print(\"hello from kernel\")"]' --cwd /tmp/ns-kernel
+bin/northstar-kernel --root /tmp/ns-kernel up
+bin/northstar-kernel --root /tmp/ns-kernel ps
+```
+
 **After `make install` (venv):**
 
 ```sh
 .venv/bin/northstar agent --workspace . --prompt "summarise README" --dry-run
 ```
 
-Kernel / advanced path (every default explicit):
+Governed-loop / advanced path (every default explicit):
 
 ```sh
 cd components/northstar-agent-runtime
@@ -136,7 +148,7 @@ Do not expose the Unix socket through a TCP proxy. Never commit API keys, OAuth 
 
 ## Project status
 
-Northstar is a work in progress, built piece by piece. The product entry, governed kernel, default-deny sandboxed `Shell`, checkpoint-fork `resume`, parallel-safe tool batches, and signed handoff bridge are real; hosted cloud and turnkey vendor-CLI fleets remain out of scope. Do not treat this repository as a finished autonomous-agent platform.
+Northstar is a work in progress, built piece by piece. The product entry, governed runtime, process kernel, default-deny sandboxed `Shell`, checkpoint-fork `resume`, parallel-safe tool batches, and signed handoff bridge are real; hosted cloud and turnkey vendor-CLI fleets remain out of scope. Do not treat this repository as a finished autonomous-agent platform.
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).

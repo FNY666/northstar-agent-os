@@ -10,7 +10,7 @@ cleanup() { rm -rf "$SMOKE_ROOT"; }
 trap cleanup EXIT INT HUP TERM
 
 for c in northstar-run-contract northstar-run-evidence northstar-host northstar-durable-run \
-         northstar-agent-interop northstar-agent-runtime; do
+         northstar-agent-interop northstar-kernel northstar-agent-runtime; do
   python3 -m pip wheel --quiet --no-build-isolation --no-deps \
     --wheel-dir "$SMOKE_ROOT/dist" "$ROOT/components/$c"
 done
@@ -20,7 +20,8 @@ python3 -m pip install --quiet --no-index --target "$SMOKE_ROOT/site" \
 
 PYTHONPATH="$SMOKE_ROOT/site" PYTHONNOUSERSITE=1 python3 -m cli --version | grep -E 'northstar '
 PYTHONPATH="$SMOKE_ROOT/site" PYTHONNOUSERSITE=1 python3 -m cli tools >/dev/null
+PYTHONPATH="$SMOKE_ROOT/site" PYTHONNOUSERSITE=1 python3 -m northstar_kernel --help >/dev/null
 PYTHONPATH="$SMOKE_ROOT/site" PYTHONNOUSERSITE=1 python3 -c "from sealed_receipt import CompletionEvidence, SealedRunReceipt, seal_run_receipt, verify_run_receipt"
 PYTHONPATH="$SMOKE_ROOT/site" PYTHONNOUSERSITE=1 python3 -m cli bench --json | python3 -c \
   'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["failed"]==0, r'
-echo "install-smoke: OK (wheels + offline target install + version + tools + governance bench)"
+echo "install-smoke: OK (wheels + offline target install + version + tools + kernel + governance bench)"

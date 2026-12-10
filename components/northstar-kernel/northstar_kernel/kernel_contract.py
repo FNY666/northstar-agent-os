@@ -1,0 +1,314 @@
+"""Process-model contracts for the Northstar Agent OS kernel.
+
+The kernel is deliberately small: it owns *processes*, not prompts.  A process
+is an argv vector launched in its own session/process group, with a workspace
+cwd, a wall-clock timeout, a priority and an append-only log.  The kernel
+records what it launched and what it observed; it never claims that a model
+"thought" or that an external effect happened.
+
+Why argv instead of a shell string
+----------------------------------
+A shell string is an injection surface.  The kernel accepts a JSON argv list,
+executes it with ``subprocess.Popen`` (no ``shell=True``) and refuses NUL,
+empty arguments and absurd sizes.  Callers that need a shell can invoke
+``/bin/sh -c`` explicitly; that choice is then visible in the process table.
+
+Why a kernel-assigned pid
+-------------------------
+The OS pid can be reused after a process exits.  The kernel keeps its own
+monotonic ``pid`` (``p-000001`` style integer) and records ``os_pid``
+separately.  A record is authoritative for the kernel pid; ``os_pid`` is an
+observation that is only meaningful while the record is ``running``.
+
+Schema: ``northstar.kernel.process.v1``.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+
+SCHEMA = "northstar.kernel.process.v1"
+
+#: Kernel pid namespace.  Integers are issued by SQLite AUTOINCREMENT; the
+#: public spelling is stable and sortable.
+PID_PREFIX = "p-"
+
+MAX_ARGV = 64
+MAX_ARG_CHARS = 4096
+MAX_CWD_CHARS = 4096
+MAX_LABELS = 32
+MAX_LABEL_KEY_CHARS = 64
+MAX_LABEL_VALUE_CHARS = 256
+MIN_TIMEOUT_SECONDS = 0.1
+MAX_TIMEOUT_SECONDS = 24 * 3600.0
+MIN_PRIORITY = 0
+MAX_PRIORITY = 1000
+
+MIN_MEMORY_BYTES = 1024 * 1024
+MAX_MEMORY_BYTES = 1024**4
+MAX_PIDS = 100_000
+MIN_CPU_QUOTA_US = 1_000
+MAX_CPU_QUOTA_US = 10**9
+MIN_CPU_PERIOD_US = 1_000
+MAX_CPU_PERIOD_US = 10**9
+
+#: States a record can be in.  ``exited`` means exit code 0; ``failed`` means
+#: a non-zero exit that the kernel observed; ``killed`` means the kernel sent
+#: the signal; ``timed_out`` means the deadline fired; ``lost`` means the
+#: kernel cannot account for the process (crash/orphan), never "probably ok".
+STATES = ("queued", "running", "exited", "failed", "killed", "timed_out", "lost")
+TERMINAL_STATES = frozenset({"exited", "failed", "killed", "timed_out", "lost"})
+
+_LABEL_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+
+
+class KernelContractError(ValueError):
+    """A process request or record violates the kernel contract."""
+
+
+@dataclass(frozen=True)
+class ResourceLimits:
+    """Optional cgroup v2 limits for one process.
+
+    ``None`` means "do not write this controller".  A requested limit is
+    fail-closed: if the host cannot create the cgroup or write the file, the
+    process is not started, because running it unlimited after the caller
+    asked for a limit would be a silent policy downgrade.
+    """
+
+    memory_bytes: int | None = None
+    pids_max: int | None = None
+    cpu_quota_us: int | None = None
+    cpu_period_us: int = 100_000
+
+    def __post_init__(self) -> None:
+        if self.memory_bytes is not None:
+            if isinstance(self.memory_bytes, bool) or not isinstance(self.memory_bytes, int):
+                raise KernelContractError("memory_bytes must be an integer")
+            if not MIN_MEMORY_BYTES <= self.memory_bytes <= MAX_MEMORY_BYTES:
+                raise KernelContractError("memory_bytes is out of range")
+        if self.pids_max is not None:
+            if isinstance(self.pids_max, bool) or not isinstance(self.pids_max, int):
+                raise KernelContractError("pids_max must be an integer")
+            if not 1 <= self.pids_max <= MAX_PIDS:
+                raise KernelContractError("pids_max is out of range")
+        if self.cpu_quota_us is not None:
+            if isinstance(self.cpu_quota_us, bool) or not isinstance(self.cpu_quota_us, int):
+                raise KernelContractError("cpu_quota_us must be an integer")
+            if not MIN_CPU_QUOTA_US <= self.cpu_quota_us <= MAX_CPU_QUOTA_US:
+                raise KernelContractError("cpu_quota_us is out of range")
+        if isinstance(self.cpu_period_us, bool) or not isinstance(self.cpu_period_us, int):
+            raise KernelContractError("cpu_period_us must be an integer")
+        if not MIN_CPU_PERIOD_US <= self.cpu_period_us <= MAX_CPU_PERIOD_US:
+            raise KernelContractError("cpu_period_us is out of range")
+        if self.cpu_quota_us is not None and self.cpu_quota_us > self.cpu_period_us * 1000:
+            raise KernelContractError("cpu_quota_us is unreasonably large for the period")
+
+    @property
+    def requested(self) -> bool:
+        return self.memory_bytes is not None or self.pids_max is not None or self.cpu_quota_us is not None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "memory_bytes": self.memory_bytes,
+            "pids_max": self.pids_max,
+            "cpu_quota_us": self.cpu_quota_us,
+            "cpu_period_us": self.cpu_period_us,
+        }
+
+
+def kernel_pid(value: int) -> str:
+    """Render an integer kernel pid in its public form."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise KernelContractError("kernel pid must be a positive integer")
+    return f"{PID_PREFIX}{value:06d}"
+
+
+def parse_kernel_pid(value: str | int) -> int:
+    """Parse ``p-000001`` (or a bare positive integer) into an integer."""
+    if isinstance(value, bool):
+        raise KernelContractError("kernel pid must not be a bool")
+    if isinstance(value, int):
+        if value <= 0:
+            raise KernelContractError("kernel pid must be positive")
+        return value
+    if not isinstance(value, str):
+        raise KernelContractError("kernel pid must be a string or integer")
+    text = value.strip()
+    if text.startswith(PID_PREFIX):
+        text = text[len(PID_PREFIX) :]
+    if not text.isdigit() or int(text) <= 0:
+        raise KernelContractError("kernel pid is invalid")
+    return int(text)
+
+
+def _clean_string(value: Any, name: str, *, max_chars: int, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise KernelContractError(f"{name} must be a string")
+    if "\x00" in value:
+        raise KernelContractError(f"{name} must not contain NUL")
+    text = value.strip()
+    if not text and not allow_empty:
+        raise KernelContractError(f"{name} must not be empty")
+    if len(text) > max_chars:
+        raise KernelContractError(f"{name} is too long")
+    return text
+
+
+@dataclass(frozen=True)
+class ProcessSpec:
+    """What the caller asks the kernel to launch.
+
+    ``cwd`` is resolved at validation time.  It must exist and be a directory.
+    The kernel does not silently create it: a missing workspace is a caller
+    error, not a process to run in ``/``.
+    """
+
+    argv: tuple[str, ...]
+    cwd: str
+    timeout_seconds: float = 300.0
+    priority: int = 100
+    labels: Mapping[str, str] = field(default_factory=dict)
+    resources: ResourceLimits | None = None
+
+    def __post_init__(self) -> None:
+        argv = self.argv
+        if not isinstance(argv, (tuple, list)):
+            raise KernelContractError("argv must be a tuple or list")
+        if not argv:
+            raise KernelContractError("argv must not be empty")
+        if len(argv) > MAX_ARGV:
+            raise KernelContractError("argv has too many elements")
+        cleaned: list[str] = []
+        for index, item in enumerate(argv):
+            cleaned.append(_clean_string(item, f"argv[{index}]", max_chars=MAX_ARG_CHARS))
+        if not cleaned[0]:
+            raise KernelContractError("argv[0] must not be empty")
+        object.__setattr__(self, "argv", tuple(cleaned))
+
+        cwd = _clean_string(self.cwd, "cwd", max_chars=MAX_CWD_CHARS)
+        path = Path(cwd).expanduser()
+        if not path.is_absolute():
+            path = Path(os.getcwd()) / path
+        path = path.resolve()
+        if not path.exists():
+            raise KernelContractError("cwd does not exist")
+        if not path.is_dir():
+            raise KernelContractError("cwd is not a directory")
+        object.__setattr__(self, "cwd", str(path))
+
+        timeout = self.timeout_seconds
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise KernelContractError("timeout_seconds must be a number")
+        timeout = float(timeout)
+        if not math.isfinite(timeout) or timeout < MIN_TIMEOUT_SECONDS or timeout > MAX_TIMEOUT_SECONDS:
+            raise KernelContractError("timeout_seconds is out of range")
+        object.__setattr__(self, "timeout_seconds", timeout)
+
+        priority = self.priority
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            raise KernelContractError("priority must be an integer")
+        if priority < MIN_PRIORITY or priority > MAX_PRIORITY:
+            raise KernelContractError("priority is out of range")
+        object.__setattr__(self, "priority", priority)
+
+        labels = self.labels or {}
+        if not isinstance(labels, Mapping):
+            raise KernelContractError("labels must be a mapping")
+        if len(labels) > MAX_LABELS:
+            raise KernelContractError("too many labels")
+        clean_labels: dict[str, str] = {}
+        for key, value in labels.items():
+            if not isinstance(key, str) or not _LABEL_KEY_RE.match(key):
+                raise KernelContractError("label key is invalid")
+            if not isinstance(value, str) or len(value) > MAX_LABEL_VALUE_CHARS or "\x00" in value:
+                raise KernelContractError("label value is invalid")
+            clean_labels[key] = value
+        object.__setattr__(self, "labels", clean_labels)
+
+        if self.resources is not None and not isinstance(self.resources, ResourceLimits):
+            raise KernelContractError("resources must be a ResourceLimits")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA,
+            "argv": list(self.argv),
+            "cwd": self.cwd,
+            "timeout_seconds": self.timeout_seconds,
+            "priority": self.priority,
+            "labels": dict(sorted(self.labels.items())),
+            "resources": None if self.resources is None else self.resources.as_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class ProcessRecord:
+    """The kernel's view of one process."""
+
+    pid: int
+    spec: ProcessSpec
+    state: str
+    os_pid: int | None = None
+    exit_code: int | None = None
+    error: str = ""
+    log_path: str = ""
+    created_at: float = 0.0
+    started_at: float | None = None
+    ended_at: float | None = None
+    timed_out: bool = False
+    cgroup_path: str = ""
+    memory_peak_bytes: int | None = None
+    cpu_usage_usec: int | None = None
+    pids_peak: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.state not in STATES:
+            raise KernelContractError("state is invalid")
+        if self.os_pid is not None and (isinstance(self.os_pid, bool) or self.os_pid <= 0):
+            raise KernelContractError("os_pid must be a positive integer")
+        if self.exit_code is not None and (isinstance(self.exit_code, bool) or not isinstance(self.exit_code, int)):
+            raise KernelContractError("exit_code must be an integer")
+        if "\x00" in self.cgroup_path:
+            raise KernelContractError("cgroup_path must not contain NUL")
+        for name, value in (
+            ("memory_peak_bytes", self.memory_peak_bytes),
+            ("cpu_usage_usec", self.cpu_usage_usec),
+            ("pids_peak", self.pids_peak),
+        ):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                raise KernelContractError(f"{name} must be a non-negative integer or None")
+
+    @property
+    def public_pid(self) -> str:
+        return kernel_pid(self.pid)
+
+    @property
+    def terminal(self) -> bool:
+        return self.state in TERMINAL_STATES
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA,
+            "pid": self.public_pid,
+            "state": self.state,
+            "os_pid": self.os_pid,
+            "exit_code": self.exit_code,
+            "error": self.error or None,
+            "log_path": self.log_path,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "timed_out": self.timed_out,
+            "cgroup_path": self.cgroup_path,
+            "resource_usage": {
+                "memory_peak_bytes": self.memory_peak_bytes,
+                "cpu_usage_usec": self.cpu_usage_usec,
+                "pids_peak": self.pids_peak,
+            },
+            "process": self.spec.as_dict(),
+        }

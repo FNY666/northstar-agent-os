@@ -10,6 +10,7 @@
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
 - 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复和可选 cgroup v2 限额/记账；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
 
 ## 当前验证结果
 
@@ -32,7 +33,7 @@ make install-smoke
 python3 tests/docbuild.py verify
 ```
 
-`make install-smoke` 会构建五个本地 wheel，在临时 target 目录中用 `--no-index` 安装，再验证安装内容、CLI、治理基准和公共模块导入；它不会发布或修改 checkout 内的 `.venv`。
+`make install-smoke` 会构建七个本地 wheel，在临时 target 目录中用 `--no-index` 安装，再验证安装内容、CLI、进程内核入口、治理基准和公共模块导入；它不会发布或修改 checkout 内的 `.venv`。
 
 ## 仍然明确不属于当前实现
 
@@ -135,3 +136,15 @@ python3 tests/docbuild.py verify
 - 研究结论（详见 `docs/research/agent-ecosystem-synthesis-2026-12-10.zh-CN.md`）：没有单一框架/协议/商业平台适合做内核；应吸收持久执行语义（lease+fencing、step journal+幂等键、服务端 pending approval、显式终态、OTel span），把框架降为 Labs 可选适配；三个 P0 是隔离证明、MCP 供应链钉扎、出口序列规则；评测应把评分器移出 Agent 容器、用宿主隐藏测试做 pass/fail、报 Wilson 区间与每题成本；记忆/技能坚持“宿主写入、只追加、可失效、可回滚”。
 - 验证：雷达 16 项、验证回执 5 项、证据门 38 项（1 skip）、基线 16 项、仓库 520 项（5 skip）全部通过；runtime 全量 19,765 项通过（25 skip）；完整 `make test` 复跑 **EXIT=0**（8 个组件 + TypeScript 面 + 仓库文档）；`python3 tests/docbuild.py verify` 通过（8 个组件、1,910 个模块、177 个 Markdown 文件）。
 - 边界：8 路调研只使用公开网页/官方文档/仓库/规范/论文，未访问任何私密 Slack、Discord、微信群或登录后群聊；未对 18 个 harness、15 个框架、10 个沙箱逐一 hands-on 复现；所有成功率/成本数字均为厂商或第三方自述，不进入 Northstar 发布声明。
+
+## 2026-12-11 进程内核 v0.1：进程表、调度、监督与 cgroup v2 资源治理
+
+- 用户指令“全面转向 OS 开发”落地为独立组件 `components/northstar-kernel/` 与入口 `bin/northstar-kernel`。它管理本机 POSIX 子进程，不替代 runtime 的治理循环、权限门或沙箱；设计说明见 [`docs/architecture/agent-os-kernel.zh-CN.md`](architecture/agent-os-kernel.zh-CN.md)。
+- 进程表：SQLite WAL 的 `processes` + `events`，内核 pid 为 `p-000001` 形式且永不复用；状态为 `queued/running/exited/failed/killed/timed_out/lost`。`lost` 只在新内核取得单例锁后对遗留 `running` 行标记，不自动重放。新增 `resources_json/cgroup_path/memory_peak_bytes/cpu_usage_usec/pids_peak` 列，并通过 `PRAGMA table_info` 对旧表做前向迁移；迁移先取 `BEGIN IMMEDIATE`，避免并发打开时重复加列。
+- 调度与监督：`priority ASC, pid ASC` 准入，`max_running` 并发上限，不抢占；`subprocess.Popen(start_new_session=True, shell=False)`，TERM/KILL 发给进程组，超时状态机 TERM→KILL，日志 0600；`kernel.lock` 非阻塞 `flock` 单例；`shutdown` 不覆盖并发恢复标记的 `lost`。
+- cgroup v2：可选 `ResourceLimits(memory_bytes,pids_max,cpu_quota_us,cpu_period_us)`；每个进程一个 `northstar-kernel/p-000001` 子目录，写 `memory.max/pids.max/cpu.max`，`attach` 写 `cgroup.procs`；结束读 `memory.peak/cpu.stat/pids.peak` 并写回进程表。请求限额但根不可写、控制器缺失或 attach 失败时 fail-closed：记录 `failed`、`exit_code=NULL`，绝不无限运行。正常退出后 cgroup 仍忙时记录 `cgroup-busy` 并保留目录，不静默杀后台进程。
+- CLI：`init/submit/up/ps/show/logs/signal/recover`；`submit` 新增 `--memory-mb/--pids-max/--cpu-quota-us/--cpu-period-us`，全局 `--cgroup-root`；`up` 有失败返回 1，锁忙 75，超时 124。
+- 工程接入：Makefile 组件测试循环、`make install` 与 `make install-smoke`；CI 独立 `kernel` 任务（compile、unittest、packaging smoke）；根 README、中文 README、蓝图 M2 与内核架构文档同步。
+- 实测：沙箱 `/sys/fs/cgroup` 为只读。普通进程 `p-000001` 正常 `exited/0`；请求 64 MiB 的 `p-000002` 在启动前失败，错误为 `cgroup unavailable: cannot create parent cgroup ... Permission denied`、`exit_code=null`，`up` 返回 1，证明 fail-closed 不是静默降级。
+- 验证：内核 24 项通过；`python3 tests/docbuild.py verify` 通过（8 个组件、1,910 个模块、179 个 Markdown 文件）；完整 `make test` 复跑 EXIT=0：sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（11 skip）、interop 260、kernel 24、runtime 19,765（25 skip）、TypeScript 62、仓库文档 520（5 skip）；`make install-smoke` 通过（七个本地 wheel + 内核入口）。
+- 边界：这不是容器运行时，也不是 namespace/seccomp/Landlock 的替代品；下一步是把 namespace/seccomp/Landlock 作为可选启动后端，在可写 cgroup v2 挂载点上做真实限额实测，并接入 `northstar run` 的进程管理层。

@@ -26,6 +26,31 @@ jobs:
         # Standard library only; loopback fixtures, no production credentials or endpoints.
         run: python -m unittest discover -s tests -p 'test_*.py' -v
 
+  kernel:
+    name: Agent OS kernel (process supervision)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: components/northstar-kernel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile kernel
+        run: python -m py_compile northstar_kernel/*.py tests/test_*.py
+      - name: Kernel process tests
+        # Real POSIX children: exit codes, process-group timeout, signals,
+        # concurrency, singleton lock and crash recovery. No model calls.
+        run: python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Packaging smoke
+        run: |
+          python -m pip install --quiet .
+          cd /tmp
+          northstar-kernel --help >/dev/null
+          python -c "import northstar_kernel; print('northstar-kernel imports OK', northstar_kernel.__version__)"
+
   test:
     name: Sidecar and run contract
     runs-on: ubuntu-latest
