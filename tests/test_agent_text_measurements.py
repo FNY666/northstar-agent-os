@@ -789,6 +789,7 @@ class SilentPassTests(unittest.TestCase):
     CHECKS = (
         ("leak_audit_drift", "Which documents were never opened"),
         ("scorecard_drift", "The scorecard"),
+        ("scorecard_columns_drift", "The scorecard"),
         ("saturation_drift", "The result, and what it does"),
         ("finer_metric_drift", "The result, and what it does"),
         ("condition_drift", "The conditions"),
@@ -1256,6 +1257,76 @@ class SnapshotPathDriftTests(unittest.TestCase):
         problems = measurements.snapshot_path_drift(tree)
         self.assertTrue(problems, "an absent snapshot path was not reported")
         self.assertIn("does not name", " ".join(problems))
+
+
+class ScorecardColumnDriftTests(unittest.TestCase):
+    """The scorecard's blind-judge and instruction-token columns must hold.
+
+    The scorecard's run count, median and mean were checked against the
+    runs.  Its other two numeric columns were read by no guard, so a
+    drift in either would have gone uncaught.
+    """
+
+    def _copy_tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-columns-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        runs = directory / measurements.RUNS
+        runs.mkdir(parents=True, exist_ok=True)
+        source = ROOT / "research/agent-text-ablation-2026-12/runs/ablation.raw.json"
+        if not source.is_file():
+            self.skipTest("the recorded runs are not in this checkout")
+        shutil.copy2(source, runs / "ablation.raw.json")
+        return directory
+
+    def test_the_real_tree_has_no_column_drift(self):
+        self.assertEqual(measurements.scorecard_columns_drift(ROOT), [])
+
+    def test_a_wrong_judge_median_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("| 94.0 | 1456 |", "| 88.0 | 1456 |"),
+            encoding="utf-8",
+        )
+        problems = measurements.scorecard_columns_drift(tree)
+        self.assertTrue(problems, "the wrong judge median was not reported")
+        joined = " ".join(problems)
+        self.assertIn("88.0", joined)
+        self.assertIn("94.0", joined)
+
+    def test_a_wrong_token_count_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("| 94.0 | 1456 |", "| 94.0 | 9999 |"),
+            encoding="utf-8",
+        )
+        problems = measurements.scorecard_columns_drift(tree)
+        self.assertTrue(problems, "the wrong token count was not reported")
+        joined = " ".join(problems)
+        self.assertIn("9999", joined)
+        self.assertIn("1456", joined)
+
+    def test_an_arm_whose_runs_disagree_is_reported(self):
+        """The arms differ only in their text, so their cost is fixed.
+
+        A spread across an arm's runs means the arm was not what the
+        report says it was.
+        """
+        tree = self._copy_tree()
+        runs = tree / measurements.RUNS / "ablation.raw.json"
+        documents = json.loads(runs.read_text(encoding="utf-8"))
+        for document in documents:
+            if document.get("condition") == "A-full":
+                document["system_tokens"] = 4242
+        runs.write_text(json.dumps(documents), encoding="utf-8")
+        problems = measurements.scorecard_columns_drift(tree)
+        self.assertTrue(problems, "a spread in an arm's token cost was not reported")
+        self.assertIn("4242", " ".join(problems))
 
 
 if __name__ == "__main__":

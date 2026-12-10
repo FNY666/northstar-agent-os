@@ -657,9 +657,9 @@ for the third time in its own instrument.
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **444 tests, 443 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
-| agent-text guards | 22 + 35 + 12 + 10 + 70 = **149 tests, all OK** |
-| `tests/test_agent_text_measurements.py` | OK — 70 tests (was 27) |
+| Repository `tests/` | **448 tests, 447 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
+| agent-text guards | 22 + 35 + 12 + 10 + 74 = **153 tests, all OK** |
+| `tests/test_agent_text_measurements.py` | OK — 74 tests (was 27) |
 
 The baseline before this slice was **408 pass, 1 fail**; the slice
 adds 29 passing tests and no new failures.
@@ -700,7 +700,7 @@ into an error, and every claim the report is supposed to make into a
 
 **Suites after the sweep.**  Repository `tests/`: **426 tests, 425
 pass, 1 fail** — the same pre-existing `test_code_task_pack` failure.
-Agent-text guards: **149 tests, all OK**.
+Agent-text guards: **153 tests, all OK**.
 
 ---
 
@@ -864,8 +864,8 @@ Every suite was run at the settled HEAD.
 
 | Suite | Result | Window 1's claim |
 |---|---|---|
-| Repository `tests/` | **444 tests, 443 pass, 1 fail** | 444 / 443 / 1 — **match** |
-| agent-text guards | 22 + 35 + 12 + 10 + 70 = **149, all OK** | 149 — **match** |
+| Repository `tests/` | **448 tests, 447 pass, 1 fail** | 448 / 447 / 1 — **match** |
+| agent-text guards | 22 + 35 + 12 + 10 + 74 = **153, all OK** | 153 — **match** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes | match |
 | `tests/agent_text_rules.py` | OK | match |
 | `tests/agent_text_measurements.py` | OK | match |
@@ -1078,8 +1078,8 @@ change).
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **444 tests, 443 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure (the count rose from 430 because the two new guards carry seven tests) |
-| agent-text guards | 22 + 35 + 12 + 10 + 63 = **142, all OK** |
+| Repository `tests/` | **448 tests, 447 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure (the count rose from 430 because the new guards carry seven tests, and this window's wiring test one more) |
+| agent-text guards | 22 + 35 + 12 + 10 + 74 = **153, all OK** |
 | `tests/agent_text_measurements.py` | OK |
 | Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` |
 | Doc build | **OK** — 8 components, 1167 modules, 222 markdown files |
@@ -1132,8 +1132,37 @@ neither is covered by the sweep.
 
 **FIXED here**: `snapshot_path_drift` is wired into `all_problems`, so
 the CI entry point now catches the drift it is written to catch.  The
-fix is one line, and it is verified below by planting the drift and
-watching `all_problems` go from quiet to loud.
+fix is one line, and it is verified by planting the drift and watching
+`all_problems` go from quiet to loud:
+
+```
+BASELINE all_problems:  ['the inventory module is not importable']
+PLANTED -> all_problems (the CI entry point):
+    the inventory module is not importable
+    the report says the conditions are built from .poteto-scratch/textsets;
+      the harness reads research/agent-text-ablation-2026-12/textsets
+```
+
+**The drift now reaches the CI entry point.**  It did not before.
+
+The fix is also **pinned by a test**, because the two lists drifting
+apart is a defect that can recur: `SilentPassTests` now asserts that
+every check in the sweep is wired into `all_problems`, and that every
+check wired into `all_problems` is either in the sweep or explicitly
+listed as not sweepable.  The two that are not sweepable are
+`component_diff_drift` — which compares the report's claim against a
+real `git diff` of the real repository, so a renamed heading cannot
+contradict it — and `harness_duplicate_definitions` — which needs a
+duplicate definition *planted* in a harness module.  Each has its own
+control in its own test class.
+
+**While fixing it, two of Window 1's own tests were found to be
+fragile in the same way the report was**: they hard-coded the count
+`63` in the row they plant into, so adding a test to the guard suite
+broke them — the same "a hand-typed number rots" defect the new guard
+was written to catch.  They now **read** the count out of the report
+instead of writing it, so the guard suite can grow without breaking
+its own tests.
 
 ### 11.8 What this pass found, in summary
 

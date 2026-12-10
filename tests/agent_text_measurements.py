@@ -657,6 +657,129 @@ def _measured_conditions(root: Path = ROOT) -> tuple[dict[str, list[float]], lis
     return scores, problems
 
 
+def scorecard_columns_drift(root: Path = ROOT) -> list[str]:
+    """The scorecard's blind-judge and instruction-token columns must hold.
+
+    The scorecard's run count, median and mean are checked against the
+    recorded runs.  Its other two numeric columns -- the blind judge's
+    median and the instruction text's token cost -- were read by no
+    guard, so a drift in either would go uncaught.
+
+    Both are recomputed from the runs:
+
+    * the judge's median is the median of the judge scores the runs
+      carry in their graded notes;
+    * the instruction tokens are the token cost the harness recorded
+      for each run, and every run of an arm has the same one, because
+      the arms differ only in the text they were given.
+
+    The judge score is a MEASUREMENT by another model, so the check
+    compares the report's column against what the runs recorded -- it
+    does not re-run the judge, and it does not claim the judge's number
+    is right.  It claims only that the report's copy matches the
+    artefact the judge wrote.
+    """
+    problems: list[str] = []
+    section = _require_section(root, "The scorecard", problems)
+    if not section:
+        return problems
+
+    rows = _scorecard_columns(section)
+    if not rows:
+        problems.append(
+            "the report's scorecard table has no rows with a judge and a "
+            "token column, so they cannot be checked against the runs"
+        )
+        return problems
+
+    measured = _measured_run_notes(root)
+    if not measured:
+        problems.append(
+            "the recorded runs carry no judge scores or token costs, so the "
+            "scorecard's judge and token columns cannot be checked"
+        )
+        return problems
+
+    for condition, (judge, tokens) in sorted(rows.items()):
+        notes = measured.get(condition)
+        if not notes:
+            problems.append(
+                "the scorecard reports %s but no recorded run produced it" % condition
+            )
+            continue
+        judges = [note["judge"] for note in notes if note.get("judge") is not None]
+        if judges:
+            actual = _median(judges)
+            if judge != actual:
+                problems.append(
+                    "the scorecard says %s has a blind-judge median of %s; "
+                    "the runs give %s" % (condition, judge, actual)
+                )
+        costs = [note["tokens"] for note in notes if note.get("tokens") is not None]
+        if costs:
+            # The arms differ only in their text, so every run of an arm
+            # has the same cost; a spread would mean the arms were not
+            # what the report says they were.
+            if len(set(costs)) != 1:
+                problems.append(
+                    "the scorecard says %s cost a fixed number of tokens; the "
+                    "runs record %s" % (condition, sorted(set(costs)))
+                )
+            elif tokens != costs[0]:
+                problems.append(
+                    "the scorecard says %s cost %s tokens; the runs record %s"
+                    % (condition, tokens, costs[0])
+                )
+    return problems
+
+
+#: The scorecard's judge and token columns:
+#: ``| `A-full` | 6 | 100.0 | 100.0 | ... | 94.0 | 1456 |``.
+_SCORECARD_COLUMNS = re.compile(
+    r"^\|\s*`(?P<condition>[A-C]-[a-z]+)`\s*\|[^\n]*?\|\s*"
+    r"(?P<judge>[\d.]+)\s*\|\s*(?P<tokens>\d+)\s*\|",
+    re.MULTILINE,
+)
+
+
+def _scorecard_columns(section: str) -> dict[str, tuple[float, int]]:
+    """The scorecard's (condition -> judge median, tokens) rows."""
+    rows: dict[str, tuple[float, int]] = {}
+    for match in _SCORECARD_COLUMNS.finditer(section):
+        rows[match.group("condition")] = (
+            float(match.group("judge")),
+            int(match.group("tokens")),
+        )
+    return rows
+
+
+def _measured_run_notes(root: Path = ROOT) -> dict[str, list[dict[str, object]]]:
+    """Each condition's recorded judge scores and instruction token costs."""
+    runs = root / RUNS
+    if not runs.is_dir():
+        return {}
+    measured: dict[str, list[dict[str, object]]] = {}
+    for path in sorted(runs.glob("*.raw.json")):
+        try:
+            documents = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        for document in documents:
+            condition = document.get("condition")
+            if not condition:
+                continue
+            notes = document.get("notes") or {}
+            judge = notes.get("judge_score")
+            tokens = document.get("system_tokens")
+            measured.setdefault(condition, []).append(
+                {
+                    "judge": float(judge) if judge is not None else None,
+                    "tokens": int(tokens) if tokens is not None else None,
+                }
+            )
+    return measured
+
+
 def scorecard_drift(root: Path = ROOT) -> list[str]:
     """The report's scorecard does not match the recorded runs.
 
@@ -1772,6 +1895,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(classification_total_drift(root))
     problems.extend(inventory_table_drift(root))
     problems.extend(scorecard_drift(root))
+    problems.extend(scorecard_columns_drift(root))
     problems.extend(condition_drift(root))
     problems.extend(saturation_drift(root))
     problems.extend(finer_metric_drift(root))
