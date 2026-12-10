@@ -43,17 +43,7 @@ def grade(task_id: str, patch: str) -> dict[str, object]:
             if applied.returncode:
                 pass
         graded = run_condition._graded_suite(task_id, checkout)
-    return {
-        "public_tests_passed": graded["public_tests_passed"],
-        "public_tests_total": graded["public_tests_total"],
-        "public_failures": graded["public_failures"],
-        "hidden_tests_passed": graded["hidden_tests_passed"],
-        "hidden_tests_total": graded["hidden_tests_total"],
-        "hidden_failures": graded["hidden_failures"],
-        "own_tests_passed": graded["own_tests_passed"],
-        "own_tests_total": graded["own_tests_total"],
-        "model_tests_written": graded["model_tests_written"],
-    }
+    return {key: graded[key] for key in run_condition.GRADED_NOTE_KEYS}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -66,16 +56,24 @@ def main(argv: list[str] | None = None) -> int:
         changed = False
         for document in documents:
             notes = document.setdefault("notes", {})
-            if notes.get("graded"):
+            graded = notes.get("graded")
+            if graded and not run_condition.missing_graded_keys(graded):
                 continue
-            graded = grade(document["task_id"], document.get("patch", ""))
-            notes["graded"] = graded
+            # A note that is PRESENT but SHORT is a note the recording
+            # path wrote incompletely.  Skipping it would lose the finer
+            # metric for ever: the backfill exists to recover exactly
+            # this, and the recovery is free because the patch is
+            # saved.
+            filled = grade(document["task_id"], document.get("patch", ""))
+            notes["graded"] = filled
             changed = True
             print(
                 f"{document['task_id']} {document['condition']} "
                 f"r{document['replicate']}: public "
-                f"{graded['public_tests_passed']}/{graded['public_tests_total']} "
-                f"hidden {graded['hidden_tests_passed']}/{graded['hidden_tests_total']}"
+                f"{filled['public_tests_passed']}/{filled['public_tests_total']} "
+                f"hidden {filled['hidden_tests_passed']}/{filled['hidden_tests_total']} "
+                f"own {filled['own_tests_passed']}/{filled['own_tests_total']} "
+                f"model tests {filled['model_tests_written']}"
             )
         if changed:
             path.write_text(

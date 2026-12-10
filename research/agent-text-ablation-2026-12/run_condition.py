@@ -457,15 +457,63 @@ def run_condition(
     outcome.public_total = public_total
     outcome.hidden_passed = hidden_passed
     outcome.score = ablation.score_from_checks(public_passed, public_total, hidden_passed)
-    outcome.notes["graded"] = {
-        "public_tests_passed": graded["public_tests_passed"],
-        "public_tests_total": graded["public_tests_total"],
-        "public_failures": graded["public_failures"],
-        "hidden_tests_passed": graded["hidden_tests_passed"],
-        "hidden_tests_total": graded["hidden_tests_total"],
-        "hidden_failures": graded["hidden_failures"],
-    }
+    outcome.notes["graded"] = _graded_note(graded)
     return outcome
+
+
+#: The keys a run's graded note carries.  The command-level score is
+#: the pre-registered one; the per-test counts are the SECONDARY
+#: measurement that can tell two arms apart when both pass every
+#: command.
+#:
+#: THE NOTE MUST CARRY ALL NINE.  A note with only the first six is a
+#: partial note, and the backfill treats a note that is PRESENT as a
+#: note that is COMPLETE -- so a partial note silently loses the
+#: finer metric for ever, with nothing in the tree to say so.  That is
+#: not hypothetical: the eighteen re-run arms carried six keys each and
+#: the three finer ones were missing.
+GRADED_NOTE_KEYS = (
+    "public_tests_passed",
+    "public_tests_total",
+    "public_failures",
+    "hidden_tests_passed",
+    "hidden_tests_total",
+    "hidden_failures",
+    "own_tests_passed",
+    "own_tests_total",
+    "model_tests_written",
+)
+
+
+def missing_graded_keys(graded: dict[str, Any] | None) -> list[str]:
+    """The graded-note keys a recorded note does not carry.
+
+    A note that is missing a key is a PARTIAL note.  The distinction
+    matters because the backfill used to skip any note that was
+    present, so a partial note was never repaired and the finer metric
+    was lost for good -- which is what happened to the eighteen re-run
+    arms.
+    """
+    if not graded:
+        return list(GRADED_NOTE_KEYS)
+    return [key for key in GRADED_NOTE_KEYS if key not in graded]
+
+
+def _graded_note(graded: dict[str, Any]) -> dict[str, Any]:
+    """The graded note a run records.
+
+    Every key in :data:`GRADED_NOTE_KEYS` is taken from the grading,
+    and a key the grading did not produce is an ERROR rather than a
+    silent omission: a note that is short is a note the backfill will
+    refuse to repair.
+    """
+    missing = [key for key in GRADED_NOTE_KEYS if key not in graded]
+    if missing:
+        raise RuntimeError(
+            "the grading produced no %s; the run's graded note would be "
+            "partial and the finer metric would be lost" % ", ".join(missing)
+        )
+    return {key: graded[key] for key in GRADED_NOTE_KEYS}
 
 
 def reachable_skills(evidence: Path, installed: Iterable[str]) -> tuple[str, ...]:
