@@ -7,8 +7,9 @@ text in the repository, a classification of every **assertion** in it, a
 blind ablation that measures whether the text changed any outcome, and a
 pruning decision made by a rule that was fixed **before** the runs.
 
-The short version: the repository's agent-facing text is 22.7 KB across
-seven files.  Four fifths of it is on-read, not always-load, which
+The short version: the repository's agent-facing text is 22.8 KB (22,761
+bytes) across seven files.  Four fifths of it is on-read, not
+always-load, which
 matters because on-read text costs nothing until a model opens it.  The
 rules that the prose states and cannot enforce are now checks.
 
@@ -75,8 +76,18 @@ pruning's own effect is measured in section 5.
 | `examples/demo/workspace/.northstar/skills/demo-orientation/SKILL.md` | skill body | on-read | 358 | 90 | irreducible |
 | `examples/demo/workspace/.northstar/agents/summariser.md` | agent definition | on-read | 285 | 72 | irreducible |
 
-**Total: 22761 bytes, 5694 tokens.**  Always-load: 4860 bytes (1215
-tokens).  On-read: 17901 bytes (4476 tokens).
+**Total: 22761 bytes, 5694 tokens.**  Always-load: 4860 bytes (1216
+tokens).  On-read: 17901 bytes (4478 tokens).
+
+> **A note on the token column.**  Each row's token count is that file's
+> own bytes divided by four and rounded up — the instrument's own
+> formula (`agent_text_inventory.BYTES_PER_TOKEN`), applied per file.  The
+> two group totals are therefore the **sum of the rows above them**
+> (1216 + 4478 = 5694), not the group byte sum divided by four: dividing
+> 4860 by four and rounding up gives 1215, and 17901 gives 4476, which
+> is two tokens short of the rows.  A total that does not equal the sum
+> of the rows is the same defect the pruning table had, and it is the
+> kind of arithmetic error a reader cannot see and a check can.
 
 > **A note on the numbers.**  The first version of the inventory counted
 > `.poteto-scratch/` — the audit's own scratch tree, which holds COPIES of
@@ -167,9 +178,12 @@ The root instructions tell the same story: 435 of 4487 bytes are
 checkable.  Everything else is judgement.
 
 Across the whole tree, 1676 of 22022 bytes (7.6%) are restated code or
-checkable prose.  The other 91% is irreducible — which is the whole
-answer to "how much of this can a machine settle?": not much, and the
-audit had better say so than pretend otherwise.
+checkable prose.  The other 92% is irreducible or structural — the
+asserting irreducible bytes alone are 18851 of 22022 (85.6%), and the
+remaining 1495 bytes are headings, blank lines and table scaffolding
+that carry no claim at all.  Which is the whole answer to "how much of
+this can a machine settle?": not much, and the audit had better say so
+than pretend otherwise.
 
 ---
 
@@ -862,7 +876,7 @@ re-read a file whose text you already have" is not a cost.  And the
 score that would have to justify deleting it is saturated.  Deleting
 the root instructions on this evidence would mean deleting the project's
 goal statement, its working habits and its conflict-resolution rule —
-the irreducible core section 1 measured at **91% of the tree** —
+the irreducible core section 1 measured at **85.6% of the tree's bytes** —
 because an instrument that could not see anything said nothing.
 
 **What a re-run on a task with headroom would have to show** for the

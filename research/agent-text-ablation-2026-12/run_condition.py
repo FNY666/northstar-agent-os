@@ -808,9 +808,16 @@ def _hidden_graded(task_id: str, checkout: Path) -> tuple[int, int, list[str]]:
     # The suite's command names the pack's directory, so the graded copy
     # is made under the name the command expects, and run from a
     # checkout where the pack's own directory does not yet exist.
+    #
+    # The name being rewritten is the PACK'S, read from the pack's own
+    # constant -- not a literal here.  A literal is exactly what the
+    # fourth harness bug was: the harness's spelling drifted from the
+    # pack's, so the suite file was never where the command looked for
+    # it and every hidden check failed.
+    pack_suite_path = "%s/test_hidden.py" % run_code_task_pack.EVALUATOR_DIR
     command = [
         str(checkout / _GRADED_EVALUATOR_DIR / "test_hidden.py")
-        if part == ".northstar_evaluator/test_hidden.py"
+        if part == pack_suite_path
         else part
         for part in suite["command"]
     ]
@@ -835,7 +842,12 @@ def _hidden_suite(task_id: str, checkout: Path) -> bool:
     """Run the task's hidden suite in the checkout and report whether it passed."""
     manifest = json.loads((PACK / "manifest.json").read_text(encoding="utf-8"))
     task = next(row for row in manifest["tasks"] if row["id"] == task_id)
-    evaluator = checkout / ".northstar_evaluator"
+    # The pack's OWN constant, not a literal.  The suite's command names
+    # this directory, so a literal here that drifts from the pack's is
+    # exactly the fourth harness bug: the suite file is not where the
+    # command looks for it, every hidden check fails, and the failure
+    # flattens every arm identically.
+    evaluator = checkout / run_code_task_pack.EVALUATOR_DIR
     if evaluator.exists() or evaluator.is_symlink():
         return False
     shutil.copytree(PACK / task["evaluator_suite"], evaluator)

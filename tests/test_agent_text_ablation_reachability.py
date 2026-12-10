@@ -441,5 +441,70 @@ class RecordedRunsTests(unittest.TestCase):
                 )
 
 
+class EvaluatorDirectoryTests(unittest.TestCase):
+    """The hidden suite must be copied to the PACK's directory, not a literal.
+
+    This is the audit's fourth harness bug: the harness copied the
+    hidden suite to ``.northstar-evaluator`` (hyphen) when the pack puts
+    it in ``.northstar_evaluator`` (underscore), so the suite file was
+    never where the suite's own command looked for it and every hidden
+    check failed -- including the ones that should have passed.  A
+    uniform 50-point haircut across every arm erases exactly the
+    discrimination the experiment exists to measure.
+
+    The fix the audit's report describes is to use the pack's own
+    ``EVALUATOR_DIR`` constant rather than a literal.  These tests pin
+    that: the harness must not carry its own spelling of the directory.
+    """
+
+    def test_the_harness_does_not_spell_the_evaluator_directory_itself(self):
+        """No literal spelling of the pack's evaluator directory."""
+        source = (HARNESS / "run_condition.py").read_text(encoding="utf-8")
+        # The GRADED copy deliberately uses a different name; the pack's
+        # own name must come from the pack's constant.
+        self.assertNotIn('".northstar_evaluator"', source)
+        self.assertIn("run_code_task_pack.EVALUATOR_DIR", source)
+
+    def test_the_pack_constant_is_the_name_the_suites_command_uses(self):
+        """The constant and the suite commands must agree."""
+        manifest = json.loads(
+            (ROOT / "benchmarks" / "code-tasks" / "v1" / "manifest.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pack = ROOT / "benchmarks" / "code-tasks" / "v1"
+        expected = None
+        for task in manifest["tasks"]:
+            suite = json.loads(
+                (pack / task["evaluator_suite"] / "suite.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            for part in suite["command"]:
+                if part.endswith("test_hidden.py"):
+                    expected = part
+        self.assertIsNotNone(expected)
+        runner_dir = runner.run_code_task_pack.EVALUATOR_DIR
+        self.assertEqual(
+            expected,
+            "%s/test_hidden.py" % runner_dir,
+            "the pack's constant and the suite's own command name different "
+            "directories",
+        )
+
+    def test_the_graded_copy_rewrites_the_packs_own_path(self):
+        """The graded command must rewrite the path the PACK names.
+
+        The graded run copies the suite under a different directory name,
+        so the suite's command -- which names the pack's directory -- has
+        to be rewritten to point at the graded copy.  If the rewrite
+        names a literal instead of the pack's constant, the graded run
+        cannot find the suite either.
+        """
+        source = (HARNESS / "run_condition.py").read_text(encoding="utf-8")
+        self.assertIn("pack_suite_path", source)
+        self.assertIn("run_code_task_pack.EVALUATOR_DIR", source)
+
+
 if __name__ == "__main__":
     unittest.main()

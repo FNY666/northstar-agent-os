@@ -1,0 +1,369 @@
+# Verification report — batch-173 agent-text work
+
+**Window 2 (verification), 2026-12-10.**  This is an independent
+verification of the batch-173 agent-text slices (ablation, audit,
+docbuild) at commit `d4f48109`.  It is not a slice and it implements no
+new feature: it ran the suites, checked the report's stated numbers
+against the tree and the recorded runs, and fixed what was wrong.
+
+Every number below was measured, not assumed.  Where a figure is
+attributed to the report, it was read out of the report and then
+independently recomputed.
+
+---
+
+## 1. What was run, and what it said
+
+| Suite | Command | Result |
+|---|---|---|
+| Repository documentation | `cd tests && python3 -m unittest discover -s . -p 'test_*.py'` | **379 tests, 378 pass, 1 fail** |
+| Runtime component | `cd components/northstar-agent-runtime && python3 -m unittest discover -s tests` | **21531 tests, 14 failures, 12 errors** |
+| `northstar-codex-sidecar` | `python3 -m unittest discover -s tests` | **53 tests, OK** |
+| `northstar-egress-sidecar` | same | **57 tests, OK** |
+| `northstar-run-contract` | same | **54 tests, OK** |
+| `northstar-run-evidence` | same | **94 tests, OK** |
+| `northstar-host` | same | **37 tests, OK** |
+| `northstar-durable-run` | same | **231 tests, OK** |
+| `northstar-agent-interop` | same | **67 tests, OK** |
+| TypeScript face | `make ts-test` (node v22.23.4) | **60 tests, 60 pass, 0 fail** |
+| Governance bench | `make bench` | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` — **163/169, 6 failed** |
+| Doc build | `python3 tests/docbuild.py verify` | **OK** — 8 components, 1167 modules, 218 markdown files |
+
+### The failure set is a baseline, not a result
+
+Every failing suite was re-run against a **detached worktree** so the
+comparison is against a different tree, not a different moment.
+
+| Failing suite | `main` (`2db42e93`) | base `1be3b896` | HEAD `d4f48109` |
+|---|---|---|---|
+| runtime component | 14F + 12E over 21531 | **14F + 12E over 21531** | **14F + 12E over 21531** |
+| repository `tests/` | 1F (`test_code_task_pack`) | 1F (same) | 1F (same) |
+
+The runtime failure set is **byte-identical** at all three points
+(`comm` over the sorted `FAIL:`/`ERROR:` lists returns nothing).  The
+three are the same 26 items:
+
+* **environmental, 13 items** — 2 `test_os_sandbox` (bwrap seccomp probe
+  fails: this kernel has no `CONFIG_SECCOMP_FILTER`), 2 `test_sessions`
+  (`/tmp/outside.jsonl` permission errors), 7 `test_shell_sessions`
+  (`KeyError` from a shared stdout map), 2 `test_tool_input_schema`
+  (`jsonschema` errors: the `regex` extra is not installed).
+* **host-limitation, 10 items** — 4 `test_cli` doctor checks, 3
+  `test_governance_bench` bench checks, `test_plugin_install`,
+  `test_scaffold`, `test_sdk`, all of which fail on the same missing
+  `CONFIG_SECCOMP_FILTER` (the doctor prints
+  `prctl(PR_SET_SECCOMP) reported EINVAL`).
+* **pre-existing, 3 items** — `test_r8_commit_attribution` (2) and
+  `test_r8_tests_ran_ownership` (1).  These are **not** in `main` at all
+  (the `r8` test files do not exist there); they were introduced
+  earlier in batch-173 and fail identically at the pre-agent-text base
+  `1be3b896`.  They read `~/b173-*.files` manifests, which name slices
+  whose commits live on sibling branches (`batch-173-completion-proof`,
+  `batch-173-northstar-expand-search-round2`, …), so a tree that does
+  not contain those branches reports the slices as unattributed.  See
+  §5.
+
+The bench's six failures are named in the report and are the same six
+at the base commit `1be3b896` and at HEAD — all live-privilege legs
+whose required artefact the host never produced.
+
+---
+
+## 2. The audit's claims, checked against the tree and the runs
+
+### 2.1 Claims that HOLD
+
+| Claim | Where | How it was checked |
+|---|---|---|
+| Pruning table's before/after sizes | §5 | Every `after` size equals the file's size on disk; every `before` equals `git show 80d8eef6:<path> \| wc -c`. **MATCH.** |
+| Pruning total 21883 → 21144, Δ 739 | §5 | Rows sum to 21883 → 21144. **MATCH.** 3.38% ≈ the stated 3.4%. |
+| The earlier pointer attempt saved 519 | §5 | At commit `2138fff8` the four files total 21364; 21883 − 21364 = **519**. **MATCH.**  The pointer attempt's own file sizes (2748, 2233) also match. |
+| Per-line classification table | §1 | Every row's byte count and all three class columns recomputed from `agent_text_inventory.assertions()`. **7/7 rows MATCH exactly** (e.g. `CLAUDE.md` 0/435/3692; the security-audit skill 76/891/10196). |
+| Conditions table | §3 | The table's bytes/tokens recomputed twice: by the guard's own second implementation, and by the harness's own `run_condition.condition_instructions()`. **A-full 5853/1456, B-domain 1226/306, C-minimal 240/60 — MATCH.** |
+| The pre-correction catalogue sizes | §3 | The old prompts' actual lengths in `ablation.raw.json` at `bd9930d7`: A-full 5803/1444, B-domain 1176/294. **MATCH.** |
+| The text snapshot is byte-identical to `80d8eef6` | §3 | `cmp` of all four files against `git show 80d8eef6:<path>`. **IDENTICAL.** |
+| The scorecard | §4 | Every field of `runs/ablation.json` recomputed from `runs/ablation.raw.json`: 6 runs per arm, median 100.0, mean 100.0, judge medians 94.0, tokens 1456/306/60, the per-test column `2/2, 3/3` ×6. **MATCH on every cell.** |
+| The pre-registered rule | §3 | `ablation.PRUNING_RULE` and `PRUNING_MARGIN` are present in the scratch harness dated **08:43**, before the first worker file (**11:31**). **Pre-registration verified.** |
+| "Three skill bodies, eighteen runs, zero opens" | §4 | Across all 18 recorded runs, the union of `opened_files` is `{NORTHSTAR_TASK.json, README.md, archive.py, retry.py, tests/test_contract.py, tests/test_retry.py, .gitignore}` — **no skill file, and `opened_skills` is empty in all 18.** **MATCH** (see §3 for the withdrawal). |
+| The worker timing table | §4 | Reproduced from the worker logs in `/tmp/claude-1001/.../tasks/` via the audit's own `worker_order.py`. w1: 1504/1437/205/253/281/83; w2: 1389/1499/201/78/74; w3: 1563/1079/212/97/103/85. **MATCH.** |
+| `.gitignore` opened once in `C-minimal` | §4 | 3 of 18 runs open it, all `C-minimal`; medians 3.5/3.5/4.0. **MATCH.** |
+| Judge spread 90–97 | §7 | min 90, max 97 across the 18 runs. **MATCH.** |
+| Model wrote 0–21 of its own tests | §4 | `model_tests_written` min 0, max 21. **MATCH.** |
+| The pack has 24 tasks | §4, §7 | `benchmarks/code-tasks/v1/manifest.json` holds **24** tasks, all with a fixture; 22 unused. **MATCH.** |
+| The vocabulary's 19/9/16 | §2 | `agent_text_vocabulary.SUBSYSTEMS/BOUNDARIES/ATTACK_CLASSES`: **19/9/16.** **MATCH.** |
+| The two missing-module defects | §2 | `approval-binding → approval_chain.py`, `durable-gateway → components/northstar-durable-run/action_gateway.py`; the names the skill's prose gives (`approval_binding.py`, `action_gateway.py` in the runtime) **do not exist**. **MATCH.** |
+| The §2 historical claims | §2 | `4716264f` does add `remote_worker` to the interop component's `py-modules`; all four "product modules" the first scratch rule flagged exist. **MATCH.** |
+| The diff changes nothing under `components/` | §8 | `git diff --name-only 1be3b896..HEAD -- components/` → **0 files.** **MATCH.** |
+
+### 2.2 The strongest check: every score recomputes from its artefact
+
+The report claims "every score in the scorecard is recomputable from
+the artefact the run left behind".  That claim was **executed**, not
+read: the harness's own `--rescore` path was run against the recorded
+runs in a fresh worktree.
+
+```
+rescore py-bug-001-bounded-retry A-full r1: score=100.0 public=1/1 hidden=True
+... (18 runs) ...
+0 of 18 runs changed score
+```
+
+**0 of 18 changed.**  The regenerated `ablation.json` was then compared
+field by field against the shipped one: `conditions`, `verdicts`,
+`never_opened`, `listed_in_prompt`, `pruning_rule`, `pruning_margin`,
+`replicates` — **all MATCH**.  The scorecard is reproducible from the
+patches alone, with no model run.
+
+---
+
+## 3. The withdrawal, and whether it is real
+
+Window 1 committed `7c9c9239` and `d4f48109` during this verification:
+**the leak-audit finding is withdrawn**, because the installed skills
+were untracked and therefore absent from the agent's worktree.
+
+**The mechanism was confirmed against the runtime, not taken on trust.**
+`components/northstar-agent-runtime/code_task.py:1341` (in
+`IsolatedCodeWorkspace.prepare`) runs
+
+```python
+_run_git(repository, "worktree", "add", "--detach", str(worktree), start_commit)
+```
+
+A worktree materialises the **commit**, not the working directory.  A
+skill installed after the fixture's commit is untracked and does not
+exist in the worktree at all.  So "never opened" was true for a reason
+that had nothing to do with the model, and the withdrawal is correct.
+
+**The withdrawal is real and the evidence for it exists** — but the
+evidence is not in the repository.  The `source_status` /
+`repository-snapshot.json` evidence the report quotes is in the
+audit's scratch tree and in the workers' run bundles, **not** in
+`runs/ablation.raw.json`: the recorded runs carry no reachability
+notes.  Two consequences, both now pinned:
+
+* `runs/ablation.json` (the committed scorecard) has **no `unreachable`
+  or `reachable_in_prompt` key**, although the shipped `scorecard.py`
+  emits both.  It was generated before the reachability fix.  The
+  report's §4.1 says "the scorecard reports an unreachable file
+  separately from a file the model declined to read" — that is true of
+  the *code* and false of the *committed artifact*.  It will become
+  true of the artifact when the arms are re-run.
+* The report's own §4.1 asks for the finding to be withdrawn, and its
+  lead (§"Three results worth stating up front"), §4's body and §5
+  still assert the withdrawn finding as established.  **This is an
+  internal inconsistency in the report**, and it is the single most
+  important thing this verification found.  It is Window 1's to close
+  when the re-run lands; it is reported here, not fixed here, because
+  the fix depends on the re-run's outcome.
+
+---
+
+## 4. Discrepancies found and FIXED
+
+Four defects, all in the report's or the harness's own stated numbers.
+Each is fixed, and each fix has a **check that fails on the defect**.
+
+### 4.1 The report stated a percentage the tree does not produce — FIXED
+
+**File:** `docs/design/agent-text-audit.md:170` and `:865`
+**Expected:** the report's own classification table sums to 18851
+irreducible asserting bytes of 22022, i.e. **85.6%**; the complement of
+the checkable share (1676/22022 = 7.6%) is **92.4%**.
+**Actual:** the report said **"The other 91% is irreducible"** and
+**"the irreducible core section 1 measured at 91% of the tree"**.
+
+91% is neither 85.6% nor 92.4%.  It is the complement of the checkable
+share computed as if the structural bytes were irreducible, and it is
+the figure the report's own table does not support.
+
+**Fix:** the aggregate sentence now states 92% as *irreducible or
+structural*, and gives both numbers the table derives — 18851/22022
+(85.6%) asserting irreducible, and the remaining 1495 bytes as
+structural text that carries no claim.  The §5 cross-reference now
+says **85.6% of the tree's bytes**.
+
+**Check added:** `tests/agent_text_measurements.py`
+`classification_total_drift()` — the stated complement must be a number
+the table derives (the irreducible share or the complement of the
+checkable share), and the stated checkable byte count and percentage
+must match the table's sum.  **Verified to fail** on the planted 91%
+and on a planted wrong byte count, and to pass on the corrected report.
+
+### 4.2 The inventory table's group token totals were not the sum of its rows — FIXED
+
+**File:** `docs/design/agent-text-audit.md:78`
+**Expected:** each row's token count is that file's own bytes ÷ 4
+rounded up (`agent_text_inventory.BYTES_PER_TOKEN`, applied per file),
+so the group totals must be the **sum of the rows**: always-load
+1157 + 59 = **1216**, on-read 686 + 539 + 3091 + 90 + 72 = **4478**.
+**Actual:** the report stated **1215** and **4476** — the group *byte*
+sums divided by four and rounded up.
+
+The report's total (5694) was already the sum of the rows, so the two
+group totals and the total disagreed with each other by two tokens.
+This is exactly the defect the report's own §2 "The audit's own
+numbers, as a check" section describes — a hand-typed total that does
+not equal the sum of the rows above it — in a table that section did
+not cover.
+
+**Fix:** the totals are now 1216 and 4478, with a note stating the rule
+and showing the arithmetic that produced the old numbers.
+
+**Check added:** `tests/agent_text_measurements.py`
+`inventory_table_drift()` — every row's token count must match its own
+bytes, and the total and both group totals must equal the sums of the
+rows.  **Verified to fail** on the planted 1215/4476 and on a planted
+row token count.
+
+### 4.3 The report said "22.7 KB" for 22,761 bytes — FIXED
+
+**File:** `docs/design/agent-text-audit.md:10`
+**Actual:** 22761 bytes is **22.23 KiB** or **22.76 kB**; "22.7 KB" is
+the decimal reading rounded down, and it disagrees with the report's
+own "22.7 KB" reader.  **Fix:** "22.8 KB (22,761 bytes)".  This one is
+cosmetic, but it is the same class as the others: a hand-typed copy of
+something the tree computes.
+
+### 4.4 The report claimed a fix the code did not have — FIXED
+
+**File:** `research/agent-text-ablation-2026-12/run_condition.py`
+**Claim:** §3 of the report and the harness README both say the
+evaluator-directory bug was fixed by using **"the pack's own
+`run_code_task_pack.EVALUATOR_DIR` constant rather than a literal
+string"**.
+**Actual:** the shipped harness still carried the **literal**
+`".northstar_evaluator"` in two places — `run_condition.py:838`
+(`_hidden_suite`) and `run_condition.py:813` (the graded copy's
+command rewrite).  The report described a fix that the shipped code did
+not contain.
+
+The bug had been fixed in the audit's *scratch* copy (the one that
+produced the runs), and the shipped harness was written afterwards with
+the literal still in it.  So the report documented the fix but the
+repository did not have it — and the repository is what a reader
+re-runs.
+
+**Fix:** both sites now read the pack's constant.  `_hidden_suite`
+copies to `checkout / run_code_task_pack.EVALUATOR_DIR`, and the graded
+copy rewrites the path the *pack* names
+(`pack_suite_path = "%s/test_hidden.py" % run_code_task_pack.EVALUATOR_DIR`)
+rather than a literal of its own.
+
+**Verified behaviour-preserving:** the `--rescore` path was re-run over
+all 18 recorded runs after the change — **0 of 18 runs changed score**,
+and the regenerated scorecard still matches the committed one field for
+field.
+
+**Check added:** `tests/test_agent_text_ablation_reachability.py`
+`EvaluatorDirectoryTests` — the harness must not spell the pack's
+evaluator directory itself; the pack's constant and the suite commands'
+own paths must agree; and the graded rewrite must name the pack's path.
+**Verified to fail** when the literal is planted back.
+
+---
+
+## 5. Reported, NOT fixed — Window 1's to close
+
+### 5.1 The report contradicts itself about the withdrawn finding
+
+`docs/design/agent-text-audit.md` withdraws the leak-audit finding in
+§4.1 and in the harness README, and the **lead now marks the
+withdrawal inline** ("**That leak audit was measuring a broken
+instrument, and is withdrawn.**").  But **§4's "Which documents were
+never opened" and §5's "**Licensed — the catalogue rows**" still assert
+"three skill bodies, eighteen runs, zero opens" as an established
+finding**, and §5 still licenses the catalogue rows' deletion on it —
+while §4.1, in the same document, says the count "was the harness's"
+and that the deletion it licensed "has to be re-measured".
+
+So the document now says both things: the lead withdraws the finding,
+and §5 licenses a deletion on the strength of it.  A reader who stops
+at the lead reads a withdrawn finding; a reader who reads §5 reads it
+as load-bearing.
+
+**Why it was not fixed here:** the correct replacement text depends on
+the re-run's outcome (whether the fixed arms reproduce the zero, or
+change it), which is Window 1's run.  This verification reports it with
+evidence instead of guessing.
+
+### 5.2 The committed scorecard predates the reachability fix
+
+`research/agent-text-ablation-2026-12/runs/ablation.json` has no
+`unreachable` or `reachable_in_prompt` key, although the shipped
+`scorecard.py` emits both (§4.1 says "the scorecard reports an
+unreachable file separately").  The committed artifact is the
+pre-fix one.  It becomes correct when the arms are re-run.
+
+### 5.3 The three `r8` attribution failures are outside this slice's scope
+
+`test_r8_commit_attribution` (2) and `test_r8_tests_ran_ownership` (1)
+fail identically at the pre-agent-text base `1be3b896`, so they are not
+this slice's regression.  Their cause is structural: the tests read
+`~/b173-*.files` manifests for **113** slices, and ten of those slices'
+commits live on sibling branches (`batch-173-completion-proof`,
+`batch-173-northstar-expand-search-round2`,
+`batch-173-compaction-loss-bench`, …) that this branch does not
+contain.  A tree without those branches reports their manifest files as
+"never committed".  These tests are **absent from `main` entirely** (the
+`r8` test files do not exist there), so this is not a regression
+against the base either.
+
+Fixing them is a branch-topology question — merging the sibling slice
+branches, or teaching the test to resolve a slice's commits across
+branches — and it is **not** the agent-text slice's work.  Reported
+here.
+
+### 5.4 The bench differs between `main` and this branch
+
+`main` (`2db42e93`) benches at `denial 26/26, metrics 121/121`; this
+branch benches at `denial 24/26, metrics 118/121`.  The report's claim
+is against **its own base commit `1be3b896`**, and there the bench is
+**identical** to HEAD (`denial 24/26, metrics 118/121`, the same six
+named failures).  So the report's comparison is correct and the
+difference is inherited from the branch's base, not introduced by the
+agent-text work.  Noted because a reader comparing against `main`
+would see a difference the report does not mention.
+
+---
+
+## 6. Verification method
+
+* **Every suite was run twice** — once at HEAD and once in a detached
+  worktree at the base commit — so a failure could be attributed to the
+  change rather than to the environment.
+* **Every number in the report was recomputed from the tree or the
+  recorded runs**, not read from the report.  The scorecard was
+  recomputed from `ablation.raw.json` field by field; the classification
+  table was recomputed by re-running the classifier; the conditions
+  table was recomputed by running the harness's own builder.
+* **Every check added here was shown able to fail**: the defect was
+  planted in a throwaway worktree and the guard was shown to catch it,
+  then the tree was restored and the guard shown to pass.  A check that
+  has only ever passed is not a check.
+* **No live worktree was mutated.**  All probing was done in detached
+  worktrees under `/tmp` and the scratch tree; the shared tree was
+  never `git checkout`-ed, never stashed, and never had a mutant
+  applied to it.
+* **No new slice was implemented.**  The four fixes above are corrections
+  to stated numbers and to a claim about code that did not match the
+  code.
+
+## 7. Bottom line
+
+The agent-text work's **measurements are sound**.  The scorecard
+recomputes from its artefacts, the classification table recomputes from
+the classifier, the conditions table recomputes from the harness, the
+snapshot is byte-identical to the commit it names, the pre-registration
+predates the runs, and the runtime and bench failure sets are identical
+at the base commit and at HEAD.
+
+**Four discrepancies were found and fixed** (§4): three hand-typed
+numbers in the report that the tree does not produce, and one report
+claim that described a fix the shipped code did not contain.  Each fix
+now has a check that fails on the defect.
+
+**Two things are reported for Window 1, not fixed here** (§5): the
+report's §4 and §5 still assert the leak-audit finding that §4.1 and
+the lead withdraw, and the committed scorecard predates the
+reachability fix.  Both resolve when the fixed arms are re-run.

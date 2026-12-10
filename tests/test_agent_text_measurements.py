@@ -262,6 +262,92 @@ class MeasurementDriftTests(unittest.TestCase):
         self.assertIn("**Total**", section)
         self.assertNotIn("| File | Kind | Load | Bytes |", section)
 
+    # -- the aggregate classification percentages ---------------------------
+
+    def test_the_aggregate_percentages_are_clean_on_the_real_tree(self):
+        self.assertEqual(measurements.classification_total_drift(ROOT), [])
+
+    def test_a_complement_that_is_not_the_trees_number_is_reported(self):
+        """The stated complement must be a number the table derives.
+
+        The defect this pins is the one the report shipped: a stated
+        "91%" where the tree gives 85.6% (the irreducible asserting
+        share) or 92.4% (the complement of the checkable share).  91% is
+        close to 92.4% but it is NOT 92.4% rounded -- a reader who trusts
+        it is reading a number no computation in the tree produces.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "The other 92% is irreducible or structural",
+                "The other 91% is irreducible",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.classification_total_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("91", " ".join(problems))
+
+    def test_a_wrong_checkable_byte_count_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "1676 of 22022 bytes (7.6%)",
+                "1600 of 22022 bytes (7.6%)",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.classification_total_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("1600", " ".join(problems))
+
+    # -- the inventory table's token arithmetic -----------------------------
+
+    def test_the_inventory_totals_are_clean_on_the_real_tree(self):
+        self.assertEqual(measurements.inventory_table_drift(ROOT), [])
+
+    def test_a_token_total_that_is_not_the_sum_of_the_rows_is_reported(self):
+        """The group totals must be the sum of the rows above them.
+
+        Dividing the group's BYTE sum by four gives a different number
+        from summing each row's own rounded token count, and the
+        difference is invisible to a reader.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "Always-load: 4860 bytes (1216\ntokens).  On-read: 17901 bytes (4478 tokens).",
+                "Always-load: 4860 bytes (1215\ntokens).  On-read: 17901 bytes (4476 tokens).",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.inventory_table_drift(tree)
+        self.assertTrue(problems)
+        joined = " ".join(problems)
+        self.assertIn("1215", joined)
+        self.assertIn("4476", joined)
+
+    def test_a_row_whose_token_count_does_not_match_its_bytes_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| `CLAUDE.md` | root instructions | always | 4625 | 1157 |",
+                "| `CLAUDE.md` | root instructions | always | 4625 | 9999 |",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.inventory_table_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("9999", " ".join(problems))
+
 
 if __name__ == "__main__":
     unittest.main()

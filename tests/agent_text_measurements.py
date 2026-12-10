@@ -472,6 +472,192 @@ def condition_drift(root: Path = ROOT) -> list[str]:
     return problems
 
 
+def classification_total_drift(root: Path = ROOT) -> list[str]:
+    """The report's aggregate classification percentages do not add up.
+
+    Section 1 states the whole-tree share of checkable bytes and the
+    complement.  The complement is stated as a single percentage, and it
+    is the complement of TWO things at once: the asserting irreducible
+    bytes, and the structural bytes that carry no claim at all.  A
+    reader who takes the stated complement to be "the irreducible
+    share" is reading a number that the tree does not produce.
+
+    This is the same defect the pruning table had -- a hand-typed total
+    that does not equal the sum of the rows above it -- and it is the
+    kind that a reader cannot see and a check can.
+
+    The guard is: every whole-tree percentage the aggregate sentence
+    states must be one the table DERIVES.  There are exactly three
+    such numbers -- the checkable share, the irreducible asserting
+    share, and the complement of the checkable share -- so a fourth
+    number is a hand-typed one, and it is wrong until the tree says
+    otherwise.
+    """
+    section = _section(_report_text(root), "The classification is per LINE")
+    if not section:
+        return []
+    rows = classification_table(root)
+    if not rows:
+        return []
+    total_bytes = sum(size for size, _r, _c, _i in rows.values())
+    checkable = sum(r + c for _size, r, c, _i in rows.values())
+    irreducible = sum(i for _size, _r, _c, i in rows.values())
+    if not total_bytes:
+        return []
+
+    checkable_pct = 100.0 * checkable / total_bytes
+    irreducible_pct = 100.0 * irreducible / total_bytes
+    complement_pct = 100.0 - checkable_pct
+    derivable = (checkable_pct, irreducible_pct, complement_pct)
+
+    problems: list[str] = []
+
+    # The stated checkable share: "N of M bytes (P%)".
+    stated = re.search(
+        r"(\d+)\s+of\s+(\d+)\s+bytes\s+\((\d+(?:\.\d+)?)%\)", section
+    )
+    if stated:
+        stated_bytes = int(stated.group(1))
+        stated_total = int(stated.group(2))
+        stated_pct = float(stated.group(3))
+        if stated_bytes != checkable:
+            problems.append(
+                "the report says %d bytes are restated code or checkable prose; "
+                "the table sums to %d" % (stated_bytes, checkable)
+            )
+        if stated_total != total_bytes:
+            problems.append(
+                "the report says the tree's agent text is %d bytes; "
+                "the table sums to %d" % (stated_total, total_bytes)
+            )
+        if abs(stated_pct - checkable_pct) > 0.05:
+            problems.append(
+                "the report says %s%% of the tree is checkable; the table gives %.1f%%"
+                % (stated_pct, checkable_pct)
+            )
+
+    # The complement, and any other whole-tree percentage the aggregate
+    # sentence states.  Each must be a number the table derives.
+    aggregate = re.search(
+        r"Across the whole tree,.*?\((\d+(?:\.\d+)?)%\).*?"
+        r"(?:The other|and the other)\s*(\d+(?:\.\d+)?)%",
+        section,
+        re.DOTALL,
+    )
+    if aggregate:
+        complement_stated = float(aggregate.group(2))
+        # The report rounds to whole percents; the tree's figure may be
+        # a fraction.  A stated percentage is accepted when it is the
+        # tree's figure rounded -- but not when it is a DIFFERENT
+        # figure that happens to be close (91% against a tree that says
+        # 92.4% is a wrong number, not a rounding of it).
+        def _rounded(value: float) -> bool:
+            return abs(complement_stated - value) <= 0.5
+
+        if not any(_rounded(value) for value in derivable):
+            problems.append(
+                "the report says the other %s%% of the tree is not checkable; "
+                "the table gives %.1f%% (the irreducible asserting share) "
+                "or %.1f%% (the complement of the checkable share)"
+                % (complement_stated, irreducible_pct, complement_pct)
+            )
+        elif abs(complement_stated - irreducible_pct) <= 0.5 and abs(
+            complement_stated - complement_pct
+        ) > 0.5:
+            # Stating the irreducible share as the complement of the
+            # checkable share is only right when the tree has no
+            # structural bytes -- which it has.
+            problems.append(
+                "the report states the irreducible share (%.1f%%) as the "
+                "complement of the checkable share (%.1f%%); the tree also "
+                "holds %d structural bytes, so the complement is %.1f%%"
+                % (
+                    irreducible_pct,
+                    checkable_pct,
+                    total_bytes - checkable - irreducible,
+                    complement_pct,
+                )
+            )
+    return problems
+
+
+def inventory_table_drift(root: Path = ROOT) -> list[str]:
+    """Section 1's inventory table's token totals are not the sum of its rows.
+
+    Each row's token count is that file's own bytes divided by four and
+    rounded up.  The two group totals must therefore be the SUM of the
+    rows in each group.  Dividing the group's BYTE sum by four instead
+    gives a slightly different number, and a total that does not equal
+    the sum of the rows above it is invisible to a reader.
+    """
+    section = _section(_report_text(root), "The inventory")
+    if not section:
+        return []
+    problems: list[str] = []
+
+    row = re.compile(
+        r"^\|\s*`(?P<path>[^`]+)`\s*\|\s*[^|]*\|\s*(?P<load>always|on-read)\s*\|"
+        r"\s*(?P<bytes>\d+)\s*\|\s*(?P<tokens>\d+)\s*\|",
+        re.MULTILINE,
+    )
+    rows = list(row.finditer(section))
+    if not rows:
+        return problems
+
+    # The token total the report states, and the group totals it states.
+    totals = re.search(
+        r"\*\*Total:\s*(\d+)\s*bytes,\s*(\d+)\s*tokens\.\*\*\s*"
+        r"Always-load:\s*(\d+)\s*bytes\s*\((\d+)\s*tokens\)\.\s*"
+        r"On-read:\s*(\d+)\s*bytes\s*\((\d+)\s*tokens\)",
+        section,
+    )
+    if totals is None:
+        return problems
+
+    stated_total_bytes = int(totals.group(1))
+    stated_total_tokens = int(totals.group(2))
+    stated_always = (int(totals.group(3)), int(totals.group(4)))
+    stated_onread = (int(totals.group(5)), int(totals.group(6)))
+
+    total_bytes = 0
+    total_tokens = 0
+    groups: dict[str, tuple[int, int]] = {}
+    for match in rows:
+        size = int(match.group("bytes"))
+        tokens = int(match.group("tokens"))
+        if tokens != (size + 3) // 4:
+            problems.append(
+                "the inventory table says %s is %d tokens; %d bytes is %d"
+                % (match.group("path"), tokens, size, (size + 3) // 4)
+            )
+        total_bytes += size
+        total_tokens += tokens
+        group = match.group("load")
+        size_sum, token_sum = groups.get(group, (0, 0))
+        groups[group] = (size_sum + size, token_sum + tokens)
+
+    if total_bytes != stated_total_bytes:
+        problems.append(
+            "the inventory table says %d bytes in total; its rows sum to %d"
+            % (stated_total_bytes, total_bytes)
+        )
+    if total_tokens != stated_total_tokens:
+        problems.append(
+            "the inventory table says %d tokens in total; its rows sum to %d"
+            % (stated_total_tokens, total_tokens)
+        )
+    for group, stated in (("always", stated_always), ("on-read", stated_onread)):
+        if group not in groups:
+            continue
+        if groups[group] != stated:
+            problems.append(
+                "the inventory table says %s is %d bytes / %d tokens; "
+                "its rows sum to %d bytes / %d tokens"
+                % (group, stated[0], stated[1], groups[group][0], groups[group][1])
+            )
+    return problems
+
+
 def component_diff_drift(root: Path = ROOT) -> list[str]:
     """The report's claim that the diff touches no component code.
 
@@ -532,6 +718,8 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(pruning_drift(root))
     problems.extend(total_drift(root))
     problems.extend(classification_drift(root))
+    problems.extend(classification_total_drift(root))
+    problems.extend(inventory_table_drift(root))
     problems.extend(scorecard_drift(root))
     problems.extend(condition_drift(root))
     problems.extend(saturation_drift(root))
