@@ -1518,7 +1518,8 @@ def diff_scope_drift(root: Path = ROOT) -> list[str]:
     section = _require_section(root, "Test results", problems)
     if not section:
         return problems
-    if "the whole diff is" not in section:
+    claim = _scope_claim(section)
+    if claim is None:
         problems.append(
             "the report states no enumeration of what the diff touches, so "
             "the scope claim cannot be checked against the diff"
@@ -1573,12 +1574,42 @@ def diff_scope_drift(root: Path = ROOT) -> list[str]:
             )
             continue
         phrase = named[head]
-        if phrase not in section:
+        if phrase not in _flattened(claim):
             problems.append(
                 "the diff touches %s, but the report's scope claim does not "
                 "name %r" % (head, phrase)
             )
     return problems
+
+
+def _flattened(text: str) -> str:
+    """The text with its line breaks turned into single spaces.
+
+    The report wraps its prose, so "the report" can be "the\\nreport"
+    on the page.  A check that searched the raw text for a phrase would
+    miss it -- which is the defect this audit found in its own checks,
+    twice.
+    """
+    return re.sub(r"\s+", " ", text)
+
+
+def _scope_claim(section: str) -> str | None:
+    """The report's enumeration of what the diff touches.
+
+    The enumeration is the clause that follows "the whole diff is", up
+    to the sentence's end.  Only THAT clause is the claim: the section
+    also mentions the CI workflow elsewhere, and a mention elsewhere
+    would satisfy a check that searched the whole section while saying
+    nothing about the enumeration.
+    """
+    match = re.search(
+        r"the whole diff is(?P<claim>.{0,400}?)(?:\.\s|\n\n|\Z)",
+        section,
+        re.DOTALL,
+    )
+    if match is None:
+        return None
+    return match.group("claim")
 
 
 def harness_duplicate_definitions(root: Path = ROOT) -> list[str]:

@@ -309,14 +309,20 @@ class MeasurementDriftTests(unittest.TestCase):
         An enumeration that misses a file is a claim that is wrong about
         the repository it describes, and the omission is invisible in
         prose.
+
+        The plant removes the phrase wherever it is, INCLUDING across a
+        line break: the report wraps its prose, and a plant that only
+        matched the unwrapped spelling would prove nothing -- which is
+        the very defect this audit found in its own checks.
         """
         tree = self._copy_tree()
         report = tree / measurements.REPORT
         text = report.read_text(encoding="utf-8")
-        report.write_text(
-            text.replace("the CI workflow, ", ""),
-            encoding="utf-8",
+        planted = re.sub(r"the CI\s+workflow,\s*", "", text)
+        self.assertNotEqual(
+            planted, text, "the plant did not match the report's own wording"
         )
+        report.write_text(planted, encoding="utf-8")
         problems = measurements.diff_scope_drift(tree)
         self.assertTrue(problems, "an unnamed area of the diff was not reported")
         joined = " ".join(problems)

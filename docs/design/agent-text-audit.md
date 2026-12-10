@@ -1338,6 +1338,29 @@ succeed — so it is a measurement, not a property of the tree, and a
 check that pretended to derive it would be asserting something it
 cannot know.  The verification window re-measures it instead.
 
+**Three more, from the same sweep.**  The pruning table's `before`
+column was a claim about a commit that nobody checked — `after` was
+checked against the working tree and `before` was hand-typed.
+`pruning_before_drift` recomputes every before-size from the commit
+the report names.  The prose's byte breakdown — "the three bullets
+totalled about 130 bytes" — was wrong by two thirds; the bullets total
+216 and the pointer paragraph is 90, and `pruning_breakdown_drift`
+recomputes both from the diff.  And the report's enumeration of what
+the diff touches omitted the CI workflow and the `skills/` copy;
+`diff_scope_drift` derives the areas the diff touches and requires each
+to be named.
+
+Finally, the scorecard's **blind-judge and instruction-token columns**
+were read by no guard at all: the run count, median and mean were
+checked against the runs, and these two were verified by hand and then
+left to rot.  `scorecard_columns_drift` recomputes both from the runs
+— the judge medians from the scores the runs carry, the token costs
+from what the harness recorded, with a spread across an arm's runs
+itself a problem, because the arms differ only in their text.  The
+judge score is a measurement by another model, so the check does not
+re-run the judge; it checks that the report's copy matches the
+artefact the judge wrote.
+
 ---
 
 ## 9. Files
