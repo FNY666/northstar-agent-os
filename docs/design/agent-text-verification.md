@@ -1194,6 +1194,7 @@ Both were measured here, and both are non-vacuous:
 | `scorecard_columns_drift` | `A-full`'s blind-judge median 94.0 → 95.0 | yes — "the runs give 94.0" |
 | `scorecard_columns_drift` | `A-full`'s instruction tokens 1456 → 1457 | yes — "the runs record 1456" |
 | `diff_scope_drift` | the report stops naming "CI workflow" | yes — "the diff touches .github" |
+| `diff_scope_drift` | the enumeration stops naming the `docs/` area (the wrapped `the\nreport`) | yes — "the diff touches docs" |
 | `diff_scope_drift` | the report stops naming "ablation harness" | yes — "the diff touches research" |
 | `diff_scope_drift` | the report stops naming "the audit's own tests" | yes — "the diff touches tests" |
 | `pruning_before_drift` | `CLAUDE.md`'s before-size 4625 → 4626 | yes — "commit 80d8eef6 says 4625" |
