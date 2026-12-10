@@ -412,14 +412,21 @@ class HarnessSideEffectTests(unittest.TestCase):
 
 
 class RecordedRunsTests(unittest.TestCase):
-    """The recorded runs must not be read as evidence of reachability.
+    """The recorded runs must carry their reachability, if they claim to.
 
-    The eighteen recorded runs predate the fix, so their skills were
-    untracked and absent from the worktree.  Their ``installed_skills``
-    notes name the paths the harness INTENDED to install; they are not a
-    record of what the agent could open.  The scorecard's leak audit must
-    therefore not be read as a finding about the model until the arms are
-    re-run with the fix.
+    The eighteen recorded runs were re-run with the fix, so their skills
+    were committed into the fixture and their ``reachable_skills`` notes
+    name the paths the agent could actually open.  A run that records
+    reachability must record it truthfully: a skill it installed and
+    committed is a skill that was present, and a skill it installed but
+    did not commit is one that was advertised at a path that did not
+    exist.
+
+    Before the re-run these runs carried no reachability at all, and the
+    scorecard had to be read as a statement about the harness rather than
+    about the model.  The guard is the other way round now: the runs
+    must NOT go back to being reachability-free, because that would
+    restore exactly the confusion this slice closed.
     """
 
     def _recorded(self) -> list[dict]:
@@ -428,17 +435,65 @@ class RecordedRunsTests(unittest.TestCase):
             self.skipTest("the recorded runs are not in this checkout")
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def test_the_recorded_runs_predate_the_commit_fix(self):
-        """Guard: if the recorded runs ever carry committed_skills, this
-        test's premise is stale and the re-run has happened."""
+    def test_the_recorded_runs_carry_their_reachability(self):
+        """Every recorded run states which of its skills were reachable."""
+        runs = self._recorded()
+        self.assertTrue(runs, "the recorded runs are empty")
+        for run in runs:
+            notes = run.get("notes") or {}
+            self.assertIn(
+                "reachable_skills",
+                notes,
+                f"a recorded run does not say which skills were reachable: "
+                f"{run.get('condition')}/{run.get('task_id')}/"
+                f"r{run.get('replicate')}",
+            )
+
+    def test_a_recorded_run_is_not_reachable_without_being_committed(self):
+        """Reachability must not claim a skill that was never committed.
+
+        This is the defect that produced the withdrawn finding: the
+        skills were installed on disk but never committed, so they were
+        absent from the worktree.  A run whose notes say a skill was
+        reachable, but whose own notes say it was never committed, is
+        recording the truth about the model and a lie about the harness
+        at the same time.
+        """
         for run in self._recorded():
             notes = run.get("notes") or {}
-            if "committed_skills" in notes:
+            committed = set(notes.get("committed_skills") or ())
+            reachable = set(notes.get("reachable_skills") or ())
+            installed = set(notes.get("installed_skills") or ())
+            self.assertTrue(
+                reachable <= installed,
+                f"a run claims to have reached a skill it did not install: "
+                f"{run.get('condition')}/{run.get('task_id')}",
+            )
+            for path in reachable - committed:
+                # An always-load file is present by construction and is
+                # not committed into the fixture.
+                if path == "CLAUDE.md":
+                    continue
                 self.fail(
-                    "a recorded run carries committed_skills; the recorded "
-                    "runs have been re-run with the fix, so the audit's "
-                    "reachability discussion must be revisited"
+                    f"a run claims to have reached a skill it never "
+                    f"committed: {path}"
                 )
+
+    def test_the_recorded_runs_are_the_re_run(self):
+        """The re-run is what is recorded; the pre-fix runs are not.
+
+        The pre-fix runs carried no reachability notes and reported zero
+        opens.  If the recorded file is ever those again, the audit's
+        section 4 prose is quoting runs that no longer exist.
+        """
+        for run in self._recorded():
+            notes = run.get("notes") or {}
+            self.assertIn(
+                "committed_skills",
+                notes,
+                "the recorded runs predate the harness fix; they must be "
+                "re-run before the audit quotes them",
+            )
 
 
 class EvaluatorDirectoryTests(unittest.TestCase):
