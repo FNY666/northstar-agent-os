@@ -308,6 +308,64 @@ check could have said so.
 This is the brief's step 4 pointed at the audit itself: a recurring
 failure mode became a test, not another paragraph of prose.
 
+### 2.1 Two duplicate guards, and the blind spot between them
+
+The repository carries two guards against the same defect: a module that
+defines the same top-level name twice.  The defect is not cosmetic.
+Python's namespace holds one entry per name, so the second definition
+replaces the first — the first is dead code that can never be called,
+and which copy wins depends on where in the file it sits.  The
+repository's own `ba_*` family shipped fifty files with a byte-identical
+duplicate block, and each of them ran its self-test twice.
+
+The two guards covered DIFFERENT surfaces, and neither covered the whole:
+
+| Guard | Surface it read | Missed |
+|---|---|---|
+| `tests/test_duplicate_definitions.py` | five directories: `components/`, `tests/`, `tools/`, `scripts/`, `examples/` | `research/` (261 files), `benchmarks/` (37), `docs/` (1) — **299 of 3,626 tracked Python files** |
+| `harness_duplicate_definitions` (in `tests/agent_text_measurements.py`) | ONE directory: `research/agent-text-ablation-2026-12/` | everything else — **including the guard module that contains it** |
+
+Both gaps were invisible for the same reason: **the checks PASSED.**  The
+rule holds on the part each scan looked at, so the uncovered part was
+never in question.  The second gap was worse than merely partial: the
+guard that could not see a duplicate in the guard module was the guard
+whose own file carried one.  `_count_test_methods` was defined twice in
+`tests/agent_text_measurements.py`, at lines 1335 and 1354, with
+byte-identical bodies.  The repository-wide scan caught it — by luck of
+placement, since the guard module happens to live in `tests/`, which
+that scan walks.  Nothing about the design made that true.
+
+Both gaps are now closed, and the closure is measured rather than
+asserted:
+
+* The repository-wide scan now walks every tracked Python file.  Its
+  coverage is asserted against `git ls-files` in a test, so a directory
+  added later cannot fall out of it silently — which is exactly how
+  `research/` and `benchmarks/` fell out of it in the first place.
+* The CLI's duplicate check now reads the **instrument**: the ablation
+  harness and the audit's own `tests/` directory, which is where the
+  guard module lives.  It can therefore see itself.
+
+The re-measurement over the widened surface is a result worth stating:
+**3,626 tracked Python files, all of them parse, and ZERO of them
+define a top-level name twice.**  The previous "zero duplicates" was a
+statement about 3,327 files wearing the label of a statement about
+3,626.  The widened scan finds no new defect — so this slice closed a
+blind spot rather than fixing a bug, and says so.
+
+Three files rebind a top-level *assignment*: `MOD` twice in two runtime
+test files, and `x` five times in
+`research/nextgen-continuity-2026-09/a-line-evidence-window/A-P0-TCONTRACT-REVIEW-2/independent_probes.py`.
+That is ordinary Python — rebinding a variable is not shadowing a
+definition, and the first value is not dead code.  The rule the guards
+pin is about DEFINITIONS, and both say so.
+
+The two scans have deliberately different jobs, and the split is
+measured rather than guessed.  Parsing every Python file in the
+repository takes two to three minutes (133 s and 181 s on two runs), so
+the CLI check reads the instrument and the whole-tree coverage lives in
+the test suite, which runs it once.
+
 ### The test-file convention
 
 The logic lives in modules, not in test files, and the tests exercise
@@ -1244,16 +1302,17 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 448 tests) | 447 pass, 1 fail |
+| `tests/` (repository documentation, 458 tests) | 457 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
 | `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
-| `tests/test_agent_text_measurements.py` | OK — 74 tests |
+| `tests/test_agent_text_measurements.py` | OK — 79 tests |
 | `tests/test_agent_text_inventory.py` | OK — 22 tests |
 | `tests/test_agent_text_rules.py` | OK — 12 tests |
 | `tests/test_agent_text_vocabulary.py` | OK — 10 tests |
+| `tests/test_duplicate_definitions.py` | OK — 15 tests |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
 The runtime component suite is **not green**, and did not become red
@@ -1376,6 +1435,7 @@ artefact the judge wrote.
 | `tests/agent_text_measurements.py` | The audit's own stated numbers, checked against the tree. |
 | `tests/test_agent_text_measurements.py` | Its tests. |
 | `tests/test_agent_text_ablation_reachability.py` | The harness's skill-reachability instrument: that the catalogue's paths exist in the agent's workspace, and that the harness leaks nothing into the process that imports it. |
+| `tests/test_duplicate_definitions.py` | The repository-wide rule that no module defines the same top-level name twice, and the coverage assertion that keeps it over the whole tracked Python surface. |
 | `research/agent-text-ablation-2026-12/` | The ablation harness and the pre-pruning text snapshot. |
 | `research/agent-text-ablation-2026-12/runs/ablation.raw.json` | The eighteen recorded runs, with each run's patch. |
 | `research/agent-text-ablation-2026-12/runs/ablation.json` | The scorecard the runs produce. |

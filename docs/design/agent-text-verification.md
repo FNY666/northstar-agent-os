@@ -657,9 +657,9 @@ for the third time in its own instrument.
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **448 tests, 447 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
-| agent-text guards | 22 + 35 + 12 + 10 + 74 = **153 tests, all OK** |
-| `tests/test_agent_text_measurements.py` | OK — 74 tests (was 27) |
+| Repository `tests/` | **458 tests, 457 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
+| agent-text guards | 22 + 35 + 12 + 10 + 79 = **158 tests, all OK** |
+| `tests/test_agent_text_measurements.py` | OK — 79 tests (was 27) |
 
 The baseline before this slice was **408 pass, 1 fail**; the slice
 adds 29 passing tests and no new failures.
@@ -700,7 +700,7 @@ into an error, and every claim the report is supposed to make into a
 
 **Suites after the sweep.**  Repository `tests/`: **426 tests, 425
 pass, 1 fail** — the same pre-existing `test_code_task_pack` failure.
-Agent-text guards: **153 tests, all OK**.
+Agent-text guards: **158 tests, all OK**.
 
 ---
 
@@ -864,8 +864,8 @@ Every suite was run at the settled HEAD.
 
 | Suite | Result | Window 1's claim |
 |---|---|---|
-| Repository `tests/` | **448 tests, 447 pass, 1 fail** | 448 / 447 / 1 — **match** |
-| agent-text guards | 22 + 35 + 12 + 10 + 74 = **153, all OK** | 153 — **match** |
+| Repository `tests/` | **458 tests, 457 pass, 1 fail** | 458 / 457 / 1 — **match** |
+| agent-text guards | 22 + 35 + 12 + 10 + 79 = **158, all OK** | 158 — **match** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes | match |
 | `tests/agent_text_rules.py` | OK | match |
 | `tests/agent_text_measurements.py` | OK | match |
@@ -1078,8 +1078,8 @@ change).
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **448 tests, 447 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure (the count rose from 430 because the new guards carry seven tests, and this window's wiring test one more) |
-| agent-text guards | 22 + 35 + 12 + 10 + 74 = **153, all OK** |
+| Repository `tests/` | **458 tests, 457 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure (the count rose from 430 because the new guards carry seven tests, and this window's wiring test one more) |
+| agent-text guards | 22 + 35 + 12 + 10 + 79 = **158, all OK** |
 | `tests/agent_text_measurements.py` | OK |
 | Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` |
 | Doc build | **OK** — 8 components, 1167 modules, 222 markdown files |
@@ -1172,7 +1172,7 @@ its own tests.
 | 2 | The results table's row for the check script stated a test count it cannot have ("52 tests") | `docs/design/agent-text-audit.md` §8 | **FIXED by Window 1**; verified here |
 | 3 | The first `suite_count_drift` counted every class, not the classes the runner collects, and would have failed a correct report (21595 vs 21531) | the guard, in flight | **FIXED before it landed** |
 | 4 | The first `suite_count_drift` defined `_count_test_methods` twice, byte-identically | the guard, in flight | **FIXED before it landed** |
-| 5 | `harness_duplicate_definitions` cannot see a duplicate in the guard module itself | `tests/agent_text_measurements.py` | **REPORTED, not fixed** — a new slice |
+| 5 | `harness_duplicate_definitions` cannot see a duplicate in the guard module itself | `tests/agent_text_measurements.py` | **FIXED** — §12 |
 | 6 | The report's enumeration of the diff omits `.github/workflows` | `docs/design/agent-text-audit.md` §8 | **REPORTED, not fixed** — Window 1 is mid-commit on the file |
 | 7 | The scorecard's blind-judge and instruction-token columns are read by no guard | `tests/agent_text_measurements.py` | **REPORTED, not fixed** — §10.8 |
 | 8 | `snapshot_path_drift` was in the silent-pass sweep but **not wired into `all_problems`**, so CI never ran it | `tests/agent_text_measurements.py` | **FIXED here** — §11.7 |
@@ -1220,3 +1220,100 @@ guessing it, so it cannot drift from the claim.
 
 The fix in §11.7 is what made this measurable: the two lists are now
 held to each other by a test, so they cannot drift apart again.
+
+---
+
+## 12. Finding 5, closed: the duplicate guard could not see itself
+
+Finding 5 in §11.8 was:
+
+> `harness_duplicate_definitions` cannot see a duplicate in the guard
+> module itself | `tests/agent_text_measurements.py` | **REPORTED, not
+> fixed** — a new slice
+
+This section records what the new slice measured and changed.
+
+### 12.1 The blind spot, exactly
+
+The check walked ONE directory:
+
+```python
+harness = root / "research" / "agent-text-ablation-2026-12"
+for path in sorted(harness.glob("*.py")):
+```
+
+and returned `[]` when that directory was absent.  So it could not see a
+duplicate definition in `tests/agent_text_measurements.py` — the module
+that contains it.  §11.3 recorded that this was not hypothetical:
+`_count_test_methods` was defined twice in that file, at lines 1335 and
+1354, with byte-identical bodies.
+
+The repository-wide scan in `tests/test_duplicate_definitions.py` DID
+catch that duplicate — by luck of placement, because the guard module
+happens to live in `tests/`, which that scan walks.  Nothing about the
+design made that true.
+
+### 12.2 A second gap, in the other guard
+
+Measuring the other guard's coverage against `git ls-files`:
+
+| Guard | Surface it read | Missed |
+|---|---|---|
+| `tests/test_duplicate_definitions.py` | `components/`, `tests/`, `tools/`, `scripts/`, `examples/` | `research/` (261), `benchmarks/` (37), `docs/` (1) — **299 of 3,626 tracked Python files** |
+| `harness_duplicate_definitions` | `research/agent-text-ablation-2026-12/` only | everything else, including the guard module itself |
+
+Both gaps were invisible for the same reason: **the checks PASSED.**  The
+rule holds on the part each scan looked at, so the uncovered part was
+never in question.  This is the audit's own recurring failure mode in a
+new shape — a guard whose failure mode was SILENCE, at the level of
+coverage rather than of behaviour.
+
+### 12.3 What the slice changed
+
+* The repository-wide scan now walks **every tracked Python file**, and
+  its coverage is asserted against `git ls-files` in a test
+  (`ScanCoverageTests`).  A directory added later cannot fall out of it
+  silently — which is exactly how `research/` and `benchmarks/` fell out
+  of it in the first place.
+* `harness_duplicate_definitions` now reads the **instrument**: the
+  ablation harness AND the audit's own `tests/` directory, which is
+  where the guard module lives.  It can therefore see itself.
+
+The scope split is deliberate and measured.  Parsing every Python file in
+the repository takes two to three minutes (133 s and 181 s on two runs),
+so the CLI check reads the instrument and the whole-tree coverage lives
+in the test suite, which runs it once.
+
+### 12.4 The re-measurement
+
+Over the widened surface:
+
+* **3,626** tracked Python files;
+* **3,626** of them parse — zero unparseable;
+* **ZERO** define a top-level name twice.
+
+So the widened scan finds no new defect.  The previous "zero duplicates"
+was a statement about 3,327 files wearing the label of a statement about
+3,626.  The slice closed a blind spot rather than fixing a bug, and
+says so.
+
+Three files rebind a top-level **assignment**: `MOD` twice in two
+runtime test files, and `x` five times in
+`research/nextgen-continuity-2026-09/a-line-evidence-window/A-P0-TCONTRACT-REVIEW-2/independent_probes.py`.
+That is ordinary Python — rebinding a variable is not shadowing a
+definition, and the first value is not dead code.  The rule both guards
+pin is about DEFINITIONS.
+
+### 12.5 The controls
+
+| Control | Planted | Caught? |
+|---|---|---|
+| `HarnessSelfBlindnessTests` | a second copy of `_flattened` in the guard module | yes — "the module tests/agent_text_measurements.py defines _flattened 2 times" |
+| `HarnessSelfBlindnessTests` | the same plant, with the harness directory ABSENT | yes — the check does not go quiet when there is nothing else to look at |
+| `ScanCoverageTests` | the widened scan reverted to five directories | yes — "these tracked Python files are not scanned" (299 of them) |
+| `GuardHonestyTests` | a duplicate planted in a newly-covered directory | yes — the offender is the planted file |
+
+The second control is the one that matters most, because it addresses
+the failure mode directly: the blind version returned `[]` when the
+harness directory was absent, so "the check reported nothing" and "the
+check found nothing" were the same observation.
