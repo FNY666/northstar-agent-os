@@ -1,12 +1,12 @@
 # Northstar Agent OS
 
-**A small agent runtime with permission gates, budgets, and an audit trail.**
+**A work-in-progress operating-system substrate and governed agent runtime.**
 
 > 中文名：北辰智能体系统
 
 [English](README.md) · [简体中文](docs/README.zh-CN.md) · [繁體中文](docs/README.zh-TW.md) · [日本語](docs/README.ja.md) · [Español](docs/README.es.md) · [한국어](docs/README.ko.md) · [Français](docs/README.fr.md) · [Deutsch](docs/README.de.md) · [Português (Brasil)](docs/README.pt-BR.md) · [Italiano](docs/README.it.md) · [Türkçe](docs/README.tr.md) · [Tiếng Việt](docs/README.vi.md)
 
-**In one sentence:** Northstar is a work-in-progress, governed programming-agent runtime: `northstar code` solves a repository task in an isolated Git worktree and delivers a patch, host-owned verification receipts, and an audit trail. The lower-level `agent` and `run` paths remain available for general governed tasks.
+**In one sentence:** Northstar is building an OS substrate for governed agents: the freestanding kernel is separate from the Python runtime, host adapters, and sidecars, while `northstar code` remains the current product path for repository work.
 > English is the canonical project entry. Translations mirror its scope and security claims; update them when this file changes.
 
 ## What it is
@@ -27,7 +27,8 @@ Absorb / refuse rules: [docs/next-gen-agent-blueprint.zh-CN.md](docs/next-gen-ag
 | Layer | What | Role |
 | --- | --- | --- |
 | **Product entry** | `northstar` / `bin/northstar` | Agent OS CLI (`code`, `agent`, `resume`, plus kernel commands) |
-| **Kernel** | `components/northstar-agent-runtime/` | Governed loop: events, lifecycle hooks, three-layer permission gate, turn/tool/USD ceilings, subagents, append-only sessions, safe-boundary compaction, span tracing, MCP, skills, plugins |
+| **OS substrate** | `kernel/` | x86_64 freestanding Multiboot2 kernel entry, linker layout, private boot stack, VGA/COM1 early output, explicit halt path, and offline ELF/header checks |
+| **Agent runtime** | `components/northstar-agent-runtime/` | Python governed loop: events, lifecycle hooks, three-layer permission gate, turn/tool/USD ceilings, subagents, append-only sessions, safe-boundary compaction, span tracing, MCP, skills, plugins |
 | **Execution adapter** | `components/northstar-codex-sidecar/` | Local Unix-socket worker: validates requests, runs Codex read-only, bounds I/O, redacts errors, cleans up timed-out process groups |
 | **Contract** | `components/northstar-run-contract/` | Versioned Run Request/Receipt, expiring HMAC Run Binding, strict adapter boundary |
 | **Host candidate** | `components/northstar-host/` | Explicit host policy grants and opaque private workspaces (local; not production identity) |
@@ -74,6 +75,17 @@ python3 -m cli plugin verify --workspace .
 
 `make test` runs every component’s suite, the runtime’s TypeScript face (`sdk-ts/`, 57 tests on node ≥ 22.6 — skipped, never failed, where node is older) and the repository documentation tests (offline).
 
+### Freestanding kernel baseline
+
+The first real OS slice is built without libc or a hosted runtime. It targets an x86_64 Multiboot2 handoff and uses the explicit `x86_64-linux-gnu-*` toolchain prefix, so the artifact does not depend on the host machine's architecture. GRUB and QEMU are not part of the build environment yet.
+
+```sh
+make kernel-check
+readelf -h -S kernel/build/northstar-kernel.elf
+```
+
+`make kernel-check` verifies the ELF class and machine, the linked entry point, required symbols and sections, and the Multiboot2 header location, alignment, checksum, architecture field, and end tag. The artifact has not had a GRUB/QEMU boot smoke test in this repository. The kernel currently does not implement paging, interrupts, a scheduler, drivers, a filesystem, user mode, or a syscall ABI.
+
 Extensions arrive as `northstar.plugin.v1` bundles under `.northstar/plugins/` with digests pinned in `plugins.lock`. A bundle may tighten a ceiling, never widen one. There is no marketplace and no remote fetch.
 
 ### Sidecar installation
@@ -116,7 +128,7 @@ Operators and developers building **local or self-hosted AI coworkers** who need
 
 ## What it is not
 
-- It is **not yet** a complete multi-agent operating system (hosted cloud and auto-launched vendor CLI fleets remain out of scope — see the next-gen doc). OS-sandboxed `Shell` is **default-deny**; read-only tool batches can run with `--parallel-tools N`; signed handoff grants mint via `interop_bridge`; workspace memory + skill-script discovery ship under P4; `northstar bench` is the public governance scorecard.
+- It is **not yet** a complete operating system. The freestanding kernel baseline is present, but paging, interrupts, scheduling, drivers, storage, user mode, syscalls, and a real boot smoke target remain to be implemented. Hosted cloud and auto-launched vendor CLI fleets remain out of scope — see the next-gen doc. OS-sandboxed `Shell` is **default-deny**; read-only tool batches can run with `--parallel-tools N`; signed handoff grants mint via `interop_bridge`; workspace memory + skill-script discovery ship under P4; `northstar bench` is the public governance scorecard.
 - It is not a hosted service or a promise of production readiness.
 - It is not a general host shell execution API (no unconstrained shell on the host).
 - It does not by itself replace enterprise identity, isolation, or cancellation fabrics.
@@ -134,7 +146,7 @@ Do not expose the Unix socket through a TCP proxy. Never commit API keys, OAuth 
 
 ## Project status
 
-Northstar is a work in progress, built piece by piece. The product entry, governed kernel, default-deny sandboxed `Shell`, checkpoint-fork `resume`, parallel-safe tool batches, and signed handoff bridge are real; hosted cloud and turnkey vendor-CLI fleets remain out of scope. Do not treat this repository as a finished autonomous-agent platform.
+Northstar is a work in progress, built piece by piece. The freestanding kernel baseline, product entry, governed Python runtime, default-deny sandboxed `Shell`, checkpoint-fork `resume`, parallel-safe tool batches, and signed handoff bridge are real. Hosted cloud and turnkey vendor-CLI fleets remain out of scope. Do not treat this repository as a finished operating system or autonomous-agent platform.
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).

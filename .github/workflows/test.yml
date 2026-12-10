@@ -8,6 +8,19 @@ permissions:
   contents: read
 
 jobs:
+  kernel:
+    name: Freestanding kernel (Multiboot2 ELF)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and validate kernel
+        run: make kernel-check
+      - name: Show kernel sections and symbols
+        run: |
+          readelf -h -S kernel/build/northstar-kernel.elf
+          readelf -s kernel/build/northstar-kernel.elf | grep -E '(_start|kernel_main)'
+
   egress-sidecar:
     name: Egress sidecar (Linux security contracts)
     runs-on: ubuntu-latest

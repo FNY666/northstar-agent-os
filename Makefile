@@ -1,15 +1,20 @@
-.PHONY: help demo test ts-test install bench install-smoke
+.PHONY: help demo test kernel kernel-check ts-test install bench install-smoke
 
 help:
 	@echo "northstar-agent-os targets:"
 	@echo "  make demo    offline product-path demo: bin/northstar agent (no API key)"
 	@echo "  make test    run every component's test suite + repository doc tests"
+	@echo "  make kernel  build the freestanding Multiboot2 kernel ELF and binary"
+	@echo "  make kernel-check  build and statically validate the kernel artifact"
 	@echo "  make ts-test run the runtime's TypeScript face suite (needs node >= 22.6;"
 	@echo "               without it the suite is skipped, not failed - the python drift"
 	@echo "               gate in tests/test_typescript_sdk.py covers the same contract)"
 	@echo "  make install install every component into a virtualenv (python3 -m venv .venv)"
 	@echo "  make bench   public governance benchmark (denial / injection / budget / redteam)"
 	@echo "  make install-smoke  clean-venv wheel install + northstar --version + bench"
+	@echo ""
+	@echo "OS substrate:"
+	@echo "  make kernel-check  freestanding x86_64 kernel + Multiboot2/ELF checks"
 	@echo ""
 	@echo "product entry (checkout, no pip):"
 	@echo "  bin/northstar --version"
@@ -32,13 +37,24 @@ help:
 demo:
 	sh examples/demo/run_offline.sh
 
+kernel:
+	$(MAKE) --no-print-directory -C kernel kernel
+
+kernel-check:
+	$(MAKE) --no-print-directory -C kernel kernel-check
+
 test:
 	@set -e; \
+	$(MAKE) --no-print-directory kernel-check; \
 	for c in northstar-codex-sidecar northstar-egress-sidecar northstar-run-contract northstar-run-evidence \
 	         northstar-host \
 	         northstar-durable-run northstar-agent-interop northstar-agent-runtime; do \
 		echo "== $$c =="; \
-		(cd components/$$c && python3 -m unittest discover -s tests -p 'test_*.py'); \
+		if [ "$$c" = "northstar-agent-interop" ]; then \
+			(cd components/$$c && PYTHONPATH=../northstar-host:../northstar-run-contract python3 -m unittest discover -s tests -p 'test_*.py'); \
+		else \
+			(cd components/$$c && python3 -m unittest discover -s tests -p 'test_*.py'); \
+		fi; \
 	done; \
 	$(MAKE) --no-print-directory ts-test; \
 	echo "== repository documentation =="; \
