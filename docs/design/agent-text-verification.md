@@ -1078,7 +1078,7 @@ change).
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **430 tests, 429 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure |
+| Repository `tests/` | **437 tests, 436 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure (the count rose from 430 because the two new guards carry seven tests) |
 | agent-text guards | 22 + 35 + 12 + 10 + 63 = **142, all OK** |
 | `tests/agent_text_measurements.py` | OK |
 | Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` |
