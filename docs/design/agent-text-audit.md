@@ -994,9 +994,10 @@ with pointers to the checks.
 This is the most useful thing the audit learned, and it is the opposite of
 what the brief expected.  The reason is that a pointer is not free:
 
-* `CLAUDE.md` lost three bullets totalling about 130 bytes, and gained a
-  line naming the check that settles them.  The two costs are the same
-  size.  The prose is *replaced*, not *removed*.
+* `CLAUDE.md` lost three bullets — no version change, no tag or Release,
+  never delete branches — totalling 216 bytes, and gained a paragraph
+  naming the check that settles them, 90 bytes.  The prose is
+  *replaced*, not *removed*.
 * `northstar-batch` and `northstar-verify` each lost their duplicated iron
   rules.  A first attempt *replaced* them with a pointer to the check,
   and both files came out **longer** (2748 and 2233 bytes).  Deleting the
@@ -1249,7 +1250,7 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
 | `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
-| `tests/test_agent_text_measurements.py` | OK — 63 tests |
+| `tests/test_agent_text_measurements.py` | OK — 70 tests |
 | `tests/test_agent_text_inventory.py` | OK — 22 tests |
 | `tests/test_agent_text_rules.py` | OK — 12 tests |
 | `tests/test_agent_text_vocabulary.py` | OK — 10 tests |
@@ -1259,10 +1260,11 @@ The runtime component suite is **not green**, and did not become red
 here.  It reports 14 failures and 12 errors at the base commit `1be3b896`
 in a detached worktree and the identical 26 items at this branch's HEAD,
 over the same 21531 tests.  This branch changes nothing under
-`components/` — the whole diff is `CLAUDE.md`, three skill files, the
+`components/` — the whole diff is `CLAUDE.md`, the two skill trees
+(the `.claude` skills and the `skills/` copy), the CI workflow, the
 report, the audit's own tests, and the ablation harness under
-`research/` — so the runtime suite is a control, not a target, and its
-failure set is compared rather than counted.  A suite's failure count
+`research/` — so the runtime suite is a control, not a target, and
+its failure set is compared rather than counted.  A suite's failure count
 that is identical at the base commit and at HEAD is not a result about
 the change; it is the baseline.
 

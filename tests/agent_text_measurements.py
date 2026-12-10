@@ -93,6 +93,7 @@ SECTIONS_A_CHECK_READS = (
     "The conditions",
     "The inventory",
     "Test results",
+    "The finding the measurement produced",
 )
 
 
@@ -163,6 +164,226 @@ def pruning_drift(root: Path = ROOT) -> list[str]:
                 f"pruning table says {path} is {after} bytes; the tree says {actual}"
             )
     return problems
+
+
+def _git_file_size(commit: str, path: str) -> int | None:
+    """A file's size at a commit, or ``None`` if it cannot be read."""
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "show", "%s:%s" % (commit, path)],
+        capture_output=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        return None
+    return len(result.stdout)
+
+
+def pruning_before_drift(root: Path = ROOT) -> list[str]:
+    """The pruning table's ``before`` column must match the tree's history.
+
+    The ``after`` column is checked against the working tree; the
+    ``before`` column is a claim about a COMMIT, and it was checked by
+    nobody.  The report names the commit the snapshot came from
+    (``80d8eef6``), so the check reads the commit out of the report
+    rather than guessing it -- a check that guessed would be checking a
+    different thing than the report claims.
+
+    A ``before`` size that does not match the commit is a number the
+    reader cannot check and the tree cannot confirm.
+    """
+    problems: list[str] = []
+    section = _require_section(root, "What was pruned", problems)
+    if not section:
+        return problems
+    rows = pruning_table(root)
+    if not rows:
+        return problems
+
+    commit = _snapshot_commit(root)
+    if commit is None:
+        problems.append(
+            "the report names no commit for the pre-pruning snapshot, so the "
+            "pruning table's before-sizes cannot be checked against history"
+        )
+        return problems
+
+    for path, (before, _after) in sorted(rows.items()):
+        actual = _git_file_size(commit, path)
+        if actual is None:
+            problems.append(
+                "the pruning table names %s, which is not in commit %s"
+                % (path, commit)
+            )
+            continue
+        if actual != before:
+            problems.append(
+                "the pruning table says %s was %d bytes before the pruning; "
+                "commit %s says %d" % (path, before, commit, actual)
+            )
+    return problems
+
+
+def _snapshot_commit(root: Path = ROOT) -> str | None:
+    """The commit the report says the pre-pruning snapshot came from."""
+    text = _report_text(root)
+    match = re.search(
+        r"byte-identical to commit `(?P<sha>[0-9a-f]{7,40})`", text
+    )
+    if match is None:
+        return None
+    sha = match.group("sha")
+    exists = subprocess.run(
+        ["git", "-C", str(ROOT), "cat-file", "-e", "%s^{commit}" % sha],
+        capture_output=True,
+        timeout=120,
+    )
+    return sha if exists.returncode == 0 else None
+
+
+def pruning_breakdown_drift(root: Path = ROOT) -> list[str]:
+    """The prose's account of WHAT was pruned must match the diff.
+
+    The report explains why the saving was small: the root instructions
+    lost three bullets and gained a pointer, and the two cost nearly the
+    same.  Those byte counts are claims about a diff, so they are
+    recomputed here from the two commits the diff runs between.
+
+    The claim had already drifted: the report said the three bullets
+    "totalled about 130 bytes" when they total 216, and the pointer it
+    gained is 108.  A number that is "about" something is a number
+    nobody can check, and this one was wrong by two thirds.
+    """
+    problems: list[str] = []
+    section = _require_section(root, "The finding the measurement produced", problems)
+    if not section:
+        return problems
+
+    match = re.search(
+        r"three bullets[^.]*?totalling\s+(?P<bytes>\d+)\s+bytes[^.]*?"
+        r"(?P<gained>\d+)\s+bytes",
+        section,
+    )
+    if match is None:
+        problems.append(
+            "the report states no byte breakdown of what the pruning removed, "
+            "so the claim cannot be checked against the diff"
+        )
+        return problems
+
+    commit = _snapshot_commit(root)
+    if commit is None:
+        problems.append(
+            "the report names no commit for the pre-pruning snapshot, so the "
+            "byte breakdown cannot be checked against the diff"
+        )
+        return problems
+
+    path = "CLAUDE.md"
+    before = _git_file_size(commit, path)
+    after = _git_file_size("HEAD", path)
+    if before is None or after is None:
+        problems.append(
+            "the byte breakdown cannot be checked: %s is not readable at %s "
+            "or at HEAD" % (path, commit)
+        )
+        return problems
+
+    lost = _pruned_bullet_bytes(commit, path)
+    gained = _gained_pointer_bytes("HEAD", path)
+    if lost is None or gained is None:
+        problems.append(
+            "the byte breakdown cannot be checked: the removed bullets or "
+            "the pointer were not found in the diff"
+        )
+        return problems
+
+    stated_lost = int(match.group("bytes"))
+    stated_gained = int(match.group("gained"))
+    if stated_lost != lost:
+        problems.append(
+            "the report says the three bullets totalled %d bytes; the diff "
+            "says %d" % (stated_lost, lost)
+        )
+    if stated_gained != gained:
+        problems.append(
+            "the report says the pointer cost %d bytes; the diff says %d"
+            % (stated_gained, gained)
+        )
+    return problems
+
+
+def _pruned_bullet_bytes(commit: str, path: str) -> int | None:
+    """How many bytes the three deleted rule bullets took.
+
+    The bullets are found by their content, not by line number: the
+    check has to survive the file being edited.  Each bullet is a
+    markdown list item, so it runs from its ``- `` marker until the next
+    line that is not a continuation.
+    """
+    old = _git_file_lines(commit, path)
+    if old is None:
+        return None
+    markers = (
+        "- **No version changes**",
+        "- **No tags, no Releases, no publishing.**",
+        "- **Never delete branches**",
+    )
+    total = 0
+    found = 0
+    for index, line in enumerate(old):
+        for marker in markers:
+            if not line.startswith(marker):
+                continue
+            found += 1
+            block = [line]
+            for follower in old[index + 1:]:
+                if not follower.startswith("  "):
+                    break
+                block.append(follower)
+            total += sum(len(item.encode("utf-8")) for item in block)
+    return total if found == len(markers) else None
+
+
+def _gained_pointer_bytes(commit: str, path: str) -> int | None:
+    """How many bytes the paragraph naming the check took.
+
+    The pointer is the paragraph that says the rules are checks now.  It
+    is found by its content and runs until a BLANK line, which is
+    markdown's own paragraph boundary -- counting by indentation would
+    stop at the second line of a wrapped paragraph and measure half of
+    it.
+
+    The lead-in that replaced the old heading's wording ("never break
+    these") is NOT counted here: it replaced the HEADING, not the
+    bullets, and folding the two together would make the comparison
+    claim a replacement that did not happen.
+    """
+    new = _git_file_lines(commit, path)
+    if new is None:
+        return None
+    for index, line in enumerate(new):
+        if "are checks, not prose" not in line:
+            continue
+        block = [line]
+        for follower in new[index + 1:]:
+            if follower.strip() == "":
+                break
+            block.append(follower)
+        return sum(len(item.encode("utf-8")) for item in block)
+    return None
+
+
+def _git_file_lines(commit: str, path: str) -> list[str] | None:
+    """A file's lines at a commit, or ``None`` if it cannot be read."""
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "show", "%s:%s" % (commit, path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.splitlines(keepends=True)
 
 
 def _total_claims(root: Path = ROOT) -> list[tuple[int, int]]:
@@ -1115,13 +1336,20 @@ def inventory_table_drift(root: Path = ROOT) -> list[str]:
 
 
 def component_diff_drift(root: Path = ROOT) -> list[str]:
-    """The report's claim that the diff touches no component code.
+    """The report's claim about the diff's SCOPE must match the diff.
 
     The runtime suite's 26 failures are described in the report as a
     CONTROL -- the same failures at the base commit and at HEAD -- and
     that is only true if the branch changes nothing under `components/`.
     The claim is therefore checkable: the diff against the base commit
     must not touch the component tree.
+
+    The report also enumerates what the diff DOES touch -- "`CLAUDE.md`,
+    three skill files, the report, the audit's own tests, and the
+    ablation harness".  That enumeration had drifted: the CI workflow
+    is in the diff and was not named.  An enumeration that misses a file
+    is a claim that is wrong about the repository it describes, so every
+    top-level area the diff touches must be named in the report.
 
     The git commands run against the real repository and the report is
     read from ``root``, so the check can be exercised on a copy of the
@@ -1146,6 +1374,88 @@ def component_diff_drift(root: Path = ROOT) -> list[str]:
             "but these changed: " + ", ".join(changed[:5])
         ]
     return []
+
+
+def diff_scope_drift(root: Path = ROOT) -> list[str]:
+    """Every area the diff touches must be NAMED in the report's scope claim.
+
+    The report says what the diff is: "`CLAUDE.md`, three skill files,
+    the CI workflow, the report, the audit's own tests, and the ablation
+    harness".  Each of those is a top-level AREA of the tree, and the
+    check derives the areas the diff actually touches and requires each
+    one to be named.
+
+    Naming the areas rather than the files is deliberate: the diff
+    touches thirty-odd files under `research/`, and a report that
+    listed every path would be a second copy of the diff.  But an area
+    that the diff touches and the report does not name is a file the
+    reader is not told about, and the omission is invisible in prose.
+    """
+    problems: list[str] = []
+    section = _require_section(root, "Test results", problems)
+    if not section:
+        return problems
+    if "the whole diff is" not in section:
+        problems.append(
+            "the report states no enumeration of what the diff touches, so "
+            "the scope claim cannot be checked against the diff"
+        )
+        return problems
+
+    base = _base_commit(root)
+    if base is None:
+        problems.append(
+            "the report names no base commit, so the scope claim cannot be "
+            "checked against the diff"
+        )
+        return problems
+
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "diff", "--name-only", base, "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    paths = [line for line in result.stdout.splitlines() if line.strip()]
+    if not paths:
+        problems.append(
+            "the diff against the reported base commit is empty, so the "
+            "scope claim cannot be checked"
+        )
+        return problems
+
+    # The areas the report names, and the words it uses for them.  The
+    # two skill trees are separate top-level areas and the report names
+    # both of them: the `.claude/` copy and the `skills/` copy are
+    # different files.
+    named = {
+        ".claude": "the `.claude` skills",
+        ".github": "CI workflow",
+        "CLAUDE.md": "CLAUDE.md",
+        "docs": "the report",
+        "research": "ablation harness",
+        "skills": "the `skills/` copy",
+        "tests": "the audit's own tests",
+    }
+    present = set()
+    for path in paths:
+        head = path.split("/")[0]
+        present.add(head)
+
+    for head in sorted(present):
+        if head not in named:
+            problems.append(
+                "the diff touches %s, which the report's scope claim does "
+                "not name" % head
+            )
+            continue
+        phrase = named[head]
+        if phrase not in section:
+            problems.append(
+                "the diff touches %s, but the report's scope claim does not "
+                "name %r" % (head, phrase)
+            )
+    return problems
 
 
 def harness_duplicate_definitions(root: Path = ROOT) -> list[str]:
@@ -1455,6 +1765,8 @@ def all_problems(root: Path = ROOT) -> list[str]:
     """Every drift between the audit's stated numbers and the tree's."""
     problems: list[str] = []
     problems.extend(pruning_drift(root))
+    problems.extend(pruning_before_drift(root))
+    problems.extend(pruning_breakdown_drift(root))
     problems.extend(total_drift(root))
     problems.extend(classification_drift(root))
     problems.extend(classification_total_drift(root))
@@ -1464,10 +1776,12 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(saturation_drift(root))
     problems.extend(finer_metric_drift(root))
     problems.extend(component_diff_drift(root))
+    problems.extend(diff_scope_drift(root))
     problems.extend(harness_duplicate_definitions(root))
     problems.extend(leak_audit_drift(root))
     problems.extend(gitignore_count_drift(root))
     problems.extend(suite_count_drift(root))
+    problems.extend(snapshot_path_drift(root))
     return problems
 
 

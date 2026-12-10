@@ -84,6 +84,53 @@ class MeasurementDriftTests(unittest.TestCase):
         self.assertTrue(problems)
         self.assertIn("21287", problems[0])
 
+    def test_a_stale_before_size_is_reported(self):
+        """The ``before`` column is a claim about a commit.
+
+        It was checked by nobody: the ``after`` column is checked against
+        the working tree, and the ``before`` column -- a number the
+        reader has no other way to confirm -- was hand-typed.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("| `CLAUDE.md` | 4625 | 4487 |", "| `CLAUDE.md` | 9999 | 4487 |"),
+            encoding="utf-8",
+        )
+        problems = measurements.pruning_before_drift(tree)
+        self.assertTrue(problems, "a stale before-size was not reported")
+        joined = " ".join(problems)
+        self.assertIn("CLAUDE.md", joined)
+        self.assertIn("9999", joined)
+        self.assertIn("4625", joined)
+
+    def test_a_wrong_byte_breakdown_is_reported(self):
+        """The prose's account of WHAT was pruned must match the diff.
+
+        The claim had already drifted: the report said the three bullets
+        "totalled about 130 bytes" when they total 216.  A number that is
+        "about" something is a number nobody can check.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("totalling 216 bytes", "totalling 130 bytes"),
+            encoding="utf-8",
+        )
+        problems = measurements.pruning_breakdown_drift(tree)
+        self.assertTrue(problems, "the wrong byte breakdown was not reported")
+        joined = " ".join(problems)
+        self.assertIn("130", joined)
+        self.assertIn("216", joined)
+
+    def test_the_byte_breakdown_is_clean_on_the_real_tree(self):
+        self.assertEqual(measurements.pruning_breakdown_drift(ROOT), [])
+
+    def test_the_before_sizes_are_clean_on_the_real_tree(self):
+        self.assertEqual(measurements.pruning_before_drift(ROOT), [])
+
     def test_a_file_that_is_not_in_the_tree_is_reported(self):
         tree = self._copy_tree()
         report = tree / measurements.REPORT
@@ -251,6 +298,30 @@ class MeasurementDriftTests(unittest.TestCase):
     def test_the_component_diff_is_clean_at_the_reported_base(self):
         """The guard does not fire against the base the report names."""
         self.assertEqual(measurements.component_diff_drift(ROOT), [])
+
+    def test_the_diff_scope_is_clean_on_the_real_tree(self):
+        self.assertEqual(measurements.diff_scope_drift(ROOT), [])
+
+    def test_an_unnamed_area_of_the_diff_is_reported(self):
+        """The report enumerates what the diff touches; the enumeration had
+        drifted, and the CI workflow was in the diff and not in the list.
+
+        An enumeration that misses a file is a claim that is wrong about
+        the repository it describes, and the omission is invisible in
+        prose.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("the CI workflow, ", ""),
+            encoding="utf-8",
+        )
+        problems = measurements.diff_scope_drift(tree)
+        self.assertTrue(problems, "an unnamed area of the diff was not reported")
+        joined = " ".join(problems)
+        self.assertIn(".github", joined)
+        self.assertIn("CI workflow", joined)
 
     def test_the_scorecard_is_read(self):
         rows = measurements.scorecard_rows(ROOT)
@@ -726,9 +797,12 @@ class SilentPassTests(unittest.TestCase):
         ("inventory_table_drift", "The inventory"),
         ("gitignore_count_drift", "The result, and what it does and does not say"),
         ("pruning_drift", "What was pruned"),
+        ("pruning_before_drift", "What was pruned"),
+        ("pruning_breakdown_drift", "The finding the measurement produced"),
         ("total_drift", "What was pruned"),
         ("suite_count_drift", "Test results"),
         ("snapshot_path_drift", "The conditions"),
+        ("diff_scope_drift", "Test results"),
     )
 
     def _tree(self) -> Path:
@@ -807,6 +881,66 @@ class SilentPassTests(unittest.TestCase):
         for name, _heading in self.CHECKS:
             with self.subTest(check=name):
                 self.assertEqual(getattr(measurements, name)(tree), [])
+
+    #: Checks that are wired into ``all_problems`` but cannot be
+    #: triggered by RENAMING A SECTION, and so are not in the sweep.
+    #:
+    #: ``component_diff_drift`` compares the report's claim against a
+    #: real ``git diff`` of the real repository: the claim can only be
+    #: contradicted by a branch that actually changed a component, so
+    #: the probe cannot plant it.  ``harness_duplicate_definitions``
+    #: is structural: it needs a duplicate definition PLANTED in a
+    #: harness module, and a renamed heading cannot create one.  Each
+    #: has its own control in its own test class.
+    #:
+    #: They are listed here so that the invariant below can be exact:
+    #: every wired check is either swept or explicitly exempt, and
+    #: every swept check is wired.
+    NOT_SWEEPABLE = ("component_diff_drift", "harness_duplicate_definitions")
+
+    def test_every_check_in_the_sweep_is_wired_into_all_problems(self):
+        """**A check the CI entry point never calls is a check CI never runs.**
+
+        `all_problems` is what `tests/agent_text_measurements.py`
+        executes, and CI runs that script.  `snapshot_path_drift` was
+        in the sweep above but NOT in `all_problems`, so the drift it
+        was written to catch -- the report naming a snapshot path that
+        is not in the delivery -- passed CI silently.
+
+        The two lists are the same instrument's two halves, so they
+        are held to each other: a check in the sweep must be wired, and
+        a check that is wired must be in the sweep or explicitly
+        exempt.  This is the third instance of the same failure mode
+        in this module, and it is the one the previous two were about.
+        """
+        import inspect
+
+        source = inspect.getsource(measurements.all_problems)
+        wired = set(re.findall(r"problems\.extend\((\w+)\(", source))
+        swept = {name for name, _heading in self.CHECKS}
+        exempt = set(self.NOT_SWEEPABLE)
+        self.assertEqual(
+            swept - wired,
+            set(),
+            "these checks are in the silent-pass sweep but are not "
+            "wired into all_problems, so CI never runs them: %s"
+            % sorted(swept - wired),
+        )
+        self.assertEqual(
+            wired - swept - exempt,
+            set(),
+            "these checks are wired into all_problems but are neither "
+            "in the silent-pass sweep nor listed as not sweepable: %s"
+            % sorted(wired - swept - exempt),
+        )
+        for name in exempt:
+            with self.subTest(check=name):
+                self.assertIn(
+                    name,
+                    wired,
+                    "%s is listed as not sweepable but is not wired "
+                    "into all_problems either" % name,
+                )
 
 
 class LeakAuditDriftTests(unittest.TestCase):
@@ -981,15 +1115,35 @@ class SuiteCountDriftTests(unittest.TestCase):
     def test_the_real_tree_has_no_suite_count_drift(self):
         self.assertEqual(measurements.suite_count_drift(ROOT), [])
 
+    #: The row this class plants into.  Its count is READ from the
+    #: report rather than written here: a hard-coded count is a claim
+    #: about a file that rots the moment a test is added, which is the
+    #: very defect this class exists to catch.
+    ROW = "| `tests/test_agent_text_measurements.py` | OK — {count} tests |"
+
+    def _row(self, count: int) -> str:
+        return self.ROW.format(count=count)
+
+    def _current_count(self) -> int:
+        """The count the report states for this suite, read from it."""
+        text = (ROOT / measurements.REPORT).read_text(encoding="utf-8")
+        match = re.search(
+            r"\| `tests/test_agent_text_measurements\.py` \| OK — (\d+) tests \|",
+            text,
+        )
+        self.assertIsNotNone(match, "the report states no count for the guard suite")
+        return int(match.group(1))
+
     def test_a_wrong_test_count_is_reported(self):
         """The defect this window found, planted back."""
         tree = self._copy_tree()
         report = tree / measurements.REPORT
         text = report.read_text(encoding="utf-8")
+        current = self._current_count()
         report.write_text(
             text.replace(
-                "| `tests/test_agent_text_measurements.py` | OK — 63 tests |",
-                "| `tests/test_agent_text_measurements.py` | OK — 52 tests |",
+                self._row(current),
+                self._row(52),
             ),
             encoding="utf-8",
         )
@@ -997,16 +1151,17 @@ class SuiteCountDriftTests(unittest.TestCase):
         self.assertTrue(problems, "the wrong test count was not reported")
         joined = " ".join(problems)
         self.assertIn("52", joined)
-        self.assertIn("63", joined)
+        self.assertIn(str(current), joined)
 
     def test_a_suite_that_is_not_in_the_tree_is_reported(self):
         tree = self._copy_tree()
         report = tree / measurements.REPORT
         text = report.read_text(encoding="utf-8")
+        current = self._current_count()
         report.write_text(
             text.replace(
-                "| `tests/test_agent_text_measurements.py` | OK — 63 tests |",
-                "| `tests/test_agent_text_nonexistent.py` | OK — 63 tests |",
+                self._row(current),
+                "| `tests/test_agent_text_nonexistent.py` | OK — %d tests |" % current,
             ),
             encoding="utf-8",
         )
