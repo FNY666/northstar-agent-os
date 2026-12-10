@@ -495,6 +495,132 @@ class HarnessDuplicateDefinitionTests(unittest.TestCase):
         self.assertIn("does not parse", " ".join(problems))
 
 
+class HarnessSelfBlindnessTests(unittest.TestCase):
+    """The duplicate guard must be able to see a duplicate IN ITSELF.
+
+    The defect the verification window found: ``harness_duplicate_definitions``
+    looked only under ``research/agent-text-ablation-2026-12/``, so it
+    could not see a duplicate definition in the guard module that
+    contains it -- ``tests/agent_text_measurements.py``.
+
+    That is the worst shape a guard can have.  The module that is
+    supposed to detect shadowed definitions was itself carrying one
+    (``_count_test_methods``, defined at lines 1335 and 1354 with
+    byte-identical bodies), and the guard that was supposed to say so
+    was looking somewhere else entirely.  The repository-wide scan in
+    ``tests/test_duplicate_definitions.py`` DID catch it, by luck of
+    placement: the guard module happens to live in ``tests/``, which
+    that scan walks.  Nothing about the design made that true.
+
+    These tests plant a duplicate in the guard module itself and
+    require the check to report it.
+    """
+
+    def _tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-self-blind-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        tests = directory / "tests"
+        tests.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            ROOT / "tests/agent_text_measurements.py",
+            tests / "agent_text_measurements.py",
+        )
+        harness = ROOT / "research/agent-text-ablation-2026-12"
+        if harness.is_dir():
+            shutil.copytree(harness, directory / "research/agent-text-ablation-2026-12")
+        return directory
+
+    def test_a_duplicate_in_the_guard_module_itself_is_reported(self):
+        tree = self._tree()
+        guard = tree / "tests/agent_text_measurements.py"
+        source = guard.read_text(encoding="utf-8")
+        # Plant the defect: a SECOND copy of an existing top-level
+        # function, in the guard module itself.
+        guard.write_text(
+            source + "\n\ndef _flattened(text):\n    return text\n",
+            encoding="utf-8",
+        )
+        problems = measurements.harness_duplicate_definitions(tree)
+        self.assertTrue(
+            problems,
+            "a duplicate definition in the guard module itself was not "
+            "reported",
+        )
+        joined = " ".join(problems)
+        self.assertIn("_flattened", joined)
+        self.assertIn("agent_text_measurements.py", joined)
+
+    def test_a_duplicate_in_the_guard_module_is_reported_even_with_no_harness(self):
+        """The check must not depend on the harness being present.
+
+        The blind version looked under the harness directory and simply
+        returned no problems when the directory was absent.  A guard
+        that reports nothing because it found nothing to look at is
+        indistinguishable from a guard that passed -- the failure mode
+        this whole module exists to catch.
+        """
+        tree = self._tree()
+        shutil.rmtree(tree / "research/agent-text-ablation-2026-12")
+        guard = tree / "tests/agent_text_measurements.py"
+        source = guard.read_text(encoding="utf-8")
+        guard.write_text(
+            source + "\n\ndef _flattened(text):\n    return text\n",
+            encoding="utf-8",
+        )
+        problems = measurements.harness_duplicate_definitions(tree)
+        self.assertTrue(
+            problems,
+            "with no harness present, the check reported nothing -- it "
+            "had nothing to look at, and said so by staying silent",
+        )
+        self.assertIn("agent_text_measurements.py", " ".join(problems))
+
+    def test_the_real_tree_is_quiet(self):
+        self.assertEqual(measurements.harness_duplicate_definitions(ROOT), [])
+
+    def test_the_check_reads_the_whole_instrument(self):
+        """The check's coverage is an assertion, not a comment.
+
+        The blind version walked ONE directory.  This asserts the
+        surface it walks now, so a directory cannot fall out of it
+        silently the way `research/` fell out of the repository-wide
+        scan.
+
+        The scope is the INSTRUMENT -- the harness and the audit's own
+        tests -- not the whole tree.  That is a deliberate choice, and
+        it is measured: parsing every Python file in the repository
+        takes two to three MINUTES (measured twice: 133 s and 181 s),
+        which is not a price a CI step should
+        pay.  The whole-tree coverage lives in
+        `tests/test_duplicate_definitions.py`, which runs as a test.
+        """
+        files = measurements._duplicate_scan_files(ROOT)
+        reached = {path.relative_to(ROOT).parts[0] for path in files}
+        for name in ("research", "tests"):
+            self.assertIn(
+                name,
+                reached,
+                "the duplicate scan does not reach %s" % name,
+            )
+        names = {path.name for path in files}
+        self.assertIn(
+            "agent_text_measurements.py",
+            names,
+            "the duplicate scan does not reach the guard module itself",
+        )
+
+    def test_the_scan_reads_the_harness_and_the_audit_tests(self):
+        """Both halves of the instrument are read, not one of them."""
+        files = measurements._duplicate_scan_files(ROOT)
+        names = {path.name for path in files}
+        self.assertIn("drive_ablation.py", names, "the scan misses the harness")
+        self.assertIn(
+            "test_agent_text_measurements.py",
+            names,
+            "the scan misses the audit's own tests",
+        )
+
+
 class FinerMetricDriftTests(unittest.TestCase):
     """The finer metric's claims must match the recorded runs.
 

@@ -1612,8 +1612,76 @@ def _scope_claim(section: str) -> str | None:
     return match.group("claim")
 
 
+def _duplicate_scan_files(root: Path = ROOT) -> list[Path]:
+    """Every Python file the duplicate scan reads.
+
+    The scan used to read ONE directory -- the ablation harness -- which
+    made it blind to a duplicate definition in the guard module that
+    contains it.  The verification window found a live instance of
+    exactly that blind spot: ``_count_test_methods`` was defined twice
+    in this module, and the check that was supposed to notice could not
+    see it.
+
+    The scan now reads the INSTRUMENT: the ablation harness, and the
+    repository's own test directory -- which is where this module and
+    its tests live.  Two reasons for this scope rather than the whole
+    tree:
+
+    * It is the scope that can actually FIND the blind spot.  The
+      defect was in the guard module, so the guard has to read the
+      guard module.
+    * It is FAST ENOUGH to be a check.  Parsing every Python file in
+      the repository takes two to three MINUTES -- measured, twice,
+      at 133 s and 181 s -- which is
+      not a price a CI step should pay to re-derive what the
+      repository-wide scan in ``tests/test_duplicate_definitions.py``
+      already derives once, as a test.
+
+    The whole-tree coverage is not lost, it is HELD ELSEWHERE: that
+    scan now reaches ``research/`` and ``benchmarks/`` as well, and it
+    runs in the test suite.  The two scans have different jobs.  This
+    one is the CLI's, and its job is the instrument; that one is the
+    suite's, and its job is the repository.
+
+    The walk is a FILESYSTEM walk, not a ``git ls-files``: this check
+    is run against throwaway copies of the tree in its own tests, and
+    those copies have no git index, so a git-driven scan would find
+    nothing there and the tests would prove nothing.
+    """
+    excluded = frozenset(
+        {
+            "__pycache__",
+            "build",
+            "dist",
+            "node_modules",
+            "sdk-ts",
+            ".git",
+            ".pytest_cache",
+        }
+    )
+    found: list[Path] = []
+    for name in _DUPLICATE_SCAN_DIRS:
+        base = root / name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            relative = path.relative_to(root)
+            if excluded.intersection(relative.parts):
+                continue
+            if any(part.endswith(".egg-info") for part in relative.parts):
+                continue
+            found.append(path)
+    return found
+
+
+#: The directories the duplicate scan reads.  The ablation harness is
+#: the instrument the audit's numbers come from; ``tests`` is where
+#: the audit's own checks live, including this module.
+_DUPLICATE_SCAN_DIRS = ("research/agent-text-ablation-2026-12", "tests")
+
+
 def harness_duplicate_definitions(root: Path = ROOT) -> list[str]:
-    """The shipped harness must not define the same name twice.
+    """No module in the instrument may define the same top-level name twice.
 
     The harness is the instrument the audit's numbers come from, and an
     instrument that defines the same function twice is not the thing the
@@ -1622,21 +1690,34 @@ def harness_duplicate_definitions(root: Path = ROOT) -> list[str]:
     the import path bound DIFFERENT copies of the same function -- the
     copy a reader re-runs was not the copy a library saw.
 
-    The check parses each harness module and reports any top-level name
+    The check parses each module and reports any top-level name
     defined more than once.  It is a structural check, not a style one:
     a duplicate name is always a shadow, and which copy wins depends on
     where in the file it sits.
+
+    **The scan covers the instrument, including this module.**  It used
+    to walk only ``research/agent-text-ablation-2026-12/``, which made
+    it unable to see a duplicate definition in the guard module that
+    contains it -- and it DID miss one: ``_count_test_methods`` was
+    defined twice in this file, byte-identically.  The defect is
+    exactly the class this check exists to find, in the module that
+    performs the check.  A guard that cannot see itself is not a guard.
+
+    The check is deliberately SEPARATE from the repository-wide scan
+    in ``tests/test_duplicate_definitions.py``, which already reaches
+    this file: the two have different jobs.  That one walks the whole
+    repository, as a test.  This one is the CLI's check, and it reads
+    the instrument -- the harness and the audit's own tests -- in under
+    two seconds.
     """
-    harness = root / "research" / "agent-text-ablation-2026-12"
-    if not harness.is_dir():
-        return []
     problems: list[str] = []
-    for path in sorted(harness.glob("*.py")):
+    for path in _duplicate_scan_files(root):
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except SyntaxError as error:
+        except (SyntaxError, UnicodeDecodeError) as error:
             problems.append(
-                "the harness module %s does not parse: %s" % (path.name, error)
+                "the module %s does not parse: %s"
+                % (path.relative_to(root), error)
             )
             continue
         names = [
@@ -1648,10 +1729,10 @@ def harness_duplicate_definitions(root: Path = ROOT) -> list[str]:
         for name, count in sorted(counts.items()):
             if count > 1:
                 problems.append(
-                    "the harness module %s defines %s %d times; the copy that "
+                    "the module %s defines %s %d times; the copy that "
                     "runs depends on where in the file it sits, so the module "
                     "is not the thing it appears to be"
-                    % (path.name, name, count)
+                    % (path.relative_to(root), name, count)
                 )
     return problems
 
