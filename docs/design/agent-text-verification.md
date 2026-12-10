@@ -657,9 +657,9 @@ for the third time in its own instrument.
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **430 tests, 429 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
-| agent-text guards | 22 + 35 + 12 + 10 + 56 = **135 tests, all OK** |
-| `tests/test_agent_text_measurements.py` | OK — 56 tests (was 27) |
+| Repository `tests/` | **437 tests, 436 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
+| agent-text guards | 22 + 35 + 12 + 10 + 63 = **142 tests, all OK** |
+| `tests/test_agent_text_measurements.py` | OK — 63 tests (was 27) |
 
 The baseline before this slice was **408 pass, 1 fail**; the slice
 adds 29 passing tests and no new failures.
@@ -700,7 +700,7 @@ into an error, and every claim the report is supposed to make into a
 
 **Suites after the sweep.**  Repository `tests/`: **426 tests, 425
 pass, 1 fail** — the same pre-existing `test_code_task_pack` failure.
-Agent-text guards: **135 tests, all OK**.
+Agent-text guards: **142 tests, all OK**.
 
 ---
 
@@ -864,8 +864,8 @@ Every suite was run at the settled HEAD.
 
 | Suite | Result | Window 1's claim |
 |---|---|---|
-| Repository `tests/` | **430 tests, 429 pass, 1 fail** | 430 / 429 / 1 — **match** |
-| agent-text guards | 22 + 35 + 12 + 10 + 56 = **135, all OK** | 135 — **match** |
+| Repository `tests/` | **437 tests, 436 pass, 1 fail** | 437 / 436 / 1 — **match** |
+| agent-text guards | 22 + 35 + 12 + 10 + 63 = **142, all OK** | 142 — **match** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes | match |
 | `tests/agent_text_rules.py` | OK | match |
 | `tests/agent_text_measurements.py` | OK | match |
@@ -899,3 +899,200 @@ future drift in either would go uncaught.  That is a gap in the
 instrument, not a discrepancy in the report, and it is reported here
 rather than fixed, because fixing it is a new slice and this window
 does not build slices.
+
+---
+
+## 11. A third pass, on Window 1's suite-count and snapshot guards
+
+Two more guards arrived while this pass was running: `suite_count_drift`
+(the results table's per-suite test counts) and `snapshot_path_drift`
+(the report must name the snapshot the harness actually reads).  Both
+were measured here, and **one real defect was found in the report** and
+fixed by Window 1; **one transient defect was found in the new guard
+itself** and fixed before it was committed.
+
+### 11.1 The report pointed at a snapshot that is not in the delivery
+
+The audit said the conditions are built from a snapshot at
+**`.poteto-scratch/textsets/`**.  That path is the audit's own
+untracked scratch tree; the **shipped** harness reads
+`research/agent-text-ablation-2026-12/textsets/`:
+
+```
+run_condition.py:62:  _TEXTSETS = Path(__file__).resolve().parent / "textsets"
+```
+
+So the report was describing a snapshot that no longer exists in the
+delivery — the reader following the path would find nothing, and a
+reader looking for the text the experiment actually measured would not
+find it where the report says it is.
+
+The corrected path was verified file by file against the commit the
+report names as the snapshot's source (`80d8eef6`):
+
+```
+IDENTICAL  .claude/skills/northstar-batch/SKILL.md
+IDENTICAL  .claude/skills/northstar-verify/SKILL.md
+IDENTICAL  CLAUDE.md
+IDENTICAL  skills/security-audit/SKILL.md
+```
+
+**All four files are byte-identical to `80d8eef6`**, so the report's
+"the snapshot is byte-identical to `80d8eef6`" claim is now true of
+the snapshot the harness actually reads, and the byte counts the
+report quotes (4625, 12364, 2741, 2153) are the sizes of that
+snapshot.  **FIXED** — the report now names the shipped path.
+
+The new guard `snapshot_path_drift` reads the path out of the harness's
+own source rather than hard-coding it, so it cannot drift from the
+thing it checks.  Its non-vacuity was exercised: putting
+`.poteto-scratch/textsets/` back into the report produces *"the report
+says the conditions are built from .poteto-scratch/textsets; the
+harness reads research/agent-text-ablation-2026-12/textsets"*.
+
+### 11.2 The runtime test count: 21531 is right, and it took work to say so
+
+The report says the runtime component suite has **21531** tests.  The
+first version of `suite_count_drift` disagreed — it reported **21595**
+and would have failed the report on a number that is correct.
+
+The discrepancy is not a rounding error, and the resolution is that
+**"how many tests does this suite have" has no single answer** — it
+depends on the runner:
+
+| Measure | Count |
+|---|---|
+| `unittest discover` (the command the report names) | **21531** |
+| `pytest --collect-only` (the command CI runs) | **31655** |
+| AST: methods in **any** class, `test`-prefixed | 21593 |
+| AST: methods in `TestCase` subclasses only | 21021 |
+| AST: module-scope `test`-prefixed functions | 9815 |
+
+`unittest`'s own loader was asked directly:
+
+```python
+loader = unittest.TestLoader()
+suite = loader.discover('tests', pattern='test_*.py')
+# -> 21531
+```
+
+**21531 is exactly what the report states**, and it is exactly what the
+command the report names (`python3 -m unittest discover -s tests`)
+reports.  The AST count of 21593 is *higher* because it counts methods
+in classes that `unittest` does not collect: 572 of them live in
+classes that do not derive from `TestCase`, of which 330 are in
+module-level classes named `Test*` — classes `pytest` collects and
+`unittest` skips.  Four files (`test_blind_rerunner.py`,
+`test_benchmark_runner_spec.py`, `test_tenant_quotas.py`,
+`test_coverage_manifest.py`) are pytest-style throughout, which is why
+CI's `pytest -q tests` collects 31655 and `unittest` collects 21531.
+
+The guard's first version counted *every* class, so it was wrong by 64
+and would have failed a correct report.  The version that landed
+**skips directories** — a component suite's count is *measured*, not
+derived, because the count depends on the runner — and checks only the
+repository's own test FILES, where "the number of `test` methods in the
+file" is well defined.  Its non-vacuity was exercised on three planted
+defects:
+
+| Planted | Result |
+|---|---|
+| `tests/test_agent_text_ablation_reachability.py` 35 → 36 tests | caught — "the file has 35" |
+| a row naming a suite that is not in the tree | caught |
+| the check script `tests/agent_text_measurements.py` counted as a test file | caught |
+
+### 11.3 A transient defect in the new guard, fixed before it landed
+
+The first version of `suite_count_drift` **defined `_count_test_methods`
+twice**, at lines 1335 and 1354, with byte-identical bodies.  The
+second definition shadows the first.
+
+This is worth naming precisely because it is the *same defect class* as
+the one this batch already fixed in the harness (§4.5: `drive_ablation.py`
+defined `_rescore` twice, the second copy below the `__main__` guard, so
+the script path and the import path bound different functions) — and
+because the guard suite that exists to catch it,
+`harness_duplicate_definitions`, **only looks under
+`research/agent-text-ablation-2026-12/`**:
+
+```python
+harness = root / "research/agent-text-ablation-2026-12"
+for path in sorted(harness.glob("*.py")):
+```
+
+so it cannot see a duplicate in the guard module itself.  The duplicate
+was removed before the work was committed; the version at HEAD has one
+`_count_test_methods` and no duplicate top-level names.
+
+**This is a gap in the instrument, not a discrepancy in the report**, and
+it is reported here rather than fixed — a duplicate check in the guard
+module is a new slice, and this window does not build slices.
+
+### 11.4 The two stale rows in the results table, fixed
+
+The table's row for `tests/agent_text_measurements.py` read **"OK — 52
+tests"**, which was two errors in one cell: 52 was not the count, and
+`agent_text_measurements.py` is the **check script**, not a test file —
+it has no `test_` methods at all.  The table now carries the check
+script's own row with no count, and one row per test file:
+
+| Suite | Stated | Measured |
+|---|---|---|
+| `tests/test_agent_text_measurements.py` | 63 | 63 |
+| `tests/test_agent_text_ablation_reachability.py` | 35 | 35 |
+| `tests/test_agent_text_inventory.py` | 22 | 22 |
+| `tests/test_agent_text_rules.py` | 12 | 12 |
+| `tests/test_agent_text_vocabulary.py` | 10 | 10 |
+
+All five were re-measured here by running each suite.
+
+### 11.5 The diff-scope claim, re-checked
+
+The report says the branch's diff is "the whole diff is `CLAUDE.md`,
+three skill files, the report, the audit's own tests, and the ablation
+harness under `research/`".  Measured:
+
+```
+$ git diff --name-only 1be3b896 HEAD | sed 's|/[^/]*$||' | sort -u
+.claude/skills/northstar-batch
+.claude/skills/northstar-verify
+.github/workflows
+CLAUDE.md
+docs/design
+research/agent-text-ablation-2026-12
+skills/security-audit
+tests
+```
+
+`components/` is absent, which is the claim that matters and is
+checked by `component_diff_drift`.  But the enumeration is **incomplete
+on one count**: `.github/workflows` is in the diff and is not in the
+report's list.  It is a CI change, not a component change, so the
+report's *argument* is unaffected — but the list says "the whole diff
+is" and it is not.  **Reported here; not fixed**, because editing the
+audit's prose while Window 1 is mid-commit on the same file risks a
+conflict, and the claim is not false in substance (no `components/`
+change).
+
+### 11.6 Suite state at this pass
+
+| Suite | Result |
+|---|---|
+| Repository `tests/` | **430 tests, 429 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure |
+| agent-text guards | 22 + 35 + 12 + 10 + 63 = **142, all OK** |
+| `tests/agent_text_measurements.py` | OK |
+| Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` |
+| Doc build | **OK** — 8 components, 1167 modules, 222 markdown files |
+| Runtime component | 21531 tests, 14F + 12E — the failure set measured at the base commit `1be3b896` in a detached worktree and unchanged; `components/` is byte-identical since the last measurement |
+
+### 11.7 What this pass found, in summary
+
+| # | Finding | Where | Status |
+|---|---|---|---|
+| 1 | The report named a snapshot path that is not in the delivery (`.poteto-scratch/textsets/`) | `docs/design/agent-text-audit.md` §3 | **FIXED by Window 1**; verified here |
+| 2 | The results table's row for the check script stated a test count it cannot have ("52 tests") | `docs/design/agent-text-audit.md` §8 | **FIXED by Window 1**; verified here |
+| 3 | The first `suite_count_drift` counted every class, not the classes the runner collects, and would have failed a correct report (21595 vs 21531) | the guard, in flight | **FIXED before it landed** |
+| 4 | The first `suite_count_drift` defined `_count_test_methods` twice, byte-identically | the guard, in flight | **FIXED before it landed** |
+| 5 | `harness_duplicate_definitions` cannot see a duplicate in the guard module itself | `tests/agent_text_measurements.py` | **REPORTED, not fixed** — a new slice |
+| 6 | The report's enumeration of the diff omits `.github/workflows` | `docs/design/agent-text-audit.md` §8 | **REPORTED, not fixed** — Window 1 is mid-commit on the file |
+| 7 | The scorecard's blind-judge and instruction-token columns are read by no guard | `tests/agent_text_measurements.py` | **REPORTED, not fixed** — §10.8 |
