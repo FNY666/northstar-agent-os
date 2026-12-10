@@ -40,20 +40,22 @@ and this audit's own tooling made hard to see:
    the text.  The rule is applied and recorded; what it licenses is
    scoped to what the measurement actually supports (section 5).
 
-   The measurement that *does* discriminate is the leak audit, and it is
-   unambiguous: **three skill bodies, eighteen runs, zero opens.**  Every
-   skill catalogue row was loaded into every context window and never
-   used.
+   The measurement that *does* discriminate is the leak audit.  Its
+   first reading was unambiguous — **three skill bodies, eighteen runs,
+   zero opens** — and it was **withdrawn**, because it was measuring a
+   broken instrument: the eighteen runs never had the skills in front of
+   the model at all.  The harness installed them into the fixture
+   *after* the fixture's Git commit, and the runtime runs the agent in a
+   detached worktree built from that commit — so an untracked skill was
+   never in the agent's workspace.  "Never opened" was true because the
+   skill was never there to open.
 
-   **That leak audit was measuring a broken instrument, and is withdrawn.**
-   The eighteen runs never had the skills in front of the model at all:
-   the harness installed them into the fixture *after* the fixture's Git
-   commit, and the runtime runs the agent in a detached worktree built
-   from that commit — so an untracked skill was never in the agent's
-   workspace.  "Never opened" was true because the skill was never
-   there to open.  The fix and the reachability check that now proves it
-   are in section 4.1; the arms are re-run before the leak audit is
-   quoted again.
+   **The arms were re-run with that fixed, and the leak audit now reads
+   the opposite way: four of eighteen runs opened a skill, every one of
+   them on the security task.**  The catalogue is not dead weight; it is
+   load-bearing on exactly the task it was written for.  Section 4.1
+   has the mechanism and the evidence; section 4 has the re-measured
+   counts; section 5 re-scopes what the verdict licenses.
 
 ---
 
@@ -445,8 +447,7 @@ to a model.
 So the harness was measuring a catalogue of three rows that a real run
 would not have shown the model at all, at paths the model could not have
 opened.  The runs were still valid — the model was still offered three
-descriptions, and it still opened none of them, which is the leak
-audit's finding — but the catalogue was fabricated rather than
+descriptions — but the catalogue was fabricated rather than
 reproduced, and the byte counts did not describe the text a real run
 carries.
 
@@ -495,9 +496,7 @@ Pre-registered rule, fixed before any run: **the larger text set is deleted unle
 
 #### Listed in the prompt, never opened
 
-* `.northstar/skills/northstar-batch/SKILL.md`
 * `.northstar/skills/northstar-verify/SKILL.md`
-* `.northstar/skills/security-audit/SKILL.md`
 * `CLAUDE.md`
 
 ### How to read it
@@ -544,25 +543,44 @@ worthless.
 
 | Document | Offered as | Opened | Cost per run |
 |---|---|---|---|
-| `.northstar/skills/northstar-batch/SKILL.md` (repo copy at `.claude/skills/northstar-batch/SKILL.md`) | catalogue row | **never** (0/18) | one row |
+| `.northstar/skills/northstar-batch/SKILL.md` (repo copy at `.claude/skills/northstar-batch/SKILL.md`) | catalogue row | 3/18 (all on `py-sec-001`) | one row |
+| `.northstar/skills/security-audit/SKILL.md` (repo copy at `skills/security-audit/SKILL.md`) | catalogue row | 3/18 (all on `py-sec-001`) | one row |
 | `.northstar/skills/northstar-verify/SKILL.md` (repo copy at `.claude/skills/northstar-verify/SKILL.md`) | catalogue row | **never** (0/18) | one row |
-| `.northstar/skills/security-audit/SKILL.md` (repo copy at `skills/security-audit/SKILL.md`) | catalogue row | **never** (0/18) | one row |
 | `CLAUDE.md` | inlined into the system prompt | n/a — already in context | 1157 tokens |
 
-Three skill bodies, **zero opens across all eighteen runs**.  The
-catalogue is the cheapest thing in the audit to delete and the one with
-the clearest evidence: three rows, always loaded, never used, on every
-task tried.
+**These are the counts from the re-run, after the harness fix** (section
+4.1).  The pre-fix runs reported **0/18 for all three skills**, and that
+number was the harness's, not the model's.
+
+Four of the eighteen runs opened a skill, and **all four were on the
+security task** (`py-sec-001-archive-path`):
+
+| Run | Skills opened |
+|---|---|
+| `A-full` / `py-sec-001` / r1 | `security-audit` |
+| `B-domain` / `py-sec-001` / r1 | `northstar-batch`, `security-audit` |
+| `B-domain` / `py-sec-001` / r2 | `northstar-batch` |
+| `B-domain` / `py-sec-001` / r3 | `northstar-batch`, `security-audit` |
+
+No run on `py-bug-001-bounded-retry` opened a skill, in any arm.  So the
+catalogue is not dead weight — it is **load-bearing on exactly the task
+it was written for**, and the model reached for it 4 times in 6 attempts
+when the task was the security one.  The `northstar-verify` skill was
+never opened, which is unsurprising: no run in this experiment was
+verifying a batch.
 
 The paths are the ones the runtime emits (`skills.discover_skills` scans
 `.northstar/skills`); the repository keeps its own copies elsewhere,
 and section 3 explains why that matters.  Either way the answer is the
-same, because no run opened a skill under any spelling.
+same, because the catalogue rows the runtime emits are the ones the
+model opened.
 
 `CLAUDE.md` is on the list for a different reason and needs the caveat
 below: in the `A-full` arm it is *inlined*, so the model had its text
 whether or not it ever issued a `Read`.  Its "never opened" entry says
 only that it was never re-read from disk, which it had no reason to do.
+It is also **always-load**, so it is not a file that could be "unreachable"
+in the first place; the harness reports it as reachable by construction.
 
 ### The result, and what it does and does not say
 
@@ -594,15 +612,19 @@ directions:
   *uninformative*, not as *evidence that the extra text is worthless*.
   The rule was pre-registered and it is applied mechanically; that is
   what pre-registration buys.  It does not buy a valid instrument.
-* **The leak audit can.**  It does not depend on the score varying, and
-  it is unambiguous: **three skill bodies, eighteen runs, zero opens.**
+* **The leak audit discriminates — and after the harness fix it
+  discriminates in the *opposite* direction to the withdrawn finding.**
+  It does not depend on the score varying, and it is now unambiguous:
+  **four of eighteen runs opened a skill, every one on the security
+  task.**
 
 **What the leak audit shows.**  The files the runs *did* open are the
-same set in every arm: the task statement, the module under test, the
-module's own test file, and sometimes the README.  `C-minimal` opened
-`.gitignore` once, in one run, and read one file more per run on the
-median (4 against 3.5) — the only directional difference in the leak
-audit, and it goes the wrong way for the small arm.
+task statement, the module under test, the module's own test file, and
+sometimes the README — plus, on the security task, the skill bodies.
+The `C-minimal` arm opened `.gitignore` in **two** of its six runs
+(`py-bug-001` r2 and `py-sec-001` r3), and no arm's skill opens can be
+compared to another's because only the two catalogue-bearing arms had
+skills to open.
 
 **What the saturated score hides.**  The two tasks were too easy for
 the pack's own evaluator.  Both are single-file Python tasks whose
@@ -610,6 +632,14 @@ specification is complete in the prompt, and the pack's hidden suites
 are 3 tests each — enough to catch a wrong fix, not enough to separate
 a good fix from a better one.  A measurement of "does this text help?"
 needs a task where the text can change the outcome.  These two cannot.
+
+And here the leak audit is the instrument that *did* see the text change
+behaviour: on the security task, `A-full` reached for `security-audit`
+in one of three replicates and `B-domain` reached for `northstar-batch`
+in **all three**.  The catalogue changed what the model *did* even
+though it could not change what the score *was*.  That is the
+discriminating signal this experiment produced, and it points at the
+catalogue as **worth keeping**, not worth deleting.
 
 **What would make the experiment informative.**  Three changes, none of
 them to the rule: harder tasks (the pack has 24, and its `py-build-*`
@@ -626,10 +656,10 @@ anything.  What the experiment establishes is *bounded*: for tasks of
 this shape, 1456 tokens of root instructions and a skill catalogue did
 not measurably improve a score that could not have shown it either way.
 
-The catalogue rows are the clearest cost in the whole audit: they are
-always loaded, they are never used, and they are not what makes the
-model good at these tasks.  The root instructions are a different
-matter and the scorecard's table is what keeps them apart — see above.
+The catalogue rows are **not** the clearest cost in the whole audit; the
+re-run shows they were used on the one task they exist for.  What the
+scorecard's table is for is to keep the root instructions apart from
+them — see above.
 
 ### 4.1 The leak audit was measuring a broken instrument
 
@@ -698,17 +728,23 @@ because those are different facts:
   exist.  That is a finding about the harness.
 
 **What this does to the audit's conclusions.**  The leak audit's finding
-is **withdrawn** until the arms are re-run with the fix.  The score
+was **withdrawn** and the arms were **re-run** with the fix.  The
+re-measured leak audit is in section 4: **four of eighteen runs opened a
+skill, every one on the security task** — `security-audit` three times,
+`northstar-batch` three times, `northstar-verify` never.  The score
 saturation finding is unaffected: it is a property of the score, which
-was saturated in every arm regardless of which files were reachable.
+was saturated in every arm regardless of which files were reachable, and
+the re-run reproduced it exactly (0 of 18 runs changed score on a
+rescore from the saved patches).
 
-It does affect one thing in section 5 that needs stating plainly: the
+It also affects one thing in section 5 that needs stating plainly: the
 catalogue rows' deletion was licensed by "three bodies, eighteen runs,
-zero opens", and that count was the harness's.  The *inventory*'s
-licence — a row nobody can reach is a row that costs context and buys
-nothing — still stands, because the catalogue rows were never reachable
-for a reason that has nothing to do with the model.  But the empirical
-count that backed it has to be re-measured.
+zero opens", and that count was the harness's.  **The licence is
+withdrawn.**  The re-run shows the opposite: the catalogue was reached
+for, on the task it was written for, in two of the three arms.  What
+the *inventory*'s licence still supports is narrower — a row nobody can
+reach is a row that costs context and buys nothing — and it now has
+nothing to attach to, because every listed row was reachable.
 
 **One more harness defect, found on the way.**  The shipped harness put
 `ROOT/.poteto-scratch` on `sys.path` — an untracked directory — so
@@ -716,6 +752,14 @@ count that backed it has to be re-measured.
 private copies rather than to the shipped ones.  A checkout without the
 scratch tree behaved differently from one with it.  The harness now
 imports from its own directory, and a test pins it.
+
+**The re-run's own artefact.**  `runs/ablation.raw.json` now carries each
+run's `reachable_skills` and `unreachable_skills`, and
+`runs/ablation.json` carries the scorecard's `unreachable` and
+`reachable_in_prompt` keys.  `unreachable` is **empty**: every listed
+file was present in the agent's workspace in every arm that had it.  The
+reachability check is therefore reporting the fixed state, not a
+degenerate one.
 
 ### The one number that looks like a finding, and is not
 
@@ -849,34 +893,42 @@ the whole agent-facing text, on the strength of a metric that was pinned
 at its ceiling for all eighteen runs.
 
 **So the verdict is recorded and the deletion it licenses is scoped to
-what the measurement actually supports.**  Two things are licensed, and
-one is not:
+what the measurement actually supports.**  After the re-run, the verdict
+licenses **nothing** that this audit has not already licensed by the
+inventory, and the one thing it previously licensed is now **withdrawn**:
 
-**Licensed — the catalogue rows.**  Three skill bodies, eighteen runs,
-**zero opens**.  This does not depend on the score varying at all: it is
-a count of tool calls in the transcripts, and it is the same in every
-arm.  A catalogue row that no run ever spent an open on is a row that
-cost a line of context and bought nothing measurable.  The repository's
-own `.claude/skills/` and `skills/` trees are **not discovered by the
-runtime at all** (section 3), so they are not even catalogue rows in a
-real run — they are files a human reads.  That is where they belong, and
-the leak audit says so with evidence rather than with an opinion.
+**Withdrawn — the catalogue rows.**  The licence used to be "three skill
+bodies, eighteen runs, **zero opens**".  That count was the harness's
+(defect in section 4.1), and the re-run measured the opposite: **four of
+eighteen runs opened a skill**, all on the security task, with
+`northstar-batch` opened in **three of three** `B-domain` replicates of
+that task.  A catalogue the model reaches for is not dead weight, and
+the evidence now says to keep it.
 
-**Licensed — nothing else about the skill bodies.**  The bodies are
-on-read: a run that never opened one paid only its row.  Deleting a
-skill body would remove the method a security review needs, on the
-strength of a measurement that never showed the body helping or
-hurting.  That is not pruning; that is deleting the product's capability
-because the experiment could not measure it.
+**Licensed — the skill bodies, on the inventory's grounds, not the
+ablation's.**  The bodies are on-read: a run that never opened one paid
+only its row.  Deleting a skill body would remove the method a security
+review needs, on the strength of a measurement that never showed the
+body helping or hurting.  That is not pruning; that is deleting the
+product's capability because the experiment could not measure it.
+
+**Licensed — the catalogue's *reachability* requirement.**  The
+inventory's licence — a row nobody can reach is a row that costs context
+and buys nothing — survives as a *property the harness must maintain*,
+and it is now a check: the scorecard reports `unreachable` separately
+from `never_opened`, and the re-run's `unreachable` is empty.  That is
+the licence's proper form.  It is a constraint on the harness, not a
+licence to delete rows.
 
 **Not licensed — the root instructions.**  `CLAUDE.md` is always-load:
 its text is in every context window whether or not the model reads it
 from disk.  The leak audit says nothing about it, because "never
 re-read a file whose text you already have" is not a cost.  And the
-score that would have to justify deleting it is saturated.  Deleting
-the root instructions on this evidence would mean deleting the project's
-goal statement, its working habits and its conflict-resolution rule —
-the irreducible core section 1 measured at **85.6% of the tree's bytes** —
+score that would have to justify deleting it is saturated — in the
+re-run too, to the run: 0 of 18 changed score.  Deleting the root
+instructions on this evidence would mean deleting the project's goal
+statement, its working habits and its conflict-resolution rule — the
+irreducible core section 1 measured at **85.6% of the tree's bytes** —
 because an instrument that could not see anything said nothing.
 
 **What a re-run on a task with headroom would have to show** for the
@@ -942,22 +994,29 @@ to is the automated one, because it does not need a judge to be
 reproducible.  The judge's own spread was small too (90–97), which is
 consistent with the score's: nothing distinguished the arms.
 
-**The leak audit measures opens, not usefulness.**  A file that was
-opened is a file a model wanted; a file that was never opened is a file
-that cost its listing row and nothing else.  Neither is the same as
-"useful" — but only the second is measurable here, and only the second
-has a cost that is certain.
+**The leak audit measures opens, not usefulness — and reachability, not
+either.**  A file that was opened is a file a model wanted; a file that
+was present and never opened is a file that cost its listing row and
+nothing else; a file that was **not present** is a finding about the
+harness and no finding about the model at all.  The withdrawn "zero
+opens" was the third case, read as the second.  The scorecard now
+reports the three separately, and the re-run's `unreachable` list is
+empty — which is the state the harness is supposed to be in.
 
-**The catalogue was corrected after the runs.**  The runs put the
-catalogue's skills at the repository's own paths; the runtime discovers
-only `.northstar/skills`, so the catalogue a real run carries names
-different paths (section 3).  The recorded runs were rewritten with the
-corrected paths, and the rewrite **asserts** that the descriptions the
-model actually read are byte-identical before it writes.  The
-descriptions are the content; the paths are the address.  The
-consequence for the finding is checked: the arms' sizes move from 5803
-to 5853 bytes and from 1176 to 1226, and the leak audit's answer does
-not change, because no run opened a skill in either spelling.
+**The catalogue paths are correct in the re-run.**  The pre-fix runs put
+the catalogue's skills at the repository's own paths and were **rewritten
+afterwards** to the paths a real run carries, with the rewrite asserting
+that the descriptions the model actually read were byte-identical before
+it wrote.  The re-run does not need that rewrite: the harness installs
+the skills under `.northstar/skills/` and names them there from the
+start, so the recorded runs' `installed_skills` and `listed_skills` are
+already the runtime's own paths, and the opens recorded against them
+are opens of the paths the model was actually offered.
+
+The consequence for the finding is checked: the arms' sizes move from
+5803 to 5853 bytes and from 1176 to 1226, and the leak audit's answer
+changes with them — not because of the paths, but because the re-run put
+the files where the catalogue said they were.
 
 **Every score is recomputable from the artefact.**  The delivered patch
 is kept with each run, and the harness can re-score every recorded run
@@ -978,12 +1037,12 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 379 tests) | 378 pass, 1 fail |
+| `tests/` (repository documentation, 401 tests) | 400 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
-| `tests/test_agent_text_ablation_reachability.py` | OK — 22 tests |
+| `tests/test_agent_text_ablation_reachability.py` | OK — 27 tests |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
 The runtime component suite is **not green**, and did not become red

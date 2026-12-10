@@ -130,8 +130,21 @@ the agent's workspace — read from the run's own
 `repository-snapshot.json` — and the scorecard reports an unreachable
 file separately from a file the model declined to read.
 
-The recorded runs predate the fix, so the leak audit's finding is
-withdrawn until the arms are re-run.
+The recorded runs predate the fix, so the leak audit's finding was
+withdrawn pending a re-run.
+
+**The re-run is done, and it reverses the finding.**  With the skills
+committed into the fixture, **four of the eighteen runs opened a skill,
+every one of them on the security task** (`py-sec-001-archive-path`):
+`security-audit` three times, `northstar-batch` three times,
+`northstar-verify` never.  `B-domain` reached for `northstar-batch` in
+all three replicates of the security task.  So the catalogue was not
+dead weight — it was load-bearing on exactly the task it was written
+for, and the withdrawn "zero opens" was the harness talking.
+
+The score is unchanged: all eighteen runs still score 100.0, and a
+rescore from the saved patches changes **0 of 18**.  The saturation
+finding stands; the leak-audit finding does not.
 
 ## The `--rescore` path exists because of the fourth bug
 : the patch is the
@@ -149,14 +162,20 @@ zero.  The pre-registered rule's verdict is "prune" with a margin of
 0.0, and that verdict is *uninformative* rather than decisive: a metric
 pinned at its ceiling cannot show a difference between conditions.
 
-**The leak audit is the measurement that does discriminate.**  Across
-all eighteen runs, no run opened a skill file.  Three catalogue rows,
-always loaded, never used.
+**The leak audit is the measurement that does discriminate** — and after
+the harness fix it discriminates in the catalogue's favour.  Across the
+eighteen re-run arms, **four runs opened a skill**, all on the security
+task: `security-audit` three times, `northstar-batch` three times,
+`northstar-verify` never.  The pre-fix runs reported zero opens for all
+three rows; that number was the harness's.
 
-**The catalogue paths were corrected after the runs.**  `runs/ablation.raw.json`
-carries the paths the runtime would actually emit.  The descriptions the
-model read are byte-identical to the ones it read during the runs; only
-the paths differ, and the rewrite asserts that before it writes.
+**The catalogue paths are correct in the re-run.**  The pre-fix runs
+named the repository's own skill paths and were rewritten afterwards to
+the paths a real run carries; the re-run installs the skills under
+`.northstar/skills/` and names them there from the start, so the
+recorded runs need no rewriting.  The descriptions the model read are
+byte-identical either way — the descriptions are the content, the paths
+are the address.
 
 **Wall-clock is not a finding.**  Three workers hitting the model
 channel at once made every worker's first run ~1400–1560s and every
