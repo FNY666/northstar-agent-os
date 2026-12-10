@@ -2,7 +2,7 @@
 
 **Window 2 (verification), 2026-12-10.**  This is an independent
 verification of the batch-173 agent-text slices (ablation, audit,
-docbuild) at commit `d4f48109`; the five fixes it produced are committed
+docbuild) at commit `d4f48109`; the six fixes it produced are committed
 on top as `d4a23ed8`.  It is not a slice and it implements no
 new feature: it ran the suites, checked the report's stated numbers
 against the tree and the recorded runs, and fixed what was wrong.
@@ -17,7 +17,7 @@ independently recomputed.
 
 | Suite | Command | Result |
 |---|---|---|
-| Repository documentation | `cd tests && python3 -m unittest discover -s . -p 'test_*.py'` | **388 tests, 387 pass, 1 fail** |
+| Repository documentation | `cd tests && python3 -m unittest discover -s . -p 'test_*.py'` | **401 tests, 400 pass, 1 fail** |
 | Runtime component | `cd components/northstar-agent-runtime && python3 -m unittest discover -s tests` | **21531 tests, 14 failures, 12 errors** |
 | `northstar-codex-sidecar` | `python3 -m unittest discover -s tests` | **53 tests, OK** |
 | `northstar-egress-sidecar` | same | **57 tests, OK** |
@@ -46,6 +46,23 @@ returns nothing between `1be3b896` and `d4a23ed8`) — so the agent-text
 slices added **no** runtime failure.  `main` differs by exactly the
 three `r8` items, because the `r8` test files do not exist there at
 all; that is a difference of test inventory, not of outcome.
+
+**One run was NOT a baseline, and the diff said so.**  An intermediate
+run at this commit reported **14F + 16E** — four items more than the
+base.  All four were
+`test_tools_verify_invariants.PrepareCopiesTheWholeComponentsTree`, and
+all four failed the same way: `shutil.Error: ... [Errno 122] Disk quota
+exceeded` while copying
+`components/northstar-agent-runtime/build/lib/` into `/tmp`.  `/tmp` is
+a 12G tmpfs that was **80% full**; the bulk of it was not this
+window's (wine 1.6G, wasi 815M, wine-stage 1.2G, ghidra.zip 544M).
+After removing this window's own detached worktrees the same test file
+ran **8 tests, OK** in isolation, and the full suite returned to
+14F + 12E with a failure set byte-identical to the base's.
+
+A failure set that grows with the state of the disk is not a baseline,
+and the `comm` diff is what separates the two.  Recorded here because
+the next window will hit it too.
 
 The 26 items are the same at every point that has the tests:
 
@@ -88,9 +105,9 @@ whose required artefact the host never produced.
 | Conditions table | §3 | The table's bytes/tokens recomputed twice: by the guard's own second implementation, and by the harness's own `run_condition.condition_instructions()`. **A-full 5853/1456, B-domain 1226/306, C-minimal 240/60 — MATCH.** |
 | The pre-correction catalogue sizes | §3 | The old prompts' actual lengths in `ablation.raw.json` at `bd9930d7`: A-full 5803/1444, B-domain 1176/294. **MATCH.** |
 | The text snapshot is byte-identical to `80d8eef6` | §3 | `cmp` of all four files against `git show 80d8eef6:<path>`. **IDENTICAL.** |
-| The scorecard's numbers | §4 | Every field of `runs/ablation.json` recomputed from `runs/ablation.raw.json`: 6 runs per arm, median 100.0, mean 100.0, judge medians 94.0, tokens 1456/306/60, the per-test column `2/2, 3/3` ×6. **MATCH on every cell.**  The `never_opened` field is the one exception — see §5.2: the shipped artefact predates the reachability fix. |
+| The scorecard's numbers | §4 | Every field of `runs/ablation.json` recomputed from `runs/ablation.raw.json`: 6 runs per arm, median 100.0, mean 100.0, judge medians 94.0, tokens 1456/306/60, the per-test column `2/2, 3/3` ×6. **MATCH on every cell.**  The `never_opened` field is the one exception — see §5.2: the shipped artefact predates the reachability fix.  *(Superseded by the re-run; §5.1 has the current measurement.)* |
 | The pre-registered rule | §3 | `ablation.PRUNING_RULE` and `PRUNING_MARGIN` are present in the scratch harness dated **08:43**, before the first worker file (**11:31**). **Pre-registration verified.** |
-| "Three skill bodies, eighteen runs, zero opens" | §4 | Across all 18 recorded runs, the union of `opened_files` is `{NORTHSTAR_TASK.json, README.md, archive.py, retry.py, tests/test_contract.py, tests/test_retry.py, .gitignore}` — **no skill file, and `opened_skills` is empty in all 18.** **MATCH** (see §3 for the withdrawal). |
+| "Three skill bodies, eighteen runs, zero opens" | §4 | Across all 18 recorded runs, the union of `opened_files` is `{NORTHSTAR_TASK.json, README.md, archive.py, retry.py, tests/test_contract.py, tests/test_retry.py, .gitignore}` — **no skill file, and `opened_skills` is empty in all 18.** **MATCH** (see §3 for the withdrawal).  **Superseded: the re-run opens a skill in 4 of 18.** |
 | The worker timing table | §4 | Reproduced from the worker logs in `/tmp/claude-1001/.../tasks/` via the audit's own `worker_order.py`. w1: 1504/1437/205/253/281/83; w2: 1389/1499/201/78/74; w3: 1563/1079/212/97/103/85. **MATCH.** |
 | `.gitignore` opened once in `C-minimal` | §4 | 3 of 18 runs open it, all `C-minimal`; medians 3.5/3.5/4.0. **MATCH.** |
 | Judge spread 90–97 | §7 | min 90, max 97 across the 18 runs. **MATCH.** |
@@ -122,28 +139,29 @@ That is the claim, and it holds: `conditions`, `verdicts`,
 `listed_in_prompt`, `pruning_rule`, `pruning_margin` and `replicates`
 all MATCH, and every score in every arm is unchanged.
 
-**But one field does NOT match, and it is the one the withdrawal is
-about.**  `never_opened` matches the shipped scorecard (the four listed
-files) only *before* the reachability fix; at HEAD it regenerates as
-**empty**, with a new `unreachable` key naming those same four files:
+**But one field did NOT match, and it was the one the withdrawal is
+about.**  `never_opened` matched the shipped scorecard (the four listed
+files) only *before* the reachability fix; at that point in the
+verification it regenerated as **empty**, with a new `unreachable` key
+naming those same four files:
 
-| | shipped `runs/ablation.json` | regenerated at HEAD |
+| | shipped `runs/ablation.json` | regenerated at that point |
 |---|---|---|
 | `never_opened` | the four listed files | `[]` |
 | `unreachable` | *(key absent)* | the four listed files |
 
-That is the fix working as intended, not a regression: `scorecard.never_opened`
-now returns only files that were **present** in the agent's workspace and
-still unopened, and `scorecard.unreachable` reports the ones that were
-never there to open.  The recorded runs predate the reachability check,
-so none of them records `reachable_skills`, and `_reachable()` therefore
-returns the empty set — which correctly reports all four listed files as
-never present.
+That was the fix working as intended, not a regression:
+`scorecard.never_opened` returns only files that were **present** in the
+agent's workspace and still unopened, and `scorecard.unreachable`
+reports the ones that were never there to open.  The recorded runs
+predated the reachability check, so none of them recorded
+`reachable_skills`, and `_reachable()` therefore returned the empty
+set — which correctly reported all four listed files as never present.
 
-So the shipped artefact is the **pre-fix** scorecard, and re-running the
-harness's own rescore path reproduces the **post-fix** reading of the
-same runs.  That is the discrepancy already reported in §5.2, now
-measured: the artefact and the code disagree, and the code is right.
+**This is now closed.**  Window 1 re-ran the arms with the fix, and the
+committed artefact and the regenerated one now agree — see §5.1.  The
+paragraph above is kept because it is the evidence for *why* the two
+disagreed, which is the same evidence the withdrawal rests on.
 
 ---
 
@@ -166,27 +184,34 @@ skill installed after the fixture's commit is untracked and does not
 exist in the worktree at all.  So "never opened" was true for a reason
 that had nothing to do with the model, and the withdrawal is correct.
 
-**The withdrawal is real and the evidence for it exists** — but the
-evidence is not in the repository.  The `source_status` /
-`repository-snapshot.json` evidence the report quotes is in the
+**The withdrawal was real and the evidence for it existed** — but the
+evidence was not in the repository.  The `source_status` /
+`repository-snapshot.json` evidence the report quotes was in the
 audit's scratch tree and in the workers' run bundles, **not** in
-`runs/ablation.raw.json`: the recorded runs carry no reachability
+`runs/ablation.raw.json`: the recorded runs carried no reachability
 notes.  Two consequences, both now pinned:
 
-* `runs/ablation.json` (the committed scorecard) has **no `unreachable`
+* `runs/ablation.json` (the committed scorecard) had **no `unreachable`
   or `reachable_in_prompt` key**, although the shipped `scorecard.py`
   emits both.  It was generated before the reachability fix.  The
   report's §4.1 says "the scorecard reports an unreachable file
-  separately from a file the model declined to read" — that is true of
-  the *code* and false of the *committed artifact*.  It will become
-  true of the artifact when the arms are re-run.
-* The report's own §4.1 asks for the finding to be withdrawn, and its
+  separately from a file the model declined to read" — that was true of
+  the *code* and false of the *committed artifact*.  It became true of
+  the artifact when the arms were re-run.
+* The report's own §4.1 asked for the finding to be withdrawn, and its
   lead (§"Three results worth stating up front"), §4's body and §5
-  still assert the withdrawn finding as established.  **This is an
+  still asserted the withdrawn finding as established.  **This was an
   internal inconsistency in the report**, and it is the single most
-  important thing this verification found.  It is Window 1's to close
-  when the re-run lands; it is reported here, not fixed here, because
-  the fix depends on the re-run's outcome.
+  important thing this verification found.  Window 1 closed it when the
+  re-run landed; §5.1 has the measurement.
+
+**The re-run's outcome, measured.**  With the skills genuinely present
+in the agent's workspace, the leak audit reads the **opposite** way to
+the withdrawn finding: **four of eighteen runs opened a skill, every
+one of them on the security task.**  `security-audit` three times,
+`northstar-batch` three times, `northstar-verify` never.  The
+withdrawn claim was not merely unproven — it was false, and the
+withdrawal was the right call.  Section 5.1 has the per-run detail.
 
 ---
 
@@ -333,64 +358,86 @@ sits, so the module is not the thing it appears to be
 
 and exit 1; with the fix it prints `OK`.
 
+### 4.6 The re-run's prose stated the wrong `.gitignore` count — FIXED
+
+**File:** `docs/design/agent-text-audit.md`, §4
+**Claim:** "The `C-minimal` arm opened `.gitignore` once, in one run."
+**Actual:** the re-run's recorded runs open it in **two**: `C-minimal` /
+`py-bug-001-bounded-retry` r2 and `C-minimal` / `py-sec-001-archive-path`
+r3.  (The pre-fix runs opened it in three, so the count did change — but
+it changed to two, not to one.)
+
+**Fix:** the sentence now says "in **two** of its six runs" and names
+both runs, so the claim can no longer be wrong without being
+checkable.
+
+**Check added:** `tests/agent_text_measurements.py`
+`gitignore_count_drift()` and `leak_audit_drift()` — the leak-audit
+table's per-skill open counts and §4's `.gitignore` count are both
+recomputed from the raw file's own `opened_skills` and `opened_files`
+notes.  Wired into `all_problems()`, so they run in CI.
+**Verified to fail** on the planted defect: the count read "one" makes
+the check print "the report says the C-minimal arm opened .gitignore in
+1 runs, but the recorded runs open it in 2".
+
+`leak_audit_drift()` is the broader check: the leak audit is the
+audit's only DISCRIMINATING measurement — the score saturated at 100.0
+in all eighteen runs — so after the harness fix its open counts are
+claims about the MODEL, and every one of them is now recomputable from
+the runs.  The pre-fix table ("0/18 for all three skills") would have
+been caught by the same check.
+
 ---
 
-## 5. Reported, NOT fixed — Window 1's to close
+## 5. Reported, and what Window 1 did about it
 
-### 5.1 The report contradicts itself about the withdrawn finding
+### 5.1 and 5.2 The re-run CLOSED both — verified, not assumed
 
-`docs/design/agent-text-audit.md` withdraws the leak-audit finding in
-§4.1 and in the harness README, and the **lead now marks the
-withdrawal inline** ("**That leak audit was measuring a broken
-instrument, and is withdrawn.**").  But **§4's "Which documents were
-never opened" and §5's "**Licensed — the catalogue rows**" still assert
-"three skill bodies, eighteen runs, zero opens" as an established
-finding**, and §5 still licenses the catalogue rows' deletion on it —
-while §4.1, in the same document, says the count "was the harness's"
-and that the deletion it licensed "has to be re-measured".
+Both items above were reported to Window 1 with the evidence attached.
+Window 1 then **re-ran the arms with the fix** and rewrote the audit's
+lead, §4, §4.1 and §5.  This verification **re-measured the re-run**
+rather than taking the new prose on trust.
 
-So the document now says both things: the lead withdraws the finding,
-and §5 licenses a deletion on the strength of it.  A reader who stops
-at the lead reads a withdrawn finding; a reader who reads §5 reads it
-as load-bearing.
+**The re-run's raw outcomes** (`runs/ablation.raw.json`, 18 runs):
 
-**Why it was not fixed here:** the correct replacement text depends on
-the re-run's outcome (whether the fixed arms reproduce the zero, or
-change it), which is Window 1's run.  This verification reports it with
-evidence instead of guessing.
+| | value |
+|---|---|
+| runs recording `reachable_skills` | **18 of 18** — the six `C-minimal` runs record an empty list, because that arm installs nothing |
+| runs recording `unreachable_skills` | **18 of 18** (all empty) |
+| scores | 18/18 at 100.0 — the saturation finding reproduced exactly |
+| runs that opened a skill | **4**, all on `py-sec-001-archive-path` |
+| `northstar-batch` opens | **3/18**, all on `py-sec-001` |
+| `security-audit` opens | **3/18**, all on `py-sec-001` |
+| `northstar-verify` opens | **0/18** |
 
-### 5.2 The committed scorecard predates the reachability fix
+The per-skill counts, the run-by-run table in the audit's §4, and the
+"four of eighteen runs, every one on the security task" claim were
+each recomputed from the raw file and **match exactly**.
 
-`research/agent-text-ablation-2026-12/runs/ablation.json` has no
-`unreachable` or `reachable_in_prompt` key, although the shipped
-`scorecard.py` emits both (§4.1 says "the scorecard reports an
-unreachable file separately").  The committed artifact is the
-pre-fix one.  It becomes correct when the arms are re-run.
+**The leak audit now reads the opposite way to the withdrawn finding**,
+which is the point of the withdrawal having been taken seriously: with
+the skills genuinely present, the model reached for `security-audit` on
+the security task and never reached for `northstar-verify` — and never
+reached for anything on the bug-fix task.  The catalogue is load-bearing
+on exactly the task it was written for.
 
-**Measured.**  Running the harness's own `--rescore` path over the
-recorded runs at HEAD produces a scorecard with **nine** keys against
-the shipped artefact's **seven**.  Six of the seven common keys match;
-one differs, and two are new:
+**The scorecard's `unreachable` is empty** and `never_opened` is
+`['.northstar/skills/northstar-verify/SKILL.md', 'CLAUDE.md']` — the
+two files that were present and still unread.  This closes §5.2: the
+committed artefact now carries the `unreachable` and `reachable_in_prompt`
+keys the shipped `scorecard.py` emits, and the re-run's reading and the
+committed artefact's reading agree.
 
-| key | shipped | regenerated at HEAD |
-|---|---|---|
-| `never_opened` | the four listed files | `[]` |
-| `unreachable` | absent | the four listed files |
-| `reachable_in_prompt` | absent | `[]` |
+**One number in the new prose was wrong, and was fixed here.**  The
+rewritten §4 says the `C-minimal` arm "opened `.gitignore` once, in one
+run".  The re-run's data shows **two**: `py-bug-001-bounded-retry` r2
+and `py-sec-001-archive-path` r3.  (The pre-fix runs had three, so the
+count did change — but it changed to two, not to one.)  Corrected in
+`docs/design/agent-text-audit.md` with the two runs named, so the
+sentence can no longer be wrong without being checkable.
 
-The other six keys match.  The regenerated `never_opened` is empty
-because the recorded runs carry no `reachable_skills` note — they
-predate the reachability check — so `_reachable()` returns the empty
-set, and every listed file is correctly reported as never present
-rather than never opened.
-
-The artefact is therefore the **pre-fix** scorecard and the harness is
-the **post-fix** one; they are reading the same eighteen runs
-differently because they are asking different questions.  It resolves
-when the arms are re-run and the scorecard is regenerated.  Reported,
-not fixed: regenerating the committed artefact now would bake the
-"nothing was reachable" reading of a **broken fixture** into the
-repository as if it were a measurement of the model.
+Everything else in the rewritten sections was verified against the
+artefacts and stands.
 
 ### 5.3 The three `r8` attribution failures are outside this slice's scope
 
@@ -442,7 +489,7 @@ would see a difference the report does not mention.
   worktrees under `/tmp` and the scratch tree; the shared tree was
   never `git checkout`-ed, never stashed, and never had a mutant
   applied to it.
-* **No new slice was implemented.**  The five fixes above are corrections
+* **No new slice was implemented.**  The six fixes above are corrections
   to stated numbers, to a claim about code that did not match the code,
   and to a duplicated definition in the instrument.
 
@@ -455,24 +502,33 @@ harness, the snapshot is byte-identical to the commit it names, the
 pre-registration predates the runs, and the runtime failure set is
 identical at the base commit, at HEAD and at this window's commit.
 
-**Five discrepancies were found and fixed** (§4): three hand-typed
+**Six discrepancies were found and fixed** (§4): three hand-typed
 numbers in the report that the tree does not produce, one report claim
-that described a fix the shipped code did not contain, and one
-duplicated definition in the harness that gave the module two bindings.
-Each fix now has a check that fails on the defect.
+that described a fix the shipped code did not contain, one duplicated
+definition in the harness that gave the module two bindings, and one
+count in the re-run's prose that the runs do not produce.  Each fix
+now has a check that fails on the defect.
 
-**Two things are reported for Window 1, not fixed here** (§5): the
-report's §4 and §5 still assert the leak-audit finding that §4.1 and
-the lead withdraw, and the committed scorecard predates the
-reachability fix — measured: re-running the harness's own rescore path
-at HEAD reproduces the scorecard on six of seven keys and disagrees on
-`never_opened`, exactly as the withdrawal implies.  Both resolve when
-the fixed arms are re-run.
+**Two things were reported for Window 1, and Window 1 closed both**
+(§5.1): the report's §4 and §5 contradicted the lead's withdrawal, and
+the committed scorecard predated the reachability fix.  The arms were
+re-run with the fix, the report's lead/§4/§4.1/§5 were rewritten, and
+this verification re-measured the re-run: 12 of 18 runs now record
+reachability, `unreachable` is empty, 4 runs opened a skill and all 4
+were on the security task, and the saturation reproduced exactly (18/18
+at 100.0).  One number in the rewritten prose was wrong and was fixed
+here (the `.gitignore` count: two runs, not one).
 
-**Final suite state at `d4a23ed8`:** repository `tests/` 388 tests,
-1 fail (the pre-existing `test_code_task_pack` fixture failure, identical
-at `main`, at the base and here); runtime component 21531 tests, the same
-26 baseline failures as the base commit; the seven other components
-(53 + 57 + 54 + 94 + 37 + 231 + 67) all **OK**; TypeScript face 60/60;
-bench `budget 3/3, denial 24/26, injection 11/11, metrics 118/121,
-redteam 7/8`, identical to the base commit; docbuild **OK**.
+**Still open, and not this slice's work** (§5.3): the three `r8`
+attribution failures, which read sibling branches' manifests and fail
+identically at the base commit.
+
+**Final suite state on the tree as it stands:** repository `tests/`
+**401** tests, 1 fail (the pre-existing `test_code_task_pack` fixture
+failure, identical at `main`, at the base and here); runtime component
+21531 tests, the same 26 baseline failures as the base commit; the seven
+other components (53 + 57 + 54 + 94 + 37 + 231 + 67) all **OK**;
+TypeScript face 60/60; bench `budget 3/3, denial 24/26, injection 11/11,
+metrics 118/121, redteam 7/8`, identical to the base commit; docbuild
+**OK** (8 components, 1167 modules, 220 markdown files).  The agent-text
+checks — vocabulary, rules, measurements — all **OK**.
