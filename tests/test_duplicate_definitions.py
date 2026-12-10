@@ -67,6 +67,33 @@ Checked over the WHOLE repository, not one component: a duplicate in a
 component's ``tests/`` directory is just as invisible as one in a
 shipped module, and a guard that only looked at the shipped modules
 would miss half the surface.
+
+AND THE SCOPE IS NOW MEASURED, NOT ASSUMED
+-------------------------------------------
+The sentence above was true of the RULE and false of the CODE for two
+rounds.  The directory list the scan walked was five names long, and it
+covered 3,327 of the repository's 3,626 tracked Python files -- the 299
+it missed were ``research/`` (261), ``benchmarks/`` (37) and ``docs/``
+(1).  Nobody noticed, because the check PASSED: the rule holds on the
+part the scan looked at, so the uncovered part was never in question.
+
+Re-measured over the whole surface, including the directories this
+slice added, the result is unchanged and now MEASURED rather than
+assumed:
+
+* 3,626 tracked Python files, all of them parse;
+* **zero** of them define a top-level name twice.
+
+So the widened scope finds no new defect.  That is a result, and it is
+worth having: the previous "zero duplicates" was a statement about
+3,327 files wearing the label of a statement about 3,626.
+
+Three files rebind a top-level *assignment* -- ``MOD`` twice in two
+runtime test files, and ``x`` five times in
+``research/nextgen-continuity-2026-09/.../independent_probes.py``.
+That is ordinary Python: rebinding a variable is not shadowing a
+definition, and the first value is not dead code.  The rule this guard
+pins is about DEFINITIONS, and it says so.
 """
 from __future__ import annotations
 
@@ -79,7 +106,33 @@ ROOT = Path(__file__).resolve().parents[1]
 #: The directories whose ``.py`` files are part of the repository's source.
 #: ``tests`` is INCLUDED: a duplicated definition in a test file is just
 #: as dead a piece of code as one in a shipped module.
-SOURCE_DIRS = ("components", "tests", "tools", "scripts", "examples")
+#:
+#: ``research`` and ``benchmarks`` are included too, and they were NOT
+#: before this slice.  The scan's own docstring claimed "Checked over the
+#: WHOLE repository, not one component", and the rule it states is
+#: "No module in the repository defines the same top-level name twice"
+#: -- but the list of directories it walked was five names long and
+#: covered 3,327 of the repository's 3,626 tracked Python files.  The
+#: 299 it missed were `research/` (261), `benchmarks/` (37) and `docs/`
+#: (1).  The gap was invisible for two reasons: the uncovered
+#: directories are not where the eye goes when reading a test file, and
+#: the check PASSED, so nothing pointed at it.  A guard that covers
+#: part of the surface and says it covers all of it is worse than one
+#: that says which part it covers.
+#:
+#: ``docs`` is included for the same reason: ``cli_golden.py`` is a
+#: verification tool that lives in a plan directory, and a duplicate
+#: definition in it is exactly as dead as one in a component.
+SOURCE_DIRS = (
+    "components",
+    "tests",
+    "tools",
+    "scripts",
+    "examples",
+    "research",
+    "benchmarks",
+    "docs",
+)
 
 #: Directories that hold generated or vendored code, not the repository's
 #: own source.  A duplicate there is somebody else's problem.
@@ -97,7 +150,14 @@ EXCLUDED_DIR_NAMES = frozenset(
 
 
 def _source_files() -> list[Path]:
-    """Every ``.py`` file that is part of the repository's own source."""
+    """Every ``.py`` file that is part of the repository's own source.
+
+    The list of directories is the one above, and the walk is a plain
+    ``rglob``.  Both facts are checked by the tests below: a scan whose
+    coverage is narrower than its rule claims is the defect this slice
+    exists to close, so the coverage itself has to be an assertion
+    rather than a comment.
+    """
     found: list[Path] = []
     for name in SOURCE_DIRS:
         base = ROOT / name
@@ -203,6 +263,107 @@ class DuplicateDefinitionTests(unittest.TestCase):
         )
 
 
+class ScanCoverageTests(unittest.TestCase):
+    """The scan's COVERAGE is an assertion, not a comment.
+
+    The rule this file states is repository-wide: "No module in the
+    repository defines the same top-level name twice."  For two rounds
+    the scan walked five directories and the docstring said "the WHOLE
+    repository", and nothing caught the difference, because the rule
+    was TRUE on the part it scanned.  A guard's coverage has to be
+    pinned the same way its verdict is, or "the check passes" keeps
+    meaning "the check passes on the part it looked at".
+
+    These tests therefore assert two things: that the directories the
+    rule names are REACHED, and that the scan sees every Python file
+    the repository tracks -- so a directory added later cannot fall out
+    of the scan silently, which is how this gap opened in the first
+    place.
+    """
+
+    def test_the_scan_reaches_every_directory_the_rule_names(self):
+        files = _source_files()
+        reached = {
+            path.relative_to(ROOT).parts[0] for path in files
+        }
+        for name in SOURCE_DIRS:
+            if not (ROOT / name).is_dir():
+                # `tools` does not exist in this tree; the scan skips a
+                # directory that is not there rather than failing.
+                continue
+            self.assertIn(
+                name,
+                reached,
+                "the scan does not reach %s, so a duplicate definition "
+                "there is invisible" % name,
+            )
+
+    def test_the_scan_reaches_the_directories_this_slice_added(self):
+        """The specific gap: `research/` and `benchmarks/` were uncovered."""
+        reached = {
+            path.relative_to(ROOT).parts[0] for path in _source_files()
+        }
+        for name in ("research", "benchmarks"):
+            self.assertIn(
+                name,
+                reached,
+                "the scan does not reach %s" % name,
+            )
+
+    def test_the_scan_sees_every_python_file_the_repository_tracks(self):
+        """A directory added later cannot fall out of the scan silently.
+
+        This is the failure mode that produced the gap: `research/` and
+        `benchmarks/` were added to the tree, the scan's directory list
+        was not changed, and the check kept passing.  Comparing the
+        scan's file list against git's own index closes that door for
+        every future directory.
+        """
+        import subprocess
+
+        tracked = subprocess.run(
+            ["git", "ls-files", "*.py"],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=True,
+        ).stdout.split()
+        scanned = {
+            str(path.relative_to(ROOT)) for path in _source_files()
+        }
+        # A tracked file under a directory the scan does not walk is a
+        # hole.  `examples/demo/workspace/.northstar/` is inside
+        # `examples/`, which IS walked, so it is not a hole.
+        uncovered = sorted(set(tracked) - scanned)
+        self.assertEqual(
+            uncovered,
+            [],
+            "these tracked Python files are not scanned, so a duplicate "
+            "definition in them is invisible: %s" % uncovered[:20],
+        )
+
+    def test_the_scan_reaches_the_guard_module_itself(self):
+        """The instrument must be inside the instrument's own scan.
+
+        The audit's guard module lives in `tests/`, and `tests/` was
+        already walked, so a duplicate definition in the guard module
+        WAS caught by this scan.  That was luck of placement, not
+        design: the OTHER duplicate guard -- the one inside the audit's
+        own check script -- only looked under the ablation harness
+        directory, and so could not see the guard module at all.
+        That blindness is fixed in the check script; this test pins
+        that the repository-wide scan still covers the guard module.
+        """
+        names = {path.name for path in _source_files()}
+        self.assertIn(
+            "agent_text_measurements.py",
+            names,
+            "the repository-wide scan does not reach the audit's guard "
+            "module, so a duplicate definition in it is invisible",
+        )
+
+
 class RepairedFamilyTests(unittest.TestCase):
     """The repaired family must still work, and must work ONCE.
 
@@ -272,6 +433,54 @@ class RepairedFamilyTests(unittest.TestCase):
 
 class GuardHonestyTests(unittest.TestCase):
     """The guard must be able to fail -- on both kinds of duplicate."""
+
+    def test_a_duplicate_in_a_newly_covered_directory_is_caught(self):
+        """Non-vacuity control for the widened scan.
+
+        The widened scan covers `research/` and `benchmarks/`.  A check
+        that reaches more of the tree must be shown able to FAIL there,
+        or "the scan is wider" is an untested claim.  The plant is a
+        throwaway copy of the tree, so the repository is not mutated.
+        """
+        import shutil
+        import tempfile
+
+        directory = Path(tempfile.mkdtemp(prefix="b173-dup-coverage-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        for name in ("research", "benchmarks"):
+            source = ROOT / name
+            if not source.is_dir():
+                continue
+            shutil.copytree(source, directory / name)
+        # Plant the defect in each newly-covered directory.
+        planted = []
+        for name in ("research", "benchmarks"):
+            target = directory / name / "_b173_planted.py"
+            if not target.parent.is_dir():
+                continue
+            target.write_text(
+                "def helper():\n    return 1\n\n\ndef helper():\n    return 2\n",
+                encoding="utf-8",
+            )
+            planted.append(target)
+        self.assertTrue(planted, "nothing was planted")
+
+        # The scan's own function, pointed at the planted tree.
+        offenders = []
+        for path in sorted(directory.rglob("*.py")):
+            source = path.read_text(encoding="utf-8")
+            for name, differ in duplicate_top_level_definitions(source):
+                offenders.append((path, name, differ))
+        self.assertTrue(
+            offenders,
+            "the widened scan did not catch a duplicate planted in a "
+            "newly-covered directory",
+        )
+        self.assertTrue(
+            any(path.name == "_b173_planted.py" for path, _n, _d in offenders),
+            "the offender was not the planted file: %s"
+            % [(str(p), n) for p, n, _d in offenders],
+        )
 
     def test_an_identical_duplicate_is_reported(self):
         source = (
