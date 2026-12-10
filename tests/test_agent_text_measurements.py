@@ -7,6 +7,7 @@ are wrong.  A check that has only ever passed is not a check.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -582,6 +583,75 @@ class FinerMetricDriftTests(unittest.TestCase):
         problems = measurements.finer_metric_drift(tree)
         self.assertTrue(problems)
         self.assertIn("carry no model_tests_written", " ".join(problems))
+
+
+class FinerMetricOverlapTests(unittest.TestCase):
+    """Section 4.2's claim about the arms' OVERLAP must match the runs.
+
+    The section says the two distributions overlap and then says how:
+    "the maximum of `C-minimal` (15) is above **every** catalogue run".
+    That qualifier is a claim about the data, not a turn of phrase, and
+    the report got it wrong: it said "above every catalogue run **but
+    one**" when the runs say above every one of them.  A reader who
+    took the qualifier at face value would have been told the arms
+    overlap more than they do.
+
+    The check is here so the qualifier cannot drift again, and the
+    control is here so the check cannot pass silently.
+    """
+
+    def _tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-overlap-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        runs = directory / "research/agent-text-ablation-2026-12/runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        source = ROOT / "research/agent-text-ablation-2026-12/runs/ablation.raw.json"
+        shutil.copy2(source, runs / "ablation.raw.json")
+        return directory
+
+    def _plant(self, tree: Path, replacement: str) -> None:
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        planted = re.sub(
+            r"is above\s+\*\*every\*\* catalogue run", replacement, text
+        )
+        self.assertNotEqual(planted, text, "the plant did not apply")
+        report.write_text(planted, encoding="utf-8")
+
+    def test_the_real_tree_has_no_overlap_drift(self):
+        self.assertEqual(measurements._finer_metric_overlap_drift(ROOT), [])
+
+    def test_the_hedged_claim_is_reported(self):
+        """The control: the defect this check was written for.
+
+        "above every catalogue run but one" is what the report said;
+        the runs say above every one of them.
+        """
+        tree = self._tree()
+        self._plant(tree, "is above every catalogue run but one")
+        problems = measurements._finer_metric_overlap_drift(tree)
+        self.assertTrue(problems, "the hedged claim was not reported")
+        self.assertIn("but 1", " ".join(problems))
+
+    def test_a_different_hedge_is_reported(self):
+        tree = self._tree()
+        self._plant(tree, "is above every catalogue run but two")
+        problems = measurements._finer_metric_overlap_drift(tree)
+        self.assertTrue(problems, "the hedged claim was not reported")
+        self.assertIn("but 2", " ".join(problems))
+
+    def test_the_claim_is_read_across_a_line_break(self):
+        """The report wraps its prose, and the claim spans the break.
+
+        A pattern that required the phrase on one line would not match
+        the report's own wording -- and would pass silently, which is
+        the failure mode this module now treats as a defect.
+        """
+        tree = self._tree()
+        self._plant(tree, "is above\n**every** catalogue run")
+        self.assertEqual(measurements._finer_metric_overlap_drift(tree), [])
 
 
 class SectionLookupTests(unittest.TestCase):

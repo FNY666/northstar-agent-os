@@ -836,7 +836,13 @@ catalogue-bearing arms against `C-minimal`, the medians are 7.0 and 4.0,
 and **both** of the `C-minimal` runs that wrote no tests at all are in
 that arm, while neither catalogue arm contains one.  The minimum of the
 catalogue arms (3) is above the minimum of `C-minimal` (0); the maximum
-of `C-minimal` (15) is above every catalogue run but one.
+of `C-minimal` (15) is above **every** catalogue run.
+
+That last fact is the one that keeps this a route rather than a result.
+The two distributions overlap: `C-minimal`'s best run wrote 15 of its
+own tests and the catalogue arms' worst wrote 3.  The medians order
+the arms, but the ranges do not separate them, and a reader who is
+shown only the medians would be told more than the data says.
 
 **What it measures is not correctness.**  In all eighteen runs the
 model's own tests **all passed** — `own_tests_passed` equals
@@ -1237,7 +1243,7 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 426 tests) | 425 pass, 1 fail |
+| `tests/` (repository documentation, 430 tests) | 429 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |

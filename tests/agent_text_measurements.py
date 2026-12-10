@@ -623,6 +623,101 @@ def finer_metric_drift(root: Path = ROOT) -> list[str]:
             % (low, high, min(every), max(every))
         )
     problems.extend(_finer_metric_table_drift(root, counts))
+    problems.extend(_finer_metric_overlap_drift(root, counts))
+    return problems
+
+
+#: The prose's claim about the two distributions' overlap:
+#: ``the maximum of `C-minimal` (15) is above **every** catalogue run``.
+#:
+#: The pattern matches across WHITESPACE, because the report wraps its
+#: prose at about 78 columns and this claim spans a line break.  A
+#: pattern that required the phrase on one line would not match the
+#: report's own wording -- and would pass silently, which is the
+#: failure mode this module now treats as a defect.
+_FINER_OVERLAP = re.compile(
+    r"the\s+maximum\s+of\s+`C-minimal`\s*\((?P<value>\d+)\)\s+is\s+above\s+"
+    r"(?P<qualifier>\*\*every\*\*|every)\s+catalogue\s+run"
+    r"(?P<hedge>\s+but\s+(?P<count>one|two|three|\d+))?"
+)
+
+
+def _finer_metric_overlap_drift(
+    root: Path = ROOT,
+    counts: dict[str, list[int]] | None = None,
+) -> list[str]:
+    """Section 4.2's claim about the arms' OVERLAP must match the runs.
+
+    The section says the two distributions overlap, and it says how:
+    that `C-minimal`'s best run is above every catalogue run, or above
+    all but one, or above some other number of them.  Each of those is
+    a different claim about the data, and each one is checkable.
+
+    This is the check that would have caught "above every catalogue run
+    but one" when the runs say **every**.  A qualifier is a claim about
+    how the arms overlap, and it is the kind of claim a reader takes
+    for the substance rather than for the wording -- so it is held to
+    the runs like every other number in the report.
+    """
+    if counts is None:
+        counts = _model_tests_written(root)
+    if not counts:
+        return []
+    section = _section(
+        _report_text(root), "The finer metric: the score's escape route"
+    )
+    if not section:
+        return [
+            "the report has no section 4.2, so its claim about the arms' "
+            "overlap cannot be checked against the recorded runs"
+        ]
+    catalogue = [
+        value
+        for condition, values in counts.items()
+        if condition != "C-minimal"
+        for value in values
+    ]
+    minimal = counts.get("C-minimal") or []
+    if not catalogue or not minimal:
+        return []
+    stated = _FINER_OVERLAP.search(section)
+    if stated is None:
+        return []
+    problems: list[str] = []
+    value = int(stated.group("value"))
+    if value != max(minimal):
+        problems.append(
+            "the report says C-minimal's maximum is %d; the runs say %d"
+            % (value, max(minimal))
+        )
+    above = sum(1 for item in catalogue if item < max(minimal))
+    every = stated.group("qualifier").strip("*") == "every"
+    hedge = stated.group("hedge")
+    if hedge:
+        # The claim is HEDGED: "above every catalogue run but one".  The
+        # hedge is a number, and the number is a claim.
+        words = {"one": 1, "two": 2, "three": 3}
+        try:
+            exempt = int(stated.group("count"))
+        except (TypeError, ValueError):
+            exempt = words.get(stated.group("count"), 0)
+        if above != len(catalogue) - exempt:
+            problems.append(
+                "the report says C-minimal's maximum is above every "
+                "catalogue run but %d; it is above %d of %d"
+                % (exempt, above, len(catalogue))
+            )
+        return problems
+    if every and above != len(catalogue):
+        problems.append(
+            "the report says C-minimal's maximum is above EVERY catalogue "
+            "run; it is above %d of %d" % (above, len(catalogue))
+        )
+    if not every and above == len(catalogue):
+        problems.append(
+            "the report hedges C-minimal's maximum against the catalogue "
+            "runs; it is above ALL %d of them" % len(catalogue)
+        )
     return problems
 
 
