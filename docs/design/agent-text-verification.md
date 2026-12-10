@@ -513,11 +513,13 @@ now has a check that fails on the defect.
 (§5.1): the report's §4 and §5 contradicted the lead's withdrawal, and
 the committed scorecard predated the reachability fix.  The arms were
 re-run with the fix, the report's lead/§4/§4.1/§5 were rewritten, and
-this verification re-measured the re-run: 12 of 18 runs now record
-reachability, `unreachable` is empty, 4 runs opened a skill and all 4
-were on the security task, and the saturation reproduced exactly (18/18
-at 100.0).  One number in the rewritten prose was wrong and was fixed
-here (the `.gitignore` count: two runs, not one).
+this verification re-measured the re-run: all 18 runs now carry the
+reachability notes, 12 of them non-empty (the six `C-minimal` runs
+record an empty list, because that arm installs nothing), `unreachable`
+is empty, 4 runs opened a skill and all 4 were on the security task,
+and the saturation reproduced exactly (18/18 at 100.0).  One number in
+the rewritten prose was wrong and was fixed here (the `.gitignore`
+count: two runs, not one).
 
 **Still open, and not this slice's work** (§5.3): the three `r8`
 attribution failures, which read sibling branches' manifests and fail
