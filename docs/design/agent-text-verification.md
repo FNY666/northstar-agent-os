@@ -105,13 +105,13 @@ whose required artefact the host never produced.
 | Conditions table | §3 | The table's bytes/tokens recomputed twice: by the guard's own second implementation, and by the harness's own `run_condition.condition_instructions()`. **A-full 5853/1456, B-domain 1226/306, C-minimal 240/60 — MATCH.** |
 | The pre-correction catalogue sizes | §3 | The old prompts' actual lengths in `ablation.raw.json` at `bd9930d7`: A-full 5803/1444, B-domain 1176/294. **MATCH.** |
 | The text snapshot is byte-identical to `80d8eef6` | §3 | `cmp` of all four files against `git show 80d8eef6:<path>`. **IDENTICAL.** |
-| The scorecard's numbers | §4 | Every field of `runs/ablation.json` recomputed from `runs/ablation.raw.json`: 6 runs per arm, median 100.0, mean 100.0, judge medians 94.0, tokens 1456/306/60, the per-test column `2/2, 3/3` ×6. **MATCH on every cell.**  The `never_opened` field is the one exception — see §5.2: the shipped artefact predates the reachability fix.  *(Superseded by the re-run; §5.1 has the current measurement.)* |
+| The scorecard's numbers | §4 | Every field of `runs/ablation.json` recomputed from `runs/ablation.raw.json`: 6 runs per arm, median 100.0, mean 100.0, judge medians 94.0, tokens 1456/306/60, the per-test column `2/2, 3/3` ×6. **MATCH on every cell.**  The `never_opened` field was the one exception at the time — see §5.2: the shipped artefact predated the reachability fix.  **Now closed: the re-run's scorecard agrees with the runs on all nine keys, byte-identically — §10.6.** |
 | The pre-registered rule | §3 | `ablation.PRUNING_RULE` and `PRUNING_MARGIN` are present in the scratch harness dated **08:43**, before the first worker file (**11:31**). **Pre-registration verified.** |
 | "Three skill bodies, eighteen runs, zero opens" | §4 | Across all 18 recorded runs, the union of `opened_files` is `{NORTHSTAR_TASK.json, README.md, archive.py, retry.py, tests/test_contract.py, tests/test_retry.py, .gitignore}` — **no skill file, and `opened_skills` is empty in all 18.** **MATCH** (see §3 for the withdrawal).  **Superseded: the re-run opens a skill in 4 of 18.** |
 | The worker timing table | §4 | Reproduced from the worker logs in `/tmp/claude-1001/.../tasks/` via the audit's own `worker_order.py`. w1: 1504/1437/205/253/281/83; w2: 1389/1499/201/78/74; w3: 1563/1079/212/97/103/85. **MATCH.** |
-| `.gitignore` opened once in `C-minimal` | §4 | 3 of 18 runs open it, all `C-minimal`; medians 3.5/3.5/4.0. **MATCH.** |
+| `.gitignore` opened once in `C-minimal` | §4 | 3 of 18 runs open it, all `C-minimal`; medians 3.5/3.5/4.0. **MATCH.** **Superseded by the re-run: 2 of the 6 `C-minimal` runs (`py-bug-001` r2, `py-sec-001` r3) — see §4.6.** |
 | Judge spread 90–97 | §7 | min 90, max 97 across the 18 runs. **MATCH.** |
-| Model wrote 0–21 of its own tests | §4 | `model_tests_written` min 0, max 21. **MATCH.** |
+| Model wrote 0–21 of its own tests | §4 | **SUPERSEDED.** The re-run's `model_tests_written` is min **0**, max **15** — not 21, which was the *pre-fix* run's value. The report's 0–21 was a real drift; see §9.1. |
 | The pack has 24 tasks | §4, §7 | `benchmarks/code-tasks/v1/manifest.json` holds **24** tasks, all with a fixture; 22 unused. **MATCH.** |
 | The vocabulary's 19/9/16 | §2 | `agent_text_vocabulary.SUBSYSTEMS/BOUNDARIES/ATTACK_CLASSES`: **19/9/16.** **MATCH.** |
 | The two missing-module defects | §2 | `approval-binding → approval_chain.py`, `durable-gateway → components/northstar-durable-run/action_gateway.py`; the names the skill's prose gives (`approval_binding.py`, `action_gateway.py` in the runtime) **do not exist**. **MATCH.** |
@@ -659,10 +659,10 @@ for the third time in its own instrument.
 |---|---|
 | Repository `tests/` | **430 tests, 429 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
 | agent-text guards | 22 + 35 + 12 + 10 + 56 = **135 tests, all OK** |
-| `tests/agent_text_measurements.py` | OK — 52 tests (was 27) |
+| `tests/test_agent_text_measurements.py` | OK — 56 tests (was 27) |
 
 The baseline before this slice was **408 pass, 1 fail**; the slice
-adds 17 passing tests and no new failures.
+adds 29 passing tests and no new failures.
 
 **No component code was touched.**  `git diff --name-only 1be3b896..HEAD
 -- components/` remains empty.
@@ -701,3 +701,201 @@ into an error, and every claim the report is supposed to make into a
 **Suites after the sweep.**  Repository `tests/`: **426 tests, 425
 pass, 1 fail** — the same pre-existing `test_code_task_pack` failure.
 Agent-text guards: **135 tests, all OK**.
+
+---
+
+## 10. Re-verification of the silent-pass sweep and the overlap claim, 2026-12-10
+
+Four commits landed since §9: `d67abddc` (the silent-pass sweep),
+`ff0ee88f` (the arms' overlap claim), and `8648f427` (the suite
+counts).  All three are re-measured here.
+
+### 10.1 The sweep's claim, reproduced independently
+
+`d67abddc` says ten of the eleven checks "were checking nothing" —
+that each was pointed at a report whose section heading had been
+renamed, found nothing, and reported no problems.
+
+**The probe was re-run here from scratch**, not taken from the
+commit: a copy of the report was made with every heading in
+`SECTIONS_A_CHECK_READS` renamed, and each check was asked what it
+said.
+
+| Check | Renamed section | Real tree |
+|---|---|---|
+| `leak_audit_drift` | complains | quiet |
+| `scorecard_drift` | complains | quiet |
+| `saturation_drift` | complains | quiet |
+| `finer_metric_drift` | complains | quiet |
+| `condition_drift` | complains | quiet |
+| `classification_total_drift` | complains | quiet |
+| `classification_drift` | complains | quiet |
+| `inventory_table_drift` | complains | quiet |
+| `gitignore_count_drift` | complains | quiet |
+| `pruning_drift` | complains | quiet |
+| `total_drift` | complains | quiet |
+
+**11 of 11 complain; 11 of 11 are quiet on the real tree.**  The claim
+holds.
+
+### 10.2 But a renamed section is the WEAKEST form of the defect
+
+A check that complains when its section is gone is necessary, not
+sufficient.  The question that matters is whether each check catches a
+**number that is wrong**.  Every check was therefore given a planted
+numeric drift — the report edited, the runs untouched — and the
+failure message read.
+
+| Check | Planted drift | Caught? |
+|---|---|---|
+| `scorecard_drift` | `A-full` median 100.0 → 90.0 | yes — "the scorecard says A-full has median 90.0; the runs give 100.0" |
+| `scorecard_drift` | `A-full` runs 6 → 7 | yes |
+| `saturation_drift` | spread "zero" → "seven" | yes — the claim no longer parses, and the check says so |
+| `finer_metric_drift` | range 0–15 → 0–21 | yes — "the recorded runs wrote 0 to 15" |
+| `finer_metric_drift` | `A-full` median 7.5 → 8.5 | yes |
+| `finer_metric_drift` | `A-full` range 3–14 → 3–15 | yes |
+| `leak_audit_drift` | `northstar-batch` opened 3/18 → 5/18 | yes |
+| `pruning_drift` | `CLAUDE.md` after 4487 → 9999 | yes — "the tree says 4487" |
+| `total_drift` | pruning total 21144 → 20000 | yes — "the rows sum to 21883->21144" |
+| `classification_drift` | `CLAUDE.md` irreducible 3692 → 3000 | yes |
+| `classification_total_drift` | total 22022 → 22023 | yes |
+| `classification_total_drift` | share 7.6% → 7.7% | yes |
+| `inventory_table_drift` | `CLAUDE.md` bytes 4625 → 4626 | yes |
+| `condition_drift` | `A-full` bytes 5853 → 5854 | yes — "the text is 5853" |
+| `condition_drift` | `C-minimal` tokens 60 → 61 | yes — "the text is 60" |
+| `gitignore_count_drift` | two runs → three runs | yes — "the recorded runs open it in 2" |
+
+**15 of 15 numeric drifts are caught.**  No check is merely a
+presence check in disguise.
+
+### 10.3 The overlap claim, and its guard
+
+`ff0ee88f` says §4.2's "the maximum of `C-minimal` (15) is above
+every catalogue run **but one**" was wrong, and that the runs say
+**every**.
+
+Measured from `runs/ablation.raw.json`:
+
+```
+catalogue arms, pooled   3 3 4 5 6 6 8 10 11 13 14 14
+C-minimal                0 0 4 4 10 15
+```
+
+`C-minimal`'s maximum is 15, and every one of the twelve catalogue
+runs is below 15 — so **12 of 12**, and "but one" understated the
+overlap.  **The defect was real.**  The report now says "above
+**every** catalogue run" and adds that the two distributions overlap
+and that the ranges do not separate the arms.
+
+The new guard `_finer_metric_overlap_drift` was given three planted
+claims and catches all three:
+
+| Planted | Caught? |
+|---|---|
+| "above every catalogue run but one" | yes — "it is above 12 of 12" |
+| "above every catalogue run but two" | yes |
+| `C-minimal`'s maximum stated as 14 | yes — "the runs say 15" |
+
+### 10.4 The significance figures, recomputed a third time
+
+§9.2 recomputed them once; they are recomputed here from scratch, by
+a two-sided Mann–Whitney U with the tie correction, over the recorded
+counts.
+
+| Contrast | Window 1's figure | Recomputed here |
+|---|---|---|
+| `A-full` vs `C-minimal` | z = 0.88, **p = 0.38** | z = 0.89, **p = 0.373** |
+| `B-domain` vs `C-minimal` | p = 0.34 | **p = 0.334** |
+| `A-full` vs `B-domain` | p = 0.75 | **p = 0.747** |
+
+**MATCH.**  The report's reading — suggestive direction, not a
+significant result — is the correct one for these numbers, and the
+report says so in those words.
+
+### 10.5 The other §4.2 claims, re-derived
+
+| Claim | Measured | Match? |
+|---|---|---|
+| "both of the `C-minimal` runs that wrote no tests at all are in that arm, while neither catalogue arm contains one" | `C-minimal` has two 0s; the twelve catalogue runs are 3,3,4,5,6,6,8,10,11,13,14,14 — no 0 | yes |
+| "the minimum of the catalogue arms (3) is above the minimum of `C-minimal` (0)" | 3 > 0 | yes |
+| "In all eighteen runs the model's own tests **all passed**" | `own_tests_passed == own_tests_total` in **18 of 18** | yes |
+| "the medians are 7.0 and 4.0" | catalogue pooled median 7.0; `C-minimal` median 4.0 | yes |
+| "every arm's blind-judge median was **94.0**" | `A-full` 94.0, `B-domain` 94.0, `C-minimal` 94.0 | yes |
+
+### 10.6 The scorecard is still reproducible from the patches
+
+The harness's own `--rescore` path was run again at `8648f427`, in a
+fresh detached worktree, over all eighteen recorded runs:
+
+```
+rescore py-bug-001-bounded-retry A-full r1: score=100.0 public=1/1 hidden=True
+... (18 runs) ...
+0 of 18 runs changed score
+```
+
+**0 of 18 changed.**  The regenerated scorecard was then compared with
+the committed one **key by key**:
+
+| Key | Match |
+|---|---|
+| `conditions` | yes |
+| `listed_in_prompt` | yes |
+| `never_opened` | yes |
+| `pruning_margin` | yes |
+| `pruning_rule` | yes |
+| `reachable_in_prompt` | yes |
+| `replicates` | yes |
+| `unreachable` | yes |
+| `verdicts` | yes |
+
+**9 of 9 match, and the two are byte-identical** (sorted keys).  This
+is stronger than §2.2's measurement, which found six of seven common
+keys matching: `never_opened` was the one exception there, and the
+re-run's scorecard now agrees with the runs on all nine.
+
+`fill_scorecard.py`, which regenerates the report's scorecard *table*
+from the runs, reports **`changed: False`** — the table in
+`docs/design/agent-text-audit.md` is exactly what the recorded runs
+produce, and no hand-editing has crept in.
+
+### 10.7 Suites at `8648f427`
+
+Every suite was run at the settled HEAD.
+
+| Suite | Result | Window 1's claim |
+|---|---|---|
+| Repository `tests/` | **430 tests, 429 pass, 1 fail** | 430 / 429 / 1 — **match** |
+| agent-text guards | 22 + 35 + 12 + 10 + 56 = **135, all OK** | 135 — **match** |
+| `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes | match |
+| `tests/agent_text_rules.py` | OK | match |
+| `tests/agent_text_measurements.py` | OK | match |
+| Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` | match |
+| Doc build | **OK** — 8 components, 1167 modules, 222 markdown files | match |
+| Runtime component | 21531 tests, **14F + 12E** — the failure set measured at the base commit `1be3b896` in a detached worktree and unchanged; `components/` is byte-identical since the last measurement (`git diff --stat 2aa4e97c HEAD -- components/` is empty) | match |
+
+The single repository failure is the pre-existing
+`test_code_task_pack` fixture failure, which fails identically at the
+base commit.
+
+### 10.8 What this pass found
+
+**One discrepancy in my own report, fixed:** §2.1's row "Model wrote
+0–21 of its own tests" was a *stale* claim of the kind this report
+exists to catch — it still asserted 21 after §9.1 had measured 15.
+That row now records the supersession, and the `.gitignore` row above
+it (which still read "3 of 18 runs open it, all `C-minimal`") is
+marked superseded too.
+
+**No discrepancy in Window 1's new work.**  Every claim in `d67abddc`,
+`ff0ee88f` and `8648f427` was reproduced from the tree or the runs:
+the eleven silent checks, the overlap claim, the significance figures,
+the median and own-test claims, and the suite counts.
+
+**The one thing the audit does not check** is worth stating plainly:
+the scorecard's *blind-judge* and *instruction-token* columns are
+read by no guard.  Both were verified here against the runs (judge
+medians 94.0/94.0/94.0, tokens 1456/306/60 — all matching), but a
+future drift in either would go uncaught.  That is a gap in the
+instrument, not a discrepancy in the report, and it is reported here
+rather than fixed, because fixing it is a new slice and this window
+does not build slices.
