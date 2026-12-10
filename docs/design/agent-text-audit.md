@@ -1308,7 +1308,7 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
 | `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
-| `tests/test_agent_text_measurements.py` | OK — 79 tests |
+| `tests/test_agent_text_measurements.py` | OK — 81 tests |
 | `tests/test_agent_text_inventory.py` | OK — 22 tests |
 | `tests/test_agent_text_rules.py` | OK — 12 tests |
 | `tests/test_agent_text_vocabulary.py` | OK — 10 tests |

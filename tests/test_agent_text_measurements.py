@@ -21,6 +21,40 @@ import agent_text_measurements as measurements  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _SUITES_THE_RESULTS_TABLE_NAMES() -> list[str]:
+    """The test files the report's results table names, read from it.
+
+    Two throwaway trees in this file need the test files the results
+    table names -- the suite-count check reads them, and complains
+    about a suite that is not in the tree.  Those lists used to be
+    written out by hand, and they were WRONG the moment the report
+    gained a row: this slice added
+    ``tests/test_duplicate_definitions.py`` to the table, and the
+    hand-written list did not follow, so the sweep's "the real tree is
+    quiet" half failed in a fresh worktree and passed in the working
+    tree.
+
+    That is the same defect this module exists to catch -- a copy that
+    drifts from its source -- with the copy in the TEST rather than in
+    the report.  So the list is READ from the report instead of written
+    beside it, and it cannot drift.
+    """
+    text = measurements._report_text(ROOT)
+    section = measurements._section(text, "Test results")
+    names = re.findall(r"^\|\s*`([^`]+)`\s*\|", section, re.MULTILINE)
+    suites = [
+        name
+        for name in names
+        if name.startswith("tests/") and name.endswith(".py")
+    ]
+    if not suites:
+        raise AssertionError(
+            "the report's results table names no test files, so the "
+            "throwaway trees cannot be built from it"
+        )
+    return suites
+
+
 class MeasurementDriftTests(unittest.TestCase):
     """The check fires on drift, and stays quiet when there is none."""
 
@@ -972,13 +1006,7 @@ class SilentPassTests(unittest.TestCase):
         # complain about suites that are really there, and the
         # "the real tree is quiet" half of this test would fail for a
         # reason that has nothing to do with the report.
-        for relative in (
-            "tests/test_agent_text_ablation_reachability.py",
-            "tests/test_agent_text_inventory.py",
-            "tests/test_agent_text_measurements.py",
-            "tests/test_agent_text_rules.py",
-            "tests/test_agent_text_vocabulary.py",
-        ):
+        for relative in _SUITES_THE_RESULTS_TABLE_NAMES():
             target = directory / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / relative, target)
@@ -1223,13 +1251,7 @@ class SuiteCountDriftTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
-        for relative in (
-            "tests/test_agent_text_ablation_reachability.py",
-            "tests/test_agent_text_inventory.py",
-            "tests/test_agent_text_measurements.py",
-            "tests/test_agent_text_rules.py",
-            "tests/test_agent_text_vocabulary.py",
-        ):
+        for relative in _SUITES_THE_RESULTS_TABLE_NAMES():
             target = directory / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / relative, target)
@@ -1247,6 +1269,66 @@ class SuiteCountDriftTests(unittest.TestCase):
 
     def test_the_real_tree_has_no_suite_count_drift(self):
         self.assertEqual(measurements.suite_count_drift(ROOT), [])
+
+    def test_the_throwaway_trees_are_built_from_the_report(self):
+        """The list of suites to copy is READ, not written beside it.
+
+        The defect this slice found: the two throwaway trees listed the
+        test files to copy by hand, and when the report gained a row --
+        ``tests/test_duplicate_definitions.py`` -- the hand-written list
+        did not follow.  The sweep's "the real tree is quiet" half then
+        failed in a FRESH WORKTREE and passed in the working tree,
+        because the working tree is the one with the real file in it.
+
+        That is this module's own defect class -- a copy that drifts
+        from its source -- with the copy in the TEST rather than in the
+        report.  So the list is derived from the report, and this test
+        pins that the derivation covers every suite the table names.
+        """
+        named = _SUITES_THE_RESULTS_TABLE_NAMES()
+        text = measurements._report_text(ROOT)
+        section = measurements._section(text, "Test results")
+        rows = re.findall(r"^\|\s*`([^`]+)`\s*\|", section, re.MULTILINE)
+        expected = [
+            name for name in rows if name.startswith("tests/") and name.endswith(".py")
+        ]
+        self.assertEqual(
+            named,
+            expected,
+            "the derived list does not match the suites the report names",
+        )
+        for name in expected:
+            self.assertTrue(
+                (ROOT / name).is_file(),
+                "the report names %s, which is not in the tree" % name,
+            )
+
+    def test_a_report_row_for_a_missing_suite_is_reported(self):
+        """Non-vacuity control for the row list.
+
+        If the derivation were broken -- reading the wrong section, or
+        the wrong rows -- the sweep would go quiet about a missing
+        suite.  This plants a row for a suite that is not in the tree
+        and requires the check to complain.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        # The row has to go INSIDE the table: a row appended after the
+        # table is not in the section the check reads, and a plant that
+        # lands outside the claim proves nothing.
+        marker = "| `tests/test_duplicate_definitions.py` | OK — 15 tests |"
+        self.assertIn(marker, text, "the results table row moved")
+        report.write_text(
+            text.replace(
+                marker,
+                marker + "\n| `tests/test_b173_absent.py` | OK — 3 tests |",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.suite_count_drift(tree)
+        self.assertTrue(problems, "a suite that is not in the tree was not reported")
+        self.assertIn("absent", " ".join(problems))
 
     #: The row this class plants into.  Its count is READ from the
     #: report rather than written here: a hard-coded count is a claim
