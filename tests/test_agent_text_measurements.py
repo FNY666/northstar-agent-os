@@ -349,5 +349,73 @@ class MeasurementDriftTests(unittest.TestCase):
         self.assertIn("9999", " ".join(problems))
 
 
+class HarnessDuplicateDefinitionTests(unittest.TestCase):
+    """The harness must not define the same name twice.
+
+    ``drive_ablation.py`` carried two identical copies of ``_rescore``,
+    with the ``if __name__ == "__main__"`` guard wedged between them.  The
+    script path bound the first copy and the import path bound the
+    second, so the module a reader re-runs was not the module a library
+    saw.  The two copies were identical, so nothing measured was wrong --
+    but an instrument with two definitions is not the instrument the
+    report describes, and the next edit to one of them would have made
+    the two disagree silently.
+    """
+
+    def _copy_tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-harness-dup-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        harness = ROOT / "research/agent-text-ablation-2026-12"
+        if not harness.is_dir():
+            self.skipTest("the harness is not in this checkout")
+        shutil.copytree(harness, directory / "research/agent-text-ablation-2026-12")
+        return directory
+
+    def test_the_real_harness_defines_no_name_twice(self):
+        self.assertEqual(measurements.harness_duplicate_definitions(ROOT), [])
+
+    def test_a_duplicate_definition_is_reported(self):
+        tree = self._copy_tree()
+        driver = tree / "research/agent-text-ablation-2026-12/drive_ablation.py"
+        source = driver.read_text(encoding="utf-8")
+        # Plant the defect: the same function, defined a second time.
+        driver.write_text(
+            source + "\n\ndef _rescore(outcomes, raw_path, out_path):\n    pass\n",
+            encoding="utf-8",
+        )
+        problems = measurements.harness_duplicate_definitions(tree)
+        self.assertTrue(problems, "the duplicate definition was not reported")
+        joined = " ".join(problems)
+        self.assertIn("_rescore", joined)
+        self.assertIn("drive_ablation.py", joined)
+
+    def test_the_planted_duplicate_is_what_the_original_defect_looked_like(self):
+        """Non-vacuity control: the guard must fire on the REAL shape.
+
+        The defect was a duplicate BELOW the ``__main__`` guard, so the
+        import path and the script path bound different copies.  The
+        planted copy above is appended at the end of the file, which is
+        the same shape -- a second definition after the guard.  If the
+        guard only fired for duplicates before the guard, this test would
+        fail.
+        """
+        tree = self._copy_tree()
+        driver = tree / "research/agent-text-ablation-2026-12/drive_ablation.py"
+        source = driver.read_text(encoding="utf-8")
+        self.assertIn('if __name__ == "__main__":', source)
+        driver.write_text(source + "\n\ndef _rescore(outcomes, raw_path, out_path):\n    pass\n", encoding="utf-8")
+        problems = measurements.harness_duplicate_definitions(tree)
+        self.assertTrue(problems)
+
+    def test_a_module_that_does_not_parse_is_reported(self):
+        """A harness that cannot be parsed cannot be the measured instrument."""
+        tree = self._copy_tree()
+        driver = tree / "research/agent-text-ablation-2026-12/drive_ablation.py"
+        driver.write_text("def broken(:\n", encoding="utf-8")
+        problems = measurements.harness_duplicate_definitions(tree)
+        self.assertTrue(problems)
+        self.assertIn("does not parse", " ".join(problems))
+
+
 if __name__ == "__main__":
     unittest.main()

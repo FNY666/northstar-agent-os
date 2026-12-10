@@ -2,7 +2,8 @@
 
 **Window 2 (verification), 2026-12-10.**  This is an independent
 verification of the batch-173 agent-text slices (ablation, audit,
-docbuild) at commit `d4f48109`.  It is not a slice and it implements no
+docbuild) at commit `d4f48109`; the five fixes it produced are committed
+on top as `d4a23ed8`.  It is not a slice and it implements no
 new feature: it ran the suites, checked the report's stated numbers
 against the tree and the recorded runs, and fixed what was wrong.
 
@@ -16,7 +17,7 @@ independently recomputed.
 
 | Suite | Command | Result |
 |---|---|---|
-| Repository documentation | `cd tests && python3 -m unittest discover -s . -p 'test_*.py'` | **379 tests, 378 pass, 1 fail** |
+| Repository documentation | `cd tests && python3 -m unittest discover -s . -p 'test_*.py'` | **388 tests, 387 pass, 1 fail** |
 | Runtime component | `cd components/northstar-agent-runtime && python3 -m unittest discover -s tests` | **21531 tests, 14 failures, 12 errors** |
 | `northstar-codex-sidecar` | `python3 -m unittest discover -s tests` | **53 tests, OK** |
 | `northstar-egress-sidecar` | same | **57 tests, OK** |
@@ -27,21 +28,26 @@ independently recomputed.
 | `northstar-agent-interop` | same | **67 tests, OK** |
 | TypeScript face | `make ts-test` (node v22.23.4) | **60 tests, 60 pass, 0 fail** |
 | Governance bench | `make bench` | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` — **163/169, 6 failed** |
-| Doc build | `python3 tests/docbuild.py verify` | **OK** — 8 components, 1167 modules, 218 markdown files |
+| Doc build | `python3 tests/docbuild.py verify` | **OK** — 8 components, 1167 modules, 220 markdown files |
 
 ### The failure set is a baseline, not a result
 
 Every failing suite was re-run against a **detached worktree** so the
 comparison is against a different tree, not a different moment.
 
-| Failing suite | `main` (`2db42e93`) | base `1be3b896` | HEAD `d4f48109` |
-|---|---|---|---|
-| runtime component | 14F + 12E over 21531 | **14F + 12E over 21531** | **14F + 12E over 21531** |
-| repository `tests/` | 1F (`test_code_task_pack`) | 1F (same) | 1F (same) |
+| Failing suite | `main` (`2db42e93`) | base `1be3b896` | HEAD `d4f48109` | HEAD `d4a23ed8` (this window) |
+|---|---|---|---|---|
+| runtime component | 14F + 12E over **18703** | 14F + 12E over **21531** | 14F + 12E over **21531** | 14F + 12E over **21531** |
+| repository `tests/` | 1F of 101 | 1F of 295 | 1F of 379 | 1F of **388** |
 
-The runtime failure set is **byte-identical** at all three points
-(`comm` over the sorted `FAIL:`/`ERROR:` lists returns nothing).  The
-three are the same 26 items:
+The runtime failure set is **byte-identical at the base, at HEAD and at
+this window's commit** (`comm` over the sorted `FAIL:`/`ERROR:` lists
+returns nothing between `1be3b896` and `d4a23ed8`) — so the agent-text
+slices added **no** runtime failure.  `main` differs by exactly the
+three `r8` items, because the `r8` test files do not exist there at
+all; that is a difference of test inventory, not of outcome.
+
+The 26 items are the same at every point that has the tests:
 
 * **environmental, 13 items** — 2 `test_os_sandbox` (bwrap seccomp probe
   fails: this kernel has no `CONFIG_SECCOMP_FILTER`), 2 `test_sessions`
@@ -82,7 +88,7 @@ whose required artefact the host never produced.
 | Conditions table | §3 | The table's bytes/tokens recomputed twice: by the guard's own second implementation, and by the harness's own `run_condition.condition_instructions()`. **A-full 5853/1456, B-domain 1226/306, C-minimal 240/60 — MATCH.** |
 | The pre-correction catalogue sizes | §3 | The old prompts' actual lengths in `ablation.raw.json` at `bd9930d7`: A-full 5803/1444, B-domain 1176/294. **MATCH.** |
 | The text snapshot is byte-identical to `80d8eef6` | §3 | `cmp` of all four files against `git show 80d8eef6:<path>`. **IDENTICAL.** |
-| The scorecard | §4 | Every field of `runs/ablation.json` recomputed from `runs/ablation.raw.json`: 6 runs per arm, median 100.0, mean 100.0, judge medians 94.0, tokens 1456/306/60, the per-test column `2/2, 3/3` ×6. **MATCH on every cell.** |
+| The scorecard's numbers | §4 | Every field of `runs/ablation.json` recomputed from `runs/ablation.raw.json`: 6 runs per arm, median 100.0, mean 100.0, judge medians 94.0, tokens 1456/306/60, the per-test column `2/2, 3/3` ×6. **MATCH on every cell.**  The `never_opened` field is the one exception — see §5.2: the shipped artefact predates the reachability fix. |
 | The pre-registered rule | §3 | `ablation.PRUNING_RULE` and `PRUNING_MARGIN` are present in the scratch harness dated **08:43**, before the first worker file (**11:31**). **Pre-registration verified.** |
 | "Three skill bodies, eighteen runs, zero opens" | §4 | Across all 18 recorded runs, the union of `opened_files` is `{NORTHSTAR_TASK.json, README.md, archive.py, retry.py, tests/test_contract.py, tests/test_retry.py, .gitignore}` — **no skill file, and `opened_skills` is empty in all 18.** **MATCH** (see §3 for the withdrawal). |
 | The worker timing table | §4 | Reproduced from the worker logs in `/tmp/claude-1001/.../tasks/` via the audit's own `worker_order.py`. w1: 1504/1437/205/253/281/83; w2: 1389/1499/201/78/74; w3: 1563/1079/212/97/103/85. **MATCH.** |
@@ -109,10 +115,35 @@ rescore py-bug-001-bounded-retry A-full r1: score=100.0 public=1/1 hidden=True
 ```
 
 **0 of 18 changed.**  The regenerated `ablation.json` was then compared
-field by field against the shipped one: `conditions`, `verdicts`,
-`never_opened`, `listed_in_prompt`, `pruning_rule`, `pruning_margin`,
-`replicates` — **all MATCH**.  The scorecard is reproducible from the
-patches alone, with no model run.
+field by field against the shipped one.
+
+**The score is reproducible from the patches alone, with no model run.**
+That is the claim, and it holds: `conditions`, `verdicts`,
+`listed_in_prompt`, `pruning_rule`, `pruning_margin` and `replicates`
+all MATCH, and every score in every arm is unchanged.
+
+**But one field does NOT match, and it is the one the withdrawal is
+about.**  `never_opened` matches the shipped scorecard (the four listed
+files) only *before* the reachability fix; at HEAD it regenerates as
+**empty**, with a new `unreachable` key naming those same four files:
+
+| | shipped `runs/ablation.json` | regenerated at HEAD |
+|---|---|---|
+| `never_opened` | the four listed files | `[]` |
+| `unreachable` | *(key absent)* | the four listed files |
+
+That is the fix working as intended, not a regression: `scorecard.never_opened`
+now returns only files that were **present** in the agent's workspace and
+still unopened, and `scorecard.unreachable` reports the ones that were
+never there to open.  The recorded runs predate the reachability check,
+so none of them records `reachable_skills`, and `_reachable()` therefore
+returns the empty set — which correctly reports all four listed files as
+never present.
+
+So the shipped artefact is the **pre-fix** scorecard, and re-running the
+harness's own rescore path reproduces the **post-fix** reading of the
+same runs.  That is the discrepancy already reported in §5.2, now
+measured: the artefact and the code disagree, and the code is right.
 
 ---
 
@@ -251,15 +282,56 @@ copy rewrites the path the *pack* names
 rather than a literal of its own.
 
 **Verified behaviour-preserving:** the `--rescore` path was re-run over
-all 18 recorded runs after the change — **0 of 18 runs changed score**,
-and the regenerated scorecard still matches the committed one field for
-field.
+all 18 recorded runs after the change — **0 of 18 runs changed score**.
 
 **Check added:** `tests/test_agent_text_ablation_reachability.py`
 `EvaluatorDirectoryTests` — the harness must not spell the pack's
 evaluator directory itself; the pack's constant and the suite commands'
 own paths must agree; and the graded rewrite must name the pack's path.
 **Verified to fail** when the literal is planted back.
+
+### 4.5 The harness defined the same function twice — FIXED
+
+**File:** `research/agent-text-ablation-2026-12/drive_ablation.py`
+**Actual:** the file carried **two identical definitions** of
+`_rescore` — at line **258** and again at line **306** — with the
+`if __name__ == "__main__":` guard wedged **between** them (line 302).
+
+The two copies were byte-identical, so nothing measured was wrong.  But
+the guard's position meant the module had **two different bindings**:
+
+* run as a script (`python3 drive_ablation.py --rescore`), the
+  `SystemExit` at line 303 fires **before** line 306 is reached, so the
+  script binds the **first** copy;
+* imported as a module, the second definition overwrites the first, so
+  the module binds the **second** copy.
+
+The next edit to either copy would have made the two disagree silently —
+the script path and the library path scoring the same runs differently,
+with nothing in the tree to say so.
+
+**Fix:** the second copy is removed and the `__main__` guard is now the
+last thing in the file, so there is one definition and one binding.
+
+**Verified behaviour-preserving:** the `--rescore` path was re-run over
+all 18 recorded runs after the change — **0 of 18 runs changed score**,
+and the regenerated scorecard is unchanged from the pre-fix rescore
+byte for byte.
+
+**Check added:** `tests/agent_text_measurements.py`
+`harness_duplicate_definitions()` — parses every module in the harness
+and reports any top-level name defined more than once.  Wired into
+`all_problems()`, so it runs in CI with the other agent-text checks.
+**Verified to fail** on the pre-fix file: restoring the defective
+`drive_ablation.py` makes the check print
+
+```
+agent-text-measurements: the harness module drive_ablation.py defines
+_rescore 2 times; the copy that runs depends on where in the file it
+sits, so the module is not the thing it appears to be
+```
+
+and exit 1; with the fix it prints `OK`.
 
 ---
 
@@ -294,6 +366,31 @@ evidence instead of guessing.
 `scorecard.py` emits both (§4.1 says "the scorecard reports an
 unreachable file separately").  The committed artifact is the
 pre-fix one.  It becomes correct when the arms are re-run.
+
+**Measured.**  Running the harness's own `--rescore` path over the
+recorded runs at HEAD produces a scorecard with **nine** keys against
+the shipped artefact's **seven**.  Six of the seven common keys match;
+one differs, and two are new:
+
+| key | shipped | regenerated at HEAD |
+|---|---|---|
+| `never_opened` | the four listed files | `[]` |
+| `unreachable` | absent | the four listed files |
+| `reachable_in_prompt` | absent | `[]` |
+
+The other six keys match.  The regenerated `never_opened` is empty
+because the recorded runs carry no `reachable_skills` note — they
+predate the reachability check — so `_reachable()` returns the empty
+set, and every listed file is correctly reported as never present
+rather than never opened.
+
+The artefact is therefore the **pre-fix** scorecard and the harness is
+the **post-fix** one; they are reading the same eighteen runs
+differently because they are asking different questions.  It resolves
+when the arms are re-run and the scorecard is regenerated.  Reported,
+not fixed: regenerating the committed artefact now would bake the
+"nothing was reachable" reading of a **broken fixture** into the
+repository as if it were a measurement of the model.
 
 ### 5.3 The three `r8` attribution failures are outside this slice's scope
 
@@ -345,25 +442,37 @@ would see a difference the report does not mention.
   worktrees under `/tmp` and the scratch tree; the shared tree was
   never `git checkout`-ed, never stashed, and never had a mutant
   applied to it.
-* **No new slice was implemented.**  The four fixes above are corrections
-  to stated numbers and to a claim about code that did not match the
-  code.
+* **No new slice was implemented.**  The five fixes above are corrections
+  to stated numbers, to a claim about code that did not match the code,
+  and to a duplicated definition in the instrument.
 
 ## 7. Bottom line
 
-The agent-text work's **measurements are sound**.  The scorecard
-recomputes from its artefacts, the classification table recomputes from
-the classifier, the conditions table recomputes from the harness, the
-snapshot is byte-identical to the commit it names, the pre-registration
-predates the runs, and the runtime and bench failure sets are identical
-at the base commit and at HEAD.
+The agent-text work's **measurements are sound**.  Every score in the
+scorecard recomputes from its artefact, the classification table
+recomputes from the classifier, the conditions table recomputes from the
+harness, the snapshot is byte-identical to the commit it names, the
+pre-registration predates the runs, and the runtime failure set is
+identical at the base commit, at HEAD and at this window's commit.
 
-**Four discrepancies were found and fixed** (§4): three hand-typed
-numbers in the report that the tree does not produce, and one report
-claim that described a fix the shipped code did not contain.  Each fix
-now has a check that fails on the defect.
+**Five discrepancies were found and fixed** (§4): three hand-typed
+numbers in the report that the tree does not produce, one report claim
+that described a fix the shipped code did not contain, and one
+duplicated definition in the harness that gave the module two bindings.
+Each fix now has a check that fails on the defect.
 
 **Two things are reported for Window 1, not fixed here** (§5): the
 report's §4 and §5 still assert the leak-audit finding that §4.1 and
 the lead withdraw, and the committed scorecard predates the
-reachability fix.  Both resolve when the fixed arms are re-run.
+reachability fix — measured: re-running the harness's own rescore path
+at HEAD reproduces the scorecard on six of seven keys and disagrees on
+`never_opened`, exactly as the withdrawal implies.  Both resolve when
+the fixed arms are re-run.
+
+**Final suite state at `d4a23ed8`:** repository `tests/` 388 tests,
+1 fail (the pre-existing `test_code_task_pack` fixture failure, identical
+at `main`, at the base and here); runtime component 21531 tests, the same
+26 baseline failures as the base commit; the seven other components
+(53 + 57 + 54 + 94 + 37 + 231 + 67) all **OK**; TypeScript face 60/60;
+bench `budget 3/3, denial 24/26, injection 11/11, metrics 118/121,
+redteam 7/8`, identical to the base commit; docbuild **OK**.

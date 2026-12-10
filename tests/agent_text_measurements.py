@@ -17,9 +17,11 @@ failure mode becomes a test, not another paragraph of prose.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import subprocess
+from collections import Counter
 from pathlib import Path
 from typing import Sequence
 
@@ -692,6 +694,50 @@ def component_diff_drift(root: Path = ROOT) -> list[str]:
     return []
 
 
+def harness_duplicate_definitions(root: Path = ROOT) -> list[str]:
+    """The shipped harness must not define the same name twice.
+
+    The harness is the instrument the audit's numbers come from, and an
+    instrument that defines the same function twice is not the thing the
+    report describes.  In ``drive_ablation.py`` the second definition sat
+    BELOW the ``if __name__ == "__main__"`` guard, so the script path and
+    the import path bound DIFFERENT copies of the same function -- the
+    copy a reader re-runs was not the copy a library saw.
+
+    The check parses each harness module and reports any top-level name
+    defined more than once.  It is a structural check, not a style one:
+    a duplicate name is always a shadow, and which copy wins depends on
+    where in the file it sits.
+    """
+    harness = root / "research" / "agent-text-ablation-2026-12"
+    if not harness.is_dir():
+        return []
+    problems: list[str] = []
+    for path in sorted(harness.glob("*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError as error:
+            problems.append(
+                "the harness module %s does not parse: %s" % (path.name, error)
+            )
+            continue
+        names = [
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        ]
+        counts = Counter(names)
+        for name, count in sorted(counts.items()):
+            if count > 1:
+                problems.append(
+                    "the harness module %s defines %s %d times; the copy that "
+                    "runs depends on where in the file it sits, so the module "
+                    "is not the thing it appears to be"
+                    % (path.name, name, count)
+                )
+    return problems
+
+
 def _base_commit(root: Path) -> str | None:
     """The commit the branch's diff is measured against.
 
@@ -724,6 +770,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(condition_drift(root))
     problems.extend(saturation_drift(root))
     problems.extend(component_diff_drift(root))
+    problems.extend(harness_duplicate_definitions(root))
     return problems
 
 
