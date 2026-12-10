@@ -443,6 +443,9 @@ class LandlockTests(unittest.TestCase):
                 LandlockRuleset(directory, writable_paths=("/usr",))
             with self.assertRaisesRegex(LandlockUnavailable, "protected path"):
                 LandlockRuleset(directory, writable_paths=("/usr/bin",))
+            if Path("/opt").is_dir():
+                with self.assertRaisesRegex(LandlockUnavailable, "protected path"):
+                    LandlockRuleset(directory, writable_paths=("/opt",))
             with self.assertRaisesRegex(LandlockUnavailable, "protected path"):
                 LandlockRuleset("/usr")
 

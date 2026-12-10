@@ -78,7 +78,7 @@ python3 -m northstar_kernel --root /tmp/ns-kernel submit \
   --writable-path /tmp/ns-output
 ```
 
-策略固定为：cwd 可写；`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc`、`/usr/local`（存在时）只读；`--read-only-path` 追加只读路径；`--writable-path` 追加可写路径。`/` 以及受保护系统根（及其子树）不能作为 cwd 或可写路径。路径必须已存在且为绝对路径，最多各 16 条。启动成功后会写入一条 `isolation` 事件（backend、ABI、cwd）；`ps --json`/`show` 会回显请求的策略。
+策略固定为：cwd 可写；`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc`、`/usr/local`、`/opt`（存在时）只读；`--read-only-path` 追加只读路径；`--writable-path` 追加可写路径。`/` 以及受保护系统根（及其子树）不能作为 cwd 或可写路径。路径必须已存在且为绝对路径，最多各 16 条。启动成功后会写入一条 `isolation` 事件（backend、ABI、cwd）；`ps --json`/`show` 会回显请求的策略。
 
 产品入口（checkout，无需安装）：
 

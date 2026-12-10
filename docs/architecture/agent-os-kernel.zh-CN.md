@@ -79,7 +79,7 @@ Landlock 是 Linux 的非特权 LSM：进程可以给自己施加不可逆的文
 - 显式 `--isolation landlock` 时，父进程在 `fork` 之前创建 ruleset，并通过 `landlock_add_rule` 安装 path-beneath 规则；子进程在 `exec` 之前执行 `prctl(PR_SET_NO_NEW_PRIVS)` 和 `landlock_restrict_self`。
 - 实现直接使用 Linux 通用 syscall 444/445/446（ctypes），因为 Python 标准库没有 Landlock 绑定。当前测试宿主为 Landlock ABI 7；内核要求 ABI ≥ 3，因为 ABI 3 才能控制 `truncate`。
 
-策略是白名单式：cwd 可写；`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc`、`/usr/local`（存在时）只读/可执行；调用方可用 `--read-only-path` 和 `--writable-path` 各追加最多 16 条已存在的绝对路径。`/` 和受保护系统根及其子树不能作为 cwd 或可写路径，否则拒绝启动。未列入规则的路径（包括 `/tmp`、`/dev`、`/proc` 的大部分访问）在 Landlock 处理的权限范围内被拒绝；已经由父进程打开并继承的 fd 不受影响，例如 stdin 的 `/dev/null`。
+策略是白名单式：cwd 可写；`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc`、`/usr/local`、`/opt`（存在时）只读/可执行；调用方可用 `--read-only-path` 和 `--writable-path` 各追加最多 16 条已存在的绝对路径。`/` 和受保护系统根及其子树不能作为 cwd 或可写路径，否则拒绝启动。未列入规则的路径（包括 `/tmp`、`/dev`、`/proc` 的大部分访问）在 Landlock 处理的权限范围内被拒绝；已经由父进程打开并继承的 fd 不受影响，例如 stdin 的 `/dev/null`。
 
 这是一层**文件系统**限制，边界必须说清楚：
 

@@ -163,7 +163,7 @@ python3 tests/docbuild.py verify
 
 - 用户指令“继续开发”落地为内核 v0.3 的第一个隔离切片：**默认不隔离，显式请求才启用**。在线调研（Landlock 内核文档、`landlock(7)`、seccomp/namespaces/cgroup v2 文档）结论：当前宿主 Landlock ABI 7 可用，`bwrap` 未安装，非特权用户命名空间不可用，cgroup 根只读；因此本轮不假装实现 namespace/seccomp，而是实现唯一可真实测试的内核隔离原语。
 - 新增 `northstar_kernel/landlock.py`：ctypes 直接调用 Linux 通用 syscall 444/445/446；父进程在 `fork` 前创建 ruleset 和 path-beneath 规则，子进程在 `exec` 前执行 `PR_SET_NO_NEW_PRIVS` 与 `landlock_restrict_self`。ABI < 3 拒绝启用（ABI 3 才能控制 `truncate`）；创建、安装规则或子进程强制失败均 fail-closed，不会静默无策略运行。
-- 策略：cwd 可写；`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc`、`/usr/local`（存在时）只读/可执行；`--read-only-path`/`--writable-path` 各追加最多 16 条已存在的绝对路径。`/` 与受保护系统根及其子树不能作为 cwd 或可写路径。策略随 `ProcessSpec` 持久化，成功启动写一条 `isolation` 事件（backend/ABI/cwd）。
+- 策略：cwd 可写；`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc`、`/usr/local`、`/opt`（存在时）只读/可执行；`--read-only-path`/`--writable-path` 各追加最多 16 条已存在的绝对路径。`/` 与受保护系统根及其子树不能作为 cwd 或可写路径。策略随 `ProcessSpec` 持久化，成功启动写一条 `isolation` 事件（backend/ABI/cwd）。
 - 契约与进程表：新增 `IsolationPolicy(backend, read_only_paths, writable_paths)`、`ProcessSpec.isolation`、`processes.isolation_json` 及旧表前向迁移；`as_dict()` 回显策略，旧 v0.2 表迁移后 `isolation` 为空。调度器把 `LandlockUnavailable` 视为已记录的启动失败并继续处理队列，不让单个隔离失败卡死内核。
 - CLI：`submit --isolation {none,landlock}`、`--read-only-path`、`--writable-path`；路径参数未配合 `--isolation landlock` 返回 64。
 - 真实行为验证：cwd 写入成功、额外可写路径成功、`/etc/hostname` 读取成功；cwd 外文件读写被 `PermissionError` 拒绝，额外只读路径写入被拒绝；模拟非 Linux 平台与 ABI 2 均拒绝启动；默认 `none` 不产生 `isolation` 事件；CLI 端到端提交、排空、日志与 `ps --json` 策略回显通过。新增损坏 `isolation_json` 报状态错误、Popen `SubprocessError` 记录为启动失败两项回归。测试从 34 项增至 **46 项**。

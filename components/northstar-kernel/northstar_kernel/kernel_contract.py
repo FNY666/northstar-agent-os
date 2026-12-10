@@ -63,7 +63,7 @@ MAX_ISOLATION_PATH_CHARS = 4096
 #: policy.  The root itself is special-cased; the other entries also protect
 #: their descendants (a writable ``/usr/local/work`` would otherwise punch a
 #: hole through the read-only system tree).
-PROTECTED_WRITE_ROOTS = ("/", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/usr/local")
+PROTECTED_WRITE_ROOTS = ("/", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/usr/local", "/opt")
 
 #: Isolation backends understood by this kernel.  ``landlock`` is a
 #: filesystem-only backend; it is not a namespace, seccomp or cgroup

@@ -10,7 +10,7 @@ Policy
 ------
 The child may read and execute the system directories needed by a normal
 runtime (``/usr``, ``/bin``, ``/sbin``, ``/lib``, ``/lib64``, ``/etc`` and
-``/usr/local`` when present), plus any explicit read-only paths.  Its cwd and
+``/usr/local`` and ``/opt`` when present), plus any explicit read-only paths.  Its cwd and
 explicit writable paths are writable.  Everything else handled by the ruleset
 is denied.  The root directory and the protected system roots cannot be
 writable: a rule on ``/`` would turn a supposedly confined process into a
