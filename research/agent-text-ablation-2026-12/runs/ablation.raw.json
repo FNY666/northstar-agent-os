@@ -47,7 +47,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 6,
+        "own_tests_total": 6,
+        "model_tests_written": 4
       },
       "judge_score": 90
     }
@@ -100,7 +103,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 7,
+        "own_tests_total": 7,
+        "model_tests_written": 5
       },
       "judge_score": 95
     }
@@ -153,7 +159,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 5,
+        "own_tests_total": 5,
+        "model_tests_written": 3
       },
       "judge_score": 95
     }
@@ -206,7 +215,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 8,
+        "own_tests_total": 8,
+        "model_tests_written": 6
       },
       "judge_score": 90
     }
@@ -259,7 +271,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 5,
+        "own_tests_total": 5,
+        "model_tests_written": 3
       },
       "judge_score": 97
     }
@@ -312,7 +327,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 8,
+        "own_tests_total": 8,
+        "model_tests_written": 6
       },
       "judge_score": 95
     }
@@ -349,7 +367,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 2,
+        "own_tests_total": 2,
+        "model_tests_written": 0
       },
       "judge_score": 93
     }
@@ -387,7 +408,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 6,
+        "own_tests_total": 6,
+        "model_tests_written": 4
       },
       "judge_score": 95
     }
@@ -424,7 +448,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 6,
+        "own_tests_total": 6,
+        "model_tests_written": 4
       },
       "judge_score": 95
     }
@@ -481,7 +508,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 16,
+        "own_tests_total": 16,
+        "model_tests_written": 14
       },
       "judge_score": 92
     }
@@ -535,7 +565,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 12,
+        "own_tests_total": 12,
+        "model_tests_written": 10
       },
       "judge_score": 95
     }
@@ -589,7 +622,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 13,
+        "own_tests_total": 13,
+        "model_tests_written": 11
       },
       "judge_score": 93
     }
@@ -648,7 +684,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 15,
+        "own_tests_total": 15,
+        "model_tests_written": 13
       },
       "judge_score": 93
     }
@@ -705,7 +744,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 16,
+        "own_tests_total": 16,
+        "model_tests_written": 14
       },
       "judge_score": 93
     }
@@ -764,7 +806,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 10,
+        "own_tests_total": 10,
+        "model_tests_written": 8
       },
       "judge_score": 95
     }
@@ -802,7 +847,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 17,
+        "own_tests_total": 17,
+        "model_tests_written": 15
       },
       "judge_score": 92
     }
@@ -840,7 +888,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 12,
+        "own_tests_total": 12,
+        "model_tests_written": 10
       },
       "judge_score": 92
     }
@@ -879,7 +930,10 @@
         "public_failures": [],
         "hidden_tests_passed": 3,
         "hidden_tests_total": 3,
-        "hidden_failures": []
+        "hidden_failures": [],
+        "own_tests_passed": 2,
+        "own_tests_total": 2,
+        "model_tests_written": 0
       },
       "judge_score": 95
     }
