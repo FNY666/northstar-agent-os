@@ -45,6 +45,11 @@ class ConditionScore:
     #: 100; the per-test counts are the finer measurement that can tell
     #: two arms apart when both of them pass every command.
     graded: list[dict[str, Any]] = field(default_factory=list)
+    #: The listed files that were present in the agent's workspace.  A
+    #: file that was never there was never "opened".
+    reachable: list[str] = field(default_factory=list)
+    #: The listed files that were advertised but absent.
+    unreachable: list[str] = field(default_factory=list)
 
     @property
     def median(self) -> float:
@@ -107,6 +112,12 @@ def aggregate(outcomes: Iterable[ablation.RunOutcome]) -> dict[str, ConditionSco
         graded = outcome.notes.get("graded")
         if isinstance(graded, dict):
             entry.graded.append(graded)
+        reachable = outcome.notes.get("reachable_skills")
+        if isinstance(reachable, list):
+            entry.reachable.extend(str(path) for path in reachable)
+        unreachable_paths = outcome.notes.get("unreachable_skills")
+        if isinstance(unreachable_paths, list):
+            entry.unreachable.extend(str(path) for path in unreachable_paths)
         if outcome.error:
             entry.errors.append(outcome.error)
     return grouped
@@ -115,13 +126,15 @@ def aggregate(outcomes: Iterable[ablation.RunOutcome]) -> dict[str, ConditionSco
 def never_opened(
     grouped: dict[str, ConditionScore],
     listed_in_prompt: Sequence[str],
+    *,
+    reachable: Sequence[str] | None = None,
 ) -> list[str]:
     """The listed files that no run ever opened.
 
     This is the leak audit's answer: a file that was offered to the model
     and never opened cost context and bought nothing.
 
-    The comparison is on the BASENAME, because the catalogue names a skill
+    THE COMPARISON IS ON THE BASENAME, because the catalogue names a skill
     by its path (``CLAUDE.md``, ``.northstar/skills/<name>/SKILL.md``) while
     the transcript records the path the model actually opened inside the
     workspace.  Matching on the basename keeps the two comparable without
@@ -134,6 +147,13 @@ def never_opened(
     that more than one listed file shares is therefore matched on the
     skill's own DIRECTORY NAME instead, which is the distinctive part of
     the path.
+
+    ``reachable`` narrows the claim.  A file that was never present in
+    the agent's workspace was not "opened" in any meaningful sense -- it
+    was never there to open -- and a leak audit that cannot tell those
+    apart measures the harness's plumbing instead of the model.  When the
+    reachability is known, an UNREACHABLE file is reported separately
+    rather than counted as a refusal to read.
     """
     opened: set[str] = set()
     for entry in grouped.values():
@@ -154,15 +174,43 @@ def never_opened(
         elif path in opened or base in opened:
             continue
         never.append(path)
-    return sorted(never)
+    if reachable is None:
+        return sorted(never)
+    reachable_set = set(reachable)
+    return sorted(path for path in never if path in reachable_set)
+
+
+def unreachable(
+    grouped: dict[str, ConditionScore],
+    listed_in_prompt: Sequence[str],
+    reachable: Sequence[str],
+) -> list[str]:
+    """The listed files that were never present in the agent's workspace.
+
+    These are the files the catalogue offered and the model could not
+    have opened, because the harness did not put them where the agent
+    could reach them.  They are NOT evidence that the model declined to
+    read them.
+
+    An empty list is the honest state after the harness fix; a non-empty
+    one means the catalogue is advertising paths that do not exist.
+    """
+    reachable_set = set(reachable)
+    return sorted(path for path in listed_in_prompt if path not in reachable_set)
 
 
 def scorecard(
     outcomes: Sequence[ablation.RunOutcome],
     *,
     listed_in_prompt: Sequence[str] = (),
+    reachable: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Build the scorecard from the raw outcomes."""
+    """Build the scorecard from the raw outcomes.
+
+    ``reachable`` is the set of listed files that were actually present
+    in the agent's workspace.  It is what makes the leak audit's claim
+    about the MODEL rather than a claim about the HARNESS.
+    """
     grouped = aggregate(outcomes)
 
     by_condition = {name: entry.as_dict() for name, entry in grouped.items()}
@@ -187,8 +235,12 @@ def scorecard(
     return {
         "conditions": by_condition,
         "verdicts": verdicts,
-        "never_opened": never_opened(grouped, listed_in_prompt),
+        "never_opened": never_opened(
+            grouped, listed_in_prompt, reachable=reachable
+        ),
+        "unreachable": unreachable(grouped, listed_in_prompt, reachable or ()),
         "listed_in_prompt": list(listed_in_prompt),
+        "reachable_in_prompt": list(reachable or ()),
         "pruning_rule": ablation.PRUNING_RULE,
         "pruning_margin": ablation.PRUNING_MARGIN,
         "replicates": ablation.REPLICATES,
@@ -230,6 +282,18 @@ def render_markdown(scorecard_data: dict[str, Any]) -> str:
                 f"{verdict['smaller_median']} | {verdict['margin']} | "
                 f"{'yes' if verdict['keep_larger'] else 'NO -- prune'} |"
             )
+        lines.append("")
+    if scorecard_data.get("unreachable"):
+        lines.append("### Listed in the prompt, but NOT present in the agent's workspace")
+        lines.append("")
+        lines.append(
+            "These were advertised to the model at paths that did not exist in its "
+            "workspace. They cannot be counted as \"never opened\" -- they were never "
+            "there to open. This is a harness fault, not a finding about the model."
+        )
+        lines.append("")
+        for path in scorecard_data["unreachable"]:
+            lines.append(f"- `{path}`")
         lines.append("")
     if scorecard_data["never_opened"]:
         lines.append("### Listed in the prompt, never opened")

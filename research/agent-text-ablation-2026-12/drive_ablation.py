@@ -168,7 +168,9 @@ def main(argv: list[str] | None = None) -> int:
                 if outcome.error:
                     print(f"   error: {outcome.error}", flush=True)
 
-    data = scorecard_module.scorecard(outcomes, listed_in_prompt=LISTED_IN_PROMPT)
+    data = scorecard_module.scorecard(
+        outcomes, listed_in_prompt=LISTED_IN_PROMPT, reachable=_reachable(outcomes)
+    )
     args.out.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -210,6 +212,23 @@ def _judge(outcome: ablation.RunOutcome, spec: ablation.TaskSpec) -> int | None:
         outcome.notes["judge_error"] = judgement.error
         return None
     return judgement.score
+
+def _reachable(outcomes: list[ablation.RunOutcome]) -> tuple[str, ...]:
+    """The listed files that were actually present in a run's workspace.
+
+    The leak audit's claim is about the MODEL -- "the model never opened
+    these".  That claim is only about the model if the files were there
+    to open.  A run that recorded reachability says so; a run that
+    predates the reachability check says nothing, and is not assumed
+    either way.
+    """
+    reachable: list[str] = []
+    for outcome in outcomes:
+        for path in outcome.notes.get("reachable_skills") or []:
+            if path not in reachable:
+                reachable.append(path)
+    return tuple(reachable)
+
 
 def _outcome_from_dict(document: dict) -> ablation.RunOutcome:
     """Rebuild an outcome from its recorded form."""
@@ -271,7 +290,9 @@ def _rescore(outcomes, raw_path: Path, out_path: Path) -> None:
         + "\n",
         encoding="utf-8",
     )
-    data = scorecard_module.scorecard(outcomes, listed_in_prompt=LISTED_IN_PROMPT)
+    data = scorecard_module.scorecard(
+        outcomes, listed_in_prompt=LISTED_IN_PROMPT, reachable=_reachable(outcomes)
+    )
     out_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -317,7 +338,9 @@ def _rescore(outcomes, raw_path: Path, out_path: Path) -> None:
         + "\n",
         encoding="utf-8",
     )
-    data = scorecard_module.scorecard(outcomes, listed_in_prompt=LISTED_IN_PROMPT)
+    data = scorecard_module.scorecard(
+        outcomes, listed_in_prompt=LISTED_IN_PROMPT, reachable=_reachable(outcomes)
+    )
     out_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

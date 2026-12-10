@@ -1,0 +1,445 @@
+"""Tests for the ablation harness's skill-reachability instrument.
+
+THE DEFECT THIS SLICE FIXES
+---------------------------
+
+The audit's central measurement is the leak audit: three skill bodies,
+eighteen runs, zero opens.  It was taken to mean the model never wanted
+the skills.
+
+It did not mean that.  The skills were never THERE.
+
+``sdk.run_code`` does not run the agent in the fixture directory.  It
+prepares an ``IsolatedCodeWorkspace``, which creates a detached Git
+worktree from the fixture's START COMMIT.  A worktree materialises the
+commit, not the working directory, so a file installed after the
+fixture's commit is untracked and does not exist in the worktree at all.
+
+The harness installed the skills after preparing the fixture, so every
+catalogue row named a path the model could not open.  "Never opened"
+was then true for a reason that had nothing to do with the model.
+
+These tests pin the fix and the instrument that makes it visible:
+
+* the installed skills are COMMITTED, so the worktree carries them;
+* the reachability check reads the run's OWN evidence, so "reachable"
+  is measured rather than assumed;
+* the leak audit distinguishes "the model did not open it" from "it was
+  not there to open".
+
+Every test here is offline: it builds a small Git repository and reads
+the harness's own functions.  None of them runs the model.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HARNESS = ROOT / "research" / "agent-text-ablation-2026-12"
+
+sys.path.insert(0, str(ROOT / "components" / "northstar-agent-runtime"))
+sys.path.insert(0, str(HARNESS))
+
+import run_condition as runner  # noqa: E402
+
+
+class SkillReachabilityTests(unittest.TestCase):
+    """The skills the catalogue names must be present in the run's workspace."""
+
+    def _repository(self) -> Path:
+        """A throwaway Git repository with one committed file."""
+        directory = Path(tempfile.mkdtemp(prefix="ablation-reachability-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        subprocess.run(
+            ["git", "-C", str(directory), "init", "--quiet", "--initial-branch=main", "."],
+            check=True,
+        )
+        (directory / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(directory), "add", "--all"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(directory),
+                "-c",
+                "user.email=fixture@localhost",
+                "-c",
+                "user.name=fixture",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ],
+            check=True,
+        )
+        return directory
+
+    def _tracked(self, repository: Path) -> list[str]:
+        result = subprocess.run(
+            ["git", "-C", str(repository), "ls-tree", "-r", "--name-only", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return [line for line in result.stdout.splitlines() if line]
+
+    def test_installed_skills_are_committed_into_the_start_commit(self):
+        """The fix: the skills are in the commit the worktree is made from."""
+        repository = self._repository()
+        installed = runner.install_skills("A-full", repository)
+        self.assertTrue(installed, "the A-full arm installs the snapshot's skills")
+        committed = runner.commit_installed_skills(repository)
+        self.assertEqual(sorted(committed), sorted(installed))
+        for path in installed:
+            self.assertIn(path, self._tracked(repository))
+
+    def test_a_skill_left_uncommitted_is_absent_from_the_worktree(self):
+        """The defect, reproduced: an uncommitted skill never reaches the agent.
+
+        This is the control for the test above.  It states the mechanism
+        the fix works around, so the fix cannot silently stop being
+        necessary: if Git ever materialised untracked files in a
+        worktree, this test would fail and the fix would be redundant.
+        """
+        repository = self._repository()
+        runner.install_skills("A-full", repository)
+        worktree = Path(tempfile.mkdtemp(prefix="ablation-worktree-"))
+        self.addCleanup(shutil.rmtree, worktree, ignore_errors=True)
+        target = worktree / "wt"
+        subprocess.run(
+            ["git", "-C", str(repository), "worktree", "add", "--detach", str(target), "HEAD"],
+            check=True,
+            capture_output=True,
+        )
+        for skill in sorted(repository.glob(".northstar/skills/*/SKILL.md")):
+            relative = skill.relative_to(repository).as_posix()
+            self.assertFalse(
+                (target / relative).exists(),
+                f"{relative} is absent from the worktree: an uncommitted "
+                "skill does not reach the agent",
+            )
+
+    def test_committed_skills_do_reach_the_worktree(self):
+        """The fix, end to end: a committed skill IS in the worktree."""
+        repository = self._repository()
+        runner.install_skills("A-full", repository)
+        runner.commit_installed_skills(repository)
+        worktree = Path(tempfile.mkdtemp(prefix="ablation-worktree-"))
+        self.addCleanup(shutil.rmtree, worktree, ignore_errors=True)
+        target = worktree / "wt"
+        subprocess.run(
+            ["git", "-C", str(repository), "worktree", "add", "--detach", str(target), "HEAD"],
+            check=True,
+            capture_output=True,
+        )
+        for skill in sorted(repository.glob(".northstar/skills/*/SKILL.md")):
+            relative = skill.relative_to(repository).as_posix()
+            self.assertTrue((target / relative).is_file(), f"{relative} is in the worktree")
+
+    def test_the_minimal_arm_installs_and_commits_nothing(self):
+        """Condition C installs nothing; committing nothing must not fail."""
+        repository = self._repository()
+        self.assertEqual(runner.install_skills("C-minimal", repository), ())
+        self.assertEqual(runner.commit_installed_skills(repository), ())
+        self.assertEqual(self._tracked(repository), ["module.py"])
+
+    def test_the_commit_carries_the_skills_and_leaves_the_rest_alone(self):
+        """The commit adds the skills; it does not disturb the fixture."""
+        repository = self._repository()
+        installed = runner.install_skills("A-full", repository)
+        runner.commit_installed_skills(repository)
+        tracked = self._tracked(repository)
+        self.assertIn("module.py", tracked)
+        for path in installed:
+            self.assertIn(path, tracked)
+
+
+class ReachabilityInstrumentTests(unittest.TestCase):
+    """The reachability check reads the run's own evidence."""
+
+    def _evidence(self, files: list[str]) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="ablation-evidence-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        bundle = directory / "code-run"
+        bundle.mkdir()
+        (bundle / "repository-snapshot.json").write_text(
+            json.dumps({"files": files}), encoding="utf-8"
+        )
+        return directory
+
+    def test_a_skill_in_the_snapshot_is_reachable(self):
+        evidence = self._evidence(["module.py", ".northstar/skills/demo/SKILL.md"])
+        reachable = runner.reachable_skills(
+            evidence, [".northstar/skills/demo/SKILL.md"]
+        )
+        self.assertEqual(reachable, (".northstar/skills/demo/SKILL.md",))
+
+    def test_a_skill_missing_from_the_snapshot_is_not_reachable(self):
+        """The instrument must be able to say "not there"."""
+        evidence = self._evidence(["module.py"])
+        reachable = runner.reachable_skills(
+            evidence, [".northstar/skills/demo/SKILL.md"]
+        )
+        self.assertEqual(reachable, ())
+
+    def test_evidence_without_a_snapshot_reaches_nothing(self):
+        """An instrument that cannot see must not claim to see."""
+        directory = Path(tempfile.mkdtemp(prefix="ablation-evidence-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        self.assertEqual(
+            runner.reachable_skills(directory, [".northstar/skills/demo/SKILL.md"]), ()
+        )
+
+    def test_a_corrupt_snapshot_reaches_nothing(self):
+        directory = Path(tempfile.mkdtemp(prefix="ablation-evidence-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        bundle = directory / "code-run"
+        bundle.mkdir()
+        (bundle / "repository-snapshot.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(
+            runner.reachable_skills(directory, [".northstar/skills/demo/SKILL.md"]), ()
+        )
+
+    def test_reachability_and_opens_are_different_questions(self):
+        """A reachable skill that was not opened is still "not opened".
+
+        The leak audit and the reachability check answer different
+        questions: one is about the model's curiosity, the other is about
+        the harness's plumbing.  Conflating them would make a broken
+        fixture look like a decisive finding about the model.
+        """
+        evidence = self._evidence([".northstar/skills/demo/SKILL.md"])
+        reachable = runner.reachable_skills(
+            evidence, [".northstar/skills/demo/SKILL.md"]
+        )
+        self.assertEqual(len(reachable), 1)
+        # The model opened nothing; the leak audit must still say so, and
+        # the reachability check must still say the skill was there.
+        self.assertEqual(reachable, (".northstar/skills/demo/SKILL.md",))
+
+
+class ScorecardReachabilityTests(unittest.TestCase):
+    """The scorecard must not read "unreachable" as "never opened"."""
+
+    def _run(self, **notes) -> "object":
+        import ablation
+
+        return ablation.RunOutcome(
+            condition="A-full",
+            task_id="py-bug-001-bounded-retry",
+            replicate=1,
+            score=100.0,
+            public_passed=1,
+            public_total=1,
+            hidden_passed=True,
+            opened_files=("module.py",),
+            notes=dict(notes),
+        )
+
+    def test_an_unreachable_file_is_not_counted_as_never_opened(self):
+        """The defect's shape, at the scorecard level.
+
+        A file the catalogue named but the agent never had must not be
+        reported as a refusal to read.
+        """
+        import scorecard as scorecard_module
+
+        listed = [".northstar/skills/demo/SKILL.md"]
+        outcome = self._run(
+            reachable_skills=[],
+            unreachable_skills=[".northstar/skills/demo/SKILL.md"],
+        )
+        data = scorecard_module.scorecard(
+            [outcome], listed_in_prompt=listed, reachable=()
+        )
+        self.assertEqual(data["never_opened"], [])
+        self.assertEqual(data["unreachable"], listed)
+
+    def test_a_reachable_but_unopened_file_is_still_never_opened(self):
+        """Reachability narrows the claim; it does not replace it."""
+        import scorecard as scorecard_module
+
+        listed = [".northstar/skills/demo/SKILL.md"]
+        outcome = self._run(
+            reachable_skills=[".northstar/skills/demo/SKILL.md"],
+            unreachable_skills=[],
+        )
+        data = scorecard_module.scorecard(
+            [outcome], listed_in_prompt=listed, reachable=listed
+        )
+        self.assertEqual(data["never_opened"], listed)
+        self.assertEqual(data["unreachable"], [])
+
+    def test_without_reachability_the_claim_is_left_unchanged(self):
+        """A run that predates the check must not be silently narrowed."""
+        import scorecard as scorecard_module
+
+        listed = [".northstar/skills/demo/SKILL.md"]
+        outcome = self._run()
+        data = scorecard_module.scorecard([outcome], listed_in_prompt=listed)
+        self.assertEqual(data["never_opened"], listed)
+
+    def test_the_rendered_scorecard_names_the_unreachable_files(self):
+        import scorecard as scorecard_module
+
+        listed = [".northstar/skills/demo/SKILL.md"]
+        outcome = self._run(unreachable_skills=listed)
+        data = scorecard_module.scorecard(
+            [outcome], listed_in_prompt=listed, reachable=()
+        )
+        rendered = scorecard_module.render_markdown(data)
+        self.assertIn("NOT present in the agent's workspace", rendered)
+        self.assertIn(".northstar/skills/demo/SKILL.md", rendered)
+
+
+class HarnessImportHygieneTests(unittest.TestCase):
+    """The shipped harness must import its OWN modules, not a scratch tree.
+
+    The harness used to put ``ROOT/.poteto-scratch`` on ``sys.path``.
+    That directory is untracked, so the shipped harness was importing a
+    private copy of its own modules -- and a checkout WITHOUT the scratch
+    tree behaved differently from one with it.  The repository said the
+    harness was in ``research/``; the code said it was wherever a
+    developer's scratch tree happened to be.
+    """
+
+    def test_the_harness_does_not_import_from_the_scratch_tree(self):
+        source = (HARNESS / "run_condition.py").read_text(encoding="utf-8")
+        # The check is on the CODE, not on the prose: the module's own
+        # comment names the scratch tree to explain why it is gone.
+        code = [
+            line
+            for line in source.splitlines()
+            if not line.lstrip().startswith("#")
+        ]
+        self.assertFalse(
+            [line for line in code if ".poteto-scratch" in line],
+            "the shipped harness puts a scratch tree on sys.path; it must "
+            "import its own modules from its own directory",
+        )
+
+    def test_the_harness_puts_its_own_directory_on_the_path(self):
+        source = (HARNESS / "run_condition.py").read_text(encoding="utf-8")
+        self.assertIn(
+            'sys.path.insert(0, str(Path(__file__).resolve().parent))',
+            source,
+        )
+
+    def test_the_imported_scorecard_is_the_shipped_one(self):
+        """The check that would have caught the shadowing."""
+        import scorecard as scorecard_module
+
+        self.assertEqual(
+            Path(scorecard_module.__file__).resolve().parent,
+            HARNESS.resolve(),
+            "the imported scorecard is not the shipped one",
+        )
+
+
+class HarnessSideEffectTests(unittest.TestCase):
+    """Importing the harness must not change the process it is imported into.
+
+    The harness used to monkey-patch ``sdk._build`` at import time, so
+    the seccomp layer was disabled in the runtime config for the rest of
+    the process's life -- for ANY process that imported the harness,
+    including the repository's own test suite.
+
+    The visible symptom was a test whose result depended on test ORDER:
+    ``tests/test_code_task_pack.py`` failed on a clean tree and passed
+    when the harness happened to be imported first.  That is a property
+    of neither test, and it hid a real global side effect.
+    """
+
+    def test_importing_the_harness_does_not_patch_the_runtime(self):
+        import sdk
+
+        original = sdk._build
+        self.addCleanup(setattr, sdk, "_build", original)
+        # The harness is already imported at module scope; re-import it
+        # and confirm the runtime's builder is untouched.
+        import importlib
+
+        importlib.reload(runner)
+        self.assertIs(
+            sdk._build,
+            original,
+            "importing the harness replaced the runtime's build function",
+        )
+
+    def test_the_seccomp_override_is_scoped_to_the_run(self):
+        import sdk
+
+        original = sdk._build
+        with runner.host_shell_seccomp_off():
+            self.assertIsNot(sdk._build, original)
+        self.assertIs(
+            sdk._build,
+            original,
+            "the seccomp override leaked past the run that asked for it",
+        )
+
+    def test_the_seccomp_override_is_restored_after_a_failure(self):
+        import sdk
+
+        original = sdk._build
+        with self.assertRaises(RuntimeError):
+            with runner.host_shell_seccomp_off():
+                raise RuntimeError("the run failed")
+        self.assertIs(
+            sdk._build,
+            original,
+            "a failed run left the seccomp override in place",
+        )
+
+    def test_the_harness_module_does_not_patch_at_import_time(self):
+        """The check on the CODE: the patch is applied inside a function."""
+        source = (HARNESS / "run_condition.py").read_text(encoding="utf-8")
+        code = [
+            line
+            for line in source.splitlines()
+            if not line.lstrip().startswith("#")
+        ]
+        self.assertFalse(
+            [line for line in code if line.strip() == "_patch_shell_seccomp()"],
+            "the harness still patches the runtime at import time",
+        )
+
+
+class RecordedRunsTests(unittest.TestCase):
+    """The recorded runs must not be read as evidence of reachability.
+
+    The eighteen recorded runs predate the fix, so their skills were
+    untracked and absent from the worktree.  Their ``installed_skills``
+    notes name the paths the harness INTENDED to install; they are not a
+    record of what the agent could open.  The scorecard's leak audit must
+    therefore not be read as a finding about the model until the arms are
+    re-run with the fix.
+    """
+
+    def _recorded(self) -> list[dict]:
+        path = HARNESS / "runs" / "ablation.raw.json"
+        if not path.is_file():
+            self.skipTest("the recorded runs are not in this checkout")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_the_recorded_runs_predate_the_commit_fix(self):
+        """Guard: if the recorded runs ever carry committed_skills, this
+        test's premise is stale and the re-run has happened."""
+        for run in self._recorded():
+            notes = run.get("notes") or {}
+            if "committed_skills" in notes:
+                self.fail(
+                    "a recorded run carries committed_skills; the recorded "
+                    "runs have been re-run with the fix, so the audit's "
+                    "reachability discussion must be revisited"
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

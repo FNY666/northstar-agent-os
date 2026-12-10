@@ -21,15 +21,23 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "components" / "northstar-agent-runtime"
 PACK = ROOT / "benchmarks" / "code-tasks" / "v1"
 
 sys.path.insert(0, str(RUNTIME))
-sys.path.insert(0, str(ROOT / ".poteto-scratch"))
+# The harness's OWN directory, so ``import ablation`` and ``import
+# scorecard`` resolve to the shipped copies rather than to a stale
+# scratch tree.  This module used to put ``ROOT/.poteto-scratch`` on the
+# path, which made the shipped harness import a private, untracked
+# directory's copies of its own modules -- so a checkout without the
+# scratch tree behaved differently from one with it, and the harness was
+# not the thing the repository said it was.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 #: The task-pack harness, loaded the way ``scripts/run-code-task-pack.py``
 #: loads it: by path, because its filename is not an importable identifier.
@@ -70,12 +78,24 @@ _TEXTSETS = Path(__file__).resolve().parent / "textsets"
 _HOST_SHELL_SECCOMP = "off"
 
 
-def _patch_shell_seccomp() -> None:
+def _patch_shell_seccomp() -> Any:
     """Disable the seccomp layer for this host's runtime config.
 
-    Applied once, at import time, to every run in this process.  The
-    override is recorded in each outcome's notes so the scorecard can
-    state that all conditions ran under the same host configuration.
+    The override is applied ONLY to the runs this harness makes, and it
+    is applied by WRAPPING ``sdk._build`` for the duration of one run
+    and then RESTORING it.
+
+    It used to be applied at import time, permanently.  That was a
+    process-wide side effect from merely importing this module: any
+    process that imported the harness -- including the repository's own
+    test suite -- had seccomp disabled in its runtime config for the
+    rest of its life.  The repository's code-task-pack test failed on a
+    clean tree and passed when this module happened to be imported
+    first, which is not a property of either test.
+
+    The override belongs to the measurement, and the measurement is the
+    runs this harness makes.  A context manager scopes it to exactly
+    that, and restores the original builder even when a run raises.
     """
     original_build = sdk._build
 
@@ -90,9 +110,17 @@ def _patch_shell_seccomp() -> None:
         return runtime, store, transcript
 
     sdk._build = build
+    return original_build
 
 
-_patch_shell_seccomp()
+@contextmanager
+def host_shell_seccomp_off() -> Any:
+    """Run the body with seccomp disabled, and restore the builder after."""
+    original_build = _patch_shell_seccomp()
+    try:
+        yield
+    finally:
+        sdk._build = original_build
 
 
 def _read(path: Path) -> str:
@@ -215,6 +243,81 @@ def install_skills(condition: str, workspace: Path) -> tuple[str, ...]:
     return tuple(installed)
 
 
+def commit_installed_skills(workspace: Path) -> tuple[str, ...]:
+    """Commit the installed skills into the fixture's own repository.
+
+    THE SKILLS MUST BE IN THE START COMMIT, NOT MERELY ON DISK.
+
+    ``sdk.run_code`` does not run the agent in the fixture directory.  It
+    prepares an ``IsolatedCodeWorkspace``, which creates a DETACHED GIT
+    WORKTREE from the fixture's start commit::
+
+        _run_git(repository, "worktree", "add", "--detach", str(worktree), start_commit)
+
+    A worktree materialises the COMMIT, not the working directory.  A
+    file that was installed after the fixture's commit is therefore
+    UNTRACKED, and it does not exist in the worktree at all.
+
+    That is not a subtle effect.  It means a skill installed into the
+    fixture is a file the model was told about in the catalogue and could
+    never open: the catalogue named a path that did not exist in the
+    agent's workspace.  The leak audit would then report "never opened"
+    for the wrong reason -- not because the model declined to read the
+    skill, but because the skill was never there to read -- and the
+    audit's central finding would be an artefact of the harness.
+
+    Committing the installed skills makes the fixture's start commit
+    carry them, so the worktree carries them, so the catalogue's paths
+    are the paths the model can actually open.  The catalogue becomes
+    true by construction rather than by assertion.
+
+    The commit is made with the fixture's own message convention and
+    with signing disabled, because the harness is not the fixture's
+    author and must not depend on the host's Git identity.
+    """
+    skills = tuple(
+        path.relative_to(workspace).as_posix()
+        for path in sorted(workspace.glob(".northstar/skills/*/SKILL.md"))
+    )
+    if not skills:
+        return ()
+    _git(workspace, "add", "--all")
+    _git(
+        workspace,
+        "-c",
+        "user.email=ablation@localhost",
+        "-c",
+        "user.name=Northstar agent-text ablation",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "ablation: install the condition's skills into the fixture",
+    )
+    return skills
+
+
+def _git(directory: Path, *arguments: str) -> subprocess.CompletedProcess[bytes]:
+    """Run a Git command in ``directory``, raising when it fails."""
+    process = subprocess.run(
+        ["git", "-C", str(directory), *arguments],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if process.returncode:
+        raise RuntimeError(
+            "git "
+            + " ".join(arguments)
+            + " failed (exit "
+            + str(process.returncode)
+            + "): "
+            + process.stderr.decode("utf-8", errors="replace").strip()
+        )
+    return process
+
+
 def _frontmatter(path: Path) -> tuple[str, str]:
     from frontmatter import parse_frontmatter
 
@@ -258,9 +361,16 @@ def run_condition(
     public = run_code_task_pack.prepare(task_id, fixture, git_repository=True)
 
     # The skills the condition offers, on disk at the paths the catalogue
-    # names, so a model that opens one gets a real file.
+    # names, so a model that opens one gets a real file -- AND COMMITTED,
+    # so the runtime's worktree carries them.  An uncommitted skill is
+    # not in the worktree, and a catalogue row that names a path the
+    # model cannot open makes the leak audit meaningless.
     installed = install_skills(condition, fixture)
-    outcome.notes = {"installed_skills": list(installed)}
+    committed = commit_installed_skills(fixture)
+    outcome.notes = {
+        "installed_skills": list(installed),
+        "committed_skills": list(committed),
+    }
     outcome.notes["prompt"] = public.get("prompt", spec.prompt)
 
     instructions = condition_instructions(condition, workspace=fixture)
@@ -316,7 +426,8 @@ def run_condition(
     # by a DIFFERENT run.
     evidence = work_root / f"evidence-{task_id}-{condition}-r{replicate}-{uuid.uuid4().hex[:8]}"
     try:
-        report = sdk.run_code(task, options=options, evidence_dir=str(evidence))
+        with host_shell_seccomp_off():
+            report = sdk.run_code(task, options=options, evidence_dir=str(evidence))
     except Exception as error:  # the run failed outright; that is a data point
         outcome.error = f"{type(error).__name__}: {error}"
         return outcome
@@ -328,6 +439,12 @@ def run_condition(
         path for path in outcome.opened_files if "SKILL.md" in path
     ]
     outcome.notes["listed_skills"] = list(installed)
+    outcome.notes["reachable_skills"] = list(reachable_skills(evidence, installed))
+    outcome.notes["unreachable_skills"] = [
+        path
+        for path in installed
+        if path not in set(outcome.notes["reachable_skills"])
+    ]
     outcome.patch = _read_patch(report)
 
     # Score with the pack's own evaluator: the patch replayed onto a clean
@@ -349,6 +466,41 @@ def run_condition(
         "hidden_failures": graded["hidden_failures"],
     }
     return outcome
+
+
+def reachable_skills(evidence: Path, installed: Iterable[str]) -> tuple[str, ...]:
+    """The installed skills that were actually PRESENT in the run's workspace.
+
+    A skill that the catalogue names but that the agent's workspace did
+    not contain is not "never opened" -- it was never there to open.  The
+    leak audit has to distinguish the two, or it measures the harness's
+    plumbing instead of the model's curiosity.
+
+    The evidence bundle answers the question without guessing: the run
+    records a ``repository-snapshot.json`` of the tree the agent saw,
+    listing the files that were present in its worktree.  A skill is
+    reachable when that snapshot carries it.
+
+    This is the check the audit never had, and it is the check that makes
+    "zero opens" mean what it says.
+    """
+    present: set[str] = set()
+    for snapshot_path in sorted(evidence.rglob("repository-snapshot.json")):
+        try:
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for name in snapshot.get("files") or []:
+            if isinstance(name, str):
+                present.add(name)
+    if not present:
+        # No snapshot: the run's evidence does not say.  Returning nothing
+        # marks every skill unreachable, which is the honest answer for an
+        # instrument that cannot see.
+        return ()
+    return tuple(
+        path for path in installed if path in present
+    )
 
 
 def _opened_files(evidence: Path, fixture: Path) -> tuple[str, ...]:
