@@ -67,6 +67,34 @@ def render_section(data: dict) -> str:
             f"{judge_median} | {tokens[0] if tokens else 0} |"
         )
     lines.append("")
+    lines.append(
+        "#### The finer measurement: the model's own tests"
+    )
+    lines.append("")
+    lines.append(
+        "The score can only be 0, 50 or 100, so an arm that passes every "
+        "command is indistinguishable from another arm that passes every "
+        "command.  This is the count of the model's OWN tests -- the ones the "
+        "fixture did not define -- which is the spread the score cannot show.  "
+        "It is a SECONDARY measurement: the pre-registered rule is applied to "
+        "the score, not to this."
+    )
+    lines.append("")
+    lines.append("| Condition | Runs | Model's own tests (median) | Range |")
+    lines.append("|---|---|---|---|")
+    for name in order:
+        entry = data["conditions"].get(name)
+        if entry is None:
+            continue
+        written = entry.get("model_tests_written") or []
+        if not written:
+            lines.append(f"| `{name}` | {entry['runs']} | not recorded | - |")
+            continue
+        lines.append(
+            f"| `{name}` | {entry['runs']} | {entry.get('model_tests_median')} | "
+            f"{min(written)}-{max(written)} |"
+        )
+    lines.append("")
     if data.get("verdicts"):
         lines.append("#### The rule, applied")
         lines.append("")

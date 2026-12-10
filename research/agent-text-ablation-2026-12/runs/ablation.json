@@ -62,7 +62,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 6,
+          "own_tests_total": 6,
+          "model_tests_written": 4
         },
         {
           "public_tests_passed": 2,
@@ -70,7 +73,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 7,
+          "own_tests_total": 7,
+          "model_tests_written": 5
         },
         {
           "public_tests_passed": 2,
@@ -78,7 +84,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 5,
+          "own_tests_total": 5,
+          "model_tests_written": 3
         },
         {
           "public_tests_passed": 2,
@@ -86,7 +95,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 16,
+          "own_tests_total": 16,
+          "model_tests_written": 14
         },
         {
           "public_tests_passed": 2,
@@ -94,7 +106,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 12,
+          "own_tests_total": 12,
+          "model_tests_written": 10
         },
         {
           "public_tests_passed": 2,
@@ -102,10 +117,22 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 13,
+          "own_tests_total": 13,
+          "model_tests_written": 11
         }
       ],
-      "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3"
+      "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3",
+      "model_tests_written": [
+        4,
+        5,
+        3,
+        14,
+        10,
+        11
+      ],
+      "model_tests_median": 7.5
     },
     "B-domain": {
       "condition": "B-domain",
@@ -170,7 +197,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 8,
+          "own_tests_total": 8,
+          "model_tests_written": 6
         },
         {
           "public_tests_passed": 2,
@@ -178,7 +208,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 5,
+          "own_tests_total": 5,
+          "model_tests_written": 3
         },
         {
           "public_tests_passed": 2,
@@ -186,7 +219,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 8,
+          "own_tests_total": 8,
+          "model_tests_written": 6
         },
         {
           "public_tests_passed": 2,
@@ -194,7 +230,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 15,
+          "own_tests_total": 15,
+          "model_tests_written": 13
         },
         {
           "public_tests_passed": 2,
@@ -202,7 +241,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 16,
+          "own_tests_total": 16,
+          "model_tests_written": 14
         },
         {
           "public_tests_passed": 2,
@@ -210,10 +252,22 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 10,
+          "own_tests_total": 10,
+          "model_tests_written": 8
         }
       ],
-      "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3"
+      "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3",
+      "model_tests_written": [
+        6,
+        3,
+        6,
+        13,
+        14,
+        8
+      ],
+      "model_tests_median": 7.0
     },
     "C-minimal": {
       "condition": "C-minimal",
@@ -277,7 +331,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 2,
+          "own_tests_total": 2,
+          "model_tests_written": 0
         },
         {
           "public_tests_passed": 2,
@@ -285,7 +342,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 6,
+          "own_tests_total": 6,
+          "model_tests_written": 4
         },
         {
           "public_tests_passed": 2,
@@ -293,7 +353,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 6,
+          "own_tests_total": 6,
+          "model_tests_written": 4
         },
         {
           "public_tests_passed": 2,
@@ -301,7 +364,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 17,
+          "own_tests_total": 17,
+          "model_tests_written": 15
         },
         {
           "public_tests_passed": 2,
@@ -309,7 +375,10 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 12,
+          "own_tests_total": 12,
+          "model_tests_written": 10
         },
         {
           "public_tests_passed": 2,
@@ -317,10 +386,22 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": []
+          "hidden_failures": [],
+          "own_tests_passed": 2,
+          "own_tests_total": 2,
+          "model_tests_written": 0
         }
       ],
-      "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3"
+      "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3",
+      "model_tests_written": [
+        0,
+        4,
+        4,
+        15,
+        10,
+        0
+      ],
+      "model_tests_median": 4.0
     }
   },
   "verdicts": [

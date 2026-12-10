@@ -60,7 +60,7 @@ def _section(text: str, heading: str) -> str:
             marks, title = match.group(1), match.group(2).strip()
             if level is None:
                 # The first heading that names what we want sets the level.
-                title = re.sub(r"^\d+\.\s*", "", title)
+                title = re.sub(r"^\d+(\.\d+)*\.?\s*", "", title)
                 if not title.startswith(heading):
                     continue
                 level = len(marks)
@@ -446,6 +446,164 @@ def _median(values: Sequence[float]) -> float:
     if len(ordered) % 2:
         return float(ordered[middle])
     return (float(ordered[middle - 1]) + float(ordered[middle])) / 2.0
+
+
+def _model_tests_written(root: Path = ROOT) -> dict[str, list[int]]:
+    """The model's own test counts per condition, from the recorded runs.
+
+    This is the FINER measurement -- the score can only be 0, 50 or
+    100, so an arm that passes every command cannot be told apart from
+    another that does.  The count of the model's own tests is the
+    spread the score cannot show, and it is the audit's stated route
+    out of saturation.
+    """
+    counts: dict[str, list[int]] = {}
+    for path in sorted((root / RUNS).glob("*.raw.json")):
+        try:
+            documents = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        for document in documents:
+            condition = document.get("condition")
+            graded = (document.get("notes") or {}).get("graded") or {}
+            written = graded.get("model_tests_written")
+            if not condition or not isinstance(written, int):
+                continue
+            counts.setdefault(condition, []).append(written)
+    return counts
+
+
+def finer_metric_drift(root: Path = ROOT) -> list[str]:
+    """The report's finer-metric claims must match the recorded runs.
+
+    The audit says the finer metric is the route out of its saturated
+    score, and it states the metric's spread.  Both are claims about
+    the recorded runs, and a claim of that kind rots exactly like the
+    prose the audit was commissioned to prune -- so they are checked.
+
+    Two things are checked: that the runs still carry the metric, and
+    that the spread the report states is the spread the runs have.  A
+    metric that was never measured is a different fact from a metric
+    with no spread, and the report must not be able to say the second
+    about the first.
+    """
+    section = _section(_report_text(root), "The result, and what it does")
+    if not section:
+        return []
+    problems: list[str] = []
+    counts = _model_tests_written(root)
+    if not counts:
+        problems.append(
+            "the recorded runs carry no model_tests_written; the report's "
+            "finer metric is quoted from runs that are not the recorded ones"
+        )
+        return problems
+    every = [value for values in counts.values() for value in values]
+    # The claim is matched across WHITESPACE, not across lines.  The
+    # report wraps its prose at about 78 columns, and the claim it
+    # makes spans a line break:
+    #
+    #     the model wrote 0 to 21
+    #     of its own tests per run
+    #
+    # A regex that required the whole phrase on one line would not
+    # match the report's own wording, and the check would pass on the
+    # very drift it was written to catch -- silently, because a
+    # non-matching pattern is indistinguishable from an absent claim.
+    stated = re.search(
+        r"the model wrote (?P<low>\d+) to (?P<high>\d+)\s+of its own tests",
+        section,
+    )
+    if stated is None:
+        problems.append(
+            "the report states no range for the finer metric, so its "
+            "spread cannot be checked against the recorded runs"
+        )
+        return problems
+    low = int(stated.group("low"))
+    high = int(stated.group("high"))
+    if low != min(every) or high != max(every):
+        problems.append(
+            "the report says the model wrote %d to %d of its own tests; "
+            "the recorded runs wrote %d to %d"
+            % (low, high, min(every), max(every))
+        )
+    problems.extend(_finer_metric_table_drift(root, counts))
+    return problems
+
+
+#: The finer metric's table row:
+#: ``| `A-full` | 6 | 7.5 | 3-14 |``.
+_FINER_ROW = re.compile(
+    r"^\|\s*`(?P<condition>[A-C]-[a-z]+)`\s*\|\s*(?P<runs>\d+)\s*\|\s*"
+    r"(?P<median>[\d.]+)\s*\|\s*(?P<low>\d+)[^\d]+(?P<high>\d+)\s*\|",
+    re.MULTILINE,
+)
+
+
+def _finer_metric_table_drift(
+    root: Path = ROOT,
+    counts: dict[str, list[int]] | None = None,
+) -> list[str]:
+    """Section 4.2's finer-metric table must match the recorded runs.
+
+    The table states a median and a range per condition.  Both are
+    derived from the runs, so both are checked the way every other
+    number in the report is checked.  A table row that is missing
+    entirely is also a problem: the section claims to state the metric
+    per arm, so an arm that drops out of the table is a silent
+    narrowing of the claim.
+    """
+    if counts is None:
+        counts = _model_tests_written(root)
+    if not counts:
+        return []
+    section = _section(
+        _report_text(root), "The finer measurement: the model's own tests"
+    )
+    if not section:
+        return [
+            "the report has no finer-metric table, so it cannot be checked "
+            "against the recorded runs"
+        ]
+    rows = {
+        match.group("condition"): (
+            int(match.group("runs")),
+            float(match.group("median")),
+            int(match.group("low")),
+            int(match.group("high")),
+        )
+        for match in _FINER_ROW.finditer(section)
+    }
+    problems: list[str] = []
+    for condition, values in sorted(counts.items()):
+        measured = values
+        median = _median(measured)
+        low = min(measured)
+        high = max(measured)
+        if condition not in rows:
+            problems.append(
+                "the finer metric's table has no row for %s; the runs "
+                "record %d of them" % (condition, len(measured))
+            )
+            continue
+        stated_runs, stated_median, stated_low, stated_high = rows[condition]
+        if stated_runs != len(measured):
+            problems.append(
+                "the finer metric's table says %s has %d runs; %d are recorded"
+                % (condition, stated_runs, len(measured))
+            )
+        if abs(stated_median - median) > 0.001:
+            problems.append(
+                "the finer metric's table says %s has median %s; the runs give %s"
+                % (condition, stated_median, median)
+            )
+        if stated_low != low or stated_high != high:
+            problems.append(
+                "the finer metric's table says %s ranges %d-%d; the runs give %d-%d"
+                % (condition, stated_low, stated_high, low, high)
+            )
+    return problems
 
 
 #: The conditions table's row format:
@@ -915,6 +1073,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(scorecard_drift(root))
     problems.extend(condition_drift(root))
     problems.extend(saturation_drift(root))
+    problems.extend(finer_metric_drift(root))
     problems.extend(component_diff_drift(root))
     problems.extend(harness_duplicate_definitions(root))
     problems.extend(leak_audit_drift(root))

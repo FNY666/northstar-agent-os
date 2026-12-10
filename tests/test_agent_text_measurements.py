@@ -417,6 +417,216 @@ class HarnessDuplicateDefinitionTests(unittest.TestCase):
         self.assertIn("does not parse", " ".join(problems))
 
 
+class FinerMetricDriftTests(unittest.TestCase):
+    """The finer metric's claims must match the recorded runs.
+
+    The finer metric -- the count of the model's own tests -- is the
+    audit's stated route out of its saturated score.  It is the only
+    measurement in the experiment with any spread, so the numbers the
+    report states about it are claims about the recorded runs, and they
+    are checked the way every other number in the report is checked.
+
+    The check was written once and shipped broken: its regex required
+    the claim to sit on a single line, while the report wraps its prose
+    at about 78 columns.  The check therefore passed on the very drift
+    it was written to catch.  The tests below include the wrapped form
+    specifically, because that is the shape the real report has.
+    """
+
+    def _tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-finer-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        runs = directory / "research/agent-text-ablation-2026-12/runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        source = ROOT / "research/agent-text-ablation-2026-12/runs/ablation.raw.json"
+        shutil.copy2(source, runs / "ablation.raw.json")
+        return directory
+
+    def _report(self, tree: Path) -> Path:
+        return tree / measurements.REPORT
+
+    def test_the_real_tree_has_no_finer_metric_drift(self):
+        self.assertEqual(measurements.finer_metric_drift(ROOT), [])
+
+    def test_the_claim_is_read_across_a_line_break(self):
+        """The defect the check was written with: a wrapped claim.
+
+        The report's own wording puts a newline between "0 to 15" and
+        "of its own tests".  A regex that requires one line does not
+        match it, and the check passes on a stale number.
+        """
+        tree = self._tree()
+        report = self._report(tree)
+        text = report.read_text(encoding="utf-8")
+        self.assertIn("the model wrote 0 to 15\nof its own tests", text)
+        report.write_text(
+            text.replace(
+                "the model wrote 0 to 15\nof its own tests",
+                "the model wrote 0 to 21\nof its own tests",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.finer_metric_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("0 to 21", " ".join(problems))
+
+    def test_a_one_line_stale_range_is_reported(self):
+        tree = self._tree()
+        report = self._report(tree)
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "the model wrote 0 to 15\nof its own tests",
+                "the model wrote 0 to 21 of its own tests",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.finer_metric_drift(tree)
+        self.assertTrue(problems)
+
+    def test_an_absent_range_is_reported(self):
+        """A metric that was never stated cannot be silently unchecked."""
+        tree = self._tree()
+        report = self._report(tree)
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "the model wrote 0 to 15\nof its own tests",
+                "the model wrote a number of\nof its own tests",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.finer_metric_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("states no range", " ".join(problems))
+
+    def test_a_wrong_median_in_the_table_is_reported(self):
+        tree = self._tree()
+        report = self._report(tree)
+        text = report.read_text(encoding="utf-8")
+        self.assertIn("| `A-full` | 6 | 7.5 | 3-14 |", text)
+        report.write_text(
+            text.replace("| `A-full` | 6 | 7.5 | 3-14 |", "| `A-full` | 6 | 9.5 | 3-14 |"),
+            encoding="utf-8",
+        )
+        problems = measurements.finer_metric_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("median 9.5", " ".join(problems))
+
+    def test_a_wrong_range_in_the_table_is_reported(self):
+        tree = self._tree()
+        report = self._report(tree)
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("| `A-full` | 6 | 7.5 | 3-14 |", "| `A-full` | 6 | 7.5 | 2-20 |"),
+            encoding="utf-8",
+        )
+        problems = measurements.finer_metric_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("ranges 2-20", " ".join(problems))
+
+    def test_a_missing_table_row_is_reported(self):
+        tree = self._tree()
+        report = self._report(tree)
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("| `C-minimal` | 6 | 4.0 | 0-15 |", ""),
+            encoding="utf-8",
+        )
+        problems = measurements.finer_metric_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("no row for C-minimal", " ".join(problems))
+
+    def test_a_wrong_run_count_in_the_table_is_reported(self):
+        tree = self._tree()
+        report = self._report(tree)
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace("| `B-domain` | 6 | 7.0 | 3-14 |", "| `B-domain` | 5 | 7.0 | 3-14 |"),
+            encoding="utf-8",
+        )
+        problems = measurements.finer_metric_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("5 runs", " ".join(problems))
+
+    def test_a_missing_table_is_reported(self):
+        """A table that vanishes cannot leave its numbers unchecked."""
+        tree = self._tree()
+        report = self._report(tree)
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "#### The finer measurement: the model's own tests",
+                "#### The finer measuremenx",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.finer_metric_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("no finer-metric table", " ".join(problems))
+
+    def test_runs_without_the_metric_are_reported(self):
+        """A metric that was never measured is not a metric with no spread."""
+        tree = self._tree()
+        runs = tree / "research/agent-text-ablation-2026-12/runs"
+        documents = json.loads((runs / "ablation.raw.json").read_text(encoding="utf-8"))
+        for document in documents:
+            (document.get("notes") or {}).get("graded", {}).pop(
+                "model_tests_written", None
+            )
+        (runs / "ablation.raw.json").write_text(
+            json.dumps(documents), encoding="utf-8"
+        )
+        problems = measurements.finer_metric_drift(tree)
+        self.assertTrue(problems)
+        self.assertIn("carry no model_tests_written", " ".join(problems))
+
+
+class SectionLookupTests(unittest.TestCase):
+    """The section lookup must find every heading shape the report has.
+
+    The report numbers its subsections `4.1`, `4.2`, `4.3` -- two
+    digits after the dot.  The lookup stripped only `4.`-shaped
+    numbers, so no check could find a `###` subsection numbered with
+    two digits, and a check that cannot find its section silently
+    reports nothing.
+    """
+
+    def test_a_two_digit_subsection_is_found(self):
+        section = measurements._section(
+            measurements._report_text(ROOT),
+            "The finer metric: the score's escape route",
+        )
+        self.assertIn("Mann", section)
+
+    def test_a_generated_subsection_is_found(self):
+        section = measurements._section(
+            measurements._report_text(ROOT),
+            "The finer measurement: the model's own tests",
+        )
+        self.assertIn("| `A-full` | 6 | 7.5 |", section)
+
+    def test_a_single_digit_section_is_still_found(self):
+        section = measurements._section(
+            measurements._report_text(ROOT), "What was pruned"
+        )
+        self.assertIn("**Total**", section)
+
+    def test_an_unchaptered_heading_is_still_found(self):
+        section = measurements._section(
+            measurements._report_text(ROOT), "Which documents were never opened"
+        )
+        self.assertIn("northstar-verify", section)
+
+    def test_a_missing_section_is_empty(self):
+        section = measurements._section(
+            measurements._report_text(ROOT), "A heading that is not there"
+        )
+        self.assertEqual(section, "")
+
+
 class LeakAuditDriftTests(unittest.TestCase):
     """The leak-audit table's open counts must match the recorded runs.
 

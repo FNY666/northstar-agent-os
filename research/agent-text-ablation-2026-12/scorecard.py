@@ -50,6 +50,13 @@ class ConditionScore:
     reachable: list[str] = field(default_factory=list)
     #: The listed files that were advertised but absent.
     unreachable: list[str] = field(default_factory=list)
+    #: The model's OWN tests, per run: the tests the fixture did not
+    #: define.  This is the finer measurement -- the score can only be
+    #: 0, 50 or 100, so an arm that passes every command is
+    #: indistinguishable from another arm that passes every command.
+    #: The count of the model's own tests is the spread the score
+    #: cannot show.
+    model_tests_written: list[int] = field(default_factory=list)
 
     @property
     def median(self) -> float:
@@ -78,6 +85,19 @@ class ConditionScore:
     def mean(self) -> float:
         return round(sum(self.scores) / len(self.scores), 2) if self.scores else 0.0
 
+    @property
+    def model_tests_median(self) -> float | None:
+        """The median count of the model's own tests, or None.
+
+        None means the runs did not record it, which is a different
+        fact from a median of zero.  A report that says "the finer
+        metric has no spread" must not be able to say it of a metric
+        that was never measured.
+        """
+        if not self.model_tests_written:
+            return None
+        return ablation.median(self.model_tests_written)
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "condition": self.condition,
@@ -93,6 +113,8 @@ class ConditionScore:
             "judge_scores": self.judge_scores,
             "graded": self.graded,
             "graded_summary": self.graded_summary,
+            "model_tests_written": self.model_tests_written,
+            "model_tests_median": self.model_tests_median,
         }
 
 
@@ -112,6 +134,9 @@ def aggregate(outcomes: Iterable[ablation.RunOutcome]) -> dict[str, ConditionSco
         graded = outcome.notes.get("graded")
         if isinstance(graded, dict):
             entry.graded.append(graded)
+            written = graded.get("model_tests_written")
+            if isinstance(written, int):
+                entry.model_tests_written.append(written)
         reachable = outcome.notes.get("reachable_skills")
         if isinstance(reachable, list):
             entry.reachable.extend(str(path) for path in reachable)
@@ -269,6 +294,30 @@ def render_markdown(scorecard_data: dict[str, Any]) -> str:
             f"| {name} | {entry['runs']} | {entry['median']} | {entry['mean']} | "
             f"{sum(public)}/{sum(public)} | {sum(1 for h in hidden if h)}/{len(hidden)} | "
             f"{judge_median} | {tokens[0] if tokens else 0} |"
+        )
+    lines.append("")
+    lines.append("### The finer measurement: the model's own tests")
+    lines.append("")
+    lines.append(
+        "The score can only be 0, 50 or 100, so an arm that passes every "
+        "command is indistinguishable from another arm that passes every "
+        "command. This is the count of the model's OWN tests -- the ones the "
+        "fixture did not define -- which is the spread the score cannot show. "
+        "It is a SECONDARY measurement: the pre-registered rule is applied to "
+        "the score, not to this."
+    )
+    lines.append("")
+    lines.append("| Condition | Runs | Model's own tests (median) | Range |")
+    lines.append("|---|---|---|---|")
+    for name, entry in scorecard_data["conditions"].items():
+        written = entry.get("model_tests_written") or []
+        if not written:
+            lines.append(f"| {name} | {entry['runs']} | not recorded | - |")
+            continue
+        median = entry.get("model_tests_median")
+        lines.append(
+            f"| {name} | {entry['runs']} | {median} | "
+            f"{min(written)}-{max(written)} |"
         )
     lines.append("")
     if scorecard_data["verdicts"]:

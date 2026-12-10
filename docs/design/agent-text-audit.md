@@ -57,6 +57,18 @@ and this audit's own tooling made hard to see:
    has the mechanism and the evidence; section 4 has the re-measured
    counts; section 5 re-scopes what the verdict licenses.
 
+4. **There is a second measurement with spread, and it does not settle
+   the question either.**  The per-test counts the harness records
+   alongside the score — the model's *own* tests, the ones the fixture
+   did not define — do vary: **0 to 15** across the eighteen runs, with
+   medians of 7.5 (`A-full`), 7.0 (`B-domain`) and 4.0 (`C-minimal`).
+   The arms given more text wrote more of their own tests, which points
+   the same way as the leak audit.  But it is **not significant**
+   (`A-full` vs `C-minimal`, p = 0.38), and in all eighteen runs the
+   model's own tests *all passed* — so the metric counts self-testing
+   volume, a **behaviour**, not solution quality.  It is the route out
+   of saturation, not a result from it.  Section 4.2 reads it in full.
+
 ---
 
 ## 1. The inventory
@@ -487,6 +499,16 @@ Pre-registered rule, fixed before any run: **the larger text set is deleted unle
 | `B-domain` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 306 |
 | `C-minimal` | 6 | 100.0 | 100.0 | 6/6 | 6/6 | 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3 | 94.0 | 60 |
 
+#### The finer measurement: the model's own tests
+
+The score can only be 0, 50 or 100, so an arm that passes every command is indistinguishable from another arm that passes every command.  This is the count of the model's OWN tests -- the ones the fixture did not define -- which is the spread the score cannot show.  It is a SECONDARY measurement: the pre-registered rule is applied to the score, not to this.
+
+| Condition | Runs | Model's own tests (median) | Range |
+|---|---|---|---|
+| `A-full` | 6 | 7.5 | 3-14 |
+| `B-domain` | 6 | 7.0 | 3-14 |
+| `C-minimal` | 6 | 4.0 | 0-15 |
+
 #### The rule, applied
 
 | Larger text set | Smaller text set | Larger median | Smaller median | Margin | Keep the larger? |
@@ -645,10 +667,11 @@ catalogue as **worth keeping**, not worth deleting.
 them to the rule: harder tasks (the pack has 24, and its `py-build-*`
 and `py-refactor-*` entries are harder than the two used here), a score
 with headroom (the per-test counts already recorded alongside the
-command-level score are the natural candidate — the model wrote 0 to 21
+command-level score are the natural candidate — the model wrote 0 to 15
 of its own tests per run, and that spread is real), and enough
 replicates to matter.  The harness records all three; the runs did not
-use them.
+use them.  Section 4.2 reads that spread, and section 4.3 records the
+twice it was lost.
 
 **What this does not show.**  Two tasks are not a general claim about
 agent text, and a saturated score is not a general claim about
@@ -788,6 +811,134 @@ shape of mistake as the harness bugs in section 3: **a pattern that
 reproduces across every condition is a property of the experiment's
 machinery, not of the thing under test.**  Wall-clock was not
 pre-registered as a metric and it is not reported as a finding.
+
+### 4.2 The finer metric: the score's escape route, and what it actually measures
+
+The score saturated, and the audit says its escape route is the
+per-test counts "already recorded alongside the command-level score".
+They are recorded — in all eighteen runs — and they were **lost twice**
+before they were recovered (section 4.3).  They are now the only
+measurement in this experiment with any spread, so they get their own
+subsection, and they are read carefully, because a metric with spread
+is not automatically a metric with *meaning*.
+
+**What it is.**  The count of the model's **own** tests: the test
+functions the fixture did not define and the model added itself.  The
+score can only be 0, 50 or 100 — public share × 50 plus hidden × 50 —
+so two arms that both pass every command are indistinguishable.  This
+count is not.  The per-arm figures are in the scorecard above, and the
+check `tests/agent_text_measurements.py` holds that table to the
+recorded runs.
+
+The direction is the one the leak audit points at: **the arms given
+more text wrote more of their own tests.**  Pooling the two
+catalogue-bearing arms against `C-minimal`, the medians are 7.0 and 4.0,
+and **both** of the `C-minimal` runs that wrote no tests at all are in
+that arm, while neither catalogue arm contains one.  The minimum of the
+catalogue arms (3) is above the minimum of `C-minimal` (0); the maximum
+of `C-minimal` (15) is above every catalogue run but one.
+
+**What it measures is not correctness.**  In all eighteen runs the
+model's own tests **all passed** — `own_tests_passed` equals
+`own_tests_total` every time.  So the metric counts *self-testing
+volume*, not solution quality: it says how much a model chose to
+verify its own work, which is a behaviour, not an outcome.  A model
+that wrote fifteen tests and got the fix wrong scores the same on this
+metric as a model that wrote fifteen tests and got it right.  The
+pre-registered score, saturated as it is, at least measured whether
+the answer was right.
+
+**And the direction is not statistically significant.**  With six runs
+per arm, a Mann–Whitney test on the pooled comparison gives
+`A-full` vs `C-minimal` z = 0.88, **p = 0.38**; `B-domain` vs
+`C-minimal` p = 0.34; `A-full` vs `B-domain` p = 0.75.  The medians
+order A > B > C, but with three replicates per cell and two tasks,
+**none of those comparisons reaches conventional significance**, and the
+report must not dress a p = 0.38 as a finding.
+
+**What it is therefore good for.**  It is a *route*, not a *result*:
+it proves the instrument can be made to have dynamic range, and it
+identifies the behaviour that moves — **how much a model tests its own
+work**.  It is a secondary measurement and the pre-registered rule is
+applied to the score, not to this.  Its direction is consistent with
+the leak audit's (the arms with the catalogue reached for skills and
+wrote more tests), which is worth something: two measurements pointing
+the same way is stronger than one — but "pointing the same way" is not
+"significant", and the two are not independent either, because both are
+made by the same model on the same runs.
+
+**What would settle it.**  A score that varies (harder tasks), and
+enough replicates for the finer metric to carry its own weight — the
+per-cell sizes here are six, and the medians are separated by three
+tests.  The harness records both.
+
+### 4.3 The finer metric was lost twice
+
+The audit's stated route out of saturation was the per-test counts,
+and the re-run did not carry them.
+
+**The first loss was in the recording path.**  Each run's graded note
+recorded **six** of the nine keys the grading produces — the four
+public/hidden counts and the two failure lists — and the three finer
+keys (`own_tests_passed`, `own_tests_total`, `model_tests_written`)
+were simply not written.  The note was built by naming six keys, so a
+partial note was indistinguishable from a complete one.
+
+**The second loss was in the repair.**  A backfill script existed
+precisely to recover this, and its skip condition was:
+
+```python
+if notes.get("graded"):
+    continue
+```
+
+— that is, **skip any note that is present**.  A note with six of nine
+keys is present.  The backfill was run over the re-run's eighteen runs
+and repaired **none** of them, because the defect was invisible to it.
+The skip condition is now *completeness* (`run_condition.missing_graded_keys`),
+not presence.
+
+**The fix and its non-vacuity control.**  `run_condition.GRADED_NOTE_KEYS`
+names all nine, `_graded_note()` builds the note from that list and
+**raises** if the grading produced no key — so a short note cannot be
+written at all — and the backfill's skip condition reads completeness.
+The control: the pre-fix recording path and the pre-fix backfill were
+restored in a throwaway worktree with the new tests copied in, and **8
+of 35 failed**; a direct probe of the pre-fix recording path in
+isolation confirms it wrote a six-key note and dropped
+`model_tests_written`.
+
+**Why this is in the report rather than only in the commit.**  It is
+the audit's own recurring failure mode, caught in the audit's own
+instrument: *a presence check standing in for a completeness check.*  It
+is now a test — `tests/test_agent_text_ablation_reachability.py`,
+`GradedNoteCompletenessTests`, 8 tests, each shown able to fail.
+
+**And the same failure mode, a third time, in this slice's own check.**
+The drift check for the finer metric was written and shipped *broken*:
+its regex required the report's claim to sit on a single line, while
+the report wraps its prose at about 78 columns and puts a line break
+inside the claim.  The check therefore **passed silently on the very
+drift it was written to catch** — and the drift was real: the report
+said the model wrote 0 to 21 of its own tests when the recorded runs
+say 0 to 15.  Two defects compounded it: the check's section lookup
+stripped only `4.`-shaped numbers, so it could not find a `###`
+subsection numbered `4.2` at all, and a check whose pattern does not
+match is indistinguishable from a check with nothing to say.  The
+fixes are in `tests/agent_text_measurements.py`: the claim is matched
+across whitespace, the claim is now **mandatory** (a report that
+states no range is a problem, not a pass), the section lookup strips
+`4.2`-shaped numbers, and the finer metric's per-condition table is
+checked against the runs like every other number in the report.
+
+**The generalisable form.**  Three times in this audit, a check that
+looked like it was guarding something was guarding nothing: a presence
+check standing in for a completeness check (4.3), a regex that could
+not match the report's own wrapped prose, and a section lookup that
+could not find the section.  The common shape is **a check whose
+failure mode is silence**.  The remedy used here is the same one the
+audit used throughout: make the check's *absence* an error, and prove
+the check can fail by planting the defect it was written to catch.
 
 ---
 
@@ -937,6 +1088,19 @@ root instructions to be prunable: the `A-full` arm's median beating
 varies.  The harness records the per-test counts that would serve as
 such a score, and the pack has 22 tasks this experiment did not use.
 
+**What the finer metric adds to that.**  Section 4.2 measured the
+finer metric on the re-run's arms, and it is the one measurement with
+spread — but it is a measure of self-testing behaviour, not of
+solution quality, and its direction is not significant at this sample
+size (p = 0.38).  So it does **not** license the root instructions'
+deletion either, and it does not license the catalogue's.  What it
+does is narrow the *question* the next run has to answer: the
+interesting thing to measure is not "did the model pass?" — every arm
+passed — but **"how much did the model verify its own work, and did
+that depend on what it was told?"**  That is a sharper question than
+the one the saturated score was asked, and it is the one the next run
+should be built to answer.
+
 **What was deleted in this slice** is therefore the prose the checks
 replaced (section 5's 739 bytes) — a deletion the *inventory* licenses,
 by the per-line classification, and one that does not depend on the
@@ -986,6 +1150,19 @@ re-run should use.
 **Three replicates cannot separate a small effect from noise.**  The
 rule was written to be honest about that: a median over three runs is a
 weak instrument, and the rule's 2-point margin is large on purpose.
+
+**The finer metric has spread, and the spread is still too small to
+carry a conclusion.**  Six runs per arm, two tasks, medians separated
+by three tests: the pooled comparison of `A-full` against `C-minimal`
+gives p = 0.38.  Two further limits are properties of the metric
+itself, not of its sample size.  It counts **self-testing volume**, and
+in every run the model's own tests passed — so it is a measure of
+behaviour, not of whether the answer was right.  And it is not
+independent of the leak audit: both are made by the same model on the
+same runs, so their agreement is weaker evidence than two independent
+instruments agreeing would be.  Section 4.2 states the whole of this;
+the summary is that the metric is a **route**, and the experiment has
+not yet been driven along it.
 
 **The judge is a separate measurement, not the score.**  `blind_judge.py`
 strips the condition name, the branch name, the commit SHA and the free
@@ -1037,12 +1214,12 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 401 tests) | 400 pass, 1 fail |
+| `tests/` (repository documentation, 424 tests) | 423 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
-| `tests/agent_text_measurements.py` | OK |
-| `tests/test_agent_text_ablation_reachability.py` | OK — 27 tests |
+| `tests/agent_text_measurements.py` | OK — 50 tests |
+| `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
 The runtime component suite is **not green**, and did not become red

@@ -169,6 +169,21 @@ task: `security-audit` three times, `northstar-batch` three times,
 `northstar-verify` never.  The pre-fix runs reported zero opens for all
 three rows; that number was the harness's.
 
+**The finer metric is the one with spread, and it is not a result.**
+Each run's graded note also carries `model_tests_written` — the number
+of test functions the model added that the fixture did not define.  It
+runs 0 to 15 across the eighteen arms, with medians 7.5 (`A-full`),
+7.0 (`B-domain`) and 4.0 (`C-minimal`): the arms given more text wrote
+more of their own tests.  Two things keep that from being a finding.
+The model's own tests **all passed** in every run, so the metric counts
+self-testing *volume*, not correctness; and with six runs per arm the
+pooled comparison is **p = 0.38**.  It is the route out of the
+saturated score, and the experiment has not yet been driven along it.
+
+The count is reproducible without the harness: the number of `def
+test_*` lines added by each run's patch equals the recorded
+`model_tests_written` in all eighteen runs.
+
 **The catalogue paths are correct in the re-run.**  The pre-fix runs
 named the repository's own skill paths and were rewritten afterwards to
 the paths a real run carries; the re-run installs the skills under

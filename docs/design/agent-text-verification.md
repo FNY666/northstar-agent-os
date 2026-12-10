@@ -577,3 +577,92 @@ reproducible from the patches alone.
 **No discrepancies were found in this pass, and none were fixed** —
 because none were there.  A verification that reports a discrepancy on
 a tree it has already verified would be manufacturing work.
+
+---
+
+## 9. Re-verification of the finer-metric slice, 2026-12-10
+
+This slice carried the finer metric — the count of the model's own
+tests — from the harness into the report, and found that the check
+guarding it **was itself broken**.  Both are re-measured here.
+
+### 9.1 The drift the check missed was real
+
+The report stated that the model wrote **0 to 21** of its own tests.
+The recorded runs say **0 to 15**.  The number was the pre-fix run's,
+carried over when the re-run replaced the runs.
+
+The check that should have caught it did not, for two independent
+reasons, and both are pinned by tests:
+
+| Defect | Effect | Control |
+|---|---|---|
+| The claim's regex required the phrase on **one line**; the report wraps its prose at ~78 columns, so the phrase spans a newline | The pattern never matched, so the check reported nothing | Reconstructing the pre-fix regex alone reproduces `[]` on the real tree — see §9.3 |
+| The section lookup stripped only `4.`-shaped numbers, so it could not find a `###` subsection numbered `4.2` | The check could not locate its own table | `SectionLookupTests` |
+
+The fix makes the check's **absence** an error rather than a pass: a
+report that states no range is now a problem, and the finer metric's
+per-condition table is checked against the runs like every other number
+in the report.  `FinerMetricDriftTests` — 9 tests — covers the wrapped
+claim, the one-line claim, an absent claim, a wrong median, a wrong
+range, a missing row, a wrong run count, a missing table, and runs
+that carry no metric at all.
+
+### 9.2 The finer metric, re-derived from the runs
+
+Recomputed from `runs/ablation.raw.json`, not read from the report:
+
+| Condition | Runs | `model_tests_written` | Median | Range |
+|---|---|---|---|---|
+| `A-full` | 6 | 4, 5, 3, 14, 10, 11 | 7.5 | 3-14 |
+| `B-domain` | 6 | 6, 3, 6, 13, 14, 8 | 7.0 | 3-14 |
+| `C-minimal` | 6 | 0, 4, 4, 15, 10, 0 | 4.0 | 0-15 |
+
+**MATCH** with the report's scorecard table and with §4.2.
+
+Two further claims were checked against the runs rather than read:
+
+* **Every model's own test passed.**  `own_tests_passed` equals
+  `own_tests_total` in all 18 runs.  So the metric counts self-testing
+  volume, not correctness — and the report now says so.
+* **The metric is reproducible from the patches alone.**  The count of
+  `def test_*` lines *added* by each run's patch equals the recorded
+  `model_tests_written` in **18 of 18** runs — an independent check that
+  does not go through the harness's own counter.
+
+**The significance claim was recomputed, not asserted.**  A
+Mann–Whitney test on the recorded counts gives `A-full` vs `C-minimal`
+z = 0.88, p = 0.38; `B-domain` vs `C-minimal` p = 0.34; `A-full` vs
+`B-domain` p = 0.75.  **MATCH** with the report's stated values.  The
+report's reading — that the direction is suggestive but not
+significant — is the correct one for these numbers.
+
+### 9.3 The non-vacuity control, executed
+
+The pre-fix check was reconstructed from the fixed one (its regex
+restored to the single-line form, its section lookup restored to the
+`4.`-only form) in a throwaway module, and pointed at the real tree:
+
+```
+DEFECT A (single-line regex) on the real tree: []          <- SILENT
+DEFECT A, stale wrapped claim:                     []          <- SILENT
+DEFECT B (old number-stripper): two-digit subsection found? False
+```
+
+Both defects are silent, and both are now pinned.  A check whose
+failure mode is silence is the audit's recurring failure mode, caught
+for the third time in its own instrument.
+
+### 9.4 Suite state
+
+| Suite | Result |
+|---|---|
+| Repository `tests/` | **424 tests, 423 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
+| agent-text guards | 22 + 35 + 12 + 10 + 50 = **129 tests, all OK** |
+| `tests/agent_text_measurements.py` | OK — 50 tests (was 27) |
+
+The baseline before this slice was **408 pass, 1 fail**; the slice
+adds 15 passing tests and no new failures.
+
+**No component code was touched.**  `git diff --name-only 1be3b896..HEAD
+-- components/` remains empty.
