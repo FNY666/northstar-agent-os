@@ -657,8 +657,8 @@ for the third time in its own instrument.
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **426 tests, 425 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
-| agent-text guards | 22 + 35 + 12 + 10 + 52 = **131 tests, all OK** |
+| Repository `tests/` | **430 tests, 429 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
+| agent-text guards | 22 + 35 + 12 + 10 + 56 = **135 tests, all OK** |
 | `tests/agent_text_measurements.py` | OK — 52 tests (was 27) |
 
 The baseline before this slice was **408 pass, 1 fail**; the slice
@@ -700,4 +700,4 @@ into an error, and every claim the report is supposed to make into a
 
 **Suites after the sweep.**  Repository `tests/`: **426 tests, 425
 pass, 1 fail** — the same pre-existing `test_code_task_pack` failure.
-Agent-text guards: **131 tests, all OK**.
+Agent-text guards: **135 tests, all OK**.
