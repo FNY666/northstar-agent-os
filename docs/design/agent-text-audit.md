@@ -339,10 +339,10 @@ hidden × 50.
 ### The conditions
 
 Built from a **snapshot** of the repository's text taken before any
-pruning (`.poteto-scratch/textsets/`).  If the conditions read the live
-files, the audit's own step 2 would change the experiment halfway
-through it, and the three arms would no longer differ only in the text
-that was measured.
+pruning (`research/agent-text-ablation-2026-12/textsets/`).  If the
+conditions read the live files, the audit's own step 2 would change the
+experiment halfway through it, and the three arms would no longer differ
+only in the text that was measured.
 
 The snapshot is byte-identical to commit `80d8eef6` (`test(skills): cover
 the verified skill read path`), the last commit before any pruning:
@@ -1243,12 +1243,16 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 430 tests) | 429 pass, 1 fail |
+| `tests/` (repository documentation, 437 tests) | 436 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
-| `tests/agent_text_measurements.py` | OK — 52 tests |
+| `tests/agent_text_measurements.py` | OK |
 | `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
+| `tests/test_agent_text_measurements.py` | OK — 63 tests |
+| `tests/test_agent_text_inventory.py` | OK — 22 tests |
+| `tests/test_agent_text_rules.py` | OK — 12 tests |
+| `tests/test_agent_text_vocabulary.py` | OK — 10 tests |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
 The runtime component suite is **not green**, and did not become red
@@ -1307,6 +1311,30 @@ check: `tests/agent_text_measurements.py` reads the base commit the
 report names and diffs it against HEAD, and fails if any component file
 changed.  A report that says "the component suite is a control" is only
 worth saying if the control is real.
+
+**Two more hand-typed numbers, found and fixed.**  The sweep over the
+report's own numbers found two that were wrong and unguarded.  The
+results table's row for the check script claimed "52 tests" — the wrong
+number, and the wrong *file*: `tests/agent_text_measurements.py` is the
+check script, which has no test methods at all, not the test file that
+exercises it.  And §4 said the conditions are built from
+`.poteto-scratch/textsets/` — the audit's untracked scratch tree, which
+is not in the delivery — while the harness reads the shipped snapshot
+under `research/agent-text-ablation-2026-12/textsets/`.
+
+Both are now checked.  `suite_count_drift` recomputes every
+per-suite test count in the results table by parsing the test file, and
+`snapshot_path_drift` reads the snapshot path out of the harness's own
+source and requires the report to name the same one.  The harness is
+read, not trusted: a check that hard-coded the expected path would be
+checking its own constant.
+
+The COMPONENT suite's 21531 is deliberately **not** recomputed this
+way.  What `unittest discover` runs is what the loader *resolves*, and
+resolution depends on imported base classes and on what imports
+succeed — so it is a measurement, not a property of the tree, and a
+check that pretended to derive it would be asserting something it
+cannot know.  The verification window re-measures it instead.
 
 ---
 

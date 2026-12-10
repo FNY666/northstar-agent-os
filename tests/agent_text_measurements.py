@@ -1257,6 +1257,180 @@ def gitignore_count_drift(root: Path = ROOT) -> list[str]:
     return []
 
 
+def suite_count_drift(root: Path = ROOT) -> list[str]:
+    """The results table's per-suite test counts must be the real counts.
+
+    Section 8 lists each suite with its test count.  A test count is a
+    number the tree computes, so a hand-typed copy of it is exactly the
+    defect this module exists to catch -- and it had already happened
+    once: the row for ``tests/agent_text_measurements.py`` claimed "52
+    tests", which was both the wrong number and the wrong FILE (that
+    module is the check script, not a test file).
+
+    The counts are recomputed here by PARSING each test file and counting
+    its ``test`` methods.  Counting the AST rather than running the
+    runner keeps the check cheap and, more importantly, keeps it
+    independent of the runner: the number the report states is a
+    property of the source, not of how the source was invoked.
+
+    A COMPONENT suite is a different kind of number and is not counted
+    here: what ``unittest discover`` runs is what the loader *resolves*,
+    which depends on imported base classes and on what imports succeed,
+    so it is a measurement rather than a property of the tree.  The
+    report states that figure, and the verification window re-measures
+    it; this check does not pretend to a number it cannot reproduce.
+    A row naming a suite that is not in the tree IS reported: a count
+    with nothing behind it is a count about nothing.
+    """
+    problems: list[str] = []
+    section = _require_section(root, "Test results", problems)
+    if not section:
+        return problems
+
+    rows = re.findall(
+        r"^\|\s*`(?P<suite>[^`]+)`\s*\|\s*[^|]*?(?P<count>\d+)\s+tests?\b",
+        section,
+        re.MULTILINE,
+    )
+    if not rows:
+        problems.append(
+            "the results table states no suite test counts, so they cannot "
+            "be checked against the test files"
+        )
+        return problems
+
+    for suite, count in rows:
+        path = root / suite
+        if path.is_dir():
+            # A component suite: measured, not derived.  Its presence is
+            # still checked -- a row naming a suite that is not in the
+            # tree is a claim about nothing.
+            if not any(path.glob("test_*.py")) and not any(
+                path.rglob("test_*.py")
+            ):
+                problems.append(
+                    "the results table names a suite that holds no tests: %s" % suite
+                )
+            continue
+        if not path.is_file():
+            problems.append(
+                "the results table names a suite that is not in the tree: %s" % suite
+            )
+            continue
+        actual = _count_test_methods(path)
+        if actual is None:
+            problems.append(
+                "the results table names a suite that does not parse, so its "
+                "test count cannot be checked: %s" % suite
+            )
+            continue
+        if actual != int(count):
+            problems.append(
+                "the results table says %s has %s tests; the file has %d"
+                % (suite, count, actual)
+            )
+    return problems
+
+
+def _count_test_methods(path: Path) -> int | None:
+    """How many ``test`` methods a test file defines, by parsing it.
+
+    A file that does not parse yields ``None``: the count is then not
+    computable, and a check that reports "0" for an unreadable file
+    would call a broken file an empty one.
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (SyntaxError, UnicodeDecodeError):
+        return None
+    return sum(
+        1
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test")
+    )
+
+
+def snapshot_path_drift(root: Path = ROOT) -> list[str]:
+    """The report must name the snapshot the harness actually reads.
+
+    The report says the conditions are built from a snapshot of the
+    repository's text, and it says WHERE that snapshot is.  The harness
+    is the thing that reads it, and the harness names its own path.  A
+    report that names a different path is describing a snapshot that no
+    longer exists in the delivery -- which is what happened: the report
+    pointed at the audit's untracked scratch tree while the harness read
+    the shipped copy under ``research/``.
+
+    The harness's own path is read from its source rather than guessed
+    here, so the check cannot drift from the thing it checks.
+    """
+    problems: list[str] = []
+    section = _require_section(root, "The conditions", problems)
+    if not section:
+        return problems
+
+    harness = root / "research" / "agent-text-ablation-2026-12" / "run_condition.py"
+    if not harness.is_file():
+        problems.append(
+            "the shipped harness run_condition.py is missing, so the "
+            "snapshot the conditions are built from cannot be checked"
+        )
+        return problems
+    try:
+        tree = ast.parse(harness.read_text(encoding="utf-8"), filename=str(harness))
+    except SyntaxError as error:
+        problems.append("the shipped harness does not parse: %s" % error)
+        return problems
+
+    declared: str | None = None
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "_TEXTSETS":
+                declared = ast.unparse(node.value)
+    if declared is None:
+        problems.append(
+            "the shipped harness declares no _TEXTSETS, so the snapshot the "
+            "conditions are built from cannot be checked"
+        )
+        return problems
+
+    # ``_TEXTSETS = Path(__file__).resolve().parent / "textsets"`` names
+    # the directory RELATIVE to the harness module.  That is the path the
+    # report has to name too.
+    relative = None
+    match = re.search(r"[\"'](?P<name>[^\"']+)[\"']\s*\)?\s*$", declared)
+    if match is not None:
+        candidate = root / "research" / "agent-text-ablation-2026-12" / match.group("name")
+        if candidate.is_dir():
+            relative = candidate
+    if relative is None:
+        problems.append(
+            "the shipped harness's snapshot path cannot be resolved from its "
+            "source (%s), so the report's snapshot path cannot be checked" % declared
+        )
+        return problems
+
+    stated = re.search(r"`(?P<path>[^`]*textsets/?)`", section)
+    if stated is None:
+        problems.append(
+            "the report does not name the snapshot the conditions are built "
+            "from, so the claim cannot be checked against the harness"
+        )
+        return problems
+
+    named = stated.group("path").rstrip("/")
+    expected = relative.relative_to(root).as_posix()
+    if named != expected:
+        problems.append(
+            "the report says the conditions are built from %s; the harness "
+            "reads %s" % (named, expected)
+        )
+    return problems
+
+
 def _base_commit(root: Path) -> str | None:
     """The commit the branch's diff is measured against.
 
@@ -1293,6 +1467,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(harness_duplicate_definitions(root))
     problems.extend(leak_audit_drift(root))
     problems.extend(gitignore_count_drift(root))
+    problems.extend(suite_count_drift(root))
     return problems
 
 

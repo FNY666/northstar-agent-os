@@ -727,6 +727,8 @@ class SilentPassTests(unittest.TestCase):
         ("gitignore_count_drift", "The result, and what it does and does not say"),
         ("pruning_drift", "What was pruned"),
         ("total_drift", "What was pruned"),
+        ("suite_count_drift", "Test results"),
+        ("snapshot_path_drift", "The conditions"),
     )
 
     def _tree(self) -> Path:
@@ -757,6 +759,28 @@ class SilentPassTests(unittest.TestCase):
                 directory / "research/agent-text-ablation-2026-12",
                 dirs_exist_ok=True,
             )
+        # The suite-count check reads the test FILES the results table
+        # names, and checks that the component suite is a directory that
+        # holds tests.  A tree without them would make the check
+        # complain about suites that are really there, and the
+        # "the real tree is quiet" half of this test would fail for a
+        # reason that has nothing to do with the report.
+        for relative in (
+            "tests/test_agent_text_ablation_reachability.py",
+            "tests/test_agent_text_inventory.py",
+            "tests/test_agent_text_measurements.py",
+            "tests/test_agent_text_rules.py",
+            "tests/test_agent_text_vocabulary.py",
+        ):
+            target = directory / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / relative, target)
+        component = directory / "components" / "northstar-agent-runtime" / "tests"
+        component.mkdir(parents=True, exist_ok=True)
+        (component / "test_placeholder.py").write_text(
+            "class TestPlaceholder:\n    def test_placeholder(self):\n        pass\n",
+            encoding="utf-8",
+        )
         return directory
 
     def test_no_check_is_silent_when_its_section_is_gone(self):
@@ -916,6 +940,167 @@ class GitignoreCountDriftTests(unittest.TestCase):
         )
         self.assertIn(".gitignore", section)
         self.assertEqual(measurements.gitignore_count_drift(ROOT), [])
+
+
+class SuiteCountDriftTests(unittest.TestCase):
+    """The results table's per-suite test counts must be the real counts.
+
+    The row for ``tests/agent_text_measurements.py`` claimed "52 tests":
+    the wrong number, and the wrong file -- that module is the CHECK
+    SCRIPT, not a test file.  A hand-typed test count is the same defect
+    class as a hand-typed byte count, and it rots the same way.
+    """
+
+    def _copy_tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-suite-count-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        for relative in (
+            "tests/test_agent_text_ablation_reachability.py",
+            "tests/test_agent_text_inventory.py",
+            "tests/test_agent_text_measurements.py",
+            "tests/test_agent_text_rules.py",
+            "tests/test_agent_text_vocabulary.py",
+        ):
+            target = directory / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / relative, target)
+        # The component suite is a DIRECTORY row.  The check verifies that
+        # the directory holds tests, so the tree needs one -- a single
+        # file is enough, and the real component's 1543 files are not
+        # copied just to satisfy a presence check.
+        component = directory / "components" / "northstar-agent-runtime" / "tests"
+        component.mkdir(parents=True, exist_ok=True)
+        (component / "test_placeholder.py").write_text(
+            "class TestPlaceholder:\n    def test_placeholder(self):\n        pass\n",
+            encoding="utf-8",
+        )
+        return directory
+
+    def test_the_real_tree_has_no_suite_count_drift(self):
+        self.assertEqual(measurements.suite_count_drift(ROOT), [])
+
+    def test_a_wrong_test_count_is_reported(self):
+        """The defect this window found, planted back."""
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| `tests/test_agent_text_measurements.py` | OK — 63 tests |",
+                "| `tests/test_agent_text_measurements.py` | OK — 52 tests |",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.suite_count_drift(tree)
+        self.assertTrue(problems, "the wrong test count was not reported")
+        joined = " ".join(problems)
+        self.assertIn("52", joined)
+        self.assertIn("63", joined)
+
+    def test_a_suite_that_is_not_in_the_tree_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| `tests/test_agent_text_measurements.py` | OK — 63 tests |",
+                "| `tests/test_agent_text_nonexistent.py` | OK — 63 tests |",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.suite_count_drift(tree)
+        self.assertTrue(problems, "a suite that is not in the tree was not reported")
+        self.assertIn("nonexistent", " ".join(problems))
+
+    def test_the_check_script_is_not_counted_as_a_test_file(self):
+        """The check module is a SCRIPT; naming it as a suite is wrong.
+
+        This is the other half of the defect: the row named
+        ``tests/agent_text_measurements.py`` -- the check script, which
+        has no test methods at all -- rather than the test file that
+        exercises it.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| `tests/agent_text_measurements.py` | OK |",
+                "| `tests/agent_text_measurements.py` | OK — 7 tests |",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.suite_count_drift(tree)
+        self.assertTrue(problems, "the check script was counted as a suite")
+        self.assertIn("agent_text_measurements.py", " ".join(problems))
+
+
+class SnapshotPathDriftTests(unittest.TestCase):
+    """The report must name the snapshot the harness actually reads.
+
+    The report said the conditions are built from
+    ``.poteto-scratch/textsets/`` -- the audit's untracked scratch tree,
+    which is not in the delivery.  The harness reads the shipped copy
+    under ``research/``.  A reader following the report's path would
+    find nothing.
+    """
+
+    def _copy_tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-snapshot-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        harness = ROOT / "research" / "agent-text-ablation-2026-12"
+        if not harness.is_dir():
+            self.skipTest("the shipped harness is not in this checkout")
+        shutil.copytree(
+            harness, directory / "research" / "agent-text-ablation-2026-12"
+        )
+        return directory
+
+    def test_the_real_tree_has_no_snapshot_drift(self):
+        self.assertEqual(measurements.snapshot_path_drift(ROOT), [])
+
+    def test_the_stale_scratch_path_is_reported(self):
+        """The defect this window found, planted back."""
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "research/agent-text-ablation-2026-12/textsets/`",
+                ".poteto-scratch/textsets/`",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.snapshot_path_drift(tree)
+        self.assertTrue(problems, "the stale snapshot path was not reported")
+        joined = " ".join(problems)
+        self.assertIn(".poteto-scratch/textsets", joined)
+        self.assertIn("research/agent-text-ablation-2026-12/textsets", joined)
+
+    def test_a_report_that_names_no_snapshot_is_reported(self):
+        """An ABSENT claim is a claim that cannot be checked.
+
+        A check that stops checking when the claim is removed is a
+        check whose failure mode is silence -- the failure mode this
+        audit found in itself four times.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "research/agent-text-ablation-2026-12/textsets/`",
+                "a snapshot of the repository's text`",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.snapshot_path_drift(tree)
+        self.assertTrue(problems, "an absent snapshot path was not reported")
+        self.assertIn("does not name", " ".join(problems))
 
 
 if __name__ == "__main__":
