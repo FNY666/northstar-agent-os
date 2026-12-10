@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .kernel_contract import (
+    IsolationPolicy,
     KernelContractError,
     ProcessRecord,
     ProcessSpec,
@@ -45,6 +46,7 @@ CREATE TABLE IF NOT EXISTS processes (
     priority INTEGER NOT NULL,
     labels_json TEXT NOT NULL,
     resources_json TEXT,
+    isolation_json TEXT,
     os_pid INTEGER,
     exit_code INTEGER,
     error TEXT NOT NULL DEFAULT '',
@@ -113,6 +115,7 @@ class ProcessTable:
                 columns = {row["name"] for row in conn.execute("PRAGMA table_info(processes)")}
                 for name, declaration in (
                     ("resources_json", "TEXT"),
+                    ("isolation_json", "TEXT"),
                     ("cgroup_path", "TEXT NOT NULL DEFAULT ''"),
                     ("memory_peak_bytes", "INTEGER"),
                     ("cpu_usage_usec", "INTEGER"),
@@ -155,6 +158,12 @@ class ProcessTable:
         resources = None
         if row["resources_json"]:
             resources = ResourceLimits(**json.loads(row["resources_json"]))
+        isolation = None
+        if row["isolation_json"]:
+            try:
+                isolation = IsolationPolicy(**json.loads(row["isolation_json"]))
+            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                raise KernelStateError(f"stored isolation policy is invalid: {error}") from error
         spec = ProcessSpec(
             argv=tuple(json.loads(row["argv_json"])),
             cwd=row["cwd"],
@@ -162,6 +171,7 @@ class ProcessTable:
             priority=int(row["priority"]),
             labels=json.loads(row["labels_json"]),
             resources=resources,
+            isolation=isolation,
         )
         return ProcessRecord(
             pid=int(row["pid"]),
@@ -197,8 +207,8 @@ class ProcessTable:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 cursor = conn.execute(
-                    "INSERT INTO processes(state, argv_json, cwd, timeout_seconds, priority, labels_json, resources_json, log_path, created_at) "
-                    "VALUES('queued',?,?,?,?,?,?,?,?)",
+                    "INSERT INTO processes(state, argv_json, cwd, timeout_seconds, priority, labels_json, resources_json, isolation_json, log_path, created_at) "
+                    "VALUES('queued',?,?,?,?,?,?,?,?,?)",
                     (
                         json.dumps(list(spec.argv), ensure_ascii=False),
                         spec.cwd,
@@ -206,6 +216,7 @@ class ProcessTable:
                         spec.priority,
                         json.dumps(dict(sorted(spec.labels.items())), ensure_ascii=False),
                         None if spec.resources is None else json.dumps(spec.resources.as_dict(), sort_keys=True),
+                        None if spec.isolation is None else json.dumps(spec.isolation.as_dict(), sort_keys=True),
                         log_path,
                         at,
                     ),

@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from .kernel_contract import (
+    IsolationPolicy,
     KernelContractError,
     ProcessSpec,
     ResourceLimits,
@@ -65,6 +66,9 @@ def cmd_submit(args: argparse.Namespace) -> int:
             return 64
         key, value = item.split("=", 1)
         labels[key] = value
+    if args.isolation == "none" and (args.read_only_path or args.writable_path):
+        print("kernel: isolation paths require --isolation landlock", file=sys.stderr)
+        return 64
     try:
         resources = None
         if args.memory_mb is not None or args.pids_max is not None or args.cpu_quota_us is not None:
@@ -74,6 +78,13 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 cpu_quota_us=args.cpu_quota_us,
                 cpu_period_us=args.cpu_period_us,
             )
+        isolation = None
+        if args.isolation == "landlock":
+            isolation = IsolationPolicy(
+                backend="landlock",
+                read_only_paths=tuple(args.read_only_path or ()),
+                writable_paths=tuple(args.writable_path or ()),
+            )
         spec = ProcessSpec(
             argv=tuple(argv),
             cwd=args.cwd,
@@ -81,6 +92,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
             priority=args.priority,
             labels=labels,
             resources=resources,
+            isolation=isolation,
         )
         with _service(args) as service:
             record = service.submit(spec)
@@ -310,6 +322,24 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--pids-max", type=int, default=None, help="cgroup pids.max")
     submit.add_argument("--cpu-quota-us", type=int, default=None, help="cgroup cpu.max quota in microseconds")
     submit.add_argument("--cpu-period-us", type=int, default=100_000, help="cgroup cpu.max period in microseconds")
+    submit.add_argument(
+        "--isolation",
+        choices=("none", "landlock"),
+        default="none",
+        help="optional filesystem confinement (default: none)",
+    )
+    submit.add_argument(
+        "--read-only-path",
+        action="append",
+        default=[],
+        help="extra read-only path for --isolation landlock (repeatable)",
+    )
+    submit.add_argument(
+        "--writable-path",
+        action="append",
+        default=[],
+        help="extra writable path for --isolation landlock (repeatable)",
+    )
     submit.add_argument("--json", action="store_true", help="print the full record as JSON")
     submit.set_defaults(func=cmd_submit)
 

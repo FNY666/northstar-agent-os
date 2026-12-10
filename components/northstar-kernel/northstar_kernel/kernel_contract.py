@@ -56,6 +56,19 @@ MIN_CPU_QUOTA_US = 1_000
 MAX_CPU_QUOTA_US = 10**9
 MIN_CPU_PERIOD_US = 1_000
 MAX_CPU_PERIOD_US = 10**9
+MAX_ISOLATION_PATHS = 16
+MAX_ISOLATION_PATH_CHARS = 4096
+
+#: Paths that must never become writable under a filesystem confinement
+#: policy.  The root itself is special-cased; the other entries also protect
+#: their descendants (a writable ``/usr/local/work`` would otherwise punch a
+#: hole through the read-only system tree).
+PROTECTED_WRITE_ROOTS = ("/", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/usr/local")
+
+#: Isolation backends understood by this kernel.  ``landlock`` is a
+#: filesystem-only backend; it is not a namespace, seccomp or cgroup
+#: replacement.
+ISOLATION_BACKENDS = ("landlock",)
 
 #: States a record can be in.  ``exited`` means exit code 0; ``failed`` means
 #: a non-zero exit that the kernel observed; ``killed`` means the kernel sent
@@ -160,6 +173,78 @@ def _clean_string(value: Any, name: str, *, max_chars: int, allow_empty: bool = 
     return text
 
 
+def _clean_isolation_paths(value: Any, name: str) -> tuple[str, ...]:
+    if not isinstance(value, (tuple, list)):
+        raise KernelContractError(f"{name} must be a tuple or list")
+    if len(value) > MAX_ISOLATION_PATHS:
+        raise KernelContractError(f"{name} has too many paths")
+    cleaned: list[str] = []
+    for index, item in enumerate(value):
+        text = _clean_string(
+            item,
+            f"{name}[{index}]",
+            max_chars=MAX_ISOLATION_PATH_CHARS,
+        )
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            raise KernelContractError(f"{name}[{index}] must be absolute")
+        path = path.resolve()
+        if not path.exists():
+            raise KernelContractError(f"{name}[{index}] does not exist")
+        cleaned.append(str(path))
+    if len(set(cleaned)) != len(cleaned):
+        raise KernelContractError(f"{name} contains duplicate paths")
+    return tuple(cleaned)
+
+
+def _is_protected_write_path(path: Path) -> bool:
+    if path == Path("/"):
+        return True
+    return any(
+        path == Path(root) or Path(root) in path.parents
+        for root in PROTECTED_WRITE_ROOTS
+        if root != "/"
+    )
+
+
+@dataclass(frozen=True)
+class IsolationPolicy:
+    """Optional filesystem confinement for one process.
+
+    ``landlock`` is the only backend.  The cwd is always writable; standard
+    runtime paths are read-only; callers may add explicit read-only or
+    writable paths.  A writable ``/`` or a writable protected system root is
+    refused because it would silently disable the policy.
+    """
+
+    backend: str = "landlock"
+    read_only_paths: tuple[str, ...] = ()
+    writable_paths: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        backend = _clean_string(self.backend, "isolation.backend", max_chars=32)
+        if backend not in ISOLATION_BACKENDS:
+            raise KernelContractError("isolation backend is not supported")
+        object.__setattr__(self, "backend", backend)
+        read_only = _clean_isolation_paths(self.read_only_paths, "isolation.read_only_paths")
+        writable = _clean_isolation_paths(self.writable_paths, "isolation.writable_paths")
+        if any(_is_protected_write_path(Path(path)) for path in writable):
+            raise KernelContractError(
+                "isolation.writable_paths must not contain / or a protected system path"
+            )
+        if set(read_only) & set(writable):
+            raise KernelContractError("isolation paths must not be both read-only and writable")
+        object.__setattr__(self, "read_only_paths", read_only)
+        object.__setattr__(self, "writable_paths", writable)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "read_only_paths": list(self.read_only_paths),
+            "writable_paths": list(self.writable_paths),
+        }
+
+
 @dataclass(frozen=True)
 class ProcessSpec:
     """What the caller asks the kernel to launch.
@@ -175,6 +260,7 @@ class ProcessSpec:
     priority: int = 100
     labels: Mapping[str, str] = field(default_factory=dict)
     resources: ResourceLimits | None = None
+    isolation: IsolationPolicy | None = None
 
     def __post_init__(self) -> None:
         argv = self.argv
@@ -233,6 +319,12 @@ class ProcessSpec:
 
         if self.resources is not None and not isinstance(self.resources, ResourceLimits):
             raise KernelContractError("resources must be a ResourceLimits")
+        if self.isolation is not None and not isinstance(self.isolation, IsolationPolicy):
+            raise KernelContractError("isolation must be an IsolationPolicy")
+        if self.isolation is not None and _is_protected_write_path(Path(self.cwd)):
+            raise KernelContractError(
+                "cwd must not be / or a protected system path when isolation is enabled"
+            )
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -243,6 +335,7 @@ class ProcessSpec:
             "priority": self.priority,
             "labels": dict(sorted(self.labels.items())),
             "resources": None if self.resources is None else self.resources.as_dict(),
+            "isolation": None if self.isolation is None else self.isolation.as_dict(),
         }
 
 

@@ -1,7 +1,8 @@
 """Northstar Agent OS kernel: process table, scheduler and supervisor."""
 
 from .cgroup import CgroupScope, CgroupStats, CgroupUnavailable
-from .kernel_contract import SCHEMA, ProcessRecord, ProcessSpec, ResourceLimits
+from .kernel_contract import SCHEMA, IsolationPolicy, ProcessRecord, ProcessSpec, ResourceLimits
+from .landlock import LandlockRuleset, LandlockUnavailable
 from .process_table import ProcessTable
 from .scheduler import Scheduler
 from .service import KernelBusyError, KernelService
@@ -23,6 +24,9 @@ __all__ = [
     "KernelService",
     "KernelStatus",
     "KernelStatusError",
+    "IsolationPolicy",
+    "LandlockRuleset",
+    "LandlockUnavailable",
 ]
 
 __version__ = "0.1.0.dev0"

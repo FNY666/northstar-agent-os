@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 COMPONENT = Path(__file__).resolve().parents[1]
 if str(COMPONENT) not in sys.path:
@@ -17,11 +18,17 @@ if str(COMPONENT) not in sys.path:
 
 from northstar_kernel.cgroup import CgroupScope, CgroupUnavailable  # noqa: E402
 from northstar_kernel.kernel_contract import (  # noqa: E402
+    IsolationPolicy,
     KernelContractError,
     ProcessSpec,
     ResourceLimits,
     kernel_pid,
     parse_kernel_pid,
+)
+from northstar_kernel.landlock import (  # noqa: E402
+    LandlockRuleset,
+    LandlockUnavailable,
+    landlock_abi_version,
 )
 from northstar_kernel.process_table import KernelStateError, ProcessTable  # noqa: E402
 from northstar_kernel.service import KernelBusyError, KernelService  # noqa: E402
@@ -33,12 +40,20 @@ from northstar_kernel.status import (  # noqa: E402
 )
 
 
-def spec(script: str, *, cwd: str, timeout: float = 30.0, priority: int = 100) -> ProcessSpec:
+def spec(
+    script: str,
+    *,
+    cwd: str,
+    timeout: float = 30.0,
+    priority: int = 100,
+    isolation: IsolationPolicy | None = None,
+) -> ProcessSpec:
     return ProcessSpec(
         argv=(sys.executable, "-c", script),
         cwd=cwd,
         timeout_seconds=timeout,
         priority=priority,
+        isolation=isolation,
     )
 
 
@@ -78,6 +93,40 @@ class ContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(KernelContractError):
                 ProcessSpec(argv=("true",), cwd=directory, labels={"bad key": "x"})
+
+    def test_isolation_policy_round_trips_and_is_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extra = Path(directory) / "extra"
+            extra.mkdir()
+            policy = IsolationPolicy(read_only_paths=(str(extra),))
+            process = ProcessSpec(argv=("true",), cwd=directory, isolation=policy)
+            self.assertEqual(
+                process.as_dict()["isolation"],
+                {
+                    "backend": "landlock",
+                    "read_only_paths": [str(extra)],
+                    "writable_paths": [],
+                },
+            )
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(read_only_paths=("relative",))
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(read_only_paths=(str(Path(directory) / "missing"),))
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(writable_paths=("/",))
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(writable_paths=("/usr/bin",))
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(
+                    read_only_paths=(str(extra),),
+                    writable_paths=(str(extra),),
+                )
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(backend="namespace")
+            with self.assertRaises(KernelContractError):
+                ProcessSpec(argv=("true",), cwd=directory, isolation="landlock")
+            with self.assertRaises(KernelContractError):
+                ProcessSpec(argv=("true",), cwd="/usr", isolation=policy)
 
 
 class ProcessTableTests(unittest.TestCase):
@@ -135,6 +184,45 @@ class ProcessTableTests(unittest.TestCase):
             self.assertEqual(restored.pids_peak, 2)
             reopened.close()
 
+    def test_isolation_policy_survives_reopen(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "kernel.db"
+            extra = Path(directory) / "extra"
+            extra.mkdir()
+            policy = IsolationPolicy(writable_paths=(str(extra),))
+            table = ProcessTable(database)
+            record = table.add(spec("print(1)", cwd=directory, isolation=policy))
+            self.assertEqual(record.spec.isolation, policy)
+            table.close()
+
+            reopened = ProcessTable(database)
+            restored = reopened.require(record.pid)
+            self.assertEqual(restored.spec.isolation, policy)
+            self.assertEqual(
+                restored.spec.as_dict()["isolation"]["writable_paths"],
+                [str(extra)],
+            )
+            reopened.close()
+
+    def test_corrupt_isolation_json_is_a_state_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "kernel.db"
+            table = ProcessTable(database)
+            record = table.add(spec("print(1)", cwd=directory, isolation=IsolationPolicy()))
+            table.close()
+            connection = sqlite3.connect(database)
+            connection.execute(
+                "UPDATE processes SET isolation_json='{' WHERE pid=?",
+                (record.pid,),
+            )
+            connection.commit()
+            connection.close()
+
+            reopened = ProcessTable(database)
+            with self.assertRaises(KernelStateError):
+                reopened.require(record.pid)
+            reopened.close()
+
     def test_old_process_table_is_migrated_forward(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "kernel.db"
@@ -174,6 +262,7 @@ class ProcessTableTests(unittest.TestCase):
             table = ProcessTable(database)
             record = table.add(spec("print(1)", cwd=directory))
             self.assertIsNone(record.spec.resources)
+            self.assertIsNone(record.spec.isolation)
             self.assertEqual(record.cgroup_path, "")
             self.assertIsNone(record.memory_peak_bytes)
             table.close()
@@ -322,6 +411,124 @@ class StatusFileTests(unittest.TestCase):
             path.write_text("{", encoding="utf-8")
             with self.assertRaises(KernelStatusError):
                 read_status(path)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Landlock requires Linux")
+class LandlockTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            abi = landlock_abi_version()
+        except LandlockUnavailable as error:
+            self.skipTest(f"Landlock is unavailable: {error}")
+        if abi < 3:
+            self.skipTest(f"Landlock ABI {abi} cannot control truncate")
+
+    def test_non_linux_platform_fails_closed(self):
+        with mock.patch("northstar_kernel.landlock.sys.platform", "darwin"):
+            with self.assertRaisesRegex(LandlockUnavailable, "Linux-only"):
+                landlock_abi_version()
+
+    def test_old_abi_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch(
+                "northstar_kernel.landlock.landlock_abi_version",
+                return_value=2,
+            ):
+                with self.assertRaisesRegex(LandlockUnavailable, "too old"):
+                    LandlockRuleset(directory)
+
+    def test_protected_system_root_cannot_be_writable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(LandlockUnavailable, "protected path"):
+                LandlockRuleset(directory, writable_paths=("/usr",))
+            with self.assertRaisesRegex(LandlockUnavailable, "protected path"):
+                LandlockRuleset(directory, writable_paths=("/usr/bin",))
+            with self.assertRaisesRegex(LandlockUnavailable, "protected path"):
+                LandlockRuleset("/usr")
+
+    def test_supervisor_allows_cwd_and_denies_outside_paths(self):
+        with tempfile.TemporaryDirectory() as parent:
+            cwd = Path(parent) / "work"
+            cwd.mkdir()
+            read_only = Path(parent) / "read-only"
+            read_only.mkdir()
+            writable = Path(parent) / "writable"
+            writable.mkdir()
+            secret = Path(parent) / "secret.txt"
+            secret.write_text("secret", encoding="utf-8")
+            (read_only / "data.txt").write_text("read-ok", encoding="utf-8")
+            outside = Path(parent) / "outside.txt"
+            script = f"""
+import pathlib
+
+def attempt(label, action):
+    try:
+        action()
+        print(label + ':ok')
+    except OSError as error:
+        print(label + ':' + type(error).__name__)
+
+attempt('cwd-write', lambda: pathlib.Path('inside.txt').write_text('inside-ok'))
+attempt('outside-read', lambda: pathlib.Path({str(secret)!r}).read_text())
+attempt('outside-write', lambda: pathlib.Path({str(outside)!r}).write_text('no'))
+attempt('readonly-read', lambda: pathlib.Path({str(read_only / 'data.txt')!r}).read_text())
+attempt('readonly-write', lambda: pathlib.Path({str(read_only / 'new.txt')!r}).write_text('no'))
+attempt('writable-write', lambda: pathlib.Path({str(writable / 'new.txt')!r}).write_text('yes'))
+attempt('system-read', lambda: pathlib.Path('/etc/hostname').read_text())
+"""
+            policy = IsolationPolicy(
+                read_only_paths=(str(read_only),),
+                writable_paths=(str(writable),),
+            )
+            with KernelService(parent) as service:
+                record = service.submit(spec(script, cwd=str(cwd), isolation=policy))
+                service.run(poll_interval=0.02)
+                done = service.show(record.pid)
+                self.assertEqual(done.state, "exited", done.error)
+                log = service.read_log(record.pid)
+                self.assertIn("cwd-write:ok", log)
+                self.assertIn("outside-read:PermissionError", log)
+                self.assertIn("outside-write:PermissionError", log)
+                self.assertIn("readonly-read:ok", log)
+                self.assertIn("readonly-write:PermissionError", log)
+                self.assertIn("writable-write:ok", log)
+                self.assertIn("system-read:ok", log)
+                self.assertTrue((cwd / "inside.txt").exists())
+                self.assertTrue((writable / "new.txt").exists())
+                self.assertFalse(outside.exists())
+                self.assertFalse((read_only / "new.txt").exists())
+                isolation_events = [
+                    event
+                    for event in service.table.events(record.pid)
+                    if event["kind"] == "isolation"
+                ]
+                self.assertEqual(len(isolation_events), 1)
+                self.assertEqual(isolation_events[0]["detail"]["backend"], "landlock")
+                self.assertEqual(isolation_events[0]["detail"]["cwd"], str(cwd))
+
+    def test_default_processes_have_no_isolation_event(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with KernelService(directory) as service:
+                record = service.submit(spec("print('plain')", cwd=directory))
+                service.run(poll_interval=0.02)
+                self.assertEqual(service.show(record.pid).state, "exited")
+                events = service.table.events(record.pid)
+                self.assertFalse(any(event["kind"] == "isolation" for event in events))
+
+    def test_unavailable_landlock_is_recorded_as_a_start_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            policy = IsolationPolicy()
+            with mock.patch(
+                "northstar_kernel.supervisor.LandlockRuleset",
+                side_effect=LandlockUnavailable("probe failed"),
+            ):
+                with KernelService(directory) as service:
+                    record = service.submit(spec("print('never')", cwd=directory, isolation=policy))
+                    service.run(poll_interval=0.02)
+                    done = service.show(record.pid)
+                    self.assertEqual(done.state, "failed")
+                    self.assertIsNone(done.exit_code)
+                    self.assertIn("landlock unavailable", done.error)
 
 
 class KernelWatchTests(unittest.TestCase):
@@ -567,6 +774,20 @@ class KernelServiceTests(unittest.TestCase):
                 self.assertIsNone(done.exit_code)
                 self.assertIn("cannot start process", done.error)
 
+    def test_subprocess_error_is_recorded_as_a_start_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with KernelService(directory) as service:
+                record = service.submit(spec("print('never')", cwd=directory))
+                with mock.patch(
+                    "northstar_kernel.supervisor.subprocess.Popen",
+                    side_effect=subprocess.SubprocessError("popen failed"),
+                ):
+                    service.run(poll_interval=0.02)
+                done = service.show(record.pid)
+                self.assertEqual(done.state, "failed")
+                self.assertIsNone(done.exit_code)
+                self.assertIn("cannot start process", done.error)
+
     def test_timeout_kills_the_process_group(self):
         with tempfile.TemporaryDirectory() as directory:
             child_file = Path(directory) / "child.pid"
@@ -735,6 +956,89 @@ class KernelServiceTests(unittest.TestCase):
             done = json.loads(ps.stdout)[0]
             self.assertEqual(done["state"], "exited")
             self.assertTrue(done["cgroup_path"].endswith(f"p-{record['pid'].removeprefix('p-')}"))
+
+    def test_cli_isolation_paths_require_landlock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "northstar_kernel",
+                    "--root",
+                    directory,
+                    "submit",
+                    "--argv",
+                    json.dumps([sys.executable, "-c", "print(1)"]),
+                    "--cwd",
+                    directory,
+                    "--read-only-path",
+                    directory,
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 64)
+            self.assertIn("isolation paths require --isolation landlock", result.stderr)
+
+    def test_cli_landlock_submit_run_and_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory) / "work"
+            cwd.mkdir()
+            secret = Path(directory) / "secret.txt"
+            secret.write_text("secret", encoding="utf-8")
+            script = (
+                "import pathlib\n"
+                "pathlib.Path('inside.txt').write_text('cli-landlock-ok')\n"
+                "try:\n"
+                f"    pathlib.Path({str(secret)!r}).read_text()\n"
+                "    print('outside-read:ok')\n"
+                "except PermissionError:\n"
+                "    print('outside-read:denied')\n"
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            base = [sys.executable, "-m", "northstar_kernel", "--root", directory]
+            submit = subprocess.run(
+                base
+                + [
+                    "submit",
+                    "--argv",
+                    json.dumps([sys.executable, "-c", script]),
+                    "--cwd",
+                    str(cwd),
+                    "--isolation",
+                    "landlock",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(submit.returncode, 0, submit.stderr)
+            record = json.loads(submit.stdout)
+            self.assertEqual(record["process"]["isolation"]["backend"], "landlock")
+            up = subprocess.run(base + ["up"], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(up.returncode, 0, up.stderr)
+            ps = subprocess.run(base + ["ps", "--json"], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(ps.returncode, 0, ps.stderr)
+            done = json.loads(ps.stdout)[0]
+            self.assertEqual(done["state"], "exited")
+            self.assertEqual(done["process"]["isolation"]["backend"], "landlock")
+            logs = subprocess.run(
+                base + ["logs", record["pid"]],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(logs.returncode, 0, logs.stderr)
+            self.assertIn("outside-read:denied", logs.stdout)
+            self.assertTrue((cwd / "inside.txt").exists())
 
 
 if __name__ == "__main__":

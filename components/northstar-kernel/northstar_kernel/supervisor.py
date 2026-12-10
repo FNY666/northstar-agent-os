@@ -28,6 +28,7 @@ from typing import Callable
 
 from .cgroup import DEFAULT_CGROUP_ROOT, CgroupScope, CgroupUnavailable
 from .kernel_contract import ProcessRecord
+from .landlock import LandlockRuleset, LandlockUnavailable
 from .process_table import KernelStateError, ProcessTable
 
 POLL_SECONDS = 0.05
@@ -97,31 +98,55 @@ class Supervisor:
                 self.table.mark_start_failure(record.pid, f"cgroup unavailable: {error}")
                 raise
 
+        ruleset: LandlockRuleset | None = None
+        isolation = record.spec.isolation
+        if isolation is not None:
+            try:
+                ruleset = LandlockRuleset(
+                    record.spec.cwd,
+                    read_only_paths=isolation.read_only_paths,
+                    writable_paths=isolation.writable_paths,
+                )
+            except LandlockUnavailable as error:
+                if scope is not None:
+                    scope.close()
+                self.table.mark_start_failure(record.pid, f"landlock unavailable: {error}")
+                raise
+
         try:
             log_file = open(log_path, "ab", buffering=0)
         except OSError as error:
             if scope is not None:
                 scope.close()
+            if ruleset is not None:
+                ruleset.close()
             self.table.mark_start_failure(record.pid, f"cannot open log: {error}")
             raise
         try:
-            process = subprocess.Popen(
-                list(record.spec.argv),
-                cwd=record.spec.cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
-                shell=False,
-            )
-        except OSError as error:
+            popen_kwargs: dict[str, object] = {
+                "cwd": record.spec.cwd,
+                "stdin": subprocess.DEVNULL,
+                "stdout": log_file,
+                "stderr": subprocess.STDOUT,
+                "start_new_session": True,
+                "close_fds": True,
+                "shell": False,
+            }
+            if ruleset is not None:
+                popen_kwargs["preexec_fn"] = ruleset.preexec_fn()
+                popen_kwargs["pass_fds"] = (ruleset.fd,)
+            process = subprocess.Popen(list(record.spec.argv), **popen_kwargs)
+        except (OSError, subprocess.SubprocessError) as error:
             if scope is not None:
                 scope.close()
+            if ruleset is not None:
+                ruleset.close()
             self.table.mark_start_failure(record.pid, f"cannot start process: {error}")
             raise
         finally:
             log_file.close()
+            if ruleset is not None:
+                ruleset.close()
 
         if scope is not None:
             try:
@@ -139,6 +164,8 @@ class Supervisor:
             self.table.set_log_path(record.pid, str(log_path))
             if scope is not None:
                 self.table.set_resource_usage(record.pid, cgroup_path=str(scope.path))
+            if ruleset is not None:
+                self.table.add_event(record.pid, "isolation", ruleset.summary())
         except Exception:
             self._kill_started(process)
             if scope is not None:

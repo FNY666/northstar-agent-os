@@ -9,8 +9,8 @@
 - 执行边界：`Shell` 默认拒绝；`--sandbox auto|bwrap|process` 支持 bubblewrap 优先和显式 process 回退。Codex Sidecar 只通过 Unix socket 工作，并使用 read-only、ephemeral 运行约束。
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
-- 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
-- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
+- 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime`、`northstar-kernel` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账和可选 Landlock 文件系统隔离（默认关闭）；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
 
 ## 当前验证结果
 
@@ -158,3 +158,15 @@ python3 tests/docbuild.py verify
 - 文档：组件 README、根 README、中文 README 与内核架构文档同步 watch/status；架构文档新增“常驻 watch 与心跳状态”章节，路线表加入 v0.2。
 - 验证：内核 34 项通过；`python3 tests/docbuild.py verify` 通过（8 个组件、1,910 个模块、179 个 Markdown 文件）；完整 `make test` EXIT=0：sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（11 skip）、interop 260、kernel 34、runtime 19,765（25 skip）、TypeScript 62、仓库文档 520（5 skip）；`make install-smoke` 通过（七个本地 wheel + 内核入口）。
 - 边界：状态文件不是租约，SIGKILL 后的旧 `running` 心跳只能由读者按时间判定 stale；常驻模式仍是本机 POSIX 进程管理，不提供 namespace/seccomp/Landlock 隔离，也未接入 `northstar run`。下一步是把隔离后端作为可选启动策略，在可写 cgroup v2 挂载点做真实限额实测，并用 run lease/幂等键把内核接入 runtime。
+
+## 2026-12-11 进程内核 v0.3：可选 Landlock 文件系统隔离
+
+- 用户指令“继续开发”落地为内核 v0.3 的第一个隔离切片：**默认不隔离，显式请求才启用**。在线调研（Landlock 内核文档、`landlock(7)`、seccomp/namespaces/cgroup v2 文档）结论：当前宿主 Landlock ABI 7 可用，`bwrap` 未安装，非特权用户命名空间不可用，cgroup 根只读；因此本轮不假装实现 namespace/seccomp，而是实现唯一可真实测试的内核隔离原语。
+- 新增 `northstar_kernel/landlock.py`：ctypes 直接调用 Linux 通用 syscall 444/445/446；父进程在 `fork` 前创建 ruleset 和 path-beneath 规则，子进程在 `exec` 前执行 `PR_SET_NO_NEW_PRIVS` 与 `landlock_restrict_self`。ABI < 3 拒绝启用（ABI 3 才能控制 `truncate`）；创建、安装规则或子进程强制失败均 fail-closed，不会静默无策略运行。
+- 策略：cwd 可写；`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc`、`/usr/local`（存在时）只读/可执行；`--read-only-path`/`--writable-path` 各追加最多 16 条已存在的绝对路径。`/` 与受保护系统根及其子树不能作为 cwd 或可写路径。策略随 `ProcessSpec` 持久化，成功启动写一条 `isolation` 事件（backend/ABI/cwd）。
+- 契约与进程表：新增 `IsolationPolicy(backend, read_only_paths, writable_paths)`、`ProcessSpec.isolation`、`processes.isolation_json` 及旧表前向迁移；`as_dict()` 回显策略，旧 v0.2 表迁移后 `isolation` 为空。调度器把 `LandlockUnavailable` 视为已记录的启动失败并继续处理队列，不让单个隔离失败卡死内核。
+- CLI：`submit --isolation {none,landlock}`、`--read-only-path`、`--writable-path`；路径参数未配合 `--isolation landlock` 返回 64。
+- 真实行为验证：cwd 写入成功、额外可写路径成功、`/etc/hostname` 读取成功；cwd 外文件读写被 `PermissionError` 拒绝，额外只读路径写入被拒绝；模拟非 Linux 平台与 ABI 2 均拒绝启动；默认 `none` 不产生 `isolation` 事件；CLI 端到端提交、排空、日志与 `ps --json` 策略回显通过。新增损坏 `isolation_json` 报状态错误、Popen `SubprocessError` 记录为启动失败两项回归。测试从 34 项增至 **46 项**。
+- 验证：内核 46 项通过；`python3 tests/docbuild.py verify` 通过（8 个组件、1,910 个模块、179 个 Markdown 文件）；完整 `make test` EXIT=0：sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（11 skip）、interop 260、kernel 46、runtime 19,765（25 skip）、TypeScript 62、仓库文档 520（5 skip）；`make install-smoke` 通过（七个本地 wheel + 内核入口）。
+- 边界：这是**文件系统**限制，不是容器或 VM。不提供 PID/mount/user/network namespace、seccomp、网络隔离，也不阻止同 UID 进程间信号或 ptrace（若宿主允许）；这些仍由 runtime 的隔离执行后端与宿主策略负责。未列入规则的 `/tmp`、`/dev`、`/proc` 等文件系统访问在 Landlock 处理的权限范围内被拒绝；已由父进程打开并继承的 fd 不受影响。
+- 文档：组件 README、根 README、中文 README、内核架构文档同步 v0.3；架构文档新增“可选 Landlock 文件系统隔离”章节，路线表加入 v0.3，并把 namespace/seccomp 评估推迟到 v0.4。

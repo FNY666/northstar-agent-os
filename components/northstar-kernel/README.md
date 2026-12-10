@@ -1,6 +1,6 @@
 # northstar-kernel
 
-Northstar Agent OS 的本地内核 v0.2：**进程表 + 调度器 + POSIX 子进程监督器 + 可选 cgroup v2 资源治理 + 常驻 watch**。
+Northstar Agent OS 的本地内核 v0.3：**进程表 + 调度器 + POSIX 子进程监督器 + 可选 cgroup v2 资源治理 + 可选 Landlock 文件系统隔离 + 常驻 watch**。
 
 它回答的是操作系统最基础的问题，而不是“模型该说什么”：
 
@@ -11,10 +11,12 @@ Northstar Agent OS 的本地内核 v0.2：**进程表 + 调度器 + POSIX 子进
 
 ## 不是什么
 
-这不是容器运行时，也不是 namespace/seccomp/Landlock 的替代品。它只管理**本机 POSIX 子进程**；cgroup v2 是可选限额与记账，不是文件系统、网络或用户隔离：
+这不是容器运行时，也不是 namespace/seccomp 的替代品。它只管理**本机 POSIX 子进程**；cgroup v2 是可选限额与记账，Landlock 是可选的文件系统限制，二者都不提供网络或用户隔离：
 
-- 不提供文件系统、网络或用户隔离；这些仍由 runtime 的 `tools/os_sandbox.py`（bubblewrap/Landlock/seccomp）和宿主策略负责。
+- 默认**不启用**文件系统隔离；只有显式传入 `--isolation landlock` 时才创建 Landlock 规则集。
+- Landlock 后端只约束文件系统访问，不创建 namespace、不安装 seccomp、不隔离网络；它不能替代容器或 VM。
 - cgroup 限额默认关闭；请求限额但宿主无法创建或写入 cgroup 时，进程**不会启动**，不会静默降级为无限运行。
+- Landlock 默认关闭；显式请求但宿主不支持、ABI < 3、规则创建失败或子进程强制失败时，进程**不会以无策略方式运行**。
 - 不自动重启失败进程。`lost` 是诚实状态，不是“大概没事”。
 - 不解析日志来判断成功。成功只来自 `waitpid` 观察到的退出码。
 - 不跨主机。单例锁是本地 `flock`，不是分布式租约。
@@ -23,6 +25,7 @@ Northstar Agent OS 的本地内核 v0.2：**进程表 + 调度器 + POSIX 子进
 
 ```sh
 cd components/northstar-kernel
+mkdir -p /tmp/ns-kernel
 
 # 1) 入队一个 argv（JSON 数组，无 shell）
 python3 -m northstar_kernel --root /tmp/ns-kernel submit \
@@ -63,6 +66,20 @@ python3 -m northstar_kernel --root /tmp/ns-kernel --cgroup-root /sys/fs/cgroup s
 
 `submit --json` 会显示请求的 `resources`；进程结束后 `show`/`ps --json` 会显示 `cgroup_path`、`memory_peak_bytes`、`cpu_usage_usec`、`pids_peak`。
 
+显式请求 Landlock 文件系统隔离（默认 `none`）：
+
+```sh
+mkdir -p /tmp/ns-input /tmp/ns-output
+python3 -m northstar_kernel --root /tmp/ns-kernel submit \
+  --argv '["python3","-c","print(\"confined\")"]' \
+  --cwd /tmp/ns-kernel \
+  --isolation landlock \
+  --read-only-path /tmp/ns-input \
+  --writable-path /tmp/ns-output
+```
+
+策略固定为：cwd 可写；`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc`、`/usr/local`（存在时）只读；`--read-only-path` 追加只读路径；`--writable-path` 追加可写路径。`/` 以及受保护系统根（及其子树）不能作为 cwd 或可写路径。路径必须已存在且为绝对路径，最多各 16 条。启动成功后会写入一条 `isolation` 事件（backend、ABI、cwd）；`ps --json`/`show` 会回显请求的策略。
+
 产品入口（checkout，无需安装）：
 
 ```sh
@@ -99,6 +116,7 @@ queued --spawn failure-----------------------> failed (exit_code = NULL)
 - **日志 0600**：每个进程一个 append-only 日志，stdout/stderr 合并；日志不是成功判据。
 - **SQLite WAL**：`submit`/`ps` 可以在 `up` 运行时并发读写；进程 pid 由 `AUTOINCREMENT` 分配，永不复用。
 - **cgroup v2 是可选治理层**：每个进程一个 `northstar-kernel/p-000001` 子目录，写入 `memory.max`、`pids.max`、`cpu.max`，结束后读取 `memory.peak`、`cpu.stat`、`pids.peak`；请求限额时任何创建/写入失败都 fail-closed。
+- **Landlock 是可选文件系统层**：父进程在 fork 前创建 ruleset 和 path-beneath 规则；子进程在 exec 前设置 `PR_SET_NO_NEW_PRIVS` 并调用 `landlock_restrict_self`。ABI < 3 拒绝启用（ABI 3 才能控制 `truncate`）；子进程强制失败写 stderr 并以 126 退出，进程表记录 `failed`，不会静默无策略运行。
 - **忙碌 cgroup 不静默清理**：正常退出后如果 cgroup 里仍有后代进程，删除目录会失败；内核记录 `cgroup-busy` 事件并保留目录，不自动杀死可能有意留下的后台进程。超时和内核关闭仍按进程组 TERM→KILL。
 
 ## 测试
@@ -108,12 +126,13 @@ cd components/northstar-kernel
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-覆盖：契约校验、状态迁移、成功/非零退出/启动失败、超时进程组击杀、信号、并发上限、单例锁、重开持久化、cgroup 限额写入/统计解析/fail-closed、状态文件原子写/校验、常驻 watch 的提交/空闲/超时/优雅停机、CLI 端到端（含资源参数）。
+当前 46 个测试，覆盖：契约校验、状态迁移、成功/非零退出/启动失败（含 `SubprocessError`）、超时进程组击杀、信号、并发上限、单例锁、重开持久化、cgroup 限额写入/统计解析/fail-closed、状态文件原子写/校验、常驻 watch 的提交/空闲/超时/优雅停机、Landlock 契约/持久化/损坏记录/真实允许与拒绝/非 Linux 与旧 ABI fail-closed、CLI 端到端（含资源与隔离参数）。
 
 ## 路线
 
 - v0.1：cgroup v2 CPU/内存/PIDs 限额与记账；请求限额时 fail-closed。
-- v0.2（本轮）：常驻 `up --watch`、原子心跳 `status`、SIGTERM/SIGINT 优雅停机；`submit`/`ps` 可在 watch 运行时并发使用。
-- v1：namespace/seccomp/Landlock 作为可选启动后端，内核仍只记录“执行器自报 + 内核观察”。
-- v2：接入 durable-run 的 run lease / step journal，为重复提交提供幂等键。
-- v3：接入 `northstar run`，成为 agent run 的默认进程管理层。
+- v0.2：常驻 `up --watch`、原子心跳 `status`、SIGTERM/SIGINT 优雅停机；`submit`/`ps` 可在 watch 运行时并发使用。
+- v0.3（本轮）：可选 Landlock 文件系统隔离，默认关闭；不可用时 fail-closed；只记录内核观察到的启动/退出事实。
+- v0.4：评估 namespace/seccomp 后端；受宿主权限限制时保持“显式请求、不可用即拒绝”，不做静默降级。
+- v1：接入 durable-run 的 run lease / step journal，为重复提交提供幂等键。
+- v2：接入 `northstar run`，成为 agent run 的默认进程管理层。
