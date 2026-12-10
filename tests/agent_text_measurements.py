@@ -217,6 +217,102 @@ _SCORECARD_ROW = re.compile(
     re.MULTILINE,
 )
 
+#: The report's "which documents were never opened" table.  The third
+#: column is the OPEN COUNT: a bare number, or "never" for zero.  The
+#: cell may be bolded, and may carry a parenthetical, so the count is
+#: read as the first number in the cell.
+_LEAK_ROW = re.compile(
+    r"^\|\s*`(?P<path>[^`]+)`[^|]*\|[^|]*\|\s*(?P<cell>[^|]*?)\s*\|",
+    re.MULTILINE,
+)
+_LEAK_COUNT = re.compile(r"(?P<opens>\d+)\s*/\s*(?P<runs>\d+)")
+
+
+def _leak_rows(section: str) -> list[tuple[str, str]]:
+    """The rows of the leak-audit table, as (path, count-cell) pairs.
+
+    The section holds more than one table, so the rows are taken from
+    the table that states an open count and not from a scorecard or a
+    run table.  A row with no count in it is a row of some other table
+    and is skipped; a listed document with a malformed count is caught
+    by the check that counts the table's rows.
+    """
+    rows: list[tuple[str, str]] = []
+    for match in _LEAK_ROW.finditer(section):
+        cell = match.group("cell")
+        if _LEAK_COUNT.search(cell):
+            rows.append((match.group("path"), cell))
+    return rows
+
+
+def _opened_skills(root: Path) -> dict[str, int]:
+    """How many recorded runs opened each listed file."""
+    counts: dict[str, int] = {}
+    for path in sorted((root / RUNS).glob("*.raw.json")):
+        try:
+            documents = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        for document in documents:
+            notes = document.get("notes") or {}
+            opened = notes.get("opened_skills") or []
+            for item in opened:
+                counts[item] = counts.get(item, 0) + 1
+    return counts
+
+
+def leak_audit_drift(root: Path = ROOT) -> list[str]:
+    """The report's leak-audit table must match the recorded runs.
+
+    The leak audit is the audit's only DISCRIMINATING measurement -- the
+    score saturated in every arm, so the open counts are what the audit
+    actually established.  A hand-typed open count is therefore a claim
+    about the model, and it has to be recomputable from the runs.
+
+    The table's third column is read two ways: ``3/18`` for a file that
+    was opened, ``never (0/18)`` for one that was not.  Both are checked
+    against the raw file's own ``opened_skills`` notes.
+    """
+    section = _section(_report_text(root), "Which documents were never opened")
+    if not section:
+        return []
+    opened = _opened_skills(root)
+    if not opened:
+        # The runs carry no reachability at all: there is nothing to
+        # check the table against, and the report's own withdrawal says
+        # so.  Saying nothing is the honest answer.
+        return []
+    total = 0
+    for path in sorted((root / RUNS).glob("*.raw.json")):
+        try:
+            total = max(
+                total,
+                len(json.loads(path.read_text(encoding="utf-8"))),
+            )
+        except json.JSONDecodeError:
+            continue
+    problems: list[str] = []
+    rows = _leak_rows(section)
+    for path, cell in rows:
+        count = _LEAK_COUNT.search(cell)
+        assert count is not None  # _leak_rows only keeps rows with a count
+        stated = int(count.group("opens"))
+        stated_runs = int(count.group("runs"))
+        if stated_runs != total:
+            problems.append(
+                "the leak-audit table says %s was opened %d/%d, but the "
+                "recorded runs are %d runs"
+                % (path, stated, stated_runs, total)
+            )
+        actual = opened.get(path, 0)
+        if actual != stated:
+            problems.append(
+                "the leak-audit table says %s was opened %d times, but the "
+                "recorded runs open it %d times"
+                % (path, stated, actual)
+            )
+    return problems
+
 #: Where the measured runs live, relative to the repository root.
 RUNS = Path("research/agent-text-ablation-2026-12/runs")
 
@@ -738,6 +834,56 @@ def harness_duplicate_definitions(root: Path = ROOT) -> list[str]:
     return problems
 
 
+def gitignore_count_drift(root: Path = ROOT) -> list[str]:
+    """The prose's `.gitignore` count must match the recorded runs.
+
+    The audit's §4 says how many of the `C-minimal` runs opened
+    `.gitignore`.  That is a count, and like every other count in the
+    report it has to come from the runs.  The window found the prose
+    saying "once, in one run" where the runs open it twice.
+
+    The sentence is a bold lead-in paragraph, not a heading, so the
+    whole of §4 is searched rather than one named section.
+    """
+    section = _section(_report_text(root), "The result, and what it does and does not say")
+    if not section:
+        section = _section(_report_text(root), "The scorecard")
+    if not section:
+        return []
+    match = re.search(
+        r"opened `\.gitignore` in \*\*(?P<word>one|two|three|\d+)\*\* of its "
+        r"(?P<runs>one|two|three|four|five|six|seven|eight|nine|ten|\d+) runs",
+        section,
+    )
+    if match is None:
+        return []
+    words = {"one": 1, "two": 2, "three": 3}
+    stated = words.get(match.group("word"))
+    if stated is None:
+        try:
+            stated = int(match.group("word"))
+        except ValueError:
+            return []
+    actual = 0
+    for path in sorted((root / RUNS).glob("*.raw.json")):
+        try:
+            documents = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        for document in documents:
+            if document.get("condition") != "C-minimal":
+                continue
+            opened = document.get("opened_files") or []
+            if any(".gitignore" in item for item in opened):
+                actual += 1
+    if actual != stated:
+        return [
+            "the report says the C-minimal arm opened .gitignore in %d runs, "
+            "but the recorded runs open it in %d" % (stated, actual)
+        ]
+    return []
+
+
 def _base_commit(root: Path) -> str | None:
     """The commit the branch's diff is measured against.
 
@@ -771,6 +917,8 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(saturation_drift(root))
     problems.extend(component_diff_drift(root))
     problems.extend(harness_duplicate_definitions(root))
+    problems.extend(leak_audit_drift(root))
+    problems.extend(gitignore_count_drift(root))
     return problems
 
 

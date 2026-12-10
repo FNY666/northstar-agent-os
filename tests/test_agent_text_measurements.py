@@ -417,5 +417,138 @@ class HarnessDuplicateDefinitionTests(unittest.TestCase):
         self.assertIn("does not parse", " ".join(problems))
 
 
+class LeakAuditDriftTests(unittest.TestCase):
+    """The leak-audit table's open counts must match the recorded runs.
+
+    The leak audit is the audit's only DISCRIMINATING measurement -- the
+    score saturated at 100.0 in all eighteen runs, so the open counts
+    are what the experiment actually established.  After the harness
+    fix they are a claim about the MODEL: with the skills genuinely
+    present, the model reached for two of them on the security task.
+
+    A hand-typed open count is therefore a claim about the model, and it
+    has to be recomputable from the raw file's own ``opened_skills``
+    notes.  This window found one that was not: the prose said
+    ``.gitignore`` was opened "once, in one run" when the runs open it
+    twice.
+    """
+
+    def _copy_tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-leak-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        runs = ROOT / measurements.RUNS
+        if not runs.is_dir():
+            self.skipTest("the recorded runs are not in this checkout")
+        shutil.copytree(runs, directory / measurements.RUNS)
+        return directory
+
+    def test_the_real_tree_has_no_leak_drift(self):
+        self.assertEqual(measurements.leak_audit_drift(ROOT), [])
+
+    def test_the_table_is_read(self):
+        """The guard must actually find the table, or it checks nothing."""
+        section = measurements._section(
+            measurements._report_text(ROOT), "Which documents were never opened"
+        )
+        rows = measurements._leak_rows(section)
+        self.assertTrue(rows, "the leak-audit table was not found")
+        paths = [path for path, _ in rows]
+        self.assertIn(".northstar/skills/security-audit/SKILL.md", paths)
+
+    def test_a_wrong_open_count_is_reported(self):
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| `.northstar/skills/security-audit/SKILL.md` (repo copy at "
+                "`skills/security-audit/SKILL.md`) | catalogue row | 3/18",
+                "| `.northstar/skills/security-audit/SKILL.md` (repo copy at "
+                "`skills/security-audit/SKILL.md`) | catalogue row | 1/18",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.leak_audit_drift(tree)
+        self.assertTrue(problems, "the wrong open count was not reported")
+        joined = " ".join(problems)
+        self.assertIn("security-audit", joined)
+        self.assertIn("1", joined)
+
+    def test_a_skill_that_was_never_opened_cannot_be_stated_as_opened(self):
+        """The control: a skill opened 0 times cannot be stated as 3."""
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "| `.northstar/skills/northstar-verify/SKILL.md` (repo copy at "
+                "`.claude/skills/northstar-verify/SKILL.md`) | catalogue row | "
+                "**never** (0/18)",
+                "| `.northstar/skills/northstar-verify/SKILL.md` (repo copy at "
+                "`.claude/skills/northstar-verify/SKILL.md`) | catalogue row | "
+                "3/18",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.leak_audit_drift(tree)
+        self.assertTrue(problems, "a never-opened skill was stated as opened")
+        self.assertIn("northstar-verify", " ".join(problems))
+
+
+class GitignoreCountDriftTests(unittest.TestCase):
+    """The `.gitignore` count in §4 must match the recorded runs.
+
+    This is the one discrepancy this window found in the RE-RUN's prose:
+    the rewritten section said the `C-minimal` arm "opened `.gitignore`
+    once, in one run" when the recorded runs open it twice.  The guard
+    exists so that the count cannot drift again, and so that the next
+    reader can check it without running the harness.
+    """
+
+    def _copy_tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-gitignore-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        runs = ROOT / measurements.RUNS
+        if not runs.is_dir():
+            self.skipTest("the recorded runs are not in this checkout")
+        shutil.copytree(runs, directory / measurements.RUNS)
+        return directory
+
+    def test_the_real_tree_has_no_gitignore_drift(self):
+        self.assertEqual(measurements.gitignore_count_drift(ROOT), [])
+
+    def test_a_wrong_gitignore_count_is_reported(self):
+        """The defect this window found, planted back."""
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            text.replace(
+                "opened `.gitignore` in **two** of its six runs",
+                "opened `.gitignore` in **one** of its six runs",
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.gitignore_count_drift(tree)
+        self.assertTrue(problems, "the wrong .gitignore count was not reported")
+        joined = " ".join(problems)
+        self.assertIn("gitignore", joined)
+        self.assertIn("1", joined)
+        self.assertIn("2", joined)
+
+    def test_the_count_is_read_from_the_prose(self):
+        """The guard must find the sentence, or it checks nothing."""
+        section = measurements._section(
+            measurements._report_text(ROOT),
+            "The result, and what it does and does not say",
+        )
+        self.assertIn(".gitignore", section)
+        self.assertEqual(measurements.gitignore_count_drift(ROOT), [])
+
+
 if __name__ == "__main__":
     unittest.main()
