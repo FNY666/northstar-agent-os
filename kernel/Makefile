@@ -11,7 +11,7 @@ CFLAGS := -m64 -ffreestanding -fno-stack-protector -fno-pie -fcf-protection=none
 HOST_CFLAGS := -Wall -Wextra -Werror -std=c11 -Iinclude
 LDFLAGS := -m elf_x86_64 -T $(CURDIR)/linker.ld -nostdlib
 
-.PHONY: all clean kernel kernel-check allocator-test
+.PHONY: all clean kernel kernel-check allocator-test vmm-test
 
 all: kernel-check
 
@@ -29,8 +29,11 @@ $(BUILD)/kernel.o: kernel.c | $(BUILD)
 $(BUILD)/frame_allocator.o: memory/frame_allocator.c include/frame_allocator.h include/memory_map.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/northstar-kernel.elf: $(BUILD)/boot.o $(BUILD)/kernel.o $(BUILD)/frame_allocator.o linker.ld
-	$(LD) $(LDFLAGS) -o $@ $(BUILD)/boot.o $(BUILD)/kernel.o $(BUILD)/frame_allocator.o
+$(BUILD)/vmm.o: memory/vmm.c include/vmm.h include/frame_allocator.h include/memory_map.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/northstar-kernel.elf: $(BUILD)/boot.o $(BUILD)/kernel.o $(BUILD)/frame_allocator.o $(BUILD)/vmm.o linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(BUILD)/boot.o $(BUILD)/kernel.o $(BUILD)/frame_allocator.o $(BUILD)/vmm.o
 
 $(BUILD)/northstar-kernel.bin: $(BUILD)/northstar-kernel.elf
 	$(OBJCOPY) -O binary $< $@
@@ -41,6 +44,10 @@ kernel-check: kernel
 allocator-test: tests/test_frame_allocator.c memory/frame_allocator.c include/frame_allocator.h include/memory_map.h
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_frame_allocator.c memory/frame_allocator.c -o $(BUILD)/test_frame_allocator
 	$(BUILD)/test_frame_allocator
+
+vmm-test: tests/test_vmm.c memory/vmm.c memory/frame_allocator.c include/vmm.h include/frame_allocator.h include/memory_map.h
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_vmm.c memory/vmm.c memory/frame_allocator.c -o $(BUILD)/test_vmm
+	$(BUILD)/test_vmm
 
 clean:
 	rm -rf $(BUILD)

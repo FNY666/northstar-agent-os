@@ -16,6 +16,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test deterministic frame allocator
         run: make allocator-test
+      - name: Test virtual memory manager
+        run: make vmm-test
       - name: Build and validate kernel
         run: make kernel-check
       - name: Show kernel sections and symbols
