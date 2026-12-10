@@ -98,7 +98,43 @@ The general rule: **a result that reproduces identically across every
 condition is a harness bug, not a finding.**  Read the transcript before
 believing it.
 
-The `--rescore` path exists because of the fourth bug: the patch is the
+## A sixth bug, found by asking where the files actually were
+
+The leak audit — the one measurement the audit said discriminated where
+the score could not — was measuring the harness.
+
+`sdk.run_code` does not run the agent in the fixture directory.  It
+prepares an `IsolatedCodeWorkspace`, which creates a **detached Git
+worktree from the fixture's start commit**.  A worktree materialises
+the commit, not the working directory.  The harness installed the skills
+after the pack's `prepare()` had made that commit, so the installed
+skills were **untracked** and therefore did not exist in the worktree at
+all.
+
+Every catalogue row named a path the model could not open, and the
+audit read "three skill bodies, eighteen runs, zero opens" as a finding
+about the model's curiosity.  It was a finding about the harness.  The
+runs' own evidence says so, without being asked:
+
+```json
+"source_status": ["?? .northstar/skills/northstar-batch/SKILL.md", ...]
+```
+
+The fix commits the installed skills into the fixture's own repository
+before the run starts, so the worktree carries them.
+
+The rule generalises: **a measurement of "the model never opened X" is
+only a measurement of the model if X was there to open.**  The harness
+now records, for every run, which of the listed files were present in
+the agent's workspace — read from the run's own
+`repository-snapshot.json` — and the scorecard reports an unreachable
+file separately from a file the model declined to read.
+
+The recorded runs predate the fix, so the leak audit's finding is
+withdrawn until the arms are re-run.
+
+## The `--rescore` path exists because of the fourth bug
+: the patch is the
 expensive artefact and the scoring is cheap, so every score in the
 scorecard is recomputable from the artefact the run left behind.
 

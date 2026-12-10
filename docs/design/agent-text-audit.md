@@ -44,6 +44,16 @@ and this audit's own tooling made hard to see:
    skill catalogue row was loaded into every context window and never
    used.
 
+   **That leak audit was measuring a broken instrument, and is withdrawn.**
+   The eighteen runs never had the skills in front of the model at all:
+   the harness installed them into the fixture *after* the fixture's Git
+   commit, and the runtime runs the agent in a detached worktree built
+   from that commit — so an untracked skill was never in the agent's
+   workspace.  "Never opened" was true because the skill was never
+   there to open.  The fix and the reachability check that now proves it
+   are in section 4.1; the arms are re-run before the leak audit is
+   quoted again.
+
 ---
 
 ## 1. The inventory
@@ -607,6 +617,92 @@ always loaded, they are never used, and they are not what makes the
 model good at these tasks.  The root instructions are a different
 matter and the scorecard's table is what keeps them apart — see above.
 
+### 4.1 The leak audit was measuring a broken instrument
+
+The leak audit is the one measurement in this audit that was said to
+discriminate where the score could not: *three skill bodies, eighteen
+runs, zero opens*.  It was also the measurement that licensed deleting
+the catalogue rows (section 5).
+
+**It was measuring the harness.**  The skills were never in front of the
+model.
+
+The mechanism is one line of the runtime.  `sdk.run_code` does not run
+the agent in the fixture directory.  It prepares an
+`IsolatedCodeWorkspace`, which creates a **detached Git worktree from
+the fixture's start commit**:
+
+```python
+_run_git(repository, "worktree", "add", "--detach", str(worktree), start_commit)
+```
+
+A worktree materialises the *commit*, not the working directory.  The
+harness installed the skills after the pack's `prepare()` had made that
+commit, so the installed skills were **untracked** — and therefore did
+not exist in the worktree at all.
+
+The evidence is in the runs' own bundles, and it says so without being
+asked:
+
+```json
+"source_status": [
+  "?? .northstar/skills/northstar-batch/SKILL.md",
+  "?? .northstar/skills/northstar-verify/SKILL.md",
+  "?? .northstar/skills/security-audit/SKILL.md"
+]
+```
+
+and the `repository-snapshot.json` the run recorded — the tree the agent
+actually saw — lists four files, none of them a skill:
+
+```
+.gitignore, NORTHSTAR_TASK.json, retry.py, tests/test_retry.py
+```
+
+All twelve A-full and B-domain runs are `DIRTY | 3` in exactly this way.
+The six C-minimal runs are clean, because that arm installs nothing.
+
+So the catalogue advertised three paths that did not exist in the
+agent's workspace, and "zero opens" measured the plumbing, not the
+model's curiosity.
+
+**The fix.**  The installed skills are committed into the fixture's own
+repository before the run starts, so the start commit carries them and
+the worktree carries them.  The catalogue's paths are then the paths
+the model can actually open — true by construction rather than by
+assertion.
+
+**The check that was missing.**  A reachability check now reads the
+run's *own* `repository-snapshot.json` and records which of the listed
+files were present in the agent's workspace.  The scorecard reports an
+unreachable file separately from a file the model declined to open,
+because those are different facts:
+
+* **never opened** — the file was there, and the model did not read it.
+  That is a finding about the model.
+* **never present** — the file was advertised at a path that did not
+  exist.  That is a finding about the harness.
+
+**What this does to the audit's conclusions.**  The leak audit's finding
+is **withdrawn** until the arms are re-run with the fix.  The score
+saturation finding is unaffected: it is a property of the score, which
+was saturated in every arm regardless of which files were reachable.
+
+It does affect one thing in section 5 that needs stating plainly: the
+catalogue rows' deletion was licensed by "three bodies, eighteen runs,
+zero opens", and that count was the harness's.  The *inventory*'s
+licence — a row nobody can reach is a row that costs context and buys
+nothing — still stands, because the catalogue rows were never reachable
+for a reason that has nothing to do with the model.  But the empirical
+count that backed it has to be re-measured.
+
+**One more harness defect, found on the way.**  The shipped harness put
+`ROOT/.poteto-scratch` on `sys.path` — an untracked directory — so
+`import ablation` and `import scorecard` resolved to a developer's
+private copies rather than to the shipped ones.  A checkout without the
+scratch tree behaved differently from one with it.  The harness now
+imports from its own directory, and a test pins it.
+
 ### The one number that looks like a finding, and is not
 
 Wall-clock differed sharply between arms, and the first reading was
@@ -868,11 +964,12 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 357 tests) | 356 pass, 1 fail |
+| `tests/` (repository documentation, 379 tests) | 378 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
+| `tests/test_agent_text_ablation_reachability.py` | OK — 22 tests |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
 The runtime component suite is **not green**, and did not become red
@@ -904,6 +1001,22 @@ It is **pre-existing relative to this slice**: it fails identically in a
 detached worktree at `1be3b896`, this branch's base commit, before any
 audit commit.  It is not this work's failure and is not reported as one.
 
+Its mechanism is the host's missing `CONFIG_SECCOMP_FILTER`, the same
+limitation the ablation hit: the run's `verification.json` records
+`bwrap seccomp was requested but its live filter probe failed`.  That
+is the runtime correctly refusing to run a command without the syscall
+boundary the operator configured.
+
+**That failure's result used to depend on test ORDER, and does not
+any more.**  The ablation harness disabled the seccomp layer by
+monkey-patching `sdk._build` **at import time**, so any process that
+imported the harness had seccomp disabled for the rest of its life —
+including this repository's own test suite.  The test above failed on a
+clean tree and passed when the harness happened to be imported first.
+The override is now scoped to the runs that ask for it and is restored
+afterwards, so the harness leaks nothing into the process that imports
+it.  The failure is now the same whatever the order.
+
 The other seven component suites — `northstar-codex-sidecar` (53),
 `northstar-egress-sidecar` (57), `northstar-run-contract` (54),
 `northstar-run-evidence` (94), `northstar-host` (37),
@@ -930,6 +1043,7 @@ worth saying if the control is real.
 | `tests/test_agent_text_rules.py` | Its tests. |
 | `tests/agent_text_measurements.py` | The audit's own stated numbers, checked against the tree. |
 | `tests/test_agent_text_measurements.py` | Its tests. |
+| `tests/test_agent_text_ablation_reachability.py` | The harness's skill-reachability instrument: that the catalogue's paths exist in the agent's workspace, and that the harness leaks nothing into the process that imports it. |
 | `research/agent-text-ablation-2026-12/` | The ablation harness and the pre-pruning text snapshot. |
 | `research/agent-text-ablation-2026-12/runs/ablation.raw.json` | The eighteen recorded runs, with each run's patch. |
 | `research/agent-text-ablation-2026-12/runs/ablation.json` | The scorecard the runs produce. |
