@@ -561,5 +561,133 @@ class EvaluatorDirectoryTests(unittest.TestCase):
         self.assertIn("run_code_task_pack.EVALUATOR_DIR", source)
 
 
+class GradedNoteCompletenessTests(unittest.TestCase):
+    """A run's graded note must carry every key, or it is PARTIAL.
+
+    THE DEFECT THIS SLICE FIXES
+    ---------------------------
+
+    The audit's route out of its saturated score is the finer-grained
+    per-test metric -- ``model_tests_written`` and the model's own
+    test counts.  The re-run's eighteen arms recorded a graded note
+    with only SIX keys: the four public/hidden counts and the two
+    failure lists.  The three finer keys were missing.
+
+    They were missing because the recording path wrote a partial note
+    (it named six of the nine the grading produces), and the
+    backfill that exists to recover exactly this SKIPPED any note that
+    was present.  A partial note was therefore indistinguishable from
+    a complete one, and the finer metric was lost for good -- with
+    nothing in the tree to say so.
+
+    The audit's prose still quoted the finer metric's spread ("0 to 21
+    of its own tests per run") from the PRE-FIX runs, so the number in
+    the report was true of a set of runs that was no longer the
+    recorded one.  That is the same shape of mistake as the withdrawn
+    leak audit: a claim carried over from runs that are no longer the
+    ones on disk.
+    """
+
+    def _note(self, **overrides) -> dict:
+        note = {key: 0 for key in runner.GRADED_NOTE_KEYS}
+        note["public_tests_total"] = 2
+        note["hidden_tests_total"] = 3
+        note.update(overrides)
+        return note
+
+    def test_the_note_carries_every_graded_key(self):
+        """The note the harness records has all nine keys."""
+        self.assertEqual(len(runner.GRADED_NOTE_KEYS), 9)
+        self.assertIn("model_tests_written", runner.GRADED_NOTE_KEYS)
+        self.assertIn("own_tests_passed", runner.GRADED_NOTE_KEYS)
+        self.assertIn("own_tests_total", runner.GRADED_NOTE_KEYS)
+
+    def test_a_complete_note_is_not_missing_anything(self):
+        self.assertEqual(runner.missing_graded_keys(self._note()), [])
+
+    def test_a_note_without_the_finer_metric_is_partial(self):
+        """The control: the re-run's shape is detected as partial."""
+        partial = self._note()
+        for key in ("own_tests_passed", "own_tests_total", "model_tests_written"):
+            del partial[key]
+        missing = runner.missing_graded_keys(partial)
+        self.assertIn("model_tests_written", missing)
+        self.assertEqual(len(missing), 3)
+
+    def test_an_absent_note_is_wholly_missing(self):
+        self.assertEqual(
+            runner.missing_graded_keys(None), list(runner.GRADED_NOTE_KEYS)
+        )
+        self.assertEqual(runner.missing_graded_keys({}), list(runner.GRADED_NOTE_KEYS))
+
+    def test_the_harness_refuses_to_record_a_partial_note(self):
+        """A grading that produced no key is an ERROR, not an omission.
+
+        The defect was silent: the recording path simply did not name
+        the three keys.  Now the path that builds the note raises, so
+        a missing key cannot become a short note.
+        """
+        with self.assertRaises(RuntimeError) as caught:
+            runner._graded_note({"public_tests_passed": 1})
+        self.assertIn("model_tests_written", str(caught.exception))
+
+    def test_the_backfill_repairs_a_partial_note_rather_than_skipping_it(self):
+        """The backfill's skip condition must be COMPLETENESS, not presence.
+
+        This is the check on the backfill's own condition, read from its
+        source: the old code skipped any note that was present, which
+        is why a partial note was never repaired.
+        """
+        source = (HARNESS / "backfill_graded.py").read_text(encoding="utf-8")
+        self.assertNotIn('if notes.get("graded"):', source)
+        self.assertIn("missing_graded_keys", source)
+
+    def test_the_recorded_runs_carry_the_finer_metric(self):
+        """The recorded runs must carry the metric the audit quotes.
+
+        The report's "0 to 21 of its own tests per run" is a claim about
+        the recorded runs, so the recorded runs must carry it.
+        """
+        path = HARNESS / "runs" / "ablation.raw.json"
+        if not path.is_file():
+            self.skipTest("the recorded runs are not in this checkout")
+        runs = json.loads(path.read_text(encoding="utf-8"))
+        self.assertTrue(runs, "the recorded runs are empty")
+        for run in runs:
+            graded = (run.get("notes") or {}).get("graded")
+            missing = runner.missing_graded_keys(graded)
+            self.assertEqual(
+                missing,
+                [],
+                f"a recorded run's graded note is missing {missing}: "
+                f"{run.get('condition')}/{run.get('task_id')}",
+            )
+
+    def test_the_recorded_finer_metric_has_spread(self):
+        """The finer metric must actually vary, or it is no route out.
+
+        A metric pinned at a single value cannot tell two arms apart,
+        which is the audit's whole problem with its primary score.  The
+        finer metric is supposed to have spread; if a future re-run
+        loses that, the audit's stated route out of saturation is gone
+        and the report must say so.
+        """
+        path = HARNESS / "runs" / "ablation.raw.json"
+        if not path.is_file():
+            self.skipTest("the recorded runs are not in this checkout")
+        runs = json.loads(path.read_text(encoding="utf-8"))
+        values = {
+            run["notes"]["graded"]["model_tests_written"]
+            for run in runs
+            if (run.get("notes") or {}).get("graded")
+        }
+        self.assertGreater(
+            len(values),
+            1,
+            "the recorded runs' model_tests_written takes one value; the "
+            "metric has no spread and cannot discriminate",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
