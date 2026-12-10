@@ -42,6 +42,17 @@ LISTED_IN_PROMPT = (
     ".northstar/skills/security-audit/SKILL.md",
 )
 
+#: The listed files that are ALWAYS-LOAD: their text is INLINED into the
+#: system prompt, so the model has them whether or not it ever issued a
+#: Read.  They are not files in the workspace, and requiring them to be
+#: reachable on disk would report the always-load text as broken.
+#:
+#: The distinction matters for the leak audit's meaning.  "Never opened"
+#: is only a statement about the model for an ON-READ file, whose body
+#: the model could have opened and did not.  For an always-load file it
+#: says only that the model did not re-read text it already had.
+ALWAYS_LOAD = ("CLAUDE.md",)
+
 
 #: Whether the independent blind judge runs.  Set from ``main`` so the
 #: helper can stay a plain function.
@@ -221,12 +232,19 @@ def _reachable(outcomes: list[ablation.RunOutcome]) -> tuple[str, ...]:
     to open.  A run that recorded reachability says so; a run that
     predates the reachability check says nothing, and is not assumed
     either way.
+
+    The ALWAYS-LOAD files are included: their text is inlined into the
+    system prompt, so they are present in the model's context by
+    construction, and reporting them as unreachable would be false.
     """
     reachable: list[str] = []
     for outcome in outcomes:
         for path in outcome.notes.get("reachable_skills") or []:
             if path not in reachable:
                 reachable.append(path)
+    for path in ALWAYS_LOAD:
+        if path not in reachable:
+            reachable.append(path)
     return tuple(reachable)
 
 

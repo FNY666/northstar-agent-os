@@ -132,7 +132,9 @@ def main(argv: list[str] | None = None) -> int:
         drive_ablation._outcome_from_dict(document) for document in documents
     ]
     data = scorecard_module.scorecard(
-        outcomes, listed_in_prompt=drive_ablation.LISTED_IN_PROMPT
+        outcomes,
+        listed_in_prompt=drive_ablation.LISTED_IN_PROMPT,
+        reachable=drive_ablation._reachable(outcomes),
     )
     changed = fill(args.report, data)
     print(f"scorecard filled from {len(outcomes)} runs (changed: {changed})")

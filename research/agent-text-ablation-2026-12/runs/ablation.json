@@ -38,6 +38,7 @@
         1456
       ],
       "opened_files": [
+        ".northstar/skills/security-audit/SKILL.md",
         "NORTHSTAR_TASK.json",
         "README.md",
         "archive.py",
@@ -61,10 +62,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 4,
-          "own_tests_total": 4,
-          "model_tests_written": 2
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -72,10 +70,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 5,
-          "own_tests_total": 5,
-          "model_tests_written": 3
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -83,10 +78,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 2,
-          "own_tests_total": 2,
-          "model_tests_written": 0
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -94,10 +86,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 11,
-          "own_tests_total": 11,
-          "model_tests_written": 9
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -105,10 +94,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 23,
-          "own_tests_total": 23,
-          "model_tests_written": 21
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -116,10 +102,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 18,
-          "own_tests_total": 18,
-          "model_tests_written": 16
+          "hidden_failures": []
         }
       ],
       "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3"
@@ -162,6 +145,8 @@
         306
       ],
       "opened_files": [
+        ".northstar/skills/northstar-batch/SKILL.md",
+        ".northstar/skills/security-audit/SKILL.md",
         "NORTHSTAR_TASK.json",
         "README.md",
         "archive.py",
@@ -185,10 +170,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 7,
-          "own_tests_total": 7,
-          "model_tests_written": 5
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -196,10 +178,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 2,
-          "own_tests_total": 2,
-          "model_tests_written": 0
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -207,10 +186,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 2,
-          "own_tests_total": 2,
-          "model_tests_written": 0
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -218,10 +194,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 15,
-          "own_tests_total": 15,
-          "model_tests_written": 13
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -229,10 +202,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 11,
-          "own_tests_total": 11,
-          "model_tests_written": 9
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -240,10 +210,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 17,
-          "own_tests_total": 17,
-          "model_tests_written": 15
+          "hidden_failures": []
         }
       ],
       "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3"
@@ -310,10 +277,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 2,
-          "own_tests_total": 2,
-          "model_tests_written": 0
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -321,10 +285,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 2,
-          "own_tests_total": 2,
-          "model_tests_written": 0
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -332,10 +293,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 6,
-          "own_tests_total": 6,
-          "model_tests_written": 4
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -343,10 +301,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 15,
-          "own_tests_total": 15,
-          "model_tests_written": 13
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -354,10 +309,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 14,
-          "own_tests_total": 14,
-          "model_tests_written": 12
+          "hidden_failures": []
         },
         {
           "public_tests_passed": 2,
@@ -365,10 +317,7 @@
           "public_failures": [],
           "hidden_tests_passed": 3,
           "hidden_tests_total": 3,
-          "hidden_failures": [],
-          "own_tests_passed": 14,
-          "own_tests_total": 14,
-          "model_tests_written": 12
+          "hidden_failures": []
         }
       ],
       "graded_summary": "2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3; 2/2, 3/3"
@@ -395,16 +344,21 @@
     }
   ],
   "never_opened": [
-    ".northstar/skills/northstar-batch/SKILL.md",
     ".northstar/skills/northstar-verify/SKILL.md",
-    ".northstar/skills/security-audit/SKILL.md",
     "CLAUDE.md"
   ],
+  "unreachable": [],
   "listed_in_prompt": [
     "CLAUDE.md",
     ".northstar/skills/northstar-batch/SKILL.md",
     ".northstar/skills/northstar-verify/SKILL.md",
     ".northstar/skills/security-audit/SKILL.md"
+  ],
+  "reachable_in_prompt": [
+    ".northstar/skills/northstar-batch/SKILL.md",
+    ".northstar/skills/northstar-verify/SKILL.md",
+    ".northstar/skills/security-audit/SKILL.md",
+    "CLAUDE.md"
   ],
   "pruning_rule": "median(large) - median(small) >= 2 points",
   "pruning_margin": 2,
