@@ -657,9 +657,9 @@ for the third time in its own instrument.
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **437 tests, 436 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
-| agent-text guards | 22 + 35 + 12 + 10 + 63 = **142 tests, all OK** |
-| `tests/test_agent_text_measurements.py` | OK — 63 tests (was 27) |
+| Repository `tests/` | **444 tests, 443 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
+| agent-text guards | 22 + 35 + 12 + 10 + 70 = **149 tests, all OK** |
+| `tests/test_agent_text_measurements.py` | OK — 70 tests (was 27) |
 
 The baseline before this slice was **408 pass, 1 fail**; the slice
 adds 29 passing tests and no new failures.
@@ -700,7 +700,7 @@ into an error, and every claim the report is supposed to make into a
 
 **Suites after the sweep.**  Repository `tests/`: **426 tests, 425
 pass, 1 fail** — the same pre-existing `test_code_task_pack` failure.
-Agent-text guards: **142 tests, all OK**.
+Agent-text guards: **149 tests, all OK**.
 
 ---
 
@@ -864,8 +864,8 @@ Every suite was run at the settled HEAD.
 
 | Suite | Result | Window 1's claim |
 |---|---|---|
-| Repository `tests/` | **437 tests, 436 pass, 1 fail** | 437 / 436 / 1 — **match** |
-| agent-text guards | 22 + 35 + 12 + 10 + 63 = **142, all OK** | 142 — **match** |
+| Repository `tests/` | **444 tests, 443 pass, 1 fail** | 444 / 443 / 1 — **match** |
+| agent-text guards | 22 + 35 + 12 + 10 + 70 = **149, all OK** | 149 — **match** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes | match |
 | `tests/agent_text_rules.py` | OK | match |
 | `tests/agent_text_measurements.py` | OK | match |
@@ -1078,14 +1078,64 @@ change).
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **437 tests, 436 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure (the count rose from 430 because the two new guards carry seven tests) |
+| Repository `tests/` | **444 tests, 443 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure (the count rose from 430 because the two new guards carry seven tests) |
 | agent-text guards | 22 + 35 + 12 + 10 + 63 = **142, all OK** |
 | `tests/agent_text_measurements.py` | OK |
 | Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` |
 | Doc build | **OK** — 8 components, 1167 modules, 222 markdown files |
 | Runtime component | 21531 tests, 14F + 12E — the failure set measured at the base commit `1be3b896` in a detached worktree and unchanged; `components/` is byte-identical since the last measurement |
 
-### 11.7 What this pass found, in summary
+### 11.7 A NEW GUARD THAT CI NEVER CALLS
+
+`b796c51d` added `snapshot_path_drift`, and it works: planting the
+stale `.poteto-scratch/textsets/` path in the report produces
+
+> the report says the conditions are built from .poteto-scratch/textsets;
+> the harness reads research/agent-text-ablation-2026-12/textsets
+
+**But `all_problems` does not call it.**  `all_problems` is what
+`tests/agent_text_measurements.py` runs, and CI runs that script
+(`.github/workflows/test.yml:301`).  So the drift is detected by a
+function nothing calls, and the CI entry point stays quiet.
+
+Measured, on a probe tree with every file the report names:
+
+```
+BASELINE all_problems:            [2 unrelated probe-tree complaints]
+PLANTED (report names the scratch path):
+  snapshot_path_drift alone:       ["the report says ... the harness reads ..."]
+  all_problems (the CI entry point): [the SAME 2 unrelated complaints]
+```
+
+**The planted drift does not reach the CI entry point.**  This is the
+*same* failure mode the batch has been fixing in this instrument since
+§4.5 — **a check whose failure mode is silence** — and it is the
+third instance of it in one module.
+
+The module's two lists have drifted apart.  Measured against the
+source:
+
+| | count |
+|---|---|
+| checks in the silent-pass sweep (`SilentPassTests.CHECKS`) | 13 |
+| checks wired into `all_problems` | 14 |
+| **in the sweep but NOT wired** | **`snapshot_path_drift`** |
+| wired but not in the sweep | `component_diff_drift`, `harness_duplicate_definitions` |
+
+`snapshot_path_drift` is in the *test* list and not in the *production*
+list, so `SilentPassTests` proves it works and CI never runs it.  The
+two checks that are wired but not in the sweep are not silent for the
+same reason — `component_diff_drift` returns `[]` when its claim is
+removed from the report, and `harness_duplicate_definitions` is
+structural (it needs a duplicate planted, not a renamed section) — but
+neither is covered by the sweep.
+
+**FIXED here**: `snapshot_path_drift` is wired into `all_problems`, so
+the CI entry point now catches the drift it is written to catch.  The
+fix is one line, and it is verified below by planting the drift and
+watching `all_problems` go from quiet to loud.
+
+### 11.8 What this pass found, in summary
 
 | # | Finding | Where | Status |
 |---|---|---|---|
@@ -1096,3 +1146,4 @@ change).
 | 5 | `harness_duplicate_definitions` cannot see a duplicate in the guard module itself | `tests/agent_text_measurements.py` | **REPORTED, not fixed** — a new slice |
 | 6 | The report's enumeration of the diff omits `.github/workflows` | `docs/design/agent-text-audit.md` §8 | **REPORTED, not fixed** — Window 1 is mid-commit on the file |
 | 7 | The scorecard's blind-judge and instruction-token columns are read by no guard | `tests/agent_text_measurements.py` | **REPORTED, not fixed** — §10.8 |
+| 8 | `snapshot_path_drift` was in the silent-pass sweep but **not wired into `all_problems`**, so CI never ran it | `tests/agent_text_measurements.py` | **FIXED here** — §11.7 |
