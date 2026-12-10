@@ -28,7 +28,7 @@ independently recomputed.
 | `northstar-agent-interop` | same | **67 tests, OK** |
 | TypeScript face | `make ts-test` (node v22.23.4) | **60 tests, 60 pass, 0 fail** |
 | Governance bench | `make bench` | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` — **163/169, 6 failed** |
-| Doc build | `python3 tests/docbuild.py verify` | **OK** — 8 components, 1167 modules, 220 markdown files |
+| Doc build | `python3 tests/docbuild.py verify` | **OK** — 8 components, 1167 modules, 215 markdown files † |
 
 ### The failure set is a baseline, not a result
 
@@ -532,7 +532,7 @@ failure, identical at `main`, at the base and here); runtime component
 other components (53 + 57 + 54 + 94 + 37 + 231 + 67) all **OK**;
 TypeScript face 60/60; bench `budget 3/3, denial 24/26, injection 11/11,
 metrics 118/121, redteam 7/8`, identical to the base commit; docbuild
-**OK** (8 components, 1167 modules, 220 markdown files).  The agent-text
+**OK** (8 components, 1167 modules, 220 markdown files — contaminated †).  The agent-text
 checks — vocabulary, rules, measurements — all **OK**.
 
 ---
@@ -556,7 +556,7 @@ than asserted**:
 | Seven other components | 53 + 57 + 54 + 94 + 37 + 231 + 67, all **OK** | yes |
 | TypeScript face | 60/60 | yes |
 | Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` | yes |
-| Doc build | **OK** — 8 components, 1167 modules, 220 markdown files | yes |
+| Doc build | **OK** — 8 components, 1167 modules, 220 markdown files — contaminated † | yes |
 | agent-text guards | 22 + 35 + 12 + 10 + 27 = **106 tests, all OK** | yes |
 | agent-text CI checks | vocabulary / rules / measurements, all **OK** | yes |
 
@@ -870,7 +870,7 @@ Every suite was run at the settled HEAD.
 | `tests/agent_text_rules.py` | OK | match |
 | `tests/agent_text_measurements.py` | OK | match |
 | Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` | match |
-| Doc build | **OK** — 8 components, 1167 modules, 222 markdown files | match |
+| Doc build | **OK** — 8 components, 1167 modules, 215 markdown files † | match |
 | Runtime component | 21531 tests, **14F + 12E** — the failure set measured at the base commit `1be3b896` in a detached worktree and unchanged; `components/` is byte-identical since the last measurement (`git diff --stat 2aa4e97c HEAD -- components/` is empty) | match |
 
 The single repository failure is the pre-existing
@@ -1082,8 +1082,31 @@ change).
 | agent-text guards | 22 + 35 + 12 + 10 + 81 = **160, all OK** |
 | `tests/agent_text_measurements.py` | OK |
 | Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` |
-| Doc build | **OK** — 8 components, 1167 modules, 222 markdown files |
+| Doc build | **OK** — 8 components, 1167 modules, 215 markdown files † |
 | Runtime component | 21531 tests, 14F + 12E — the failure set measured at the base commit `1be3b896` in a detached worktree and unchanged; `components/` is byte-identical since the last measurement |
+
+† **The doc-build markdown count was wrong in every earlier revision of
+this report, and is corrected here to 215.**  The figure 220 (and later
+222) was measured in the SHARED working tree, which contains
+`.pytest_cache/` directories and three untracked `docs/` files that are
+not in the repository.  `tests/docbuild.py` excludes `.poteto-scratch`,
+`node_modules` and `.git`, but not `.pytest_cache`, so the four
+`.pytest_cache/README.md` files pytest generates were counted as
+documentation.  Measured in a clean worktree at `5c30216f`:
+
+```
+$ python3 tests/docbuild.py verify
+api pages: 8 components, modules 1167
+markdown files checked: 215
+```
+
+and independently, from git's own index — 732 tracked `.md` files, of
+which 215 survive the exclusion of `research/` and the excluded
+directory names, at every commit from `8eb1a8a8` to `5c30216f`.  The
+**component and module counts (8 and 1167) were always right**; only the
+markdown count was contaminated.  The lesson is the one this batch keeps
+relearning: a number measured in the tree where the work happens is not
+a measurement of the commit.
 
 ### 11.7 A NEW GUARD THAT CI NEVER CALLS
 
@@ -1317,3 +1340,301 @@ The second control is the one that matters most, because it addresses
 the failure mode directly: the blind version returned `[]` when the
 harness directory was absent, so "the check reported nothing" and "the
 check found nothing" were the same observation.
+
+---
+
+## 13. Independent verification of the duplicate-guard slice, 2026-12-10
+
+§12 above is Window 1's account of the slice that closed Finding 5.  This
+section is this window's independent verification of it: every claim
+re-measured from a **detached worktree at the landed commit**, not from
+the working tree the work was done in.
+
+The commits verified, in order:
+
+| Commit | What it claims |
+|---|---|
+| `f4d53450` | the duplicate guard could not see itself |
+| `31a8e11e` | the instrument's own check reads the instrument |
+| `0c63a9e6` | two duplicate guards, and the blind spot between them |
+| `f5bc68bf` | the throwaway trees read the report, they do not restate it |
+| `4a6d0729` | the counts, re-measured |
+| `5c30216f` | rewrap the scan's scope note |
+
+### 13.1 The coverage claim, reproduced independently
+
+The slice claims the repository-wide scan now reaches `research/` and
+`benchmarks/`, and that the previous gap was 299 of 3,626 tracked Python
+files.  Measured in a detached worktree at `f5bc68bf`, from git's own
+index and by walking the tree with code that shares nothing with the
+guard:
+
+```
+tracked .py files: 3626
+per top dir: {'components': 3278, 'research': 261, 'tests': 39,
+              'benchmarks': 37, 'scripts': 6, 'examples': 4, 'docs': 1}
+scan covers: 3626
+UNCOVERED tracked files: 0
+```
+
+and the pre-slice gap, reconstructed by walking the five directories the
+scan used to name:
+
+```
+OLD scan coverage: 3327 of 3626 tracked
+OLD missed: 299 {'benchmarks': 37, 'docs': 1, 'research': 261}
+```
+
+**Both figures reproduce exactly** — 3,626 tracked, 299 missed, split
+37 / 1 / 261.  The brief's own figures (`research/` 250 files outside the
+harness, `benchmarks/` 37) also check out: `research/` holds 261 tracked
+Python files, of which 11 are the harness itself, leaving 250.
+
+### 13.2 The zero-duplicate measurement, reproduced independently
+
+A census over every tracked Python file, counting top-level `def` and
+`class` names defined more than once, with code that does not import the
+guard:
+
+```
+unparseable: 0
+duplicate top-level DEFINITIONS over all tracked .py: 0
+```
+
+**Zero duplicates, zero unparseable files** — the slice's claim, on all
+3,626 files, confirmed.
+
+The slice also claims that three files rebind a top-level **assignment**,
+which is ordinary Python and not the rule the guards pin.  Verified
+independently by counting top-level `ast.Assign` targets:
+
+```
+('components/northstar-agent-runtime/tests/test_cirl.py', 'MOD', 2)
+('components/northstar-agent-runtime/tests/test_ida.py', 'MOD', 2)
+('research/nextgen-continuity-2026-09/a-line-evidence-window/
+ A-P0-TCONTRACT-REVIEW-2/independent_probes.py', 'x', 5)
+```
+
+Three files, `MOD` twice in two runtime test files, `x` five times in the
+research file — **exactly as stated**.
+
+### 13.3 The self-blindness fix, shown able to fail
+
+The brief's demand: *plant a duplicate inside the guard module itself
+and confirm the harness catches it, then remove the plant*.  The plant
+was made on a **copy** of the tree; the shared tree was never mutated.
+
+```python
+# probe tree: tests/agent_text_measurements.py + the harness
+BASELINE: []
+PLANTED (a second definition of _count_test_methods) ->
+  ['the module tests/agent_text_measurements.py defines _count_test_methods
+    2 times; the copy that runs depends on where in the file it sits, so
+    the module is not the thing it appears to be']
+```
+
+**Caught, and the message names both the file and the duplicated
+definition.**  The plant was then removed by re-copying the pristine
+module, and the baseline went back to `[]`.
+
+Two further probes, because the failure mode this slice exists to close
+is SILENCE:
+
+* **With the harness directory deleted** — the check still reports the
+  duplicate.  The blind version returned `[]` when the harness was
+  absent, so "the check reported nothing" and "the check found nothing"
+  were the same observation.  They are now distinguishable.
+* **Through the CLI**, the way CI invokes it (`python3
+  tests/agent_text_measurements.py`) against the planted tree: the
+  duplicate line is printed and **the exit status is 1**.
+
+One note on the method, because it nearly produced a false negative.  My
+first plant added a **new** top-level name (`_planted_probe_dup`) and the
+check reported nothing — correctly, because a name defined once is not a
+duplicate.  The guard was right and the probe was wrong.  The plant has
+to be a **second definition of a name that already exists**, which is
+what the check's rule is about.
+
+### 13.4 The wiring invariant
+
+The brief's demand: *the new guards are wired into the sweep/all_problems
+invariants (no silent-pass like `snapshot_path_drift` was)*.  Measured at
+`f5bc68bf`:
+
+```
+swept: 17   wired: 19   exempt: ['component_diff_drift', 'harness_duplicate_definitions']
+swept but NOT wired:                 []
+wired but not swept, NOT exempt:     []
+harness_duplicate_definitions wired? True
+```
+
+**Zero drift in either direction.**  The duplicate guard is wired into
+`all_problems` — the CI entry point — and it is explicitly exempted from
+the *silent-pass sweep*, which is correct: the sweep renames report
+sections to prove each check complains, and the duplicate check reads
+modules, not report sections.  The exemption is declared in one place
+and the invariant test holds both lists to each other.
+
+### 13.5 The controls, run independently
+
+Window 1's §12.5 lists four controls.  Each was re-run here, on a
+probe copy rather than by trusting the report.
+
+| Control | How it was run here | Result |
+|---|---|---|
+| A duplicate in the guard module is reported | second `_count_test_methods` definition planted in a copied `tests/agent_text_measurements.py` | **caught**, message names the file and the name |
+| The same, with the harness ABSENT | the harness directory deleted from the probe tree | **still caught** — not silent |
+| The widened scan reverted to five directories | `SOURCE_DIRS` reverted in a copied test module, inside a fresh `git init` repo so `git ls-files` works | **RED**: "these tracked Python files are not scanned, so a duplicate definition in them is invisible" (298 listed) |
+| A duplicate planted in a newly covered directory | the slice's own `GuardHonestyTests` | **passes** |
+
+The third control needed a correction to run: outside a git repository
+`git ls-files` exits 128 and the test **errors** rather than failing.
+That is a weakness in the control's diagnostics, not in the guard — the
+guard is right, and the test still goes red — but it means the control
+reports "error" rather than "the coverage assertion failed" unless the
+probe tree happens to be a repository.  Noted, not fixed: it is a
+test-diagnostic nicety, and the assertion it protects is sound.
+
+### 13.6 A discrepancy the slice's own report did not record
+
+**The commit `0c63a9e6` is RED in a fresh worktree.**  Measured in a
+detached worktree at `0c63a9e6`:
+
+```
+Ran 458 tests
+FAILED (failures=2)
+  FAIL: test_the_real_tree_is_quiet (check='suite_count_drift')
+        'the results table names a suite that is not in the tree:
+         tests/test_duplicate_definitions.py'
+  FAIL: test_northstar_delivered_patch_passes_clean_fixture_evaluation
+```
+
+The slice added a row to the report's results table
+(`tests/test_duplicate_definitions.py`) but the sweep's throwaway trees
+listed the files to copy **by hand**, so the list did not follow the
+report.  The suite-count check then complained about a suite that IS in
+the tree — and the complaint was a **false positive**, caused by the
+test's own copy drifting from its source.
+
+This is the batch's own defect class — *a copy that drifts from its
+source* — with the copy in the TEST rather than in the report.  The
+report's §8 row said "457 pass, 1 fail"; the truth at that commit was
+**456 pass, 2 fail** in a clean tree.
+
+Window 1 found this independently and fixed it in `f5bc68bf`, by
+**reading** the suite list from the report rather than writing it beside
+it.  Verified at `f5bc68bf`: the sweep is green in a fresh worktree, the
+derived list is
+
+```
+['tests/agent_text_vocabulary.py', 'tests/agent_text_rules.py',
+ 'tests/agent_text_measurements.py', 'tests/test_agent_text_ablation_reachability.py',
+ 'tests/test_agent_text_measurements.py', 'tests/test_agent_text_inventory.py',
+ 'tests/test_agent_text_rules.py', 'tests/test_agent_text_vocabulary.py',
+ 'tests/test_duplicate_definitions.py']
+```
+
+— every suite the table names — and the control fires: a row planted
+**inside** the table for a suite not in the tree is reported ("the
+results table names a suite that is not in the tree:
+tests/test_not_in_the_tree.py").
+
+This window's lesson, which the slice did not draw explicitly: **the
+slice's own report was measured in the working tree, not in the commit.**
+The working tree had the new file; a fresh worktree of the commit did
+not.  A count measured where the work happens is not a measurement of
+the commit.
+
+### 13.7 The stale count, and the count that moved after it was written
+
+At `f5bc68bf` the report's §8 row read "458 tests".  The tree at that
+commit holds **460**:
+
+```
+REPO TOTAL at 0c63a9e6: 458
+REPO TOTAL at f5bc68bf: 460
+```
+
+Window 1 corrected it in `4a6d0729` to "460 tests, 459 pass, 1 fail",
+and `5c30216f` propagated the figure into my §10/§11 tables.  Both match
+the tree.
+
+One structural note: the report's row for the repository suite itself —
+`| `tests/` (repository documentation, 460 tests) |` — is **not checked by
+any guard**.  `suite_count_drift` treats a directory row as a component
+suite and skips it ("measured, not derived"), so the repository's own
+total is a hand-typed number that no test recomputes.  It was correct
+here only because Window 1 re-measured it by hand after adding tests.
+A guard that recomputed the repository total from the discovered suite
+would catch the drift that cost two rounds of correction here.  Reported
+as a gap, not built — it is a new guard, and new guards are Window 1's
+job.
+
+### 13.8 This window's own stale number: the doc-build markdown count
+
+Every earlier revision of this report stated the doc-build result as
+"220 markdown files", and later as "222".  Both are wrong.  The figure
+was measured in the **shared working tree**, which contains four
+`.pytest_cache/README.md` files (pytest's own, not in the repository) and
+three untracked `docs/` files.  `tests/docbuild.py` excludes
+`.poteto-scratch`, `node_modules` and `.git` from the link check — but
+**not** `.pytest_cache`.
+
+Measured in a clean worktree at `5c30216f`:
+
+```
+$ python3 tests/docbuild.py verify
+api pages: 8 components, modules 1167
+markdown files checked: 215
+documentation build OK (fresh + links resolve)
+```
+
+and independently from git's index — 732 tracked `.md` files, of which
+**215** survive the exclusions, at every commit from `8eb1a8a8` to
+`5c30216f`.
+
+The **component and module counts (8 and 1167) were always right**; only
+the markdown count was contaminated, and it is corrected throughout this
+report to **215**.  The rows that recorded the contaminated figure are
+marked as such rather than silently rewritten, because the difference
+between "220" and "215" is itself the finding: a number measured in the
+tree where the work happens is not a measurement of the commit.
+
+### 13.9 Suite state at the landed HEAD
+
+Measured in a detached worktree at `5c30216f`:
+
+| Suite | Result |
+|---|---|
+| Repository `tests/` | **460 tests, 459 pass, 1 fail** — the pre-existing `test_code_task_pack` fixture failure |
+| `tests/test_agent_text_measurements.py` | **81 tests** |
+| `tests/test_duplicate_definitions.py` | **15 tests** |
+| `tests/test_agent_text_ablation_reachability.py` | 35 tests |
+| `tests/test_agent_text_inventory.py` | 22 tests |
+| `tests/test_agent_text_rules.py` | 12 tests |
+| `tests/test_agent_text_vocabulary.py` | 10 tests |
+| agent-text guards (22 + 35 + 12 + 10 + 81) | **160 tests, all OK** |
+| `python3 tests/agent_text_vocabulary.py` | **OK** — 19 subsystems, 9 boundaries, 16 attack classes |
+| `python3 tests/agent_text_rules.py` | **OK** |
+| `python3 tests/agent_text_measurements.py` | **OK** |
+| Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` — **identical to the recorded baseline** |
+| Doc build | **OK** — 8 components, 1167 modules, **215** markdown files |
+
+Every per-suite count in the report's §8 results table was re-measured
+and matches: 81, 15, 35, 22, 12, 10.
+
+### 13.10 What this pass found, in summary
+
+| # | Finding | Where | Status |
+|---|---|---|---|
+| 1 | `0c63a9e6` is RED in a fresh worktree (2 failures, not 1) — the sweep's hand-written file list drifted from the report | `tests/test_agent_text_measurements.py` | **FIXED by Window 1** in `f5bc68bf`; verified here |
+| 2 | The report's repository total was "458 tests" when the tree held 460 | `docs/design/agent-text-audit.md` §8 | **FIXED by Window 1** in `4a6d0729`; verified here |
+| 3 | This report's doc-build markdown count was 220/222 when the clean tree gives 215 | this file | **FIXED here** — §13.8 |
+| 4 | The repository's own test total is stated in the report and checked by **no** guard — a directory row is skipped as "measured, not derived" | `tests/agent_text_measurements.py` | **REPORTED, not fixed** — a new guard is Window 1's job |
+| 5 | The coverage-revert control *errors* rather than *fails* outside a git repository, because `git ls-files` exits 128 | `tests/test_duplicate_definitions.py` | **REPORTED, not fixed** — the assertion is sound; only its diagnostic is weaker |
+| 6 | The slice's own report was measured in the working tree, not in the commit — the same failure mode this window corrected in its own §13.8 | `docs/design/agent-text-verification.md` §12 | closed by `f5bc68bf` |
+
+Nothing else is open.  The two gaps this window reported in §11.9 —
+the missing `research/` and `benchmarks/` coverage, and the guard's
+inability to see itself — are both **closed and independently
+verified**.
