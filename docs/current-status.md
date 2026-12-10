@@ -123,3 +123,15 @@ python3 tests/docbuild.py verify
 - CLI：`northstar security redteam --range vulnerable|patched [--attack ID] [--book] [--json]`，退出码 0 / 5 / 64。
 - 边界：攻击的是**夹具**，从不是产品。靶场不是可被真实攻击的应用，任何探针都不携带可用于夹具之外产品的有效利用，任何路径都不读靶场自身目录之外。
 - 验证：`tests/test_attack_engine.py` 20 项（范围守卫、双向、判据形态、清单 join），`tests/test_dast_join.py` 15 项（类别覆盖、hit 入账、miss 不入账），`tests/test_cli.py` 新增 9 项端到端；runtime 全量 **29,025 passed / 27 skipped / 0 failed**；离线 bench 由 173/173 升至 **174/174**（新增 `metrics.redteam_range`，bench 里第一个真正发请求的 case），`BENCH_VERSION` 仍为 v40。
+
+## 2026-12-10 生态雷达：98 条公开清单、隔离证明与可复现门禁
+
+- 实测缺口：上一轮 2026-11-25 扩展扫描只有散文与表格，无法机器校验“哪条来源、何时核验、什么裁决”；验证回执已记录宿主检查，但缺少“验证器与 Agent 是否真正隔离”的结构化字段，无法回应 BenchJack 的核心结论——评分器读取的字节必须由与 Agent 不同的 uid/进程/容器产生；系统 Python 未装 pytest 时，`make test` 会在 632 个 pytest 风格模块上报 loader error，容易被误读为仓库回归。
+- 新增 `scripts/ecosystem-radar.py`（`northstar.ecosystem-inventory.v1`）：`check` 严格校验 https、唯一 id/url、日期不晚于 as_of、非 unknown 成熟度必须有 evidence_url、community 必须 `public_entry_only=true`、清单必须含 protocol 与 community 类别；`render` 输出确定性 Markdown；`fetch` 才按需访问 GitHub API。新增 `scripts/tests/test_ecosystem_radar.py` 16 项。
+- 新增 `research/ecosystem-inventory-2026-12-10.json` 与自动渲染的 `docs/research/agent-ecosystem-radar-2026-12-10.zh-CN.md`：98 条、9 类（coding-harness 18、framework-runtime 15、protocol 9、security-governance 10、sandbox-isolation 10、memory-context 10、evaluation 10、community 9、enterprise-platform 7），裁决 absorb 10 / defer 31 / refuse 2 / monitor 55，成熟度 production 53 / preview 16 / research 18 / unknown 11。98 条 URL 做并发可达性抽查；`agntcy.io`、`openai.com/agentkit`、`uipath.com/product/...` 已替换为可达官方入口，ServiceNow 控制塔页面多次不可达，成熟度诚实标为 `unknown`。
+- 修改 `components/northstar-agent-runtime/verification.py`：`VerificationReceipt` 新增 `backend`、`isolation`、`sandbox_detail`，从沙箱结果复制，缺失时记为 `unknown`，不把“没记录”读成“已隔离”；`tests/test_verification.py` 新增断言（5 项通过）。修改 `scripts/check-code-run-evidence.py`：证据硬门增加 `isolation ∈ {os, process, unknown}`、backend 长度、sandbox_detail 字符串校验，对旧证据保持向后兼容；`tests.test_code_evidence_gates` 38 项通过（1 skip）。
+- 修改 `tests/test_code_task_baseline.py`：无凭据用例显式清空 `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`，不再继承沙箱预置密钥；该用例此前在注入密钥的环境里把“无凭据”跑成真实模型评估，属于测试非密闭而非产品缺陷。修复后 `tests.test_code_task_baseline` 16 项通过。
+- 新增 `make radar-check`：跑雷达单测、`check`、`render`，并要求渲染结果与提交文件 byte-fresh；`.github/workflows/test.yml` 的 documentation 任务加入同一步骤，清单重复 URL、失效声明、非公开社区入口或未重渲染都会让 CI 变红。
+- 研究结论（详见 `docs/research/agent-ecosystem-synthesis-2026-12-10.zh-CN.md`）：没有单一框架/协议/商业平台适合做内核；应吸收持久执行语义（lease+fencing、step journal+幂等键、服务端 pending approval、显式终态、OTel span），把框架降为 Labs 可选适配；三个 P0 是隔离证明、MCP 供应链钉扎、出口序列规则；评测应把评分器移出 Agent 容器、用宿主隐藏测试做 pass/fail、报 Wilson 区间与每题成本；记忆/技能坚持“宿主写入、只追加、可失效、可回滚”。
+- 验证：雷达 16 项、验证回执 5 项、证据门 38 项（1 skip）、基线 16 项、仓库 520 项（5 skip）全部通过；runtime 全量 19,765 项通过（25 skip）；完整 `make test` 复跑 **EXIT=0**（8 个组件 + TypeScript 面 + 仓库文档）；`python3 tests/docbuild.py verify` 通过（8 个组件、1,910 个模块、177 个 Markdown 文件）。
+- 边界：8 路调研只使用公开网页/官方文档/仓库/规范/论文，未访问任何私密 Slack、Discord、微信群或登录后群聊；未对 18 个 harness、15 个框架、10 个沙箱逐一 hands-on 复现；所有成功率/成本数字均为厂商或第三方自述，不进入 Northstar 发布声明。

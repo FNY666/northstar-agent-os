@@ -42,7 +42,11 @@ class BaselineReceiptTests(unittest.TestCase):
             (ROOT / "benchmarks" / "code-tasks" / "v1" / "controls-baseline.json").read_text(),
         )
 
+    @patch.dict(os.environ, {"OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": ""})
     def test_a_run_without_credentials_is_not_a_measurement(self):
+        # The sandbox that runs the suite may inject provider keys.  This test
+        # is about the *absence* of credentials, so it must clear them rather
+        # than inherit whatever the host happens to export.
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "receipt.json"
             receipt = MODULE.run_baseline(

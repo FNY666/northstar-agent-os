@@ -247,6 +247,15 @@ jobs:
         # and every internal markdown link must resolve. Pure standard library,
         # so this runs offline with no dependency install.
         run: python3 tests/docbuild.py verify
+      - name: Ecosystem radar check
+        # The inventory is a research artifact, but its shape is executable:
+        # duplicate/dead URLs, unverified "production" claims and non-public
+        # community entries fail the build. Rendering must be byte-fresh.
+        run: |
+          python3 -m unittest discover -s scripts/tests -p 'test_ecosystem_radar.py' -v
+          python3 scripts/ecosystem-radar.py check
+          python3 scripts/ecosystem-radar.py render
+          git diff --exit-code -- docs/research/agent-ecosystem-radar-2026-12-10.zh-CN.md
       - name: Delivery seal tool
         # The seal producer must compile, and the committed Slice 6 seal must
         # still verify against this checkout's Git history. A shallow checkout

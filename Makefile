@@ -1,4 +1,4 @@
-.PHONY: help demo test ts-test install bench install-smoke security-test security-lab code-security-lab
+.PHONY: help demo test ts-test install bench install-smoke security-test security-lab code-security-lab radar-check
 
 help:
 	@echo "northstar-agent-os targets:"
@@ -13,6 +13,7 @@ help:
 	@echo "  make security-test  host evidence and native adapter contract regression"
 	@echo "  make security-lab   fixed local paired evidence attack-defense lab"
 	@echo "  make code-security-lab  local coding attacks + paired benign controls (fixture-only)"
+	@echo "  make radar-check  validate + re-render the ecosystem radar inventory"
 	@echo ""
 	@echo "product entry (checkout, no pip):"
 	@echo "  bin/northstar --version"
@@ -37,6 +38,12 @@ demo:
 
 code-security-lab:
 	python3 scripts/run-code-security-lab.py run
+
+radar-check:
+	python3 -m unittest discover -s scripts/tests -p 'test_ecosystem_radar.py'
+	python3 scripts/ecosystem-radar.py check
+	python3 scripts/ecosystem-radar.py render
+	git diff --exit-code -- docs/research/agent-ecosystem-radar-2026-12-10.zh-CN.md
 
 test:
 	@set -e; \

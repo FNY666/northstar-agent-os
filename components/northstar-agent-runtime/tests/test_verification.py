@@ -25,7 +25,16 @@ class VerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             context = ToolContext(sandbox=ToolSandbox(directory))
             results = [
-                ToolResult(content="first failed", data={"exit_code": 2, "duration_ms": 3}),
+                ToolResult(
+                    content="first failed",
+                    data={
+                        "exit_code": 2,
+                        "duration_ms": 3,
+                        "backend": "bwrap",
+                        "isolation": "os",
+                        "detail": "bwrap namespaces active",
+                    },
+                ),
                 ToolResult(content="must not run", data={"exit_code": 0}),
             ]
             with patch("verification.shell_handler", side_effect=results) as handler:
@@ -33,7 +42,23 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(len(receipts), 1)
         self.assertFalse(receipts[0].ok)
         self.assertEqual(receipts[0].exit_code, 2)
+        self.assertEqual(receipts[0].backend, "bwrap")
+        self.assertEqual(receipts[0].isolation, "os")
+        self.assertEqual(receipts[0].sandbox_detail, "bwrap namespaces active")
+        self.assertEqual(receipts[0].as_dict()["isolation"], "os")
         handler.assert_called_once()
+
+    def test_missing_isolation_report_stays_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            context = ToolContext(sandbox=ToolSandbox(directory))
+            with patch(
+                "verification.shell_handler",
+                return_value=ToolResult(content="ok", data={"exit_code": 0}),
+            ):
+                receipts = run_commands(("true",), context=context)
+        self.assertEqual(receipts[0].backend, "unknown")
+        self.assertEqual(receipts[0].isolation, "unknown")
+        self.assertEqual(receipts[0].sandbox_detail, "")
 
     def test_runtime_demotes_success_when_host_check_fails(self):
         with tempfile.TemporaryDirectory() as directory:

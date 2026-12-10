@@ -793,6 +793,21 @@ class Checker:
                     errors.append(f"verification result {index} output receipt is invalid")
                 if result.get("error") is not None and not _string(result.get("error"), max_chars=MAX_TEXT_CHARS):
                     errors.append(f"verification result {index} error is invalid")
+                # Isolation attestation is optional for older evidence, but a
+                # present value must be one the executor can actually report.
+                # "unknown" is honest (the executor did not say); inventing
+                # "os" for a process-backend check is not.
+                isolation = result.get("isolation")
+                if isolation is not None and isolation not in ("os", "process", "unknown"):
+                    errors.append(f"verification result {index} isolation is invalid")
+                backend = result.get("backend")
+                if backend is not None and not _string(backend, max_chars=64):
+                    errors.append(f"verification result {index} backend is invalid")
+                sandbox_detail = result.get("sandbox_detail")
+                if sandbox_detail is not None and not _string(
+                    sandbox_detail, max_chars=MAX_TEXT_CHARS
+                ):
+                    errors.append(f"verification result {index} sandbox_detail is invalid")
                 expected_ok = result.get("exit_code") == 0 and result.get("timed_out") is False
                 if _is_bool(result.get("ok")) and result["ok"] != expected_ok:
                     errors.append(f"verification result {index} ok conflicts with its exit code or timeout")

@@ -66,6 +66,12 @@ class VerificationReceipt:
     output_sha256: str
     output_excerpt: str
     error: str = ""
+    #: The executor's own report, copied from the sandbox result rather than
+    #: inferred from the command. ``unknown`` means the executor did not
+    #: report it; a receipt must not silently claim OS isolation.
+    backend: str = "unknown"
+    isolation: str = "unknown"
+    sandbox_detail: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +85,9 @@ class VerificationReceipt:
             "output_sha256": self.output_sha256,
             "output_excerpt": self.output_excerpt,
             "error": self.error or None,
+            "backend": self.backend,
+            "isolation": self.isolation,
+            "sandbox_detail": self.sandbox_detail,
         }
 
 
@@ -120,6 +129,9 @@ def run_commands(
             exit_code = None
         timed_out = bool(data.get("timed_out", False))
         ok = not result.is_error and not timed_out and exit_code == 0
+        backend = data.get("backend")
+        isolation = data.get("isolation")
+        sandbox_detail = data.get("detail")
         receipt = VerificationReceipt(
             index=index,
             command=command,
@@ -131,6 +143,9 @@ def run_commands(
             output_sha256=hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest(),
             output_excerpt=raw[:MAX_RECORDED_OUTPUT_CHARS],
             error=raw if result.is_error and not raw.startswith("---") else "",
+            backend=backend if isinstance(backend, str) and backend else "unknown",
+            isolation=isolation if isinstance(isolation, str) and isolation else "unknown",
+            sandbox_detail=sandbox_detail if isinstance(sandbox_detail, str) else "",
         )
         receipts.append(receipt)
         if not ok:
