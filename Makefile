@@ -1,4 +1,4 @@
-.PHONY: help demo test kernel kernel-check ts-test install bench install-smoke
+.PHONY: help demo test kernel kernel-check allocator-test ts-test install bench install-smoke
 
 help:
 	@echo "northstar-agent-os targets:"
@@ -6,6 +6,7 @@ help:
 	@echo "  make test    run every component's test suite + repository doc tests"
 	@echo "  make kernel  build the freestanding Multiboot2 kernel ELF and binary"
 	@echo "  make kernel-check  build and statically validate the kernel artifact"
+	@echo "  make allocator-test  run deterministic physical frame allocator tests"
 	@echo "  make ts-test run the runtime's TypeScript face suite (needs node >= 22.6;"
 	@echo "               without it the suite is skipped, not failed - the python drift"
 	@echo "               gate in tests/test_typescript_sdk.py covers the same contract)"
@@ -43,9 +44,13 @@ kernel:
 kernel-check:
 	$(MAKE) --no-print-directory -C kernel kernel-check
 
+allocator-test:
+	$(MAKE) --no-print-directory -C kernel allocator-test
+
 test:
 	@set -e; \
 	$(MAKE) --no-print-directory kernel-check; \
+	$(MAKE) --no-print-directory allocator-test; \
 	for c in northstar-codex-sidecar northstar-egress-sidecar northstar-run-contract northstar-run-evidence \
 	         northstar-host \
 	         northstar-durable-run northstar-agent-interop northstar-agent-runtime; do \
