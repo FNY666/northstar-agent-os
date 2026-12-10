@@ -534,3 +534,46 @@ TypeScript face 60/60; bench `budget 3/3, denial 24/26, injection 11/11,
 metrics 118/121, redteam 7/8`, identical to the base commit; docbuild
 **OK** (8 components, 1167 modules, 220 markdown files).  The agent-text
 checks — vocabulary, rules, measurements — all **OK**.
+
+---
+
+## 8. Re-confirmation, 2026-12-10 08:53
+
+The verification was asked to check for anything new since
+`87b490d9`.  **Nothing has landed**: `git log 87b490d9..HEAD` is empty,
+the working tree carries no modified tracked file, the only untracked
+paths are `.poteto-scratch/` and `docs/agent-os-process-model.md` (a
+design proposal that is not part of this slice), and no branch ref has
+moved since 07:41.
+
+So the previous verification stands, and it was **re-measured rather
+than asserted**:
+
+| Suite | Re-measured | Same as §1? |
+|---|---|---|
+| Repository `tests/` | **401 tests, 400 pass, 1 fail** | yes — the same `test_code_task_pack` failure |
+| Runtime component | **21531 tests, 14F + 12E**, failure set **byte-identical** to base `1be3b896` | yes |
+| Seven other components | 53 + 57 + 54 + 94 + 37 + 231 + 67, all **OK** | yes |
+| TypeScript face | 60/60 | yes |
+| Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8` | yes |
+| Doc build | **OK** — 8 components, 1167 modules, 220 markdown files | yes |
+| agent-text guards | 22 + 35 + 12 + 10 + 27 = **106 tests, all OK** | yes |
+| agent-text CI checks | vocabulary / rules / measurements, all **OK** | yes |
+
+The recorded-run claims were re-derived from
+`runs/ablation.raw.json` and are unchanged: 18 runs, all scoring 100.0;
+the scorecard's nine keys with `never_opened` naming
+`northstar-verify` and `CLAUDE.md` and `unreachable` empty;
+`security-audit` opened 3/18 and `northstar-batch` 3/18, all on
+`py-sec-001-archive-path`; 4 runs opening a skill; `.gitignore` opened in
+2 of the 6 `C-minimal` runs; the reachability key present in all 18
+runs and non-empty in 12.
+
+The harness's own `--rescore` path was run again over all eighteen
+recorded runs: **0 of 18 changed score**, and the regenerated scorecard
+is **byte-identical** to the committed one.  The scorecard is still
+reproducible from the patches alone.
+
+**No discrepancies were found in this pass, and none were fixed** —
+because none were there.  A verification that reports a discrepancy on
+a tree it has already verified would be manufacturing work.
