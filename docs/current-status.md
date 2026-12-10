@@ -10,7 +10,7 @@
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
 - 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
-- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复和可选 cgroup v2 限额/记账；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
 
 ## 当前验证结果
 
@@ -148,3 +148,13 @@ python3 tests/docbuild.py verify
 - 实测：沙箱 `/sys/fs/cgroup` 为只读。普通进程 `p-000001` 正常 `exited/0`；请求 64 MiB 的 `p-000002` 在启动前失败，错误为 `cgroup unavailable: cannot create parent cgroup ... Permission denied`、`exit_code=null`，`up` 返回 1，证明 fail-closed 不是静默降级。
 - 验证：内核 24 项通过；`python3 tests/docbuild.py verify` 通过（8 个组件、1,910 个模块、179 个 Markdown 文件）；完整 `make test` 复跑 EXIT=0：sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（11 skip）、interop 260、kernel 24、runtime 19,765（25 skip）、TypeScript 62、仓库文档 520（5 skip）；`make install-smoke` 通过（七个本地 wheel + 内核入口）。
 - 边界：这不是容器运行时，也不是 namespace/seccomp/Landlock 的替代品；下一步是把 namespace/seccomp/Landlock 作为可选启动后端，在可写 cgroup v2 挂载点上做真实限额实测，并接入 `northstar run` 的进程管理层。
+
+## 2026-12-11 进程内核 v0.2：常驻 watch、原子心跳与优雅停机
+
+- 用户指令“继续开发”落地为内核 v0.2 的常驻模式。`KernelService.watch()` 在整个生命周期持有 `kernel.lock`：先 `recover()` 把上一代遗留 `running` 标记为 `lost`，再循环 `scheduler.run_once()` 准入/回收，支持 `stop_event`、`idle_timeout`、`max_seconds` 和 `status_interval`；退出时终止仍存活的子进程（进程组 TERM→KILL），写最终 `stopped` 心跳并释放锁。
+- 新增 `northstar_kernel/status.py`：schema 为 `northstar.kernel.status.v1`，记录 pid、`starting/running/stopped`、起止时间戳、停止原因、当前进程计数、轮询/心跳间隔、并发上限和 cgroup 根。状态文件 `.northstar/kernel/kernel.status.json` 通过同目录临时文件 + `fsync` + `os.replace` 原子替换，权限 0600；它是咨询性存活提示，`kernel.lock` 才是所有权权威，`status` 直接读文件、不创建数据库。
+- CLI：`up --watch`、`--idle-timeout`、`--status-interval`，以及 `status [--json] [--stale-after]`。SIGTERM 优雅退出 0，SIGINT 退出 130，锁忙 75，`max_seconds` 超时 124，参数错误 64；`status` 默认把超过 5 秒未更新的 `running` 心跳判为 stale 并返回 1。`submit`/`ps`/`status` 在 watch 运行时仍可并发使用。
+- 测试从 31 项增至 34 项：状态文件原子写/权限/损坏校验，watch 期间提交、单例互斥、无状态文件、live 子进程优雅回收、idle timeout、`max_seconds`，以及新增的 stale 心跳、`--idle-timeout` 缺少 `--watch` 的参数拒绝、SIGINT 退出码与干净停机。手动 `/tmp/ns-watch-demo` 验证：watch 运行时 `status` 为 `running`，提交的 `p-000001` 正常 `exited/0`，SIGTERM 后状态为 `stopped`、`reason=signal`。
+- 文档：组件 README、根 README、中文 README 与内核架构文档同步 watch/status；架构文档新增“常驻 watch 与心跳状态”章节，路线表加入 v0.2。
+- 验证：内核 34 项通过；`python3 tests/docbuild.py verify` 通过（8 个组件、1,910 个模块、179 个 Markdown 文件）；完整 `make test` EXIT=0：sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（11 skip）、interop 260、kernel 34、runtime 19,765（25 skip）、TypeScript 62、仓库文档 520（5 skip）；`make install-smoke` 通过（七个本地 wheel + 内核入口）。
+- 边界：状态文件不是租约，SIGKILL 后的旧 `running` 心跳只能由读者按时间判定 stale；常驻模式仍是本机 POSIX 进程管理，不提供 namespace/seccomp/Landlock 隔离，也未接入 `northstar run`。下一步是把隔离后端作为可选启动策略，在可写 cgroup v2 挂载点做真实限额实测，并用 run lease/幂等键把内核接入 runtime。

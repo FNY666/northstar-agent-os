@@ -16,6 +16,7 @@ import fcntl
 import json
 import os
 import signal
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,6 +25,7 @@ from typing import Iterator
 from .kernel_contract import KernelContractError, ProcessRecord, ProcessSpec
 from .process_table import ProcessTable
 from .scheduler import Scheduler
+from .status import KernelStatus, read_status, write_status
 from .supervisor import Supervisor
 
 KERNEL_DIR = ".northstar/kernel"
@@ -47,6 +49,7 @@ class KernelService:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.state_dir / "kernel.db"
         self.lock_path = self.state_dir / "kernel.lock"
+        self.status_path = self.state_dir / "kernel.status.json"
         self.table = ProcessTable(self.db_path)
         self.supervisor = Supervisor(self.table, self.state_dir, cgroup_root=cgroup_root)
         self.scheduler = Scheduler(self.table, self.supervisor, max_running=max_running)
@@ -115,6 +118,84 @@ class KernelService:
             self.recover()
             self.scheduler.run_until_idle(poll_interval=poll_interval, max_seconds=max_seconds)
 
+    def watch(
+        self,
+        *,
+        poll_interval: float = 0.05,
+        max_seconds: float | None = None,
+        idle_timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+        status_interval: float = 0.5,
+    ) -> str:
+        """Stay resident until stopped, idle or out of time.
+
+        The kernel lock is held for the whole watch, so a second ``up`` is
+        refused.  ``submit`` and ``ps`` remain lock-free.  On every exit path
+        the live children are shut down and a final ``stopped`` heartbeat is
+        written; the status file is advisory, the lock remains authoritative.
+        """
+        if poll_interval <= 0:
+            raise ValueError("poll_interval must be positive")
+        if max_seconds is not None and max_seconds <= 0:
+            raise ValueError("max_seconds must be positive")
+        if idle_timeout is not None and idle_timeout < 0:
+            raise ValueError("idle_timeout must be non-negative")
+        if status_interval <= 0:
+            raise ValueError("status_interval must be positive")
+
+        stop = stop_event if stop_event is not None else threading.Event()
+        started_at = time.time()
+        started_mono = time.monotonic()
+        last_work = started_mono
+        last_status = 0.0
+        reason = "stopped"
+
+        with self.kernel_lock():
+            self.recover()
+            self._write_status(
+                "running",
+                started_at=started_at,
+                reason="",
+                poll_interval=poll_interval,
+                status_interval=status_interval,
+            )
+            try:
+                while not stop.is_set():
+                    now = time.monotonic()
+                    if max_seconds is not None and now - started_mono >= max_seconds:
+                        reason = "max_seconds"
+                        raise TimeoutError("kernel watch reached max_seconds")
+                    work = self.scheduler.run_once()
+                    if work:
+                        last_work = now
+                    elif idle_timeout is not None and now - last_work >= idle_timeout:
+                        reason = "idle"
+                        break
+                    if now - last_status >= status_interval:
+                        self._write_status(
+                            "running",
+                            started_at=started_at,
+                            reason="",
+                            poll_interval=poll_interval,
+                            status_interval=status_interval,
+                        )
+                        last_status = now
+                    stop.wait(poll_interval)
+            finally:
+                if reason == "stopped" and stop.is_set():
+                    reason = "signal"
+                try:
+                    self.shutdown()
+                finally:
+                    self._write_status(
+                        "stopped",
+                        started_at=started_at,
+                        reason=reason,
+                        poll_interval=poll_interval,
+                        status_interval=status_interval,
+                    )
+        return reason
+
     def run_once(self) -> bool:
         """One tick without taking the lock.  Caller must own the lock."""
         if not self.lock_held:
@@ -123,6 +204,9 @@ class KernelService:
 
     def ps(self, *, limit: int = 200) -> list[ProcessRecord]:
         return self.table.list(limit=limit)
+
+    def status(self) -> KernelStatus | None:
+        return read_status(self.status_path)
 
     def show(self, pid: int) -> ProcessRecord:
         return self.table.require(pid)
@@ -153,6 +237,43 @@ class KernelService:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+    # -- internals ---------------------------------------------------------
+    def _write_status(
+        self,
+        state: str,
+        *,
+        started_at: float,
+        reason: str,
+        poll_interval: float,
+        status_interval: float,
+    ) -> None:
+        try:
+            counts = self.table.counts()
+        except Exception:
+            # A heartbeat is not a transaction: a transient database problem
+            # must not turn into a second failure that hides the scheduler's
+            # real state.
+            counts = {}
+        status = KernelStatus(
+            pid=os.getpid(),
+            state=state,
+            started_at=started_at,
+            updated_at=time.time(),
+            reason=reason,
+            max_running=self.scheduler.max_running,
+            cgroup_root=str(self.supervisor.cgroup_root),
+            poll_interval=poll_interval,
+            status_interval=status_interval,
+            counts=counts,
+        )
+        try:
+            write_status(self.status_path, status)
+        except OSError:
+            # Status is advisory.  The lock and the process table are the
+            # authoritative state; a read-only state directory already failed
+            # before the kernel got here.
+            pass
 
 
 def signal_by_name(name: str) -> int:

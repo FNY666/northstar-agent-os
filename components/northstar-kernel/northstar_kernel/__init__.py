@@ -5,6 +5,7 @@ from .kernel_contract import SCHEMA, ProcessRecord, ProcessSpec, ResourceLimits
 from .process_table import ProcessTable
 from .scheduler import Scheduler
 from .service import KernelBusyError, KernelService
+from .status import KernelStatus, KernelStatusError
 from .supervisor import Supervisor
 
 __all__ = [
@@ -20,6 +21,8 @@ __all__ = [
     "Supervisor",
     "KernelBusyError",
     "KernelService",
+    "KernelStatus",
+    "KernelStatusError",
 ]
 
 __version__ = "0.1.0.dev0"

@@ -25,6 +25,12 @@ from northstar_kernel.kernel_contract import (  # noqa: E402
 )
 from northstar_kernel.process_table import KernelStateError, ProcessTable  # noqa: E402
 from northstar_kernel.service import KernelBusyError, KernelService  # noqa: E402
+from northstar_kernel.status import (  # noqa: E402
+    KernelStatus,
+    KernelStatusError,
+    read_status,
+    write_status,
+)
 
 
 def spec(script: str, *, cwd: str, timeout: float = 30.0, priority: int = 100) -> ProcessSpec:
@@ -286,6 +292,248 @@ class CgroupTests(unittest.TestCase):
                 self.assertEqual(done.memory_peak_bytes, 4096)
                 self.assertEqual(done.cpu_usage_usec, 777)
                 self.assertEqual(done.pids_peak, 2)
+
+
+class StatusFileTests(unittest.TestCase):
+    def test_status_round_trip_is_private_and_atomic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "kernel.status.json"
+            now = time.time()
+            status = KernelStatus(
+                pid=os.getpid(),
+                state="running",
+                started_at=now,
+                updated_at=now,
+                max_running=2,
+                cgroup_root="/sys/fs/cgroup",
+                poll_interval=0.02,
+                status_interval=0.05,
+                counts={"queued": 1, "running": 2},
+            )
+            write_status(path, status)
+            self.assertEqual(read_status(path), status)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual([item.name for item in Path(directory).iterdir()], [path.name])
+
+    def test_missing_status_is_none_and_corrupt_status_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "kernel.status.json"
+            self.assertIsNone(read_status(path))
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaises(KernelStatusError):
+                read_status(path)
+
+
+class KernelWatchTests(unittest.TestCase):
+    def _env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        return env
+
+    def _base(self, directory: str) -> list[str]:
+        return [sys.executable, "-m", "northstar_kernel", "--root", directory]
+
+    def _start_watch(self, directory: str, *extra: str) -> subprocess.Popen[str]:
+        process = subprocess.Popen(
+            self._base(directory) + ["up", "--watch", "--poll", "0.02", "--status-interval", "0.05", *extra],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env(),
+        )
+
+        def cleanup() -> None:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
+
+        self.addCleanup(cleanup)
+        return process
+
+    def _status(self, directory: str):
+        return read_status(Path(directory) / ".northstar" / "kernel" / "kernel.status.json")
+
+    def _wait(self, predicate, timeout: float = 10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(0.02)
+        self.fail("condition did not become true before the deadline")
+
+    def _submit(self, directory: str, script: str) -> dict:
+        result = subprocess.run(
+            self._base(directory)
+            + [
+                "submit",
+                "--argv",
+                json.dumps([sys.executable, "-c", script]),
+                "--cwd",
+                directory,
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            env=self._env(),
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def _ps(self, directory: str) -> list[dict]:
+        result = subprocess.run(
+            self._base(directory) + ["ps", "--json"],
+            capture_output=True,
+            text=True,
+            env=self._env(),
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def _status_cmd(self, directory: str, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            self._base(directory) + ["status", "--json", *extra],
+            capture_output=True,
+            text=True,
+            env=self._env(),
+            timeout=10,
+        )
+
+    def test_watch_accepts_submissions_and_stops_cleanly_on_term(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process = self._start_watch(directory, "--idle-timeout", "5")
+            self._wait(lambda: self._status(directory) is not None)
+            self.assertEqual(self._status(directory).state, "running")
+            live_status = self._status_cmd(directory)
+            self.assertEqual(live_status.returncode, 0, live_status.stderr)
+            self.assertEqual(json.loads(live_status.stdout)["state"], "running")
+            record = self._submit(directory, "print('watch-ok')")
+            pid = record["pid"]
+            self._wait(
+                lambda: any(row["pid"] == pid and row["state"] == "exited" for row in self._ps(directory))
+            )
+            process.send_signal(signal.SIGTERM)
+            _stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, stderr)
+            status = self._status(directory)
+            self.assertEqual(status.state, "stopped")
+            self.assertEqual(status.reason, "signal")
+            self.assertEqual(status.counts["running"], 0)
+            stopped_status = self._status_cmd(directory)
+            self.assertEqual(stopped_status.returncode, 0, stopped_status.stderr)
+            self.assertEqual(json.loads(stopped_status.stdout)["state"], "stopped")
+
+    def test_watch_is_singleton_and_status_without_a_file_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = self._status_cmd(directory)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("no status", missing.stderr)
+            process = self._start_watch(directory, "--idle-timeout", "5")
+            self._wait(lambda: self._status(directory) is not None)
+            second = subprocess.run(
+                self._base(directory) + ["up", "--watch", "--poll", "0.02"],
+                capture_output=True,
+                text=True,
+                env=self._env(),
+                timeout=10,
+            )
+            self.assertEqual(second.returncode, 75, second.stderr)
+            process.send_signal(signal.SIGTERM)
+            process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0)
+
+    def test_watch_shutdown_reaps_a_live_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process = self._start_watch(directory, "--idle-timeout", "10")
+            self._wait(lambda: self._status(directory) is not None)
+            record = self._submit(directory, "import time; time.sleep(30)")
+            pid = record["pid"]
+            self._wait(
+                lambda: any(row["pid"] == pid and row["state"] == "running" for row in self._ps(directory))
+            )
+            running = next(row for row in self._ps(directory) if row["pid"] == pid)
+            os_pid = running["os_pid"]
+            self.assertIsNotNone(os_pid)
+            process.send_signal(signal.SIGTERM)
+            _stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, stderr)
+            done = next(row for row in self._ps(directory) if row["pid"] == pid)
+            self.assertEqual(done["state"], "killed")
+            deadline = time.monotonic() + 3
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(os_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.02)
+            self.assertFalse(alive, "watch shutdown left the child alive")
+
+    def test_watch_idle_timeout_stops_without_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process = self._start_watch(directory, "--idle-timeout", "0.2")
+            _stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, stderr)
+            status = self._status(directory)
+            self.assertEqual(status.state, "stopped")
+            self.assertEqual(status.reason, "idle")
+
+    def test_watch_max_seconds_returns_timeout_and_records_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process = self._start_watch(directory, "--idle-timeout", "30", "--max-seconds", "0.2")
+            _stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 124, stderr)
+            status = self._status(directory)
+            self.assertEqual(status.state, "stopped")
+            self.assertEqual(status.reason, "max_seconds")
+
+    def test_status_cli_flags_a_stale_running_heartbeat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".northstar" / "kernel" / "kernel.status.json"
+            now = time.time()
+            write_status(
+                path,
+                KernelStatus(
+                    pid=os.getpid(),
+                    state="running",
+                    started_at=now - 60,
+                    updated_at=now - 60,
+                    status_interval=0.05,
+                ),
+            )
+            result = self._status_cmd(directory, "--stale-after", "0.05")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertTrue(payload["stale"])
+            self.assertGreater(payload["age_seconds"], 0.05)
+
+    def test_idle_timeout_without_watch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                self._base(directory) + ["up", "--idle-timeout", "1"],
+                capture_output=True,
+                text=True,
+                env=self._env(),
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertIn("requires --watch", result.stderr)
+
+    def test_watch_sigint_returns_130_and_stops_cleanly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process = self._start_watch(directory, "--idle-timeout", "5")
+            self._wait(
+                lambda: (status := self._status(directory)) is not None and status.state == "running"
+            )
+            process.send_signal(signal.SIGINT)
+            _stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 130, stderr)
+            status = self._status(directory)
+            self.assertEqual(status.state, "stopped")
+            self.assertEqual(status.reason, "signal")
 
 
 class KernelServiceTests(unittest.TestCase):

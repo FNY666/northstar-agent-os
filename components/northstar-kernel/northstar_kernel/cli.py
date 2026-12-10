@@ -2,15 +2,18 @@
 
 Commands operate on one kernel state directory (default: the current
 workspace).  ``submit`` and ``ps`` do not take the scheduler lock, so they work
-while ``up`` is draining the queue.  ``up`` and ``recover`` are the only
-commands that own the kernel.
+while ``up`` is draining the queue or watching it.  ``up`` and ``recover`` are
+the only commands that own the kernel.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
+import threading
+import time
 from pathlib import Path
 
 from .kernel_contract import (
@@ -20,7 +23,8 @@ from .kernel_contract import (
     kernel_pid,
     parse_kernel_pid,
 )
-from .service import KernelBusyError, KernelService, signal_by_name
+from .service import KERNEL_DIR, KernelBusyError, KernelService, signal_by_name
+from .status import KernelStatusError, read_status
 
 
 def _service(args: argparse.Namespace) -> KernelService:
@@ -88,6 +92,17 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
 
 def cmd_up(args: argparse.Namespace) -> int:
+    if args.poll <= 0:
+        print("kernel: --poll must be positive", file=sys.stderr)
+        return 64
+    if args.max_seconds is not None and args.max_seconds <= 0:
+        print("kernel: --max-seconds must be positive", file=sys.stderr)
+        return 64
+    if args.idle_timeout is not None and not args.watch:
+        print("kernel: --idle-timeout requires --watch", file=sys.stderr)
+        return 64
+    if args.watch:
+        return _cmd_watch(args)
     service = _service(args)
     try:
         start_ids = {record.pid for record in service.table.queued(limit=10_000)}
@@ -108,6 +123,83 @@ def cmd_up(args: argparse.Namespace) -> int:
     if failed:
         for record in failed:
             print(f"{record.public_pid}\t{record.state}\texit={record.exit_code}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    if args.idle_timeout is not None and args.idle_timeout < 0:
+        print("kernel: --idle-timeout must be non-negative", file=sys.stderr)
+        return 64
+    if args.status_interval <= 0:
+        print("kernel: --status-interval must be positive", file=sys.stderr)
+        return 64
+    service = _service(args)
+    stop = threading.Event()
+    received: list[int] = []
+
+    def handler(signum: int, _frame: object) -> None:
+        received.append(signum)
+        stop.set()
+
+    old_term = signal.signal(signal.SIGTERM, handler)
+    old_int = signal.signal(signal.SIGINT, handler)
+    try:
+        reason = service.watch(
+            poll_interval=args.poll,
+            max_seconds=args.max_seconds,
+            idle_timeout=args.idle_timeout,
+            stop_event=stop,
+            status_interval=args.status_interval,
+        )
+    except KernelBusyError as error:
+        print(f"kernel: {error}", file=sys.stderr)
+        return 75
+    except TimeoutError as error:
+        print(f"kernel: {error}", file=sys.stderr)
+        return 124
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGINT, old_int)
+        service.close()
+    if reason == "idle":
+        print("kernel: idle timeout reached; stopped watching", file=sys.stderr)
+    if signal.SIGINT in received:
+        return 130
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    if args.stale_after <= 0:
+        print("kernel: --stale-after must be positive", file=sys.stderr)
+        return 64
+    path = Path(args.root).expanduser().resolve() / KERNEL_DIR / "kernel.status.json"
+    try:
+        status = read_status(path)
+    except KernelStatusError as error:
+        print(f"kernel: {error}", file=sys.stderr)
+        return 1
+    if status is None:
+        print("kernel: no status file (kernel has not watched yet)", file=sys.stderr)
+        return 1
+    age = max(0.0, time.time() - status.updated_at)
+    stale = status.state == "running" and age > args.stale_after
+    if args.json:
+        payload = status.as_dict()
+        payload["age_seconds"] = round(age, 3)
+        payload["stale"] = stale
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    else:
+        counts = " ".join(f"{state}={count}" for state, count in sorted(status.counts.items()))
+        print(
+            f"{status.state}\tpid={status.pid}\tage={age:.1f}s\t"
+            f"reason={status.reason or '-'}\t{counts}"
+        )
+    if stale:
+        print(
+            "kernel: status is stale; the lock holder may have crashed",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
@@ -221,10 +313,28 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--json", action="store_true", help="print the full record as JSON")
     submit.set_defaults(func=cmd_submit)
 
-    up = sub.add_parser("up", help="own the kernel and drain the queue")
+    up = sub.add_parser("up", help="own the kernel; drain once or stay resident")
     up.add_argument("--poll", type=float, default=0.05, help="poll interval in seconds")
     up.add_argument("--max-seconds", type=float, default=None, help="refuse to run longer than this")
+    up.add_argument("--watch", action="store_true", help="stay resident after the queue drains")
+    up.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=None,
+        help="with --watch, stop after this many idle seconds (default: never)",
+    )
+    up.add_argument(
+        "--status-interval",
+        type=float,
+        default=0.5,
+        help="with --watch, heartbeat interval in seconds (default: 0.5)",
+    )
     up.set_defaults(func=cmd_up)
+
+    status = sub.add_parser("status", help="show the last resident-kernel heartbeat")
+    status.add_argument("--json", action="store_true")
+    status.add_argument("--stale-after", type=float, default=5.0, help="stale threshold in seconds")
+    status.set_defaults(func=cmd_status)
 
     ps = sub.add_parser("ps", help="list processes")
     ps.add_argument("--limit", type=int, default=200)

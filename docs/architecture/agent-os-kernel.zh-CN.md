@@ -1,6 +1,6 @@
-# Agent OS 内核：进程、调度与监督（v0）
+# Agent OS 内核：进程、调度与监督（v0.2）
 
-> 状态：2026-12-11 实现 v0.1。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 24 项。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
+> 状态：2026-12-11 实现 v0.2。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 34 项。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
 
 ## 1. 为什么 Agent OS 需要内核层
 
@@ -68,7 +68,29 @@ running -> lost（内核重启，无法重新接管）
 
 这条路径的设计重点不是“限额一定生效”，而是**请求了限额就不能假装它生效了**。cgroup 是宿主机能力，容器/VM/CI 可能没有可写的 v2 挂载点；这种情况下拒绝启动比无限运行更诚实。测试使用临时目录模拟 `cgroup.controllers`、`cgroup.subtree_control` 和各统计文件，不需要真实 cgroup 挂载。
 
-## 6. 与现有组件的关系
+## 6. 常驻 watch 与心跳状态
+
+v0.1 的 `up` 只排空当前队列就退出。常驻模式把内核变成一个有明确生命周期的进程：
+
+```text
+up --watch
+  -> 非阻塞 flock(kernel.lock)          # 拿不到锁：退出 75
+  -> recover()                          # 上一代 running 标记 lost
+  -> 写首个 status=running 心跳
+  -> 循环 run_once(poll_interval)       # 按调度器准入并回收
+  |    每 status_interval 原子替换心跳
+  |    SIGTERM：优雅停机，退出 0
+  |    SIGINT：优雅停机，退出 130
+  |    idle_timeout / max_seconds 到期：退出 0 / 124
+  -> 终止仍存活的子进程（进程组 TERM -> KILL）
+  -> 写 status=stopped，释放锁
+```
+
+所有权始终由 `kernel.lock` 决定，`kernel.status.json` 只是**咨询性心跳**：`submit`、`ps`、`status` 都不需要拿锁，可以在 watch 运行时并发使用；第二个 watch 会因锁忙返回 75。状态文件包含 pid、时间戳、当前计数、轮询/心跳间隔、停止原因和 cgroup 根，schema 为 `northstar.kernel.status.v1`，权限 0600，通过同目录临时文件加 `os.replace` 原子发布，读者不会看到半截 JSON。
+
+心跳会过期。进程被 `SIGKILL` 后无法写最终状态，`status` 默认把超过 5 秒未更新的 `running` 心跳报告为 stale 并返回 1；`--stale-after` 可以调整阈值。此时状态文件可能仍写着 `running`，这是 advisory 设计的正常代价，锁才是权威。测试覆盖了状态文件损坏、权限、缺失、watch 期间提交、单例互斥、优雅回收、idle timeout、`max_seconds`、SIGINT 退出码、stale 心跳与参数校验。
+
+## 7. 与现有组件的关系
 
 ```text
 northstar-agent-runtime
@@ -79,19 +101,20 @@ northstar-durable-run
   └─ LeaseManager / EventStore / ToolEffectLedger          # 持久执行词汇
 ```
 
-v0 是独立组件，不强行改 runtime 的主循环。这样做的好处是：内核可以被单独测试、单独打包、单独替换；坏处是还没有接进 `northstar run`。下一步的接口是 `northstar run --kernel` 或 `northstar kernel submit --argv '["northstar","run",...]'`，让内核管理 run 进程，而 runtime 继续管理 run 内部的工具与验证。
+v0.2 仍是独立组件，不强行改 runtime 的主循环。这样做的好处是：内核可以被单独测试、单独打包、单独替换；坏处是还没有接进 `northstar run`。下一步的接口是 `northstar run --kernel` 或 `northstar kernel submit --argv '["northstar","run",...]'`，让内核管理 run 进程，而 runtime 继续管理 run 内部的工具与验证。
 
-## 7. 路线
+## 8. 路线
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
 | v0（上一批） | 进程表、调度器、监督器、单例锁、CLI、16 项测试 | `make test` 通过；CLI 可提交/排空/查看/信号 |
-| v0.1（本轮） | cgroup v2 CPU/内存/PIDs 限额与记账；24 项测试 | 请求限额时 fail-closed；用量写入进程表 |
+| v0.1 | cgroup v2 CPU/内存/PIDs 限额与记账；24 项测试 | 请求限额时 fail-closed；用量写入进程表 |
+| v0.2（本轮） | 常驻 `up --watch`、原子心跳状态、优雅停机；34 项测试 | `status` 可观测；SIGTERM/SIGINT 有确定退出码；stale 心跳可识别 |
 | v1 | namespace/seccomp/Landlock 可选后端 | 隔离证明包含 cgroup 路径与用量，并区分执行器自报与内核观察 |
-| v2 | 常驻 `up --watch`；接入 durable-run 的 run lease / step journal | 崩溃后 `lost` 可解释；重复提交有幂等键 |
+| v2 | 接入 durable-run 的 run lease / step journal | 崩溃后 `lost` 可解释；重复提交有幂等键 |
 | v3 | 接入 `northstar run`，成为 agent run 的默认进程管理层 | 多 run 并发、信号、审计端到端 |
 
-## 8. 复现
+## 9. 复现
 
 ```sh
 cd components/northstar-kernel
@@ -101,6 +124,10 @@ python3 -m northstar_kernel --root /tmp/ns-kernel submit \
   --argv '["python3","-c","print(1)"]' --cwd /tmp/ns-kernel
 python3 -m northstar_kernel --root /tmp/ns-kernel up
 python3 -m northstar_kernel --root /tmp/ns-kernel ps
+
+# 常驻 watch：另一个终端可并发 submit/ps/status
+python3 -m northstar_kernel --root /tmp/ns-kernel up --watch --status-interval 0.5
+python3 -m northstar_kernel --root /tmp/ns-kernel status --json
 
 # 可选：在可写 cgroup v2 挂载点上请求资源限额
 python3 -m northstar_kernel --root /tmp/ns-kernel --cgroup-root /sys/fs/cgroup submit \
