@@ -627,6 +627,94 @@ class SectionLookupTests(unittest.TestCase):
         self.assertEqual(section, "")
 
 
+class SilentPassTests(unittest.TestCase):
+    """**No check may pass silently.**
+
+    This is the audit's recurring failure mode, caught three times in
+    its own instrument: a presence check standing in for a completeness
+    check, a regex that could not match the report's own wrapped prose,
+    and a section lookup that could not find the section.  Each had the
+    same shape -- the check's *failure mode was silence*.  A check that
+    reports "no problems" because it found nothing to look at is
+    indistinguishable from a check that passed.
+
+    So every check is pointed at a report whose section has been
+    renamed, and each one must COMPLAIN.  A check that goes quiet is a
+    defect, and this test is what makes it a defect rather than a
+    surprise.
+    """
+
+    #: The checks, and the section each one reads.
+    CHECKS = (
+        ("leak_audit_drift", "Which documents were never opened"),
+        ("scorecard_drift", "The scorecard"),
+        ("saturation_drift", "The result, and what it does"),
+        ("finer_metric_drift", "The result, and what it does"),
+        ("condition_drift", "The conditions"),
+        ("classification_total_drift", "The classification is per LINE"),
+        ("classification_drift", "The classification is per LINE"),
+        ("inventory_table_drift", "The inventory"),
+        ("gitignore_count_drift", "The result, and what it does and does not say"),
+        ("pruning_drift", "What was pruned"),
+        ("total_drift", "What was pruned"),
+    )
+
+    def _tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-silent-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        runs = directory / "research/agent-text-ablation-2026-12/runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        source = ROOT / "research/agent-text-ablation-2026-12/runs/ablation.raw.json"
+        shutil.copy2(source, runs / "ablation.raw.json")
+        for relative in (
+            "CLAUDE.md",
+            "skills/security-audit/SKILL.md",
+            ".claude/skills/northstar-batch/SKILL.md",
+            ".claude/skills/northstar-verify/SKILL.md",
+            "examples/demo/workspace/AGENTS.md",
+            "examples/demo/workspace/.northstar/skills/demo-orientation/SKILL.md",
+            "examples/demo/workspace/.northstar/agents/summariser.md",
+        ):
+            target = directory / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / relative, target)
+        harness = ROOT / "research/agent-text-ablation-2026-12"
+        if harness.is_dir():
+            shutil.copytree(
+                harness,
+                directory / "research/agent-text-ablation-2026-12",
+                dirs_exist_ok=True,
+            )
+        return directory
+
+    def test_no_check_is_silent_when_its_section_is_gone(self):
+        for name, heading in self.CHECKS:
+            with self.subTest(check=name):
+                tree = self._tree()
+                report = tree / measurements.REPORT
+                text = report.read_text(encoding="utf-8")
+                # A check may look in more than one place, so every
+                # heading it could read is renamed -- otherwise the
+                # check finds the other one and the probe proves
+                # nothing.
+                for candidate in measurements.SECTIONS_A_CHECK_READS:
+                    text = text.replace(candidate, "RENAMED " + candidate)
+                report.write_text(text, encoding="utf-8")
+                problems = getattr(measurements, name)(tree)
+                self.assertTrue(
+                    problems,
+                    "%s reported nothing when its section was renamed" % name,
+                )
+
+    def test_the_real_tree_is_quiet(self):
+        tree = self._tree()
+        for name, _heading in self.CHECKS:
+            with self.subTest(check=name):
+                self.assertEqual(getattr(measurements, name)(tree), [])
+
+
 class LeakAuditDriftTests(unittest.TestCase):
     """The leak-audit table's open counts must match the recorded runs.
 

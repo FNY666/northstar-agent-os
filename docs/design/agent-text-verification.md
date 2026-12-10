@@ -657,12 +657,47 @@ for the third time in its own instrument.
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` | **424 tests, 423 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
-| agent-text guards | 22 + 35 + 12 + 10 + 50 = **129 tests, all OK** |
-| `tests/agent_text_measurements.py` | OK — 50 tests (was 27) |
+| Repository `tests/` | **426 tests, 425 pass, 1 fail** — the same pre-existing `test_code_task_pack` fixture failure, which fails identically at the base commit `1be3b896` |
+| agent-text guards | 22 + 35 + 12 + 10 + 52 = **131 tests, all OK** |
+| `tests/agent_text_measurements.py` | OK — 52 tests (was 27) |
 
 The baseline before this slice was **408 pass, 1 fail**; the slice
-adds 15 passing tests and no new failures.
+adds 17 passing tests and no new failures.
 
 **No component code was touched.**  `git diff --name-only 1be3b896..HEAD
 -- components/` remains empty.
+
+### 9.5 The silent-pass sweep, and its control
+
+Every check in `tests/agent_text_measurements.py` was pointed at a
+report whose section headings had been renamed, so that the check
+could not find what it was checking.  **Ten of the eleven went
+quiet** — they reported no problems, which is exactly what a passing
+check reports.
+
+| Check | Before | After |
+|---|---|---|
+| `leak_audit_drift` | silent | complains |
+| `scorecard_drift` | silent | complains |
+| `saturation_drift` | silent | complains |
+| `finer_metric_drift` | silent | complains |
+| `condition_drift` | silent | complains |
+| `classification_total_drift` | silent | complains |
+| `classification_drift` | already loud | complains |
+| `inventory_table_drift` | silent | complains |
+| `gitignore_count_drift` | silent | complains |
+| `pruning_drift` | silent | complains |
+| `total_drift` | silent | complains |
+
+**The control.**  The pre-fix module was reconstructed from the fixed
+one — its silent returns restored — and pointed at the same renamed
+report: **10 of 11 went quiet**, reproducing the defect exactly.
+
+The fix is structural, not per-check: one helper (`_require_section`)
+turns every missing section into a complaint, every empty-table case
+into an error, and every claim the report is supposed to make into a
+*mandatory* one.  `SilentPassTests` makes it permanent.
+
+**Suites after the sweep.**  Repository `tests/`: **426 tests, 425
+pass, 1 fail** — the same pre-existing `test_code_task_pack` failure.
+Agent-text guards: **131 tests, all OK**.

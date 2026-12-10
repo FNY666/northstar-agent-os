@@ -80,6 +80,49 @@ _TABLE_ROW = re.compile(
 )
 
 
+#: Every section heading a check in this module reads.  Renaming all
+#: of them at once is how the silent-pass probe makes sure that a
+#: check which looks in more than one place cannot fall back onto the
+#: other one and prove nothing.
+SECTIONS_A_CHECK_READS = (
+    "What was pruned",
+    "The classification is per LINE",
+    "Which documents were never opened",
+    "The scorecard",
+    "The result, and what it does and does not say",
+    "The conditions",
+    "The inventory",
+    "Test results",
+)
+
+
+def _require_section(
+    root: Path, heading: str, problems: list[str]
+) -> str:
+    """The report's named section, or a recorded complaint.
+
+    **A check that cannot find what it is checking must fail.**
+
+    This is the audit's own recurring failure mode, caught three times
+    in its own instrument: a presence check standing in for a
+    completeness check, a regex that could not match the report's own
+    wrapped prose, and a section lookup that could not find the
+    section.  Each had the same shape -- the check's *failure mode was
+    silence*.  A check that returns "no problems" because it found
+    nothing to look at is indistinguishable from a check that passed.
+
+    So every section lookup in this module goes through here, and a
+    missing section is recorded as a problem rather than as a pass.
+    """
+    section = _section(_report_text(root), heading)
+    if not section:
+        problems.append(
+            "the report has no section %r, so the numbers it carries "
+            "cannot be checked against the tree" % heading
+        )
+    return section
+
+
 def pruning_table(root: Path = ROOT) -> dict[str, tuple[int, int]]:
     """The report's pruning table: path -> (before bytes, after bytes)."""
     section = _section(_report_text(root), "What was pruned")
@@ -101,7 +144,15 @@ def pruning_drift(root: Path = ROOT) -> list[str]:
     the basename would let one file's size answer for another's.
     """
     problems: list[str] = []
-    for path, (_before, after) in sorted(pruning_table(root).items()):
+    rows = pruning_table(root)
+    if not rows:
+        # An empty table is what a VANISHED section looks like.
+        problems.append(
+            "the report's pruning table has no rows, so the pruned sizes "
+            "cannot be checked against the tree"
+        )
+        return problems
+    for path, (_before, after) in sorted(rows.items()):
         target = root / path
         if not target.is_file():
             problems.append(f"pruning table names a file that is not in the tree: {path}")
@@ -129,6 +180,11 @@ def total_drift(root: Path = ROOT) -> list[str]:
     problems: list[str] = []
     rows = pruning_table(root)
     if not rows:
+        # An empty table is what a VANISHED section looks like.
+        problems.append(
+            "the report's pruning table has no rows, so its stated total "
+            "cannot be checked against the rows above it"
+        )
         return problems
     before = sum(value[0] for value in rows.values())
     after = sum(value[1] for value in rows.values())
@@ -178,9 +234,16 @@ def classification_drift(root: Path = ROOT) -> list[str]:
     except ImportError:  # pragma: no cover - the module ships beside this one
         return ["the inventory module is not importable"]
 
-    for path, (size, restates, checkable, irreducible) in sorted(
-        classification_table(root).items()
-    ):
+    rows = classification_table(root)
+    if not rows:
+        # An empty table is what a VANISHED section looks like.
+        problems.append(
+            "the report's classification table has no rows, so the class "
+            "columns cannot be recomputed from the classifier"
+        )
+        return problems
+
+    for path, (size, restates, checkable, irreducible) in sorted(rows.items()):
         target = root / path
         if not target.is_file():
             problems.append(f"classification table names a missing file: {path}")
@@ -273,9 +336,12 @@ def leak_audit_drift(root: Path = ROOT) -> list[str]:
     was opened, ``never (0/18)`` for one that was not.  Both are checked
     against the raw file's own ``opened_skills`` notes.
     """
-    section = _section(_report_text(root), "Which documents were never opened")
+    problems: list[str] = []
+    section = _require_section(
+        root, "Which documents were never opened", problems
+    )
     if not section:
-        return []
+        return problems
     opened = _opened_skills(root)
     if not opened:
         # The runs carry no reachability at all: there is nothing to
@@ -381,7 +447,16 @@ def scorecard_drift(root: Path = ROOT) -> list[str]:
     measured, problems = _measured_conditions(root)
     if not measured:
         return problems
-    for condition, (runs, median, mean) in sorted(scorecard_rows(root).items()):
+    rows = scorecard_rows(root)
+    if not rows:
+        # An empty table is what a VANISHED section looks like, and an
+        # empty table checked against nothing is a silent pass.
+        problems.append(
+            "the report's scorecard table has no rows, so its numbers "
+            "cannot be checked against the recorded runs"
+        )
+        return problems
+    for condition, (runs, median, mean) in sorted(rows.items()):
         scores = measured.get(condition)
         if not scores:
             problems.append(
@@ -417,27 +492,44 @@ def saturation_drift(root: Path = ROOT) -> list[str]:
     audit was commissioned to prune, so it is checked: the report's
     stated spread must be the spread the runs have.
     """
-    section = _section(_report_text(root), "The result, and what it does")
+    problems: list[str] = []
+    section = _require_section(
+        root, "The result, and what it does", problems
+    )
+    if not section:
+        return problems
     if "dynamic range" not in section:
-        return []
+        # The claim is gone.  A report that stops saying the score
+        # saturated must be saying why, and a check that stops
+        # checking when the claim is removed is a check whose failure
+        # mode is silence.
+        problems.append(
+            "the report states no dynamic-range claim, so the saturation "
+            "cannot be checked against the recorded runs"
+        )
+        return problems
     measured, _problems = _measured_conditions(root)
     if not measured:
-        return []
+        return problems
     scores = [score for values in measured.values() for score in values]
     if not scores:
-        return []
+        return problems
     spread = max(scores) - min(scores)
     stated = re.search(
         r"spread\s+across\s+all\s+(?:eighteen|\d+)\s+runs\s+is\s+\*\*zero\*\*",
         section,
     )
     if not stated:
-        return []
+        problems.append(
+            "the report states no dynamic-range claim, so the saturation "
+            "cannot be checked against the recorded runs"
+        )
+        return problems
     if spread != 0.0:
-        return [
+        problems.append(
             f"the report says the score's spread is zero; the runs give {spread}"
-        ]
-    return []
+        )
+    return problems
 
 
 def _median(values: Sequence[float]) -> float:
@@ -487,10 +579,12 @@ def finer_metric_drift(root: Path = ROOT) -> list[str]:
     with no spread, and the report must not be able to say the second
     about the first.
     """
-    section = _section(_report_text(root), "The result, and what it does")
-    if not section:
-        return []
     problems: list[str] = []
+    section = _require_section(
+        root, "The result, and what it does", problems
+    )
+    if not section:
+        return problems
     counts = _model_tests_written(root)
     if not counts:
         problems.append(
@@ -709,7 +803,15 @@ def condition_drift(root: Path = ROOT) -> list[str]:
     tokens must be what the harness actually produces.
     """
     problems: list[str] = []
-    for condition, (size, tokens) in sorted(condition_table(root).items()):
+    rows = condition_table(root)
+    if not rows:
+        # An empty table is what a VANISHED section looks like.
+        problems.append(
+            "the report's conditions table has no rows, so the arms' sizes "
+            "cannot be checked against the harness"
+        )
+        return problems
+    for condition, (size, tokens) in sorted(rows.items()):
         instructions = _condition_text(root, condition)
         if instructions is None:
             continue
@@ -749,9 +851,12 @@ def classification_total_drift(root: Path = ROOT) -> list[str]:
     number is a hand-typed one, and it is wrong until the tree says
     otherwise.
     """
-    section = _section(_report_text(root), "The classification is per LINE")
+    problems: list[str] = []
+    section = _require_section(
+        root, "The classification is per LINE", problems
+    )
     if not section:
-        return []
+        return problems
     rows = classification_table(root)
     if not rows:
         return []
@@ -846,10 +951,10 @@ def inventory_table_drift(root: Path = ROOT) -> list[str]:
     gives a slightly different number, and a total that does not equal
     the sum of the rows above it is invisible to a reader.
     """
-    section = _section(_report_text(root), "The inventory")
-    if not section:
-        return []
     problems: list[str] = []
+    section = _require_section(root, "The inventory", problems)
+    if not section:
+        return problems
 
     row = re.compile(
         r"^\|\s*`(?P<path>[^`]+)`\s*\|\s*[^|]*\|\s*(?P<load>always|on-read)\s*\|"
@@ -1003,25 +1108,40 @@ def gitignore_count_drift(root: Path = ROOT) -> list[str]:
     The sentence is a bold lead-in paragraph, not a heading, so the
     whole of §4 is searched rather than one named section.
     """
-    section = _section(_report_text(root), "The result, and what it does and does not say")
+    problems: list[str] = []
+    section = _require_section(
+        root, "The result, and what it does and does not say", problems
+    )
     if not section:
-        section = _section(_report_text(root), "The scorecard")
+        section = _require_section(root, "The scorecard", problems)
     if not section:
-        return []
+        return problems
     match = re.search(
         r"opened `\.gitignore` in \*\*(?P<word>one|two|three|\d+)\*\* of its "
         r"(?P<runs>one|two|three|four|five|six|seven|eight|nine|ten|\d+) runs",
         section,
     )
     if match is None:
-        return []
+        # The claim is gone.  A report that stops stating the count
+        # cannot be checked against it, and a check that stops
+        # checking when the claim is removed is a check whose failure
+        # mode is silence.
+        problems.append(
+            "the report states no `.gitignore` open count, so it cannot "
+            "be checked against the recorded runs"
+        )
+        return problems
     words = {"one": 1, "two": 2, "three": 3}
     stated = words.get(match.group("word"))
     if stated is None:
         try:
             stated = int(match.group("word"))
         except ValueError:
-            return []
+            problems.append(
+                "the report's `.gitignore` open count is not a number, so "
+                "it cannot be checked against the recorded runs"
+            )
+            return problems
     actual = 0
     for path in sorted((root / RUNS).glob("*.raw.json")):
         try:

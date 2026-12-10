@@ -931,14 +931,37 @@ states no range is a problem, not a pass), the section lookup strips
 `4.2`-shaped numbers, and the finer metric's per-condition table is
 checked against the runs like every other number in the report.
 
-**The generalisable form.**  Three times in this audit, a check that
-looked like it was guarding something was guarding nothing: a presence
-check standing in for a completeness check (4.3), a regex that could
-not match the report's own wrapped prose, and a section lookup that
-could not find the section.  The common shape is **a check whose
-failure mode is silence**.  The remedy used here is the same one the
-audit used throughout: make the check's *absence* an error, and prove
-the check can fail by planting the defect it was written to catch.
+**The generalisable form, and how many of them there are.**  Three times
+in this audit, a check that looked like it was guarding something was
+guarding nothing: a presence check standing in for a completeness check
+(4.3), a regex that could not match the report's own wrapped prose, and
+a section lookup that could not find the section.  The common shape is
+**a check whose failure mode is silence**.
+
+That shape was then found to be the *rule*, not the exception.  Every
+check in `tests/agent_text_measurements.py` was pointed at a report
+whose section had been renamed, and **ten of the eleven went quiet** —
+they reported no problems because they had found nothing to look at,
+which is exactly what a passing check reports.  One, `classification_drift`,
+was already loud, because its table is read from a different path.
+
+The fix is structural rather than per-check: **a missing section is now
+a complaint.**  Every section lookup goes through one helper
+(`_require_section`), every empty-table case is an error rather than an
+early return, and every claim the report is supposed to make is
+*mandatory* — a report that stops stating a number is a problem, not a
+pass.  `SilentPassTests` then makes it permanent: it renames every
+section the module reads and requires each check to complain.
+
+The control: the pre-fix module was reconstructed from the fixed one,
+with its silent returns restored, and pointed at the same renamed
+report — **10 of 11 went quiet**, reproducing the defect.
+
+This is the audit's own brief applied to itself.  The brief said: turn
+recurring failure modes into tests or lint, not into new prose.  The
+recurring failure mode here is *the check that checks nothing*, and it
+is now a lint: a single test that would have caught ten silent checks
+before they had a chance to hide a real drift.
 
 ---
 
@@ -1214,11 +1237,11 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 424 tests) | 423 pass, 1 fail |
+| `tests/` (repository documentation, 426 tests) | 425 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
-| `tests/agent_text_measurements.py` | OK — 50 tests |
+| `tests/agent_text_measurements.py` | OK — 52 tests |
 | `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
