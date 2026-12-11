@@ -1638,3 +1638,300 @@ Nothing else is open.  The two gaps this window reported in §11.9 —
 the missing `research/` and `benchmarks/` coverage, and the guard's
 inability to see itself — are both **closed and independently
 verified**.
+
+---
+
+## 14. End-to-end regression verification at the delivered HEAD, 2026-12-11
+
+The round-2 brief pinned the verification at `54c1e01f` and asked for a
+full re-measurement there.  **The branch moved three times while the
+measurement was in progress**, and the pin was re-taken at each new
+tip, so the numbers below are at the HEAD that was current when each
+was taken:
+
+| Pin | When | What it was |
+|---|---|---|
+| `54c1e01f` | 08:15 | the brief's pin — duplicate-guard slice verified |
+| `0c6d04d4` | 09:05 | this window's history-vs-object-store fix |
+| `5a7187ff` | 10:48 | **Window 1**: the seccomp probe fix (`seek(0)`) |
+| `0bc201b4` | 12:50 | **Window 1**: the component-diff guard's re-wording blind spot |
+
+Every measurement below was taken in a **detached worktree** at the
+commit named, never in the shared tree, so Window 1's concurrent edits
+could not contaminate any of them.
+
+### 14.1 The finding that mattered: the DELIVERED BUNDLE was red
+
+At the brief's pin `54c1e01f` the working tree was green and the
+**delivery was not**.  Running the repository suite in a *clone of the
+bundle* — not in the working tree — gave **460 tests, 8 failures**.
+
+The root cause was a single sentence.  The audit report said the
+pre-pruning snapshot was "byte-identical to commit `80d8eef6`", and
+`80d8eef6` is a commit on the branch `fix/verify-skill-body-on-read`:
+it carries exactly the snapshot's four blobs, so the report's byte
+claims (4625 / 12364 / 2741 / 2153) are **true**, but it is **not an
+ancestor of the batch branch**, so `git bundle create` does not carry
+it and the parent's clone cannot resolve it.  In the clone,
+`pruning_before_drift` and `pruning_breakdown_drift` therefore both
+reported *"the report names no commit"*, and three of their four
+planted-drift controls failed for that reason instead of for the drift
+they planted.
+
+The working tree passed because the shared repository's object store
+holds every branch's objects.  **That is invisible to every check and
+every run in the working tree** — the defect only exists in the
+delivery.
+
+The fix named `cfd554fb` instead.  All four candidates (`80d8eef6`,
+`78656bae`, `2138fff8^`, and the shipped `textsets/`) are the **same
+blob** for all four files (`232d54b4`, `869cce08`, `e4d2d767`,
+`5c825dc1`), so naming a commit that the branch and the bundle both
+carry changes nothing about the claim and makes it checkable.
+
+The report was **corrected rather than quietly amended** — the old
+commit is still named, with the reason it could not be used.
+
+### 14.2 The guard that makes this class of defect impossible to ship again
+
+`pruning_before_drift` asked *"does the commit the report names
+exist?"* — and answered it with the **object store**.  The object store
+is not a property of the branch: whether a commit is in it depends on
+which branches the machine has fetched, so the same commit gives
+different answers in a working tree and in a clone.  Ancestry is a
+property of the branch alone, and ancestry is what determines whether
+the delivery can verify the claim.
+
+So the guard now asks **history first**:
+
+```
+the report names commit 80d8eef6 for the pre-pruning snapshot, but that
+commit is not in this branch's history: the commit exists on this machine
+but on another branch, so a bundle of this branch does not carry it.  So a
+delivery bundle of this branch cannot verify the claim, and every check
+that reads it fails in the clone the parent receives
+```
+
+The object store is consulted only afterwards, to say *which* of the
+two cases it found.  The new guard `snapshot_commit_is_in_history` is
+wired into `all_problems`, and it is listed `NOT_SWEEPABLE` with its
+reason: it compares the commit the report names against the branch's
+real history, so contradicting it means naming a commit that is not an
+ancestor of HEAD — a rename cannot do that.
+
+Its control is worth naming because it was **wrong twice** before it
+was right.  The first version planted `80d8eef6` and asserted on the
+message *"does not exist at all"*, which is what the guard said in the
+working tree — and in the clone the guard said something else, because
+the commit is absent from a clone's object store.  The control now
+asserts the phrase that holds in **both** trees (*"not in this
+branch's history"*) and lets the other half of the message vary,
+because that half is exactly the part that legitimately varies.
+
+### 14.3 The bundle, verified the way the parent receives it
+
+At each tip the bundle was created, listed, verified, cloned, and the
+suite was run **in the clone**:
+
+| Tip | `git bundle verify` | Clone HEAD | Repository suite in the clone |
+|---|---|---|---|
+| `54c1e01f` | okay, complete history | matches | 460 tests, **8 failures** ← the defect |
+| `9adeaa0d` (fix) | okay, complete history | matches | 477 tests, **2 failures** |
+| `0c6d04d4` | okay, complete history | matches | 477 tests, **1 failure** (the pre-existing one) |
+| `0bc201b4` (final) | okay, complete history | matches | **478 tests, 478 pass, 0 fail** |
+
+The clone's tree was compared byte-for-byte against the pinned
+worktree (only generated `__pycache__` / `.pytest_cache` differ), and
+`git rev-list --objects --all | grep '\.bundle$' | wc -l` = **0** — the
+bundle carries no bundle.
+
+### 14.4 Suite state at the final pinned HEAD `0bc201b4`
+
+| Suite | Result |
+|---|---|
+| Repository `tests/` (pytest) | **478 passed, 0 failed**, 6255 subtests |
+| Repository `tests/` (unittest discover) | **478 tests, OK** |
+| Repository `tests/` in a **clone of the delivery bundle** | **478 passed, 0 failed** |
+| Runtime component (pytest) | **31,631 passed, 11 failed**, 13 skipped, 1020 subtests, 1012 s |
+| Runtime component (unittest discover) | **21,531 tests, 7 failures + 4 errors**, 13 skipped |
+| `northstar-codex-sidecar` | 53 tests, OK |
+| `northstar-egress-sidecar` | 57 tests, OK |
+| `northstar-run-contract` | 54 tests, OK |
+| `northstar-run-evidence` | 94 tests, OK |
+| `northstar-host` | 37 tests, OK |
+| `northstar-durable-run` | 231 tests, OK |
+| `northstar-agent-interop` | 67 tests, OK |
+| TypeScript face (`sdk-ts`) | 60 tests, 60 pass, 0 fail |
+| Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 8/8` — **164/169, 5 failed** |
+| Doc build | **OK** — 8 components, 1167 modules, **215** markdown files (pristine clone) |
+
+The agent-text guard suites, each measured individually:
+`test_agent_text_measurements.py` **96**, `test_duplicate_definitions.py`
+**18**, `test_agent_text_ablation_reachability.py` **35**,
+`test_agent_text_inventory.py` **22**, `test_agent_text_rules.py` **12**,
+`test_agent_text_vocabulary.py` **10** — all OK.  Every per-suite count
+in the audit report's results table matches.
+
+### 14.5 The runtime failure set, compared by NAME
+
+Counting failures proves nothing; the same count can hide a fixed
+defect and a new one.  The sets were compared by name (`comm` over the
+sorted `FAILED` lines):
+
+| | count |
+|---|---|
+| base commit `1be3b896` | **27 failed** |
+| `54c1e01f` (the brief's pin) | 26 failed |
+| `0bc201b4` (final) | **11 failed** |
+
+`comm` on the final set against the base set: **16 base failures fixed,
+0 new failures.**  The 11 that remain are the regex-timeout tests, the
+commit-attribution tests, the bench tests, and the two
+transcript-symlink errors — none of which touches seccomp.
+
+**The stored baseline list this report carried was itself stale, and it
+was stale in BOTH directions.**  The list in §13 has 26 names.  Re-
+running the base commit `1be3b896` gives **27**.  Comparing the two
+sets by name:
+
+* **one** name in the stored list is not in the base run:
+  `test_shell_handler_runs_and_labels_backend` — the base run has it,
+  the stored list does not;
+* **four** names in the stored list are not in the base run:
+  `test_allow_tool_shell_runs_inside_the_process_sandbox`,
+  `test_landlock_really_blocks_a_write`,
+  `test_nested_enum_does_not_confuse_booleans_and_numbers`,
+  `test_shell_handler_non_zero_exit_is_not_is_error` — all four **pass**
+  at the base commit in isolation (measured);
+* **five** names in the base run are not in the stored list: the two
+  `r8` commit-attribution tests, the `r8` filter-semantics test, and
+  the two transcript-symlink tests.
+
+**The provenance is more interesting than it first looks, and the first
+explanation was wrong.**  The stored list was measured on **2026-11-19**
+at commit **`e3aa9c57`** (`B173 scope-verb-canonical: the design doc`),
+which **is** an ancestor of the base `1be3b896` — six commits precede
+it.  So this is not a comparison against a foreign tree; it is against
+the same branch, six commits earlier.
+
+But re-running **that same commit today** gives **25 failed, 31,566
+passed** — while the stored list from 2026-11-19 has **26** names, and
+**the two lists differ in eight places in both directions**.  The names
+that come and go include `test_h_two_consecutive_runs_agree` (the
+wall-clock flake of §14.6) and
+`test_process_backend_enforces_cpu_time_limit` (a load-sensitive
+timeout test), and the four that the stored list has and today's run
+does not **pass at the base commit in isolation** (measured).
+
+**So the failure set at a fixed commit is not stable across days on
+this host.**  A "baseline" is therefore only meaningful when it was
+measured the same day, the same way, under the same load — and the
+stored list is 22 days old.  Comparing a today-measured HEAD against
+it would prove nothing, because the list's own content is not a
+property of the tree.
+
+The comparison in this section is therefore made **only** between two
+runs made **today, the same way**: the base commit `1be3b896`
+re-measured today (27) and the final HEAD (11).  That comparison is
+the only one that carries information, and it is the one this section
+makes.
+
+The five names the base run has and the stored list lacks fail at the
+base commit for reasons that have nothing to do with this batch:
+
+* the two `r8` attribution tests read `~/b173-*.files` manifests whose
+  slices live on sibling branches, so a tree without those branches
+  cannot satisfy them (measured: the assertion lists ten slices as
+  having no commit the referee can find);
+* the two transcript-symlink tests write `root.parent / "outside.jsonl"`
+  — `/tmp/outside.jsonl` — and on this host that path is **root-owned**
+  (`-rw-r--r-- 1 root root`), so the write raises `PermissionError`
+  and the test **errors** rather than fails;
+* the `r8` filter-semantics test is environment-dependent in the same
+  way.
+
+All of these fail **identically at the base commit** (measured: 5
+failed, 64 passed for the three files), so they are not this batch's
+failures.  They are a property of the host and of the sibling branches,
+and the batch's own change made **16 of the 27** go away.
+
+### 14.6 A flaky test found in the act of measuring
+
+`test_r6_manifest_subject.py::TestDeterminism::test_h_two_consecutive_runs_agree`
+failed **once** in a 31,631-test run and passed on every isolated
+re-run.  The cause is in the referee, not in the batch's code: the
+referee's verdict line embeds the **wall-clock duration** of the test
+it ran (`PASS TESTS_RAN [components/northstar-agent-runtime unittest:
+Ran 1 test in 0.003s OK ]`), and the determinism test compares two
+runs' verdict lines **whole**.  Two runs that take 0.003 s and 0.000 s
+produce different lines for identical verdicts.
+
+This is a pre-existing latent flake in the referee script
+(`/home/muse-newapi/b173-accept.sh`, outside the repository), not in
+anything this batch changed, and it is **reported, not fixed** — the
+referee script is not a repository file.  It is worth a follow-up: the
+comparison should normalise the duration, as this section's own
+comparison of failure sets does by name.
+
+### 14.7 Drift in the audit report, found and REPORTED (Window 1's file)
+
+Two claims in `docs/design/agent-text-audit.md` no longer hold at the
+final HEAD.  Both are **Window 1's file and Window 1's slice**, and
+Window 1 is active in this repository, so this window **reports them
+with evidence** rather than editing them:
+
+| # | File : line | Claim | Measured |
+|---|---|---|---|
+| 1 | `docs/design/agent-text-audit.md:1428` | `make bench` — "budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline**" | **redteam 8/8**, total **164/169, 5 failed** — the seccomp fix made `redteam.context_stale_approval_not_replayable` pass.  Reproduced **twice** at the final tip. |
+| 2 | `docs/design/agent-text-audit.md:1467` | "The bench's six failures are … `redteam.context_stale_approval_not_replayable`" | That case is now a **pass**.  The remaining five are the two `denial.seccomp_*` and three `metrics.capdrop_*` live legs. |
+
+Every other numeric claim in the audit report was re-measured and
+holds: the repository total (**478**), the runtime row (**21531
+tests, 7 failures + 4 errors**), the six per-guard-suite counts
+(**35 / 96 / 22 / 12 / 10 / 18**), the module and component counts
+(**1167**, **8**), and the markdown count (**215** in a pristine
+clone).
+
+### 14.8 Drift in THIS report, corrected here
+
+This report's own header table (§1) still carries the numbers of its
+first pass — **401 tests**, **21531 tests, 14 failures, 12 errors**,
+**163/169, 6 failed**, **460 tests, 459 pass, 1 fail**, **160 guard
+tests** — and the per-section tables in §9.4, §10.7, §11.6 and §13.9
+carry the numbers of the passes they recorded.  Those are **the
+record of those passes**, and rewriting them would make the report
+claim measurements it never took.  The current numbers are in §14.4
+above, and this section is the report's current state.
+
+Two claims in this report's earlier sections are **wrong about the
+branch's history** and are corrected here rather than left standing:
+
+* §13.9's "**the pre-existing `test_code_task_pack` fixture failure**"
+  is no longer pre-existing in the sense of unfixable: Window 1's
+  `5a7187ff` found it was a **real defect in the repository** — the
+  runtime's seccomp probe handed bubblewrap a filter fd it had not
+  rewound, so bubblewrap installed nothing and the runtime's
+  fail-closed path refused the run for a **false** reason.  The
+  repository suite is now **fully green**.  This report's §13.9
+  attribution of it to the host was wrong in the same way the audit
+  report's was, and it is corrected here.
+* The bench's "**identical to the recorded baseline**" is now
+  **better** than the baseline (164/169 vs 163/169), for the same
+  reason.
+
+### 14.9 What this pass found, in summary
+
+| # | Finding | Where | Status |
+|---|---|---|---|
+| 1 | **The delivered bundle was RED** — the report named a commit the branch does not carry, so the pruning checks could not run in the parent's clone | `docs/design/agent-text-audit.md`, `research/agent-text-ablation-2026-12/README.md` | **FIXED** in `9adeaa0d`; the bundle clone is now green |
+| 2 | The guard asked the **object store** whether the commit exists — a question whose answer differs between a working tree and a clone | `tests/agent_text_measurements.py` | **FIXED** in `0c6d04d4`; ancestry is now asked first |
+| 3 | No guard could catch (1) — the class was unnamed | `tests/agent_text_measurements.py` | **FIXED** in `9adeaa0d` — new guard `snapshot_commit_is_in_history`, wired into `all_problems`, with a control |
+| 4 | The baseline failure list this report carried was **not a stable baseline** — measured on 2026-11-19 at `e3aa9c57`, and re-measuring that same commit today gives a set that differs in eight places, because the failure set at a fixed commit is not stable across days on this host | this report, §13 | **CORRECTED** in §14.5 |
+| 5 | The audit report's bench row is **stale** (redteam 7/8 → **8/8**; 163/169 → **164/169**) after the seccomp fix | `docs/design/agent-text-audit.md:1428`, `:1467` | **REPORTED** — Window 1's file, Window 1's slice; evidence in §14.7 |
+| 6 | The referee's determinism test is **flaky** — it compares verdict lines that embed a wall-clock duration | `/home/muse-newapi/b173-accept.sh` (outside the repository) | **REPORTED** — not a repository file; §14.6 |
+| 7 | The runtime suite went from **27 failed** at the base to **11 failed** at the final HEAD, with **0 new** | runtime component | **RESULT** — 16 fixed by the seccomp fix; §14.5 |
+| 8 | The repository suite is **fully green** in a fresh clone of the delivery bundle (478/478) | delivery | **RESULT** — §14.3 |
+
+Nothing else is open in this window's own scope.  Window 1's
+findings-4/5 slice (`fa8642af`) and its two follow-ups (`5a7187ff`,
+`0bc201b4`) have all landed and are measured here.
