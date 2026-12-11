@@ -436,6 +436,60 @@ class MeasurementDriftTests(unittest.TestCase):
         self.assertIn(".github", joined)
         self.assertIn("CI workflow", joined)
 
+    def test_the_scope_claim_counts_the_component_files_it_names(self):
+        """The report's scope claim must COUNT the component files it names.
+
+        The claim said "one file under `components/`" and the diff had
+        SEVEN.  A number in prose is a claim like any other, and this
+        audit's whole subject is claims that drifted away from the
+        tree.  The count is DERIVED from the diff and compared.
+        """
+        problems = measurements.component_scope_count_drift(ROOT)
+        self.assertEqual(problems, [])
+
+    def test_a_wrong_component_count_is_reported(self):
+        """The guard fires when the report's count is wrong.
+
+        The plant rewrites the number in the report's own scope claim.
+        Without this the guard could pass by never looking.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        planted = re.sub(
+            r"\*\*\w+ files under\s*\n?`components/`\*\*",
+            "**one file under `components/`**",
+            text,
+        )
+        self.assertNotEqual(
+            planted, text, "the plant did not match the report's own wording"
+        )
+        report.write_text(planted, encoding="utf-8")
+        problems = measurements.component_scope_count_drift(tree)
+        self.assertTrue(problems, "a wrong component count was not reported")
+        self.assertIn("components", " ".join(problems))
+
+    def test_a_claim_with_no_count_is_reported(self):
+        """A scope claim that names no count cannot be checked.
+
+        The guard's premise has failed, and a check whose premise has
+        failed must say so rather than pass quietly.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        planted = re.sub(
+            r"\*\*\w+ files under\s*\n?`components/`\*\*",
+            "**the component tree**",
+            text,
+        )
+        self.assertNotEqual(
+            planted, text, "the plant did not match the report's own wording"
+        )
+        report.write_text(planted, encoding="utf-8")
+        problems = measurements.component_scope_count_drift(tree)
+        self.assertTrue(problems, "a countless scope claim was not reported")
+
     def test_the_scorecard_is_read(self):
         rows = measurements.scorecard_rows(ROOT)
         self.assertIn("A-full", rows)
@@ -1044,6 +1098,7 @@ class SilentPassTests(unittest.TestCase):
         ("repository_total_drift", "Test results"),
         ("snapshot_path_drift", "The conditions"),
         ("diff_scope_drift", "Test results"),
+        ("component_scope_count_drift", "Test results"),
     )
 
     def _tree(self) -> Path:

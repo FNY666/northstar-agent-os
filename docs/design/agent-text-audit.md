@@ -1414,64 +1414,150 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 478 tests) | **478 pass, 0 fail** |
-| `components/northstar-agent-runtime` | 21531 tests, **7 failures, 4 errors** — 15 fewer than the base commit's 14+12, and **no new failures** |
+| `tests/` (repository documentation, 485 tests) | **485 pass, 0 fail** |
+| `components/northstar-agent-runtime` | 21546 tests, **3 failures, 0 errors** — 23 fewer than the base commit's 14+12, and **no new failures** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
 | `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
-| `tests/test_agent_text_measurements.py` | OK — 96 tests |
+| `tests/test_agent_text_measurements.py` | OK — 99 tests |
 | `tests/test_agent_text_inventory.py` | OK — 22 tests |
 | `tests/test_agent_text_rules.py` | OK — 12 tests |
 | `tests/test_agent_text_vocabulary.py` | OK — 10 tests |
 | `tests/test_duplicate_definitions.py` | OK — 18 tests |
-| `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
+| `make bench` | budget 3/3, denial 26/26, injection 11/11, metrics 121/121, redteam 8/8 — **169/169, all tracks clean** |
 
 The runtime component suite is **not green**, and did not become red
-here.  Over the same 21531 tests it reports **7 failures and 4 errors**
-at this branch's HEAD, against **14 failures and 12 errors** at the base
-commit `1be3b896` in a detached worktree.
+here.  It reports **3 failures and 0 errors** at this branch's HEAD,
+against **14 failures and 12 errors** at the base commit `1be3b896` in a
+detached worktree.
 
 That difference is a **result**, not a baseline, and it is this slice's:
 the runtime suite was a *control* for most of the batch, and this slice
-changed a file under `components/` for the first time.  The change is
-one line in `components/northstar-agent-runtime/tools/os_sandbox.py` —
-the seccomp capability probe now rewinds the filter fd before handing
-it to bubblewrap — and it accounts for **15 of the 26** items:
+changed files under `components/` for the first time.  It accounts for
+**23 of the 26** items:
 
 | | base `1be3b896` | this HEAD | delta |
 |---|---|---|---|
-| failures | 14 | 7 | **−7** |
-| errors | 12 | 4 | **−8** |
-| total items | 26 | **11** | **−15** |
+| failures | 14 | 3 | **−11** |
+| errors | 12 | 0 | **−12** |
+| total items | 26 | **3** | **−23** |
 
-**There are no new failures.**  The 11 remaining are the *identical 11
+**There are no new failures.**  The 3 remaining are the *identical 3
 items* in both trees, verified by diffing the failure NAMES rather than
-counting them: the regex-timeout tests, the commit-attribution tests,
-the bench tests, and the two transcript-symlink errors.  None of them
-touches seccomp, and none moved.
+counting them.  They are the three `r8` commit-attribution tests, and
+§8.1 below says exactly why they are out of scope.
+
+Four defects account for the 23 fixed items, and each one is a defect in
+the repository rather than a limitation of the host:
+
+1. **The seccomp filter fd was never rewound** (round 4).  One line in
+   `components/northstar-agent-runtime/tools/os_sandbox.py`: bubblewrap
+   reads the BPF program from the descriptor's *current offset*, so
+   without `seek(0)` it read zero bytes, `prctl(PR_SET_SECCOMP)`
+   returned EINVAL, and the runtime's fail-closed path refused the run.
+   This was the cause of 15 items.
+2. **The bench's own live legs were stopped by the Shell gate**
+   (round 5).  Five live-privilege legs used shell constructs
+   `bash_parser` denies by design — a literal TAB, a `for` keyword, a
+   heredoc — so the gate stopped the command before the sandbox ran and
+   the leg reported "required path missing", a detail that reads like a
+   host limitation and is not one.  The gate was NOT relaxed; the
+   bench's commands were rewritten to be legal.  This is the
+   repository's own baseline defect **D-3**, recorded in
+   `docs/design/baseline-attribution.md` and never fixed.
+3. **A test fixture wrote to a shared `/tmp` path** (round 5).  Two
+   `test_sessions` tests wrote `/tmp/outside.jsonl` — a fixed,
+   machine-wide path — so any other file there made the write fail with
+   `PermissionError`, and the tests ERRORED rather than failed.
+4. **The `json-schema` extra's halves were conflated** (round 5).  Four
+   guarded tests need `regex` as well as `jsonschema`, but the guard
+   named only `jsonschema`, so on a host with one and not the other they
+   did not SKIP — they RAN and FAILED.  A guard that names only half of
+   the extra it means is a guard that fails open.  The CI job also
+   installed neither half, so those guards SKIPPED in the pipeline.
 
 So the whole diff is `CLAUDE.md`, the two skill trees (the `.claude` skills
 and the `skills/` copy), the CI workflow, the report, the audit's own
-tests, the ablation harness under `research/`, and **one file under
-`components/`** — the seccomp probe fix, which this slice made.  So the
-runtime suite is no longer purely a control, and the report says so
-rather than leaving the old claim standing.  The checks that enforce
-the scope claim (`component_diff_drift` and `diff_scope_drift`) fire on
-the old wording, which is the point: they are claims about the diff,
-and the diff changed.
+tests, the ablation harness under `research/`, and **seven files under
+`components/`** — the seccomp probe fix, the bench's five live legs,
+the two session-symlink tests' fixture and its new regression test, and
+the `json-schema` skip guards with their new regression test — all of
+which this slice made.  So the runtime suite is no longer purely
+a control, and the report says so rather than leaving the old claim
+standing.  The checks that enforce the scope claim
+(`component_diff_drift` and `diff_scope_drift`) fire on the old wording,
+which is the point: they are claims about the diff, and the diff
+changed.
 
-The bench's six failures are `denial.seccomp_filter_live_on_process`,
+### 8.1 The three remaining failures, and why they are out of scope
+
+The 3 remaining runtime failures are **identical in both trees** — the
+same 3 test names fail at the base commit `1be3b896` and at this HEAD.
+That was checked by diffing the failure *names*, not by comparing
+counts, because a count cannot tell a fixed failure from a renamed one.
+
+| Test | What it asserts |
+|---|---|
+| `test_r8_commit_attribution.py::CommitSubjectRuleTests::test_every_slice_owns_a_commit_the_referee_can_find` | every `b173-*.files` manifest in `$HOME` has a commit in this branch's history whose subject names the slice |
+| `test_r8_commit_attribution.py::CommitSubjectRuleTests::test_a_slices_own_commits_carry_every_manifest_file` | the same, for the files each manifest names |
+| `test_r8_tests_ran_ownership.py::FilterSemanticsTests::test_the_manifest_named_test_file_is_not_the_only_thing_kept` | the referee filter keeps every test file any manifest names |
+
+All three fail for the same reason, and the reason is **not in this
+branch**:
+
+* The r8 test files are **not in `main` at all** — `git ls-tree -r
+  --name-only main | grep r8` returns nothing.  They exist only in the
+  base commit and in this branch, because the base commit carried them.
+* The three failures are about the ten "invisible" slices —
+  `agent-authorization-boundary`, `bughunter-finding-gate`,
+  `compaction-loss-bench`, `completion-proof`,
+  `constraint-survival-registry`, `memory-provenance-axis`,
+  `northstar-expand-search`, `northstar-expand-search-round2`,
+  `refusal-hold-chain-close`, `state-transfer-audit`.  Each one's work
+  lives on a **sibling branch** (`batch-173-completion-proof`,
+  `batch-173-northstar-expand-search-round2`,
+  `batch-173-memory-provenance-axis`,
+  `batch-173-compaction-loss-bench`, `submission-window/…`), and this
+  branch contains none of them.  `git merge-base --is-ancestor` confirms
+  none of those branches is an ancestor of this HEAD.
+* The third failure names a file, `components/northstar-agent-runtime/
+  tests/test_agent_boundary.py`, that **does not exist in this tree at
+  all** — it exists only on those sibling branches.
+
+So these tests are asserting a property of the *batch as a whole* — that
+every slice's work is reachable from the referee's branch — against a
+branch that deliberately holds one slice.  They are the **referee's**
+checks, running in the wrong place.  Fixing them here would mean
+either merging five sibling branches into this one (which is the
+parent's job, and which this branch's brief forbids) or weakening the
+assertion (which the brief forbids, and which would be exactly the
+"make the failure disappear" move this audit exists to catch).
+
+They are therefore **classified out of scope, not fixed and not
+hidden**.  The evidence is that `git diff --name-only 1be3b896 HEAD`
+touches **no `r8` file at all** — this slice changed nothing these
+tests examine, and they failed identically before it started.
+
+The bench's six failures at the base — `denial.seccomp_filter_live_on_process`,
 `denial.seccomp_payload_cannot_loosen`, `metrics.capdrop_deny_all_live`,
 `metrics.capdrop_escalation_eperm`, `metrics.capdrop_payload_cannot_loosen`
-and `redteam.context_stale_approval_not_replayable`.  All six are the
-same class of thing: a **live-privilege leg** whose required artefact the
-host never produced, so the case reports "required path missing".  Two of
-them are the seccomp legs, which hit the same probe bug the ablation hit
-(the filter fd was not rewound, so bubblewrap was handed zero bytes of
-program); the capdrop legs need the host's capability-drop path, and the
-redteam leg needs the bwrap path.  None is caused by this work, and the
-per-track numbers match the baseline exactly (163/169, 6 failed).
+and `redteam.context_stale_approval_not_replayable` — are **all fixed**,
+and the bench is now **169/169 with every track clean** (budget 3/3,
+denial 26/26, injection 11/11, metrics 121/121, redteam 8/8).
+
+All six were the same class of thing, and the class was wrong: a
+**live-privilege leg** whose required artefact the host never produced,
+so the case reported "required path missing".  The detail read like a
+host limitation.  It was not one.  Every one of the six commands was
+stopped by the runtime's own `bash_parser` gate before the sandbox ran,
+because the command used a construct the gate denies by design — a
+literal TAB, a `for` keyword, a heredoc.  The commands were rewritten to
+be legal; the gate was not relaxed.  A new test,
+`tests/test_bench_commands_are_gate_legal.py`, checks every bench command
+against the gate the bench runs behind, and pins the two hostile payloads
+the gate is *supposed* to deny, so a fix that made every command legal
+could not pass.
 
 **The one failure in `tests/` is now FIXED, and its cause was not this
 slice's.**  It was
@@ -1522,6 +1608,16 @@ change.  That is the check working, not the check being relaxed: it now
 requires `components/` to be named, and it fails if the diff touches an
 area this section does not mention.
 
+**A count in the scope claim is a claim too.**  The re-worded clause
+still said "**four files under `components/`**" when the diff touched
+seven — a hand-typed number in prose, which is the exact defect class
+this audit exists to catch, committed by the very check that was added
+to catch it.  `component_scope_count_drift` now DERIVES the number from
+`git diff --name-only <base> HEAD -- components/` and holds the clause
+to it.  Two failures of the premise are reported rather than passed
+quietly: a scope clause that states no count at all, and a report that
+names no base commit.
+
 **Two more hand-typed numbers, found and fixed.**  The sweep over the
 report's own numbers found two that were wrong and unguarded.  The
 results table's row for the check script claimed "52 tests" — the wrong
@@ -1539,7 +1635,7 @@ source and requires the report to name the same one.  The harness is
 read, not trusted: a check that hard-coded the expected path would be
 checking its own constant.
 
-The COMPONENT suite's 21531 is deliberately **not** recomputed this
+The COMPONENT suite's 21546 is deliberately **not** recomputed this
 way.  What `unittest discover` runs is what the loader *resolves*, and
 resolution depends on imported base classes and on what imports
 succeed — so it is a measurement, not a property of the tree, and a

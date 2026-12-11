@@ -1607,6 +1607,126 @@ def component_diff_drift(root: Path = ROOT) -> list[str]:
     return []
 
 
+def component_scope_count_drift(root: Path = ROOT) -> list[str]:
+    """The scope claim's COUNT of component files must be the real count.
+
+    The report's scope clause said "**one file under `components/`**"
+    when the diff touched SEVEN.  Every other number in this audit is
+    held to the tree by a derived check; this one was prose, and prose
+    drifts silently -- which is the entire subject of the audit.
+
+    So the count is DERIVED from ``git diff --name-only <base> HEAD --
+    components/`` and compared with the number the report states.  The
+    base commit is the one the report names, so the check measures the
+    same diff the claim is about.
+
+    Two failures of the premise are reported rather than passed
+    quietly: a scope claim that states no count at all, and a report
+    that names no base commit.
+    """
+    problems: list[str] = []
+    section = _require_section(root, "Test results", problems)
+    if not section:
+        return problems
+
+    claim = _scope_claim(section)
+    if claim is None:
+        problems.append(
+            "the report states no enumeration of what the diff touches, so "
+            "the component file count cannot be checked against the diff"
+        )
+        return problems
+
+    stated = _stated_component_file_count(claim)
+    if stated is None:
+        problems.append(
+            "the report's scope claim names no count of the files under "
+            "`components/`, so that count cannot be checked against the "
+            "diff"
+        )
+        return problems
+
+    base = _base_commit(root)
+    if base is None:
+        problems.append(
+            "the report names no base commit, so the component file count "
+            "cannot be checked against the diff"
+        )
+        return problems
+
+    result = subprocess.run(
+        [
+            "git", "-C", str(ROOT), "diff", "--name-only", base, "HEAD",
+            "--", "components/",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    changed = [line for line in result.stdout.splitlines() if line.strip()]
+    if not changed:
+        problems.append(
+            "the diff against the reported base commit touches nothing "
+            "under components/, so the stated count (%d) cannot be "
+            "checked" % stated
+        )
+        return problems
+
+    if stated != len(changed):
+        problems.append(
+            "the report's scope claim says the diff touches %d file(s) "
+            "under `components/`; the diff touches %d: %s"
+            % (stated, len(changed), ", ".join(changed[:8]))
+        )
+    return problems
+
+
+def _stated_component_file_count(claim: str) -> int | None:
+    """The number the scope clause states for the files under ``components/``.
+
+    The claim names the area in prose -- "**seven files under
+    `components/`**" -- and the number is a WORD, so the words are
+    spelled out.  A digit would also be accepted, because the report
+    may legitimately write "7 files".
+
+    The count is read from the CLAUSE, not from the whole report: a
+    number elsewhere in the report saying the same thing is not the
+    claim being checked, and a check that would accept it could be
+    satisfied by an unrelated sentence.
+    """
+    flattened = re.sub(r"\s+", " ", claim)
+    match = re.search(
+        r"\*\*(?P<count>\w+) files? under `components/`\*\*", flattened
+    )
+    if match is None:
+        match = re.search(
+            r"(?P<count>\w+) files? under `components/`", flattened
+        )
+    if match is None:
+        return None
+    token = match.group("count").lower()
+    if token.isdigit():
+        return int(token)
+    return _NUMBER_WORDS.get(token)
+
+
+#: The number words a claim may use for a file count.
+_NUMBER_WORDS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+}
+
+
 def diff_scope_drift(root: Path = ROOT) -> list[str]:
     """Every area the diff touches must be NAMED in the report's scope claim.
 
@@ -1664,7 +1784,7 @@ def diff_scope_drift(root: Path = ROOT) -> list[str]:
         ".claude": "the `.claude` skills",
         ".github": "CI workflow",
         "CLAUDE.md": "CLAUDE.md",
-        "components": "one file under `components/`",
+        "components": "files under `components/`",
         "docs": "the report",
         "research": "ablation harness",
         "skills": "the `skills/` copy",
@@ -1711,8 +1831,15 @@ def _scope_claim(section: str) -> str | None:
     would satisfy a check that searched the whole section while saying
     nothing about the enumeration.
     """
+    # The cap is a BOUND, not a length: the claim is the clause up to
+    # the sentence's end.  It was 400 characters, and a claim that grew
+    # by one clause stopped being found -- so the check reported "the
+    # report states no enumeration" for a report that states one.  A
+    # bound that turns a re-wording into a silent miss is the failure
+    # mode this module exists to catch, so the cap is generous and the
+    # TERMINATOR does the work.
     match = re.search(
-        r"the whole diff is(?P<claim>.{0,400}?)(?:\.\s|\n\n|\Z)",
+        r"the whole diff is(?P<claim>.{0,4000}?)(?:\.\s|\n\n|\Z)",
         section,
         re.DOTALL,
     )
@@ -2264,6 +2391,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(finer_metric_drift(root))
     problems.extend(component_diff_drift(root))
     problems.extend(diff_scope_drift(root))
+    problems.extend(component_scope_count_drift(root))
     problems.extend(harness_duplicate_definitions(root))
     problems.extend(leak_audit_drift(root))
     problems.extend(gitignore_count_drift(root))
