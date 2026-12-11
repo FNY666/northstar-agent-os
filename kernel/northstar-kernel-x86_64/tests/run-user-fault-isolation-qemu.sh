@@ -43,21 +43,26 @@ NORTHSTAR_FAULT_CHILD_MAILBOX_PENDING task=4 count=1
 NORTHSTAR_FAULT_CHILD_ARMED task=4 expected_vector=6 cpl=3
 NORTHSTAR_USER_FAULT task=4 cpl=3 vector=6 error=0x0000000000000000 cr2=0x0000000000000000 disposition=contained
 NORTHSTAR_FAULT_SIBLING_CONTINUED task=2 stage=after_ud cpl=3
-NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=4 page_tables=zero elf_pages=zero user_stack=zero private_page=zero kernel_stack=zero fpu_state=zero
+NORTHSTAR_FRAME_RECLAIM_OK task=4 frames=9 restored=1 zeroed=1
+NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=4 frames=9 zero=1 fpu_state=zero
 NORTHSTAR_USER_FAULT_REAPED task=4 vector=6 error=0x0000000000000000 cr2=0x0000000000000000 mailbox=empty resources=cleared
+NORTHSTAR_FRAME_REUSE_ZERO_OK old_task=4 new_task=5 old_frames=9 reused=9 all_zero=1
 NORTHSTAR_FAULT_CHILD_SLOT_REUSED old=4 new=5 slot=2
 NORTHSTAR_FAULT_SIBLING_CONTINUED task=3 stage=after_ud cpl=3
 NORTHSTAR_FAULT_CHILD_ARMED task=5 expected_vector=14 cpl=3
 NORTHSTAR_USER_FAULT task=5 cpl=3 vector=14 error=0x0000000000000004 cr2=0x0000000040005000 disposition=contained
 NORTHSTAR_FAULT_SIBLING_CONTINUED task=2 stage=after_pf cpl=3
-NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=5 page_tables=zero elf_pages=zero user_stack=zero private_page=zero kernel_stack=zero fpu_state=zero
+NORTHSTAR_FRAME_RECLAIM_OK task=5 frames=9 restored=1 zeroed=1
+NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=5 frames=9 zero=1 fpu_state=zero
 NORTHSTAR_USER_FAULT_REAPED task=5 vector=14 error=0x0000000000000004 cr2=0x0000000040005000 mailbox=empty resources=cleared
+NORTHSTAR_FRAME_REUSE_ZERO_OK old_task=5 new_task=6 old_frames=9 reused=9 all_zero=1
 NORTHSTAR_FAULT_CHILD_SLOT_REUSED old=5 new=6 slot=2
 NORTHSTAR_FAULT_SIBLING_CONTINUED task=3 stage=after_pf cpl=3
 NORTHSTAR_FAULT_CHILD_ARMED task=6 expected_vector=13 cpl=3
 NORTHSTAR_USER_FAULT task=6 cpl=3 vector=13 error=0x000000000000040a cr2=0x0000000000000000 disposition=contained
 NORTHSTAR_FAULT_SIBLING_CONTINUED task=3 stage=after_gp cpl=3
-NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=6 page_tables=zero elf_pages=zero user_stack=zero private_page=zero kernel_stack=zero fpu_state=zero
+NORTHSTAR_FRAME_RECLAIM_OK task=6 frames=9 restored=1 zeroed=1
+NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=6 frames=9 zero=1 fpu_state=zero
 NORTHSTAR_USER_FAULT_REAPED task=6 vector=13 error=0x000000000000040a cr2=0x0000000000000000 mailbox=empty resources=cleared
 NORTHSTAR_USER_FAULT_ISOLATION_EVIDENCE vectors=6,14,13 faulted=3 reaped=3 siblings=2 continued_cpl3=1 root=running mailbox_pending_then_cleared=1 slot_reused=2
 NORTHSTAR_USER_FAULT_ISOLATION_OK idt=real normalized_frames=1 cpl3_containment=1 sibling_survival=1 mailbox_cleanup=1 resource_reap=1'

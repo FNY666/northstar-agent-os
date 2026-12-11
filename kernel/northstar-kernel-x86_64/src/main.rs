@@ -16,6 +16,8 @@ use northstar_kernel_core::{
 use northstar_kernel_core::{Operation, Outcome};
 mod trap_frame;
 use trap_frame::{normalized_error_slot_valid, TrapFrame};
+mod frame_allocator;
+use frame_allocator::{zero_frame, FrameAllocator, FRAME_POOL_START};
 mod elf_loader;
 use elf_loader::{
     load as load_elf, Error as ElfError, LoadedImage, MAX_ELF_PAGES, PAGE_SIZE as ELF_PAGE_SIZE,
@@ -33,6 +35,9 @@ const USER_ELF_WINDOW_END: u64 = USER_PRIVATE_PAGE;
 const USER_ELF_PHYS_BASE: u64 = 0x0008_0000;
 const USER_ELF_MAX_BYTES: usize = 120 * 512;
 const MAX_RUNTIME_TASKS: usize = 3;
+const PAGE_TABLE_FRAME_COUNT: usize = 4;
+const MAX_TASK_OWNED_FRAMES: usize = MAX_ELF_PAGES + 7;
+const FRAME_TEST_POOL_FRAMES: usize = 24;
 const BOOT_ELF_SIZE_ADDR: u64 = 0x0600;
 const KERNEL_CODE_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u64 = 0x23;
@@ -61,9 +66,6 @@ const ABI_AUDIT_FULL: i64 = -5;
 const ABI_IPC_QUEUE_FULL: i64 = -11;
 const ABI_IPC_WOULD_BLOCK: i64 = -12;
 const ABI_UNSUPPORTED: i64 = -38;
-
-#[repr(C, align(4096))]
-struct PageTable([u64; 512]);
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE_SIZE]);
@@ -103,6 +105,17 @@ struct IdtRegister {
 }
 
 #[derive(Clone, Copy)]
+struct OwnedFrames {
+    addresses: [u64; MAX_TASK_OWNED_FRAMES],
+    count: usize,
+}
+
+const EMPTY_OWNED_FRAMES: OwnedFrames = OwnedFrames {
+    addresses: [0; MAX_TASK_OWNED_FRAMES],
+    count: 0,
+};
+
+#[derive(Clone, Copy)]
 struct RuntimeTask {
     task_id: TaskId,
     cr3: u64,
@@ -111,6 +124,14 @@ struct RuntimeTask {
     saved_frame: *mut TrapFrame,
     dynamic_child: bool,
     fault_record: Option<UserFaultRecord>,
+    #[cfg(any(
+        northstar_process_lifecycle_test,
+        northstar_user_fault_test,
+        northstar_frame_allocator_test
+    ))]
+    owned_frames: OwnedFrames,
+    #[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+    free_count_before_allocation: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +150,14 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     saved_frame: core::ptr::null_mut(),
     dynamic_child: false,
     fault_record: None,
+    #[cfg(any(
+        northstar_process_lifecycle_test,
+        northstar_user_fault_test,
+        northstar_frame_allocator_test
+    ))]
+    owned_frames: EMPTY_OWNED_FRAMES,
+    #[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+    free_count_before_allocation: 0,
 };
 const EMPTY_IDT_ENTRY: IdtEntry = IdtEntry {
     offset_low: 0,
@@ -145,6 +174,7 @@ static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
 static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
 static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
     [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
+static mut FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::new();
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
 #[unsafe(no_mangle)]
@@ -192,43 +222,16 @@ static mut OBSERVED_CHILD_SECOND_REAPED: bool = false;
 #[unsafe(no_mangle)]
 static mut IDLE_CONTEXT_ACTIVE: bool = false;
 
-static mut TASK_A_PML4: PageTable = PageTable([0; 512]);
-static mut TASK_A_PDPT: PageTable = PageTable([0; 512]);
-static mut TASK_A_PD: PageTable = PageTable([0; 512]);
-static mut TASK_A_PT: PageTable = PageTable([0; 512]);
-static mut TASK_B_PML4: PageTable = PageTable([0; 512]);
-static mut TASK_B_PDPT: PageTable = PageTable([0; 512]);
-static mut TASK_B_PD: PageTable = PageTable([0; 512]);
-static mut TASK_B_PT: PageTable = PageTable([0; 512]);
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-static mut TASK_C_PML4: PageTable = PageTable([0; 512]);
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-static mut TASK_C_PDPT: PageTable = PageTable([0; 512]);
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-static mut TASK_C_PD: PageTable = PageTable([0; 512]);
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-static mut TASK_C_PT: PageTable = PageTable([0; 512]);
-
-static mut USER_A_ELF_PAGES: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
-static mut USER_A_STACK: Page = Page([0; PAGE_SIZE]);
-static mut USER_B_CODE: Page = Page([0; PAGE_SIZE]);
-static mut USER_B_STACK: Page = Page([0; PAGE_SIZE]);
-static mut USER_B_PRIVATE: Page = Page([0; PAGE_SIZE]);
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-static mut PROCESS_CHILD_ELF_PAGES: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-static mut PROCESS_CHILD_STACK: Page = Page([0; PAGE_SIZE]);
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-static mut PROCESS_CHILD_PRIVATE: Page = Page([0; PAGE_SIZE]);
-static mut TASK_A_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
-static mut TASK_B_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-static mut PROCESS_CHILD_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
+static mut ELF_LOAD_SCRATCH: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
 static mut IDLE_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
 #[unsafe(no_mangle)]
 static mut IDLE_FPU_STATE: FpuState = FpuState([0; 512]);
 
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+#[cfg(any(
+    northstar_process_lifecycle_test,
+    northstar_user_fault_test,
+    northstar_frame_allocator_test
+))]
 static PROCESS_CHILD_ELF: &[u8] = include_bytes!(env!("NORTHSTAR_PROCESS_CHILD_ELF"));
 
 unsafe extern "C" {
@@ -513,7 +516,130 @@ unsafe fn map_user_page(
     true
 }
 
-fn copy_user_b_image() -> Result<(), &'static [u8]> {
+unsafe fn clear_physical_frame(physical_address: u64) {
+    let page = unsafe { &mut *(physical_address as *mut [u8; PAGE_SIZE]) };
+    zero_frame(page);
+}
+
+#[cfg(any(
+    northstar_process_lifecycle_test,
+    northstar_user_fault_test,
+    northstar_frame_allocator_test
+))]
+unsafe fn physical_frame_is_zero(physical_address: u64) -> bool {
+    unsafe { from_raw_parts(physical_address as *const u8, PAGE_SIZE) }
+        .iter()
+        .all(|byte| *byte == 0)
+}
+
+fn frame_allocator_mut() -> &'static mut FrameAllocator {
+    unsafe { &mut *addr_of_mut!(FRAME_ALLOCATOR) }
+}
+
+fn initialize_frame_allocator() {
+    let allocator = if cfg!(northstar_frame_allocator_test) {
+        match FrameAllocator::with_limit(FRAME_TEST_POOL_FRAMES) {
+            Ok(allocator) => allocator,
+            Err(_) => {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL invalid_frame_test_pool\r\n");
+                exit_qemu(0x11);
+            }
+        }
+    } else {
+        FrameAllocator::new()
+    };
+    *frame_allocator_mut() = allocator;
+    serial_write(b"NORTHSTAR_FRAME_POOL_READY start=");
+    serial_write_hex(FRAME_POOL_START);
+    serial_write(b" frames=");
+    serial_write_u32(frame_allocator_mut().total_count() as u32);
+    serial_write(b" free=");
+    serial_write_u32(frame_allocator_mut().free_count() as u32);
+    serial_write(b" source=qemu_pc_64m_bounded\r\n");
+}
+
+fn allocate_owned_frame(owned: &mut OwnedFrames) -> Option<u64> {
+    if owned.count == MAX_TASK_OWNED_FRAMES {
+        return None;
+    }
+    let index = frame_allocator_mut().allocate()?;
+    let Some(physical_address) = FrameAllocator::physical_address(index) else {
+        let _ = frame_allocator_mut().release(index);
+        return None;
+    };
+    unsafe { clear_physical_frame(physical_address) };
+    owned.addresses[owned.count] = physical_address;
+    owned.count += 1;
+    Some(physical_address)
+}
+
+fn release_owned_frames(owned: &mut OwnedFrames) -> bool {
+    let mut valid = true;
+    while owned.count != 0 {
+        owned.count -= 1;
+        let physical_address = owned.addresses[owned.count];
+        owned.addresses[owned.count] = 0;
+        if physical_address == 0 {
+            valid = false;
+            continue;
+        }
+        unsafe { clear_physical_frame(physical_address) };
+        let Some(index) = FrameAllocator::frame_index(physical_address) else {
+            valid = false;
+            continue;
+        };
+        if frame_allocator_mut().release(index).is_err() {
+            valid = false;
+        }
+    }
+    valid
+}
+
+fn allocate_owned_frames(owned: &mut OwnedFrames, requested: usize) -> Result<(), usize> {
+    let mut acquired = 0usize;
+    if requested > MAX_TASK_OWNED_FRAMES {
+        return Err(acquired);
+    }
+    while acquired < requested {
+        if allocate_owned_frame(owned).is_none() {
+            acquired = owned.count;
+            if !release_owned_frames(owned) {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL frame_allocation_rollback\r\n");
+                exit_qemu(0x11);
+            }
+            return Err(acquired);
+        }
+        acquired += 1;
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    northstar_process_lifecycle_test,
+    northstar_user_fault_test,
+    northstar_frame_allocator_test
+))]
+fn owned_frames_are_zero(owned: &OwnedFrames) -> bool {
+    owned.addresses[..owned.count]
+        .iter()
+        .all(|address| unsafe { physical_frame_is_zero(*address) })
+}
+
+fn owned_frames_are_disjoint(left: &OwnedFrames, right: &OwnedFrames) -> bool {
+    !left.addresses[..left.count]
+        .iter()
+        .any(|frame| right.addresses[..right.count].contains(frame))
+}
+
+#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+fn count_reused_frames(previous: &OwnedFrames, current: &OwnedFrames) -> usize {
+    previous.addresses[..previous.count]
+        .iter()
+        .filter(|frame| current.addresses[..current.count].contains(frame))
+        .count()
+}
+
+fn copy_user_b_image(destination: *mut u8) -> Result<(), &'static [u8]> {
     unsafe {
         let start = addr_of!(user_b_image_start) as usize;
         let end = addr_of!(user_b_image_end) as usize;
@@ -521,18 +647,14 @@ fn copy_user_b_image() -> Result<(), &'static [u8]> {
         if size == 0 || size > PAGE_SIZE {
             return Err(b"NORTHSTAR_KERNEL_FAIL invalid_builtin_user_image_size\r\n");
         }
-        copy_nonoverlapping(
-            start as *const u8,
-            addr_of_mut!(USER_B_CODE.0).cast::<u8>(),
-            size,
-        );
+        copy_nonoverlapping(start as *const u8, destination, size);
     }
     Ok(())
 }
 
 fn load_external_user_elf(elf_bytes: &[u8]) -> Result<LoadedImage, ElfError> {
     unsafe {
-        let frames = &mut *addr_of_mut!(USER_A_ELF_PAGES.0);
+        let frames = &mut *addr_of_mut!(ELF_LOAD_SCRATCH.0);
         load_elf(elf_bytes, USER_BASE, USER_ELF_WINDOW_END, frames)
     }
 }
@@ -553,97 +675,213 @@ fn report_elf_rejection(error: ElfError) -> ! {
 }
 
 fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage) -> bool {
-    if copy_user_b_image().is_err() || loaded.page_count == 0 || loaded.page_count > MAX_ELF_PAGES {
+    if loaded.page_count == 0 || loaded.page_count > MAX_ELF_PAGES {
         return false;
     }
     let nx_enabled = enable_nx_if_supported();
+    #[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+    let a_free_before = frame_allocator_mut().free_count();
+    let mut a_frames = EMPTY_OWNED_FRAMES;
+    if allocate_owned_frames(
+        &mut a_frames,
+        PAGE_TABLE_FRAME_COUNT + loaded.page_count + 2,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let a_cr3 = a_frames.addresses[0];
+    let a_pt = a_frames.addresses[3] as *mut u64;
     unsafe {
-        let a_stack_top = addr_of!(TASK_A_KERNEL_STACK) as u64 + PAGE_SIZE as u64;
-        let b_stack_top = addr_of!(TASK_B_KERNEL_STACK) as u64 + PAGE_SIZE as u64;
-        let a_pt = addr_of_mut!(TASK_A_PT.0).cast::<u64>();
-        let b_pt = addr_of_mut!(TASK_B_PT.0).cast::<u64>();
-        let a_cr3 = build_address_space(
-            addr_of_mut!(TASK_A_PML4.0).cast::<u64>(),
-            addr_of_mut!(TASK_A_PDPT.0).cast::<u64>(),
-            addr_of_mut!(TASK_A_PD.0).cast::<u64>(),
+        build_address_space(
+            a_cr3 as *mut u64,
+            a_frames.addresses[1] as *mut u64,
+            a_frames.addresses[2] as *mut u64,
             a_pt,
         );
-        let b_cr3 = build_address_space(
-            addr_of_mut!(TASK_B_PML4.0).cast::<u64>(),
-            addr_of_mut!(TASK_B_PDPT.0).cast::<u64>(),
-            addr_of_mut!(TASK_B_PD.0).cast::<u64>(),
-            b_pt,
-        );
-
-        let elf_page_base = addr_of!(USER_A_ELF_PAGES.0).cast::<u8>();
+        let scratch = addr_of!(ELF_LOAD_SCRATCH.0).cast::<u8>();
         for mapping in &loaded.mappings[..loaded.page_count] {
-            let physical = elf_page_base.add(mapping.frame_index * PAGE_SIZE);
+            let physical = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + mapping.frame_index];
+            copy_nonoverlapping(
+                scratch.add(mapping.frame_index * PAGE_SIZE),
+                physical as *mut u8,
+                PAGE_SIZE,
+            );
             if !map_user_page(
                 a_pt,
                 mapping.virtual_address,
-                physical,
+                physical as *const u8,
                 mapping.flags,
                 nx_enabled,
             ) {
+                release_owned_frames(&mut a_frames);
                 return false;
             }
         }
-        if !map_user_page(
+    }
+    let a_stack_frame = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count];
+    if !unsafe {
+        map_user_page(
             a_pt,
             USER_STACK_PAGE,
-            addr_of!(USER_A_STACK.0).cast::<u8>(),
+            a_stack_frame as *const u8,
             PF_R | PF_W,
             nx_enabled,
-        ) || !map_user_page(
+        )
+    } {
+        release_owned_frames(&mut a_frames);
+        return false;
+    }
+    let a_kernel_stack_top = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1]
+        + PAGE_SIZE as u64;
+
+    #[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+    let b_free_before = frame_allocator_mut().free_count();
+    let mut b_frames = EMPTY_OWNED_FRAMES;
+    if allocate_owned_frames(&mut b_frames, PAGE_TABLE_FRAME_COUNT + 4).is_err() {
+        release_owned_frames(&mut a_frames);
+        return false;
+    }
+    let b_cr3 = b_frames.addresses[0];
+    let b_pt = b_frames.addresses[3] as *mut u64;
+    unsafe {
+        build_address_space(
+            b_cr3 as *mut u64,
+            b_frames.addresses[1] as *mut u64,
+            b_frames.addresses[2] as *mut u64,
+            b_pt,
+        );
+    }
+    if let Err(error) = copy_user_b_image(b_frames.addresses[PAGE_TABLE_FRAME_COUNT] as *mut u8) {
+        serial_write(error);
+        release_owned_frames(&mut b_frames);
+        release_owned_frames(&mut a_frames);
+        return false;
+    }
+    if !unsafe {
+        map_user_page(
             b_pt,
             USER_CODE,
-            addr_of!(USER_B_CODE.0).cast::<u8>(),
+            b_frames.addresses[PAGE_TABLE_FRAME_COUNT] as *const u8,
             PF_R | PF_X,
             nx_enabled,
-        ) || !map_user_page(
+        )
+    } || !unsafe {
+        map_user_page(
             b_pt,
             USER_STACK_PAGE,
-            addr_of!(USER_B_STACK.0).cast::<u8>(),
+            b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 1] as *const u8,
             PF_R | PF_W,
             nx_enabled,
-        ) || !map_user_page(
+        )
+    } || !unsafe {
+        map_user_page(
             b_pt,
             USER_PRIVATE_PAGE,
-            addr_of!(USER_B_PRIVATE.0).cast::<u8>(),
+            b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 2] as *const u8,
             PF_R | PF_W,
             nx_enabled,
-        ) {
-            return false;
-        }
+        )
+    } {
+        release_owned_frames(&mut b_frames);
+        release_owned_frames(&mut a_frames);
+        return false;
+    }
+    let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3] + PAGE_SIZE as u64;
+    let Some(a_code_index) = loaded.mappings[..loaded.page_count]
+        .iter()
+        .find(|mapping| mapping.virtual_address == USER_CODE && mapping.flags & PF_X != 0)
+        .map(|mapping| mapping.frame_index)
+    else {
+        release_owned_frames(&mut b_frames);
+        release_owned_frames(&mut a_frames);
+        return false;
+    };
+    let a_code_frame = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + a_code_index];
+    let b_code_frame = b_frames.addresses[PAGE_TABLE_FRAME_COUNT];
+    if !owned_frames_are_disjoint(&a_frames, &b_frames)
+        || a_cr3 == b_cr3
+        || a_code_frame == b_code_frame
+    {
+        release_owned_frames(&mut b_frames);
+        release_owned_frames(&mut a_frames);
+        return false;
+    }
 
+    unsafe {
         addr_of_mut!(RUNTIME_TASKS).write([
             RuntimeTask {
                 task_id: task_a,
                 cr3: a_cr3,
-                kernel_stack_top: a_stack_top,
+                kernel_stack_top: a_kernel_stack_top,
                 user_entry: loaded.entry,
                 saved_frame: core::ptr::null_mut(),
                 dynamic_child: false,
                 fault_record: None,
+                #[cfg(any(
+                    northstar_process_lifecycle_test,
+                    northstar_user_fault_test,
+                    northstar_frame_allocator_test
+                ))]
+                owned_frames: a_frames,
+                #[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+                free_count_before_allocation: a_free_before,
             },
             RuntimeTask {
                 task_id: task_b,
                 cr3: b_cr3,
-                kernel_stack_top: b_stack_top,
+                kernel_stack_top: b_kernel_stack_top,
                 user_entry: USER_CODE,
                 saved_frame: core::ptr::null_mut(),
                 dynamic_child: false,
                 fault_record: None,
+                #[cfg(any(
+                    northstar_process_lifecycle_test,
+                    northstar_user_fault_test,
+                    northstar_frame_allocator_test
+                ))]
+                owned_frames: b_frames,
+                #[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+                free_count_before_allocation: b_free_before,
             },
             EMPTY_RUNTIME_TASK,
         ]);
-        set_tss_rsp0(a_stack_top);
+        set_tss_rsp0(a_kernel_stack_top);
+        write_bytes(
+            addr_of_mut!(ELF_LOAD_SCRATCH.0).cast::<u8>(),
+            0,
+            size_of::<ElfPageSet>(),
+        );
     }
+    serial_write(b"NORTHSTAR_FRAME_TASK_ISOLATION task_a=");
+    serial_write_u32(task_a.get());
+    serial_write(b" task_b=");
+    serial_write_u32(task_b.get());
+    serial_write(b" a_cr3=");
+    serial_write_hex(a_cr3);
+    serial_write(b" b_cr3=");
+    serial_write_hex(b_cr3);
+    serial_write(b" a_code=");
+    serial_write_hex(a_code_frame);
+    serial_write(b" b_code=");
+    serial_write_hex(b_code_frame);
+    serial_write(b" a_stack=");
+    serial_write_hex(a_stack_frame);
+    serial_write(b" b_stack=");
+    serial_write_hex(b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 1]);
+    serial_write(b" unique=1 user_window=private supervisor_identity=1\r\n");
     true
 }
 
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-fn create_process_child(kernel: &mut Kernel) -> Option<TaskId> {
+#[cfg(any(
+    northstar_process_lifecycle_test,
+    northstar_user_fault_test,
+    northstar_frame_allocator_test
+))]
+fn create_process_child(
+    kernel: &mut Kernel,
+    expected_reuse: Option<(&OwnedFrames, u32)>,
+) -> Option<TaskId> {
     let slot = 2usize;
     if slot >= MAX_RUNTIME_TASKS
         || unsafe { addr_of!(RUNTIME_TASKS).read()[slot].task_id != ROOT_TASK_ID }
@@ -652,7 +890,7 @@ fn create_process_child(kernel: &mut Kernel) -> Option<TaskId> {
     }
 
     let loaded = unsafe {
-        let frames = &mut *addr_of_mut!(PROCESS_CHILD_ELF_PAGES.0);
+        let frames = &mut *addr_of_mut!(ELF_LOAD_SCRATCH.0);
         load_elf(PROCESS_CHILD_ELF, USER_BASE, USER_ELF_WINDOW_END, frames)
     }
     .ok()?;
@@ -660,10 +898,105 @@ fn create_process_child(kernel: &mut Kernel) -> Option<TaskId> {
         return None;
     }
 
+    let free_before = frame_allocator_mut().free_count();
+    let mut owned_frames = EMPTY_OWNED_FRAMES;
+    let requested_frames = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 3;
+    if let Err(_acquired) = allocate_owned_frames(&mut owned_frames, requested_frames) {
+        #[cfg(northstar_frame_allocator_test)]
+        {
+            serial_write(b"NORTHSTAR_FRAME_ALLOC_FAILED requested=");
+            serial_write_u32(requested_frames as u32);
+            serial_write(b" acquired=");
+            serial_write_u32(_acquired as u32);
+            serial_write(b" free_before=");
+            serial_write_u32(free_before as u32);
+            serial_write(b" free_after=");
+            serial_write_u32(frame_allocator_mut().free_count() as u32);
+            serial_write(b" rollback=1\r\n");
+        }
+        return None;
+    }
+    if !owned_frames_are_zero(&owned_frames) {
+        let _ = release_owned_frames(&mut owned_frames);
+        return None;
+    }
+    let reused_frames = if let Some((previous, _)) = expected_reuse {
+        let reused = count_reused_frames(previous, &owned_frames);
+        if reused != previous.count {
+            let _ = release_owned_frames(&mut owned_frames);
+            return None;
+        }
+        reused
+    } else {
+        0
+    };
+
     #[cfg(northstar_process_lifecycle_test)]
     let job_id = 5000 + unsafe { addr_of!(OBSERVED_CHILD_EXECUTIONS).read() as u64 };
     #[cfg(northstar_user_fault_test)]
     let job_id = 6000 + unsafe { addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() as u64 };
+    #[cfg(northstar_frame_allocator_test)]
+    let job_id = 7000;
+
+    let nx_enabled = enable_nx_if_supported();
+    let cr3 = owned_frames.addresses[0];
+    let pt = owned_frames.addresses[3] as *mut u64;
+    unsafe {
+        build_address_space(
+            cr3 as *mut u64,
+            owned_frames.addresses[1] as *mut u64,
+            owned_frames.addresses[2] as *mut u64,
+            pt,
+        );
+        let elf_page_base = addr_of!(ELF_LOAD_SCRATCH.0).cast::<u8>();
+        for mapping in &loaded.mappings[..loaded.page_count] {
+            let physical = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + mapping.frame_index];
+            copy_nonoverlapping(
+                elf_page_base.add(mapping.frame_index * PAGE_SIZE),
+                physical as *mut u8,
+                PAGE_SIZE,
+            );
+            if !map_user_page(
+                pt,
+                mapping.virtual_address,
+                physical as *const u8,
+                mapping.flags,
+                nx_enabled,
+            ) {
+                let _ = release_owned_frames(&mut owned_frames);
+                return None;
+            }
+        }
+    }
+    let user_stack = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count];
+    let private_page = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1];
+    let kernel_stack = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 2];
+    if !unsafe {
+        map_user_page(
+            pt,
+            USER_STACK_PAGE,
+            user_stack as *const u8,
+            PF_R | PF_W,
+            nx_enabled,
+        ) && map_user_page(
+            pt,
+            USER_PRIVATE_PAGE,
+            private_page as *const u8,
+            PF_R | PF_W,
+            nx_enabled,
+        )
+    } {
+        let _ = release_owned_frames(&mut owned_frames);
+        return None;
+    }
+    let running_tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    if !owned_frames_are_disjoint(&owned_frames, &running_tasks[0].owned_frames)
+        || !owned_frames_are_disjoint(&owned_frames, &running_tasks[1].owned_frames)
+    {
+        let _ = release_owned_frames(&mut owned_frames);
+        return None;
+    }
+
     let task_id = match root_dispatch(
         kernel,
         Syscall::CreateTask {
@@ -674,62 +1007,48 @@ fn create_process_child(kernel: &mut Kernel) -> Option<TaskId> {
         },
     ) {
         Ok(KernelReply::TaskCreated(task_id)) => task_id,
-        _ => return None,
-    };
-
-    let nx_enabled = enable_nx_if_supported();
-    let (cr3, stack_top) = unsafe {
-        let pml4 = addr_of_mut!(TASK_C_PML4.0).cast::<u64>();
-        let pdpt = addr_of_mut!(TASK_C_PDPT.0).cast::<u64>();
-        let pd = addr_of_mut!(TASK_C_PD.0).cast::<u64>();
-        let pt = addr_of_mut!(TASK_C_PT.0).cast::<u64>();
-        let cr3 = build_address_space(pml4, pdpt, pd, pt);
-        let elf_page_base = addr_of!(PROCESS_CHILD_ELF_PAGES.0).cast::<u8>();
-        for mapping in &loaded.mappings[..loaded.page_count] {
-            let physical = elf_page_base.add(mapping.frame_index * PAGE_SIZE);
-            if !map_user_page(
-                pt,
-                mapping.virtual_address,
-                physical,
-                mapping.flags,
-                nx_enabled,
-            ) {
-                return None;
-            }
-        }
-        if !map_user_page(
-            pt,
-            USER_STACK_PAGE,
-            addr_of!(PROCESS_CHILD_STACK.0).cast::<u8>(),
-            PF_R | PF_W,
-            nx_enabled,
-        ) || !map_user_page(
-            pt,
-            USER_PRIVATE_PAGE,
-            addr_of!(PROCESS_CHILD_PRIVATE.0).cast::<u8>(),
-            PF_R | PF_W,
-            nx_enabled,
-        ) {
+        _ => {
+            let _ = release_owned_frames(&mut owned_frames);
             return None;
         }
-        let stack_top = addr_of!(PROCESS_CHILD_KERNEL_STACK) as u64 + PAGE_SIZE as u64;
-        let runtime = RuntimeTask {
-            task_id,
-            cr3,
-            kernel_stack_top: stack_top,
-            user_entry: loaded.entry,
-            saved_frame: core::ptr::null_mut(),
-            dynamic_child: true,
-            fault_record: None,
-        };
+    };
+    let stack_top = kernel_stack + PAGE_SIZE as u64;
+    let runtime = RuntimeTask {
+        task_id,
+        cr3,
+        kernel_stack_top: stack_top,
+        user_entry: loaded.entry,
+        saved_frame: core::ptr::null_mut(),
+        dynamic_child: true,
+        fault_record: None,
+        owned_frames,
+        #[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+        free_count_before_allocation: free_before,
+    };
+    unsafe {
         addr_of_mut!(RUNTIME_TASKS)
             .cast::<RuntimeTask>()
             .add(slot)
             .write(runtime);
         let fpu_states = addr_of_mut!(USER_FPU_STATES).cast::<FpuState>();
         copy_nonoverlapping(fpu_states, fpu_states.add(slot), 1);
-        (cr3, stack_top)
-    };
+        write_bytes(
+            addr_of_mut!(ELF_LOAD_SCRATCH.0).cast::<u8>(),
+            0,
+            size_of::<ElfPageSet>(),
+        );
+    }
+    if let Some((previous, old_task_id)) = expected_reuse {
+        serial_write(b"NORTHSTAR_FRAME_REUSE_ZERO_OK old_task=");
+        serial_write_u32(old_task_id);
+        serial_write(b" new_task=");
+        serial_write_u32(task_id.get());
+        serial_write(b" old_frames=");
+        serial_write_u32(previous.count as u32);
+        serial_write(b" reused=");
+        serial_write_u32(reused_frames as u32);
+        serial_write(b" all_zero=1\r\n");
+    }
     serial_write(b"NORTHSTAR_CHILD_SPAWN_OK task=");
     serial_write_u32(task_id.get());
     serial_write(b" parent=1 class=untrusted_skill source=kernel_preloaded_elf64 cr3=");
@@ -738,6 +1057,12 @@ fn create_process_child(kernel: &mut Kernel) -> Option<TaskId> {
     serial_write_hex(stack_top);
     serial_write(b" verified_pages=");
     serial_write_u32(loaded.page_count as u32);
+    serial_write(b" frames=");
+    serial_write_u32(owned_frames.count as u32);
+    serial_write(b" free_before=");
+    serial_write_u32(free_before as u32);
+    serial_write(b" free_after=");
+    serial_write_u32(frame_allocator_mut().free_count() as u32);
     serial_write(b"\r\n");
     #[cfg(northstar_user_fault_test)]
     unsafe {
@@ -751,68 +1076,24 @@ fn create_process_child(kernel: &mut Kernel) -> Option<TaskId> {
 }
 
 #[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-fn clear_process_child_resources() {
+fn clear_process_child_resources(runtime: &RuntimeTask) -> bool {
+    let mut owned = runtime.owned_frames;
+    let released = release_owned_frames(&mut owned);
     unsafe {
-        write_bytes(addr_of_mut!(TASK_C_PML4.0).cast::<u8>(), 0, PAGE_SIZE);
-        write_bytes(addr_of_mut!(TASK_C_PDPT.0).cast::<u8>(), 0, PAGE_SIZE);
-        write_bytes(addr_of_mut!(TASK_C_PD.0).cast::<u8>(), 0, PAGE_SIZE);
-        write_bytes(addr_of_mut!(TASK_C_PT.0).cast::<u8>(), 0, PAGE_SIZE);
-        write_bytes(
-            addr_of_mut!(PROCESS_CHILD_ELF_PAGES.0).cast::<u8>(),
-            0,
-            size_of::<ElfPageSet>(),
-        );
-        write_bytes(
-            addr_of_mut!(PROCESS_CHILD_STACK.0).cast::<u8>(),
-            0,
-            PAGE_SIZE,
-        );
-        write_bytes(
-            addr_of_mut!(PROCESS_CHILD_PRIVATE.0).cast::<u8>(),
-            0,
-            PAGE_SIZE,
-        );
-        write_bytes(
-            addr_of_mut!(PROCESS_CHILD_KERNEL_STACK.0).cast::<u8>(),
-            0,
-            PAGE_SIZE,
-        );
         addr_of_mut!(USER_FPU_STATES)
             .cast::<FpuState>()
             .add(2)
             .write(FpuState([0; 512]));
     }
+    released && owned.count == 0
 }
 
-#[cfg(northstar_user_fault_test)]
-fn process_child_resources_are_zero() -> bool {
-    unsafe {
-        let is_zero = |pointer: *const u8, length: usize| {
-            from_raw_parts(pointer, length)
-                .iter()
-                .all(|byte| *byte == 0)
-        };
-        is_zero(addr_of!(TASK_C_PML4.0).cast::<u8>(), PAGE_SIZE)
-            && is_zero(addr_of!(TASK_C_PDPT.0).cast::<u8>(), PAGE_SIZE)
-            && is_zero(addr_of!(TASK_C_PD.0).cast::<u8>(), PAGE_SIZE)
-            && is_zero(addr_of!(TASK_C_PT.0).cast::<u8>(), PAGE_SIZE)
-            && is_zero(
-                addr_of!(PROCESS_CHILD_ELF_PAGES.0).cast::<u8>(),
-                size_of::<ElfPageSet>(),
-            )
-            && is_zero(addr_of!(PROCESS_CHILD_STACK.0).cast::<u8>(), PAGE_SIZE)
-            && is_zero(addr_of!(PROCESS_CHILD_PRIVATE.0).cast::<u8>(), PAGE_SIZE)
-            && is_zero(
-                addr_of!(PROCESS_CHILD_KERNEL_STACK.0).cast::<u8>(),
-                PAGE_SIZE,
-            )
-            && is_zero(
-                addr_of!(USER_FPU_STATES)
-                    .cast::<FpuState>()
-                    .add(2)
-                    .cast::<u8>(),
-                size_of::<FpuState>(),
-            )
+#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+fn poison_child_frames_for_test(owned: &OwnedFrames) {
+    for physical_address in &owned.addresses[..owned.count] {
+        unsafe {
+            write_bytes(*physical_address as *mut u8, 0xa5, PAGE_SIZE);
+        }
     }
 }
 
@@ -872,10 +1153,42 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
                     .write(addr_of!(OBSERVED_USER_FAULT_REAPS).read().saturating_add(1));
             }
         }
-        clear_process_child_resources();
+        let free_before_reclaim = frame_allocator_mut().free_count();
+        poison_child_frames_for_test(&runtime.owned_frames);
+        if !clear_process_child_resources(&runtime) {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL child_frame_release task=");
+            serial_write_u32(retired_id.get());
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        let frames_zero = owned_frames_are_zero(&runtime.owned_frames);
+        let free_after_reclaim = frame_allocator_mut().free_count();
+        if !frames_zero
+            || free_after_reclaim != runtime.free_count_before_allocation
+            || free_after_reclaim != free_before_reclaim + runtime.owned_frames.count
+        {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL child_frame_reclaim_invariant task=");
+            serial_write_u32(retired_id.get());
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        serial_write(b"NORTHSTAR_FRAME_RECLAIM task=");
+        serial_write_u32(retired_id.get());
+        serial_write(b" frames=");
+        serial_write_u32(runtime.owned_frames.count as u32);
+        serial_write(b" free_before=");
+        serial_write_u32(free_before_reclaim as u32);
+        serial_write(b" free_after=");
+        serial_write_u32(free_after_reclaim as u32);
+        serial_write(b" restored=1 zeroed=1\r\n");
+        serial_write(b"NORTHSTAR_FRAME_RECLAIM_OK task=");
+        serial_write_u32(retired_id.get());
+        serial_write(b" frames=");
+        serial_write_u32(runtime.owned_frames.count as u32);
+        serial_write(b" restored=1 zeroed=1\r\n");
         #[cfg(northstar_user_fault_test)]
         if let Some(fault) = runtime.fault_record {
-            if !process_child_resources_are_zero() {
+            if !frames_zero {
                 serial_write(b"NORTHSTAR_KERNEL_FAIL fault_child_resources_not_cleared task=");
                 serial_write_u32(retired_id.get());
                 serial_write(b"\r\n");
@@ -890,7 +1203,9 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
             }
             serial_write(b"NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=");
             serial_write_u32(retired_id.get());
-            serial_write(b" page_tables=zero elf_pages=zero user_stack=zero private_page=zero kernel_stack=zero fpu_state=zero\r\n");
+            serial_write(b" frames=");
+            serial_write_u32(runtime.owned_frames.count as u32);
+            serial_write(b" zero=1 fpu_state=zero\r\n");
             serial_write(b"NORTHSTAR_USER_FAULT_REAPED task=");
             serial_write_u32(retired_id.get());
             serial_write(b" vector=");
@@ -911,9 +1226,9 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
         serial_write_u32(retired_id.get());
         serial_write(b" slot=");
         serial_write_u32(slot as u32);
-        serial_write(
-            b" mailbox=empty mappings=cleared user_stack=cleared kernel_stack=cleared\r\n",
-        );
+        serial_write(b" mailbox=empty frames_released=");
+        serial_write_u32(runtime.owned_frames.count as u32);
+        serial_write(b" frames_zero=1 free_restored=1\r\n");
 
         #[cfg(northstar_process_lifecycle_test)]
         if retired_id.get() == 5 {
@@ -923,7 +1238,10 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
         #[cfg(northstar_process_lifecycle_test)]
         if retired_id.get() == 4 && !unsafe { addr_of!(OBSERVED_CHILD_FIRST_REAPED).read() } {
             unsafe { addr_of_mut!(OBSERVED_CHILD_FIRST_REAPED).write(true) };
-            let replacement = match create_process_child(kernel) {
+            let replacement = match create_process_child(
+                kernel,
+                Some((&runtime.owned_frames, retired_id.get())),
+            ) {
                 Some(task_id) => task_id,
                 None => {
                     serial_write(b"NORTHSTAR_KERNEL_FAIL child_slot_reuse_spawn\r\n");
@@ -943,7 +1261,10 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
         }
         #[cfg(northstar_user_fault_test)]
         if matches!(retired_id.get(), 4 | 5) {
-            let replacement = match create_process_child(kernel) {
+            let replacement = match create_process_child(
+                kernel,
+                Some((&runtime.owned_frames, retired_id.get())),
+            ) {
                 Some(task_id) => task_id,
                 None => {
                     serial_write(b"NORTHSTAR_KERNEL_FAIL fault_child_slot_reuse_spawn\r\n");
@@ -1175,16 +1496,26 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (2, 20) => {
             let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
             let child = tasks[2];
+            let child_user_stack = child.owned_frames.addresses[child.owned_frames.count - 3];
+            let child_private = child.owned_frames.addresses[child.owned_frames.count - 2];
+            let task_a_user_stack =
+                tasks[0].owned_frames.addresses[tasks[0].owned_frames.count - 2];
+            let task_b_user_stack =
+                tasks[1].owned_frames.addresses[tasks[1].owned_frames.count - 3];
             let unique = child.dynamic_child
                 && child.task_id.get() == current_id()
+                && child.owned_frames.count >= PAGE_TABLE_FRAME_COUNT + 3
                 && child.cr3 != 0
                 && child.cr3 != tasks[0].cr3
                 && child.cr3 != tasks[1].cr3
                 && child.kernel_stack_top != tasks[0].kernel_stack_top
                 && child.kernel_stack_top != tasks[1].kernel_stack_top
-                && addr_of!(PROCESS_CHILD_STACK) as u64 != addr_of!(USER_A_STACK) as u64
-                && addr_of!(PROCESS_CHILD_STACK) as u64 != addr_of!(USER_B_STACK) as u64
-                && addr_of!(PROCESS_CHILD_PRIVATE) as u64 != addr_of!(USER_B_PRIVATE) as u64;
+                && child_user_stack != task_a_user_stack
+                && child_user_stack != task_b_user_stack
+                && child_private != tasks[1].owned_frames.addresses
+                    [tasks[1].owned_frames.count - 2]
+                && owned_frames_are_disjoint(&child.owned_frames, &tasks[0].owned_frames)
+                && owned_frames_are_disjoint(&child.owned_frames, &tasks[1].owned_frames);
             if !unique {
                 serial_write(b"NORTHSTAR_KERNEL_FAIL child_resource_alias\r\n");
                 return -1;
@@ -2225,6 +2556,55 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_frame_allocator_test)]
+fn verify_frame_allocator_exhaustion(kernel: &mut Kernel) {
+    let free_before = frame_allocator_mut().free_count();
+    let partial_attempt = create_process_child(kernel, None);
+    let free_after_partial = frame_allocator_mut().free_count();
+    let slot_empty = unsafe { addr_of!(RUNTIME_TASKS).read()[2].task_id == ROOT_TASK_ID };
+    if partial_attempt.is_some()
+        || free_after_partial != free_before
+        || !slot_empty
+        || kernel.lookup_task_id(4).is_some()
+        || free_before == 0
+    {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL frame_partial_rollback_test\r\n");
+        exit_qemu(0x11);
+    }
+    serial_write(b"NORTHSTAR_FRAME_PARTIAL_ROLLBACK_OK free_before=");
+    serial_write_u32(free_before as u32);
+    serial_write(b" free_after=");
+    serial_write_u32(free_after_partial as u32);
+    serial_write(b" child_unregistered=1\r\n");
+
+    let mut pressure = EMPTY_OWNED_FRAMES;
+    while allocate_owned_frame(&mut pressure).is_some() {}
+    if pressure.count != free_before || frame_allocator_mut().free_count() != 0 {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL frame_pool_not_exhausted\r\n");
+        exit_qemu(0x11);
+    }
+    let exhausted_attempt = create_process_child(kernel, None);
+    if exhausted_attempt.is_some()
+        || frame_allocator_mut().free_count() != 0
+        || unsafe { addr_of!(RUNTIME_TASKS).read()[2].task_id != ROOT_TASK_ID }
+        || kernel.lookup_task_id(4).is_some()
+    {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL frame_exhaustion_test\r\n");
+        exit_qemu(0x11);
+    }
+    let pressure_snapshot = pressure;
+    if !release_owned_frames(&mut pressure)
+        || !owned_frames_are_zero(&pressure_snapshot)
+        || frame_allocator_mut().free_count() != free_before
+    {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL frame_pressure_release\r\n");
+        exit_qemu(0x11);
+    }
+    serial_write(b"NORTHSTAR_FRAME_EXHAUSTION_OK child_rejected=1 free_during=0 free_after=");
+    serial_write_u32(frame_allocator_mut().free_count() as u32);
+    serial_write(b" partial_rollback=1 active_tasks=2\r\n");
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main() -> ! {
     serial_init();
@@ -2239,6 +2619,7 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
 
+    initialize_frame_allocator();
     let mut kernel = Kernel::boot();
     let root_principal = ROOT_PRINCIPAL_ID.get();
     let root_task = kernel.root_task_id();
@@ -2307,8 +2688,10 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_KERNEL_FAIL user_task_image_setup\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(northstar_frame_allocator_test)]
+    verify_frame_allocator_exhaustion(&mut kernel);
     #[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
-    if create_process_child(&mut kernel).is_none() {
+    if create_process_child(&mut kernel, None).is_none() {
         serial_write(b"NORTHSTAR_KERNEL_FAIL root_child_spawn\r\n");
         exit_qemu(0x11);
     }
