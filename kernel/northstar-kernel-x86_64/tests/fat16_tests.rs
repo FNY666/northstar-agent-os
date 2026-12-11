@@ -71,12 +71,24 @@ impl MemoryDisk {
     }
 
     fn set_root_entry(&mut self, name: &[u8; 11], attributes: u8, cluster: u16, size: u32) {
+        self.set_root_entry_at(0, name, attributes, cluster, size);
+    }
+
+    fn set_root_entry_at(
+        &mut self,
+        slot: usize,
+        name: &[u8; 11],
+        attributes: u8,
+        cluster: u16,
+        size: u32,
+    ) {
         let sector = self.sectors.entry(ROOT_START).or_insert([0; SECTOR_SIZE]);
-        sector[..32].fill(0);
-        sector[..11].copy_from_slice(name);
-        sector[11] = attributes;
-        put_u16(sector, 26, cluster);
-        put_u32(sector, 28, size);
+        let offset = slot * 32;
+        sector[offset..offset + 32].fill(0);
+        sector[offset..offset + 11].copy_from_slice(name);
+        sector[offset + 11] = attributes;
+        put_u16(sector, offset + 26, cluster);
+        put_u32(sector, offset + 28, size);
     }
 
     fn set_fat_entry(&mut self, cluster: u16, value: u16) {
@@ -167,6 +179,30 @@ fn opens_a_file_and_reads_bounded_ranges_across_sector_and_cluster_boundaries() 
     assert_eq!(volume.read_file_at(&mut disk, file, 600, &mut eof), Ok(0));
     assert_eq!(volume.read_file_at(&mut disk, file, 700, &mut eof), Ok(0));
     assert_eq!(eof, [0xa5; 4]);
+}
+
+#[test]
+fn lists_only_regular_short_names_and_rejects_a_full_output_buffer() {
+    let mut disk = MemoryDisk::new();
+    disk.set_root_entry_at(1, b"CHILD   ELF", 0x20, 4, 128);
+    disk.set_root_entry_at(2, b"SUBDIR     ", 0x10, 5, 0);
+    disk.set_root_entry_at(3, b"VOLUME     ", 0x08, 0, 0);
+    disk.set_root_entry_at(4, b"LONGNA~1TXT", 0x0f, 0, 0);
+    disk.set_root_entry_at(5, b"DELETED TXT", 0x20, 6, 12);
+    disk.sectors.get_mut(&ROOT_START).unwrap()[5 * 32] = 0xe5;
+    let volume = mounted(&mut disk);
+
+    let mut names = [[0xa5; 11]; 3];
+    assert_eq!(volume.list_root_files(&mut disk, &mut names), Ok(2));
+    assert_eq!(&names[0], b"INIT    ELF");
+    assert_eq!(&names[1], b"CHILD   ELF");
+    assert_eq!(names[2], [0xa5; 11]);
+
+    let mut too_small = [[0; 11]; 1];
+    assert_eq!(
+        volume.list_root_files(&mut disk, &mut too_small),
+        Err(Error::RootDirectoryTooLarge)
+    );
 }
 
 #[test]

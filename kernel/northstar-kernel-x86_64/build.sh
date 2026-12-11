@@ -18,6 +18,8 @@ mkdir -p "$BUILD_DIR"
 if [ "${NORTHSTAR_FAT16_BOOT:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ] \
+  || [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
+  || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_TEST+x}" = x ]; then
   echo "FAT16 boot build: enabling size optimization for the 120-sector BIOS payload cap"
   CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_TARGET_DIR="$BUILD_DIR/cargo-target" cargo build \
@@ -39,6 +41,12 @@ objcopy -O binary "$KERNEL_ELF" "$KERNEL_PAYLOAD"
 
 if [ "${NORTHSTAR_USER_ELF+x}" = x ]; then
   cp "$NORTHSTAR_USER_ELF" "$USER_ELF"
+elif [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
+  || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ]; then
+  USER_OBJ="$BUILD_DIR/user-task-root-shell.o"
+  as --64 "$ROOT/src/user_task_root_shell.S" -o "$USER_OBJ"
+  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+    -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-fat16-abi.o"
   as --64 "$ROOT/src/user_task_a_fat16_abi.S" -o "$USER_OBJ"

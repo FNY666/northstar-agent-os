@@ -38,6 +38,7 @@ pub enum Error<E> {
     IsDirectory,
     EmptyFile,
     FileTooLarge,
+    RootDirectoryTooLarge,
     InvalidStartCluster,
     InvalidFatTable,
     FreeCluster,
@@ -65,6 +66,7 @@ impl<E> Error<E> {
             Self::IsDirectory => "IsDirectory",
             Self::EmptyFile => "EmptyFile",
             Self::FileTooLarge => "FileTooLarge",
+            Self::RootDirectoryTooLarge => "RootDirectoryTooLarge",
             Self::InvalidStartCluster => "InvalidStartCluster",
             Self::InvalidFatTable => "InvalidFatTable",
             Self::FreeCluster => "FreeCluster",
@@ -395,6 +397,40 @@ impl Volume {
             return Err(Error::ChainTooShort);
         }
         Ok(written)
+    }
+
+    /// Copy regular-file short names from the fixed root directory into a bounded output.
+    /// Directories, volume labels, deleted entries, and long-name records are skipped.
+    pub fn list_root_files<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        output: &mut [[u8; 11]],
+    ) -> Result<usize, Error<D::Error>> {
+        let mut sector = [0u8; SECTOR_SIZE];
+        let mut scanned = 0u16;
+        let mut count = 0usize;
+        for sector_index in 0..self.root_dir_sectors {
+            let lba = self
+                .root_start
+                .checked_add(sector_index)
+                .ok_or(Error::InvalidGeometry)?;
+            self.read_checked(device, lba, &mut sector)?;
+            for entry in sector.chunks_exact(32) {
+                if scanned == self.root_entries || entry[0] == 0 {
+                    return Ok(count);
+                }
+                scanned += 1;
+                if entry[0] == 0xe5 || entry[11] == 0x0f || entry[11] & 0x18 != 0 {
+                    continue;
+                }
+                if count == output.len() {
+                    return Err(Error::RootDirectoryTooLarge);
+                }
+                output[count].copy_from_slice(&entry[..11]);
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     fn validate_file_chain<D: SectorDevice>(

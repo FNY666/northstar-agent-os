@@ -100,6 +100,18 @@ const SYS_FS_CLOSE: u64 = 12;
 const SYS_PROCESS_SPAWN: u64 = 13;
 #[cfg(northstar_fat16_boot)]
 const SYS_PROCESS_WAIT: u64 = 14;
+#[cfg(northstar_fat16_boot)]
+const SYS_TTY_READ_LINE: u64 = 15;
+#[cfg(northstar_fat16_boot)]
+const SYS_TTY_WRITE: u64 = 16;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_LIST: u64 = 17;
+#[cfg(northstar_fat16_boot)]
+const MAX_TTY_LINE_BYTES: usize = 128;
+#[cfg(northstar_fat16_boot)]
+const MAX_TTY_WRITE_BYTES: usize = 512;
+#[cfg(northstar_fat16_boot)]
+const MAX_FS_LIST_ENTRIES: usize = 32;
 const ABI_PERMISSION_DENIED: i64 = -2;
 const ABI_TASK_NOT_FOUND: i64 = -3;
 const ABI_INVALID_STATE: i64 = -4;
@@ -256,6 +268,15 @@ static mut FAT16_DEVICE_SECTORS: u32 = 0;
 static mut FAT16_READ_SCRATCH: [u8; MAX_READ_BYTES] = [0; MAX_READ_BYTES];
 #[cfg(northstar_fat16_boot)]
 static mut PROCESS_ELF_SCRATCH: [u8; MAX_PROCESS_ELF_BYTES] = [0; MAX_PROCESS_ELF_BYTES];
+#[cfg(northstar_fat16_boot)]
+static mut TTY_LINE_SCRATCH: [u8; MAX_TTY_LINE_BYTES] = [0; MAX_TTY_LINE_BYTES];
+#[cfg(northstar_fat16_boot)]
+static mut TTY_WRITE_SCRATCH: [u8; MAX_TTY_WRITE_BYTES] = [0; MAX_TTY_WRITE_BYTES];
+#[cfg(northstar_fat16_boot)]
+static mut FAT16_ROOT_LIST_SCRATCH: [[u8; 11]; MAX_FS_LIST_ENTRIES] =
+    [[0; 11]; MAX_FS_LIST_ENTRIES];
+#[cfg(northstar_fat16_boot)]
+static mut SERIAL_SKIP_NEXT_LF: bool = false;
 static mut NX_ENABLED: bool = false;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
@@ -365,6 +386,20 @@ fn port_out(port: u16, value: u8) {
     }
 }
 
+#[cfg(northstar_fat16_boot)]
+fn port_in(port: u16) -> u8 {
+    let value: u8;
+    unsafe {
+        asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}
+
 fn fpu_features_available() -> bool {
     let required = (1 << 24) | (1 << 25) | (1 << 26); // FXSR, SSE, SSE2
     core::arch::x86_64::__cpuid(1).edx & required == required
@@ -439,6 +474,95 @@ fn serial_write(text: &[u8]) {
     for &byte in text {
         serial_write_byte(byte);
     }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn serial_read_byte() -> u8 {
+    loop {
+        if port_in(0x3fd) & 0x01 != 0 {
+            return port_in(0x3f8);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
+    let Ok(capacity) = usize::try_from(capacity) else {
+        return ABI_READ_TOO_LARGE;
+    };
+    if capacity == 0 || capacity > MAX_TTY_LINE_BYTES {
+        return ABI_READ_TOO_LARGE;
+    }
+    if !user_range_is_accessible(index, address, capacity, true) {
+        return ABI_BAD_ADDRESS;
+    }
+    let scratch = unsafe { &mut *addr_of_mut!(TTY_LINE_SCRATCH) };
+    let mut length = 0usize;
+    let mut discarded = 0usize;
+    loop {
+        let byte = serial_read_byte();
+        if unsafe { addr_of!(SERIAL_SKIP_NEXT_LF).read() } {
+            unsafe { addr_of_mut!(SERIAL_SKIP_NEXT_LF).write(false) };
+            if byte == b'\n' {
+                continue;
+            }
+        }
+        match byte {
+            b'\r' | b'\n' => {
+                if byte == b'\r' {
+                    unsafe { addr_of_mut!(SERIAL_SKIP_NEXT_LF).write(true) };
+                }
+                serial_write(b"\r\n");
+                if discarded != 0 {
+                    return ABI_READ_TOO_LARGE;
+                }
+                if !copy_to_user(index, address, &scratch[..length]) {
+                    return ABI_BAD_ADDRESS;
+                }
+                return length as i64;
+            }
+            0x08 | 0x7f => {
+                if discarded != 0 {
+                    discarded -= 1;
+                    serial_write_byte(0x07);
+                } else if length != 0 {
+                    length -= 1;
+                    serial_write(b"\x08 \x08");
+                }
+            }
+            0x20..=0x7e => {
+                if length < capacity {
+                    scratch[length] = byte;
+                    length += 1;
+                    serial_write_byte(byte);
+                } else {
+                    discarded = discarded.saturating_add(1);
+                    serial_write_byte(0x07);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_tty_write(index: usize, address: u64, length: u64) -> i64 {
+    let Ok(length) = usize::try_from(length) else {
+        return ABI_READ_TOO_LARGE;
+    };
+    if length > MAX_TTY_WRITE_BYTES {
+        return ABI_READ_TOO_LARGE;
+    }
+    if !user_range_is_accessible(index, address, length, false) {
+        return ABI_BAD_ADDRESS;
+    }
+    let scratch = unsafe { &mut *addr_of_mut!(TTY_WRITE_SCRATCH) };
+    if !copy_from_user(index, address, &mut scratch[..length]) {
+        return ABI_BAD_ADDRESS;
+    }
+    serial_write(&scratch[..length]);
+    length as i64
 }
 
 fn serial_write_hex(value: u64) {
@@ -1507,6 +1631,43 @@ fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn handle_fs_list(index: usize, address: u64, requested_entries: u64) -> i64 {
+    let Ok(requested_entries) = usize::try_from(requested_entries) else {
+        return ABI_READ_TOO_LARGE;
+    };
+    if requested_entries == 0 || requested_entries > MAX_FS_LIST_ENTRIES {
+        return ABI_READ_TOO_LARGE;
+    }
+    let Some(buffer_length) = requested_entries.checked_mul(11) else {
+        return ABI_READ_TOO_LARGE;
+    };
+    if !user_range_is_accessible(index, address, buffer_length, true) {
+        return ABI_BAD_ADDRESS;
+    }
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let names = unsafe { &mut *addr_of_mut!(FAT16_ROOT_LIST_SCRATCH) };
+    let count = match volume.list_root_files(&mut device, &mut names[..requested_entries]) {
+        Ok(count) => count,
+        Err(fat16::Error::RootDirectoryTooLarge) => return ABI_READ_TOO_LARGE,
+        Err(error) => return fat16_error_code(error),
+    };
+    let byte_length = count * 11;
+    let bytes = unsafe { core::slice::from_raw_parts(names.as_ptr().cast::<u8>(), byte_length) };
+    if !copy_to_user(index, address, bytes) {
+        return ABI_BAD_ADDRESS;
+    }
+    count as i64
+}
+
+#[cfg(northstar_fat16_boot)]
 fn load_fat16_child_image(path: &str) -> Result<LoadedImage, i64> {
     let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
     if sector_count == 0 {
@@ -1779,7 +1940,7 @@ fn spawn_fat16_child(
     serial_write_u32(argument_length as u32);
     serial_write(b" fd_table=empty frames=");
     serial_write_u32((free_count_before - free_after) as u32);
-    serial_write(b"\r\n");
+    serial_write(b" principal=OS_ROOT\r\n");
     #[cfg(northstar_fat16_process_test)]
     {
         serial_write(b"NORTHSTAR_PROCESS_ISOLATION_CHECK parent=");
@@ -1868,7 +2029,7 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     {
         return false;
     }
-    #[cfg(northstar_fat16_process_test)]
+    #[cfg(any(northstar_fat16_process_test, northstar_serial_shell))]
     if !allocate_owned_contiguous_frames(&mut a_frames, PROCESS_KERNEL_STACK_PAGES) {
         let _ = release_owned_frames(&mut a_frames);
         return false;
@@ -1947,15 +2108,15 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     }
     let a_kernel_stack_index = PAGE_TABLE_FRAME_COUNT
         + loaded.page_count
-        + if cfg!(northstar_fat16_process_test) {
+        + if cfg!(any(northstar_fat16_process_test, northstar_serial_shell)) {
             2
         } else {
             1
         };
-    #[cfg(northstar_fat16_process_test)]
+    #[cfg(any(northstar_fat16_process_test, northstar_serial_shell))]
     let a_kernel_stack_top =
         a_frames.addresses[a_kernel_stack_index] + (PROCESS_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
-    #[cfg(not(northstar_fat16_process_test))]
+    #[cfg(not(any(northstar_fat16_process_test, northstar_serial_shell)))]
     let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index] + PAGE_SIZE as u64;
 
     #[cfg(any(
@@ -3590,6 +3751,21 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_TTY_READ_LINE => {
+            frame.rax = handle_tty_read_line(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_TTY_WRITE => {
+            frame.rax = handle_tty_write(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_LIST => {
+            frame.rax = handle_fs_list(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_PROCESS_SPAWN => {
             #[cfg(northstar_fat16_process_test)]
             let free_before = frame_allocator_mut().free_count();
@@ -4804,7 +4980,7 @@ extern "C" fn kernel_main() -> ! {
     let mut kernel = Kernel::boot();
     let root_principal = ROOT_PRINCIPAL_ID.get();
     let root_task = kernel.root_task_id();
-    #[cfg(northstar_fat16_process_test)]
+    #[cfg(any(northstar_fat16_process_test, northstar_serial_shell))]
     let task_a = match root_dispatch(
         &mut kernel,
         Syscall::CreateRootTask {
@@ -4819,7 +4995,7 @@ extern "C" fn kernel_main() -> ! {
             exit_qemu(0x11);
         }
     };
-    #[cfg(not(northstar_fat16_process_test))]
+    #[cfg(not(any(northstar_fat16_process_test, northstar_serial_shell)))]
     let task_a = match root_dispatch(
         &mut kernel,
         Syscall::CreateTask {
@@ -4928,14 +5104,15 @@ extern "C" fn kernel_main() -> ! {
     let first_task_index = 0usize;
     #[cfg(northstar_brk_test)]
     let first_task_index = 0usize;
-    #[cfg(northstar_fat16_process_test)]
+    #[cfg(any(northstar_fat16_process_test, northstar_serial_shell))]
     let first_task_index = 0usize;
     #[cfg(all(
         not(northstar_timer_preemption_test),
         not(northstar_user_fault_test),
         not(northstar_elf_page_permissions_test),
         not(northstar_brk_test),
-        not(northstar_fat16_process_test)
+        not(northstar_fat16_process_test),
+        not(northstar_serial_shell)
     ))]
     let first_task_index = 1usize;
     let first_task_id = if first_task_index == 0 {
