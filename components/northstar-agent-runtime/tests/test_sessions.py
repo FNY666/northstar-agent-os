@@ -304,21 +304,34 @@ class WriteTests(RuntimeTestCase):
 
     def test_append_refuses_a_transcript_symlink(self):
         root = self.workspace()
-        outside = root.parent / "outside.jsonl"
+        # The "outside" file must be named after THIS workspace.  A bare
+        # name under `root.parent` (which is /tmp for a mkdtemp
+        # workspace) is a machine-wide path: anything else that put a
+        # file there -- another run, another user, a leftover -- made
+        # this write fail with PermissionError and the test ERROR rather
+        # than fail.  The file is also cleaned up, because it lives
+        # outside the workspace the harness removes.
+        outside = root.parent / f"{root.name}-outside.jsonl"
         outside.write_text("do not append here\n", encoding="utf-8")
-        (root / "ns-link.jsonl").symlink_to(outside)
-        with self.assertRaises(SessionIntegrityError):
-            SessionStore(root, session_id="ns-link")
-        self.assertEqual(outside.read_text(encoding="utf-8"), "do not append here\n")
+        try:
+            (root / "ns-link.jsonl").symlink_to(outside)
+            with self.assertRaises(SessionIntegrityError):
+                SessionStore(root, session_id="ns-link")
+            self.assertEqual(outside.read_text(encoding="utf-8"), "do not append here\n")
+        finally:
+            outside.unlink(missing_ok=True)
 
     def test_read_refuses_a_transcript_symlink(self):
         root = self.workspace()
-        outside = root.parent / "outside.jsonl"
+        outside = root.parent / f"{root.name}-outside.jsonl"
         outside.write_text('{"index":0,"type":"session_start"}\n', encoding="utf-8")
         link = root / "ns-link.jsonl"
-        link.symlink_to(outside)
-        with self.assertRaises(SessionIntegrityError):
-            load_jsonl(link)
+        try:
+            link.symlink_to(outside)
+            with self.assertRaises(SessionIntegrityError):
+                load_jsonl(link)
+        finally:
+            outside.unlink(missing_ok=True)
 
     def test_oversized_records_stay_parseable(self):
         store = SessionStore(self.workspace(), session_id="ns-big", max_record_chars=300)
