@@ -1684,4 +1684,5 @@ artefact the judge wrote.
 | `research/agent-text-ablation-2026-12/` | The ablation harness and the pre-pruning text snapshot. |
 | `research/agent-text-ablation-2026-12/runs/ablation.raw.json` | The eighteen recorded runs, with each run's patch. |
 | `research/agent-text-ablation-2026-12/runs/ablation.json` | The scorecard the runs produce. |
+| `tests/test_ci_installs_test_extras.py` | The guard that the CI job installs the extra its own skip-guards require, and that the runtime component's own dependencies stay empty. |
 | `.github/workflows/test.yml` | The "Agent-text checks" CI step. |
