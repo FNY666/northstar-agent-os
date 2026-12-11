@@ -42,6 +42,17 @@ fn main() {
     let demand_paging_test = env::var("NORTHSTAR_DEMAND_PAGING_TEST").ok().as_deref() == Some("1");
     let brk_test = env::var("NORTHSTAR_BRK_TEST").ok().as_deref() == Some("1");
     let ata_pio_test = env::var("NORTHSTAR_ATA_PIO_TEST").ok();
+    let fat16_test = env::var("NORTHSTAR_FAT16_TEST").ok();
+    let fat16_boot = env::var("NORTHSTAR_FAT16_BOOT").ok().as_deref() == Some("1")
+        || fat16_test.is_some();
+    if let Some(scenario) = fat16_test.as_deref() {
+        if !matches!(
+            scenario,
+            "valid" | "bad_volume" | "invalid_path" | "missing_file" | "volume_oob" | "no_device"
+        ) {
+            panic!("NORTHSTAR_FAT16_TEST must be valid, bad_volume, invalid_path, missing_file, volume_oob, or no_device");
+        }
+    }
     if let Some(phase) = ata_pio_test.as_deref() {
         if !matches!(phase, "write" | "verify" | "no_device" | "device_error") {
             panic!("NORTHSTAR_ATA_PIO_TEST must be write, verify, no_device, or device_error");
@@ -61,6 +72,7 @@ fn main() {
         demand_paging_test,
         brk_test,
         ata_pio_test.is_some(),
+        fat16_boot,
     ]
     .into_iter()
     .filter(|enabled| *enabled)
@@ -153,6 +165,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BRK_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_BOOT");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_process_lifecycle_test)");
@@ -164,6 +178,8 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_fat16_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_fat16_boot)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
     }
@@ -203,6 +219,13 @@ fn main() {
     if let Some(phase) = ata_pio_test.as_deref() {
         println!("cargo:rustc-cfg=northstar_ata_pio_test");
         println!("cargo:rustc-env=NORTHSTAR_ATA_PIO_TEST={phase}");
+    }
+    if let Some(scenario) = fat16_test.as_deref() {
+        println!("cargo:rustc-cfg=northstar_fat16_test");
+        println!("cargo:rustc-env=NORTHSTAR_FAT16_TEST_SCENARIO={scenario}");
+    }
+    if fat16_boot {
+        println!("cargo:rustc-cfg=northstar_fat16_boot");
     }
     println!(
         "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",

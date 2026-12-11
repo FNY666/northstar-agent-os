@@ -34,6 +34,8 @@ use page_table::user_leaf_entry;
 #[allow(dead_code)]
 mod ata_pio;
 use ata_pio::{AtaError, DeviceInfo};
+#[allow(dead_code)]
+mod fat16;
 #[cfg(northstar_elf_page_permissions_test)]
 use page_table::NO_EXECUTE;
 
@@ -55,6 +57,7 @@ const MAX_TASK_OWNED_FRAMES: usize = MAX_ELF_PAGES + 7 + MAX_DEMAND_PAGES;
 const FRAME_TEST_POOL_FRAMES: usize = 24;
 #[cfg(northstar_high_frame_test)]
 const HIGH_FRAME_TEST_LOW_END: u64 = 0x0400_0000;
+#[cfg(not(northstar_fat16_boot))]
 const BOOT_ELF_SIZE_ADDR: u64 = 0x0600;
 const KERNEL_CODE_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u64 = 0x23;
@@ -1025,12 +1028,100 @@ fn load_external_user_elf(elf_bytes: &[u8]) -> Result<LoadedImage, ElfError> {
     }
 }
 
+#[cfg(not(northstar_fat16_boot))]
 fn boot_user_elf_bytes() -> Option<&'static [u8]> {
     let size = unsafe { (BOOT_ELF_SIZE_ADDR as *const u32).read_unaligned() as usize };
     if size == 0 || size > USER_ELF_MAX_BYTES {
         return None;
     }
     Some(unsafe { from_raw_parts(USER_ELF_PHYS_BASE as *const u8, size) })
+}
+
+#[cfg(northstar_fat16_boot)]
+struct AtaFatDisk {
+    sector_count: u32,
+}
+
+#[cfg(northstar_fat16_boot)]
+impl fat16::SectorDevice for AtaFatDisk {
+    type Error = AtaError;
+
+    fn sector_count(&self) -> u32 {
+        self.sector_count
+    }
+
+    fn read_sector(
+        &mut self,
+        lba: u32,
+        sector: &mut [u8; fat16::SECTOR_SIZE],
+    ) -> Result<(), Self::Error> {
+        ata_pio::read_sector(lba, sector)
+    }
+}
+
+#[cfg(northstar_fat16_test)]
+fn fat16_boot_path() -> &'static str {
+    match env!("NORTHSTAR_FAT16_TEST_SCENARIO") {
+        "invalid_path" => "../INIT.ELF",
+        "missing_file" => "MISSING.ELF",
+        _ => "INIT.ELF",
+    }
+}
+
+#[cfg(all(northstar_fat16_boot, not(northstar_fat16_test)))]
+fn fat16_boot_path() -> &'static str {
+    "INIT.ELF"
+}
+
+#[cfg(northstar_fat16_boot)]
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[cfg(northstar_fat16_boot)]
+fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<AtaError>> {
+    let info = initialize_ata_primary_master().map_err(fat16::Error::Device)?;
+    let mut device = AtaFatDisk {
+        sector_count: info.sector_count,
+    };
+    let volume = fat16::Volume::mount(&mut device)?;
+    let output = unsafe {
+        core::slice::from_raw_parts_mut(USER_ELF_PHYS_BASE as *mut u8, USER_ELF_MAX_BYTES)
+    };
+    let path = fat16_boot_path();
+    let size = volume.read_file(&mut device, path, output)?;
+    let elf_bytes = unsafe { from_raw_parts(USER_ELF_PHYS_BASE as *const u8, size) };
+    serial_write(b"NORTHSTAR_FAT16_FILE_LOADED name=");
+    serial_write(path.as_bytes());
+    serial_write(b" bytes=");
+    serial_write_u32(size as u32);
+    serial_write(b" crc32=");
+    serial_write_hex(crc32(elf_bytes) as u64);
+    serial_write(b" readonly=1 source=primary_master\r\n");
+    Ok(elf_bytes)
+}
+
+#[cfg(northstar_fat16_boot)]
+fn report_fat16_rejection(error: fat16::Error<AtaError>) -> ! {
+    serial_write(b"NORTHSTAR_FAT16_REJECTED reason=");
+    serial_write(error.as_str().as_bytes());
+    if let fat16::Error::Device(device_error) = error {
+        serial_write(b" ata=");
+        serial_write(device_error.as_str().as_bytes());
+    }
+    serial_write(b"\r\n");
+    exit_qemu(0x13)
 }
 
 fn report_elf_rejection(error: ElfError) -> ! {
@@ -3636,6 +3727,12 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
 
+    #[cfg(northstar_fat16_boot)]
+    let elf_bytes = match load_fat16_user_elf() {
+        Ok(bytes) => bytes,
+        Err(error) => report_fat16_rejection(error),
+    };
+    #[cfg(not(northstar_fat16_boot))]
     let elf_bytes = match boot_user_elf_bytes() {
         Some(bytes) => bytes,
         None => {
@@ -3652,6 +3749,9 @@ extern "C" fn kernel_main() -> ! {
         Ok(image) => image,
         Err(error) => report_elf_rejection(error),
     };
+    #[cfg(northstar_fat16_boot)]
+    serial_write(b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=fat16_root entry=");
+    #[cfg(not(northstar_fat16_boot))]
     serial_write(b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=floppy entry=");
     serial_write_hex(loaded.entry);
     serial_write(b" segments=");
@@ -3682,7 +3782,7 @@ extern "C" fn kernel_main() -> ! {
     initialize_pic_pit(cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test));
     #[cfg(northstar_ata_pio_test)]
     run_ata_pio_boot_test(initialize_ata_primary_master());
-    #[cfg(not(northstar_ata_pio_test))]
+    #[cfg(all(not(northstar_ata_pio_test), not(northstar_fat16_boot)))]
     let _ = initialize_ata_primary_master();
     #[cfg(northstar_kernel_exception_test)]
     unsafe {
