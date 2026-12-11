@@ -11,18 +11,21 @@ boot_sector_entry:
     movw $0x7c00, %sp
     movb %dl, boot_drive
 
+    /* Stage 2 occupies floppy LBAs 1..4 and is loaded below the kernel. */
     movb $2, disk_sector
     movb $0, disk_head
     movb $0, disk_cylinder
-    movw $0x0000, destination_offset
+    movw $0x0800, destination_segment
+    movb $4, sectors_left
     sti
 
-read_next_sector:
+read_stage2_sector:
+    /* The BIOS may clobber DS, so re-establish it before every memory access. */
     xorw %ax, %ax
     movw %ax, %ds
-    movw $0x1000, %ax
+    movw destination_segment, %ax
     movw %ax, %es
-    movw destination_offset, %bx
+    xorw %bx, %bx
     movb $1, %al
     movb $0x02, %ah
     movb disk_sector, %cl
@@ -32,42 +35,45 @@ read_next_sector:
     int $0x13
     jc boot_error
 
-    addw $512, destination_offset
-    decw remaining_sectors
-    jz boot_loaded
+    xorw %ax, %ax
+    movw %ax, %ds
+    movw destination_segment, %ax
+    addw $0x20, %ax
+    movw %ax, destination_segment
+    decb sectors_left
+    jz enter_stage2
 
     incb disk_sector
     cmpb $18, disk_sector
-    jbe read_next_sector
+    jbe read_stage2_sector
     movb $1, disk_sector
     xorb $1, disk_head
     cmpb $0, disk_head
-    jne read_next_sector
+    jne read_stage2_sector
     incb disk_cylinder
-    jmp read_next_sector
+    jmp read_stage2_sector
 
-boot_loaded:
-    /* BIOS INT 13h may leave segment registers unspecified. */
+enter_stage2:
     xorw %ax, %ax
     movw %ax, %ds
-    movw %ax, %es
-    /* Tiny boot-info handoff below the IVT/BDA: exact ELF byte count and the
-       physical address of its sector-padded position after the kernel payload. */
-    movl user_elf_bytes, %eax
-    movl %eax, 0x0600
-    movzwl kernel_sector_count, %eax
-    shll $9, %eax
-    addl $0x00010000, %eax
-    movl %eax, 0x0604
-
+    movb boot_drive, %dl
     cli
-    ljmp $0x1000, $0x0000
+    ljmp $0x0800, $0x0000
 
 boot_error:
     cli
-1:
+    xorw %ax, %ax
+    movw %ax, %ds
+    movw $stage1_error, %si
+print_error:
+    lodsb
+    testb %al, %al
+    jz halt
+    outb %al, $0xe9
+    jmp print_error
+halt:
     hlt
-    jmp 1b
+    jmp halt
 
 .align 2
 boot_drive:
@@ -78,14 +84,12 @@ disk_head:
     .byte 0
 disk_cylinder:
     .byte 0
-destination_offset:
+destination_segment:
     .word 0
-remaining_sectors:
-    .word 0xb007
-kernel_sector_count:
-    .word 0x4b53
-user_elf_bytes:
-    .long 0xdeadbeef
+sectors_left:
+    .byte 0
+stage1_error:
+    .asciz "NORTHSTAR_BOOT_FAIL stage1_bios_read\r\n"
 
 .org 510
 .word 0xaa55

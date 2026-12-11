@@ -49,8 +49,10 @@ sector_match = re.search(
 if not sector_match:
     raise SystemExit("default build did not report BIOS payload sectors")
 payload_sectors, kernel_sectors, staged_user_sectors = map(int, sector_match.groups())
-if not 1 <= payload_sectors <= 120:
-    raise SystemExit(f"BIOS payload exceeds 120-sector cap: {payload_sectors}")
+if not 1 <= payload_sectors <= 896:
+    raise SystemExit(f"BIOS payload exceeds the 0x10000..0x80000 load window: {payload_sectors}")
+if not re.search(rb"BIOS multistage layout: stage2=4 sectors \(LBA 1\), kernel_lba=5, crc32=0x[0-9a-f]{8}", (build_dir / "default-build.log").read_bytes()):
+    raise SystemExit("default build did not use the four-sector CRC-checked BIOS stage 2")
 if staged_user_sectors != 0:
     raise SystemExit(f"FAT16 boot redundantly staged {staged_user_sectors} user ELF sectors")
 if disk.stat().st_size != 32768 * 512:
@@ -229,7 +231,7 @@ try:
     print("QEMU QMP keyboard: make/break, backspace, help, FAT16 list, path rejection, long-line recovery, child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
-    print(f"BIOS payload: {payload_sectors}/120 sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0); FAT16 image={disk.stat().st_size} bytes")
+    print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
 finally:
     if qmp_file:
         qmp_file.close()

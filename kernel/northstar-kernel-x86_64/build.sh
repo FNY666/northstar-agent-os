@@ -66,7 +66,7 @@ if [ "$ROOT_SHELL_BUILD" = 1 ] \
   || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_SERIAL_CONSOLE:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_TEST+x}" = x ]; then
-  echo "FAT16 boot build: enabling size optimization for the 120-sector BIOS payload cap"
+  echo "FAT16 boot build: enabling size optimization for the BIOS real-mode load window"
   CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_TARGET_DIR="$BUILD_DIR/cargo-target" cargo build \
     --manifest-path "$ROOT/Cargo.toml" \
     --target "$TARGET" --release
@@ -81,6 +81,8 @@ KERNEL_PAYLOAD="$BUILD_DIR/northstar-kernel.payload"
 USER_ELF="$BUILD_DIR/northstar-user-a.elf"
 BOOT_OBJ="$BUILD_DIR/boot-sector.o"
 BOOT_BIN="$BUILD_DIR/boot-sector.bin"
+STAGE2_OBJ="$BUILD_DIR/boot-stage2.o"
+STAGE2_BIN="$BUILD_DIR/boot-stage2.bin"
 IMAGE="$BUILD_DIR/northstar-kernel.img"
 objcopy -O binary "$KERNEL_ELF" "$KERNEL_PAYLOAD"
 
@@ -156,65 +158,87 @@ fi
 as --32 "$ROOT/src/boot_sector.S" -o "$BOOT_OBJ"
 ld -m elf_i386 -Ttext 0x7c00 -e boot_sector_entry --build-id=none \
   --oformat binary -o "$BOOT_BIN" "$BOOT_OBJ"
+as --32 "$ROOT/src/boot_stage2.S" -o "$STAGE2_OBJ"
+ld -m elf_i386 -Ttext 0x8000 -e stage2_entry --build-id=none \
+  --oformat binary -o "$STAGE2_BIN" "$STAGE2_OBJ"
 
-python3 - "$BOOT_BIN" "$KERNEL_PAYLOAD" "$USER_ELF" "$IMAGE" "$BIOS_STAGE_USER_ELF" <<'PY'
+python3 - "$BOOT_BIN" "$STAGE2_BIN" "$KERNEL_PAYLOAD" "$USER_ELF" "$IMAGE" "$BIOS_STAGE_USER_ELF" <<'PY'
 from pathlib import Path
+import zlib
 import sys
-boot_path, kernel_path, user_path, image_path = map(Path, sys.argv[1:5])
-stage_user_elf = sys.argv[5] == "1"
+boot_path, stage2_path, kernel_path, user_path, image_path = map(Path, sys.argv[1:6])
+stage_user_elf = sys.argv[6] == "1"
 boot = bytearray(boot_path.read_bytes())
+stage2 = bytearray(stage2_path.read_bytes())
 kernel = kernel_path.read_bytes()
 user_elf = user_path.read_bytes()
 staged_elf = user_elf if stage_user_elf else b""
 
 SECTOR = 512
 FLOPPY_SECTORS = 2880
-BIOS_MAX_SECTORS = 120
+STAGE2_SECTORS = 4
+STAGE2_BYTES = STAGE2_SECTORS * SECTOR
+STAGE2_LBA = 1
+KERNEL_LBA = STAGE2_LBA + STAGE2_SECTORS
+MAX_LOAD_SECTORS = 896  # physical range [0x10000, 0x80000)
+MAX_STAGED_USER_SECTORS = 120
 if len(boot) != SECTOR or boot[510:512] != b"\x55\xaa":
     raise SystemExit("invalid BIOS boot sector or signature")
+if len(stage2) > STAGE2_BYTES:
+    raise SystemExit(f"BIOS stage 2 is {len(stage2)} bytes; fixed stage-2 area is {STAGE2_BYTES} bytes")
+stage2.extend(bytes(STAGE2_BYTES - len(stage2)))
 if not kernel:
     raise SystemExit("kernel payload must not be empty")
 if not user_elf:
     raise SystemExit("user ELF must not be empty")
-if stage_user_elf and len(user_elf) > BIOS_MAX_SECTORS * SECTOR:
-    raise SystemExit("user ELF exceeds the BIOS staging limit")
+if stage_user_elf and len(user_elf) > MAX_STAGED_USER_SECTORS * SECTOR:
+    raise SystemExit(f"user ELF exceeds the {MAX_STAGED_USER_SECTORS}-sector staging limit")
 kernel_sectors = (len(kernel) + SECTOR - 1) // SECTOR
 user_sectors = (len(staged_elf) + SECTOR - 1) // SECTOR
 total_sectors = kernel_sectors + user_sectors
-if not 1 <= total_sectors <= BIOS_MAX_SECTORS:
+if not 1 <= total_sectors <= MAX_LOAD_SECTORS:
     raise SystemExit(
-        f"kernel + user ELF needs {total_sectors} sectors; BIOS loader limit is {BIOS_MAX_SECTORS}"
+        f"kernel + user ELF needs {total_sectors} sectors; physical load window supports at most {MAX_LOAD_SECTORS}"
     )
-if kernel_sectors > 0x7F or len(kernel) > 0xFFFF:
-    raise SystemExit("kernel sector metadata exceeds the boot handoff encoding")
+if KERNEL_LBA + total_sectors > FLOPPY_SECTORS:
+    raise SystemExit("kernel + user ELF payload exceeds the 1.44 MiB BIOS floppy")
 
 
-def patch_unique(marker: bytes, value: bytes, name: str) -> None:
-    positions = [offset for offset in range(len(boot)) if boot.startswith(marker, offset)]
+def patch_unique(target: bytearray, marker: bytes, value: bytes, name: str) -> None:
+    positions = [offset for offset in range(len(target)) if target.startswith(marker, offset)]
     if len(positions) != 1:
-        raise SystemExit(f"expected one {name} marker in boot sector; found {len(positions)}")
+        raise SystemExit(f"expected one {name} marker; found {len(positions)}")
     offset = positions[0]
-    boot[offset:offset + len(value)] = value
+    target[offset:offset + len(value)] = value
 
 
-patch_unique(b"\x07\xb0", total_sectors.to_bytes(2, "little"), "total-sector count")
-patch_unique(b"\x53\x4b", kernel_sectors.to_bytes(2, "little"), "kernel-sector count")
-patch_unique(b"\xef\xbe\xad\xde", len(staged_elf).to_bytes(4, "little"), "user-ELF size")
+payload = bytearray(total_sectors * SECTOR)
+payload[:len(kernel)] = kernel
+user_payload_offset = kernel_sectors * SECTOR
+payload[user_payload_offset:user_payload_offset + len(staged_elf)] = staged_elf
+payload_crc32 = zlib.crc32(payload) & 0xffffffff
+patch_unique(stage2, b"\x53\x4b", kernel_sectors.to_bytes(2, "little"), "kernel-sector count")
+patch_unique(stage2, b"\x53\x55", user_sectors.to_bytes(2, "little"), "user-ELF sector count")
+patch_unique(stage2, b"\xef\xbe\xad\xde", len(kernel).to_bytes(4, "little"), "kernel byte count")
+patch_unique(stage2, b"\xbe\xba\xfe\xca", len(staged_elf).to_bytes(4, "little"), "user-ELF byte count")
+patch_unique(stage2, b"\xdf\x9b\x57\x13", payload_crc32.to_bytes(4, "little"), "payload CRC32")
 
 image = bytearray(FLOPPY_SECTORS * SECTOR)
 image[:SECTOR] = boot
-kernel_offset = SECTOR
+image[STAGE2_LBA * SECTOR:KERNEL_LBA * SECTOR] = stage2
+kernel_offset = KERNEL_LBA * SECTOR
 image[kernel_offset:kernel_offset + len(kernel)] = kernel
-user_offset = SECTOR + kernel_sectors * SECTOR
+user_offset = kernel_offset + kernel_sectors * SECTOR
 image[user_offset:user_offset + len(staged_elf)] = staged_elf
 image_path.write_bytes(image)
 print(f"BIOS payload sectors: {total_sectors} (kernel={kernel_sectors}, user_elf={user_sectors})")
+print(f"BIOS multistage layout: stage2={STAGE2_SECTORS} sectors (LBA {STAGE2_LBA}), kernel_lba={KERNEL_LBA}, crc32=0x{payload_crc32:08x}")
 if stage_user_elf:
-    print(f"User ELF: {user_path} ({len(user_elf)} bytes, disk LBA {1 + kernel_sectors})")
+    print(f"User ELF: {user_path} ({len(user_elf)} bytes, disk LBA {KERNEL_LBA + kernel_sectors})")
 else:
     print(f"User ELF: {user_path} ({len(user_elf)} bytes, staged_from=fat16_root_only)")
 print(f"Image: {image_path}")
-print(f"Kernel payload bytes: {len(kernel)} / {BIOS_MAX_SECTORS * SECTOR}")
+print(f"Kernel payload bytes: {len(kernel)}; BIOS physical load window: {MAX_LOAD_SECTORS * SECTOR} bytes (0x10000..0x80000)")
 PY
 
 if [ "$ROOT_SHELL_BUILD" = 1 ]; then

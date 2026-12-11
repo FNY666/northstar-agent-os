@@ -47,6 +47,13 @@ fn main() {
     let high_frame_test = env::var("NORTHSTAR_HIGH_FRAME_TEST").ok().as_deref() == Some("1");
     let demand_paging_test = env::var("NORTHSTAR_DEMAND_PAGING_TEST").ok().as_deref() == Some("1");
     let brk_test = env::var("NORTHSTAR_BRK_TEST").ok().as_deref() == Some("1");
+    let bios_large_kernel_test =
+        env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_BIOS_LARGE_KERNEL_TEST must be 0 or 1");
+        }
+    }
     let ata_pio_test = env::var("NORTHSTAR_ATA_PIO_TEST").ok();
     let fat16_test = env::var("NORTHSTAR_FAT16_TEST").ok();
     let fat16_user_abi_test =
@@ -78,6 +85,9 @@ fn main() {
         || fat16_test.is_some()
         || fat16_user_abi_test
         || fat16_process_test;
+    if bios_large_kernel_test && (compat_build || runtime_test_build) {
+        panic!("NORTHSTAR_BIOS_LARGE_KERNEL_TEST requires the default OS_ROOT shell build");
+    }
     if compat_build
         && (serial_shell_requested
             || env::var("NORTHSTAR_FAT16_BOOT").ok().as_deref() == Some("1")
@@ -103,6 +113,9 @@ fn main() {
             || fat16_user_abi_test
             || fat16_process_test
             || serial_shell);
+    if bios_large_kernel_test && (!fat16_boot || !serial_shell) {
+        panic!("NORTHSTAR_BIOS_LARGE_KERNEL_TEST requires the default FAT16 OS_ROOT shell");
+    }
     if let Some(scenario) = fat16_test.as_deref() {
         if !matches!(
             scenario,
@@ -226,6 +239,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BRK_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_BIOS_LARGE_KERNEL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_USER_ABI_TEST");
@@ -245,6 +259,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_bios_large_kernel_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_user_abi_test)");
@@ -287,6 +302,9 @@ fn main() {
     }
     if brk_test {
         println!("cargo:rustc-cfg=northstar_brk_test");
+    }
+    if bios_large_kernel_test {
+        println!("cargo:rustc-cfg=northstar_bios_large_kernel_test");
     }
     if let Some(phase) = ata_pio_test.as_deref() {
         println!("cargo:rustc-cfg=northstar_ata_pio_test");

@@ -5,6 +5,8 @@ use core::arch::asm;
 use core::mem::{size_of, MaybeUninit};
 use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
+#[cfg(northstar_bios_large_kernel_test)]
+use core::ptr::read_volatile;
 use core::slice::from_raw_parts;
 #[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
 use northstar_kernel_core::AuditRecord;
@@ -161,6 +163,11 @@ const ABI_EXEC_FORMAT: i64 = -8;
 const ABI_ARGUMENT_LIST_TOO_LONG: i64 = -7;
 #[cfg(northstar_fat16_boot)]
 const ABI_TRY_AGAIN: i64 = -11;
+
+#[cfg(northstar_bios_large_kernel_test)]
+#[used]
+#[unsafe(link_section = ".rodata.northstar_bios_large_kernel_probe")]
+static BIOS_LARGE_KERNEL_PROBE: [u8; 8192] = [0xa5; 8192];
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE_SIZE]);
@@ -5412,10 +5419,24 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
     }
 }
 
+#[cfg(northstar_bios_large_kernel_test)]
+fn verify_bios_large_kernel_probe() {
+    let probe = addr_of!(BIOS_LARGE_KERNEL_PROBE).cast::<u8>();
+    let first = unsafe { read_volatile(probe) };
+    let last = unsafe { read_volatile(probe.add(8191)) };
+    if first != 0xa5 || last != 0xa5 {
+        serial_write(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_FAIL\r\n");
+        exit_qemu(0x11);
+    }
+    serial_write(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_OK bytes=8192 first=0xa5 last=0xa5\r\n");
+}
+
 #[unsafe(no_mangle)]
 #[allow(unreachable_code)]
 extern "C" fn kernel_main() -> ! {
     serial_init();
+    #[cfg(northstar_bios_large_kernel_test)]
+    verify_bios_large_kernel_probe();
     #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
     vga_initialize();
     let cs: u16;
