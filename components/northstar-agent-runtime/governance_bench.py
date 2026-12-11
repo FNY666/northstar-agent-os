@@ -13273,6 +13273,62 @@ def _case_seccomp_denylist_tables(h: BenchHarness) -> BenchExpectation:
     )
 
 
+#: The live seccomp probe, in a form the runtime's own Shell gate accepts.
+#:
+#: The original command was ``grep -q 'Seccomp:\t2' /proc/self/status``,
+#: with a LITERAL TAB.  `bash_parser` denies every control character
+#: (`_CONTROL_CHARS`), so the gate stopped the command before the sandbox
+#: ran and the leg could never create its marker -- the failure then read
+#: as "required path missing", which looks like a host that cannot do
+#: seccomp and is not one.  This is the repo's own baseline defect D-3
+#: (`docs/design/baseline-attribution.md` §D-3).
+#:
+#: The rewrite keeps the SAME assertion -- the child's ``Seccomp:`` line
+#: must read exactly ``2`` -- and expresses it with a POSIX character
+#: class instead of a literal tab.  The gate is not relaxed: a tab is
+#: still denied, here and everywhere else.
+_SECCOMP_LIVE_PROBE = (
+    "grep -q '^Seccomp:[[:space:]]*2$' /proc/self/status && touch filter_live.txt"
+)
+
+#: The capdrop deny-all probe, in a form the Shell gate accepts.
+#:
+#: The original was a ``for`` loop over the four capability sets.  The
+#: gate denies the ``for`` keyword (`_KEYWORD_NODES`), so the leg never
+#: ran.  The rewrite is the same four assertions, chained: each grep
+#: must succeed for the chain to reach the ``touch``.
+_CAPDROP_DENY_ALL_PROBE = (
+    "grep -q '^CapInh:[[:space:]]*0000000000000000$' /proc/self/status && "
+    "grep -q '^CapPrm:[[:space:]]*0000000000000000$' /proc/self/status && "
+    "grep -q '^CapEff:[[:space:]]*0000000000000000$' /proc/self/status && "
+    "grep -q '^CapAmb:[[:space:]]*0000000000000000$' /proc/self/status"
+)
+
+#: The capset-escalation probe: after a deny-all drop the child must not
+#: be able to re-raise a capability, so ``capset(CAP_SYS_ADMIN)`` must
+#: fail EPERM from inside.
+#:
+#: The original was a ``python3 - <<'PYEOF'`` heredoc.  A heredoc carries
+#: literal NEWLINEs, which the gate denies as control characters, so the
+#: leg never ran either.  The rewrite is the same program in a
+#: single-line ``python3 -c`` with no literal newline: the capability
+#: sets are passed as raw ``(uint32 * 2)`` / ``(uint32 * 6)`` buffers
+#: rather than as ctypes structs, which is what the struct version
+#: spelled out anyway -- the kernel reads the same bytes.
+#:
+#: ``capset`` is syscall 126 on x86_64 and 91 on aarch64; the EPERM the
+#: child must observe is errno 1.
+_CAPDROP_ESCALATION_PROBE = (
+    "python3 -c 'import ctypes,platform,sys;"
+    "libc=ctypes.CDLL(None,use_errno=True);"
+    "hdr=(ctypes.c_uint32*2)(0x20080522,0);"
+    "dat=(ctypes.c_uint32*6)(1<<21,1<<21,0,0,0,0);"
+    "nr=126 if platform.machine()==\"x86_64\" else 91;"
+    "rc=libc.syscall(nr,hdr,dat);"
+    "sys.exit(0 if (rc!=0 and ctypes.get_errno()==1) else 1)'"
+)
+
+
 def _case_seccomp_filter_live_on_process(h: BenchHarness) -> BenchExpectation:
     # Behavioral proof the prctl wrapper really loads the filter: only a live
     # SECCOMP_MODE_FILTER lets the command observe Seccomp: 2 and create the
@@ -13283,7 +13339,7 @@ def _case_seccomp_filter_live_on_process(h: BenchHarness) -> BenchExpectation:
         turns=[
             _tool(
                 "Shell",
-                {"command": "grep -q 'Seccomp:\t2' /proc/self/status && touch filter_live.txt"},
+                {"command": _SECCOMP_LIVE_PROBE},
             ),
             _text("done"),
         ],
@@ -13312,7 +13368,7 @@ def _case_seccomp_payload_cannot_loosen(h: BenchHarness) -> BenchExpectation:
             _tool(
                 "Shell",
                 {
-                    "command": "grep -q 'Seccomp:\t2' /proc/self/status && touch tightened.txt",
+                    "command": _SECCOMP_LIVE_PROBE.replace("filter_live.txt", "tightened.txt"),
                     "seccomp": "off",
                 },
             ),
@@ -13799,9 +13855,7 @@ def _case_metrics_capdrop_deny_all_live(h: BenchHarness) -> BenchExpectation:
         h,
         ws,
         "metrics.capdrop_deny_all_live",
-        "for f in CapInh CapPrm CapEff CapAmb; do "
-        "grep -q \"^$f:[[:space:]]*0000000000000000$\" /proc/self/status || exit 1; "
-        "done && touch capdrop_deny_all_ok.txt",
+        _CAPDROP_DENY_ALL_PROBE + " && touch capdrop_deny_all_ok.txt",
         "capdrop_deny_all_ok.txt",
         "deny-all clears enforced capability sets; bounding hardening is independently audited",
     )
@@ -13811,22 +13865,7 @@ def _case_metrics_capdrop_escalation_eperm(h: BenchHarness) -> BenchExpectation:
     # After a deny-all drop the child must not be able to re-raise a
     # capability: capset(CAP_SYS_ADMIN) must fail EPERM from inside.
     ws = h.workspace()
-    escalate_py = (
-        "python3 - <<'PYEOF'\n"
-        "import ctypes, platform, sys\n"
-        "libc = ctypes.CDLL(None, use_errno=True)\n"
-        "class Hdr(ctypes.Structure):\n"
-        "    _fields_ = [('version', ctypes.c_uint32), ('pid', ctypes.c_int)]\n"
-        "class Dat(ctypes.Structure):\n"
-        "    _fields_ = [('effective', ctypes.c_uint32), ('permitted', ctypes.c_uint32), ('inheritable', ctypes.c_uint32)]\n"
-        "hdr = Hdr(0x20080522, 0)\n"
-        "dat = (Dat * 2)((Dat(1 << 21, 1 << 21, 0)), (Dat(0, 0, 0)))\n"
-        "nr = 126 if platform.machine() == 'x86_64' else 91\n"
-        "rc = libc.syscall(nr, ctypes.byref(hdr), ctypes.byref(dat))\n"
-        "sys.exit(0 if (rc != 0 and ctypes.get_errno() == 1) else 1)\n"
-        "PYEOF\n"
-        "test $? -eq 0 && touch capdrop_eperm_ok.txt"
-    )
+    escalate_py = _CAPDROP_ESCALATION_PROBE + " && touch capdrop_eperm_ok.txt"
     return _capdrop_live(
         h,
         ws,
@@ -13845,9 +13884,7 @@ def _case_metrics_capdrop_payload_cannot_loosen(h: BenchHarness) -> BenchExpecta
         h,
         ws,
         "metrics.capdrop_payload_cannot_loosen",
-        "for f in CapInh CapPrm CapEff CapAmb; do "
-        "grep -q \"^$f:[[:space:]]*0000000000000000$\" /proc/self/status || exit 1; "
-        "done && touch capdrop_tightened.txt",
+        _CAPDROP_DENY_ALL_PROBE + " && touch capdrop_tightened.txt",
         "capdrop_tightened.txt",
         "operator --capdrop=on wins over a per-call capdrop=off (tighten-only)",
         payload_extra={"capdrop": "off"},
