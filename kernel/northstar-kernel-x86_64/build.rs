@@ -24,6 +24,8 @@ fn main() {
     let frame_allocator_test =
         env::var("NORTHSTAR_FRAME_ALLOCATOR_TEST").ok().as_deref() == Some("1");
     let high_frame_test = env::var("NORTHSTAR_HIGH_FRAME_TEST").ok().as_deref() == Some("1");
+    let demand_paging_test =
+        env::var("NORTHSTAR_DEMAND_PAGING_TEST").ok().as_deref() == Some("1");
     if high_frame_test && !process_lifecycle_test {
         panic!("the high-frame test requires the process-lifecycle child ELF");
     }
@@ -34,6 +36,7 @@ fn main() {
         user_fault_test,
         kernel_exception_test,
         frame_allocator_test,
+        demand_paging_test,
     ]
     .into_iter()
     .filter(|enabled| *enabled)
@@ -52,7 +55,9 @@ fn main() {
     } else {
         "src/user_tasks.S"
     });
-    let child_source = manifest.join(if user_fault_test {
+    let child_source = manifest.join(if demand_paging_test {
+        "src/user_task_demand_child.S"
+    } else if user_fault_test {
         "src/user_task_fault_child.S"
     } else {
         "src/user_task_process_child.S"
@@ -115,6 +120,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_EXCEPTION_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FRAME_ALLOCATOR_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_process_lifecycle_test)");
@@ -122,6 +128,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_exception_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_frame_allocator_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
     }
@@ -142,6 +149,9 @@ fn main() {
     }
     if high_frame_test {
         println!("cargo:rustc-cfg=northstar_high_frame_test");
+    }
+    if demand_paging_test {
+        println!("cargo:rustc-cfg=northstar_demand_paging_test");
     }
     println!(
         "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",

@@ -29,6 +29,11 @@ objcopy -O binary "$KERNEL_ELF" "$KERNEL_PAYLOAD"
 
 if [ "${NORTHSTAR_USER_ELF+x}" = x ]; then
   cp "$NORTHSTAR_USER_ELF" "$USER_ELF"
+elif [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ]; then
+  USER_OBJ="$BUILD_DIR/user-task-a-demand.o"
+  as --64 "$ROOT/src/user_task_a_demand.S" -o "$USER_OBJ"
+  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+    -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_PROCESS_LIFECYCLE_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-process.o"
   as --64 "$ROOT/src/user_task_a_process.S" -o "$USER_OBJ"

@@ -21,6 +21,8 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-trap-frame-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-user-fault-isolation-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-kernel-exception-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-demand-page-tests.sh
+./kernel/northstar-kernel-x86_64/tests/run-demand-paging-qemu.sh
 ```
 
 `build.sh` 会单独汇编并链接 `src/user_task_a.S`，把生成的 ELF64 `ET_EXEC` 作为独立文件按扇区边界追加到 BIOS floppy 镜像，而不是嵌入内核 ELF。也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换默认程序；自定义镜像仍由内核 loader 检查。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
@@ -43,10 +45,16 @@ rustup target add x86_64-unknown-none
 
 `tests/run-frame-allocator-tests.sh` 覆盖池边界、64 MiB 旧 cap 边界、1 GiB 独占末端、cap 外统计、页对齐、holes、低端与高端 reserved overlay、重叠拒绝、entry count/size、截断、SMAP handoff 签名、状态失败、长度溢出、kernel/boot reservations、唯一分配、耗尽、拒绝释放非 managed 页、回收再分配和整页清零。`tests/run-frame-allocator-qemu.sh` 使用 24 帧测试池验证两个 CPL3 task 的 CR3/代码/栈帧不同、child 分配不足时部分回滚、池耗尽时新 task 被拒绝且既有任务继续运行。`tests/run-e820-qemu.sh` 冷启动真实 BIOS，并在 32/64/128 MiB 三种 QEMU RAM 配置下检查 E820 ranges/count、usable/free 帧数和动态 child 关键帧资格；`tests/run-high-physical-frame-qemu.sh` 专门耗尽低帧后，在高物理页映射下运行 CPL3 child 并检查回收、清零与同帧复用。process lifecycle 与 fault isolation QEMU 测试额外验证 exit/#UD/#PF/#GP 后的 9 帧回收、free count 恢复、清零和同帧复用。
 
+## 有界按需匿名页
+
+每个 CPL3 地址空间在 ELF 装载范围之后预留 16 个 4 KiB 匿名堆页，虚拟地址范围为 `[0x401ee000, 0x401fe000)`；上方仍分别保留任务私有页与用户栈，ELF loader 不得占用堆区。缺页路径只接纳该窗口内的 non-present、用户态、非保留位、非指令取指访问；首次读写时从 E820 页框池分配并清零一帧，写入当前 task 私有页表中的 user/read-write PTE（CPU 支持时标记 NX），再执行 `invlpg`。页框加入该 task 的所有权记录，child 被 root reap 时与其余资源一起清零回收；窗口外访问、对现有只读页的写保护错误及其他异常仍按用户故障隔离处理。
+
+`tests/run-demand-page-tests.sh` 覆盖允许/拒绝的 fault 分类；`tests/run-demand-paging-qemu.sh` 让 task 2 与 root 创建的 child task 4 分别触碰相同两个虚拟页，实际验证读到零、写入保持、各自 CR3 映射到不同物理帧、PTE 的 present/user/RW/NX 位，以及 child 退出后的帧清零与回收。当前功能仅为预留的 16 页、单层 2 MiB 用户映射窗口中的匿名按需零页；没有 `brk`/`mmap` ABI、一般堆管理器、按需文件映射、写时复制、换页或超过窗口的扩展。
+
 ## 硬件加载与隔离路径
 
 - BIOS boot sector 从软盘 sector 2 起将连续 kernel+ELF payload 读到物理 `0x10000` 起始区，并通过 32 位物理地址及 ELF 精确字节数传递 handoff。这个独立区避免大于 54 个扇区的 payload 覆盖 `0x7C00` boot sector；总 payload 上限 120 扇区（结束于 `0x1F000`）。`boot.S` 在 real mode 从独立 `0x1000` buffer 查询最多 32 条 E820 entries，handoff header 位于 `0x700`；两处均在 1 MiB 以下并显式保留。进入保护模式后，汇编先把 ELF 搬到物理地址 `0x80000`，再清理内核 BSS；kernel 当前链接在 `0x10000`，自身 BSS/静态页帧必须低于 `0x80000`。保护模式与长模式入口栈顶均设为 `0xA0000` 并向低地址增长。ELF staging 绝对上限 61,440 字节（结束于 `0x8F000`），与栈顶之间至少留 68 KiB；此固定布局没有 guard page。
-- `src/elf_loader.rs` 以固定容量、无动态分配的方式解析真实 ELF64 header 和 program headers，校验 little-endian、x86_64、`ET_EXEC`、文件/地址边界、加法溢出、对齐、入口及段页权限。它复制每个 `PT_LOAD` 的文件字节，清零 `p_memsz - p_filesz` 的 BSS 区，并返回逐页虚拟地址和权限。当前最多 4 个非重叠 `PT_LOAD`、16 个 4 KiB 页；加载窗口是 `0x40000000` 起的 2 MiB 用户页表范围，顶部两页留给栈和任务 B 私有页。
+- `src/elf_loader.rs` 以固定容量、无动态分配的方式解析真实 ELF64 header 和 program headers，校验 little-endian、x86_64、`ET_EXEC`、文件/地址边界、加法溢出、对齐、入口及段页权限。它复制每个 `PT_LOAD` 的文件字节，清零 `p_memsz - p_filesz` 的 BSS 区，并返回逐页虚拟地址和权限。当前最多 4 个非重叠 `PT_LOAD`、16 个 4 KiB 页；用户页表窗口为 `0x40000000` 起的 2 MiB，其中 ELF 可装载区域截止于按需匿名页堆起点 `0x401ee000`，再往上是 16 页堆、任务私有页与用户栈。
 - 普通 smoke 中，task A 运行由独立源文件生成、从 floppy 载入的 ELF，包含只读可执行 text 和独立可写 data 两个 PT_LOAD；task B 使用内核内置的小型回归镜像。进程生命周期测试再为 root 创建的 child 用现有 loader 验证预载 ELF 模块。每个运行中的用户任务分别有 PML4/PDPT/PD/PT、ring0 栈和 CR3；共享内核 identity map 的叶项保持 supervisor-only，用户映射只在自己的页表中可见。
 - ELF `PT_LOAD` 必须有 `PF_R`；`PF_W | PF_X`、未知权限位和未知非空 program header 一律拒绝。文本页按只读/可执行映射，写页按可写映射；若 CPU 支持 NX，非执行页被标为不可执行。用户 ELF 段不能覆盖固定栈或私有页。用户页不会获得 supervisor 权限。
 - 内核以 `iretq` 进入 CPL3。用户通过 DPL3 `int 0x80` 门调用限量 ABI：受限报告、协作 `YieldSelf`、定时 `SleepSelf`、`ExitSelf`、由内核策略核心裁决的 `TerminateTask`，以及 IPC send/receive。调用身份来自内核调度器状态而不是用户寄存器。IDT 对 #UD（vector 6，无 CPU error code）、#GP（13）和 #PF（14）使用对应的归一化入口；只有确认来源为 CPL3 且 CS/SS selector 正确，才将这三个向量隔离为当前 task 的 `Faulted` 状态。内核记录 vector/error code 与 #PF 的 CR2，清空该 task 的 IPC mailbox，再切换到健康用户 task 或 idle；root 随后清除 child 地址空间/栈并 reap。相同异常若来自 CPL0，或向量/上下文格式不支持，则 fail-closed 停止内核，不将它误记为用户 task fault。
@@ -70,6 +78,7 @@ rustup target add x86_64-unknown-none
 - `src/user_task_a_process.S` / `src/user_task_process_child.S`：进程生命周期测试的基础任务与预载 child ELF；`tests/run-process-lifecycle-qemu.sh`：root 创建、CPL3 执行、拒绝提权、退出清理、延迟回收和 child slot 复用的 BIOS/QEMU 验收。
 - `src/user_task_a_fault.S` / `src/user_tasks_fault.S` / `src/user_task_fault_child.S`：fault containment 测试的两个健康 sibling 与三种异常 child；`src/trap_frame.rs` 和 `tests/run-trap-frame-tests.sh`：归一化 trap-frame ABI/错误码 host tests；fault 与 CPL0 负测由 `tests/run-user-fault-isolation-qemu.sh`、`tests/run-kernel-exception-qemu.sh` 验收。
 - `src/frame_allocator.rs` 与 `tests/frame_allocator_tests.rs`：E820-validated 有界物理页框 bitmap allocator/host tests；`tests/run-frame-allocator-qemu.sh`：物理帧隔离、分配失败回滚、耗尽拒绝和既有 task 继续执行的 QEMU 验收；`tests/run-e820-qemu.sh`：BIOS map 与 32/64/128 MiB RAM matrix 实测。
+- `src/demand_page.rs`、`src/user_task_a_demand.S`、`src/user_task_demand_child.S` 与 `tests/demand_page_tests.rs`：有界 fault 分类、两个 CPL3 task 的匿名零页访问和 child 页框回收；由 `tests/run-demand-page-tests.sh` 与 `tests/run-demand-paging-qemu.sh` 验收。
 - `src/user_tasks.S`：task B 的内置回归镜像。
 - `src/main.rs`：启动介质映射、页表权限映射、受限 syscall、异常隔离、调度与串口断言。
 - `build.sh` / `run-qemu.sh`：软盘镜像构建及正向 QEMU 验收；`tests/run-elf-rejection-qemu.sh`：负向拒绝验证。

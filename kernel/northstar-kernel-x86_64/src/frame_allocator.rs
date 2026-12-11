@@ -340,7 +340,8 @@ impl FrameAllocator {
         test,
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
-        northstar_frame_allocator_test
+        northstar_frame_allocator_test,
+        northstar_demand_paging_test
     ))]
     pub fn is_managed_address(&self, physical_address: u64) -> bool {
         Self::frame_index(physical_address)
