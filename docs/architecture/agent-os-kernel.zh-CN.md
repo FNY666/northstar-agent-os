@@ -1,6 +1,6 @@
-# Agent OS 内核：进程、调度与监督（v0.4，v0.5 评估中）
+# Agent OS 内核：进程、调度与监督（v0.5b）
 
-> 状态：2026-12-11 实现 v0.4，完成 v0.5 namespace 隔离评估（尚未实现）。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 58 项。v0.5 的权限矩阵、实验和推荐设计见 [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
+> 状态：2026-12-11 实现 v0.5b。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 67 项（1 项 x86_64 专用测试在 aarch64 上跳过）。v0.5b 的 L/I/T 启动协议和跨平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
 
 ## 1. 为什么 Agent OS 需要内核层
 
@@ -17,7 +17,7 @@ Northstar 已有的 runtime 解决的是“一次受治理的 agent 循环”：
 | 资源治理 | 可选的 CPU/内存/PIDs 限额与用量记账 | cgroup v2 文件接口，请求限额时 fail-closed |
 | 文件系统隔离 | 可选的单进程文件系统访问限制 | Landlock path-beneath 规则，默认关闭，显式请求 |
 | 系统调用过滤 | 可选的高风险系统调用拒绝列表 | seccomp-BPF denylist，默认关闭，显式请求 |
-| namespace 隔离（评估中） | 可选的 user + mount + PID namespace | v0.5 评估完成，尚未实现；不可用即拒绝 |
+| namespace 隔离 | 可选的 user + mount + PID namespace | L/I/T 三层，默认关闭；不可用即拒绝 |
 
 ## 2. 进程模型
 
@@ -54,18 +54,20 @@ running -> lost（内核重启，无法重新接管）
 
 ## 4. 安全边界
 
-内核 v0.4 **默认只做进程生命周期，不提供隔离**。只有调用方显式请求 `isolation=landlock` 时，才额外施加文件系统限制；`seccomp=True` 还必须在 Landlock 基础上显式开启。即使两者都开启，它仍不是容器或 VM。它明确拒绝以下“安全剧场”：
+内核 v0.5b **默认只做进程生命周期，不提供隔离**。只有调用方显式请求 `isolation=landlock` 时，才额外施加文件系统限制；`seccomp=True` 和 `namespaces=True` 还必须在 Landlock 基础上显式开启。即使三者都开启，它仍不是容器或 VM。它明确拒绝以下“安全剧场”：
 
 - **不把 argv 拼成 shell 字符串**：`shell=False`，需要 shell 的调用方显式写 `/bin/sh -c`。
 - **不按数据库 pid 发信号**：`os_pid` 可能被复用；只信号本内核 `fork` 出来、仍在内存 live 表里的子进程。
 - **不把日志当成功证据**：成功只来自 `waitpid` 的退出码；日志是给人看的。
 - **不自动重启**：`failed`/`timed_out`/`lost` 都不会被内核重试。
 - **默认不做隔离**：不传 `isolation` 时，子进程的权限与直接 `fork/exec` 相同；内核不偷偷套一层“大概安全”的沙箱。
-- **Landlock 只约束文件系统**：它不创建 namespace、不隔离网络，也不阻止同 UID 进程间的信号；这些边界由 runtime 的 `tools/os_sandbox.py`、宿主 LSM/权限策略负责。
-- **seccomp 只减少系统调用攻击面**：固定 denylist 不覆盖所有危险系统调用，不约束文件路径、网络或进程身份，也不能证明进程安全；需要更强边界时使用 namespace、容器或 VM。
+- **Landlock 只约束文件系统**：它本身不创建 namespace、不隔离网络，也不阻止同 UID 进程间的信号；namespace 是独立的可选层。
+- **seccomp 只减少系统调用攻击面**：固定 denylist 不覆盖所有危险系统调用，不约束文件路径、网络或进程身份，也不能证明进程安全；可与 namespace 组合，但仍不是完整沙箱。
+- **namespace 不是完整隔离**：只创建 user/mount/PID namespace 和私有 `/proc`，不创建 network/UTS/IPC/cgroup/time namespace，不做 rootfs/pivot_root；Landlock 还会拒绝目标自行 `mount`/`pivot_root`。
 - **cgroup 限额不静默降级**：调用方请求 `memory_bytes`/`pids_max`/`cpu_quota_us` 后，如果 cgroup 目录无法创建或限额文件无法写入，子进程不会被启动，记录为 `failed` 且 `exit_code=NULL`。
 - **Landlock 不可用不静默降级**：宿主不支持、ABI < 3、规则创建失败或子进程强制失败时，进程不会以无策略方式运行；启动失败记录为 `failed`，子进程强制失败以 126 退出并被观察为 `failed`。
 - **seccomp 不可用不静默降级**：宿主不是 Linux、架构不是 x86_64/aarch64、系统调用表未知、BPF 构建失败或子进程安装失败时，进程不会以无策略方式运行；启动失败记录为 `failed`，子进程安装失败以 126 退出并被观察为 `failed`。
+- **namespace 不可用不静默降级**：非 Linux、user namespace 被禁用、UID/GID 映射失败、mount private 失败、私有 `/proc` 挂载失败或 cgroup 预迁移失败时，目标不会 exec；L/I/T 以 126/127 退出，进程表记录 `failed`，不会退回无 namespace 运行。
 
 ## 5. cgroup v2 资源治理
 
@@ -87,7 +89,7 @@ Landlock 是 Linux 的非特权 LSM：进程可以给自己施加不可逆的文
 
 这是一层**文件系统**限制，边界必须说清楚：
 
-- 不提供 PID、mount、user、network namespace；不提供 cgroup 之外的 CPU/内存硬限额。
+- Landlock 本身不提供 PID、mount、user、network namespace；namespace 是独立的可选层。cgroup 之外的 CPU/内存硬限额仍由 cgroup 层负责。
 - 不阻止同一 UID 进程之间发信号，也不阻止通过 socket 访问网络。需要这些边界时，应使用 runtime 的隔离执行后端或容器/VM。
 - 进程在限制生效后无法自行撤销策略；但策略只覆盖 Landlock 处理的文件系统权限，不覆盖其他内核攻击面。
 - 失败必须可见：父进程创建 ruleset/规则失败会关闭 cgroup 并标记 `failed`，不会启动子进程；子进程强制失败会写 stderr 并以 126 退出，父进程记录 `failed`，不会静默无策略运行。
@@ -108,13 +110,36 @@ seccomp-BPF 是 Linux 的系统调用过滤器。v0.4 把它作为 Landlock 之�
 - 这是 denylist，不是完整沙箱。未列入的攻击面仍然存在；过滤器不能替代 Landlock、namespace、cgroup 或容器/VM。
 - 不提供 seccomp 用户通知、TSYNC 或动态策略；没有运行时热更新。
 - 不检查系统调用参数，只按系统调用号拒绝；例如不会区分 `mount` 的目标路径。
-- 不能阻止通过 `clone(CLONE_NEW*)` 创建命名空间；需要完整命名空间边界时，必须使用 namespace、容器或 VM。
+- 不能阻止通过 `clone(CLONE_NEW*)` 创建命名空间；可与 v0.5b namespace 组合，但 namespace 仍不是完整容器。
 - 系统调用号是架构相关的，代码不猜测未知架构的编号；不支持就拒绝启动。
 - 启动成功会在 `isolation` 事件中附带 `seccomp` 对象（profile、architecture、denied_syscalls），便于审计实际安装的固定策略。
 
 测试覆盖：默认 profile 的确定性与摘要；非 Linux、未知架构、未知系统调用均 fail-closed；自定义 denylist 在真实子进程中拒绝 `kill` 而允许 `getpid`；Landlock 与 seccomp 组合后 cwd 仍可写、正常 Python 子进程可启动；模拟 `SeccompUnavailable` 时记录启动失败；CLI 的 `--seccomp` 组合与参数校验。
 
-## 8. 常驻 watch 与心跳状态
+## 8. 可选 user + mount + PID namespace（v0.5b）
+
+namespace 是 Landlock/seccomp 之上的**可选进程与挂载层**，默认关闭，必须显式 `--isolation landlock --namespaces`。实现采用 L/I/T 三进程：
+
+```text
+supervisor
+  └─ L  launcher：unshare(user+mount+PID)、UID/GID 映射、mount private、cgroup 预迁移
+       └─ I  init（PID 1）：挂载私有 /proc、fork T、回收后代
+            └─ T  target（PID 2）：Landlock（含新 /proc 规则）→ seccomp → exec
+```
+
+关键点：
+
+- L 在 unshare 前保存外层 UID/GID，映射为命名空间内 0；先写 `setgroups=deny`，再写 `gid_map`。
+- L 在 unshare/fork 前把自己写入 cgroup；I/T 通过 fork 继承，避免 supervisor 事后 attach 只覆盖 L。
+- I 在新 PID namespace 中挂载 procfs；T 必须在新 mount namespace 中把 `/proc` 追加到 Landlock ruleset，再 `landlock_restrict_self`，否则新 procfs 不受父规则覆盖。
+- seccomp 最后安装；当前 profile 会拒绝 `mount`/`unshare`/`setns`，所以所有需要特权的准备必须在它之前完成。
+- L/I 用 no-op 信号处理保持存活，T 在 exec 前恢复 `SIGTERM`/`SIGINT`/`SIGHUP` 为 `SIG_DFL`，避免目标继承“忽略信号”。
+- 任一步失败都写 stderr 并以 126 退出；exec 失败 127；不会让目标在无 namespace/无 Landlock/无 seccomp 的情况下运行。
+- I 退出时内核清理该 PID namespace 的剩余进程；这提供了比普通进程组更强的后代回收边界，但也意味着目标留下的后台进程会被杀死。
+
+这不是完整容器：没有 rootfs/pivot_root、network/UTS/IPC/cgroup/time namespace；目标在 Landlock 生效后不能自行修改挂载拓扑。完整伪代码、失败矩阵、x86_64/aarch64 架构无关性和多平台后端路线见 [namespace launcher](namespace-launcher.zh-CN.md)。
+
+## 9. 常驻 watch 与心跳状态
 
 v0.1 的 `up` 只排空当前队列就退出。常驻模式把内核变成一个有明确生命周期的进程：
 
@@ -136,7 +161,7 @@ up --watch
 
 心跳会过期。进程被 `SIGKILL` 后无法写最终状态，`status` 默认把超过 5 秒未更新的 `running` 心跳报告为 stale 并返回 1；`--stale-after` 可以调整阈值。此时状态文件可能仍写着 `running`，这是 advisory 设计的正常代价，锁才是权威。测试覆盖了状态文件损坏、权限、缺失、watch 期间提交、单例互斥、优雅回收、idle timeout、`max_seconds`、SIGINT 退出码、stale 心跳与参数校验。
 
-## 9. 与现有组件的关系
+## 10. 与现有组件的关系
 
 ```text
 northstar-agent-runtime
@@ -147,9 +172,9 @@ northstar-durable-run
   └─ LeaseManager / EventStore / ToolEffectLedger          # 持久执行词汇
 ```
 
-v0.4 仍是独立组件，不强行改 runtime 的主循环。这样做的好处是：内核可以被单独测试、单独打包、单独替换；坏处是还没有接进 `northstar run`。下一步的接口是 `northstar run --kernel` 或 `northstar kernel submit --argv '["northstar","run",...]'`，让内核管理 run 进程，而 runtime 继续管理 run 内部的工具与验证。
+v0.5b 仍是独立组件，不强行改 runtime 的主循环。这样做的好处是：内核可以被单独测试、单独打包、单独替换；坏处是还没有接进 `northstar run`。下一步的接口是 `northstar run --kernel` 或 `northstar kernel submit --argv '["northstar","run",...]'`，让内核管理 run 进程，而 runtime 继续管理 run 内部的工具与验证。
 
-## 10. 路线
+## 11. 路线
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
@@ -157,12 +182,12 @@ v0.4 仍是独立组件，不强行改 runtime 的主循环。这样做的好处
 | v0.1 | cgroup v2 CPU/内存/PIDs 限额与记账；24 项测试 | 请求限额时 fail-closed；用量写入进程表 |
 | v0.2 | 常驻 `up --watch`、原子心跳状态、优雅停机；34 项测试 | `status` 可观测；SIGTERM/SIGINT 有确定退出码；stale 心跳可识别 |
 | v0.3 | 可选 Landlock 文件系统隔离；46 项测试 | 默认无隔离；显式请求时真实允许/拒绝；ABI < 3 与规则失败均 fail-closed |
-| v0.4（本轮） | Landlock 之上可选 seccomp-BPF 系统调用拒绝列表；58 项测试 | 默认无 seccomp；x86_64/aarch64 架构门控；真实子进程拒绝；未知架构/系统调用与安装失败均 fail-closed |
-| v0.5（评估完成） | 评估 user + mount + PID namespace；推荐 L/I/T 三层与私有 `/proc` | 权限矩阵、实验和实现边界见 [评估文档](namespace-isolation-evaluation.zh-CN.md)；尚未写代码；不可用即拒绝 |
+| v0.4 | Landlock 之上可选 seccomp-BPF 系统调用拒绝列表；58 项测试 | 默认无 seccomp；x86_64/aarch64 架构门控；真实子进程拒绝；未知架构/系统调用与安装失败均 fail-closed |
+| v0.5b（本轮） | L/I/T launcher、user+mount+PID namespace、私有 `/proc`、Landlock/seccomp 组合、cgroup 预迁移；67 项测试 | 真实 PID 2/PPID 1/私有 proc；失败即拒绝；目标 mount 被 Landlock 拒绝；双架构语义一致 |
 | v1 | 接入 durable-run 的 run lease / step journal | 崩溃后 `lost` 可解释；重复提交有幂等键 |
 | v2 | 接入 `northstar run`，成为 agent run 的默认进程管理层 | 多 run 并发、信号、审计端到端 |
 
-## 11. 复现
+## 12. 复现
 
 ```sh
 cd components/northstar-kernel

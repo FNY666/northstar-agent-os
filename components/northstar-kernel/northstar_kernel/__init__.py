@@ -3,6 +3,7 @@
 from .cgroup import CgroupScope, CgroupStats, CgroupUnavailable
 from .kernel_contract import SCHEMA, IsolationPolicy, ProcessRecord, ProcessSpec, ResourceLimits
 from .landlock import LandlockRuleset, LandlockUnavailable
+from .namespace import NamespaceLauncher, NamespaceUnavailable
 from .process_table import ProcessTable
 from .scheduler import Scheduler
 from .seccomp import SeccompFilter, SeccompUnavailable
@@ -28,6 +29,8 @@ __all__ = [
     "IsolationPolicy",
     "LandlockRuleset",
     "LandlockUnavailable",
+    "NamespaceLauncher",
+    "NamespaceUnavailable",
     "SeccompFilter",
     "SeccompUnavailable",
 ]

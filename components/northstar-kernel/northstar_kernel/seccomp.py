@@ -316,27 +316,11 @@ class SeccompFilter:
 
     def preexec_fn(self):
         """Return a ``subprocess.Popen`` pre-exec hook enforcing the filter."""
-        libc = _libc()
-        program = self._program
+        seccomp_filter = self
 
         def enforce() -> None:
             try:
-                ctypes.set_errno(0)
-                if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-                    raise SeccompUnavailable(
-                        _errno_message("prctl(PR_SET_NO_NEW_PRIVS)", ctypes.get_errno())
-                    )
-                ctypes.set_errno(0)
-                if libc.prctl(
-                    _PR_SET_SECCOMP,
-                    _SECCOMP_MODE_FILTER,
-                    ctypes.byref(program),
-                    0,
-                    0,
-                ) != 0:
-                    raise SeccompUnavailable(
-                        _errno_message("prctl(PR_SET_SECCOMP)", ctypes.get_errno())
-                    )
+                seccomp_filter.enforce()
             except BaseException as error:
                 try:
                     os.write(2, f"seccomp: {error}\n".encode("utf-8", "replace"))
@@ -345,6 +329,31 @@ class SeccompFilter:
                 os._exit(126)
 
         return enforce
+
+    def enforce(self) -> None:
+        """Install this filter on the current process.
+
+        Raises :class:`SeccompUnavailable` on failure; the Popen wrapper and
+        the namespace target both translate that into exit 126.
+        """
+        libc = _libc()
+        program = self._program
+        ctypes.set_errno(0)
+        if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            raise SeccompUnavailable(
+                _errno_message("prctl(PR_SET_NO_NEW_PRIVS)", ctypes.get_errno())
+            )
+        ctypes.set_errno(0)
+        if libc.prctl(
+            _PR_SET_SECCOMP,
+            _SECCOMP_MODE_FILTER,
+            ctypes.byref(program),
+            0,
+            0,
+        ) != 0:
+            raise SeccompUnavailable(
+                _errno_message("prctl(PR_SET_SECCOMP)", ctypes.get_errno())
+            )
 
     def summary(self) -> dict[str, object]:
         return {

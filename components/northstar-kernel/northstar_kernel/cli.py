@@ -66,7 +66,9 @@ def cmd_submit(args: argparse.Namespace) -> int:
             return 64
         key, value = item.split("=", 1)
         labels[key] = value
-    if args.isolation == "none" and (args.read_only_path or args.writable_path or args.seccomp):
+    if args.isolation == "none" and (
+        args.read_only_path or args.writable_path or args.seccomp or args.namespaces
+    ):
         print("kernel: isolation options require --isolation landlock", file=sys.stderr)
         return 64
     try:
@@ -85,6 +87,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 read_only_paths=tuple(args.read_only_path or ()),
                 writable_paths=tuple(args.writable_path or ()),
                 seccomp=args.seccomp,
+                namespaces=args.namespaces,
             )
         spec = ProcessSpec(
             argv=tuple(argv),
@@ -345,6 +348,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--seccomp",
         action="store_true",
         help="add the fixed seccomp syscall denylist to --isolation landlock",
+    )
+    submit.add_argument(
+        "--namespaces",
+        action="store_true",
+        help="add rootless user + mount + PID namespaces to --isolation landlock",
     )
     submit.add_argument("--json", action="store_true", help="print the full record as JSON")
     submit.set_defaults(func=cmd_submit)

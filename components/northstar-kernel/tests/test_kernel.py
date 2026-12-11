@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -29,6 +30,10 @@ from northstar_kernel.landlock import (  # noqa: E402
     LandlockRuleset,
     LandlockUnavailable,
     landlock_abi_version,
+)
+from northstar_kernel.namespace import (  # noqa: E402
+    NamespaceLauncher,
+    NamespaceUnavailable,
 )
 from northstar_kernel.process_table import KernelStateError, ProcessTable  # noqa: E402
 from northstar_kernel.seccomp import (  # noqa: E402
@@ -114,6 +119,7 @@ class ContractTests(unittest.TestCase):
                     "read_only_paths": [str(extra)],
                     "writable_paths": [],
                     "seccomp": False,
+                    "namespaces": False,
                 },
             )
             with self.assertRaises(KernelContractError):
@@ -133,6 +139,10 @@ class ContractTests(unittest.TestCase):
                 IsolationPolicy(backend="namespace")
             with self.assertRaises(KernelContractError):
                 IsolationPolicy(seccomp="yes")
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(namespaces="yes")
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(backend="namespace", namespaces=True)
             with self.assertRaises(KernelContractError):
                 ProcessSpec(argv=("true",), cwd=directory, isolation="landlock")
             with self.assertRaises(KernelContractError):
@@ -199,7 +209,9 @@ class ProcessTableTests(unittest.TestCase):
             database = Path(directory) / "kernel.db"
             extra = Path(directory) / "extra"
             extra.mkdir()
-            policy = IsolationPolicy(writable_paths=(str(extra),), seccomp=True)
+            policy = IsolationPolicy(
+                writable_paths=(str(extra),), seccomp=True, namespaces=True
+            )
             table = ProcessTable(database)
             record = table.add(spec("print(1)", cwd=directory, isolation=policy))
             self.assertEqual(record.spec.isolation, policy)
@@ -213,6 +225,7 @@ class ProcessTableTests(unittest.TestCase):
                 [str(extra)],
             )
             self.assertTrue(restored.spec.as_dict()["isolation"]["seccomp"])
+            self.assertTrue(restored.spec.as_dict()["isolation"]["namespaces"])
             reopened.close()
 
     def test_corrupt_isolation_json_is_a_state_error(self):
@@ -261,6 +274,7 @@ class ProcessTableTests(unittest.TestCase):
             restored = reopened.require(record.pid)
             self.assertIsNotNone(restored.spec.isolation)
             self.assertFalse(restored.spec.isolation.seccomp)
+            self.assertFalse(restored.spec.isolation.namespaces)
             reopened.close()
 
     def test_old_process_table_is_migrated_forward(self):
@@ -615,6 +629,204 @@ attempt('system-read', lambda: pathlib.Path('/etc/hostname').read_text())
                     self.assertEqual(done.state, "failed")
                     self.assertIsNone(done.exit_code)
                     self.assertIn("seccomp unavailable", done.error)
+
+
+def namespace_probe() -> bool:
+    """Return whether this host can run the full L/I/T prototype."""
+    if not sys.platform.startswith("linux"):
+        return False
+    unshare = shutil.which("unshare")
+    if unshare is None:
+        return False
+    try:
+        result = subprocess.run(
+            [unshare, "-Urmpf", "--mount-proc", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+class NamespaceTests(unittest.TestCase):
+    def setUp(self):
+        if not namespace_probe():
+            self.skipTest("user/mount/PID namespaces are unavailable")
+
+    def test_target_is_pid_2_under_pid_1_and_has_private_proc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory) / "work"
+            cwd.mkdir()
+            secret = Path(directory) / "secret.txt"
+            secret.write_text("secret", encoding="utf-8")
+            script = f"""
+import os, pathlib
+print('pid=%d' % os.getpid())
+print('ppid=%d' % os.getppid())
+print('uid=%d' % os.getuid())
+pids = sorted(p.name for p in pathlib.Path('/proc').iterdir() if p.name.isdigit())
+print('proc=' + ','.join(pids))
+try:
+    pathlib.Path({str(secret)!r}).read_text()
+    print('outside=ok')
+except PermissionError:
+    print('outside=denied')
+pathlib.Path('inside.txt').write_text('inside-ok')
+print('cwd=ok')
+"""
+            with KernelService(directory) as service:
+                record = service.submit(
+                    spec(script, cwd=str(cwd), isolation=IsolationPolicy(namespaces=True))
+                )
+                service.run(poll_interval=0.02)
+                done = service.show(record.pid)
+                self.assertEqual(done.state, "exited", done.error)
+                log = service.read_log(record.pid)
+                self.assertIn("pid=2", log)
+                self.assertIn("ppid=1", log)
+                self.assertIn("uid=0", log)
+                self.assertIn("proc=1,2", log)
+                self.assertIn("outside=denied", log)
+                self.assertIn("cwd=ok", log)
+                self.assertTrue((cwd / "inside.txt").exists())
+                detail = [
+                    event["detail"]
+                    for event in service.table.events(record.pid)
+                    if event["kind"] == "isolation"
+                ][0]
+                self.assertEqual(detail["backend"], "namespace")
+                self.assertEqual(detail["profile"], "northstar-ns-v1")
+                self.assertEqual(detail["pid_init"], 1)
+                self.assertEqual(detail["target_pid"], 2)
+                self.assertEqual(detail["uid_map"], f"0:{os.getuid()}:1")
+                self.assertEqual(detail["landlock"]["backend"], "landlock")
+
+    def test_init_exit_kills_orphaned_descendants(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+import subprocess, sys
+subprocess.Popen([sys.executable, '-c', "import pathlib,time; time.sleep(0.7); pathlib.Path('late.txt').write_text('late')"])
+print('target-exits', flush=True)
+"""
+            with KernelService(directory) as service:
+                record = service.submit(
+                    spec(script, cwd=directory, isolation=IsolationPolicy(namespaces=True))
+                )
+                service.run(poll_interval=0.02)
+                self.assertEqual(service.show(record.pid).state, "exited")
+                time.sleep(1.2)
+                self.assertFalse((Path(directory) / "late.txt").exists())
+
+    def test_landlock_denies_target_mounts_inside_namespace(self):
+        # Landlock's documented "filesystem topology modification" limit
+        # denies mount(2) and pivot_root(2) to a sandboxed target.  The mount
+        # namespace is still real: I mounted a private /proc before T ran.
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+import ctypes, pathlib
+mnt = pathlib.Path('mnt')
+mnt.mkdir()
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+libc.mount.restype = ctypes.c_int
+ctypes.set_errno(0)
+result = libc.mount(b'tmpfs', str(mnt).encode(), b'tmpfs', 0, None)
+print('mount=%d errno=%d' % (result, ctypes.get_errno()))
+(mnt / 'inside.txt').write_text('inside')
+print('visible=%s' % (mnt / 'inside.txt').exists())
+"""
+            with KernelService(directory) as service:
+                record = service.submit(
+                    spec(script, cwd=directory, isolation=IsolationPolicy(namespaces=True))
+                )
+                service.run(poll_interval=0.02)
+                done = service.show(record.pid)
+                self.assertEqual(done.state, "exited", done.error)
+                log = service.read_log(record.pid)
+                self.assertIn("mount=-1 errno=1", log)
+                self.assertIn("visible=True", log)
+                # The write landed on the host-visible directory, not a
+                # private tmpfs, because mount was denied.
+                self.assertTrue((Path(directory) / "mnt" / "inside.txt").exists())
+
+    def test_seccomp_is_installed_after_private_proc_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+import ctypes, pathlib
+libc = ctypes.CDLL(None, use_errno=True)
+libc.unshare.argtypes = [ctypes.c_int]
+libc.unshare.restype = ctypes.c_int
+ctypes.set_errno(0)
+result = libc.unshare(0x10000000)
+print('unshare=%d errno=%d' % (result, ctypes.get_errno()))
+pathlib.Path('cwd.txt').write_text('cwd-ok')
+print('cwd=ok')
+"""
+            policy = IsolationPolicy(namespaces=True, seccomp=True)
+            with KernelService(directory) as service:
+                record = service.submit(spec(script, cwd=directory, isolation=policy))
+                service.run(poll_interval=0.02)
+                done = service.show(record.pid)
+                self.assertEqual(done.state, "exited", done.error)
+                log = service.read_log(record.pid)
+                self.assertIn("unshare=-1", log)
+                self.assertIn("errno=1", log)
+                self.assertIn("cwd=ok", log)
+
+    def test_namespace_leader_is_pre_moved_into_cgroup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = fake_cgroup_root(directory)
+            limited = ProcessSpec(
+                argv=(sys.executable, "-c", "import time; time.sleep(0.5)"),
+                cwd=directory,
+                timeout_seconds=30.0,
+                resources=ResourceLimits(memory_bytes=64 * 1024 * 1024),
+                isolation=IsolationPolicy(namespaces=True),
+            )
+            with KernelService(directory, cgroup_root=root) as service:
+                record = service.submit(limited)
+                # A real cgroupfs creates cgroup.procs automatically; the
+                # temporary directory needs it to accept L's pre-migration.
+                scope_path = root / "northstar-kernel" / f"p-{record.pid:06d}"
+                scope_path.mkdir()
+                (scope_path / "cgroup.procs").write_text("", encoding="utf-8")
+                with service.kernel_lock():
+                    service.recover()
+                    service.scheduler.admit()
+                    running = service.show(record.pid)
+                    self.assertIsNotNone(running.os_pid)
+                    scope_file = scope_path / "cgroup.procs"
+                    self.assertEqual(scope_file.read_text().strip(), str(running.os_pid))
+                    self.assertNotEqual(scope_file.read_text().strip(), str(os.getpid()))
+                # The process is already running and tracked by this
+                # supervisor; service.run() would call recover() and mark it
+                # lost.  Drain through the scheduler directly instead.
+                service.scheduler.run_until_idle(poll_interval=0.02)
+                self.assertEqual(service.show(record.pid).state, "exited")
+
+    def test_unavailable_namespace_is_recorded_as_a_start_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            policy = IsolationPolicy(namespaces=True)
+            with mock.patch(
+                "northstar_kernel.supervisor.NamespaceLauncher",
+                side_effect=NamespaceUnavailable("probe failed"),
+            ):
+                with KernelService(directory) as service:
+                    record = service.submit(
+                        spec("print('never')", cwd=directory, isolation=policy)
+                    )
+                    service.run(poll_interval=0.02)
+                    done = service.show(record.pid)
+                    self.assertEqual(done.state, "failed")
+                    self.assertIsNone(done.exit_code)
+                    self.assertIn("namespace unavailable", done.error)
+
+    def test_non_linux_namespace_fails_closed(self):
+        with mock.patch("northstar_kernel.namespace.sys.platform", "darwin"):
+            with self.assertRaisesRegex(NamespaceUnavailable, "Linux-only"):
+                NamespaceLauncher((sys.executable, "-c", "pass"))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "seccomp requires Linux")
@@ -1223,6 +1435,62 @@ class KernelServiceTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 64)
             self.assertIn("isolation options require --isolation landlock", result.stderr)
+
+    def test_cli_namespaces_requires_landlock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "northstar_kernel",
+                    "--root",
+                    directory,
+                    "submit",
+                    "--argv",
+                    json.dumps([sys.executable, "-c", "print(1)"]),
+                    "--cwd",
+                    directory,
+                    "--namespaces",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 64)
+            self.assertIn("isolation options require --isolation landlock", result.stderr)
+
+    def test_cli_namespaces_is_persisted_with_landlock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "northstar_kernel",
+                    "--root",
+                    directory,
+                    "submit",
+                    "--argv",
+                    json.dumps([sys.executable, "-c", "print(1)"]),
+                    "--cwd",
+                    directory,
+                    "--isolation",
+                    "landlock",
+                    "--namespaces",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads(result.stdout)
+            self.assertTrue(record["process"]["isolation"]["namespaces"])
 
     def test_cli_landlock_submit_run_and_logs(self):
         with tempfile.TemporaryDirectory() as directory:

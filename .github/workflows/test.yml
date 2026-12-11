@@ -27,8 +27,14 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_*.py' -v
 
   kernel:
-    name: Agent OS kernel (process supervision)
-    runs-on: ubuntu-latest
+    name: Agent OS kernel (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Run the same architecture-neutral suite on x86_64 and aarch64.
+        # Namespace tests skip cleanly where the runner forbids user namespaces.
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     defaults:
       run:

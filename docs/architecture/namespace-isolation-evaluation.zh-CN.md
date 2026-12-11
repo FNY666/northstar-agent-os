@@ -1,6 +1,6 @@
 # v0.5 namespace 隔离评估：PID 与 mount（2026-12-11）
 
-> 状态：评估完成，尚未实现。本文是 v0.5 的设计输入，不是已交付能力。
+> 状态：评估完成；v0.5b 的 L/I/T launcher 已实现并通过真实进程测试。本文保留为设计输入和权限矩阵记录；实现细节、伪代码与平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)。
 > 结论先行：在当前无特权运行环境中，**rootless user namespace 是 PID/mount namespace 的前置条件**；单独的 PID 或 mount namespace 都会因缺少 `CAP_SYS_ADMIN` 失败。可行方案是 user + mount + PID 三层一起启用，由一个专用 init 进程承担 PID 1，目标进程作为 PID 2。第一版不做 `pivot_root` 根文件系统改造，只做私有 mount 传播和私有 `/proc`。
 
 ## 1. 评估范围
@@ -151,7 +151,7 @@ supervisor (kernel)
 2. L 在 unshare 之前保存外层 UID/GID。
 3. L 调用 `unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)`。
 4. L 写 `/proc/self/setgroups=deny`、`uid_map=0 <outer_uid> 1`、`gid_map=0 <outer_gid> 1`；任何写入失败都退出 126。
-5. 如果请求了 cgroup，L 在 fork 前把自己写入 cgroup 的 `cgroup.procs`；否则 I/T 不会自动继承 cgroup 成员关系。
+5. 如果请求了 cgroup，L 在 unshare 之前、fork 之前把自己写入 cgroup 的 `cgroup.procs`（使用外层凭据；写入的是 L 的宿主 PID）；否则 I/T 不会自动继承 cgroup 成员关系。
 6. L 调用 `mount(NULL, "/", MS_REC | MS_PRIVATE, NULL)`，使挂载传播私有化。
 7. L fork I；I 是新 PID namespace 的 PID 1。
 8. I 挂载新的 procfs 到 `/proc`，使用 `MS_NOSUID | MS_NODEV | MS_NOEXEC`；失败则退出 126。
@@ -164,13 +164,13 @@ supervisor (kernel)
 
 ```python
 uid, gid = os.getuid(), os.getgid()          # 必须在 unshare 之前
+if cgroup_path:
+    write_cgroup_procs(cgroup_path)          # 在 unshare/fork 前，使用外层凭据
 unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)
 write_setgroups_deny()
 write_map("/proc/self/uid_map", 0, uid, 1)
 write_map("/proc/self/gid_map", 0, gid, 1)
 mount_private_recursive("/")
-if cgroup_path:
-    write_cgroup_procs(cgroup_path)          # 在 fork 前，子进程才能继承
 
 init = fork()
 if init == 0:                                # PID 1
@@ -240,7 +240,7 @@ namespace 方案会让一个内核进程变成三个宿主进程（L、I、T）�
 1. 无 user namespace 的 PID/mount 创建返回 `EPERM`，记录为 fail-closed。
 2. 正常启动后，目标内 `getpid()==2`、`getppid()==1`，`/proc/self/ns/pid` 与宿主不同。
 3. 目标内 `/proc` 只显示 namespace 内进程；宿主仍能看到自己的进程。
-4. 目标内挂载 tmpfs 不传播到宿主；`/proc/self/mountinfo` 的根传播为 private。
+4. 私有 `/proc` 证明 mount namespace 生效；目标自行挂载 tmpfs 应被 Landlock 的文件系统拓扑限制拒绝（`EPERM`），而不是传播到宿主。
 5. PID 1 退出时，namespace 内的 `sleep` 后代被清理，宿主无残留。
 6. namespace 安装各阶段失败（ID 映射、private mount、proc mount、fork）都以 126 退出，进程记录 `failed`，没有未隔离目标。
 7. Landlock 组合：cwd 可写、受保护路径拒绝；新 `/proc` 可读。
@@ -248,6 +248,24 @@ namespace 方案会让一个内核进程变成三个宿主进程（L、I、T）�
 9. cgroup 组合：L/I/T 都在目标 scope，`pids.max` 包含三个进程；超限时 fork 失败而不是静默忽略。
 10. 超时、SIGTERM、SIGKILL：进程组清理后无宿主残留；L 不会先退出留下 I/T。
 11. 非 Linux、user namespace 被禁用、内核缺少 PID/mount 配置时，显式请求不会启动未隔离目标。
+
+### 5.9 v0.5b 实现结果与偏差
+
+v0.5b 已实现 `northstar_kernel/namespace.py` 并接入 supervisor、契约、CLI、scheduler：
+
+- 真实 L/I/T 启动通过：T 为 PID 2、PPID 1、UID/GID 0，私有 `/proc` 只显示 PID 1/2。
+- Landlock 在 T 中生效：cwd 可写，外部路径被拒绝；新 `/proc` 在 `landlock_restrict_self` 前加入只读规则。
+- seccomp 在 `/proc` 挂载之后安装：`unshare` 返回 `EPERM`，但 cwd 写入成功。
+- I 退出会清理 T 留下的后代；测试用延迟写入标记确认没有宿主残留。
+- cgroup 预迁移在 L unshare/fork 之前写 `cgroup.procs`，写入的是 L 的宿主 PID；测试同时断言它不是 supervisor 的 PID。
+- `NamespaceUnavailable` 和 CLI 组合错误都 fail-closed；旧进程表 JSON 缺少 `namespaces` 时默认 false。
+- 内核测试从 58 项增加到 67 项（1 项 x86_64 专用测试在 aarch64 上跳过）。
+
+与原测试计划的偏差：
+
+- **第 4 项 tmpfs 传播测试改为“目标 mount 被 Landlock 拒绝”**。Landlock 文档明确说明，受文件系统限制的进程不能修改文件系统拓扑，`mount(2)`/`pivot_root(2)` 会被拒绝。因此 T 不能在 Landlock 之后自行挂载 tmpfs；私有 `/proc` 由 I 在 Landlock 之前挂载，已能证明 mount namespace 生效。这是纵深防御，不是实现缺陷。
+- **cgroup 没有在 Popen 后再次读取 `/proc/<pid>/cgroup` 做二次校验**。L 在 unshare/fork 之前写 cgroup；写入失败会立即以 126 退出，I/T 不会被创建，因此目标不会在无 cgroup 的情况下运行。supervisor 观察到的是启动后的 126 失败，而不是一个“已成功但未受限”的目标。对真实 cgroupfs，写入成功即保证成员关系；对测试用的普通目录，额外读取宿主 `/proc` 没有意义。
+- **事件记录不包含 namespace inode 链接值**。当前成功事件记录 profile、user/mount/pid 布尔值、UID/GID 映射和 PID 1/2；没有读取 `/proc/<launcher>/ns/*`，因为 L 可能在事件写入前已经退出，读取会得到不存在或竞态值。事件不伪造未观察到的 inode。
 
 ## 6. 明确不保证的事情
 
@@ -264,7 +282,7 @@ namespace 方案会让一个内核进程变成三个宿主进程（L、I、T）�
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
 | v0.5a（本文） | 调研、权限矩阵、本机实验、实现方案 | 文档评审通过；不改变运行时代码 |
-| v0.5b | L/I/T launcher、user+mount+PID、私有 `/proc`、fail-closed、事件与测试 | 真实 namespace 测试通过；无未隔离降级 |
+| v0.5b（已完成） | L/I/T launcher、user+mount+PID、私有 `/proc`、fail-closed、事件与测试 | 真实 namespace 测试通过；无未隔离降级 |
 | v0.5c | rootfs 构建与 `pivot_root`，可选的只读系统树 | 根文件系统视图可控；仍保留 Landlock/seccomp |
 | v0.5d | network/UTS/IPC 等按需评估 | 只在有明确隔离目标和测试时增加，不一次性全开 |
 

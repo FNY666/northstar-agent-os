@@ -215,14 +215,16 @@ class IsolationPolicy:
     runtime paths are read-only; callers may add explicit read-only or
     writable paths.  A writable ``/`` or a writable protected system root is
     refused because it would silently disable the policy.  ``seccomp`` adds a
-    syscall denylist on top of Landlock; it is not a filesystem or namespace
-    sandbox and defaults to off.
+    syscall denylist on top of Landlock.  ``namespaces`` adds the optional
+    rootless user + mount + PID namespace launcher; it is a separate layer,
+    not a different filesystem backend, and defaults to off.
     """
 
     backend: str = "landlock"
     read_only_paths: tuple[str, ...] = ()
     writable_paths: tuple[str, ...] = ()
     seccomp: bool = False
+    namespaces: bool = False
 
     def __post_init__(self) -> None:
         backend = _clean_string(self.backend, "isolation.backend", max_chars=32)
@@ -230,6 +232,10 @@ class IsolationPolicy:
             raise KernelContractError("isolation backend is not supported")
         if not isinstance(self.seccomp, bool):
             raise KernelContractError("isolation.seccomp must be a boolean")
+        if not isinstance(self.namespaces, bool):
+            raise KernelContractError("isolation.namespaces must be a boolean")
+        if self.namespaces and backend != "landlock":
+            raise KernelContractError("isolation.namespaces requires the landlock backend")
         object.__setattr__(self, "backend", backend)
         read_only = _clean_isolation_paths(self.read_only_paths, "isolation.read_only_paths")
         writable = _clean_isolation_paths(self.writable_paths, "isolation.writable_paths")
@@ -248,6 +254,7 @@ class IsolationPolicy:
             "read_only_paths": list(self.read_only_paths),
             "writable_paths": list(self.writable_paths),
             "seccomp": self.seccomp,
+            "namespaces": self.namespaces,
         }
 
 

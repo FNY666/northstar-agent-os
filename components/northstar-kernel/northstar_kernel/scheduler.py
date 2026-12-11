@@ -20,6 +20,7 @@ from typing import Callable
 
 from .cgroup import CgroupUnavailable
 from .landlock import LandlockUnavailable
+from .namespace import NamespaceUnavailable
 from .process_table import ProcessTable
 from .seccomp import SeccompUnavailable
 from .supervisor import Supervisor
@@ -56,6 +57,7 @@ class Scheduler:
                 subprocess.SubprocessError,
                 CgroupUnavailable,
                 LandlockUnavailable,
+                NamespaceUnavailable,
                 SeccompUnavailable,
             ):
                 # The start failure is already recorded on the row; continue

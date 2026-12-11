@@ -29,6 +29,7 @@ from typing import Callable
 from .cgroup import DEFAULT_CGROUP_ROOT, CgroupScope, CgroupUnavailable
 from .kernel_contract import ProcessRecord
 from .landlock import LandlockRuleset, LandlockUnavailable
+from .namespace import NamespaceLauncher, NamespaceUnavailable
 from .process_table import KernelStateError, ProcessTable
 from .seccomp import SeccompFilter, SeccompUnavailable
 
@@ -126,6 +127,27 @@ class Supervisor:
                 self.table.mark_start_failure(record.pid, f"seccomp unavailable: {error}")
                 raise
 
+        namespace_launcher: NamespaceLauncher | None = None
+        if isolation is not None and isolation.namespaces:
+            try:
+                namespace_launcher = NamespaceLauncher(
+                    record.spec.argv,
+                    landlock=ruleset,
+                    seccomp=seccomp_filter,
+                    # L moves itself before forking I/T, so the whole tree
+                    # inherits the cgroup.  The supervisor must not attach the
+                    # leader afterwards: by then I/T may already exist in the
+                    # old cgroup.
+                    cgroup_path=None if scope is None else scope.path,
+                )
+            except NamespaceUnavailable as error:
+                if scope is not None:
+                    scope.close()
+                if ruleset is not None:
+                    ruleset.close()
+                self.table.mark_start_failure(record.pid, f"namespace unavailable: {error}")
+                raise
+
         try:
             log_file = open(log_path, "ab", buffering=0)
         except OSError as error:
@@ -145,20 +167,26 @@ class Supervisor:
                 "close_fds": True,
                 "shell": False,
             }
-            preexec_fns = []
-            if ruleset is not None:
-                preexec_fns.append(ruleset.preexec_fn())
-            if seccomp_filter is not None:
-                preexec_fns.append(seccomp_filter.preexec_fn())
-            if len(preexec_fns) == 1:
-                popen_kwargs["preexec_fn"] = preexec_fns[0]
-            elif preexec_fns:
+            if namespace_launcher is not None:
+                # L applies Landlock and seccomp in T, after the new procfs
+                # exists.  Running the normal pre-exec hooks here would apply
+                # them in L, before the namespace is created.
+                popen_kwargs["preexec_fn"] = namespace_launcher.preexec_fn()
+            else:
+                preexec_fns = []
+                if ruleset is not None:
+                    preexec_fns.append(ruleset.preexec_fn())
+                if seccomp_filter is not None:
+                    preexec_fns.append(seccomp_filter.preexec_fn())
+                if len(preexec_fns) == 1:
+                    popen_kwargs["preexec_fn"] = preexec_fns[0]
+                elif preexec_fns:
 
-                def enforce_isolation() -> None:
-                    for enforce in preexec_fns:
-                        enforce()
+                    def enforce_isolation() -> None:
+                        for enforce in preexec_fns:
+                            enforce()
 
-                popen_kwargs["preexec_fn"] = enforce_isolation
+                    popen_kwargs["preexec_fn"] = enforce_isolation
             if ruleset is not None:
                 popen_kwargs["pass_fds"] = (ruleset.fd,)
             process = subprocess.Popen(list(record.spec.argv), **popen_kwargs)
@@ -174,7 +202,7 @@ class Supervisor:
             if ruleset is not None:
                 ruleset.close()
 
-        if scope is not None:
+        if scope is not None and namespace_launcher is None:
             try:
                 scope.attach(process.pid)
             except CgroupUnavailable as error:
@@ -190,7 +218,14 @@ class Supervisor:
             self.table.set_log_path(record.pid, str(log_path))
             if scope is not None:
                 self.table.set_resource_usage(record.pid, cgroup_path=str(scope.path))
-            if ruleset is not None:
+            if namespace_launcher is not None:
+                detail = namespace_launcher.summary()
+                if ruleset is not None:
+                    detail["landlock"] = ruleset.summary()
+                if seccomp_filter is not None:
+                    detail["seccomp"] = seccomp_filter.summary()
+                self.table.add_event(record.pid, "isolation", detail)
+            elif ruleset is not None:
                 detail = ruleset.summary()
                 if seccomp_filter is not None:
                     detail["seccomp"] = seccomp_filter.summary()

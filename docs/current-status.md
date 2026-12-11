@@ -1,6 +1,6 @@
 # Northstar Agent OS 当前状态
 
-> 状态快照：2026-10-02。本文汇总当前工作区状态；代码、配置和测试输出是最终依据；历史批次、对标报告和设计草案保留原始时间点，不代表今天的实现状态。
+> 状态快照：2026-12-11。本文汇总当前工作区状态；代码、配置和测试输出是最终依据；历史批次、对标报告和设计草案保留原始时间点，不代表今天的实现状态。
 
 ## 现在能用什么
 
@@ -10,7 +10,7 @@
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
 - 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime`、`northstar-kernel` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
-- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离和可选 seccomp 系统调用拒绝列表（所有隔离默认关闭）；v0.5 已完成 user + mount + PID namespace 评估，尚未实现；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表和可选 user + mount + PID namespace（所有隔离默认关闭，显式请求失败即拒绝）；v0.5b 已实现 L/I/T 三层与私有 `/proc`，尚未接入 `northstar run`。
 
 ## 当前验证结果
 
@@ -191,3 +191,16 @@ python3 tests/docbuild.py verify
 - 推荐设计：`northstar-ns-v1` 采用 L（launcher）/I（PID 1 init）/T（PID 2 target）三层；L 做 user/mount/PID unshare、UID/GID 映射和 mount private，I 挂载 `/proc` 并回收，T 应用 Landlock/seccomp 后 exec。第一版不创建 network/UTS/IPC/cgroup/time namespace，不做 `pivot_root`；所有失败均 fail-closed。
 - 组合顺序：namespace 建立最早，Landlock 次之（T 在新 mount namespace 中把 `/proc` 加入只读规则），seccomp 最后；当前 seccomp profile 会拒绝 `unshare`/`mount`/`setns`，因此安装后目标不能再修改 namespace。
 - 当前状态：仅完成评估文档与路线更新，内核测试基线仍为 58 项；实现 v0.5b 前不改变 CLI/契约/进程表。评估文档已加入架构文档路线和组件 README。
+
+## 2026-12-11 进程内核 v0.5b：L/I/T 三进程 namespace 实现
+
+- 用户指令“编写 v0.5b 阶段的 launcher 伪代码或架构设计，实现 L/I/T 三进程模型”落地为可运行实现：新增 `northstar_kernel/namespace.py`，在 supervisor 的 Popen 子进程中完成 L（launcher）/I（PID 1 init）/T（PID 2 target）三层。
+- L：保存外层 UID/GID；在 unshare/fork 前把自身宿主 PID 写入 cgroup；`unshare(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWPID)`；写 `setgroups=deny`、UID/GID 映射；`mount(MS_REC|MS_PRIVATE)`；fork I 并等待。I：挂载私有 `/proc`，fork T，`waitpid(-1)` 回收，按 T 状态退出。T：恢复信号默认处置，把新 `/proc` 追加到 Landlock ruleset，强制 Landlock，最后安装 seccomp，exec 目标。
+- 组合与契约：`IsolationPolicy.namespaces` 默认 false，旧 JSON 缺省 false；CLI 新增 `--namespaces`，只给 namespace 不给 `--isolation landlock` 返回 64；scheduler 捕获 `NamespaceUnavailable`；成功事件记录 `northstar-ns-v1`、user/mount/pid、UID/GID 映射、PID 1/2，并嵌套 Landlock/seccomp 摘要。
+- 关键修复：L 的 cgroup 预迁移必须写 L 自己的 `os.getpid()`，不能写 supervisor 的 PID；预迁移放在 unshare 前以使用外层凭据。I 增加 fail-closed 异常出口，避免异常路径留下不明确的退出状态。
+- 真实测试：目标为 PID 2、PPID 1、UID/GID 0；私有 `/proc` 只显示 PID 1/2；Landlock 下 cwd 可写、外部路径拒绝；seccomp 下 `unshare` 返回 EPERM 而 cwd 写入成功；I 退出清理 T 的后代；cgroup 预迁移写入 L 的宿主 PID；模拟 `NamespaceUnavailable` 和非 Linux 均 fail-closed。内核测试从 58 项增至 **67 项**（aarch64 跳过 1 项 x86_64 专用测试）。
+- 限制：第一版不做 rootfs/`pivot_root`，不创建 network/UTS/IPC/cgroup/time namespace；Landlock 文档明确禁止受限制进程自行 `mount`/`pivot_root`，因此原 tmpfs 传播测试改为“目标 mount 被拒绝”，私有 `/proc` 仍证明 mount namespace 生效；没有在 Popen 后二次读取 `/proc/<pid>/cgroup`，因为 L 在 fork 前写入失败会以 126 退出，目标根本不会 exec。
+- 文档：新增 [namespace launcher](architecture/namespace-launcher.zh-CN.md)，包含 L/I/T 伪代码、启动顺序、失败矩阵、x86_64/aarch64 架构无关性和多平台/应用兼容性策略；评估文档、组件 README、内核架构文档同步 v0.5b。
+- 平台方向：Northstar 是自研 OS，Linux namespace 是第一个可运行后端，不是最终形态；隔离后端与 ABI/运行时适配器分离，未来分别实现 Windows Job Objects/AppContainer、macOS sandbox/launchd、FreeBSD jails/Capsicum 以及 Northstar 原生内核原语。当前不声称支持所有平台或所有 App。
+- 验证（2026-12-11 最终复跑）：内核 **67 项通过**（aarch64 跳过 1 项 x86_64 专属 x32 测试）；完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 67（跳过 1）、runtime 19,765（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 21,470 项；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,910 个模块）；`sh examples/install_smoke.sh` 退出码 0。CI 的内核 job 增加 `ubuntu-latest` + `ubuntu-24.04-arm` 矩阵，同一套测试在 x86_64 与 aarch64 上运行；不支持 user namespace 的 runner 会跳过真实 namespace 测试而不是伪造通过。
+- 平台方向文档：新增 [Northstar 平台战略](architecture/platform-strategy.zh-CN.md)，把“任何芯片/任何平台/任何平台的软件 App”拆成硬件抽象、平台后端、ABI 适配器、Northstar 原生 ABI 四层，明确当前只有 Linux 后端、未实现 Windows/macOS/BSD/Android/WASM 兼容层，并给出 v0.5c→v0.7 的阶段路线。

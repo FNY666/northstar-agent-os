@@ -242,35 +242,57 @@ class LandlockRuleset:
         finally:
             os.close(path_fd)
 
+    def add_read_only_path(self, path: str | Path) -> None:
+        """Add one read-only path before :meth:`enforce`.
+
+        This is used by the namespace launcher after it has mounted a new
+        procfs: the parent-built ruleset references the host ``/proc`` inode,
+        which does not cover the new procfs instance.  The child adds the new
+        inode before restricting itself.
+        """
+        if self._closed:
+            raise LandlockUnavailable("Landlock ruleset is closed")
+        self._add_path(Path(path).expanduser().resolve(), read_only=True)
+
+    def enforce(self) -> None:
+        """Apply this ruleset to the current process and close its fd.
+
+        Unlike :meth:`preexec_fn`, this raises :class:`LandlockUnavailable`
+        instead of exiting.  The namespace launcher needs to apply the same
+        ruleset in its target process and report failures through its own
+        status path.
+        """
+        if self._closed:
+            raise LandlockUnavailable("Landlock ruleset is closed")
+        libc = _libc()
+        try:
+            ctypes.set_errno(0)
+            if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+                raise LandlockUnavailable(
+                    _errno_message("prctl(PR_SET_NO_NEW_PRIVS)", ctypes.get_errno())
+                )
+            ctypes.set_errno(0)
+            result = libc.syscall(_SYS_RESTRICT_SELF, self.fd, 0)
+            if result < 0:
+                raise LandlockUnavailable(
+                    _errno_message("landlock_restrict_self", ctypes.get_errno())
+                )
+        finally:
+            self.close()
+
     def preexec_fn(self):
         """Return a ``subprocess.Popen`` pre-exec hook enforcing the policy."""
-        fd = self.fd
-        libc = _libc()
+        ruleset = self
 
         def enforce() -> None:
             try:
-                ctypes.set_errno(0)
-                if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-                    raise LandlockUnavailable(
-                        _errno_message("prctl(PR_SET_NO_NEW_PRIVS)", ctypes.get_errno())
-                    )
-                ctypes.set_errno(0)
-                result = libc.syscall(_SYS_RESTRICT_SELF, fd, 0)
-                if result < 0:
-                    raise LandlockUnavailable(
-                        _errno_message("landlock_restrict_self", ctypes.get_errno())
-                    )
+                ruleset.enforce()
             except BaseException as error:
                 try:
                     os.write(2, f"landlock: {error}\n".encode("utf-8", "replace"))
                 except OSError:
                     pass
                 os._exit(126)
-            finally:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
 
         return enforce
 
