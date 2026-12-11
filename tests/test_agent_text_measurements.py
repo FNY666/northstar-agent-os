@@ -313,22 +313,94 @@ class MeasurementDriftTests(unittest.TestCase):
         self.assertIn("recorded in both", " ".join(problems))
 
     def test_a_diff_that_touches_a_component_is_reported(self):
-        """The report says the diff changes nothing under components/."""
+        """The report claims the diff leaves components/ alone -- and it does not.
+
+        The control PLANTS the claim into a copy of the report, rather
+        than relying on the live report to still make it.  That is the
+        point: this slice re-worded the report's scope sentence, because
+        the diff now touches ``components/`` and the old sentence was no
+        longer true -- and a guard keyed on the old words went quiet on
+        a report that still made the claim.  A control that reads the
+        live report's wording cannot tell "the claim was removed" from
+        "the check was switched off".
+        """
         tree = self._copy_tree()
         report = tree / measurements.REPORT
         text = report.read_text(encoding="utf-8")
+        # Plant the claim the guard is about: the diff touches nothing
+        # under components/.
+        marker = "So the whole diff is"
+        self.assertIn(marker, text, "the scope sentence moved")
+        text = text.replace(
+            marker,
+            "This branch changes nothing under `components/`.  So the whole diff is",
+            1,
+        )
         # Point the report at a base commit that DID change a component
         # file, so the guard has something to catch.
-        report.write_text(
-            text.replace(
-                "`1be3b896`, this branch's base commit",
-                "`1aecc029`, this branch's base commit",
+        text = text.replace(
+            "`1be3b896`, this branch's base commit",
+            "`1aecc029`, this branch's base commit",
+        )
+        report.write_text(text, encoding="utf-8")
+        self.assertTrue(
+            measurements._claims_the_component_tree_is_untouched(
+                measurements._section(text, "Test results")
             ),
-            encoding="utf-8",
+            "the planted claim was not recognised, so the control would "
+            "prove nothing",
         )
         problems = measurements.component_diff_drift(tree)
         self.assertTrue(problems)
         self.assertIn("changes nothing under components", " ".join(problems))
+
+    def test_the_guard_fires_on_any_wording_of_the_claim(self):
+        """A re-wording must not switch the guard off.
+
+        This is the blind spot the guard itself had, found while fixing
+        it.  It was triggered by the report using one exact phrase,
+        "changes nothing under", so RE-WORDING the report's scope
+        sentence -- which this slice had to do, because the diff now
+        touches ``components/`` -- silently disabled it.  The check
+        returned "no problems" because it found no claim to contradict,
+        which is indistinguishable from the diff being clean.
+
+        So the guard now recognises a SET of phrasings, and this test
+        requires every one of them to trigger it.  A guard that only
+        fires on one phrasing of the claim is a guard with a silent
+        failure mode, which is the failure mode this module exists to
+        catch.
+        """
+        tree = self._copy_tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        marker = "So the whole diff is"
+        self.assertIn(marker, text, "the scope sentence moved")
+        for phrase in measurements._UNTOUCHED_COMPONENT_CLAIMS:
+            with self.subTest(claim=phrase):
+                planted = text.replace(
+                    marker,
+                    "This branch %s.  So the whole diff is" % phrase,
+                    1,
+                ).replace(
+                    "`1be3b896`, this branch's base commit",
+                    "`1aecc029`, this branch's base commit",
+                )
+                report.write_text(planted, encoding="utf-8")
+                problems = measurements.component_diff_drift(tree)
+                self.assertTrue(
+                    problems,
+                    "the guard did not fire on the claim %r" % phrase,
+                )
+        # And the guard must NOT fire when the report makes no such
+        # claim at all -- otherwise it would be noise.
+        report.write_text(text, encoding="utf-8")
+        self.assertEqual(
+            measurements.component_diff_drift(tree),
+            [],
+            "the guard fired on a report that makes no claim about "
+            "components/",
+        )
 
     def test_the_component_diff_is_clean_at_the_reported_base(self):
         """The guard does not fire against the base the report names."""

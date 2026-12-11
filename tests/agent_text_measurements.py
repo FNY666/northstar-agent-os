@@ -1532,6 +1532,25 @@ def inventory_table_drift(root: Path = ROOT) -> list[str]:
     return problems
 
 
+#: The phrasings by which the report can CLAIM that the diff touches
+#: nothing under ``components/``.  The guard fires when the report makes
+#: that claim AND the diff contradicts it, so the set has to cover the
+#: ways the claim can be worded -- a guard keyed on one exact phrase is
+#: switched off by a re-wording, silently.
+_UNTOUCHED_COMPONENT_CLAIMS = (
+    "changes nothing under",
+    "changes nothing in `components/`",
+    "does not touch `components/`",
+    "touches nothing under `components/`",
+)
+
+
+def _claims_the_component_tree_is_untouched(section: str) -> bool:
+    """Does the report claim the diff leaves ``components/`` alone?"""
+    flattened = re.sub(r"\s+", " ", section)
+    return any(phrase in flattened for phrase in _UNTOUCHED_COMPONENT_CLAIMS)
+
+
 def component_diff_drift(root: Path = ROOT) -> list[str]:
     """The report's claim about the diff's SCOPE must match the diff.
 
@@ -1551,9 +1570,24 @@ def component_diff_drift(root: Path = ROOT) -> list[str]:
     The git commands run against the real repository and the report is
     read from ``root``, so the check can be exercised on a copy of the
     report without a second clone.
+
+    **The guard is triggered by the report making the CLAIM, not by the
+    report using one exact phrase.**  That distinction matters: this
+    slice re-worded the report's scope sentence -- because the diff now
+    touches ``components/`` and the old sentence was no longer true --
+    and a guard keyed on the old words went quiet on a copy of the
+    report that still made the claim.  A check whose failure mode is
+    triggered by the very prose it is checking is a check that a
+    re-wording can switch off.
+
+    So the trigger is a SET of phrasings, and the control PLANTS the
+    claim into the report rather than relying on the live report to
+    still make it.  A guard that only fires when the report happens to
+    phrase the claim a particular way is a guard with a silent failure
+    mode.
     """
     section = _section(_report_text(root), "Test results")
-    if "changes nothing under" not in section:
+    if not _claims_the_component_tree_is_untouched(section):
         return []
     base = _base_commit(root)
     if base is None:
@@ -1630,6 +1664,7 @@ def diff_scope_drift(root: Path = ROOT) -> list[str]:
         ".claude": "the `.claude` skills",
         ".github": "CI workflow",
         "CLAUDE.md": "CLAUDE.md",
+        "components": "one file under `components/`",
         "docs": "the report",
         "research": "ablation harness",
         "skills": "the `skills/` copy",

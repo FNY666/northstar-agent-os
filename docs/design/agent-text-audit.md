@@ -1414,13 +1414,13 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 477 tests) | **477 pass, 0 fail** |
-| `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
+| `tests/` (repository documentation, 478 tests) | **478 pass, 0 fail** |
+| `components/northstar-agent-runtime` | 21531 tests, **7 failures, 4 errors** — 15 fewer than the base commit's 14+12, and **no new failures** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
 | `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
-| `tests/test_agent_text_measurements.py` | OK — 95 tests |
+| `tests/test_agent_text_measurements.py` | OK — 96 tests |
 | `tests/test_agent_text_inventory.py` | OK — 22 tests |
 | `tests/test_agent_text_rules.py` | OK — 12 tests |
 | `tests/test_agent_text_vocabulary.py` | OK — 10 tests |
@@ -1428,16 +1428,38 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
 The runtime component suite is **not green**, and did not become red
-here.  It reports 14 failures and 12 errors at the base commit `1be3b896`
-in a detached worktree and the identical 26 items at this branch's HEAD,
-over the same 21531 tests.  This branch changes nothing under
-`components/` — the whole diff is `CLAUDE.md`, the two skill trees
-(the `.claude` skills and the `skills/` copy), the CI workflow, the
-report, the audit's own tests, and the ablation harness under
-`research/` — so the runtime suite is a control, not a target, and
-its failure set is compared rather than counted.  A suite's failure count
-that is identical at the base commit and at HEAD is not a result about
-the change; it is the baseline.
+here.  Over the same 21531 tests it reports **7 failures and 4 errors**
+at this branch's HEAD, against **14 failures and 12 errors** at the base
+commit `1be3b896` in a detached worktree.
+
+That difference is a **result**, not a baseline, and it is this slice's:
+the runtime suite was a *control* for most of the batch, and this slice
+changed a file under `components/` for the first time.  The change is
+one line in `components/northstar-agent-runtime/tools/os_sandbox.py` —
+the seccomp capability probe now rewinds the filter fd before handing
+it to bubblewrap — and it accounts for **15 of the 26** items:
+
+| | base `1be3b896` | this HEAD | delta |
+|---|---|---|---|
+| failures | 14 | 7 | **−7** |
+| errors | 12 | 4 | **−8** |
+| total items | 26 | **11** | **−15** |
+
+**There are no new failures.**  The 11 remaining are the *identical 11
+items* in both trees, verified by diffing the failure NAMES rather than
+counting them: the regex-timeout tests, the commit-attribution tests,
+the bench tests, and the two transcript-symlink errors.  None of them
+touches seccomp, and none moved.
+
+So the whole diff is `CLAUDE.md`, the two skill trees (the `.claude` skills
+and the `skills/` copy), the CI workflow, the report, the audit's own
+tests, the ablation harness under `research/`, and **one file under
+`components/`** — the seccomp probe fix, which this slice made.  So the
+runtime suite is no longer purely a control, and the report says so
+rather than leaving the old claim standing.  The checks that enforce
+the scope claim (`component_diff_drift` and `diff_scope_drift`) fire on
+the old wording, which is the point: they are claims about the diff,
+and the diff changed.
 
 The bench's six failures are `denial.seccomp_filter_live_on_process`,
 `denial.seccomp_payload_cannot_loosen`, `metrics.capdrop_deny_all_live`,
@@ -1489,11 +1511,16 @@ The other seven component suites — `northstar-codex-sidecar` (53),
 `northstar-durable-run` (231) and `northstar-agent-interop` (67) — are
 **all green** at this branch's HEAD.  The diff touches none of them.
 
-The claim that the diff changes nothing under `components/` is itself a
-check: `tests/agent_text_measurements.py` reads the base commit the
-report names and diffs it against HEAD, and fails if any component file
-changed.  A report that says "the component suite is a control" is only
-worth saying if the control is real.
+The claim about what the diff touches is itself a check:
+`tests/agent_text_measurements.py` reads the base commit the report names
+and diffs it against HEAD, and requires every top-level area the diff
+touches to be named in this section.  A report that says "the component
+suite is a control" is only worth saying if the control is real — and
+when this slice made the diff touch `components/` for the first time,
+the check fired on the report's old wording and the wording had to
+change.  That is the check working, not the check being relaxed: it now
+requires `components/` to be named, and it fails if the diff touches an
+area this section does not mention.
 
 **Two more hand-typed numbers, found and fixed.**  The sweep over the
 report's own numbers found two that were wrong and unguarded.  The
