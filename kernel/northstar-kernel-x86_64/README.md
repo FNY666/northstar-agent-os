@@ -12,6 +12,7 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-e820-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-high-physical-frame-qemu.sh
 ./kernel/northstar-kernel-x86_64/run-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-elf-rejection-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-timer-preemption-qemu.sh
@@ -36,11 +37,11 @@ rustup target add x86_64-unknown-none
 
 `src/boot.S` 在离开 BIOS real mode 前通过 `INT 15h, EAX=E820h` 查询物理内存图，最多收集 32 条记录；BIOS 的 20/24-byte 返回项会归一化为 24-byte handoff 项。carry、错误 `SMAP` 签名、非法返回尺寸、条目溢出、缺图、截断、零长度、地址加法溢出或任意 E820 区间重叠都会让内核 fail-closed，不初始化 allocator。内核只把完整落在启用状态 E820 type-1 区间、且不与保留范围相交的 4 KiB 页加入 bitmap；非 usable 类型、holes、低端 BIOS/设备区、kernel image/BSS（含静态 paging 与栈）、E820 buffer/header、ELF staging 和 boot transition stack 均不会进入池。没有 UEFI 支持。
 
-此版本管理范围固定为 `[0x00100000, 0x04000000)`（1 MiB 至 64 MiB，不含末端）；更高地址虽会被完整校验和记录，但明确 capped，不映射也不分配。QEMU BIOS runner 的串口实际验收为：`-m 32M` 有 7,904 个 usable frames，`-m 64M` 有 16,096 个（固件把顶端 128 KiB 标为 reserved），`-m 128M` 仍 capped 为 16,128 个。运行时打印 E820 count、每条 base/length/type/attributes 及 allocator total/free；动态 child 的 CR3、code、user stack、kernel stack 还须通过同一个 E820 managed bitmap 的 usable/not-reserved 断言。启动期 ELF scratch 与 idle 栈仍是静态内核 BSS 对象，不由本 allocator 管理。
+此版本管理范围为 `[0x00100000, 0x40000000)`（1 MiB 至 1 GiB，不含末端）。引导页表以 2 MiB supervisor-only 页 identity-map `[0,1 GiB)`，allocator 不会返回超出 CPU 当前映射的物理页；超过 1 GiB 的 E820 条目数量与其超界字节数会打印统计，但这些范围永不分配。QEMU BIOS runner 的串口实际验收覆盖 `-m 32M`、`-m 64M` 与 `-m 128M`，其中 128 MiB 配置必须暴露超过旧 64 MiB cap 的 managed frames。独立高帧 runner 用 `-m 128M` 逐一消耗并保留所有 `≤64 MiB` 的可用帧，再确认真实 CPL3 child 的代码页、CR3、用户栈和内核栈均位于 `>64 MiB`，代码页 PTE 为 present/user 且 child 实际运行。运行时打印 E820 count、每条 base/length/type/attributes、cap 外统计及 allocator total/free；动态 child 的关键帧还须通过同一 E820 bitmap 的 usable/not-reserved 断言。启动期 ELF scratch 与 idle 栈仍是静态内核 BSS 对象，不由本 allocator 管理。
 
 两个基础用户 task 与之后动态创建的 child 都通过所有权记录管理其 CR3 页表树和栈/用户页帧。child 的页表帧、ELF 映射页、用户栈、私有页及内核栈由池中独立物理页框支持；任务只在全部资源成功分配并完成映射后才注册，部分分配或映射失败会回滚并清零已取得帧。Exit/fault 后由 root 在切离该 task 后按其所有权清除映射并释放帧，释放时清零；replacement 会验证复用同一组帧且内容全零。池耗尽时拒绝创建 child，不留下已注册任务或部分资源。
 
-`tests/run-frame-allocator-tests.sh` 覆盖池边界、页对齐、holes、reserved overlay、重叠拒绝、entry count/size、截断、SMAP handoff 签名、状态失败、长度溢出、kernel/boot reservations、唯一分配、耗尽、拒绝释放非 managed 页、回收再分配和整页清零。`tests/run-frame-allocator-qemu.sh` 使用 24 帧测试池验证两个 CPL3 task 的 CR3/代码/栈帧不同、child 分配不足时部分回滚、池耗尽时新 task 被拒绝且既有任务继续运行。`tests/run-e820-qemu.sh` 冷启动真实 BIOS，并在 32/64/128 MiB 三种 QEMU RAM 配置下检查 E820 ranges/count、精确 usable/free 帧数、动态 child 关键帧资格与 process lifecycle 回归。process lifecycle 与 fault isolation QEMU 测试额外验证 exit/#UD/#PF/#GP 后的 9 帧回收、free count 恢复、清零和同帧复用。
+`tests/run-frame-allocator-tests.sh` 覆盖池边界、64 MiB 旧 cap 边界、1 GiB 独占末端、cap 外统计、页对齐、holes、低端与高端 reserved overlay、重叠拒绝、entry count/size、截断、SMAP handoff 签名、状态失败、长度溢出、kernel/boot reservations、唯一分配、耗尽、拒绝释放非 managed 页、回收再分配和整页清零。`tests/run-frame-allocator-qemu.sh` 使用 24 帧测试池验证两个 CPL3 task 的 CR3/代码/栈帧不同、child 分配不足时部分回滚、池耗尽时新 task 被拒绝且既有任务继续运行。`tests/run-e820-qemu.sh` 冷启动真实 BIOS，并在 32/64/128 MiB 三种 QEMU RAM 配置下检查 E820 ranges/count、usable/free 帧数和动态 child 关键帧资格；`tests/run-high-physical-frame-qemu.sh` 专门耗尽低帧后，在高物理页映射下运行 CPL3 child 并检查回收、清零与同帧复用。process lifecycle 与 fault isolation QEMU 测试额外验证 exit/#UD/#PF/#GP 后的 9 帧回收、free count 恢复、清零和同帧复用。
 
 ## 硬件加载与隔离路径
 
@@ -56,7 +57,7 @@ rustup target add x86_64-unknown-none
 
 ## 加载器当前边界
 
-这是有边界的静态启动介质加载器，不是完整文件系统或通用动态进程执行环境。只接受 64 位 little-endian x86_64 `ET_EXEC`，最多 4 个不共享页的 `PT_LOAD`，总计不超过 16 页；BIOS 启动 payload（内核与 ELF 合计）最多 120 个扇区。`ET_DYN`/PIE、动态链接、解释器、重定位、共享页段合并、未知 program header/权限位、运行时块设备读取和文件系统均未实现。ELF 载入只做格式与边界/权限校验，不验证签名或启动介质真实性。若 CPU 不支持 NX，loader 仍拒绝 W+X 段并保持代码页只读，但硬件无法禁止数据/栈页执行。物理页框池仅覆盖当前 QEMU 64 MiB PC 配置的 `[1 MiB,64 MiB)` 区间，不探测固件内存图或管理其余物理内存；动态回收基座不改变启动期 ELF scratch/idle 栈仍为静态 BSS 对象的事实。进程生命周期验收场景只有两个基础 runtime user slots 和一个由 OS root 管理、退出后清理并复用的 child slot，不是可并发扩展的通用进程表。IPC 当前只支持同一 parent/run/session 的 64-bit 消息队列（每 task 8 条）、一个阻塞接收者在入队成功后被唤醒，没有共享内存、端点名称、跨 session 通信或权限委托。所有任务阻塞时现在会进入内核 idle loop，不再走 final-invariant failure-exit；此里程碑只实现 PIT tick deadline 睡眠与 IRQ0 驱动唤醒，不是通用等待队列，IPC-blocked 任务仍等待授权消息。定时器调度只支持单核双用户任务和 idle 中的 IRQ0；AVX/AVX-512/更高 xstate 保存未实现。用户态上下文仅保存 legacy x87/SSE 区（MXCSR 与 XMM0–15），`CR4.OSXSAVE` 未启用；IRQ0 以外的 PIC IRQ 保持屏蔽，也没有通用用户进程管理。
+这是有边界的静态启动介质加载器，不是完整文件系统或通用动态进程执行环境。只接受 64 位 little-endian x86_64 `ET_EXEC`，最多 4 个不共享页的 `PT_LOAD`，总计不超过 16 页；BIOS 启动 payload（内核与 ELF 合计）最多 120 个扇区。`ET_DYN`/PIE、动态链接、解释器、重定位、共享页段合并、未知 program header/权限位、运行时块设备读取和文件系统均未实现。ELF 载入只做格式与边界/权限校验，不验证签名或启动介质真实性。若 CPU 不支持 NX，loader 仍拒绝 W+X 段并保持代码页只读，但硬件无法禁止数据/栈页执行。物理页框池依据 BIOS E820 管理 `[1 MiB,1 GiB)`；超过 1 GiB 的范围只计数、不分配。allocator 的实测高帧路径依赖当前 1 GiB identity map；启动期 ELF scratch/idle 栈仍是静态 BSS 对象。进程生命周期验收场景只有两个基础 runtime user slots 和一个由 OS root 管理、退出后清理并复用的 child slot，不是可并发扩展的通用进程表。IPC 当前只支持同一 parent/run/session 的 64-bit 消息队列（每 task 8 条）、一个阻塞接收者在入队成功后被唤醒，没有共享内存、端点名称、跨 session 通信或权限委托。所有任务阻塞时现在会进入内核 idle loop，不再走 final-invariant failure-exit；此里程碑只实现 PIT tick deadline 睡眠与 IRQ0 驱动唤醒，不是通用等待队列，IPC-blocked 任务仍等待授权消息。定时器调度只支持单核双用户任务和 idle 中的 IRQ0；AVX/AVX-512/更高 xstate 保存未实现。用户态上下文仅保存 legacy x87/SSE 区（MXCSR 与 XMM0–15），`CR4.OSXSAVE` 未启用；IRQ0 以外的 PIC IRQ 保持屏蔽，也没有通用用户进程管理。
 因此，本版本可实测从 BIOS floppy 载入独立构建的 ELF64、校验 `PT_LOAD` 并以用户权限执行；它不等于通用 Unix ELF ABI、生产级 OS 或经全面审计的恶意代码沙箱。
 
 ## 相关实现

@@ -41,6 +41,8 @@ const MAX_RUNTIME_TASKS: usize = 3;
 const PAGE_TABLE_FRAME_COUNT: usize = 4;
 const MAX_TASK_OWNED_FRAMES: usize = MAX_ELF_PAGES + 7;
 const FRAME_TEST_POOL_FRAMES: usize = 24;
+#[cfg(northstar_high_frame_test)]
+const HIGH_FRAME_TEST_LOW_END: u64 = 0x0400_0000;
 const BOOT_ELF_SIZE_ADDR: u64 = 0x0600;
 const KERNEL_CODE_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u64 = 0x23;
@@ -598,23 +600,22 @@ fn initialize_frame_allocator() {
     } else {
         None
     };
-    let allocator = match FrameAllocator::from_e820(header, entry_bytes, &reserved, test_limit) {
-        Ok(allocator) => allocator,
-        Err(error) => {
-            serial_write(b"NORTHSTAR_E820_FAIL reason=");
-            serial_write(e820_error_name(error));
-            serial_write(b" magic=");
-            serial_write_hex(header.magic as u64);
-            serial_write(b" status=");
-            serial_write_u32(header.status);
-            serial_write(b" count=");
-            serial_write_u32(header.count);
-            serial_write(b" entry_size=");
-            serial_write_u32(header.entry_size);
-            serial_write(b"\r\n");
-            exit_qemu(0x11);
-        }
-    };
+    if let Err(error) =
+        frame_allocator_mut().initialize_from_e820(header, entry_bytes, &reserved, test_limit)
+    {
+        serial_write(b"NORTHSTAR_E820_FAIL reason=");
+        serial_write(e820_error_name(error));
+        serial_write(b" magic=");
+        serial_write_hex(header.magic as u64);
+        serial_write(b" status=");
+        serial_write_u32(header.status);
+        serial_write(b" count=");
+        serial_write_u32(header.count);
+        serial_write(b" entry_size=");
+        serial_write_u32(header.entry_size);
+        serial_write(b"\r\n");
+        exit_qemu(0x11);
+    }
 
     serial_write(b"NORTHSTAR_E820_MAP_READY count=");
     serial_write_u32(header.count);
@@ -624,7 +625,11 @@ fn initialize_frame_allocator() {
     serial_write_hex(FRAME_POOL_START);
     serial_write(b" cap_end=");
     serial_write_hex(FRAME_POOL_END);
-    serial_write(b" status=ok\r\n");
+    serial_write(b" status=ok above_cap_ranges=");
+    serial_write_u32(frame_allocator_mut().e820_ranges_above_cap() as u32);
+    serial_write(b" above_cap_bytes=");
+    serial_write_hex(frame_allocator_mut().e820_bytes_above_cap());
+    serial_write(b"\r\n");
     for index in 0..header.count as usize {
         let offset = index * E820_ENTRY_SIZE;
         let Some(entry) = decode_e820_entry(&entry_bytes[offset..offset + E820_ENTRY_SIZE]) else {
@@ -644,7 +649,6 @@ fn initialize_frame_allocator() {
         serial_write(b"\r\n");
     }
 
-    *frame_allocator_mut() = allocator;
     serial_write(b"NORTHSTAR_FRAME_POOL_READY start=");
     serial_write_hex(FRAME_POOL_START);
     serial_write(b" end=");
@@ -655,7 +659,45 @@ fn initialize_frame_allocator() {
     serial_write_u32(frame_allocator_mut().free_count() as u32);
     serial_write(b" source=bios_e820 cap_end=");
     serial_write_hex(FRAME_POOL_END);
+    serial_write(b" above_cap_ranges=");
+    serial_write_u32(frame_allocator_mut().e820_ranges_above_cap() as u32);
+    serial_write(b" above_cap_bytes=");
+    serial_write_hex(frame_allocator_mut().e820_bytes_above_cap());
     serial_write(b"\r\n");
+}
+
+#[cfg(northstar_high_frame_test)]
+fn drain_legacy_low_frames() {
+    let mut drained = 0usize;
+    loop {
+        let Some(index) = frame_allocator_mut().allocate() else {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL high_frame_no_frame_above_64m\r\n");
+            exit_qemu(0x11);
+        };
+        let Some(address) = FrameAllocator::physical_address(index) else {
+            let _ = frame_allocator_mut().release(index);
+            serial_write(b"NORTHSTAR_KERNEL_FAIL high_frame_invalid_address\r\n");
+            exit_qemu(0x11);
+        };
+        unsafe { clear_physical_frame(address) };
+        if address > HIGH_FRAME_TEST_LOW_END {
+            if frame_allocator_mut().release(index).is_err() || drained == 0 {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL high_frame_low_drain\r\n");
+                exit_qemu(0x11);
+            }
+            serial_write(b"NORTHSTAR_FRAME_LOW_DRAIN_OK threshold=");
+            serial_write_hex(HIGH_FRAME_TEST_LOW_END);
+            serial_write(b" frames=");
+            serial_write_u32(drained as u32);
+            serial_write(b" first_high=");
+            serial_write_hex(address);
+            serial_write(b" retained_low=1\r\n");
+            return;
+        }
+        // Deliberately retain each cleared low frame so all later task frames
+        // must come from physical addresses strictly above 64 MiB.
+        drained += 1;
+    }
 }
 
 fn allocate_owned_frame(owned: &mut OwnedFrames) -> Option<u64> {
@@ -1094,6 +1136,20 @@ fn create_process_child(
         let _ = release_owned_frames(&mut owned_frames);
         return None;
     }
+    #[cfg(northstar_high_frame_test)]
+    {
+        let all_owned_frames_are_high = owned_frames.addresses[..owned_frames.count]
+            .iter()
+            .all(|address| *address > HIGH_FRAME_TEST_LOW_END);
+        let code_pte_index = ((USER_CODE - USER_BASE) / PAGE_SIZE as u64) as usize;
+        let code_pte = unsafe { pt.add(code_pte_index).read() };
+        let code_is_mapped_user_page =
+            code_pte & 0x000f_ffff_ffff_f000 == code_frame && code_pte & 0x7 == 0x5;
+        if !all_owned_frames_are_high || !code_is_mapped_user_page {
+            let _ = release_owned_frames(&mut owned_frames);
+            return None;
+        }
+    }
     if !unsafe {
         map_user_page(
             pt,
@@ -1198,6 +1254,24 @@ fn create_process_child(
     serial_write(b" kernel_stack=");
     serial_write_hex(kernel_stack);
     serial_write(b" usable=1 reserved=0\r\n");
+    #[cfg(northstar_high_frame_test)]
+    {
+        let code_pte_index = ((USER_CODE - USER_BASE) / PAGE_SIZE as u64) as usize;
+        let code_pte = unsafe { pt.add(code_pte_index).read() };
+        serial_write(b"NORTHSTAR_FRAME_HIGH_CHILD task=");
+        serial_write_u32(task_id.get());
+        serial_write(b" cr3=");
+        serial_write_hex(cr3);
+        serial_write(b" code=");
+        serial_write_hex(code_frame);
+        serial_write(b" pte=");
+        serial_write_hex(code_pte);
+        serial_write(b" user_stack=");
+        serial_write_hex(user_stack);
+        serial_write(b" kernel_stack=");
+        serial_write_hex(kernel_stack);
+        serial_write(b" code_above_64m=1 mapped_user=1\r\n");
+    }
     #[cfg(northstar_user_fault_test)]
     unsafe {
         addr_of_mut!(OBSERVED_FAULT_CHILD_SPAWNS).write(
@@ -2754,6 +2828,8 @@ extern "C" fn kernel_main() -> ! {
     }
 
     initialize_frame_allocator();
+    #[cfg(northstar_high_frame_test)]
+    drain_legacy_low_frames();
     let mut kernel = Kernel::boot();
     let root_principal = ROOT_PRINCIPAL_ID.get();
     let root_task = kernel.root_task_id();

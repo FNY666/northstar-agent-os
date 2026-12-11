@@ -1,13 +1,13 @@
 //! A bounded physical page-frame allocator populated from the BIOS E820 map.
 //!
-//! This version manages only complete 4 KiB pages in `[1 MiB, 64 MiB)`. E820
-//! entries outside that range are validated but capped from allocation. A page
+//! This version manages only complete 4 KiB pages in `[1 MiB, 1 GiB)`. E820
+//! entries above that range are counted but capped from allocation. A page
 //! enters the pool only when one enabled E820 type-1 entry covers it completely
 //! and no explicit boot/kernel reservation intersects it.
 
 pub const PAGE_SIZE: usize = 4096;
 pub const FRAME_POOL_START: u64 = 0x0010_0000;
-pub const FRAME_POOL_END: u64 = 0x0400_0000;
+pub const FRAME_POOL_END: u64 = 0x4000_0000;
 pub const FRAME_COUNT: usize = ((FRAME_POOL_END - FRAME_POOL_START) as usize) / PAGE_SIZE;
 pub const MAX_E820_ENTRIES: usize = 32;
 pub const E820_ENTRY_SIZE: usize = 24;
@@ -88,6 +88,8 @@ pub struct FrameAllocator {
     free_bitmap: [u64; BITMAP_WORDS],
     managed_count: usize,
     free_count: usize,
+    e820_ranges_above_cap: usize,
+    e820_bytes_above_cap: u64,
 }
 
 impl FrameAllocator {
@@ -98,6 +100,8 @@ impl FrameAllocator {
             free_bitmap: [0; BITMAP_WORDS],
             managed_count: 0,
             free_count: 0,
+            e820_ranges_above_cap: 0,
+            e820_bytes_above_cap: 0,
         }
     }
 
@@ -127,12 +131,52 @@ impl FrameAllocator {
     /// never allocatable. `reserved` overlays kernel and boot-owned ranges onto
     /// firmware-usable RAM. `limit` is only for bounded QEMU allocator tests;
     /// it retains the lowest-address eligible frames and never invents RAM.
+    #[cfg(test)]
     pub fn from_e820(
         header: E820Header,
         entries: &[u8],
         reserved: &[PhysicalRange],
         limit: Option<usize>,
     ) -> Result<Self, MapError> {
+        let mut allocator = Self::empty();
+        allocator.populate_from_e820(header, entries, reserved, limit)?;
+        Ok(allocator)
+    }
+
+    /// Initialize an existing allocator in place, avoiding a large stack copy
+    /// of both 1-GiB-pool bitmaps during the freestanding kernel boot path.
+    pub fn initialize_from_e820(
+        &mut self,
+        header: E820Header,
+        entries: &[u8],
+        reserved: &[PhysicalRange],
+        limit: Option<usize>,
+    ) -> Result<(), MapError> {
+        self.managed_bitmap.fill(0);
+        self.free_bitmap.fill(0);
+        self.managed_count = 0;
+        self.free_count = 0;
+        self.e820_ranges_above_cap = 0;
+        self.e820_bytes_above_cap = 0;
+        let result = self.populate_from_e820(header, entries, reserved, limit);
+        if result.is_err() {
+            self.managed_bitmap.fill(0);
+            self.free_bitmap.fill(0);
+            self.managed_count = 0;
+            self.free_count = 0;
+            self.e820_ranges_above_cap = 0;
+            self.e820_bytes_above_cap = 0;
+        }
+        result
+    }
+
+    fn populate_from_e820(
+        &mut self,
+        header: E820Header,
+        entries: &[u8],
+        reserved: &[PhysicalRange],
+        limit: Option<usize>,
+    ) -> Result<(), MapError> {
         if header.magic != E820_HANDOFF_MAGIC {
             return Err(MapError::BadSignature);
         }
@@ -170,8 +214,6 @@ impl FrameAllocator {
                 return Err(MapError::TooManyEntries);
             }
         }
-
-        let mut allocator = Self::empty();
         for index in 0..count {
             let offset = index * E820_ENTRY_SIZE;
             let current = decode_e820_entry(&entries[offset..offset + E820_ENTRY_SIZE])
@@ -200,6 +242,18 @@ impl FrameAllocator {
                 }
             }
 
+            // Count every E820 entry with bytes above the managed ceiling,
+            // including reserved/non-usable ranges. Those bytes are never
+            // represented in the allocator bitmap.
+            if end > FRAME_POOL_END {
+                let above_start = current.base.max(FRAME_POOL_END);
+                self.e820_ranges_above_cap += 1;
+                self.e820_bytes_above_cap = self
+                    .e820_bytes_above_cap
+                    .checked_add(end - above_start)
+                    .ok_or(MapError::AddressOverflow)?;
+            }
+
             // Type 1 is usable RAM. For 24-byte BIOS records, bit 0 of the
             // extended attributes marks the range enabled. Twenty-byte BIOS
             // records are normalized by boot.S with this bit set.
@@ -224,37 +278,37 @@ impl FrameAllocator {
                 let reserved_overlap = reserved
                     .iter()
                     .any(|range| address < range.end && range.start < frame_end);
-                if !reserved_overlap && !allocator.is_managed(frame) {
-                    allocator.set_managed(frame, true);
-                    allocator.set_free(frame, true);
-                    allocator.managed_count += 1;
-                    allocator.free_count += 1;
+                if !reserved_overlap && !self.is_managed(frame) {
+                    self.set_managed(frame, true);
+                    self.set_free(frame, true);
+                    self.managed_count += 1;
+                    self.free_count += 1;
                 }
                 address += page;
             }
         }
 
-        if allocator.managed_count == 0 {
+        if self.managed_count == 0 {
             return Err(MapError::NoUsableFrames);
         }
         if let Some(frame_limit) = limit {
-            if allocator.managed_count < frame_limit {
+            if self.managed_count < frame_limit {
                 return Err(MapError::InsufficientUsableFrames);
             }
             let mut retained = 0usize;
             for frame in 0..FRAME_COUNT {
-                if allocator.is_managed(frame) {
+                if self.is_managed(frame) {
                     retained += 1;
                     if retained > frame_limit {
-                        allocator.set_managed(frame, false);
-                        allocator.set_free(frame, false);
-                        allocator.managed_count -= 1;
-                        allocator.free_count -= 1;
+                        self.set_managed(frame, false);
+                        self.set_free(frame, false);
+                        self.managed_count -= 1;
+                        self.free_count -= 1;
                     }
                 }
             }
         }
-        Ok(allocator)
+        Ok(())
     }
 
     /// Number of E820-verified, non-reserved frames managed by this allocator.
@@ -264,6 +318,16 @@ impl FrameAllocator {
 
     pub const fn free_count(&self) -> usize {
         self.free_count
+    }
+
+    /// Number of E820 entries with a non-empty tail above the 1-GiB cap.
+    pub const fn e820_ranges_above_cap(&self) -> usize {
+        self.e820_ranges_above_cap
+    }
+
+    /// Total E820-described bytes above the 1-GiB cap; never allocatable.
+    pub const fn e820_bytes_above_cap(&self) -> u64 {
+        self.e820_bytes_above_cap
     }
 
     /// Whether an aligned frame index belongs to the immutable managed set.
@@ -289,12 +353,17 @@ impl FrameAllocator {
         if self.free_count == 0 {
             return None;
         }
-        for frame in 0..FRAME_COUNT {
-            if self.is_free(frame) {
-                self.set_free(frame, false);
-                self.free_count -= 1;
-                return Some(frame);
+        for (word_index, word) in self.free_bitmap.iter().copied().enumerate() {
+            if word == 0 {
+                continue;
             }
+            let frame = word_index * BITMAP_WORD_BITS + word.trailing_zeros() as usize;
+            if frame >= FRAME_COUNT {
+                return None;
+            }
+            self.set_free(frame, false);
+            self.free_count -= 1;
+            return Some(frame);
         }
         None
     }

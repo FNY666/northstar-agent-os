@@ -38,7 +38,7 @@ if [ "$status" -ne 33 ]; then
   echo "QEMU exited with status $status (expected 33 from successful frame-allocator debug-exit)" >&2
   exit 1
 fi
-required_markers='NORTHSTAR_FRAME_POOL_READY start=0x0000000000100000 end=0x0000000004000000 frames=24 free=24 source=bios_e820 cap_end=0x0000000004000000
+required_markers='NORTHSTAR_FRAME_POOL_READY start=0x0000000000100000 end=0x0000000040000000 frames=24 free=24 source=bios_e820 cap_end=0x0000000040000000 above_cap_ranges=2 above_cap_bytes=0x0000000300040000
 NORTHSTAR_FRAME_TASK_ISOLATION task_a=2 task_b=3
 NORTHSTAR_FRAME_ALLOC_FAILED requested=9 acquired=8 free_before=8 free_after=8 rollback=1
 NORTHSTAR_FRAME_PARTIAL_ROLLBACK_OK free_before=8 free_after=8 child_unregistered=1

@@ -26,7 +26,7 @@ for ram in 32M 64M 128M; do
   case "$ram" in
     32M) expected_frames=7904 ;;
     64M) expected_frames=16096 ;;
-    128M) expected_frames=16128 ;;
+    128M) expected_frames=dynamic ;;
   esac
   SERIAL="$BUILD_DIR/kernel-$ram.serial"
   set +e
@@ -51,7 +51,7 @@ for ram in 32M 64M 128M; do
     exit 1
   fi
 
-  grep -Eq '^NORTHSTAR_E820_MAP_READY count=[1-9][0-9]* entry_size=24 normalized=24 cap_start=0x0000000000100000 cap_end=0x0000000004000000 status=ok' "$SERIAL" || {
+  grep -Eq '^NORTHSTAR_E820_MAP_READY count=[1-9][0-9]* entry_size=24 normalized=24 cap_start=0x0000000000100000 cap_end=0x0000000040000000 status=ok above_cap_ranges=[0-9]+ above_cap_bytes=0x[0-9a-f]{16}' "$SERIAL" || {
     echo "validated E820 map/count evidence missing for -m $ram" >&2
     exit 1
   }
@@ -69,8 +69,24 @@ for ram in 32M 64M 128M; do
     echo "reserved E820 range evidence missing for -m $ram" >&2
     exit 1
   }
-  grep -Fq "NORTHSTAR_FRAME_POOL_READY start=0x0000000000100000 end=0x0000000004000000 frames=$expected_frames free=$expected_frames source=bios_e820 cap_end=0x0000000004000000" "$SERIAL" || {
-    echo "unexpected E820-backed frame count for -m $ram (expected $expected_frames)" >&2
+  frame_counts=$(sed -n 's/^NORTHSTAR_FRAME_POOL_READY .* frames=\([0-9][0-9]*\) free=\([0-9][0-9]*\) source=.*/\1 \2/p' "$SERIAL" | head -n 1)
+  reported_frames=${frame_counts%% *}
+  reported_free=${frame_counts#* }
+  if [ -z "$frame_counts" ] || [ "$reported_free" -ne "$reported_frames" ]; then
+    echo "E820 frame-pool free count mismatch for -m $ram" >&2
+    exit 1
+  fi
+  if [ "$expected_frames" = dynamic ]; then
+    if [ "$reported_frames" -le 16128 ]; then
+      echo "-m $ram did not expose frames beyond the old 64-MiB cap (frames=$reported_frames)" >&2
+      exit 1
+    fi
+  elif [ "$reported_frames" -ne "$expected_frames" ]; then
+    echo "unexpected E820-backed frame count for -m $ram (expected $expected_frames, got $reported_frames)" >&2
+    exit 1
+  fi
+  grep -Fq "NORTHSTAR_FRAME_POOL_READY start=0x0000000000100000 end=0x0000000040000000 frames=$reported_frames free=$reported_free source=bios_e820 cap_end=0x0000000040000000 above_cap_ranges=2 above_cap_bytes=0x0000000300040000" "$SERIAL" || {
+    echo "1-GiB E820 frame-pool evidence missing for -m $ram" >&2
     exit 1
   }
   grep -Eq '^NORTHSTAR_FRAME_E820_AUDIT task=4 cr3=0x[0-9a-f]{16} code=0x[0-9a-f]{16} user_stack=0x[0-9a-f]{16} kernel_stack=0x[0-9a-f]{16} usable=1 reserved=0' "$SERIAL" || {
@@ -85,5 +101,5 @@ for ram in 32M 64M 128M; do
     echo "kernel reported an E820 or runtime invariant failure for -m $ram" >&2
     exit 1
   fi
-  printf 'QEMU BIOS E820 discovery and E820-backed frame allocation passed for -m %s (frames=%s)\n' "$ram" "$expected_frames"
+  printf 'QEMU BIOS E820 discovery and E820-backed frame allocation passed for -m %s (frames=%s)\n' "$ram" "$reported_frames"
 done

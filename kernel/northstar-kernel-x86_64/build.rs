@@ -23,6 +23,10 @@ fn main() {
         env::var("NORTHSTAR_KERNEL_EXCEPTION_TEST").ok().as_deref() == Some("1");
     let frame_allocator_test =
         env::var("NORTHSTAR_FRAME_ALLOCATOR_TEST").ok().as_deref() == Some("1");
+    let high_frame_test = env::var("NORTHSTAR_HIGH_FRAME_TEST").ok().as_deref() == Some("1");
+    if high_frame_test && !process_lifecycle_test {
+        panic!("the high-frame test requires the process-lifecycle child ELF");
+    }
     if [
         timer_test,
         idle_test,
@@ -110,12 +114,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_USER_FAULT_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_EXCEPTION_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FRAME_ALLOCATOR_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_process_lifecycle_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_user_fault_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_exception_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_frame_allocator_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
     }
@@ -133,6 +139,9 @@ fn main() {
     }
     if frame_allocator_test {
         println!("cargo:rustc-cfg=northstar_frame_allocator_test");
+    }
+    if high_frame_test {
+        println!("cargo:rustc-cfg=northstar_high_frame_test");
     }
     println!(
         "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",

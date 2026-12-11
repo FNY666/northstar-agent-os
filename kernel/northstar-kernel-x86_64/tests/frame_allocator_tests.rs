@@ -168,6 +168,103 @@ fn page_boundaries_are_conservative_and_capacity_is_capped() {
     let full = build(&[entry(0, FRAME_POOL_END + page, 1, 1)], &[]).unwrap();
     assert_eq!(full.total_count(), FRAME_COUNT);
     assert_eq!(full.free_count(), FRAME_COUNT);
+    assert_eq!(full.e820_ranges_above_cap(), 1);
+    assert_eq!(full.e820_bytes_above_cap(), page);
+}
+
+#[test]
+fn former_64_mib_cap_boundary_is_now_inside_the_managed_pool() {
+    let page = PAGE_SIZE as u64;
+    let legacy_end = 0x0400_0000;
+    let mut allocator = build(&[entry(legacy_end - page, 2 * page, 1, 1)], &[]).unwrap();
+    assert_eq!(allocator.total_count(), 2);
+    assert!(allocator.is_managed_address(legacy_end - page));
+    assert!(allocator.is_managed_address(legacy_end));
+    assert_eq!(
+        FrameAllocator::physical_address(allocator.allocate().unwrap()),
+        Some(legacy_end - page)
+    );
+    assert_eq!(
+        FrameAllocator::physical_address(allocator.allocate().unwrap()),
+        Some(legacy_end)
+    );
+}
+
+#[test]
+fn reserved_overlay_excludes_high_physical_frames_above_64_mib() {
+    let page = PAGE_SIZE as u64;
+    let legacy_end = 0x0400_0000;
+    let reserved = [PhysicalRange::new(legacy_end + page, legacy_end + 2 * page)];
+    let allocator = build(&[entry(legacy_end - page, 4 * page, 1, 1)], &reserved).unwrap();
+    assert_eq!(allocator.total_count(), 3);
+    assert!(allocator.is_managed_address(legacy_end));
+    assert!(!allocator.is_managed_address(legacy_end + page));
+    assert!(allocator.is_managed_address(legacy_end + 2 * page));
+}
+
+#[test]
+fn one_gibibyte_is_an_exclusive_pool_end_and_higher_e820_ranges_are_counted_only() {
+    let page = PAGE_SIZE as u64;
+    let last_page_only = build(&[entry(FRAME_POOL_END - page, page, 1, 1)], &[]).unwrap();
+    assert_eq!(last_page_only.total_count(), 1);
+    assert!(last_page_only.is_managed_address(FRAME_POOL_END - page));
+    assert!(!last_page_only.is_managed_address(FRAME_POOL_END));
+    assert_eq!(last_page_only.e820_ranges_above_cap(), 0);
+    assert_eq!(last_page_only.e820_bytes_above_cap(), 0);
+
+    let mut allocator = build(
+        &[
+            entry(FRAME_POOL_END - page, 3 * page, 1, 1),
+            entry(FRAME_POOL_END + 4 * page, 2 * page, 2, 1),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(allocator.total_count(), 1);
+    assert_eq!(allocator.e820_ranges_above_cap(), 2);
+    assert_eq!(allocator.e820_bytes_above_cap(), 4 * page);
+    let last_frame = allocator.allocate().unwrap();
+    assert_eq!(last_frame, FRAME_COUNT - 1);
+    assert_eq!(
+        FrameAllocator::physical_address(last_frame),
+        Some(FRAME_POOL_END - page)
+    );
+    assert_eq!(allocator.allocate(), None);
+    assert!(!allocator.is_managed_address(FRAME_POOL_END));
+    assert!(!allocator.is_managed_address(FRAME_POOL_END + 4 * page));
+}
+
+#[test]
+fn in_place_initialization_resets_to_empty_on_invalid_e820_handoff() {
+    let page = PAGE_SIZE as u64;
+    let record = entry(FRAME_POOL_START, 2 * page, 1, 1);
+    let mut allocator = build(&[record], &[]).unwrap();
+    assert_eq!(allocator.allocate(), Some(0));
+    let mut invalid_header = map_header(1);
+    invalid_header.magic = 0;
+    assert_eq!(
+        allocator.initialize_from_e820(invalid_header, &record, &[], None),
+        Err(MapError::BadSignature)
+    );
+    assert_eq!(allocator.total_count(), 0);
+    assert_eq!(allocator.free_count(), 0);
+    assert_eq!(allocator.allocate(), None);
+
+    let overlapping = [
+        entry(FRAME_POOL_START, 2 * page, 1, 1),
+        entry(FRAME_POOL_START + page, page, 2, 1),
+    ];
+    let overlapping_bytes: Vec<u8> = overlapping
+        .iter()
+        .flat_map(|record| record.iter().copied())
+        .collect();
+    assert_eq!(
+        allocator.initialize_from_e820(map_header(2), &overlapping_bytes, &[], None),
+        Err(MapError::Overlap)
+    );
+    assert_eq!(allocator.total_count(), 0);
+    assert_eq!(allocator.free_count(), 0);
+    assert_eq!(allocator.allocate(), None);
 }
 
 #[test]
