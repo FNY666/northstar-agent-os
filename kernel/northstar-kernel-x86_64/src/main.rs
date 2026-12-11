@@ -31,6 +31,9 @@ use demand_page::{candidate_page, MAX_DEMAND_PAGES};
 mod brk;
 mod page_table;
 use page_table::user_leaf_entry;
+#[allow(dead_code)]
+mod ata_pio;
+use ata_pio::{AtaError, DeviceInfo};
 #[cfg(northstar_elf_page_permissions_test)]
 use page_table::NO_EXECUTE;
 
@@ -3406,7 +3409,179 @@ fn verify_frame_allocator_exhaustion(kernel: &mut Kernel) {
     serial_write(b" partial_rollback=1 active_tasks=2\r\n");
 }
 
+fn initialize_ata_primary_master() -> Result<DeviceInfo, AtaError> {
+    match ata_pio::probe_primary_master() {
+        Ok(info) => {
+            serial_write(b"NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio addressing=lba28 sectors=");
+            serial_write_u32(info.sector_count);
+            serial_write(b" sector_bytes=512\r\n");
+            Ok(info)
+        }
+        Err(error) => {
+            if error == AtaError::NoDevice {
+                serial_write(b"NORTHSTAR_ATA_DEVICE_ABSENT bus=primary_master\r\n");
+            } else {
+                serial_write(b"NORTHSTAR_ATA_DEVICE_UNAVAILABLE reason=");
+                serial_write(error.as_str().as_bytes());
+                if let AtaError::Timeout(phase) = error {
+                    serial_write(b" phase=");
+                    serial_write(phase.as_str().as_bytes());
+                }
+                if let AtaError::DeviceError { status, error } = error {
+                    serial_write(b" status=");
+                    serial_write_hex(status as u64);
+                    serial_write(b" error=");
+                    serial_write_hex(error as u64);
+                }
+                if let AtaError::DeviceFault { status } = error {
+                    serial_write(b" status=");
+                    serial_write_hex(status as u64);
+                }
+                serial_write(b"\r\n");
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(northstar_ata_pio_test)]
+const ATA_TEST_LBA: u32 = 42;
+
+#[cfg(northstar_ata_pio_test)]
+fn ata_test_pattern() -> [u8; 512] {
+    core::array::from_fn(|index| {
+        (index as u8).wrapping_mul(37).wrapping_add(0x5a) ^ (index >> 1) as u8
+    })
+}
+
+#[cfg(northstar_ata_pio_test)]
+fn ata_test_fail(reason: &[u8]) -> ! {
+    serial_write(b"NORTHSTAR_ATA_TEST_FAIL reason=");
+    serial_write(reason);
+    serial_write(b"\r\n");
+    exit_qemu(0x11)
+}
+
+#[cfg(northstar_ata_pio_test)]
+fn ata_test_device(probe: Result<DeviceInfo, AtaError>) -> DeviceInfo {
+    match probe {
+        Ok(info) => info,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_ATA_TEST_FAIL probe=");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+    }
+}
+
+#[cfg(northstar_ata_pio_test)]
+fn ata_test_range_rejection(info: DeviceInfo) {
+    let mut buffer = [0xa5; 512];
+    match ata_pio::read_sector(info.sector_count, &mut buffer) {
+        Err(AtaError::OutOfRange { .. }) => {}
+        _ => ata_test_fail(b"capacity_range_not_rejected"),
+    }
+    if buffer != [0xa5; 512] {
+        ata_test_fail(b"out_of_range_read_modified_buffer");
+    }
+    match ata_pio::read_sector(1 << 28, &mut buffer) {
+        Err(AtaError::Lba28Range) => {}
+        _ => ata_test_fail(b"lba28_overflow_not_rejected"),
+    }
+    serial_write(b"NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0\r\n");
+}
+
+#[cfg(northstar_ata_pio_test)]
+fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
+    match env!("NORTHSTAR_ATA_PIO_TEST") {
+        "write" => {
+            let info = ata_test_device(probe);
+            if info.sector_count <= ATA_TEST_LBA {
+                ata_test_fail(b"test_lba_outside_disk");
+            }
+            ata_test_range_rejection(info);
+            let expected = ata_test_pattern();
+            if let Err(error) = ata_pio::write_sector(ATA_TEST_LBA, &expected) {
+                serial_write(b"NORTHSTAR_ATA_TEST_FAIL write=");
+                serial_write(error.as_str().as_bytes());
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            let mut actual = [0u8; 512];
+            if let Err(error) = ata_pio::read_sector(ATA_TEST_LBA, &mut actual) {
+                serial_write(b"NORTHSTAR_ATA_TEST_FAIL read_after_write=");
+                serial_write(error.as_str().as_bytes());
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            if actual != expected {
+                ata_test_fail(b"read_after_write_mismatch");
+            }
+            serial_write(b"NORTHSTAR_ATA_WRITE_READ_OK lba=42 sectors=");
+            serial_write_u32(info.sector_count);
+            serial_write(b" pio_words=256 flush_cache=1 verified=1\r\n");
+            serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=write\r\n");
+            exit_qemu(0x10)
+        }
+        "verify" => {
+            let info = ata_test_device(probe);
+            ata_test_range_rejection(info);
+            let mut actual = [0u8; 512];
+            if let Err(error) = ata_pio::read_sector(ATA_TEST_LBA, &mut actual) {
+                serial_write(b"NORTHSTAR_ATA_TEST_FAIL reboot_read=");
+                serial_write(error.as_str().as_bytes());
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            if actual != ata_test_pattern() {
+                ata_test_fail(b"cold_restart_data_mismatch");
+            }
+            serial_write(b"NORTHSTAR_ATA_PERSISTENCE_OK phase=cold_restart lba=42 read_only=1 data_match=1\r\n");
+            serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=verify\r\n");
+            exit_qemu(0x10)
+        }
+        "no_device" => match probe {
+            Err(AtaError::NoDevice) => {
+                serial_write(b"NORTHSTAR_ATA_NO_DEVICE_OK probe=bounded_absent_status\r\n");
+                serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=no_device\r\n");
+                exit_qemu(0x10)
+            }
+            _ => ata_test_fail(b"absent_primary_master_not_detected"),
+        },
+        "device_error" => {
+            let info = ata_test_device(probe);
+            if info.sector_count <= ATA_TEST_LBA {
+                ata_test_fail(b"device_error_test_lba_outside_disk");
+            }
+            match ata_pio::issue_invalid_command_for_test() {
+                Err(AtaError::DeviceError { status, error }) => {
+                    serial_write(b"NORTHSTAR_ATA_DEVICE_ERROR_OK reason=invalid_command status=");
+                    serial_write_hex(status as u64);
+                    serial_write(b" error=");
+                    serial_write_hex(error as u64);
+                    serial_write(b" command_rejected=1\r\n");
+                    serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=device_error\r\n");
+                    exit_qemu(0x10)
+                }
+                Err(AtaError::DeviceFault { status }) => {
+                    serial_write(
+                        b"NORTHSTAR_ATA_DEVICE_ERROR_OK reason=invalid_command device_fault=",
+                    );
+                    serial_write_hex(status as u64);
+                    serial_write(b" command_rejected=1\r\n");
+                    serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=device_error\r\n");
+                    exit_qemu(0x10)
+                }
+                _ => ata_test_fail(b"invalid_command_not_rejected_by_device"),
+            }
+        }
+        _ => ata_test_fail(b"unknown_test_phase"),
+    }
+}
+
 #[unsafe(no_mangle)]
+#[allow(unreachable_code)]
 extern "C" fn kernel_main() -> ! {
     serial_init();
     let cs: u16;
@@ -3505,6 +3680,10 @@ extern "C" fn kernel_main() -> ! {
     }
     install_tss_and_idt();
     initialize_pic_pit(cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test));
+    #[cfg(northstar_ata_pio_test)]
+    run_ata_pio_boot_test(initialize_ata_primary_master());
+    #[cfg(not(northstar_ata_pio_test))]
+    let _ = initialize_ata_primary_master();
     #[cfg(northstar_kernel_exception_test)]
     unsafe {
         asm!("ud2", options(nomem, nostack));

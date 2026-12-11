@@ -1,0 +1,496 @@
+use core::arch::asm;
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+const DATA_PORT: u16 = 0x1f0;
+const ERROR_PORT: u16 = 0x1f1;
+const SECTOR_COUNT_PORT: u16 = 0x1f2;
+const LBA_LOW_PORT: u16 = 0x1f3;
+const LBA_MID_PORT: u16 = 0x1f4;
+const LBA_HIGH_PORT: u16 = 0x1f5;
+const DRIVE_HEAD_PORT: u16 = 0x1f6;
+const STATUS_COMMAND_PORT: u16 = 0x1f7;
+const ALT_STATUS_CONTROL_PORT: u16 = 0x3f6;
+
+const STATUS_BSY: u8 = 1 << 7;
+const STATUS_DRDY: u8 = 1 << 6;
+const STATUS_DF: u8 = 1 << 5;
+const STATUS_DRQ: u8 = 1 << 3;
+const STATUS_ERR: u8 = 1;
+
+const COMMAND_IDENTIFY: u8 = 0xec;
+const COMMAND_READ_SECTORS: u8 = 0x20;
+const COMMAND_WRITE_SECTORS: u8 = 0x30;
+const COMMAND_FLUSH_CACHE: u8 = 0xe7;
+const WORDS_PER_SECTOR: usize = 256;
+const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
+const LBA28_MAX: u32 = LBA28_SECTOR_LIMIT - 1;
+const MAX_STATUS_POLLS: usize = 1_000_000;
+const INTERRUPT_FLAG: usize = 1 << 9;
+
+static ATA_COMMAND_LOCK: AtomicBool = AtomicBool::new(false);
+static mut PRIMARY_MASTER_SECTORS: u32 = 0;
+static mut PRIMARY_MASTER_FLUSH_SUPPORTED: bool = false;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WaitPhase {
+    IdentifyReady,
+    IdentifyData,
+    IdentifyComplete,
+    CommandReady,
+    ReadData,
+    ReadComplete,
+    WriteData,
+    WriteComplete,
+    FlushComplete,
+}
+
+impl WaitPhase {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::IdentifyReady => "identify_ready",
+            Self::IdentifyData => "identify_data",
+            Self::IdentifyComplete => "identify_complete",
+            Self::CommandReady => "command_ready",
+            Self::ReadData => "read_data",
+            Self::ReadComplete => "read_complete",
+            Self::WriteData => "write_data",
+            Self::WriteComplete => "write_complete",
+            Self::FlushComplete => "flush_complete",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusCondition {
+    Ready,
+    DataRequest,
+    CommandComplete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AtaError {
+    NotInitialized,
+    NoDevice,
+    Timeout(WaitPhase),
+    DeviceError { status: u8, error: u8 },
+    DeviceFault { status: u8 },
+    Lba28Range,
+    OutOfRange { lba: u32, sector_count: u32 },
+    LbaNotSupported,
+    InvalidCapacity,
+    FlushNotSupported,
+}
+
+impl AtaError {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotInitialized => "not_initialized",
+            Self::NoDevice => "no_device",
+            Self::Timeout(_) => "timeout",
+            Self::DeviceError { .. } => "device_error",
+            Self::DeviceFault { .. } => "device_fault",
+            Self::Lba28Range => "lba28_range",
+            Self::OutOfRange { .. } => "out_of_range",
+            Self::LbaNotSupported => "lba_not_supported",
+            Self::InvalidCapacity => "invalid_capacity",
+            Self::FlushNotSupported => "flush_not_supported",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DeviceInfo {
+    pub(crate) sector_count: u32,
+}
+
+struct InterruptSpinGuard {
+    restore_interrupts: bool,
+}
+
+impl InterruptSpinGuard {
+    fn acquire() -> Self {
+        let flags: usize;
+        unsafe {
+            asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags));
+            asm!("cli", options(nomem, nostack));
+        }
+        while ATA_COMMAND_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            spin_loop();
+        }
+        Self {
+            restore_interrupts: flags & INTERRUPT_FLAG != 0,
+        }
+    }
+}
+
+impl Drop for InterruptSpinGuard {
+    fn drop(&mut self) {
+        ATA_COMMAND_LOCK.store(false, Ordering::Release);
+        if self.restore_interrupts {
+            unsafe { asm!("sti", options(nomem, nostack)) };
+        }
+    }
+}
+
+#[inline]
+fn port_read_u8(port: u16) -> u8 {
+    let value: u8;
+    unsafe {
+        asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") value,
+            options(nostack, preserves_flags)
+        );
+    }
+    value
+}
+
+#[inline]
+fn port_write_u8(port: u16, value: u8) {
+    unsafe {
+        asm!(
+            "out dx, al",
+            in("dx") port,
+            in("al") value,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+#[inline]
+fn port_read_u16(port: u16) -> u16 {
+    let value: u16;
+    unsafe {
+        asm!(
+            "in ax, dx",
+            in("dx") port,
+            out("ax") value,
+            options(nostack, preserves_flags)
+        );
+    }
+    value
+}
+
+#[inline]
+fn port_write_u16(port: u16, value: u16) {
+    unsafe {
+        asm!(
+            "out dx, ax",
+            in("dx") port,
+            in("ax") value,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+fn io_delay_400ns() {
+    for _ in 0..4 {
+        let _ = port_read_u8(ALT_STATUS_CONTROL_PORT);
+    }
+}
+
+fn wait_status_with(
+    mut read_status: impl FnMut() -> u8,
+    mut read_error: impl FnMut() -> u8,
+    phase: WaitPhase,
+    condition: StatusCondition,
+) -> Result<u8, AtaError> {
+    for _ in 0..MAX_STATUS_POLLS {
+        let status = read_status();
+        if status == 0 || status == u8::MAX {
+            return Err(AtaError::NoDevice);
+        }
+        if status & STATUS_BSY != 0 {
+            spin_loop();
+            continue;
+        }
+        if status & STATUS_ERR != 0 {
+            return Err(AtaError::DeviceError {
+                status,
+                error: read_error(),
+            });
+        }
+        if status & STATUS_DF != 0 {
+            return Err(AtaError::DeviceFault { status });
+        }
+        let condition_met = match condition {
+            StatusCondition::Ready => status & STATUS_DRDY != 0 && status & STATUS_DRQ == 0,
+            StatusCondition::DataRequest => status & STATUS_DRQ != 0,
+            StatusCondition::CommandComplete => status & STATUS_DRQ == 0,
+        };
+        if condition_met {
+            return Ok(status);
+        }
+        spin_loop();
+    }
+    Err(AtaError::Timeout(phase))
+}
+
+fn wait_status(phase: WaitPhase, condition: StatusCondition) -> Result<u8, AtaError> {
+    wait_status_with(
+        || port_read_u8(ALT_STATUS_CONTROL_PORT),
+        || port_read_u8(ERROR_PORT),
+        phase,
+        condition,
+    )
+}
+
+fn validate_lba(lba: u32, sector_count: u32) -> Result<(), AtaError> {
+    if lba > LBA28_MAX {
+        return Err(AtaError::Lba28Range);
+    }
+    if lba >= sector_count {
+        return Err(AtaError::OutOfRange { lba, sector_count });
+    }
+    Ok(())
+}
+
+fn decode_identify(words: &[u16; 256]) -> Result<(u32, bool), AtaError> {
+    if words[49] & (1 << 9) == 0 {
+        return Err(AtaError::LbaNotSupported);
+    }
+    let sectors = u32::from(words[60]) | (u32::from(words[61]) << 16);
+    if sectors == 0 {
+        return Err(AtaError::InvalidCapacity);
+    }
+    let sector_count = sectors.min(LBA28_SECTOR_LIMIT);
+    let command_set_valid = words[83] & 0xc000 == 0x4000;
+    let flush_supported = command_set_valid && words[83] & (1 << 12) != 0;
+    Ok((sector_count, flush_supported))
+}
+
+fn select_primary_master() -> Result<(), AtaError> {
+    port_write_u8(DRIVE_HEAD_PORT, 0xa0);
+    io_delay_400ns();
+    wait_status(WaitPhase::IdentifyReady, StatusCondition::Ready)?;
+    Ok(())
+}
+
+fn identify_locked() -> Result<(u32, bool), AtaError> {
+    select_primary_master()?;
+    port_write_u8(STATUS_COMMAND_PORT, COMMAND_IDENTIFY);
+    io_delay_400ns();
+    wait_status(WaitPhase::IdentifyData, StatusCondition::DataRequest)?;
+    let mut words = [0u16; 256];
+    for word in &mut words {
+        *word = port_read_u16(DATA_PORT);
+    }
+    wait_status(
+        WaitPhase::IdentifyComplete,
+        StatusCondition::CommandComplete,
+    )?;
+    decode_identify(&words)
+}
+
+fn prepare_lba28(lba: u32, phase: WaitPhase) -> Result<(), AtaError> {
+    port_write_u8(DRIVE_HEAD_PORT, 0xe0 | ((lba >> 24) as u8 & 0x0f));
+    io_delay_400ns();
+    wait_status(phase, StatusCondition::Ready)?;
+    port_write_u8(SECTOR_COUNT_PORT, 1);
+    port_write_u8(LBA_LOW_PORT, lba as u8);
+    port_write_u8(LBA_MID_PORT, (lba >> 8) as u8);
+    port_write_u8(LBA_HIGH_PORT, (lba >> 16) as u8);
+    Ok(())
+}
+
+fn read_sector_locked(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
+    prepare_lba28(lba, WaitPhase::CommandReady)?;
+    port_write_u8(STATUS_COMMAND_PORT, COMMAND_READ_SECTORS);
+    io_delay_400ns();
+    wait_status(WaitPhase::ReadData, StatusCondition::DataRequest)?;
+    for index in 0..WORDS_PER_SECTOR {
+        let bytes = port_read_u16(DATA_PORT).to_le_bytes();
+        buffer[index * 2] = bytes[0];
+        buffer[index * 2 + 1] = bytes[1];
+    }
+    wait_status(WaitPhase::ReadComplete, StatusCondition::CommandComplete)?;
+    Ok(())
+}
+
+fn flush_cache_locked() -> Result<(), AtaError> {
+    port_write_u8(STATUS_COMMAND_PORT, COMMAND_FLUSH_CACHE);
+    io_delay_400ns();
+    wait_status(WaitPhase::FlushComplete, StatusCondition::CommandComplete)?;
+    Ok(())
+}
+
+fn write_sector_locked(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
+    prepare_lba28(lba, WaitPhase::CommandReady)?;
+    port_write_u8(STATUS_COMMAND_PORT, COMMAND_WRITE_SECTORS);
+    io_delay_400ns();
+    wait_status(WaitPhase::WriteData, StatusCondition::DataRequest)?;
+    for index in 0..WORDS_PER_SECTOR {
+        let word = u16::from_le_bytes([buffer[index * 2], buffer[index * 2 + 1]]);
+        port_write_u16(DATA_PORT, word);
+    }
+    wait_status(WaitPhase::WriteComplete, StatusCondition::CommandComplete)?;
+    flush_cache_locked()
+}
+
+/// Probe the primary-master ATA device and initialize its bounded LBA28 range.
+pub(crate) fn probe_primary_master() -> Result<DeviceInfo, AtaError> {
+    let _guard = InterruptSpinGuard::acquire();
+    unsafe {
+        core::ptr::addr_of_mut!(PRIMARY_MASTER_SECTORS).write(0);
+        core::ptr::addr_of_mut!(PRIMARY_MASTER_FLUSH_SUPPORTED).write(false);
+    }
+    let (sector_count, flush_supported) = identify_locked()?;
+    unsafe {
+        core::ptr::addr_of_mut!(PRIMARY_MASTER_SECTORS).write(sector_count);
+        core::ptr::addr_of_mut!(PRIMARY_MASTER_FLUSH_SUPPORTED).write(flush_supported);
+    }
+    Ok(DeviceInfo { sector_count })
+}
+
+/// Read exactly one 512-byte sector from the initialized primary-master disk.
+pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
+    let _guard = InterruptSpinGuard::acquire();
+    let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
+    if sector_count == 0 {
+        return Err(AtaError::NotInitialized);
+    }
+    validate_lba(lba, sector_count)?;
+    read_sector_locked(lba, buffer)
+}
+
+/// Write one sector and issue ATA FLUSH CACHE before reporting durable success.
+pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
+    let _guard = InterruptSpinGuard::acquire();
+    let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
+    if sector_count == 0 {
+        return Err(AtaError::NotInitialized);
+    }
+    validate_lba(lba, sector_count)?;
+    let flush_supported = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() };
+    if !flush_supported {
+        return Err(AtaError::FlushNotSupported);
+    }
+    write_sector_locked(lba, buffer)
+}
+
+#[cfg(northstar_ata_pio_test)]
+pub(crate) fn issue_invalid_command_for_test() -> Result<(), AtaError> {
+    let _guard = InterruptSpinGuard::acquire();
+    if unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() } == 0 {
+        return Err(AtaError::NotInitialized);
+    }
+    port_write_u8(DRIVE_HEAD_PORT, 0xa0);
+    io_delay_400ns();
+    wait_status(WaitPhase::CommandReady, StatusCondition::Ready)?;
+    port_write_u8(STATUS_COMMAND_PORT, 0xff);
+    io_delay_400ns();
+    wait_status(WaitPhase::ReadComplete, StatusCondition::CommandComplete)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        decode_identify, validate_lba, wait_status_with, AtaError, StatusCondition, WaitPhase,
+        LBA28_MAX, LBA28_SECTOR_LIMIT, MAX_STATUS_POLLS,
+    };
+
+    #[test]
+    fn lba28_capacity_and_end_boundaries_are_checked() {
+        assert_eq!(validate_lba(0, 1), Ok(()));
+        assert_eq!(validate_lba(LBA28_MAX, LBA28_SECTOR_LIMIT), Ok(()));
+        assert_eq!(
+            validate_lba(LBA28_SECTOR_LIMIT, LBA28_SECTOR_LIMIT),
+            Err(AtaError::Lba28Range)
+        );
+        assert_eq!(
+            validate_lba(7, 7),
+            Err(AtaError::OutOfRange {
+                lba: 7,
+                sector_count: 7
+            })
+        );
+    }
+
+    #[test]
+    fn identify_capacity_is_clamped_to_lba28_and_checks_capabilities() {
+        let mut words = [0u16; 256];
+        words[49] = 1 << 9;
+        words[60] = 0xffff;
+        words[61] = 0xffff;
+        words[83] = (1 << 14) | (1 << 12);
+        assert_eq!(decode_identify(&words), Ok((LBA28_SECTOR_LIMIT, true)));
+
+        words[83] = 1 << 12;
+        assert_eq!(decode_identify(&words), Ok((LBA28_SECTOR_LIMIT, false)));
+
+        words[49] = 0;
+        assert_eq!(decode_identify(&words), Err(AtaError::LbaNotSupported));
+        words[49] = 1 << 9;
+        words[60] = 0;
+        words[61] = 0;
+        assert_eq!(decode_identify(&words), Err(AtaError::InvalidCapacity));
+    }
+
+    #[test]
+    fn status_wait_handles_busy_then_data_and_device_errors() {
+        let mut statuses = [0x80, 0x40, 0x48].into_iter();
+        assert_eq!(
+            wait_status_with(
+                || statuses.next().unwrap(),
+                || 0,
+                WaitPhase::ReadData,
+                StatusCondition::DataRequest,
+            ),
+            Ok(0x48)
+        );
+        assert_eq!(
+            wait_status_with(
+                || 0x41,
+                || 0x04,
+                WaitPhase::ReadData,
+                StatusCondition::DataRequest,
+            ),
+            Err(AtaError::DeviceError {
+                status: 0x41,
+                error: 0x04
+            })
+        );
+        assert_eq!(
+            wait_status_with(
+                || 0x60,
+                || 0,
+                WaitPhase::ReadData,
+                StatusCondition::DataRequest,
+            ),
+            Err(AtaError::DeviceFault { status: 0x60 })
+        );
+    }
+
+    #[test]
+    fn absent_device_and_bounded_busy_timeout_are_reported() {
+        assert_eq!(
+            wait_status_with(
+                || 0xff,
+                || 0,
+                WaitPhase::IdentifyReady,
+                StatusCondition::Ready,
+            ),
+            Err(AtaError::NoDevice)
+        );
+        let mut polls = 0usize;
+        assert_eq!(
+            wait_status_with(
+                || {
+                    polls += 1;
+                    0x80
+                },
+                || 0,
+                WaitPhase::FlushComplete,
+                StatusCondition::CommandComplete,
+            ),
+            Err(AtaError::Timeout(WaitPhase::FlushComplete))
+        );
+        assert_eq!(polls, MAX_STATUS_POLLS);
+    }
+}

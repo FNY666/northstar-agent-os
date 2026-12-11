@@ -41,6 +41,12 @@ fn main() {
     let high_frame_test = env::var("NORTHSTAR_HIGH_FRAME_TEST").ok().as_deref() == Some("1");
     let demand_paging_test = env::var("NORTHSTAR_DEMAND_PAGING_TEST").ok().as_deref() == Some("1");
     let brk_test = env::var("NORTHSTAR_BRK_TEST").ok().as_deref() == Some("1");
+    let ata_pio_test = env::var("NORTHSTAR_ATA_PIO_TEST").ok();
+    if let Some(phase) = ata_pio_test.as_deref() {
+        if !matches!(phase, "write" | "verify" | "no_device" | "device_error") {
+            panic!("NORTHSTAR_ATA_PIO_TEST must be write, verify, no_device, or device_error");
+        }
+    }
     if high_frame_test && !process_lifecycle_test {
         panic!("the high-frame test requires the process-lifecycle child ELF");
     }
@@ -54,6 +60,7 @@ fn main() {
         frame_allocator_test,
         demand_paging_test,
         brk_test,
+        ata_pio_test.is_some(),
     ]
     .into_iter()
     .filter(|enabled| *enabled)
@@ -145,6 +152,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BRK_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_process_lifecycle_test)");
@@ -155,6 +163,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
     }
@@ -190,6 +199,10 @@ fn main() {
     }
     if brk_test {
         println!("cargo:rustc-cfg=northstar_brk_test");
+    }
+    if let Some(phase) = ata_pio_test.as_deref() {
+        println!("cargo:rustc-cfg=northstar_ata_pio_test");
+        println!("cargo:rustc-env=NORTHSTAR_ATA_PIO_TEST={phase}");
     }
     println!(
         "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",
