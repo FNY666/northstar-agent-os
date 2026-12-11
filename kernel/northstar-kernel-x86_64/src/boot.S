@@ -16,6 +16,11 @@ _start:
     movw %ax, %ss
     movw $0xfff0, %sp
 
+    /* BIOS E820 is available only before protected/long mode is enabled. */
+    sti
+    call e820_collect
+    cli
+
     addr32 lgdt gdt_descriptor
     movl %cr0, %eax
     orl $0x1, %eax
@@ -24,6 +29,70 @@ _start:
     .byte 0x66, 0xea
     .long protected_mode_entry
     .word 0x08
+
+/*
+ * Normalize BIOS 20/24-byte E820 responses into a bounded 24-byte table at
+ * physical 0x1000. Handoff header at 0x700 is {magic,status,count,stride}.
+ * BIOS carry/signature/size failures and capacity overflow are explicit; Rust
+ * rejects every non-success status before initializing the frame allocator.
+ */
+e820_collect:
+    movl $0x30323845, 0x0700       /* little-endian "E820" */
+    movl $0, 0x0704                /* status: success unless a failure is found */
+    movl $0, 0x0708                /* returned entry count */
+    movl $24, 0x070c               /* normalized entry stride */
+    movl $0, %ebx                  /* first E820 continuation token */
+    movw $0, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw $0x1000, %di
+.Le820_next:
+    movw %di, 0x0710               /* BIOS may clobber DI */
+    movl $0, 0(%di)
+    movl $0, 4(%di)
+    movl $0, 8(%di)
+    movl $0, 12(%di)
+    movl $0, 16(%di)
+    movl $1, 20(%di)               /* default enabled bit for a 20-byte entry */
+    movl $0x0000e820, %eax
+    movl $0x534d4150, %edx         /* "SMAP" */
+    movl $24, %ecx
+    int $0x15
+    jc .Le820_unsupported
+    cmpl $0x534d4150, %eax
+    jne .Le820_malformed
+    movw $0, %ax
+    movw %ax, %ds                  /* BIOS may clobber DS */
+    cmpl $20, %ecx
+    je .Le820_size_ok
+    cmpl $24, %ecx
+    jne .Le820_malformed
+.Le820_size_ok:
+    incl 0x0708
+    testl %ebx, %ebx
+    jz .Le820_done
+    cmpl $32, 0x0708
+    jae .Le820_overflow
+    movw 0x0710, %di
+    addw $24, %di
+    movw $0, %ax
+    movw %ax, %es
+    jmp .Le820_next
+.Le820_done:
+    ret
+.Le820_unsupported:
+    movw $0, %ax
+    movw %ax, %ds
+    movl $1, 0x0704
+    ret
+.Le820_overflow:
+    movl $2, 0x0704
+    ret
+.Le820_malformed:
+    movw $0, %ax
+    movw %ax, %ds
+    movl $3, 0x0704
+    ret
 
 .code32
 protected_mode_entry:

@@ -17,7 +17,10 @@ use northstar_kernel_core::{Operation, Outcome};
 mod trap_frame;
 use trap_frame::{normalized_error_slot_valid, TrapFrame};
 mod frame_allocator;
-use frame_allocator::{zero_frame, FrameAllocator, FRAME_POOL_START};
+use frame_allocator::{
+    decode_e820_entry, zero_frame, E820Header, FrameAllocator, MapError, PhysicalRange,
+    E820_ENTRY_SIZE, FRAME_POOL_END, FRAME_POOL_START, MAX_E820_ENTRIES,
+};
 mod elf_loader;
 use elf_loader::{
     load as load_elf, Error as ElfError, LoadedImage, MAX_ELF_PAGES, PAGE_SIZE as ELF_PAGE_SIZE,
@@ -174,7 +177,7 @@ static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
 static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
 static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
     [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
-static mut FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::new();
+static mut FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::empty();
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
 #[unsafe(no_mangle)]
@@ -238,6 +241,7 @@ unsafe extern "C" {
     static isr_stub_table: [u64; 256];
     static mut gdt_tss_low: u64;
     static mut gdt_tss_high: u64;
+    static __kernel_end: u8;
     static mut __pd: [u64; 512];
     static user_b_image_start: u8;
     static user_b_image_end: u8;
@@ -536,26 +540,122 @@ fn frame_allocator_mut() -> &'static mut FrameAllocator {
     unsafe { &mut *addr_of_mut!(FRAME_ALLOCATOR) }
 }
 
+fn e820_error_name(error: MapError) -> &'static [u8] {
+    match error {
+        MapError::BadSignature => b"bad_signature",
+        MapError::Unsupported => b"unsupported",
+        MapError::EntryOverflow => b"entry_overflow",
+        MapError::BootMalformed => b"boot_malformed",
+        MapError::Missing => b"missing_map",
+        MapError::TooManyEntries => b"entry_count",
+        MapError::InvalidEntrySize => b"entry_size",
+        MapError::Truncated => b"truncated",
+        MapError::ZeroLength => b"zero_length",
+        MapError::AddressOverflow => b"address_overflow",
+        MapError::Overlap => b"overlap",
+        MapError::InvalidReservation => b"invalid_reservation",
+        MapError::NoUsableFrames => b"no_usable_ram",
+        MapError::InsufficientUsableFrames => b"insufficient_test_ram",
+    }
+}
+
 fn initialize_frame_allocator() {
-    let allocator = if cfg!(northstar_frame_allocator_test) {
-        match FrameAllocator::with_limit(FRAME_TEST_POOL_FRAMES) {
-            Ok(allocator) => allocator,
-            Err(_) => {
-                serial_write(b"NORTHSTAR_KERNEL_FAIL invalid_frame_test_pool\r\n");
-                exit_qemu(0x11);
-            }
+    const E820_HEADER_ADDR: usize = 0x0700;
+    const E820_BUFFER_ADDR: usize = 0x1000;
+    let header = unsafe {
+        E820Header {
+            magic: (E820_HEADER_ADDR as *const u32).read_unaligned(),
+            status: ((E820_HEADER_ADDR + 4) as *const u32).read_unaligned(),
+            count: ((E820_HEADER_ADDR + 8) as *const u32).read_unaligned(),
+            entry_size: ((E820_HEADER_ADDR + 12) as *const u32).read_unaligned(),
         }
-    } else {
-        FrameAllocator::new()
     };
+    let entry_bytes = unsafe {
+        from_raw_parts(
+            E820_BUFFER_ADDR as *const u8,
+            MAX_E820_ENTRIES * E820_ENTRY_SIZE,
+        )
+    };
+    let kernel_end = addr_of!(__kernel_end) as u64;
+    // The low-MiB reservation covers IVT/BDA, BIOS/video/device space, the
+    // boot sector, E820 staging/header, the 0x80000 ELF staging copy, the
+    // 0x90000..0xA0000 transition stack, and all kernel/BSS static paging and
+    // stack objects. Keep each named boot-owned area explicit as well.
+    let reserved = [
+        PhysicalRange::new(0, FRAME_POOL_START),
+        PhysicalRange::new(0x0001_0000, kernel_end),
+        PhysicalRange::new(
+            E820_BUFFER_ADDR as u64,
+            E820_BUFFER_ADDR as u64 + (MAX_E820_ENTRIES * E820_ENTRY_SIZE) as u64,
+        ),
+        PhysicalRange::new(0x0000_0700, 0x0000_0718),
+        PhysicalRange::new(0x0000_7c00, 0x0000_7e00),
+        PhysicalRange::new(0x0008_0000, 0x0008_f000),
+        PhysicalRange::new(0x0009_0000, 0x000a_0000),
+    ];
+    let test_limit = if cfg!(northstar_frame_allocator_test) {
+        Some(FRAME_TEST_POOL_FRAMES)
+    } else {
+        None
+    };
+    let allocator = match FrameAllocator::from_e820(header, entry_bytes, &reserved, test_limit) {
+        Ok(allocator) => allocator,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_E820_FAIL reason=");
+            serial_write(e820_error_name(error));
+            serial_write(b" magic=");
+            serial_write_hex(header.magic as u64);
+            serial_write(b" status=");
+            serial_write_u32(header.status);
+            serial_write(b" count=");
+            serial_write_u32(header.count);
+            serial_write(b" entry_size=");
+            serial_write_u32(header.entry_size);
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+    };
+
+    serial_write(b"NORTHSTAR_E820_MAP_READY count=");
+    serial_write_u32(header.count);
+    serial_write(b" entry_size=");
+    serial_write_u32(header.entry_size);
+    serial_write(b" normalized=24 cap_start=");
+    serial_write_hex(FRAME_POOL_START);
+    serial_write(b" cap_end=");
+    serial_write_hex(FRAME_POOL_END);
+    serial_write(b" status=ok\r\n");
+    for index in 0..header.count as usize {
+        let offset = index * E820_ENTRY_SIZE;
+        let Some(entry) = decode_e820_entry(&entry_bytes[offset..offset + E820_ENTRY_SIZE]) else {
+            serial_write(b"NORTHSTAR_E820_FAIL reason=truncated_after_validation\r\n");
+            exit_qemu(0x11);
+        };
+        serial_write(b"NORTHSTAR_E820_RANGE index=");
+        serial_write_u32(index as u32);
+        serial_write(b" base=");
+        serial_write_hex(entry.base);
+        serial_write(b" length=");
+        serial_write_hex(entry.length);
+        serial_write(b" type=");
+        serial_write_u32(entry.kind);
+        serial_write(b" attributes=");
+        serial_write_hex(entry.attributes as u64);
+        serial_write(b"\r\n");
+    }
+
     *frame_allocator_mut() = allocator;
     serial_write(b"NORTHSTAR_FRAME_POOL_READY start=");
     serial_write_hex(FRAME_POOL_START);
+    serial_write(b" end=");
+    serial_write_hex(FRAME_POOL_END);
     serial_write(b" frames=");
     serial_write_u32(frame_allocator_mut().total_count() as u32);
     serial_write(b" free=");
     serial_write_u32(frame_allocator_mut().free_count() as u32);
-    serial_write(b" source=qemu_pc_64m_bounded\r\n");
+    serial_write(b" source=bios_e820 cap_end=");
+    serial_write_hex(FRAME_POOL_END);
+    serial_write(b"\r\n");
 }
 
 fn allocate_owned_frame(owned: &mut OwnedFrames) -> Option<u64> {
@@ -631,7 +731,11 @@ fn owned_frames_are_disjoint(left: &OwnedFrames, right: &OwnedFrames) -> bool {
         .any(|frame| right.addresses[..right.count].contains(frame))
 }
 
-#[cfg(any(northstar_process_lifecycle_test, northstar_user_fault_test))]
+#[cfg(any(
+    northstar_process_lifecycle_test,
+    northstar_user_fault_test,
+    northstar_frame_allocator_test
+))]
 fn count_reused_frames(previous: &OwnedFrames, current: &OwnedFrames) -> usize {
     previous.addresses[..previous.count]
         .iter()
@@ -971,6 +1075,25 @@ fn create_process_child(
     let user_stack = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count];
     let private_page = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1];
     let kernel_stack = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 2];
+    let Some(code_frame_index) = loaded.mappings[..loaded.page_count]
+        .iter()
+        .find(|mapping| mapping.virtual_address == USER_CODE && mapping.flags & PF_X != 0)
+        .map(|mapping| mapping.frame_index)
+    else {
+        let _ = release_owned_frames(&mut owned_frames);
+        return None;
+    };
+    let code_frame = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + code_frame_index];
+    let frames_are_e820_usable = {
+        let allocator = frame_allocator_mut();
+        [cr3, code_frame, user_stack, kernel_stack]
+            .iter()
+            .all(|address| allocator.is_managed_address(*address))
+    };
+    if !frames_are_e820_usable {
+        let _ = release_owned_frames(&mut owned_frames);
+        return None;
+    }
     if !unsafe {
         map_user_page(
             pt,
@@ -1064,6 +1187,17 @@ fn create_process_child(
     serial_write(b" free_after=");
     serial_write_u32(frame_allocator_mut().free_count() as u32);
     serial_write(b"\r\n");
+    serial_write(b"NORTHSTAR_FRAME_E820_AUDIT task=");
+    serial_write_u32(task_id.get());
+    serial_write(b" cr3=");
+    serial_write_hex(cr3);
+    serial_write(b" code=");
+    serial_write_hex(code_frame);
+    serial_write(b" user_stack=");
+    serial_write_hex(user_stack);
+    serial_write(b" kernel_stack=");
+    serial_write_hex(kernel_stack);
+    serial_write(b" usable=1 reserved=0\r\n");
     #[cfg(northstar_user_fault_test)]
     unsafe {
         addr_of_mut!(OBSERVED_FAULT_CHILD_SPAWNS).write(

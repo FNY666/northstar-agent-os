@@ -12,7 +12,7 @@ command -v timeout >/dev/null 2>&1 || {
   echo "timeout command is required for a bounded QEMU test" >&2
   exit 1
 }
-NORTHSTAR_PROCESS_LIFECYCLE_TEST=1 \
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z NORTHSTAR_PROCESS_LIFECYCLE_TEST=1 \
 NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR" \
   sh "$ROOT/build.sh"
 IMAGE="$BUILD_DIR/northstar-kernel.img"

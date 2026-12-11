@@ -11,6 +11,7 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-elf-loader-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-e820-qemu.sh
 ./kernel/northstar-kernel-x86_64/run-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-elf-rejection-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-timer-preemption-qemu.sh
@@ -33,15 +34,17 @@ rustup target add x86_64-unknown-none
 
 ## 物理页框分配与回收
 
-`src/frame_allocator.rs` 提供固定容量 bitmap allocator。当前 QEMU 配置为 `-machine pc -m 64M`，可分配物理范围严格限定为 `[0x00100000, 0x04000000)`（1 MiB 至 64 MiB，不含末端），共 16,128 个 4 KiB 页框；低于 1 MiB 的 BIOS/低内存区、启动加载与静态内核区不纳入池，64 MiB 以上也不纳入。这个边界是针对当前 QEMU PC 配置的显式上限，不读取 E820/UEFI 内存图，也不是通用物理内存管理器。启动期 ELF scratch 与 idle 栈仍是静态内核 BSS 对象，不由本 allocator 管理。
+`src/boot.S` 在离开 BIOS real mode 前通过 `INT 15h, EAX=E820h` 查询物理内存图，最多收集 32 条记录；BIOS 的 20/24-byte 返回项会归一化为 24-byte handoff 项。carry、错误 `SMAP` 签名、非法返回尺寸、条目溢出、缺图、截断、零长度、地址加法溢出或任意 E820 区间重叠都会让内核 fail-closed，不初始化 allocator。内核只把完整落在启用状态 E820 type-1 区间、且不与保留范围相交的 4 KiB 页加入 bitmap；非 usable 类型、holes、低端 BIOS/设备区、kernel image/BSS（含静态 paging 与栈）、E820 buffer/header、ELF staging 和 boot transition stack 均不会进入池。没有 UEFI 支持。
+
+此版本管理范围固定为 `[0x00100000, 0x04000000)`（1 MiB 至 64 MiB，不含末端）；更高地址虽会被完整校验和记录，但明确 capped，不映射也不分配。QEMU BIOS runner 的串口实际验收为：`-m 32M` 有 7,904 个 usable frames，`-m 64M` 有 16,096 个（固件把顶端 128 KiB 标为 reserved），`-m 128M` 仍 capped 为 16,128 个。运行时打印 E820 count、每条 base/length/type/attributes 及 allocator total/free；动态 child 的 CR3、code、user stack、kernel stack 还须通过同一个 E820 managed bitmap 的 usable/not-reserved 断言。启动期 ELF scratch 与 idle 栈仍是静态内核 BSS 对象，不由本 allocator 管理。
 
 两个基础用户 task 与之后动态创建的 child 都通过所有权记录管理其 CR3 页表树和栈/用户页帧。child 的页表帧、ELF 映射页、用户栈、私有页及内核栈由池中独立物理页框支持；任务只在全部资源成功分配并完成映射后才注册，部分分配或映射失败会回滚并清零已取得帧。Exit/fault 后由 root 在切离该 task 后按其所有权清除映射并释放帧，释放时清零；replacement 会验证复用同一组帧且内容全零。池耗尽时拒绝创建 child，不留下已注册任务或部分资源。
 
-`tests/run-frame-allocator-tests.sh` 覆盖池边界、页对齐、唯一分配、耗尽、重复释放拒绝、范围错误、回收再分配和整页清零。`tests/run-frame-allocator-qemu.sh` 使用 24 帧测试池在真实 x86_64/QEMU 中验证两个 CPL3 task 的 CR3/代码/栈帧不同、child 分配不足时部分回滚、池耗尽时新 task 被拒绝且既有任务继续运行。process lifecycle 与 fault isolation QEMU 测试额外验证 exit/#UD/#PF/#GP 后的 9 帧回收、free count 恢复、清零和同帧复用。
+`tests/run-frame-allocator-tests.sh` 覆盖池边界、页对齐、holes、reserved overlay、重叠拒绝、entry count/size、截断、SMAP handoff 签名、状态失败、长度溢出、kernel/boot reservations、唯一分配、耗尽、拒绝释放非 managed 页、回收再分配和整页清零。`tests/run-frame-allocator-qemu.sh` 使用 24 帧测试池验证两个 CPL3 task 的 CR3/代码/栈帧不同、child 分配不足时部分回滚、池耗尽时新 task 被拒绝且既有任务继续运行。`tests/run-e820-qemu.sh` 冷启动真实 BIOS，并在 32/64/128 MiB 三种 QEMU RAM 配置下检查 E820 ranges/count、精确 usable/free 帧数、动态 child 关键帧资格与 process lifecycle 回归。process lifecycle 与 fault isolation QEMU 测试额外验证 exit/#UD/#PF/#GP 后的 9 帧回收、free count 恢复、清零和同帧复用。
 
 ## 硬件加载与隔离路径
 
-- BIOS boot sector 从软盘 sector 2 起将连续 kernel+ELF payload 读到物理 `0x10000` 起始区，并通过 32 位物理地址及 ELF 精确字节数传递 handoff。这个独立区避免大于 54 个扇区的 payload 覆盖 `0x7C00` boot sector；总 payload 上限 120 扇区（结束于 `0x1F000`）。进入保护模式后，汇编先把 ELF 搬到物理地址 `0x80000`，再清理内核 BSS；kernel 当前链接在 `0x10000`，自身 BSS/静态页帧必须低于 `0x80000`。保护模式与长模式入口栈顶均设为 `0xA0000` 并向低地址增长。ELF staging 绝对上限 61,440 字节（结束于 `0x8F000`），与栈顶之间至少留 68 KiB；此固定布局没有 guard page。
+- BIOS boot sector 从软盘 sector 2 起将连续 kernel+ELF payload 读到物理 `0x10000` 起始区，并通过 32 位物理地址及 ELF 精确字节数传递 handoff。这个独立区避免大于 54 个扇区的 payload 覆盖 `0x7C00` boot sector；总 payload 上限 120 扇区（结束于 `0x1F000`）。`boot.S` 在 real mode 从独立 `0x1000` buffer 查询最多 32 条 E820 entries，handoff header 位于 `0x700`；两处均在 1 MiB 以下并显式保留。进入保护模式后，汇编先把 ELF 搬到物理地址 `0x80000`，再清理内核 BSS；kernel 当前链接在 `0x10000`，自身 BSS/静态页帧必须低于 `0x80000`。保护模式与长模式入口栈顶均设为 `0xA0000` 并向低地址增长。ELF staging 绝对上限 61,440 字节（结束于 `0x8F000`），与栈顶之间至少留 68 KiB；此固定布局没有 guard page。
 - `src/elf_loader.rs` 以固定容量、无动态分配的方式解析真实 ELF64 header 和 program headers，校验 little-endian、x86_64、`ET_EXEC`、文件/地址边界、加法溢出、对齐、入口及段页权限。它复制每个 `PT_LOAD` 的文件字节，清零 `p_memsz - p_filesz` 的 BSS 区，并返回逐页虚拟地址和权限。当前最多 4 个非重叠 `PT_LOAD`、16 个 4 KiB 页；加载窗口是 `0x40000000` 起的 2 MiB 用户页表范围，顶部两页留给栈和任务 B 私有页。
 - 普通 smoke 中，task A 运行由独立源文件生成、从 floppy 载入的 ELF，包含只读可执行 text 和独立可写 data 两个 PT_LOAD；task B 使用内核内置的小型回归镜像。进程生命周期测试再为 root 创建的 child 用现有 loader 验证预载 ELF 模块。每个运行中的用户任务分别有 PML4/PDPT/PD/PT、ring0 栈和 CR3；共享内核 identity map 的叶项保持 supervisor-only，用户映射只在自己的页表中可见。
 - ELF `PT_LOAD` 必须有 `PF_R`；`PF_W | PF_X`、未知权限位和未知非空 program header 一律拒绝。文本页按只读/可执行映射，写页按可写映射；若 CPU 支持 NX，非执行页被标为不可执行。用户 ELF 段不能覆盖固定栈或私有页。用户页不会获得 supervisor 权限。
@@ -59,13 +62,13 @@ rustup target add x86_64-unknown-none
 ## 相关实现
 
 - `src/boot_sector.S`：BIOS floppy 扇区加载与 ELF boot-info handoff。
-- `src/boot.S`：保护模式 staging 拷贝、长模式启动、x87/SSE 启用、GDT/IDT/TSS、trap stubs、idle 栈切换、FXSAVE64/FXRSTOR64 和 `iretq`。
+- `src/boot.S`：BIOS real-mode E820 discovery/handoff、保护模式 staging 拷贝、长模式启动、x87/SSE 启用、GDT/IDT/TSS、trap stubs、idle 栈切换、FXSAVE64/FXRSTOR64 和 `iretq`。
 - `src/elf_loader.rs`：固定容量 ELF64 parser/loader；`tests/elf_loader_tests.rs`：host 单元测试。
 - `src/user_task_a.S` / `user_elf.ld`：单独构建的用户程序和最小静态 ELF 链接布局。
 - `src/user_task_a_idle.S`：idle 测试专用定时睡眠任务；`tests/run-idle-task-qemu.sh`：全部用户任务阻塞、进入 CPL0 idle、PIT 唤醒和 CPL3 恢复的 BIOS/QEMU 验收。
 - `src/user_task_a_process.S` / `src/user_task_process_child.S`：进程生命周期测试的基础任务与预载 child ELF；`tests/run-process-lifecycle-qemu.sh`：root 创建、CPL3 执行、拒绝提权、退出清理、延迟回收和 child slot 复用的 BIOS/QEMU 验收。
 - `src/user_task_a_fault.S` / `src/user_tasks_fault.S` / `src/user_task_fault_child.S`：fault containment 测试的两个健康 sibling 与三种异常 child；`src/trap_frame.rs` 和 `tests/run-trap-frame-tests.sh`：归一化 trap-frame ABI/错误码 host tests；fault 与 CPL0 负测由 `tests/run-user-fault-isolation-qemu.sh`、`tests/run-kernel-exception-qemu.sh` 验收。
-- `src/frame_allocator.rs` 与 `tests/frame_allocator_tests.rs`：有界物理页框 bitmap allocator/host tests；`tests/run-frame-allocator-qemu.sh`：物理帧隔离、分配失败回滚、耗尽拒绝和既有 task 继续执行的 QEMU 验收。
+- `src/frame_allocator.rs` 与 `tests/frame_allocator_tests.rs`：E820-validated 有界物理页框 bitmap allocator/host tests；`tests/run-frame-allocator-qemu.sh`：物理帧隔离、分配失败回滚、耗尽拒绝和既有 task 继续执行的 QEMU 验收；`tests/run-e820-qemu.sh`：BIOS map 与 32/64/128 MiB RAM matrix 实测。
 - `src/user_tasks.S`：task B 的内置回归镜像。
 - `src/main.rs`：启动介质映射、页表权限映射、受限 syscall、异常隔离、调度与串口断言。
 - `build.sh` / `run-qemu.sh`：软盘镜像构建及正向 QEMU 验收；`tests/run-elf-rejection-qemu.sh`：负向拒绝验证。
