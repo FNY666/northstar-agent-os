@@ -74,12 +74,14 @@ if [ "${NORTHSTAR_USER_ELF+x}" = x ]; then
 elif [ "$ROOT_SHELL_BUILD" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-root-shell.o"
   as --64 "$ROOT/src/user_task_root_shell.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-fat16-abi.o"
   as --64 "$ROOT/src/user_task_a_fat16_abi.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ]; then
   PERMISSION_SCENARIO=${NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO:-1}
@@ -95,37 +97,44 @@ elif [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ]; then
 elif [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-brk.o"
   as --64 "$ROOT/src/user_task_a_brk.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-demand.o"
   as --64 "$ROOT/src/user_task_a_demand.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_PROCESS_LIFECYCLE_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-process.o"
   as --64 "$ROOT/src/user_task_a_process.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_USER_FAULT_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-fault.o"
   as --64 "$ROOT/src/user_task_a_fault.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_IDLE_TASK_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-idle.o"
   as --64 "$ROOT/src/user_task_a_idle.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_TIMER_PREEMPTION_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-timer.o"
   as --64 "$ROOT/src/user_task_timer_a.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 else
   USER_OBJ="$BUILD_DIR/user-task-a.o"
   as --64 "$ROOT/src/user_task_a.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 fi
 

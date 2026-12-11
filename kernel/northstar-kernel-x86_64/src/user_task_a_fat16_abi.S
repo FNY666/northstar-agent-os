@@ -104,6 +104,132 @@ user_entry:
     testq %rax, %rax
     jne user_a_unexpected_return
 
+    /* Create a new regular file, append in two writes, then read it back. */
+    movq $19, %rax
+    movabsq $0x40002000, %rdi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $19, %rax
+    leaq invalid_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $19, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $-17, %rax
+    je user_a_cold_boot_readback
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq %rax, %r13
+
+    /* Exclusive create must reject duplicates without consuming another fd. */
+    movq $19, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+
+    /* Read-only descriptors, invalid pointers, and oversized writes are denied. */
+    movq $18, %rax
+    xorq %rdi, %rdi
+    leaq write_text(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $-13, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq %r13, %rdi
+    movabsq $0x40002000, %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $4097, %rdx
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq write_text(%rip), %rsi
+    movq $17, %rdx
+    int $0x80
+    cmpq $17, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq write_text+17(%rip), %rsi
+    movq $write_text_len-17, %rdx
+    int $0x80
+    cmpq $write_text_len-17, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $11, %rax
+    movq $1, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $write_text_len, %rdx
+    int $0x80
+    cmpq $write_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq write_text(%rip), %rsi
+    movq $write_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $53, %rdi
+    int $0x80
+    jmp user_a_write_test_done
+
+user_a_cold_boot_readback:
+    /* A fresh QEMU process starts here only if NEW.TXT survived the prior boot. */
+    movq $10, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $11, %rax
+    movq $1, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $write_text_len, %rdx
+    int $0x80
+    cmpq $write_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq write_text(%rip), %rsi
+    movq $write_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $54, %rdi
+    int $0x80
+user_a_write_test_done:
+
     /* Fill four slots; the fifth open is bounded, and close permits reuse. */
     movq $10, %rax
     leaq probe_path(%rip), %rdi
@@ -199,8 +325,13 @@ invalid_path:
     .asciz "../PROBE.TXT"
 missing_path:
     .asciz "MISSING.TXT"
+write_path:
+    .asciz "NEW.TXT"
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
+write_text:
+    .ascii "Northstar ATA write survives a cold reboot.\n"
+.set write_text_len, .-write_text
 
 .section .data.probe,"aw",@progbits
 .align 8

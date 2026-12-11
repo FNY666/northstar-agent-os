@@ -5,6 +5,8 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-fat16-user-abi.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
 TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-30s}
+STAGING_ELF="$BUILD_DIR/staging-user-a.elf"
+ABI_ELF="$BUILD_DIR/fat16-user-abi.elf"
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 
 for tool in "$QEMU" timeout python3; do
@@ -21,16 +23,24 @@ unset NORTHSTAR_USER_ELF NORTHSTAR_ATA_PIO_TEST NORTHSTAR_TIMER_PREEMPTION_TEST 
   NORTHSTAR_DEMAND_PAGING_TEST NORTHSTAR_BRK_TEST NORTHSTAR_FAT16_TEST \
   NORTHSTAR_FAT16_BOOT || true
 
+sh "$ROOT/tests/build-fat16-staging-elf.sh" "$STAGING_ELF"
+as --64 "$ROOT/src/user_task_a_fat16_abi.S" -o "$BUILD_DIR/fat16-user-abi.o"
+ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  -T "$ROOT/user_elf_compact.ld" --build-id=none \
+  -o "$ABI_ELF" "$BUILD_DIR/fat16-user-abi.o"
+
 CARGO_PROFILE_RELEASE_OPT_LEVEL=z NORTHSTAR_FAT16_USER_ABI_TEST=1 \
+NORTHSTAR_USER_ELF="$STAGING_ELF" \
 NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/build" \
   sh "$ROOT/build.sh"
 
 floppy="$BUILD_DIR/build/northstar-kernel.img"
-user_elf="$BUILD_DIR/build/northstar-user-a.elf"
 disk="$BUILD_DIR/fat16-primary-master.raw"
 serial="$BUILD_DIR/kernel.serial"
+serial2="$BUILD_DIR/kernel-cold-reboot.serial"
 
-python3 - "$disk" "$user_elf" <<'PY'
+# FAT16 boot loads INIT.ELF from the ATA disk; the floppy-stage ELF is unused.
+python3 - "$disk" "$ABI_ELF" <<'PY'
 from pathlib import Path
 import struct
 import sys
@@ -40,8 +50,8 @@ init_elf = elf_path.read_bytes()
 probe = b"Northstar FAT16 read-only ABI probe v1.\n"
 if not init_elf:
     raise SystemExit("test ELF is empty")
-if len(init_elf) > 120 * 512:
-    raise SystemExit("test ELF exceeds the BIOS staging limit")
+if len(init_elf) > 60 * 1024:
+    raise SystemExit("INIT.ELF exceeds the FAT16 test file limit")
 
 SECTOR = 512
 TOTAL_SECTORS = 32768
@@ -141,10 +151,11 @@ fi
 required_markers='NORTHSTAR_FAT16_FILE_LOADED name=INIT.ELF
 NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=fat16_root entry=0x0000000040000000
 NORTHSTAR_FS_USER_READ_OK task=2 file=PROBE.TXT bytes=40 eof=1 descriptor_close=1 bounds=1 errors=1
+NORTHSTAR_FS_USER_WRITE_OK task=2 create=exclusive append=1 readonly_denied=1 user_copy_before_io=1
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 fd=0 result=EBADF other_task_open=1
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
 NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_close per_task_fds=4 max_read=4096 safe_user_copy=1 exit_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial"; then
     echo "required QEMU evidence missing: $marker" >&2
@@ -155,4 +166,43 @@ if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)' "$serial"; then
   echo "kernel reported an invariant failure in the FAT16 user ABI test" >&2
   exit 1
 fi
-echo "QEMU FAT16 CPL3 open/read/close, pointer/error bounds, descriptor isolation and cleanup test passed"
+
+# Recreate QEMU from power-on with the same disk image; INIT.ELF takes the
+# exclusive-create collision branch and reads NEW.TXT through the ATA driver.
+set +e
+timeout "$TIMEOUT" "$QEMU" \
+  -machine pc,accel=tcg \
+  -cpu max \
+  -m 64M \
+  -drive "file=$floppy,format=raw,if=floppy" \
+  -drive "file=$disk,format=raw,if=ide,index=0" \
+  -boot order=a \
+  -serial "file:$serial2" \
+  -monitor none \
+  -display none \
+  -no-reboot \
+  -no-shutdown \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04
+status=$?
+set -e
+printf 'QEMU FAT16 cold-reboot serial output:\n'
+cat "$serial2"
+if [ "$status" -ne 33 ]; then
+  echo "cold-reboot QEMU exited with status $status (expected 33 from isa-debug-exit)" >&2
+  exit 1
+fi
+required_cold_markers='NORTHSTAR_FAT16_FILE_LOADED name=INIT.ELF
+NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT exact=1
+NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 fd=0 result=EBADF other_task_open=1
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+printf '%s\n' "$required_cold_markers" | while IFS= read -r marker; do
+  if ! grep -Fq "$marker" "$serial2"; then
+    echo "cold-reboot persistence evidence missing: $marker" >&2
+    exit 1
+  fi
+done
+if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)' "$serial2"; then
+  echo "kernel reported an invariant failure during cold-reboot readback" >&2
+  exit 1
+fi
+echo "QEMU FAT16 CPL3 create/write/flush and exact cold-reboot readback passed"

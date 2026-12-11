@@ -23,16 +23,20 @@ unset NORTHSTAR_ATA_PIO_TEST NORTHSTAR_TIMER_PREEMPTION_TEST NORTHSTAR_IDLE_TASK
 
 parent_obj="$BUILD_DIR/process-parent.o"
 parent_elf="$BUILD_DIR/process-parent.elf"
+staging_elf="$BUILD_DIR/staging-user-a.elf"
 child_obj="$BUILD_DIR/process-child.o"
 child_elf="$BUILD_DIR/CHILD.ELF"
 as --64 "$ROOT/src/user_task_a_fat16_process.S" -o "$parent_obj"
-ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none -o "$parent_elf" "$parent_obj"
+ld -m elf_x86_64 -s -z max-page-size=0x200 -T "$ROOT/user_elf_compact.ld" \
+  --build-id=none -o "$parent_elf" "$parent_obj"
 as --64 "$ROOT/src/user_task_fat16_process_child.S" -o "$child_obj"
-ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none -o "$child_elf" "$child_obj"
+ld -m elf_x86_64 -s -z max-page-size=0x200 -T "$ROOT/user_elf_compact.ld" \
+  --build-id=none -o "$child_elf" "$child_obj"
+sh "$ROOT/tests/build-fat16-staging-elf.sh" "$staging_elf"
 
 CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
 NORTHSTAR_FAT16_PROCESS_TEST=1 \
-NORTHSTAR_USER_ELF="$parent_elf" \
+NORTHSTAR_USER_ELF="$staging_elf" \
 NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/build" \
   sh "$ROOT/build.sh"
 
@@ -56,8 +60,8 @@ files = {
 }
 if not files[b"INIT    ELF"] or not files[b"CHILD   ELF"]:
     raise SystemExit("test ELFs must not be empty")
-if len(files[b"INIT    ELF"]) > 120 * 512:
-    raise SystemExit("parent ELF exceeds the BIOS staging limit")
+if len(files[b"INIT    ELF"]) > 60 * 1024:
+    raise SystemExit("parent ELF exceeds the FAT16 test file limit")
 if len(files[b"CHILD   ELF"]) > 60 * 1024:
     raise SystemExit("child ELF exceeds the process loader limit")
 

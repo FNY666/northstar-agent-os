@@ -2,8 +2,10 @@
 
 #[path = "../src/fat16.rs"]
 mod fat16;
+#[path = "../src/file_abi.rs"]
+mod file_abi;
 
-use fat16::{Error, SectorDevice, Volume, MAX_FILE_BYTES, SECTOR_SIZE};
+use fat16::{Error, SectorDevice, Volume, MAX_FILE_BYTES, MAX_WRITE_BYTES, SECTOR_SIZE};
 use std::collections::BTreeMap;
 
 const DEVICE_SECTORS: u32 = 5_000;
@@ -23,7 +25,12 @@ struct MemoryDisk {
     sectors: BTreeMap<u32, [u8; SECTOR_SIZE]>,
     count: u32,
     fail_lba: Option<u32>,
+    fail_write_lba: Option<u32>,
+    fail_write_once_lba: Option<u32>,
+    fail_write_from_nth_lba: Option<(u32, usize)>,
+    write_counts: BTreeMap<u32, usize>,
     requests: Vec<u32>,
+    writes: Vec<u32>,
 }
 
 impl MemoryDisk {
@@ -32,7 +39,12 @@ impl MemoryDisk {
             sectors: BTreeMap::new(),
             count: DEVICE_SECTORS,
             fail_lba: None,
+            fail_write_lba: None,
+            fail_write_once_lba: None,
+            fail_write_from_nth_lba: None,
+            write_counts: BTreeMap::new(),
             requests: Vec::new(),
+            writes: Vec::new(),
         };
         let mut boot = [0u8; SECTOR_SIZE];
         boot[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
@@ -49,6 +61,8 @@ impl MemoryDisk {
         boot[510] = 0x55;
         boot[511] = 0xaa;
         disk.sectors.insert(0, boot);
+        disk.set_fat_entry(0, 0xfff8);
+        disk.set_fat_entry(1, 0xffff);
         disk.set_fat_entry(2, 3);
         disk.set_fat_entry(3, 0xffff);
         disk.set_root_entry(b"INIT    ELF", 0x20, 2, 600);
@@ -82,8 +96,9 @@ impl MemoryDisk {
         cluster: u16,
         size: u32,
     ) {
-        let sector = self.sectors.entry(ROOT_START).or_insert([0; SECTOR_SIZE]);
-        let offset = slot * 32;
+        let lba = ROOT_START + (slot * 32 / SECTOR_SIZE) as u32;
+        let sector = self.sectors.entry(lba).or_insert([0; SECTOR_SIZE]);
+        let offset = slot * 32 % SECTOR_SIZE;
         sector[offset..offset + 32].fill(0);
         sector[offset..offset + 11].copy_from_slice(name);
         sector[offset + 11] = attributes;
@@ -92,8 +107,13 @@ impl MemoryDisk {
     }
 
     fn set_fat_entry(&mut self, cluster: u16, value: u16) {
+        self.set_fat_entry_copy(0, cluster, value);
+        self.set_fat_entry_copy(1, cluster, value);
+    }
+
+    fn set_fat_entry_copy(&mut self, copy: u32, cluster: u16, value: u16) {
         let offset = u32::from(cluster) * 2;
-        let lba = FAT_START + offset / SECTOR_SIZE as u32;
+        let lba = FAT_START + copy * u32::from(FAT_SECTORS) + offset / SECTOR_SIZE as u32;
         let byte = (offset % SECTOR_SIZE as u32) as usize;
         let sector = self.sectors.entry(lba).or_insert([0; SECTOR_SIZE]);
         put_u16(sector, byte, value);
@@ -101,6 +121,16 @@ impl MemoryDisk {
 
     fn clear_requests(&mut self) {
         self.requests.clear();
+        self.writes.clear();
+        self.write_counts.clear();
+    }
+
+    fn fat_value(&self, copy: u32, cluster: u16) -> u16 {
+        let byte_offset = u32::from(cluster) * 2;
+        let lba = FAT_START + copy * u32::from(FAT_SECTORS) + byte_offset / 512;
+        let offset = (byte_offset % 512) as usize;
+        let sector = self.sectors.get(&lba).copied().unwrap_or([0; SECTOR_SIZE]);
+        u16::from_le_bytes([sector[offset], sector[offset + 1]])
     }
 }
 
@@ -120,6 +150,33 @@ impl SectorDevice for MemoryDisk {
             return Err(DeviceError::Io);
         }
         *sector = self.sectors.get(&lba).copied().unwrap_or([0; SECTOR_SIZE]);
+        Ok(())
+    }
+
+    fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        self.writes.push(lba);
+        let attempt = self.write_counts.entry(lba).or_default();
+        *attempt += 1;
+        let attempt = *attempt;
+        if lba >= self.count {
+            return Err(DeviceError::OutOfRange);
+        }
+        if self
+            .fail_write_from_nth_lba
+            .is_some_and(|(failed_lba, first_attempt)| {
+                lba == failed_lba && attempt >= first_attempt
+            })
+        {
+            return Err(DeviceError::Io);
+        }
+        if self.fail_write_once_lba == Some(lba) {
+            self.fail_write_once_lba = None;
+            return Err(DeviceError::Io);
+        }
+        if self.fail_write_lba == Some(lba) {
+            return Err(DeviceError::Io);
+        }
+        self.sectors.insert(lba, *sector);
         Ok(())
     }
 }
@@ -467,4 +524,321 @@ fn reads_a_file_at_the_last_sector_of_the_declared_volume() {
     assert_eq!(output, [0x5a; SECTOR_SIZE]);
     assert!(disk.requests.contains(&last_sector));
     assert!(disk.requests.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn creates_and_appends_a_file_across_clusters_without_changing_siblings() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut created = volume.create_file(&mut disk, "new.txt").unwrap();
+    assert!(created.is_empty());
+    let first = (0..700).map(|n| (n * 13) as u8).collect::<Vec<_>>();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, 0, &first),
+        Ok(first.len())
+    );
+    let second = (0..900).map(|n| (255 - n) as u8).collect::<Vec<_>>();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, first.len(), &second),
+        Ok(second.len())
+    );
+    assert_eq!(created.len(), first.len() + second.len());
+
+    let reopened = volume.open_file(&mut disk, "NEW.TXT").unwrap();
+    let mut readback = vec![0xa5; reopened.len()];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut readback),
+        Ok(readback.len())
+    );
+    assert_eq!(&readback[..first.len()], first);
+    assert_eq!(&readback[first.len()..], second);
+    assert_eq!(
+        volume.read_file(&mut disk, "INIT.ELF", &mut [0u8; 700]),
+        Ok(600)
+    );
+    for cluster in 4..8 {
+        assert_eq!(disk.fat_value(0, cluster), disk.fat_value(1, cluster));
+    }
+    assert_eq!(disk.fat_value(0, 4), 5);
+    assert!(disk.writes.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn writes_the_full_file_limit_in_bounded_chunks_and_rejects_one_more_byte() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "LIMIT.TXT").unwrap();
+    let chunk = vec![0x35; MAX_WRITE_BYTES];
+    for offset in (0..MAX_FILE_BYTES).step_by(MAX_WRITE_BYTES) {
+        assert_eq!(
+            volume.write_file_at(&mut disk, &mut file, offset, &chunk),
+            Ok(MAX_WRITE_BYTES)
+        );
+    }
+    assert_eq!(file.len(), MAX_FILE_BYTES);
+    let reopened = volume.open_file(&mut disk, "LIMIT.TXT").unwrap();
+    let mut tail = [0u8; SECTOR_SIZE];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, MAX_FILE_BYTES - SECTOR_SIZE, &mut tail),
+        Ok(SECTOR_SIZE)
+    );
+    assert_eq!(tail, [0x35; SECTOR_SIZE]);
+
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, MAX_FILE_BYTES, b"x"),
+        Err(Error::FileTooLarge)
+    );
+    assert!(disk.writes.is_empty());
+    assert!(disk.requests.is_empty());
+}
+
+#[test]
+fn fat_read_only_attribute_blocks_writes_through_the_filesystem_api() {
+    let mut disk = MemoryDisk::new();
+    disk.set_root_entry_at(0, b"INIT    ELF", 0x21, 2, 600);
+    let volume = mounted(&mut disk);
+    let mut file = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    disk.clear_requests();
+    let offset = file.len();
+
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, offset, b"denied"),
+        Err(Error::ReadOnly)
+    );
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
+fn create_rejects_bad_names_duplicates_and_full_fixed_root_without_touching_disk() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+    for bad_name in ["../BAD.TXT", "TOOLONGNAME.TXT", "A.B.C", "BAD."] {
+        assert_eq!(
+            volume.create_file(&mut disk, bad_name),
+            Err(Error::InvalidPath),
+            "name={bad_name}"
+        );
+    }
+    assert!(disk.requests.is_empty());
+    assert!(disk.writes.is_empty());
+    assert_eq!(
+        volume.create_file(&mut disk, "INIT.ELF"),
+        Err(Error::FileExists)
+    );
+
+    let mut full_disk = MemoryDisk::new();
+    for slot in 1..512 {
+        let name = format!("F{:07}TXT", slot);
+        full_disk.set_root_entry_at(slot, name.as_bytes().try_into().unwrap(), 0x20, 0, 0);
+    }
+    let full_volume = mounted(&mut full_disk);
+    full_disk.clear_requests();
+    assert_eq!(
+        full_volume.create_file(&mut full_disk, "EXTRA.TXT"),
+        Err(Error::RootDirectoryFull)
+    );
+    assert!(full_disk.writes.is_empty());
+}
+
+#[test]
+fn full_disk_and_oversized_writes_leave_file_metadata_unchanged() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut created = volume.create_file(&mut disk, "FULL.TXT").unwrap();
+    disk.clear_requests();
+    let oversized = vec![0x5a; MAX_WRITE_BYTES + 1];
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, 0, &oversized),
+        Err(Error::WriteTooLarge)
+    );
+    assert!(disk.writes.is_empty());
+
+    for cluster in 4..=4_928 {
+        disk.set_fat_entry(cluster, 0xfff8);
+    }
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, 0, b"no space"),
+        Err(Error::NoSpace)
+    );
+    assert!(disk.writes.is_empty());
+    let unchanged = volume.open_file(&mut disk, "FULL.TXT").unwrap();
+    assert!(unchanged.is_empty());
+}
+
+#[test]
+fn data_fat_mirror_and_directory_write_failures_do_not_alter_other_files() {
+    let mut data_failure = MemoryDisk::new();
+    let volume = mounted(&mut data_failure);
+    let mut file = volume.create_file(&mut data_failure, "FAIL.TXT").unwrap();
+    data_failure.fail_write_lba = Some(DATA_START + 2);
+    assert_eq!(
+        volume.write_file_at(&mut data_failure, &mut file, 0, b"safe"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(data_failure.fat_value(0, 4), 0);
+    assert_eq!(
+        volume
+            .open_file(&mut data_failure, "INIT.ELF")
+            .unwrap()
+            .len(),
+        600
+    );
+
+    let mut mirror_failure = MemoryDisk::new();
+    let volume = mounted(&mut mirror_failure);
+    let mut file = volume
+        .create_file(&mut mirror_failure, "MIRROR.TXT")
+        .unwrap();
+    mirror_failure.fail_write_lba = Some(FAT_START + u32::from(FAT_SECTORS));
+    assert_eq!(
+        volume.write_file_at(&mut mirror_failure, &mut file, 0, b"safe"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(mirror_failure.fat_value(0, 4), 0);
+    assert_eq!(mirror_failure.fat_value(1, 4), 0);
+    assert!(volume
+        .open_file(&mut mirror_failure, "MIRROR.TXT")
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        volume
+            .open_file(&mut mirror_failure, "INIT.ELF")
+            .unwrap()
+            .len(),
+        600
+    );
+
+    let mut directory_failure = MemoryDisk::new();
+    let volume = mounted(&mut directory_failure);
+    let mut file = volume
+        .create_file(&mut directory_failure, "DIRFAIL.TXT")
+        .unwrap();
+    directory_failure.fail_write_lba = Some(ROOT_START);
+    assert_eq!(
+        volume.write_file_at(&mut directory_failure, &mut file, 0, b"safe"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(directory_failure.fat_value(0, 4), 0);
+    assert_eq!(directory_failure.fat_value(1, 4), 0);
+    assert_eq!(
+        volume
+            .open_file(&mut directory_failure, "INIT.ELF")
+            .unwrap()
+            .len(),
+        600
+    );
+    assert!(volume
+        .open_file(&mut directory_failure, "DIRFAIL.TXT")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn transient_metadata_write_errors_restore_the_existing_file_chain_and_directory() {
+    let mut tail_failure = MemoryDisk::new();
+    let volume = mounted(&mut tail_failure);
+    let mut file = volume.create_file(&mut tail_failure, "TAIL.TXT").unwrap();
+    let original = [0x67; SECTOR_SIZE];
+    assert_eq!(
+        volume.write_file_at(&mut tail_failure, &mut file, 0, &original),
+        Ok(SECTOR_SIZE)
+    );
+    tail_failure.fail_write_once_lba = Some(FAT_START + u32::from(FAT_SECTORS));
+    assert_eq!(
+        volume.write_file_at(&mut tail_failure, &mut file, SECTOR_SIZE, b"x"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(tail_failure.fat_value(0, 4), 0xffff);
+    assert_eq!(tail_failure.fat_value(1, 4), 0xffff);
+    assert_eq!(tail_failure.fat_value(0, 5), 0);
+    assert_eq!(tail_failure.fat_value(1, 5), 0);
+    let reopened = volume.open_file(&mut tail_failure, "TAIL.TXT").unwrap();
+    assert_eq!(reopened.len(), SECTOR_SIZE);
+    let mut readback = [0u8; SECTOR_SIZE];
+    assert_eq!(
+        volume.read_file_at(&mut tail_failure, reopened, 0, &mut readback),
+        Ok(SECTOR_SIZE)
+    );
+    assert_eq!(readback, original);
+
+    let mut directory_failure = MemoryDisk::new();
+    let volume = mounted(&mut directory_failure);
+    let mut file = volume
+        .create_file(&mut directory_failure, "ROLLBACK.TXT")
+        .unwrap();
+    directory_failure.fail_write_once_lba = Some(ROOT_START);
+    assert_eq!(
+        volume.write_file_at(&mut directory_failure, &mut file, 0, b"not published"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(directory_failure.fat_value(0, 4), 0);
+    assert_eq!(directory_failure.fat_value(1, 4), 0);
+    assert!(volume
+        .open_file(&mut directory_failure, "ROLLBACK.TXT")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn persistent_tail_restore_failure_keeps_new_clusters_unavailable() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "SAFE.TXT").unwrap();
+    let original = [0x67; SECTOR_SIZE];
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &original),
+        Ok(SECTOR_SIZE)
+    );
+    disk.clear_requests();
+    disk.fail_write_from_nth_lba = Some((FAT_START + u32::from(FAT_SECTORS), 2));
+
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, SECTOR_SIZE, b"x"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(disk.fat_value(0, 4), 0xffff);
+    assert_eq!(disk.fat_value(1, 4), 0xffff);
+    assert_eq!(disk.fat_value(0, 5), 0xffff);
+    assert_eq!(disk.fat_value(1, 5), 0xffff);
+
+    let reopened = volume.open_file(&mut disk, "SAFE.TXT").unwrap();
+    assert_eq!(reopened.len(), SECTOR_SIZE);
+    let mut readback = [0u8; SECTOR_SIZE];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut readback),
+        Ok(SECTOR_SIZE)
+    );
+    assert_eq!(readback, original);
+}
+
+#[test]
+fn file_table_keeps_writer_permissions_and_offsets_per_descriptor() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let readonly = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    let writable = volume.create_file(&mut disk, "FDTEST.TXT").unwrap();
+    let mut table = file_abi::FileTable::EMPTY;
+    assert_eq!(table.open(readonly, false), Ok(0));
+    assert_eq!(table.open(writable, true), Ok(1));
+    assert!(!table.get(0).unwrap().writable);
+    assert!(table.get(1).unwrap().writable);
+    assert_eq!(
+        table.complete_write(0, writable, 0),
+        Err(file_abi::TableError::NotWritable)
+    );
+    assert_eq!(table.complete_write(1, writable, 0), Ok(()));
+    assert_eq!(
+        file_abi::checked_write_count(MAX_WRITE_BYTES as u64),
+        Ok(MAX_WRITE_BYTES)
+    );
+    assert_eq!(
+        file_abi::checked_write_count((MAX_WRITE_BYTES + 1) as u64),
+        Err(file_abi::TableError::WriteTooLarge)
+    );
+    assert_eq!(table.get(1).unwrap().offset, 0);
+    assert_eq!(table.close(0), Ok(()));
+    assert_eq!(table.get(1).unwrap().writable, true);
 }

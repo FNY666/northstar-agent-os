@@ -253,9 +253,9 @@ pub fn load(
                 return Err(Error::MisalignedSegment);
             }
         }
-        if file_offset_u64 & PAGE_MASK != virtual_address & PAGE_MASK {
-            return Err(Error::MisalignedSegment);
-        }
+        // File bytes are copied into freshly allocated destination frames below;
+        // only the ELF p_align congruence is required for this loader. Requiring
+        // page congruence here would reject compact, valid ELF file layouts.
 
         let file_end = file_offset_u64
             .checked_add(file_size_u64)

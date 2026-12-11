@@ -39,7 +39,7 @@ mod fat16;
 #[cfg(northstar_fat16_boot)]
 mod file_abi;
 #[cfg(northstar_fat16_boot)]
-use file_abi::{FileTable, TableError, MAX_OPEN_FILES, MAX_READ_BYTES};
+use file_abi::{FileTable, TableError, MAX_OPEN_FILES, MAX_READ_BYTES, MAX_WRITE_BYTES};
 #[cfg(northstar_elf_page_permissions_test)]
 use page_table::NO_EXECUTE;
 
@@ -107,6 +107,10 @@ const SYS_TTY_WRITE: u64 = 16;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_LIST: u64 = 17;
 #[cfg(northstar_fat16_boot)]
+const SYS_FS_WRITE: u64 = 18;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_CREATE: u64 = 19;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -124,6 +128,8 @@ const ABI_BAD_ADDRESS: i64 = -14;
 #[cfg(northstar_fat16_boot)]
 const ABI_BAD_DESCRIPTOR: i64 = -9;
 #[cfg(northstar_fat16_boot)]
+const ABI_NOT_WRITABLE: i64 = -13;
+#[cfg(northstar_fat16_boot)]
 const ABI_TOO_MANY_FILES: i64 = -24;
 #[cfg(northstar_fat16_boot)]
 const ABI_FILE_NOT_FOUND: i64 = -2;
@@ -135,6 +141,10 @@ const ABI_NAME_TOO_LONG: i64 = -36;
 const ABI_READ_TOO_LARGE: i64 = -7;
 #[cfg(northstar_fat16_boot)]
 const ABI_FILE_TOO_LARGE: i64 = -27;
+#[cfg(northstar_fat16_boot)]
+const ABI_NO_SPACE: i64 = -28;
+#[cfg(northstar_fat16_boot)]
+const ABI_FILE_EXISTS: i64 = -17;
 #[cfg(northstar_fat16_boot)]
 const ABI_IS_DIRECTORY: i64 = -21;
 #[cfg(northstar_fat16_boot)]
@@ -267,6 +277,8 @@ static mut FAT16_DEVICE_SECTORS: u32 = 0;
 #[cfg(northstar_fat16_boot)]
 static mut FAT16_READ_SCRATCH: [u8; MAX_READ_BYTES] = [0; MAX_READ_BYTES];
 #[cfg(northstar_fat16_boot)]
+static mut FAT16_WRITE_SCRATCH: [u8; MAX_WRITE_BYTES] = [0; MAX_WRITE_BYTES];
+#[cfg(northstar_fat16_boot)]
 static mut PROCESS_ELF_SCRATCH: [u8; MAX_PROCESS_ELF_BYTES] = [0; MAX_PROCESS_ELF_BYTES];
 #[cfg(northstar_fat16_boot)]
 static mut TTY_LINE_SCRATCH: [u8; MAX_TTY_LINE_BYTES] = [0; MAX_TTY_LINE_BYTES];
@@ -305,6 +317,10 @@ static mut OBSERVED_IPC_BLOCK: bool = false;
 static mut OBSERVED_IPC_WAKE: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_USER_READ: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_USER_WRITE: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_COLD_BOOT_READBACK: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_DESCRIPTOR_ISOLATION: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
@@ -1282,6 +1298,14 @@ impl fat16::SectorDevice for AtaFatDisk {
     ) -> Result<(), Self::Error> {
         ata_pio::read_sector(lba, sector)
     }
+
+    fn write_sector(
+        &mut self,
+        lba: u32,
+        sector: &[u8; fat16::SECTOR_SIZE],
+    ) -> Result<(), Self::Error> {
+        ata_pio::write_sector(lba, sector)
+    }
 }
 
 #[cfg(northstar_fat16_test)]
@@ -1489,8 +1513,13 @@ fn fat16_error_code(error: fat16::Error<AtaError>) -> i64 {
     match error {
         fat16::Error::InvalidPath => ABI_INVALID_ARGUMENT,
         fat16::Error::FileNotFound => ABI_FILE_NOT_FOUND,
+        fat16::Error::FileExists => ABI_FILE_EXISTS,
+        fat16::Error::ReadOnly => ABI_NOT_WRITABLE,
+        fat16::Error::NoSpace | fat16::Error::RootDirectoryFull => ABI_NO_SPACE,
         fat16::Error::IsDirectory => ABI_IS_DIRECTORY,
         fat16::Error::FileTooLarge => ABI_FILE_TOO_LARGE,
+        fat16::Error::WriteTooLarge => ABI_READ_TOO_LARGE,
+        fat16::Error::UnsupportedOperation => ABI_UNSUPPORTED,
         _ => ABI_IO_ERROR,
     }
 }
@@ -1502,6 +1531,8 @@ fn file_table_error_code(error: TableError) -> i64 {
         TableError::TooManyOpenFiles => ABI_TOO_MANY_FILES,
         TableError::OffsetOutOfRange => ABI_IO_ERROR,
         TableError::ReadTooLarge => ABI_READ_TOO_LARGE,
+        TableError::WriteTooLarge => ABI_READ_TOO_LARGE,
+        TableError::NotWritable => ABI_NOT_WRITABLE,
     }
 }
 
@@ -1535,7 +1566,51 @@ fn handle_fs_open(index: usize, address: u64) -> i64 {
         Ok(file) => file,
         Err(error) => return fat16_error_code(error),
     };
-    match runtime.file_table.open(file) {
+    match runtime.file_table.open(file, false) {
+        Ok(descriptor) => {
+            unsafe {
+                addr_of_mut!(RUNTIME_TASKS)
+                    .cast::<RuntimeTask>()
+                    .add(index)
+                    .write(runtime);
+            }
+            descriptor as i64
+        }
+        Err(error) => file_table_error_code(error),
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_create(index: usize, address: u64) -> i64 {
+    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    if runtime.file_table.count() == MAX_OPEN_FILES {
+        return ABI_TOO_MANY_FILES;
+    }
+    let (path_bytes, path_len) = match read_user_path(index, address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let file = match volume.create_file(&mut device, path) {
+        Ok(file) => file,
+        Err(error) => return fat16_error_code(error),
+    };
+    match runtime.file_table.open(file, true) {
         Ok(descriptor) => {
             unsafe {
                 addr_of_mut!(RUNTIME_TASKS)
@@ -1559,6 +1634,9 @@ fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -
         Ok(entry) => entry,
         Err(error) => return file_table_error_code(error),
     };
+    if descriptor_entry.writable {
+        return ABI_NOT_WRITABLE;
+    }
     let count = match file_abi::checked_read_count(requested) {
         Ok(count) => count,
         Err(error) => return file_table_error_code(error),
@@ -1597,6 +1675,78 @@ fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -
     if runtime
         .file_table
         .set_offset(descriptor, next_offset)
+        .is_err()
+    {
+        return ABI_IO_ERROR;
+    }
+    unsafe {
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(index)
+            .write(runtime);
+    }
+    amount as i64
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) -> i64 {
+    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let descriptor_entry = match runtime.file_table.get(descriptor) {
+        Ok(entry) => entry,
+        Err(error) => return file_table_error_code(error),
+    };
+    if !descriptor_entry.writable {
+        return ABI_NOT_WRITABLE;
+    }
+    let count = match file_abi::checked_write_count(requested) {
+        Ok(count) => count,
+        Err(error) => return file_table_error_code(error),
+    };
+    if count == 0 {
+        return 0;
+    }
+    if !user_range_is_accessible(index, address, count, false) {
+        return ABI_BAD_ADDRESS;
+    }
+    let scratch = unsafe { &mut *addr_of_mut!(FAT16_WRITE_SCRATCH) };
+    if !copy_from_user(index, address, &mut scratch[..count]) {
+        return ABI_BAD_ADDRESS;
+    }
+    if descriptor_entry
+        .offset
+        .checked_add(count)
+        .is_none_or(|end| end > fat16::MAX_FILE_BYTES)
+    {
+        return ABI_FILE_TOO_LARGE;
+    }
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let mut file = descriptor_entry.file;
+    let amount = match volume.write_file_at(
+        &mut device,
+        &mut file,
+        descriptor_entry.offset,
+        &scratch[..count],
+    ) {
+        Ok(amount) => amount,
+        Err(error) => return fat16_error_code(error),
+    };
+    let Some(next_offset) = descriptor_entry.offset.checked_add(amount) else {
+        return ABI_IO_ERROR;
+    };
+    if runtime
+        .file_table
+        .complete_write(descriptor, file, next_offset)
         .is_err()
     {
         return ABI_IO_ERROR;
@@ -2944,6 +3094,18 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
+        (0, 53) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_USER_WRITE).write(true) };
+            serial_write(b"NORTHSTAR_FS_USER_WRITE_OK task=2 create=exclusive append=1 readonly_denied=1 user_copy_before_io=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 54) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_COLD_BOOT_READBACK).write(true) };
+            serial_write(b"NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT exact=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
         (1, 52) => {
             unsafe { addr_of_mut!(OBSERVED_FS_DESCRIPTOR_ISOLATION).write(true) };
             serial_write(b"NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 fd=0 result=EBADF other_task_open=1\r\n");
@@ -3766,6 +3928,16 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_FS_WRITE => {
+            frame.rax = handle_fs_write(index, frame.rdi, frame.rsi, frame.rdx) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_CREATE => {
+            frame.rax = handle_fs_create(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_PROCESS_SPAWN => {
             #[cfg(northstar_fat16_process_test)]
             let free_before = frame_allocator_mut().free_count();
@@ -4530,6 +4702,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     #[cfg(northstar_fat16_user_abi_test)]
     let fs_abi_valid = unsafe {
         addr_of!(OBSERVED_FS_USER_READ).read()
+            && (addr_of!(OBSERVED_FS_USER_WRITE).read()
+                || addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read())
             && addr_of!(OBSERVED_FS_DESCRIPTOR_ISOLATION).read()
             && addr_of!(OBSERVED_FS_EXIT_CLEANUP).read()
             && addr_of!(OBSERVED_FS_FAULT_CLEANUP).read()
@@ -4570,7 +4744,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_close per_task_fds=4 max_read=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");

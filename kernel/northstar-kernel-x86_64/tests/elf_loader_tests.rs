@@ -115,6 +115,29 @@ fn loads_a_valid_single_segment_and_preserves_page_flags() {
 }
 
 #[test]
+fn loads_compact_file_offsets_into_page_aligned_virtual_memory() {
+    let mut code = segment(PF_R | PF_X, BASE, 0x200, 4, 4);
+    code.align = 0x200;
+    let mut bytes = elf(&[code], BASE, 0x204);
+    bytes[0x200..0x204].copy_from_slice(b"CODE");
+
+    let mut frames = fresh_frames();
+    let loaded = load(&bytes, BASE, BASE + 0x4000, &mut frames).unwrap();
+    assert_eq!(loaded.entry, BASE);
+    assert_eq!(loaded.page_count, 1);
+    assert_eq!(&frames[0][..4], b"CODE");
+    assert!(frames[0][4..].iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn rejects_compact_file_offsets_that_violate_p_align() {
+    let mut code = segment(PF_R | PF_X, BASE, 0x201, 1, 1);
+    code.align = 0x200;
+    let bytes = elf(&[code], BASE, 0x202);
+    expect_error(&bytes, Error::MisalignedSegment, (BASE, BASE + 0x4000));
+}
+
+#[test]
 fn preserves_distinct_rx_read_only_and_rw_load_segment_flags() {
     let mut bytes = elf(
         &[

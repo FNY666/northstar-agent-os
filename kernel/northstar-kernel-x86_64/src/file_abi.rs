@@ -1,14 +1,16 @@
-//! Fixed-capacity per-task file descriptors for the read-only filesystem ABI.
+//! Fixed-capacity per-task file descriptors for the bounded filesystem ABI.
 
 use crate::fat16::File;
 
 pub const MAX_OPEN_FILES: usize = 4;
 pub const MAX_READ_BYTES: usize = 4 * 1024;
+pub const MAX_WRITE_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OpenFile {
     pub file: File,
     pub offset: usize,
+    pub writable: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,6 +19,8 @@ pub enum TableError {
     TooManyOpenFiles,
     OffsetOutOfRange,
     ReadTooLarge,
+    WriteTooLarge,
+    NotWritable,
 }
 
 #[derive(Clone, Copy)]
@@ -29,7 +33,7 @@ impl FileTable {
         entries: [None; MAX_OPEN_FILES],
     };
 
-    pub fn open(&mut self, file: File) -> Result<u64, TableError> {
+    pub fn open(&mut self, file: File, writable: bool) -> Result<u64, TableError> {
         let Some((index, entry)) = self
             .entries
             .iter_mut()
@@ -38,7 +42,11 @@ impl FileTable {
         else {
             return Err(TableError::TooManyOpenFiles);
         };
-        *entry = Some(OpenFile { file, offset: 0 });
+        *entry = Some(OpenFile {
+            file,
+            offset: 0,
+            writable,
+        });
         Ok(index as u64)
     }
 
@@ -55,6 +63,27 @@ impl FileTable {
         if offset > entry.file.len() {
             return Err(TableError::OffsetOutOfRange);
         }
+        entry.offset = offset;
+        Ok(())
+    }
+
+    pub fn complete_write(
+        &mut self,
+        descriptor: u64,
+        file: File,
+        offset: usize,
+    ) -> Result<(), TableError> {
+        let index = descriptor_index(descriptor)?;
+        let entry = self.entries[index]
+            .as_mut()
+            .ok_or(TableError::BadDescriptor)?;
+        if !entry.writable {
+            return Err(TableError::NotWritable);
+        }
+        if offset != file.len() {
+            return Err(TableError::OffsetOutOfRange);
+        }
+        entry.file = file;
         entry.offset = offset;
         Ok(())
     }
@@ -82,6 +111,14 @@ pub fn checked_read_count(count: u64) -> Result<usize, TableError> {
     let count = usize::try_from(count).map_err(|_| TableError::ReadTooLarge)?;
     if count > MAX_READ_BYTES {
         return Err(TableError::ReadTooLarge);
+    }
+    Ok(count)
+}
+
+pub fn checked_write_count(count: u64) -> Result<usize, TableError> {
+    let count = usize::try_from(count).map_err(|_| TableError::WriteTooLarge)?;
+    if count > MAX_WRITE_BYTES {
+        return Err(TableError::WriteTooLarge);
     }
     Ok(count)
 }

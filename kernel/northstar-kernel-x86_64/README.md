@@ -6,7 +6,7 @@
 
 需要 Rust stable、`x86_64-unknown-none`、GNU binutils、Python 3 和 QEMU x86 系统模拟器：
 
-默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；`run-qemu.sh` 默认把两张镜像都接入 QEMU，并将串口连到终端。进入 shell 后可用 `help`、`list` 和 `run CHILD.ELF`；缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed。FAT16 仍不支持写入、分区扫描、子目录或 LFN。
+默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；`run-qemu.sh` 默认把两张镜像都接入 QEMU，并将串口连到终端。进入 shell 后可用 `help`、`list` 和 `run CHILD.ELF`；缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed。FAT16 文件 syscall 仅允许在固定根目录独占新建并顺序追加；不支持覆盖已有文件、分区扫描、子目录或 LFN。
 
 旧的软盘 ELF 与双不可信任务 smoke 路径保留为显式兼容模式：`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/build.sh` 构建它，`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 运行原 smoke 验收。兼容模式不包含 OS_ROOT shell 或 FAT16 启动逻辑。
 
@@ -18,7 +18,9 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-fat16-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-fat16-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-fat16-user-abi-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-fat16-process-spawn-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-root-shell-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-elf-page-permissions-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-e820-qemu.sh
@@ -43,9 +45,9 @@ rustup target add x86_64-unknown-none
 
 `tests/run-ata-pio-qemu.sh` 把 BIOS 启动 floppy 与独立 16 MiB primary-master IDE raw 镜像连接到同一 QEMU。内核通过 IDENTIFY 读取 LBA28 容量，实测 LBA 42 的 256-word PIO 写入、FLUSH CACHE 和读回；随后启动全新的 QEMU 进程，只读同一镜像验证冷启动后数据保留。其他阶段检查无盘探测、设备返回的 ATA ERR/错误寄存器，以及容量边界和 LBA28 上界在发出硬件 I/O 前被拒绝。`tests/run-ata-pio-tests.sh` 覆盖状态解析、错误分类、LBA28 范围与有界轮询超时。
 
-`src/fat16.rs` 是只读 FAT16 superfloppy 读取器：只接受 512-byte sectors、FAT16 合法簇数和固定根目录中的 ASCII 8.3 文件名；校验 BPB/容量/元数据区、文件长度、FAT 簇链、路径与每个 LBA，最多读取 61,440 字节。`tests/run-fat16-tests.sh` 使用稀疏内存块设备覆盖坏 BPB、非法路径、文件目录项、簇链环/坏簇、越界和 ATA 读错误。`tests/run-fat16-qemu.sh` 创建独立 16 MiB FAT16 主盘镜像，检查文件字节 CRC 与镜像中的 ELF 一致、原有 ELF loader 接受该文件且任务实际进入 CPL3，并验证坏卷、路径穿越、缺失文件、声明容量越界和无设备时 fail-closed。
+`src/fat16.rs` 实现有界 FAT16 superfloppy 读写：只接受 512-byte sectors、合法 FAT16 簇数和固定根目录中的 ASCII 8.3 文件名；校验 BPB/容量/元数据区、文件长度、FAT 簇链、路径与每个 LBA，单文件上限 61,440 字节。新建只使用空闲固定根目录项并拒绝重名；写入限于新建文件的顺序追加，更新数据与两份 FAT 后才发布目录项，不支持覆盖或任意偏移写。`tests/run-fat16-tests.sh` 使用稀疏内存块设备覆盖坏 BPB、非法/重复名称、根目录满、簇链环/坏簇、跨簇写、满盘及数据/FAT/目录/设备写错误。`tests/run-fat16-qemu.sh` 创建独立 16 MiB FAT16 主盘镜像，检查文件字节 CRC 与镜像中的 ELF 一致、ELF loader 接受该文件且任务实际进入 CPL3，并验证坏卷、路径穿越、缺失文件、声明容量越界和无设备时 fail-closed。
 
-FAT16 启动模式现提供只读 CPL3 文件 syscall：`RAX=10` 的 `open` 接收 `RDI=以 NUL 结尾的 ASCII 8.3 路径` 并返回 task-local fd；`RAX=11` 的 `read` 接收 `RDI=fd, RSI=用户输出缓冲区, RDX=字节数`，返回实际字节数、EOF 时返回 0；`RAX=12` 的 `close` 接收 `RDI=fd`。每个 task 最多 4 个独立 fd，单次读取最多 4 KiB；输出用户页必须已映射且可写，内核先在有界缓冲区中完成文件系统读取与簇链校验，再复制到 CPL3。错误以负 errno 返回，包括 `ENOENT=-2`、`EBADF=-9`、`EFAULT=-14`、`EINVAL=-22`、`EMFILE=-24` 和 `E2BIG=-7`。Exit、用户 fault 与 root reap 会清空该 task 的描述符表。`tests/run-fat16-user-abi-qemu.sh` 在 QEMU 中验证内容/EOF、无效路径与指针、请求上限、fd 容量和关闭复用、另一 task 的 fd 隔离，以及 task exit 和 fault 后的描述符清理；文件系统仍只支持 FAT16 固定根目录只读文件，不支持写入、seek、目录或分区扫描。
+FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 `RDI=以 NUL 结尾的 ASCII 8.3 路径` 并返回 task-local fd；`RAX=11` 的 `read` 使用 `RDI=fd, RSI=用户输出缓冲区, RDX=字节数`，返回实际字节数、EOF 时返回 0；`RAX=12` 的 `close` 接收 `RDI=fd`。`RAX=19` 的 `create` 接收 `RDI=路径`，只独占创建新文件并返回可写 fd；已有文件返回 `EEXIST=-17`。`RAX=18` 的 `write` 使用 `RDI=fd, RSI=用户输入缓冲区, RDX=字节数`，仅接受 `create` 返回的可写 fd，并从当前文件末尾顺序追加；没有打开已有文件写入、覆盖、truncate 或 seek。每个 task 最多 4 个独立 fd；单次 read/write 最多 4 KiB，单文件最多 60 KiB。写入用户区在 ATA I/O 前先校验并复制到有界内核缓冲区；读出也先使用内核缓冲区再复制到用户页。每个 ATA 扇区写成功前执行 `FLUSH CACHE`。错误以负 errno 返回，包括 `ENOENT=-2`、`EBADF=-9`、`EACCES=-13`、`EFAULT=-14`、`EINVAL=-22`、`EMFILE=-24`、`EFBIG=-27`、`ENOSPC=-28`、`ENAMETOOLONG=-36`、`EIO=-5` 和 `E2BIG=-7`。Exit、用户 fault 与 root reap 会清空该 task 的描述符表。`tests/run-fat16-user-abi-qemu.sh` 用一次性镜像在 QEMU 中实际创建/写入并 flush，再启动独立 QEMU 冷启动并精确读回；同时验证只读 fd 写入拒绝、无效路径/指针、请求上限、另一 task 的 fd 隔离及 task 清理。
 
 `tests/run-idle-task-qemu.sh` 使用独立 ELF 先令 task B 阻塞在 IPC receive，再令 task A 睡眠 5 个 PIT tick。两者均为 Blocked、没有 Ready task 时，scheduler 切换到专用 CPL0 idle 栈并执行 `sti; hlt`；PIT IRQ 到期后将 task A 置为 Ready，从 IRQ handler 选择其保存的用户 trap frame，`iretq` 恢复到 CPL3。测试还要求 task A 实际报告恢复、发送 IPC 唤醒 task B 并让 task B 恢复运行，最后检查 core 审计与任务状态。
 
@@ -72,12 +74,12 @@ FAT16 启动模式现提供只读 CPL3 文件 syscall：`RAX=10` 的 `open` 接�
 ## 硬件加载与隔离路径
 
 - BIOS boot sector 从软盘 sector 2 起将连续 kernel+ELF payload 读到物理 `0x10000` 起始区，并通过 32 位物理地址及 ELF 精确字节数传递 handoff。这个独立区避免大于 54 个扇区的 payload 覆盖 `0x7C00` boot sector；总 payload 上限 120 扇区（结束于 `0x1F000`）。`boot.S` 在 real mode 从独立 `0x1000` buffer 查询最多 32 条 E820 entries，handoff header 位于 `0x700`；两处均在 1 MiB 以下并显式保留。进入保护模式后，汇编先把 ELF 搬到物理地址 `0x80000`，再清理内核 BSS；kernel 当前链接在 `0x10000`，自身 BSS/静态页帧必须低于 `0x80000`。保护模式与长模式入口栈顶均设为 `0xA0000` 并向低地址增长。ELF staging 绝对上限 61,440 字节（结束于 `0x8F000`），与栈顶之间至少留 68 KiB；此固定布局没有 guard page。
-- `src/elf_loader.rs` 以固定容量、无动态分配的方式解析真实 ELF64 header 和 program headers，校验 little-endian、x86_64、`ET_EXEC`、文件/地址边界、加法溢出、对齐、入口及段页权限。它复制每个 `PT_LOAD` 的文件字节，清零 `p_memsz - p_filesz` 的 BSS 区，并返回逐页虚拟地址和权限。当前最多 4 个非重叠 `PT_LOAD`、16 个 4 KiB 页；用户页表窗口为 `0x40000000` 起的 2 MiB，其中 ELF 可装载区域截止于按需匿名页堆起点 `0x401ee000`，再往上是 16 页堆、任务私有页与用户栈。
+- `src/elf_loader.rs` 以固定容量、无动态分配的方式解析真实 ELF64 header 和 program headers，校验 little-endian、x86_64、`ET_EXEC`、文件/地址边界、加法溢出、ELF `p_align`、入口及段页权限。它把每个 `PT_LOAD` 的文件字节复制到新分配的虚拟页，并清零 `p_memsz - p_filesz` 的 BSS；因此文件偏移按 ELF `p_align` 校验，不要求与虚拟地址的 4 KiB 页内偏移相同。紧凑用户 ELF 使用 512-byte `p_align`，但各段仍映射到独立 4 KiB 页并保留段权限。当前最多 4 个非重叠 `PT_LOAD`、16 个 4 KiB 页；用户页表窗口为 `0x40000000` 起的 2 MiB，其中 ELF 可装载区域截止于按需匿名页堆起点 `0x401ee000`，再往上是 16 页堆、任务私有页与用户栈。
 - 普通 smoke 中，task A 运行由独立源文件生成、从 floppy 载入的 ELF，包含只读可执行 text 和独立可写 data 两个 PT_LOAD；task B 使用内核内置的小型回归镜像。进程生命周期测试再为 root 创建的 child 用现有 loader 验证预载 ELF 模块。每个运行中的用户任务分别有 PML4/PDPT/PD/PT、ring0 栈和 CR3；共享内核 identity map 的叶项保持 supervisor-only，用户映射只在自己的页表中可见。
 - ELF `PT_LOAD` 必须有 `PF_R`；`PF_W | PF_X`、未知权限位和未知非空 program header 一律拒绝。文本页按只读/可执行映射，写页按可写映射；若 CPU 支持 NX，非执行页被标为不可执行。用户 ELF 段不能覆盖固定栈或私有页。用户页不会获得 supervisor 权限。
 - 内核以 `iretq` 进入 CPL3。用户通过 DPL3 `int 0x80` 门调用限量 ABI：受限报告、协作 `YieldSelf`、定时 `SleepSelf`、`ExitSelf`、由内核策略核心裁决的 `TerminateTask`，以及 IPC send/receive。调用身份来自内核调度器状态而不是用户寄存器。IDT 对 #UD（vector 6，无 CPU error code）、#GP（13）和 #PF（14）使用对应的归一化入口；只有确认来源为 CPL3 且 CS/SS selector 正确，才将这三个向量隔离为当前 task 的 `Faulted` 状态。内核记录 vector/error code 与 #PF 的 CR2，清空该 task 的 IPC mailbox，再切换到健康用户 task 或 idle；root 随后清除 child 地址空间/栈并 reap。相同异常若来自 CPL0，或向量/上下文格式不支持，则 fail-closed 停止内核，不将它误记为用户 task fault。
 - `src/ata_pio.rs` 在 primary-master legacy IDE 设备上实现同步、轮询式 ATA PIO LBA28 单扇区读写：IDENTIFY 校验 LBA 支持与容量，访问按 512-byte sector 限界；BSY/DRQ/ERR/DF 状态均有固定上限轮询和错误返回，写入后只有设备支持 FLUSH CACHE 时才报告成功。全局原子锁与本地关中断覆盖整个命令/数据/flush 序列，避免任务或 CPU 间交错；CPL3 的 TSS I/O bitmap 仍禁止直接访问 ATA 端口。当前只探测 primary master，不处理 IRQ14、中断/DMA、多扇区队列、分区或文件系统，也没有 CPL3 块设备 syscall。
-- `src/fat16.rs` 与 `tests/fat16_tests.rs` / `tests/run-fat16-tests.sh`：无分配只读 FAT16 根目录 8.3 文件读取；由 `tests/run-fat16-qemu.sh` 验证 ATA 磁盘文件被交给 ELF loader 并实际执行。当前仅支持 raw superfloppy 卷，不扫描 MBR/分区、不支持子目录/LFN/写入；CPL3 只提供上一节所述只读文件 syscall，没有块设备 syscall。
+- `src/fat16.rs` 与 `tests/fat16_tests.rs` / `tests/run-fat16-tests.sh`：无分配 FAT16 根目录 8.3 文件读取、独占新建和有界顺序追加；`tests/run-fat16-qemu.sh` 验证 ATA 磁盘文件被 ELF loader 接受并实际执行，`tests/run-fat16-user-abi-qemu.sh` 验证 CPL3 写入经 ATA PIO/FLUSH CACHE 后可在独立冷启动精确读回。写入失败时实现会尽力回滚；FAT16 未实现日志，持续介质故障下不能保证元数据原子一致，未回收簇可能暂时占用空间。当前仅支持 raw superfloppy 卷，不扫描 MBR/分区、不支持子目录/LFN、覆盖写或写入既有文件；没有 CPL3 块设备 syscall。
 - IPC 使用 syscall 5 发送（`rdi=目标 task ID`、`rsi=64-bit scalar payload`；成功时 `rax=0`、`rdx=内核消息序号`），syscall 6 接收（成功时 `rax=payload`、`rdx=内核记录的 sender task ID`、`rcx=sequence`）。每个 task 独立固定容量队列最多 8 条，FIFO；空队列会将调用者标为 Blocked 并切出，不向用户态返回，直到合法发送入队并将其唤醒为 Ready；恢复后 syscall 返回 `-12`，用户程序应立即重试以取走消息。队列满返回 `-11`，发送失败不会唤醒收件人。只有非 root 同 parent、同 run ID、同 session ID 的活动/就绪/阻塞任务可互通；job ID 不单独授权或拒绝 IPC。队列记录的发送者来自 trap 当前 task，而非用户 payload；payload 是标量，不接受或解引用用户指针。task 退出、终止或故障时其接收队列会清空；root 仍可终止阻塞任务。阻塞及每次发送/接收和被拒绝的尝试均写入有界 syscall audit。
 - `brk` 使用 syscall 9：`RAX=9`、`RDI=绝对 break 地址`、返回 `RAX=新 break`；`RDI=0` 查询，非法地址或失败回滚返回旧值。仅允许范围 `[0x401ee000, 0x401fe000]`，每个 CPL3 task 的 break 和页框所有权互相独立；其余地址空间不受此调用改变。
 - timer-preemption 构建把 PIT 设为 100 Hz，PIC remap 后只开放 IRQ0；普通 IPC smoke 则屏蔽 IRQ0，确保接收者先阻塞。vector 32 的硬件中断帧由 IDT stub 保存；CPL3 IRQ0 可调用 core `timer_preempt`，切换保存帧、TSS `RSP0` 和 CR3，再由 `iretq` 恢复另一用户任务。若没有 Ready 任务但仍有 Blocked 用户任务，内核改切到专用 idle 栈执行 `sti; hlt`；idle 中的 IRQ0 推进 core deadline，只将到期 sleeper 置为 Ready，再从 idle IRQ 直接选择其已保存的 CPL3 trap frame。IPC-blocked 任务不会被定时器错误唤醒，仍须由授权消息唤醒。每个用户任务有独立、16 字节对齐的 512-byte `FXSAVE64` 区；idle IRQ 使用独立 FPU 保存区，避免覆盖阻塞用户帧的 x87/SSE/MXCSR 状态。独立 timer-preemption 计数器不占用有限容量 syscall audit；QEMU 已验证硬件 tick、idle 唤醒、用户帧恢复与既有的双向抢占/FPU 保留。
@@ -86,7 +88,7 @@ FAT16 启动模式现提供只读 CPL3 文件 syscall：`RAX=10` 的 `open` 接�
 
 ## 加载器当前边界
 
-这是有边界的静态启动介质加载器，不是完整文件系统或通用动态进程执行环境。只接受 64 位 little-endian x86_64 `ET_EXEC`，最多 4 个不共享页的 `PT_LOAD`，总计不超过 16 页；BIOS 启动 payload（内核与 ELF 合计）最多 120 个扇区。`ET_DYN`/PIE、动态链接、解释器、重定位、共享页段合并、未知 program header/权限位、分区扫描、FAT16 以外的完整通用文件系统、异步/多扇区块队列、DMA 和用户态块设备 syscall 均未实现；FAT16 文件 syscall 仅限上一节的只读 `open/read/close`，不支持 write/seek。块访问目前仅限 primary-master ATA PIO LBA28 单扇区 API。ELF 载入只做格式与边界/权限校验，不验证签名或启动介质真实性。若 CPU 不支持 NX，loader 仍拒绝 W+X 段并保持代码页只读，但硬件无法禁止数据/栈页执行。物理页框池依据 BIOS E820 管理 `[1 MiB,1 GiB)`；超过 1 GiB 的范围只计数、不分配。allocator 的实测高帧路径依赖当前 1 GiB identity map；启动期 ELF scratch/idle 栈仍是静态 BSS 对象。进程生命周期验收场景只有两个基础 runtime user slots 和一个由 OS root 管理、退出后清理并复用的 child slot，不是可并发扩展的通用进程表。IPC 当前只支持同一 parent/run/session 的 64-bit 消息队列（每 task 8 条）、一个阻塞接收者在入队成功后被唤醒，没有共享内存、端点名称、跨 session 通信或权限委托。所有任务阻塞时现在会进入内核 idle loop，不再走 final-invariant failure-exit；此里程碑只实现 PIT tick deadline 睡眠与 IRQ0 驱动唤醒，不是通用等待队列，IPC-blocked 任务仍等待授权消息。定时器调度只支持单核双用户任务和 idle 中的 IRQ0；AVX/AVX-512/更高 xstate 保存未实现。用户态上下文仅保存 legacy x87/SSE 区（MXCSR 与 XMM0–15），`CR4.OSXSAVE` 未启用；IRQ0 以外的 PIC IRQ 保持屏蔽，也没有通用用户进程管理。
+这是有边界的静态启动介质加载器，不是完整文件系统或通用动态进程执行环境。只接受 64 位 little-endian x86_64 `ET_EXEC`，最多 4 个不共享页的 `PT_LOAD`，总计不超过 16 页；BIOS 启动 payload（内核与 ELF 合计）最多 120 个扇区。`ET_DYN`/PIE、动态链接、解释器、重定位、共享页段合并、未知 program header/权限位、分区扫描、FAT16 以外的完整通用文件系统、异步/多扇区块队列、DMA 和用户态块设备 syscall 均未实现；FAT16 文件 syscall 仅限上一节所述的 `open/read/close/create/write`，只可独占新建根目录文件并顺序追加，不支持覆盖或 seek。块访问目前仅限 primary-master ATA PIO LBA28 单扇区 API。ELF 载入只做格式与边界/权限校验，不验证签名或启动介质真实性。若 CPU 不支持 NX，loader 仍拒绝 W+X 段并保持代码页只读，但硬件无法禁止数据/栈页执行。物理页框池依据 BIOS E820 管理 `[1 MiB,1 GiB)`；超过 1 GiB 的范围只计数、不分配。allocator 的实测高帧路径依赖当前 1 GiB identity map；启动期 ELF scratch/idle 栈仍是静态 BSS 对象。进程生命周期验收场景只有两个基础 runtime user slots 和一个由 OS root 管理、退出后清理并复用的 child slot，不是可并发扩展的通用进程表。IPC 当前只支持同一 parent/run/session 的 64-bit 消息队列（每 task 8 条）、一个阻塞接收者在入队成功后被唤醒，没有共享内存、端点名称、跨 session 通信或权限委托。所有任务阻塞时现在会进入内核 idle loop，不再走 final-invariant failure-exit；此里程碑只实现 PIT tick deadline 睡眠与 IRQ0 驱动唤醒，不是通用等待队列，IPC-blocked 任务仍等待授权消息。定时器调度只支持单核双用户任务和 idle 中的 IRQ0；AVX/AVX-512/更高 xstate 保存未实现。用户态上下文仅保存 legacy x87/SSE 区（MXCSR 与 XMM0–15），`CR4.OSXSAVE` 未启用；IRQ0 以外的 PIC IRQ 保持屏蔽，也没有通用用户进程管理。
 因此，本版本可实测从 BIOS floppy 载入独立构建的 ELF64、校验 `PT_LOAD` 并以用户权限执行；它不等于通用 Unix ELF ABI、生产级 OS 或经全面审计的恶意代码沙箱。
 
 ## 相关实现
@@ -95,7 +97,7 @@ FAT16 启动模式现提供只读 CPL3 文件 syscall：`RAX=10` 的 `open` 接�
 - `src/boot.S`：BIOS real-mode E820 discovery/handoff、保护模式 staging 拷贝、长模式启动、x87/SSE 启用、GDT/IDT/TSS、trap stubs、idle 栈切换、FXSAVE64/FXRSTOR64 和 `iretq`。
 - `src/ata_pio.rs`：primary-master ATA PIO LBA28 IDENTIFY、范围校验、单扇区读写、状态超时、错误处理与 FLUSH CACHE；由 `tests/run-ata-pio-tests.sh` 和 `tests/run-ata-pio-qemu.sh` 覆盖。
 - `src/elf_loader.rs`：固定容量 ELF64 parser/loader；`tests/elf_loader_tests.rs`：host 单元测试。
-- `src/user_task_a.S` / `user_elf.ld`：单独构建的用户程序和最小静态 ELF 链接布局。
+- `src/user_task_a.S` / `user_elf_compact.ld`：BIOS staging 用户 ELF 的紧凑静态链接布局；独立 RX/RW PT_LOAD 映射仍按虚拟页分离。`user_elf.ld` 继续供构建时预载的 child ELF 使用。
 - `src/user_task_a_idle.S`：idle 测试专用定时睡眠任务；`tests/run-idle-task-qemu.sh`：全部用户任务阻塞、进入 CPL0 idle、PIT 唤醒和 CPL3 恢复的 BIOS/QEMU 验收。
 - `src/user_task_a_process.S` / `src/user_task_process_child.S`：进程生命周期测试的基础任务与预载 child ELF；`tests/run-process-lifecycle-qemu.sh`：root 创建、CPL3 执行、拒绝提权、退出清理、延迟回收和 child slot 复用的 BIOS/QEMU 验收。
 - `src/user_task_a_fault.S` / `src/user_tasks_fault.S` / `src/user_task_fault_child.S`：fault containment 测试的两个健康 sibling 与三种异常 child；`src/trap_frame.rs` 和 `tests/run-trap-frame-tests.sh`：归一化 trap-frame ABI/错误码 host tests；fault 与 CPL0 负测由 `tests/run-user-fault-isolation-qemu.sh`、`tests/run-kernel-exception-qemu.sh` 验收。
