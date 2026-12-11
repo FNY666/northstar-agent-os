@@ -29,6 +29,17 @@ objcopy -O binary "$KERNEL_ELF" "$KERNEL_PAYLOAD"
 
 if [ "${NORTHSTAR_USER_ELF+x}" = x ]; then
   cp "$NORTHSTAR_USER_ELF" "$USER_ELF"
+elif [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ]; then
+  PERMISSION_SCENARIO=${NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO:-1}
+  case "$PERMISSION_SCENARIO" in
+    1|2|3) ;;
+    *) echo "invalid ELF page-permission scenario: $PERMISSION_SCENARIO" >&2; exit 1 ;;
+  esac
+  USER_OBJ="$BUILD_DIR/user-task-a-permissions.o"
+  as --64 --defsym=ELF_PAGE_PERMISSION_SCENARIO="$PERMISSION_SCENARIO" \
+    "$ROOT/src/user_task_a_permissions.S" -o "$USER_OBJ"
+  ld -m elf_x86_64 -T "$ROOT/user_elf_permissions.ld" --build-id=none \
+    -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-brk.o"
   as --64 "$ROOT/src/user_task_a_brk.S" -o "$USER_OBJ"

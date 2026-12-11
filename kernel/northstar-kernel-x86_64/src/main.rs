@@ -29,6 +29,10 @@ use elf_loader::{
 mod demand_page;
 use demand_page::{candidate_page, MAX_DEMAND_PAGES};
 mod brk;
+mod page_table;
+use page_table::user_leaf_entry;
+#[cfg(northstar_elf_page_permissions_test)]
+use page_table::NO_EXECUTE;
 
 const PAGE_SIZE: usize = ELF_PAGE_SIZE;
 const USER_BASE: u64 = 0x4000_0000;
@@ -202,6 +206,10 @@ static mut OBSERVED_DENIAL: bool = false;
 static mut OBSERVED_PRIVATE_WRITE: bool = false;
 static mut OBSERVED_ELF_DATA_WRITE: bool = false;
 static mut OBSERVED_USER_FAULT: bool = false;
+#[cfg(northstar_elf_page_permissions_test)]
+static mut OBSERVED_ELF_PTE_VALID_ACCESS: bool = false;
+#[cfg(northstar_elf_page_permissions_test)]
+static mut OBSERVED_ELF_PERMISSION_FAULT_MASK: u8 = 0;
 static mut OBSERVED_TIMER_TICKS: u32 = 0;
 static mut OBSERVED_TIMER_PREEMPTIONS: u32 = 0;
 static mut OBSERVED_TIMER_A_DONE: bool = false;
@@ -497,7 +505,22 @@ fn enable_nx_if_supported() -> bool {
             );
         }
     }
-    supported
+    let cr0: u64;
+    let efer_nxe: u64;
+    unsafe {
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        let low: u32;
+        let high: u32;
+        asm!(
+            "rdmsr",
+            in("ecx") 0xc000_0080u32,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack)
+        );
+        efer_nxe = ((high as u64) << 32) | low as u64;
+    }
+    supported && cr0 & (1 << 16) != 0 && efer_nxe & (1 << 11) != 0
 }
 
 unsafe fn build_address_space(pml4: *mut u64, pdpt: *mut u64, pd: *mut u64, pt: *mut u64) -> u64 {
@@ -534,13 +557,9 @@ unsafe fn map_user_page(
     if index >= 512 {
         return false;
     }
-    let mut entry = physical_page as u64 | 0x5; // present + user, read-only unless PF_W
-    if segment_flags & PF_W != 0 {
-        entry |= 0x2;
-    }
-    if nx_enabled && segment_flags & PF_X == 0 {
-        entry |= 1u64 << 63;
-    }
+    let Some(entry) = user_leaf_entry(physical_page as u64, segment_flags, nx_enabled) else {
+        return false;
+    };
     unsafe { pt.add(index).write(entry) };
     true
 }
@@ -1023,7 +1042,13 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
         return false;
     }
     let nx_enabled = enable_nx_if_supported();
+    if !nx_enabled {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL nx_required_for_user_page_permissions\r\n");
+        return false;
+    }
     unsafe { addr_of_mut!(NX_ENABLED).write(nx_enabled) };
+    #[cfg(northstar_elf_page_permissions_test)]
+    serial_write(b"NORTHSTAR_USER_PAGE_POLICY nx=1 cr0_wp=1 efer_nxe=1\r\n");
     #[cfg(any(
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
@@ -1067,6 +1092,21 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 release_owned_frames(&mut a_frames);
                 return false;
             }
+            #[cfg(northstar_elf_page_permissions_test)]
+            {
+                let page_index =
+                    ((mapping.virtual_address - USER_BASE) / PAGE_SIZE as u64) as usize;
+                let entry = a_pt.add(page_index).read();
+                serial_write(b"NORTHSTAR_ELF_PTE_MAP task=2 va=");
+                serial_write_hex(mapping.virtual_address);
+                serial_write(b" flags=");
+                serial_write_hex(mapping.flags as u64);
+                serial_write(b" rw=");
+                serial_write_byte(if entry & 0x2 != 0 { b'1' } else { b'0' });
+                serial_write(b" nx=");
+                serial_write_byte(if entry & NO_EXECUTE != 0 { b'1' } else { b'0' });
+                serial_write(b"\r\n");
+            }
         }
     }
     let a_stack_frame = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count];
@@ -1082,8 +1122,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
         release_owned_frames(&mut a_frames);
         return false;
     }
-    let a_kernel_stack_top = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1]
-        + PAGE_SIZE as u64;
+    let a_kernel_stack_top =
+        a_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1] + PAGE_SIZE as u64;
 
     #[cfg(any(
         northstar_process_lifecycle_test,
@@ -1714,16 +1754,15 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
         #[cfg(northstar_process_lifecycle_test)]
         if retired_id.get() == 4 && !unsafe { addr_of!(OBSERVED_CHILD_FIRST_REAPED).read() } {
             unsafe { addr_of_mut!(OBSERVED_CHILD_FIRST_REAPED).write(true) };
-            let replacement = match create_process_child(
-                kernel,
-                Some((&runtime.owned_frames, retired_id.get())),
-            ) {
-                Some(task_id) => task_id,
-                None => {
-                    serial_write(b"NORTHSTAR_KERNEL_FAIL child_slot_reuse_spawn\r\n");
-                    exit_qemu(0x11);
-                }
-            };
+            let replacement =
+                match create_process_child(kernel, Some((&runtime.owned_frames, retired_id.get())))
+                {
+                    Some(task_id) => task_id,
+                    None => {
+                        serial_write(b"NORTHSTAR_KERNEL_FAIL child_slot_reuse_spawn\r\n");
+                        exit_qemu(0x11);
+                    }
+                };
             if replacement.get() != 5
                 || unsafe { addr_of!(RUNTIME_TASKS).read()[slot].task_id } != replacement
             {
@@ -1737,16 +1776,15 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
         }
         #[cfg(northstar_user_fault_test)]
         if matches!(retired_id.get(), 4 | 5) {
-            let replacement = match create_process_child(
-                kernel,
-                Some((&runtime.owned_frames, retired_id.get())),
-            ) {
-                Some(task_id) => task_id,
-                None => {
-                    serial_write(b"NORTHSTAR_KERNEL_FAIL fault_child_slot_reuse_spawn\r\n");
-                    exit_qemu(0x11);
-                }
-            };
+            let replacement =
+                match create_process_child(kernel, Some((&runtime.owned_frames, retired_id.get())))
+                {
+                    Some(task_id) => task_id,
+                    None => {
+                        serial_write(b"NORTHSTAR_KERNEL_FAIL fault_child_slot_reuse_spawn\r\n");
+                        exit_qemu(0x11);
+                    }
+                };
             if replacement.get() != retired_id.get() + 1
                 || unsafe { addr_of!(RUNTIME_TASKS).read()[slot].task_id } != replacement
             {
@@ -1855,10 +1893,27 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         (1, 2) => {
+            #[cfg(northstar_elf_page_permissions_test)]
+            if unsafe { addr_of!(OBSERVED_ELF_PERMISSION_FAULT_MASK).read() } != 1
+                || !unsafe { addr_of!(OBSERVED_USER_FAULT).read() }
+            {
+                serial_write(
+                    b"NORTHSTAR_KERNEL_FAIL permission_sibling_ran_before_fault_containment\r\n",
+                );
+                return -1;
+            }
             unsafe {
                 addr_of_mut!(OBSERVED_RING3_MASK).write(addr_of!(OBSERVED_RING3_MASK).read() | 2);
             }
             serial_write(b"NORTHSTAR_CPL3_ENTER task=3 cpl=3\r\n");
+            #[cfg(northstar_elf_page_permissions_test)]
+            serial_write(b"NORTHSTAR_ELF_PERMISSION_SIBLING_CONTINUED task=3\r\n");
+            0
+        }
+        #[cfg(northstar_elf_page_permissions_test)]
+        (0, 50) => {
+            unsafe { addr_of_mut!(OBSERVED_ELF_PTE_VALID_ACCESS).write(true) };
+            serial_write(b"NORTHSTAR_ELF_VALID_CODE_RO_READ_RW_WRITE_OK task=2 cpl=3\r\n");
             0
         }
         (0, 3) => {
@@ -2036,8 +2091,8 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 && child.kernel_stack_top != tasks[1].kernel_stack_top
                 && child_user_stack != task_a_user_stack
                 && child_user_stack != task_b_user_stack
-                && child_private != tasks[1].owned_frames.addresses
-                    [tasks[1].owned_frames.count - 2]
+                && child_private
+                    != tasks[1].owned_frames.addresses[tasks[1].owned_frames.count - 2]
                 && owned_frames_are_disjoint(&child.owned_frames, &tasks[0].owned_frames)
                 && owned_frames_are_disjoint(&child.owned_frames, &tasks[1].owned_frames);
             if !unique {
@@ -2686,6 +2741,49 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
         serial_write(b"\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(northstar_elf_page_permissions_test)]
+    if task_id == 2 {
+        let (page_start, expected_error, case) =
+            match env!("NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO") {
+                "1" => (USER_BASE, 0x7, b"code_write" as &[u8]),
+                "2" => (USER_BASE + PAGE_SIZE as u64, 0x7, b"ro_data_write" as &[u8]),
+                "3" => (
+                    USER_BASE + 2 * PAGE_SIZE as u64,
+                    0x15,
+                    b"rw_data_execute" as &[u8],
+                ),
+                _ => unreachable!(),
+            };
+        let previous_mask = unsafe { addr_of!(OBSERVED_ELF_PERMISSION_FAULT_MASK).read() };
+        if frame.vector != IDT_PAGE_FAULT_VECTOR
+            || frame.error_code != expected_error
+            || !(page_start..page_start + PAGE_SIZE as u64).contains(&address)
+            || previous_mask != 0
+        {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL elf_permission_fault_mismatch task=");
+            serial_write_u32(task_id);
+            serial_write(b" error=");
+            serial_write_hex(frame.error_code);
+            serial_write(b" cr2=");
+            serial_write_hex(address);
+            serial_write(b" prior_mask=");
+            serial_write_u32(previous_mask as u32);
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        unsafe {
+            addr_of_mut!(OBSERVED_ELF_PERMISSION_FAULT_MASK).write(1);
+        }
+        serial_write(b"NORTHSTAR_ELF_PAGE_PERMISSION_FAULT case=");
+        serial_write(case);
+        serial_write(b" task=");
+        serial_write_u32(task_id);
+        serial_write(b" vector=14 error=");
+        serial_write_hex(frame.error_code);
+        serial_write(b" cr2=");
+        serial_write_hex(address);
+        serial_write(b" disposition=contained\r\n");
+    }
     if frame.vector == IDT_PAGE_FAULT_VECTOR
         && resolve_demand_zero_page(&mut runtime, address, frame.error_code)
     {
@@ -2837,6 +2935,61 @@ fn audit_contains(
         })
 }
 
+#[cfg(northstar_elf_page_permissions_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let task_a = kernel.task_record(tasks[0].task_id);
+    let task_b = kernel.task_record(tasks[1].task_id);
+    let root = kernel.task_record(ROOT_TASK_ID);
+    let fault_audit = audit_contains(
+        kernel,
+        Operation::FaultSelf,
+        tasks[0].task_id.get(),
+        Some(tasks[0].task_id.get()),
+        Outcome::Success,
+    );
+    let exit_audit = audit_contains(
+        kernel,
+        Operation::ExitSelf,
+        tasks[1].task_id.get(),
+        Some(tasks[1].task_id.get()),
+        Outcome::Success,
+    );
+    let fault_record = unsafe { addr_of!(RUNTIME_TASKS).read()[0].fault_record };
+    let (expected_address, expected_error) = match env!("NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO") {
+        "1" => (USER_BASE, 0x7),
+        "2" => (USER_BASE + PAGE_SIZE as u64, 0x7),
+        "3" => (USER_BASE + 2 * PAGE_SIZE as u64, 0x15),
+        _ => unreachable!(),
+    };
+    let all_observed = task_a.is_some_and(|task| task.state == TaskState::Faulted)
+        && task_b.is_some_and(|task| task.state == TaskState::Exited)
+        && root.is_some_and(|task| task.state == TaskState::Running)
+        && fault_audit
+        && exit_audit
+        && fault_record.is_some_and(|fault| {
+            fault.vector == IDT_PAGE_FAULT_VECTOR
+                && fault.error_code == expected_error
+                && (expected_address..expected_address + PAGE_SIZE as u64)
+                    .contains(&fault.fault_address)
+        })
+        && unsafe { addr_of!(OBSERVED_ELF_PERMISSION_FAULT_MASK).read() == 1 }
+        && unsafe { addr_of!(OBSERVED_ELF_PTE_VALID_ACCESS).read() }
+        && unsafe { addr_of!(OBSERVED_USER_FAULT).read() }
+        && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 };
+    if all_observed {
+        serial_write(b"NORTHSTAR_ELF_PAGE_PERMISSIONS_EVIDENCE scenario=");
+        serial_write(env!("NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO").as_bytes());
+        serial_write(b" legal_code=1 ro_data_read=1 rw_data_read_write=1 faulted=1 sibling_continued=1 root_running=1\r\n");
+        serial_write(b"NORTHSTAR_ELF_PAGE_PERMISSIONS_OK pte_hardware=1 shared_page_policy=reject_wx=reject nx_required=1\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_KERNEL_FAIL elf_page_permission_final_invariant_check\r\n");
+    exit_qemu(0x11)
+}
+
 #[cfg(northstar_user_fault_test)]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -2897,7 +3050,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     not(northstar_timer_preemption_test),
     not(northstar_idle_task_test),
     not(northstar_process_lifecycle_test),
-    not(northstar_user_fault_test)
+    not(northstar_user_fault_test),
+    not(northstar_elf_page_permissions_test)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -3359,11 +3513,14 @@ extern "C" fn kernel_main() -> ! {
     let first_task_index = 0usize;
     #[cfg(northstar_user_fault_test)]
     let first_task_index = 0usize;
+    #[cfg(northstar_elf_page_permissions_test)]
+    let first_task_index = 0usize;
     #[cfg(northstar_brk_test)]
     let first_task_index = 0usize;
     #[cfg(all(
         not(northstar_timer_preemption_test),
         not(northstar_user_fault_test),
+        not(northstar_elf_page_permissions_test),
         not(northstar_brk_test)
     ))]
     let first_task_index = 1usize;

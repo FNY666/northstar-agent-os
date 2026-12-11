@@ -115,6 +115,42 @@ fn loads_a_valid_single_segment_and_preserves_page_flags() {
 }
 
 #[test]
+fn preserves_distinct_rx_read_only_and_rw_load_segment_flags() {
+    let mut bytes = elf(
+        &[
+            segment(PF_R | PF_X, BASE + 0x100, 0x100, 4, 4),
+            segment(PF_R, BASE + PAGE_SIZE as u64 + 0x200, 0x1200, 4, 4),
+            segment(
+                PF_R | PF_W,
+                BASE + 2 * PAGE_SIZE as u64 + 0x300,
+                0x2300,
+                4,
+                4,
+            ),
+        ],
+        BASE + 0x100,
+        0x2304,
+    );
+    bytes[0x100..0x104].copy_from_slice(b"CODE");
+    bytes[0x1200..0x1204].copy_from_slice(b"READ");
+    bytes[0x2300..0x2304].copy_from_slice(b"DATA");
+
+    let mut frames = fresh_frames();
+    let loaded = load(&bytes, BASE, BASE + 0x4000, &mut frames).unwrap();
+    assert_eq!(loaded.page_count, 3);
+    assert_eq!(
+        loaded.mappings[..3]
+            .iter()
+            .map(|mapping| mapping.flags)
+            .collect::<Vec<_>>(),
+        [PF_R | PF_X, PF_R, PF_R | PF_W]
+    );
+    assert_eq!(&frames[0][0x100..0x104], b"CODE");
+    assert_eq!(&frames[1][0x200..0x204], b"READ");
+    assert_eq!(&frames[2][0x300..0x304], b"DATA");
+}
+
+#[test]
 fn maps_cross_page_segment_and_zero_fills_bss_and_unused_bytes() {
     let filesz = 4500usize;
     let memsz = 6000usize;
@@ -261,6 +297,26 @@ fn rejects_load_segments_whose_page_ranges_overlap() {
         0x801,
     );
     expect_error(&bytes, Error::OverlappingPages, (BASE, BASE + 0x4000));
+}
+
+#[test]
+fn rejects_shared_page_permission_union_that_would_be_wx_without_mutating_frames() {
+    let bytes = elf(
+        &[
+            segment(PF_R | PF_X, BASE + 0x200, 0x200, 1, 0x10),
+            segment(PF_R | PF_W, BASE + 0x800, 0x800, 1, 0x10),
+        ],
+        BASE + 0x200,
+        0x801,
+    );
+    let mut frames = fresh_frames();
+    assert_eq!(
+        load(&bytes, BASE, BASE + 0x4000, &mut frames),
+        Err(Error::OverlappingPages)
+    );
+    assert!(frames
+        .iter()
+        .all(|page| page.iter().all(|&byte| byte == 0xA5)));
 }
 
 #[test]

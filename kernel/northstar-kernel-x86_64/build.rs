@@ -18,7 +18,22 @@ fn main() {
     let idle_test = env::var("NORTHSTAR_IDLE_TASK_TEST").ok().as_deref() == Some("1");
     let process_lifecycle_test =
         env::var("NORTHSTAR_PROCESS_LIFECYCLE_TEST").ok().as_deref() == Some("1");
-    let user_fault_test = env::var("NORTHSTAR_USER_FAULT_TEST").ok().as_deref() == Some("1");
+    let user_fault_test_mode = env::var("NORTHSTAR_USER_FAULT_TEST").ok().as_deref() == Some("1");
+    let elf_page_permissions_test = env::var("NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let elf_page_permission_scenario = if elf_page_permissions_test {
+        let scenario =
+            env::var("NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO").unwrap_or_else(|_| "1".to_string());
+        if !matches!(scenario.as_str(), "1" | "2" | "3") {
+            panic!("NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO must be 1, 2, or 3");
+        }
+        Some(scenario)
+    } else {
+        None
+    };
+    let user_fault_test = user_fault_test_mode;
     let kernel_exception_test =
         env::var("NORTHSTAR_KERNEL_EXCEPTION_TEST").ok().as_deref() == Some("1");
     let frame_allocator_test =
@@ -33,7 +48,8 @@ fn main() {
         timer_test,
         idle_test,
         process_lifecycle_test,
-        user_fault_test,
+        user_fault_test_mode,
+        elf_page_permissions_test,
         kernel_exception_test,
         frame_allocator_test,
         demand_paging_test,
@@ -51,6 +67,8 @@ fn main() {
         "src/user_tasks_process.S"
     } else if user_fault_test {
         "src/user_tasks_fault.S"
+    } else if elf_page_permissions_test {
+        "src/user_tasks_permissions.S"
     } else if timer_test {
         "src/user_tasks_timer.S"
     } else {
@@ -120,6 +138,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_IDLE_TASK_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_PROCESS_LIFECYCLE_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_USER_FAULT_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_EXCEPTION_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FRAME_ALLOCATOR_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
@@ -129,6 +149,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_process_lifecycle_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_user_fault_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_elf_page_permissions_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_exception_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_frame_allocator_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
@@ -145,6 +166,15 @@ fn main() {
     }
     if user_fault_test {
         println!("cargo:rustc-cfg=northstar_user_fault_test");
+    }
+    if elf_page_permissions_test {
+        println!("cargo:rustc-cfg=northstar_elf_page_permissions_test");
+        println!(
+            "cargo:rustc-env=NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO={}",
+            elf_page_permission_scenario
+                .as_deref()
+                .expect("validated scenario")
+        );
     }
     if kernel_exception_test {
         println!("cargo:rustc-cfg=northstar_kernel_exception_test");
