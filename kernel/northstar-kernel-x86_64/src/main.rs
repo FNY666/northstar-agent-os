@@ -16,6 +16,10 @@ use northstar_kernel_core::{
 use northstar_kernel_core::{Operation, Outcome};
 mod trap_frame;
 use trap_frame::{normalized_error_slot_valid, TrapFrame};
+#[allow(dead_code)]
+mod keyboard;
+#[cfg(northstar_serial_shell)]
+use keyboard::{EditAction, KeyQueue, LineEditor, ScanCodeDecoder};
 mod frame_allocator;
 use frame_allocator::{
     decode_e820_entry, zero_frame, E820Header, FrameAllocator, MapError, PhysicalRange,
@@ -74,6 +78,8 @@ const USER_DATA_SELECTOR: u64 = 0x23;
 const USER_CODE_SELECTOR: u64 = 0x2b;
 const TSS_SELECTOR: u16 = 0x30;
 const IDT_TIMER_VECTOR: u64 = 32;
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+const IDT_KEYBOARD_VECTOR: u64 = 33;
 const IDT_SYSCALL_VECTOR: u64 = 128;
 const IDT_INVALID_OPCODE_VECTOR: u64 = 6;
 const IDT_GENERAL_PROTECTION_VECTOR: u64 = 13;
@@ -280,15 +286,33 @@ static mut FAT16_READ_SCRATCH: [u8; MAX_READ_BYTES] = [0; MAX_READ_BYTES];
 static mut FAT16_WRITE_SCRATCH: [u8; MAX_WRITE_BYTES] = [0; MAX_WRITE_BYTES];
 #[cfg(northstar_fat16_boot)]
 static mut PROCESS_ELF_SCRATCH: [u8; MAX_PROCESS_ELF_BYTES] = [0; MAX_PROCESS_ELF_BYTES];
-#[cfg(northstar_fat16_boot)]
+#[cfg(all(
+    northstar_fat16_boot,
+    any(northstar_serial_console, not(northstar_serial_shell))
+))]
 static mut TTY_LINE_SCRATCH: [u8; MAX_TTY_LINE_BYTES] = [0; MAX_TTY_LINE_BYTES];
 #[cfg(northstar_fat16_boot)]
 static mut TTY_WRITE_SCRATCH: [u8; MAX_TTY_WRITE_BYTES] = [0; MAX_TTY_WRITE_BYTES];
 #[cfg(northstar_fat16_boot)]
 static mut FAT16_ROOT_LIST_SCRATCH: [[u8; 11]; MAX_FS_LIST_ENTRIES] =
     [[0; 11]; MAX_FS_LIST_ENTRIES];
-#[cfg(northstar_fat16_boot)]
+#[cfg(all(
+    northstar_fat16_boot,
+    any(northstar_serial_console, not(northstar_serial_shell))
+))]
 static mut SERIAL_SKIP_NEXT_LF: bool = false;
+#[cfg(northstar_serial_shell)]
+static mut KEYBOARD_DECODER: ScanCodeDecoder = ScanCodeDecoder::new();
+#[cfg(northstar_serial_shell)]
+static mut KEYBOARD_QUEUE: KeyQueue = KeyQueue::new();
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+static mut TTY_LINE_EDITOR: LineEditor = LineEditor::new();
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+static mut KEYBOARD_INPUT_REPORTED: bool = false;
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+static mut VGA_ROW: usize = 0;
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+static mut VGA_COLUMN: usize = 0;
 static mut NX_ENABLED: bool = false;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
@@ -421,7 +445,66 @@ fn fpu_features_available() -> bool {
     core::arch::x86_64::__cpuid(1).edx & required == required
 }
 
-fn initialize_pic_pit(timer_enabled: bool) {
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+fn ps2_wait_input_clear() -> bool {
+    for _ in 0..100_000 {
+        if port_in(0x64) & 0x02 == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+fn ps2_wait_output() -> Option<u8> {
+    for _ in 0..100_000 {
+        if port_in(0x64) & 0x01 != 0 {
+            return Some(port_in(0x60));
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+fn initialize_ps2_keyboard() -> bool {
+    // Discard stale controller output before changing the first-port config.
+    for _ in 0..32 {
+        if port_in(0x64) & 0x01 == 0 {
+            break;
+        }
+        let _ = port_in(0x60);
+    }
+    if !ps2_wait_input_clear() {
+        return false;
+    }
+    port_out(0x64, 0x20); // Read controller configuration byte.
+    let Some(mut config) = ps2_wait_output() else {
+        return false;
+    };
+    config |= 0x41; // IRQ1 plus translated set-1 scan codes.
+    config &= !0x10; // Enable the first PS/2 port.
+    if !ps2_wait_input_clear() {
+        return false;
+    }
+    port_out(0x64, 0x60);
+    if !ps2_wait_input_clear() {
+        return false;
+    }
+    port_out(0x60, config);
+    if !ps2_wait_input_clear() {
+        return false;
+    }
+    port_out(0x64, 0xae); // Enable the first PS/2 port.
+    if !ps2_wait_input_clear() {
+        return false;
+    }
+    port_out(0x60, 0xf4); // Enable keyboard scanning.
+    ps2_wait_output() == Some(0xfa)
+}
+
+fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool) {
     // Mask both legacy PICs before remapping IRQs away from CPU exceptions.
     port_out(0x21, 0xff);
     port_out(0xa1, 0xff);
@@ -440,14 +523,29 @@ fn initialize_pic_pit(timer_enabled: bool) {
     port_out(0x40, divisor as u8);
     port_out(0x40, (divisor >> 8) as u8);
 
-    // Enable IRQ0 only for the dedicated timer-preemption build. The ordinary
-    // IPC smoke test masks it so the receiver deterministically blocks first.
-    port_out(0x21, if timer_enabled { 0xfe } else { 0xff });
+    // Keep test IRQ policy intact while enabling only explicitly requested devices.
+    let mut master_mask = 0xffu8;
+    if timer_enabled {
+        master_mask &= !0x01;
+    }
+    #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+    let keyboard_ready = keyboard_enabled && initialize_ps2_keyboard();
+    #[cfg(not(all(northstar_serial_shell, not(northstar_serial_console))))]
+    let keyboard_ready = false;
+    if keyboard_ready {
+        master_mask &= !0x02;
+    }
+    port_out(0x21, master_mask);
     port_out(0xa1, 0xff);
     if timer_enabled {
         serial_write(b"NORTHSTAR_TIMER_READY hz=100 vector=32\r\n");
     } else {
         serial_write(b"NORTHSTAR_TIMER_MASKED reason=deterministic_ipc_block\r\n");
+    }
+    if keyboard_ready {
+        serial_write(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128\r\n");
+    } else if keyboard_enabled {
+        serial_write(b"NORTHSTAR_KEYBOARD_UNAVAILABLE reason=controller_timeout\r\n");
     }
 }
 
@@ -492,7 +590,106 @@ fn serial_write(text: &[u8]) {
     }
 }
 
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+fn vga_update_cursor() {
+    let row = unsafe { addr_of!(VGA_ROW).read() };
+    let column = unsafe { addr_of!(VGA_COLUMN).read() };
+    let position = (row * 80 + column) as u16;
+    port_out(0x3d4, 0x0f);
+    port_out(0x3d5, position as u8);
+    port_out(0x3d4, 0x0e);
+    port_out(0x3d5, (position >> 8) as u8);
+}
+
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+fn vga_clear_row(row: usize) {
+    let video = 0xb8000 as *mut u16;
+    for column in 0..80 {
+        unsafe { core::ptr::write_volatile(video.add(row * 80 + column), 0x0720) };
+    }
+}
+
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+fn vga_scroll_if_needed(row: &mut usize, column: &mut usize) {
+    if *row < 25 {
+        return;
+    }
+    let video = 0xb8000 as *mut u16;
+    unsafe { core::ptr::copy(video.add(80), video, 24 * 80) };
+    vga_clear_row(24);
+    *row = 24;
+    *column = 0;
+}
+
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+fn vga_initialize() {
+    for row in 0..25 {
+        vga_clear_row(row);
+    }
+    unsafe {
+        addr_of_mut!(VGA_ROW).write(0);
+        addr_of_mut!(VGA_COLUMN).write(0);
+    }
+    vga_update_cursor();
+}
+
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+fn vga_write_byte(byte: u8) {
+    let mut row = unsafe { addr_of!(VGA_ROW).read() };
+    let mut column = unsafe { addr_of!(VGA_COLUMN).read() };
+    let video = 0xb8000 as *mut u16;
+    match byte {
+        b'\r' => column = 0,
+        b'\n' => {
+            row += 1;
+            column = 0;
+        }
+        0x08 => {
+            if column != 0 {
+                column -= 1;
+            } else if row != 0 {
+                row -= 1;
+                column = 79;
+            }
+        }
+        0x07 => {}
+        visible => {
+            unsafe {
+                core::ptr::write_volatile(video.add(row * 80 + column), 0x0700 | visible as u16)
+            };
+            column += 1;
+            if column == 80 {
+                row += 1;
+                column = 0;
+            }
+        }
+    }
+    vga_scroll_if_needed(&mut row, &mut column);
+    unsafe {
+        addr_of_mut!(VGA_ROW).write(row);
+        addr_of_mut!(VGA_COLUMN).write(column);
+    }
+    vga_update_cursor();
+}
+
 #[cfg(northstar_fat16_boot)]
+fn console_write_byte(byte: u8) {
+    #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+    vga_write_byte(byte);
+    serial_write_byte(byte);
+}
+
+#[cfg(northstar_fat16_boot)]
+fn console_write(text: &[u8]) {
+    for &byte in text {
+        console_write_byte(byte);
+    }
+}
+
+#[cfg(all(
+    northstar_fat16_boot,
+    any(northstar_serial_console, not(northstar_serial_shell))
+))]
 fn serial_read_byte() -> u8 {
     loop {
         if port_in(0x3fd) & 0x01 != 0 {
@@ -502,7 +699,10 @@ fn serial_read_byte() -> u8 {
     }
 }
 
-#[cfg(northstar_fat16_boot)]
+#[cfg(all(
+    northstar_fat16_boot,
+    any(northstar_serial_console, not(northstar_serial_shell))
+))]
 fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
     let Ok(capacity) = usize::try_from(capacity) else {
         return ABI_READ_TOO_LARGE;
@@ -562,6 +762,60 @@ fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
     }
 }
 
+#[cfg(all(
+    northstar_fat16_boot,
+    northstar_serial_shell,
+    not(northstar_serial_console)
+))]
+fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
+    let Ok(capacity) = usize::try_from(capacity) else {
+        return ABI_READ_TOO_LARGE;
+    };
+    if capacity == 0 || capacity > MAX_TTY_LINE_BYTES {
+        return ABI_READ_TOO_LARGE;
+    }
+    if !user_range_is_accessible(index, address, capacity, true) {
+        return ABI_BAD_ADDRESS;
+    }
+
+    // The syscall gate has IF clear: the IRQ producer cannot race this bounded
+    // consumer, and the call returns to CPL3 whenever no complete line exists.
+    let queue = unsafe { &mut *addr_of_mut!(KEYBOARD_QUEUE) };
+    let editor = unsafe { &mut *addr_of_mut!(TTY_LINE_EDITOR) };
+    if !queue.is_empty() && !unsafe { addr_of!(KEYBOARD_INPUT_REPORTED).read() } {
+        serial_write(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE irq1=1 queue=bounded\r\n");
+        unsafe { addr_of_mut!(KEYBOARD_INPUT_REPORTED).write(true) };
+    }
+    if queue.take_overflowed() {
+        editor.mark_overflow();
+        serial_write(b"NORTHSTAR_KEYBOARD_QUEUE_OVERFLOW recovery=discard_until_enter\r\n");
+        serial_write_byte(0x07);
+    }
+    while let Some(byte) = queue.pop() {
+        match editor.feed(byte, capacity) {
+            EditAction::Ignore => {}
+            EditAction::Echo(visible) => console_write_byte(visible),
+            EditAction::Erase => console_write(b"\x08 \x08"),
+            EditAction::Bell => serial_write_byte(0x07),
+            EditAction::Complete(length) => {
+                console_write(b"\r\n");
+                if !copy_to_user(index, address, editor.bytes()) {
+                    editor.clear();
+                    return ABI_BAD_ADDRESS;
+                }
+                editor.clear();
+                return length as i64;
+            }
+            EditAction::TooLong => {
+                console_write(b"\r\n");
+                editor.clear();
+                return ABI_READ_TOO_LARGE;
+            }
+        }
+    }
+    ABI_TRY_AGAIN
+}
+
 #[cfg(northstar_fat16_boot)]
 fn handle_tty_write(index: usize, address: u64, length: u64) -> i64 {
     let Ok(length) = usize::try_from(length) else {
@@ -577,7 +831,7 @@ fn handle_tty_write(index: usize, address: u64, length: u64) -> i64 {
     if !copy_from_user(index, address, &mut scratch[..length]) {
         return ABI_BAD_ADDRESS;
     }
-    serial_write(&scratch[..length]);
+    console_write(&scratch[..length]);
     length as i64
 }
 
@@ -3410,6 +3664,21 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
     core::ptr::null_mut()
 }
 
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+fn handle_keyboard_interrupt() {
+    let status = port_in(0x64);
+    if status & 0x01 != 0 && status & 0xc0 == 0 && status & 0x20 == 0 {
+        let scan_code = port_in(0x60);
+        let decoder = unsafe { &mut *addr_of_mut!(KEYBOARD_DECODER) };
+        if let Some(byte) = decoder.feed(scan_code) {
+            // IF is clear in the IRQ gate, so this single-CPU producer cannot
+            // interleave with the syscall-side queue consumer.
+            unsafe { (&mut *addr_of_mut!(KEYBOARD_QUEUE)).push(byte) };
+        }
+    }
+    port_out(0x20, 0x20); // IRQ1 is serviced by the master 8259 PIC.
+}
+
 fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     // Acknowledge IRQ0 before any context switch so the master PIC can deliver
     // later ticks while this user task is running.
@@ -4259,6 +4528,11 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         serial_write(b"\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+    if vector == IDT_KEYBOARD_VECTOR && cs & 3 == 0 {
+        handle_keyboard_interrupt();
+        return frame_ptr;
+    }
     if cs & 3 == 0 && vector == IDT_TIMER_VECTOR && unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() }
     {
         return handle_timer_interrupt(frame_ptr);
@@ -4292,6 +4566,11 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     match vector {
         IDT_SYSCALL_VECTOR => handle_syscall(frame),
         IDT_TIMER_VECTOR => handle_timer_interrupt(frame_ptr),
+        #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+        IDT_KEYBOARD_VECTOR => {
+            handle_keyboard_interrupt();
+            frame_ptr
+        }
         IDT_PAGE_FAULT_VECTOR | IDT_GENERAL_PROTECTION_VECTOR | IDT_INVALID_OPCODE_VECTOR => {
             handle_user_fault(frame)
         }
@@ -5137,6 +5416,8 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
 #[allow(unreachable_code)]
 extern "C" fn kernel_main() -> ! {
     serial_init();
+    #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+    vga_initialize();
     let cs: u16;
     unsafe { asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags)) };
     if cs & 3 != 0 {
@@ -5276,7 +5557,10 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     install_tss_and_idt();
-    initialize_pic_pit(cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test));
+    initialize_pic_pit(
+        cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test),
+        cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
+    );
     #[cfg(northstar_ata_pio_test)]
     run_ata_pio_boot_test(initialize_ata_primary_master());
     #[cfg(all(not(northstar_ata_pio_test), not(northstar_fat16_boot)))]

@@ -11,7 +11,8 @@ esac
 ROOT_SHELL_BUILD=0
 if [ "$COMPAT_BUILD" != 1 ]; then
   if [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
-    || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ]; then
+    || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_SERIAL_CONSOLE:-0}" = 1 ]; then
     ROOT_SHELL_BUILD=1
   elif [ "${NORTHSTAR_FAT16_TEST+x}" = x ] \
     || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
@@ -32,6 +33,19 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     ROOT_SHELL_BUILD=1
   fi
 fi
+FAT16_BOOT_BUILD=0
+if [ "$COMPAT_BUILD" != 1 ] \
+  && { [ "$ROOT_SHELL_BUILD" = 1 ] \
+    || [ "${NORTHSTAR_FAT16_BOOT:-0}" = 1 ] \
+    || [ "${NORTHSTAR_FAT16_TEST+x}" = x ] \
+    || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ]; }; then
+  FAT16_BOOT_BUILD=1
+fi
+BIOS_STAGE_USER_ELF=1
+if [ "$FAT16_BOOT_BUILD" = 1 ]; then
+  BIOS_STAGE_USER_ELF=0
+fi
 
 for tool in cargo rustc rustup as ld objcopy python3 cp; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -50,6 +64,7 @@ if [ "$ROOT_SHELL_BUILD" = 1 ] \
   || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
   || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ] \
+  || [ "${NORTHSTAR_SERIAL_CONSOLE:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_TEST+x}" = x ]; then
   echo "FAT16 boot build: enabling size optimization for the 120-sector BIOS payload cap"
   CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_TARGET_DIR="$BUILD_DIR/cargo-target" cargo build \
@@ -142,14 +157,15 @@ as --32 "$ROOT/src/boot_sector.S" -o "$BOOT_OBJ"
 ld -m elf_i386 -Ttext 0x7c00 -e boot_sector_entry --build-id=none \
   --oformat binary -o "$BOOT_BIN" "$BOOT_OBJ"
 
-python3 - "$BOOT_BIN" "$KERNEL_PAYLOAD" "$USER_ELF" "$IMAGE" <<'PY'
+python3 - "$BOOT_BIN" "$KERNEL_PAYLOAD" "$USER_ELF" "$IMAGE" "$BIOS_STAGE_USER_ELF" <<'PY'
 from pathlib import Path
 import sys
-
-boot_path, kernel_path, user_path, image_path = map(Path, sys.argv[1:])
+boot_path, kernel_path, user_path, image_path = map(Path, sys.argv[1:5])
+stage_user_elf = sys.argv[5] == "1"
 boot = bytearray(boot_path.read_bytes())
 kernel = kernel_path.read_bytes()
 user_elf = user_path.read_bytes()
+staged_elf = user_elf if stage_user_elf else b""
 
 SECTOR = 512
 FLOPPY_SECTORS = 2880
@@ -160,11 +176,10 @@ if not kernel:
     raise SystemExit("kernel payload must not be empty")
 if not user_elf:
     raise SystemExit("user ELF must not be empty")
-if len(user_elf) > BIOS_MAX_SECTORS * SECTOR:
+if stage_user_elf and len(user_elf) > BIOS_MAX_SECTORS * SECTOR:
     raise SystemExit("user ELF exceeds the BIOS staging limit")
-
 kernel_sectors = (len(kernel) + SECTOR - 1) // SECTOR
-user_sectors = (len(user_elf) + SECTOR - 1) // SECTOR
+user_sectors = (len(staged_elf) + SECTOR - 1) // SECTOR
 total_sectors = kernel_sectors + user_sectors
 if not 1 <= total_sectors <= BIOS_MAX_SECTORS:
     raise SystemExit(
@@ -184,17 +199,20 @@ def patch_unique(marker: bytes, value: bytes, name: str) -> None:
 
 patch_unique(b"\x07\xb0", total_sectors.to_bytes(2, "little"), "total-sector count")
 patch_unique(b"\x53\x4b", kernel_sectors.to_bytes(2, "little"), "kernel-sector count")
-patch_unique(b"\xef\xbe\xad\xde", len(user_elf).to_bytes(4, "little"), "user-ELF size")
+patch_unique(b"\xef\xbe\xad\xde", len(staged_elf).to_bytes(4, "little"), "user-ELF size")
 
 image = bytearray(FLOPPY_SECTORS * SECTOR)
 image[:SECTOR] = boot
 kernel_offset = SECTOR
 image[kernel_offset:kernel_offset + len(kernel)] = kernel
 user_offset = SECTOR + kernel_sectors * SECTOR
-image[user_offset:user_offset + len(user_elf)] = user_elf
+image[user_offset:user_offset + len(staged_elf)] = staged_elf
 image_path.write_bytes(image)
 print(f"BIOS payload sectors: {total_sectors} (kernel={kernel_sectors}, user_elf={user_sectors})")
-print(f"User ELF: {user_path} ({len(user_elf)} bytes, disk LBA {1 + kernel_sectors})")
+if stage_user_elf:
+    print(f"User ELF: {user_path} ({len(user_elf)} bytes, disk LBA {1 + kernel_sectors})")
+else:
+    print(f"User ELF: {user_path} ({len(user_elf)} bytes, staged_from=fat16_root_only)")
 print(f"Image: {image_path}")
 print(f"Kernel payload bytes: {len(kernel)} / {BIOS_MAX_SECTORS * SECTOR}")
 PY

@@ -6,7 +6,9 @@
 
 需要 Rust stable、`x86_64-unknown-none`、GNU binutils、Python 3 和 QEMU x86 系统模拟器：
 
-默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；`run-qemu.sh` 默认把两张镜像都接入 QEMU，并将串口连到终端。进入 shell 后可用 `help`、`list` 和 `run CHILD.ELF`；缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed。FAT16 文件 syscall 仅允许在固定根目录独占新建并顺序追加；不支持覆盖已有文件、分区扫描、子目录或 LFN。
+默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；默认 shell 使用 VGA 80×25 文本控制台和 PS/2 键盘，串口同步镜像输出用于诊断。`run-qemu.sh` 默认把两张镜像都接入 QEMU。进入 shell 后可用 `help`、`list` 和 `run CHILD.ELF`；缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed。FAT16 文件 syscall 仅允许在固定根目录独占新建并顺序追加；不支持覆盖已有文件、分区扫描、子目录或 LFN。
+
+`NORTHSTAR_SERIAL_SHELL=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 可启用串口交互后端作兼容/诊断用途。VGA/PS/2 默认路径使用 set-1 扫描码、有界 64-byte 键盘队列及 128-byte 行编辑器；队列饱和会丢弃新字节并让当前行丢弃到 Enter 后恢复。
 
 旧的软盘 ELF 与双不可信任务 smoke 路径保留为显式兼容模式：`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/build.sh` 构建它，`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 运行原 smoke 验收。兼容模式不包含 OS_ROOT shell 或 FAT16 启动逻辑。
 
@@ -39,9 +41,9 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-brk-qemu.sh
 ```
 
-默认 `build.sh` 会编译 `src/user_task_root_shell.S`，把 `INIT.ELF` 和磁盘子程序 `CHILD.ELF` 放进生成的 FAT16 根盘；也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换 `INIT.ELF`，并由内核 loader 校验。兼容模式才会选用旧的 `src/user_task_a.S`。内核与 BIOS staging ELF 的合计 payload 仍限制为 120 个扇区。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
+默认 `build.sh` 会编译 `src/user_task_root_shell.S`，把 `INIT.ELF` 和磁盘子程序 `CHILD.ELF` 放进生成的 FAT16 根盘；也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换 `INIT.ELF`，并由内核 loader 校验。FAT16 启动直接从 IDE 根盘加载 `INIT.ELF`，因此不再把同一 ELF 冗余追加进 BIOS floppy payload；内核 BIOS payload 仍不得超过 120 个扇区。非 FAT16 的软盘 ELF/兼容路径继续使用 staging ELF。兼容模式选用旧的 `src/user_task_a.S`。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
 
-默认 `run-qemu.sh` 通过 BIOS 冷启动并打开交互式串口 OS_ROOT shell。`tests/run-root-shell-qemu.sh` 驱动这个默认启动器，验证 root 身份、FAT16 文件列表、输入边界、磁盘 ELF 子进程实际运行/等待/回收并回到提示符、缺盘 fail-closed，以及兼容模式旧 smoke。兼容模式 `run-qemu.sh` 仍检查原双 CPL3 任务的 ELF、IPC 阻塞/唤醒、权限拒绝、页故障和合法调度切换。负向 ELF QEMU 脚本显式使用兼容模式，分别启动坏 magic 与含 W+X `PT_LOAD` 的 ELF，并要求内核报告拒绝原因后退出。timer 测试仍单独验证 PIT IRQ0 抢占和跨 syscall/抢占的 x87/SSE 状态保留。
+默认 `run-qemu.sh` 通过 BIOS 冷启动并打开 OS_ROOT shell。`tests/run-root-shell-qemu.sh` 通过 QMP 发送真实 PS/2 按键，验证退格、help、FAT16 文件列表、超长行/路径拒绝、磁盘 ELF 子进程实际运行/等待/回收并回到提示符；还从 QEMU 物理地址 `0xB8000` 读取 VGA 文本缓冲，并回归串口交互和缺盘 fail-closed。兼容模式 `run-qemu.sh` 仍检查原双 CPL3 任务的 ELF、IPC 阻塞/唤醒、权限拒绝、页故障和合法调度切换。负向 ELF QEMU 脚本显式使用兼容模式，分别启动坏 magic 与含 W+X `PT_LOAD` 的 ELF，并要求内核报告拒绝原因后退出。timer 测试仍单独验证 PIT IRQ0 抢占和跨 syscall/抢占的 x87/SSE 状态保留。
 
 `tests/run-ata-pio-qemu.sh` 把 BIOS 启动 floppy 与独立 16 MiB primary-master IDE raw 镜像连接到同一 QEMU。内核通过 IDENTIFY 读取 LBA28 容量，实测 LBA 42 的 256-word PIO 写入、FLUSH CACHE 和读回；随后启动全新的 QEMU 进程，只读同一镜像验证冷启动后数据保留。其他阶段检查无盘探测、设备返回的 ATA ERR/错误寄存器，以及容量边界和 LBA28 上界在发出硬件 I/O 前被拒绝。`tests/run-ata-pio-tests.sh` 覆盖状态解析、错误分类、LBA28 范围与有界轮询超时。
 
@@ -73,7 +75,7 @@ FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 
 
 ## 硬件加载与隔离路径
 
-- BIOS boot sector 从软盘 sector 2 起将连续 kernel+ELF payload 读到物理 `0x10000` 起始区，并通过 32 位物理地址及 ELF 精确字节数传递 handoff。这个独立区避免大于 54 个扇区的 payload 覆盖 `0x7C00` boot sector；总 payload 上限 120 扇区（结束于 `0x1F000`）。`boot.S` 在 real mode 从独立 `0x1000` buffer 查询最多 32 条 E820 entries，handoff header 位于 `0x700`；两处均在 1 MiB 以下并显式保留。进入保护模式后，汇编先把 ELF 搬到物理地址 `0x80000`，再清理内核 BSS；kernel 当前链接在 `0x10000`，自身 BSS/静态页帧必须低于 `0x80000`。保护模式与长模式入口栈顶均设为 `0xA0000` 并向低地址增长。ELF staging 绝对上限 61,440 字节（结束于 `0x8F000`），与栈顶之间至少留 68 KiB；此固定布局没有 guard page。
+- BIOS boot sector 从软盘 sector 2 起将 kernel payload（以及需要时的 staging ELF）读到物理 `0x10000` 起始区，并通过 32 位物理地址及 ELF 精确字节数传递 handoff。FAT16 启动的 `INIT.ELF` 来自 IDE 根盘，不占 floppy staging 扇区；非 FAT16 模式仍可 staging ELF。这个独立区避免大于 54 个扇区的 payload 覆盖 `0x7C00` boot sector；总 payload 上限 120 扇区（结束于 `0x1F000`）。`boot.S` 在 real mode 从独立 `0x1000` buffer 查询最多 32 条 E820 entries，handoff header 位于 `0x700`；两处均在 1 MiB 以下并显式保留。进入保护模式后，汇编先把 ELF（若有）搬到物理地址 `0x80000`，再清理内核 BSS；kernel 当前链接在 `0x10000`，自身 BSS/静态页帧必须低于 `0x80000`。保护模式与长模式入口栈顶均设为 `0xA0000` 并向低地址增长。ELF staging 绝对上限 61,440 字节（结束于 `0x8F000`），与栈顶之间至少留 68 KiB；此固定布局没有 guard page。
 - `src/elf_loader.rs` 以固定容量、无动态分配的方式解析真实 ELF64 header 和 program headers，校验 little-endian、x86_64、`ET_EXEC`、文件/地址边界、加法溢出、ELF `p_align`、入口及段页权限。它把每个 `PT_LOAD` 的文件字节复制到新分配的虚拟页，并清零 `p_memsz - p_filesz` 的 BSS；因此文件偏移按 ELF `p_align` 校验，不要求与虚拟地址的 4 KiB 页内偏移相同。紧凑用户 ELF 使用 512-byte `p_align`，但各段仍映射到独立 4 KiB 页并保留段权限。当前最多 4 个非重叠 `PT_LOAD`、16 个 4 KiB 页；用户页表窗口为 `0x40000000` 起的 2 MiB，其中 ELF 可装载区域截止于按需匿名页堆起点 `0x401ee000`，再往上是 16 页堆、任务私有页与用户栈。
 - 普通 smoke 中，task A 运行由独立源文件生成、从 floppy 载入的 ELF，包含只读可执行 text 和独立可写 data 两个 PT_LOAD；task B 使用内核内置的小型回归镜像。进程生命周期测试再为 root 创建的 child 用现有 loader 验证预载 ELF 模块。每个运行中的用户任务分别有 PML4/PDPT/PD/PT、ring0 栈和 CR3；共享内核 identity map 的叶项保持 supervisor-only，用户映射只在自己的页表中可见。
 - ELF `PT_LOAD` 必须有 `PF_R`；`PF_W | PF_X`、未知权限位和未知非空 program header 一律拒绝。文本页按只读/可执行映射，写页按可写映射；若 CPU 支持 NX，非执行页被标为不可执行。用户 ELF 段不能覆盖固定栈或私有页。用户页不会获得 supervisor 权限。
@@ -105,5 +107,5 @@ FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 
 - `src/demand_page.rs`、`src/user_task_a_demand.S`、`src/user_task_demand_child.S` 与 `tests/demand_page_tests.rs`：有界 fault 分类、两个 CPL3 task 的匿名零页访问和 child 页框回收；由 `tests/run-demand-page-tests.sh` 与 `tests/run-demand-paging-qemu.sh` 验收。
 - `src/brk.rs`、`src/user_task_a_brk.S`、`src/user_task_brk_child.S` 与 `tests/brk_tests.rs`：动态 break 验证、每任务堆帧所有权及子任务隔离；由 `tests/run-brk-tests.sh` 与 `tests/run-brk-qemu.sh` 验收。
 - `src/user_tasks.S`：task B 的内置回归镜像。
-- `src/main.rs`：启动介质映射、页表权限映射、受限 syscall、异常隔离、调度与串口断言。
+- `src/main.rs`：启动介质映射、页表权限映射、受限 syscall、异常隔离、调度、VGA/PS2 与串口控制台。
 - `build.sh` / `run-qemu.sh`：软盘镜像构建及正向 QEMU 验收；`tests/run-elf-rejection-qemu.sh`：负向拒绝验证。

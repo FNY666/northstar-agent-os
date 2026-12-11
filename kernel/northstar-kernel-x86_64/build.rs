@@ -53,8 +53,17 @@ fn main() {
         env::var("NORTHSTAR_FAT16_USER_ABI_TEST").ok().as_deref() == Some("1");
     let fat16_process_test = env::var("NORTHSTAR_FAT16_PROCESS_TEST").ok().as_deref() == Some("1");
     let serial_shell_test = env::var("NORTHSTAR_SERIAL_SHELL_TEST").ok().as_deref() == Some("1");
-    let serial_shell_requested =
-        serial_shell_test || env::var("NORTHSTAR_SERIAL_SHELL").ok().as_deref() == Some("1");
+    let serial_console_value = env::var("NORTHSTAR_SERIAL_CONSOLE").ok();
+    if serial_console_value
+        .as_deref()
+        .is_some_and(|value| !matches!(value, "0" | "1"))
+    {
+        panic!("NORTHSTAR_SERIAL_CONSOLE must be 0 or 1");
+    }
+    let serial_console = serial_shell_test
+        || env::var("NORTHSTAR_SERIAL_SHELL").ok().as_deref() == Some("1")
+        || serial_console_value.as_deref() == Some("1");
+    let serial_shell_requested = serial_console || serial_shell_test;
     let runtime_test_build = timer_test
         || idle_test
         || process_lifecycle_test
@@ -223,6 +232,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_PROCESS_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_CONSOLE");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_BOOT");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_COMPAT_BUILD");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
@@ -240,6 +250,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_user_abi_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_process_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_shell)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_serial_console)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_boot)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
@@ -296,6 +307,9 @@ fn main() {
     }
     if serial_shell {
         println!("cargo:rustc-cfg=northstar_serial_shell");
+    }
+    if serial_shell && serial_console {
+        println!("cargo:rustc-cfg=northstar_serial_console");
     }
     println!(
         "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",

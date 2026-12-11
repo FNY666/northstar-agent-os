@@ -19,6 +19,9 @@ _start:
     /* BIOS E820 is available only before protected/long mode is enabled. */
     sti
     call e820_collect
+    /* Establish the VGA 80x25 color text buffer used by the OS_ROOT console. */
+    movw $0x0003, %ax
+    int $0x10
     cli
 
     addr32 lgdt gdt_descriptor
@@ -299,6 +302,7 @@ ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
 ISR_NOERR 32
+ISR_NOERR 33
 
 .globl isr_syscall
 .type isr_syscall,@function
@@ -419,7 +423,8 @@ isr_stub_table:
     .quad isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23
     .quad isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31
     .quad isr_32
-    .rept 95
+    .quad isr_33
+    .rept 94
     .quad isr_unexpected
     .endr
     .quad isr_syscall

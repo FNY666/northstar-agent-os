@@ -14,12 +14,15 @@ shell_prompt:
     leaq prompt_text(%rip), %rdi
     movq $prompt_text_len, %rsi
     call tty_write
+shell_read_line:
     leaq input_buffer(%rip), %rdi
     movq $128, %rsi
     movq $15, %rax
     int $0x80
     cmpq $-7, %rax
     je input_too_long
+    cmpq $-11, %rax
+    je shell_wait_for_key
     testq %rax, %rax
     js input_failed
     movq %rax, %r12
@@ -157,6 +160,9 @@ input_too_long:
     movq $line_too_long_text_len, %rsi
     call tty_write
     jmp shell_prompt
+shell_wait_for_key:
+    pause
+    jmp shell_read_line
 input_failed:
     leaq input_error_text(%rip), %rdi
     movq $input_error_text_len, %rsi
