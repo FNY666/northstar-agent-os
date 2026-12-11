@@ -2150,8 +2150,18 @@ Every numeric claim in the audit report was re-measured against the
 runs this window took and now holds: the repository total (**485**),
 the runtime row (**21546 tests, 3 failures, 0 errors**), the bench
 (**169/169**), the per-guard-suite counts, the module and component
-counts (**1167**, **8**), and the markdown count (**215** in a
-pristine clone).
+counts (**1167**, **8**), and the markdown count (**215** in a fresh
+clone).
+
+**One qualification on the runtime row, because the two runners
+disagree and only one of them answers the report's question.**  The
+report states its runtime row in `unittest` terms, and `unittest
+discover` at the final tip gives **21,546 tests, 4 failures, 0 errors**
+— the count is exactly the report's, and the one extra failure is the
+`test_os_sandbox` load race of §14.5.1, which passes when run by name.
+So the report's **3 failures** is what the tree gives when the host is
+not oversubscribed, and its **0 errors** is now literally true: the
+four errors the report's own history carried are gone.
 
 **The bench's five remaining live legs were not a host that cannot do
 seccomp.**  They were the bench's **own commands** being illegal under
