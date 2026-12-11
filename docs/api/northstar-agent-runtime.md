@@ -66730,7 +66730,7 @@ Rewrite path arguments for the guest view.
 
 Build the environment inherited by the kernel-launched child.
 
-#### `run_under_kernel(argv: Sequence[str], *, workspace: str | Path, seccomp: bool=False, timeout_seconds: float=DEFAULT_KERNEL_TIMEOUT)`
+#### `run_under_kernel(argv: Sequence[str], *, workspace: str | Path, seccomp: bool=False, timeout_seconds: float=DEFAULT_KERNEL_TIMEOUT, memory_mb: int | None=None, pids_max: int | None=None, cpu_quota_us: int | None=None, cpu_period_us: int=100000, cgroup_root: str | Path | None=None)`
 
 Run a normalized ``run`` argv under the kernel and return its exit code.
 

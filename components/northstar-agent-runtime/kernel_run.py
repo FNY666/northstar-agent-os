@@ -39,6 +39,7 @@ GUEST_WORKSPACE = "/workspace"
 GUEST_RUNTIME = "/opt/northstar-runtime"
 GUEST_PYTHON = "/opt/northstar-python"
 DEFAULT_KERNEL_TIMEOUT = 24 * 3600.0
+CONFIGURATION_ERROR = 64
 
 #: Trees that the v0.5c rootfs exposes read-only.  A path below one of these
 #: needs no rewrite: it is already visible at the same absolute name.
@@ -365,7 +366,7 @@ def child_environment(
 
 def _load_kernel():
     try:
-        from northstar_kernel.kernel_contract import IsolationPolicy, ProcessSpec
+        from northstar_kernel.kernel_contract import IsolationPolicy, ProcessSpec, ResourceLimits
         from northstar_kernel.service import KernelService
     except ImportError:
         component = Path(__file__).resolve().parents[1] / "northstar-kernel"
@@ -375,9 +376,9 @@ def _load_kernel():
                 "keep it next to the runtime component"
             ) from None
         sys.path.insert(0, str(component))
-        from northstar_kernel.kernel_contract import IsolationPolicy, ProcessSpec
+        from northstar_kernel.kernel_contract import IsolationPolicy, ProcessSpec, ResourceLimits
         from northstar_kernel.service import KernelService
-    return IsolationPolicy, ProcessSpec, KernelService
+    return IsolationPolicy, ProcessSpec, ResourceLimits, KernelService
 
 
 def _kernel_root(workspace: Path) -> Path:
@@ -438,12 +439,32 @@ def _exit_code(state: str, exit_code: int | None) -> int:
     return exit_code if exit_code not in (None, 0) else 1
 
 
+def _is_configuration_failure(detail: str) -> bool:
+    """Whether a failed record is a missing host capability, not a child bug."""
+    lowered = detail.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "cgroup unavailable",
+            "landlock unavailable",
+            "seccomp unavailable",
+            "namespace:",
+            "rootfs ",
+        )
+    )
+
+
 def run_under_kernel(
     argv: Sequence[str],
     *,
     workspace: str | Path,
     seccomp: bool = False,
     timeout_seconds: float = DEFAULT_KERNEL_TIMEOUT,
+    memory_mb: int | None = None,
+    pids_max: int | None = None,
+    cpu_quota_us: int | None = None,
+    cpu_period_us: int = 100_000,
+    cgroup_root: str | Path | None = None,
 ) -> int:
     """Run a normalized ``run`` argv under the kernel and return its exit code.
 
@@ -494,19 +515,45 @@ def run_under_kernel(
         runtime_dir=runtime_dir,
         runtime_guest=runtime_guest,
     )
-    IsolationPolicy, ProcessSpec, KernelService = _load_kernel()
+    IsolationPolicy, ProcessSpec, ResourceLimits, KernelService = _load_kernel()
+    resources = None
+    requested_limits = memory_mb is not None or pids_max is not None or cpu_quota_us is not None
+    if cgroup_root is not None and not requested_limits:
+        raise KernelRunError("--kernel-cgroup-root requires at least one resource limit")
+    if requested_limits:
+        try:
+            resources = ResourceLimits(
+                memory_bytes=None if memory_mb is None else memory_mb * 1024 * 1024,
+                pids_max=pids_max,
+                cpu_quota_us=cpu_quota_us,
+                cpu_period_us=cpu_period_us,
+            )
+        except Exception as error:
+            raise KernelRunError(f"invalid kernel resource limits: {error}") from error
+    cgroup_path = None
+    if cgroup_root is not None:
+        cgroup_path = Path(cgroup_root).expanduser()
+        if not cgroup_path.is_absolute():
+            raise KernelRunError("--kernel-cgroup-root must be an absolute path")
+        try:
+            cgroup_path = cgroup_path.resolve()
+        except OSError as error:
+            raise KernelRunError(f"cannot resolve --kernel-cgroup-root: {error}") from error
+        if not cgroup_path.is_dir():
+            raise KernelRunError(f"--kernel-cgroup-root is not a directory: {cgroup_path}")
     kernel_root = _kernel_root(host_workspace)
     service = None
     stop = threading.Event()
     pump: threading.Thread | None = None
     try:
         try:
-            service = KernelService(kernel_root)
+            service = KernelService(kernel_root, cgroup_root=cgroup_path)
             record = service.submit(
                 ProcessSpec(
                     argv=(python_guest, "-m", "cli", *rewritten),
                     cwd=str(host_workspace),
                     timeout_seconds=timeout_seconds,
+                    resources=resources,
                     isolation=IsolationPolicy(
                         read_only_paths=read_only,
                         namespaces=True,
@@ -552,6 +599,8 @@ def run_under_kernel(
                 f"northstar: kernel run {done.public_pid} ended {done.state}: {detail}",
                 file=sys.stderr,
             )
+            if done.state == "failed" and _is_configuration_failure(detail):
+                return CONFIGURATION_ERROR
         return _exit_code(done.state, done.exit_code)
     finally:
         stop.set()

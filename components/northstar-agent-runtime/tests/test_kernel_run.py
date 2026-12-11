@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import support  # noqa: F401
@@ -216,8 +217,206 @@ class MainTests(unittest.TestCase):
         self.assertEqual(kwargs["workspace"], str(self.workspace))
         self.assertFalse(kwargs["seccomp"])
 
+    def test_kernel_resource_flags_require_kernel(self):
+        flags = (
+            ("--kernel-memory-mb", "64"),
+            ("--kernel-pids-max", "8"),
+            ("--kernel-cpu-quota-us", "50000"),
+            ("--kernel-cpu-period-us", "100000"),
+            ("--kernel-cgroup-root", str(self.workspace)),
+        )
+        for flag, value in flags:
+            with self.subTest(flag=flag), mock.patch("cli._run") as run:
+                code = main(["run", flag, value, "--workspace", str(self.workspace), "--prompt", "x"])
+            self.assertEqual(code, USAGE_ERROR)
+            run.assert_not_called()
+
+    def test_kernel_cpu_period_requires_quota(self):
+        with mock.patch("kernel_run.run_under_kernel") as wrapped:
+            code = main(
+                [
+                    "run", "--kernel", "--kernel-cpu-period-us", "200000",
+                    "--workspace", str(self.workspace), "--prompt", "x",
+                ]
+            )
+        self.assertEqual(code, USAGE_ERROR)
+        wrapped.assert_not_called()
+
+    def test_kernel_resource_flags_are_forwarded(self):
+        with mock.patch("kernel_run.run_under_kernel", return_value=0) as wrapped, \
+             mock.patch("cli._run") as run:
+            code = main(
+                [
+                    "run", "--kernel",
+                    "--kernel-memory-mb", "64",
+                    "--kernel-pids-max", "8",
+                    "--kernel-cpu-quota-us", "50000",
+                    "--kernel-cpu-period-us", "200000",
+                    "--kernel-cgroup-root", str(self.workspace),
+                    "--workspace", str(self.workspace), "--prompt", "x",
+                ]
+            )
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+        kwargs = wrapped.call_args.kwargs
+        self.assertEqual(kwargs["memory_mb"], 64)
+        self.assertEqual(kwargs["pids_max"], 8)
+        self.assertEqual(kwargs["cpu_quota_us"], 50000)
+        self.assertEqual(kwargs["cpu_period_us"], 200000)
+        self.assertEqual(kwargs["cgroup_root"], str(self.workspace))
+
+
+class ResourceWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.temp.name) / "ws"
+        self.workspace.mkdir()
+        self.cgroup = Path(self.temp.name) / "cgroup"
+        self.cgroup.mkdir()
+        self.log = Path(self.temp.name) / "child.log"
+        self.log.write_text("", encoding="utf-8")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _fake_kernel(self, state="exited", error=""):
+        captured = {}
+        log_path = str(self.log)
+
+        class FakeService:
+            def __init__(self, root, cgroup_root=None):
+                captured["cgroup_root"] = cgroup_root
+
+            def submit(self, spec):
+                captured["spec"] = spec
+                return SimpleNamespace(pid=1, log_path=log_path)
+
+            def run(self, poll_interval=0.05):
+                return None
+
+            def show(self, pid):
+                return SimpleNamespace(
+                    state=state,
+                    exit_code=0 if state == "exited" else None,
+                    error=error,
+                    public_pid="p-000001",
+                )
+
+            def close(self):
+                return None
+
+        class FakeSpec:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class FakePolicy:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class FakeLimits:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        return captured, (FakePolicy, FakeSpec, FakeLimits, FakeService)
+
+    def test_resource_limits_and_cgroup_root_are_passed_to_the_kernel(self):
+        captured, kernel = self._fake_kernel()
+        with mock.patch("kernel_run._load_kernel", return_value=kernel):
+            code = run_under_kernel(
+                ["run", "--workspace", str(self.workspace), "--prompt", "x"],
+                workspace=self.workspace,
+                memory_mb=64,
+                pids_max=8,
+                cpu_quota_us=50_000,
+                cpu_period_us=200_000,
+                cgroup_root=self.cgroup,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["cgroup_root"], self.cgroup.resolve())
+        resources = captured["spec"].kwargs["resources"]
+        self.assertEqual(
+            resources.kwargs,
+            {
+                "memory_bytes": 64 * 1024 * 1024,
+                "pids_max": 8,
+                "cpu_quota_us": 50_000,
+                "cpu_period_us": 200_000,
+            },
+        )
+
+    def test_missing_cgroup_is_a_configuration_error(self):
+        captured, kernel = self._fake_kernel(
+            state="failed",
+            error="cgroup unavailable: missing cgroup.controllers",
+        )
+        with mock.patch("kernel_run._load_kernel", return_value=kernel):
+            code = run_under_kernel(
+                ["run", "--workspace", str(self.workspace), "--prompt", "x"],
+                workspace=self.workspace,
+                memory_mb=64,
+                cgroup_root=self.cgroup,
+            )
+        self.assertEqual(code, 64)
+
 
 class RealKernelIntegrationTests(unittest.TestCase):
+    def test_resource_limits_are_applied_to_a_real_kernel_run(self):
+        if not namespace_probe():
+            self.skipTest("user/mount/PID namespaces are unavailable on this host")
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "project"
+            workspace.mkdir()
+            script = workspace / "script.json"
+            script.write_text(
+                json.dumps({"turns": [text_turn("budget-e2e-ok")]}),
+                encoding="utf-8",
+            )
+            cgroup = Path(directory) / "cgroup"
+            cgroup.mkdir()
+            (cgroup / "cgroup.controllers").write_text("memory pids cpu\n", encoding="utf-8")
+            parent = cgroup / "northstar-kernel"
+            parent.mkdir()
+            (parent / "cgroup.subtree_control").write_text("", encoding="utf-8")
+            # A real cgroupfs creates this file with the child cgroup; the
+            # temporary directory needs it before the fresh kernel allocates
+            # its first process (always p-000001).
+            scope = parent / "p-000001"
+            scope.mkdir()
+            (scope / "cgroup.procs").write_text("", encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH=str(RUNTIME_DIR))
+            proc = subprocess.run(
+                [
+                    sys.executable, "-m", "cli", "run", "--kernel",
+                    "--kernel-memory-mb", "256",
+                    "--kernel-pids-max", "32",
+                    "--kernel-cpu-quota-us", "50000",
+                    "--kernel-cpu-period-us", "200000",
+                    "--kernel-cgroup-root", str(cgroup),
+                    "--workspace", str(workspace),
+                    "--provider", "scripted",
+                    "--script", str(script),
+                    "--prompt", "hello",
+                    "--max-turns", "1",
+                ],
+                cwd=RUNTIME_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            combined = proc.stdout + proc.stderr
+            if proc.returncode in (USAGE_ERROR, 126) and any(
+                marker in combined
+                for marker in ("namespace", "Landlock", "Operation not permitted", "user namespace")
+            ):
+                self.skipTest(f"kernel isolation unavailable on this host: {combined[-500:]}")
+            self.assertEqual(proc.returncode, 0, combined)
+            self.assertIn("budget-e2e-ok", proc.stdout)
+            self.assertEqual((scope / "memory.max").read_text(encoding="utf-8"), str(256 * 1024 * 1024))
+            self.assertEqual((scope / "pids.max").read_text(encoding="utf-8"), "32")
+            self.assertEqual((scope / "cpu.max").read_text(encoding="utf-8").strip(), "50000 200000")
+
     def test_external_workspace_runs_under_the_kernel_rootfs(self):
         if not namespace_probe():
             self.skipTest("user/mount/PID namespaces are unavailable on this host")

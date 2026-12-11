@@ -368,6 +368,35 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also apply the kernel's fixed seccomp denylist to the runtime child (requires --kernel)",
     )
+    run.add_argument(
+        "--kernel-memory-mb",
+        type=int,
+        default=None,
+        help="cgroup v2 memory.max for the whole kernel run in MiB (requires --kernel)",
+    )
+    run.add_argument(
+        "--kernel-pids-max",
+        type=int,
+        default=None,
+        help="cgroup v2 pids.max for the whole kernel run (requires --kernel)",
+    )
+    run.add_argument(
+        "--kernel-cpu-quota-us",
+        type=int,
+        default=None,
+        help="cgroup v2 cpu.max quota in microseconds (requires --kernel)",
+    )
+    run.add_argument(
+        "--kernel-cpu-period-us",
+        type=int,
+        default=None,
+        help="cgroup v2 cpu.max period in microseconds (requires --kernel-cpu-quota-us)",
+    )
+    run.add_argument(
+        "--kernel-cgroup-root",
+        default=None,
+        help="host cgroup v2 mount used by requested limits (default: /sys/fs/cgroup; requires --kernel)",
+    )
 
     code_resume = sub.add_parser(
         "code-resume",
@@ -1776,9 +1805,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(raw)
         run_argv = list(raw) if raw is not None else list(sys.argv[1:])
 
-    if args.command == "run" and getattr(args, "kernel_seccomp", False) and not getattr(args, "kernel", False):
-        print("configuration error: --kernel-seccomp requires --kernel", file=sys.stderr)
-        return USAGE_ERROR
+    if args.command == "run" and not getattr(args, "kernel", False):
+        kernel_only = [
+            "--kernel-seccomp" if getattr(args, "kernel_seccomp", False) else "",
+            "--kernel-memory-mb" if getattr(args, "kernel_memory_mb", None) is not None else "",
+            "--kernel-pids-max" if getattr(args, "kernel_pids_max", None) is not None else "",
+            "--kernel-cpu-quota-us" if getattr(args, "kernel_cpu_quota_us", None) is not None else "",
+            "--kernel-cpu-period-us" if getattr(args, "kernel_cpu_period_us", None) is not None else "",
+            "--kernel-cgroup-root" if getattr(args, "kernel_cgroup_root", None) is not None else "",
+        ]
+        requested = [name for name in kernel_only if name]
+        if requested:
+            print(f"configuration error: {requested[0]} requires --kernel", file=sys.stderr)
+            return USAGE_ERROR
+    if args.command == "run" and getattr(args, "kernel", False):
+        if getattr(args, "kernel_cpu_period_us", None) is not None and getattr(args, "kernel_cpu_quota_us", None) is None:
+            print("configuration error: --kernel-cpu-period-us requires --kernel-cpu-quota-us", file=sys.stderr)
+            return USAGE_ERROR
     if args.command == "run" and getattr(args, "kernel", False):
         from kernel_run import KernelRunError, is_kernel_child, run_under_kernel
 
@@ -1788,6 +1831,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     run_argv,
                     workspace=args.workspace,
                     seccomp=bool(getattr(args, "kernel_seccomp", False)),
+                    memory_mb=getattr(args, "kernel_memory_mb", None),
+                    pids_max=getattr(args, "kernel_pids_max", None),
+                    cpu_quota_us=getattr(args, "kernel_cpu_quota_us", None),
+                    cpu_period_us=getattr(args, "kernel_cpu_period_us", None) or 100_000,
+                    cgroup_root=getattr(args, "kernel_cgroup_root", None),
                 )
             except KernelRunError as error:
                 print(f"configuration error: {error}", file=sys.stderr)

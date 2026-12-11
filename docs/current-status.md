@@ -10,7 +10,7 @@
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
 - 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime`、`northstar-kernel` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
-- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表、可选 user + mount + PID namespace 和可选 rootfs/pivot_root（所有隔离默认关闭，显式请求失败即拒绝）；v0.5c 已实现 L/I/T 三层、私有 `/proc`、最小 `/dev`、只读额外 bind 与受控 rootfs 视图，v0.6 已通过 `northstar run --kernel` 接入 runtime。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表、可选 user + mount + PID namespace 和可选 rootfs/pivot_root（所有隔离默认关闭，显式请求失败即拒绝）；v0.5c 已实现 L/I/T 三层、私有 `/proc`、最小 `/dev`、只读额外 bind 与受控 rootfs 视图，v0.6 已通过 `northstar run --kernel` 接入 runtime，v0.7 已把内存/PID/CPU 预算传入整个内核 run。
 
 ## 当前验证结果
 
@@ -225,3 +225,14 @@ python3 tests/docbuild.py verify
 - 测试：内核 **74 项通过**（aarch64 跳过 1 项 x86_64 专属 x32 测试）；runtime 新增 `tests/test_kernel_run.py` 10 项，覆盖路径改写、workspace 外/stdin/MCP 拒绝、环境翻译、外部 Python 前缀映射、CLI 委托与真实外部 workspace 集成，runtime 全量为 **19,775 项通过**（跳过 25）。
 - 验证（2026-12-11 最终复跑）：完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 74（跳过 1）、runtime 19,775（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 **21,487 项**；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,911 个模块）；`sh examples/install_smoke.sh` 退出码 0（七个本地 wheel + 内核入口）。
 - 限制：rootfs 仍是宿主系统树的受控视图，不是独立镜像；不含 `/sys`、`/run`、`/home`、`/root`、`/var`，没有 overlay/快照/持久化根和大小配额；`/dev` 只有四个基本字符设备；没有 network/UTS/IPC/cgroup/time namespace，也没有由 runtime 包装层传入 cgroup 限额。`--kernel` 需要 Linux、Landlock、user/mount/PID namespace 与 rootless `pivot_root`，任一不可用即拒绝，不会静默回退到宿主执行。
+
+## 2026-12-11 进程内核 v0.7：runtime 资源预算
+
+- 用户指令“继续按你的最优解来开发”落地为 v0.7：把内核已有的 cgroup v2 资源限额接入 `northstar run --kernel`，让一次 agent run 的内存、PID 和 CPU 预算覆盖整个 L/I/T 进程树，而不是只约束宿主上的单个 Python 进程。
+- CLI：runtime `run` 新增 `--kernel-memory-mb`、`--kernel-pids-max`、`--kernel-cpu-quota-us`、`--kernel-cpu-period-us` 和 `--kernel-cgroup-root`；资源参数必须与 `--kernel` 同用，`--kernel-cpu-period-us` 必须与 `--kernel-cpu-quota-us` 同用，`--kernel-cgroup-root` 必须至少搭配一项资源限额。
+- 实现：`kernel_run.run_under_kernel()` 构造内核 `ResourceLimits` 并放入 `ProcessSpec.resources`，把可选的 cgroup v2 挂载点传给 `KernelService`；内核 supervisor 在 fork 前创建 cgroup scope 并预迁移 L，所有后代继承同一 scope。默认不请求限额，因此不需要 cgroup；请求限额时 cgroup 不可创建或不可写即 fail-closed，不会降级为无限制运行。
+- 错误语义：host 缺少 cgroup、Landlock、seccomp、namespace 或 rootfs 能力时，runtime 统一返回配置错误 **64**，而不是把能力缺失伪装成普通子进程失败。
+- 真实验证：在本地用 fake cgroup v2 目录运行真实 scripted agent，确认 `memory.max=268435456`、`pids.max=32`、`cpu.max=50000 200000`，run 退出码 0；cgroup 缺失时返回 64。该测试在本机实际执行，在 CI runner 不支持 rootless namespace 时明确 skip。
+- 测试：`tests/test_kernel_run.py` 从 10 项增至 **16 项**；runtime 全量 **19,781 项通过**（跳过 25），内核仍为 **74 项通过**（跳过 1）。
+- 验证（2026-12-11 最终复跑）：完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 74（跳过 1）、runtime 19,781（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 **21,493 项**；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,911 个模块）；`sh examples/install_smoke.sh` 退出码 0（七个本地 wheel + 内核入口）。
+- 限制：资源预算依赖 cgroup v2 的委托挂载与写权限；不创建 cgroup namespace，仍没有 network/UTS/IPC/time namespace；rootfs 仍是宿主系统树视图，没有持久化镜像或大小配额。

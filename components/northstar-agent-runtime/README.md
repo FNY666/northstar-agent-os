@@ -80,6 +80,8 @@ child process see `/workspace` as the host workspace and the kernel's private
 
 ```sh
 northstar run --kernel \
+  --kernel-memory-mb 512 --kernel-pids-max 64 \
+  --kernel-cpu-quota-us 50000 \
   --workspace /path/to/project \
   --provider scripted --script /path/to/project/script.json \
   --prompt "hello" --max-turns 1 \
@@ -109,6 +111,12 @@ The adapter in `kernel_run.py`:
 - sets `NORTHSTAR_KERNEL_CHILD=1` to prevent recursive kernel launches,
   forwards the kernel log, and maps `exited`/`failed`/`timed_out`/`killed`/
   `lost` to distinct exit codes (timeout 124, lost 70).
+- passes `--kernel-memory-mb`, `--kernel-pids-max`, `--kernel-cpu-quota-us`
+  and `--kernel-cpu-period-us` to the kernel's cgroup v2 `ResourceLimits`;
+  `--kernel-cgroup-root` selects the host cgroup mount (default
+  `/sys/fs/cgroup`). A requested limit is fail-closed: if the cgroup cannot
+  be created or written, the runtime is not started. Host capability failures
+  return configuration error 64 rather than pretending the run succeeded.
 
 The kernel is a separate component. From a checkout it is found next to the
 runtime automatically; an installed runtime needs the `northstar-kernel`
@@ -119,8 +127,9 @@ silently downgraded to an unisolated process.
 
 This is still not a container or VM. There is no network/UTS/IPC/cgroup
 namespace, no persistent rootfs image, no `/sys` or `/run`, and the rootfs has
-no size quota. Sidecar sockets must live inside the workspace to be reachable;
-the kernel timeout ceiling is 24 hours.
+no size quota. Requested cgroup v2 limits cover the whole process tree but do
+not create a cgroup namespace. Sidecar sockets must live inside the workspace
+to be reachable; the kernel timeout ceiling is 24 hours.
 
 ## Programming tasks
 
@@ -1798,10 +1807,11 @@ The test runner dependency is kept separate from runtime requirements. After
 installing it, the suite itself is offline and deterministic: the scripted
 provider is the only model, and `test_integration_sidecar.py` runs the real
 sidecar `serve()` over a Unix socket with a 100,000-Chinese-character prompt.
-`tests/test_kernel_run.py` adds ten cases: path/environment rewriting and
-refusals, CLI delegation, external Python-prefix mapping, and one real scripted
-run in a temporary workspace outside the checkout (which exercises the
-automatic `/opt/northstar-runtime` bind and the guest `/workspace` view).
+`tests/test_kernel_run.py` adds sixteen cases: path/environment rewriting and
+refusals, CLI delegation, external Python-prefix mapping, resource-limit
+wiring, and real scripted runs in temporary workspaces outside the checkout
+(which exercise the automatic `/opt/northstar-runtime` bind, the guest
+`/workspace` view, and a real cgroup v2 scope).
 The real run is skipped, never faked, when the host cannot create rootless
 user/mount/PID namespaces.
 

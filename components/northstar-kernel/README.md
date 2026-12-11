@@ -204,6 +204,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 - v0.4：在 Landlock 基础上增加可选的 seccomp-BPF 系统调用拒绝列表；默认关闭，仅支持 x86_64/aarch64，未知架构/系统调用和安装失败均 fail-closed；不把 denylist 宣传成完整沙箱。
 - v0.5b：实现 L（launcher）/I（PID 1 init）/T（PID 2 target）三层，组合 user + mount + PID namespace、私有 `/proc`、Landlock 和 seccomp；cgroup 在 fork 前预迁移；默认关闭，显式请求，失败即拒绝。
 - v0.5c（已完成）：在 namespace 之上增加可选 rootfs：I 在嵌套 mount namespace 中挂 tmpfs 根、只读 bind 系统目录、bind cwd 到 `/workspace`、挂私有 `/proc` 和 `/tmp`，`pivot_root` 后 detach 旧根；T 在 Landlock 中追加 `/tmp` 可写规则；L 清理暂存目录。rootfs 是宿主系统树的受控视图，不是独立镜像，不含 `/dev`/`/sys`/`/run`，没有大小配额。设计、伪代码和平台策略见 [namespace launcher](../../docs/architecture/namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](../../docs/architecture/namespace-isolation-evaluation.zh-CN.md)。
-- v0.6（本轮）：把 rootfs 接入 `northstar run --kernel`；增加只读 rootfs 额外 bind、最小 `/dev`、rootfs 根目录/设备 Landlock 遍历规则、runtime checkout 自动 bind、guest 路径改写、子进程环境翻译和真实外部 workspace 集成测试。内核测试 74 项；runtime 包装测试 9 项。
+- v0.6（已完成）：把 rootfs 接入 `northstar run --kernel`；增加只读 rootfs 额外 bind、最小 `/dev`、rootfs 根目录/设备 Landlock 遍历规则、runtime checkout 自动 bind、guest 路径改写、子进程环境翻译和真实外部 workspace 集成测试。内核测试 74 项；runtime 包装测试 16 项。
+- v0.7（本轮）：runtime 把内存/PID/CPU 预算传入内核 `ResourceLimits`，覆盖整个 L/I/T 进程树；cgroup 不可写即拒绝；host 能力不足统一返回配置错误 64。
 - v1：接入 durable-run 的 run lease / step journal，为重复提交提供幂等键。
 - v2：让内核成为 agent run 的默认进程管理层，并补 network/UTS/IPC/cgroup namespace 与持久化 rootfs。
