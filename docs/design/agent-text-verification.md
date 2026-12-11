@@ -2177,6 +2177,40 @@ to be gate-legal **without weakening a single assertion**, and added
 right fix for a bench that trips its own gate is to make the bench
 legal, not to widen the gate.
 
+**That last sentence is checked here, not taken on trust.**  The three
+rewritten probes were put through the runtime's own gate:
+
+```
+_SECCOMP_LIVE_PROBE          -> VerdictKind.ALLOW ('command list')
+_CAPDROP_DENY_ALL_PROBE      -> VerdictKind.ALLOW ('command list')
+_CAPDROP_ESCALATION_PROBE    -> VerdictKind.ALLOW ('command list')
+```
+
+**and the gate still denies the three constructs the fix removed:**
+
+```
+literal TAB      -> VerdictKind.DENY
+for keyword      -> VerdictKind.DENY
+heredoc          -> VerdictKind.DENY
+```
+
+So the gate is exactly as strict as it was; the bench's commands simply
+stopped tripping it.  A fix that had relaxed the gate would have shown
+the same green bench and a weaker security boundary — the pair of
+results above is what tells the two apart.
+
+**And the kernel was never the problem.**  The audit report's own §4
+correction says so, and the host agrees:
+
+```
+$ grep CONFIG_SECCOMP_FILTER /boot/config-$(uname -r)
+CONFIG_SECCOMP_FILTER=y
+```
+
+Every failure in this batch that was attributed to "this kernel has no
+seccomp" was a bug in the repository, in the probe's unrewound filter
+fd.  The kernel was being blamed by name for a defect three files away.
+
 #### 14.7.1 A second drift the window found, and did NOT fix: the tracked-Python count
 
 The audit report states a file count in three places —
