@@ -1582,18 +1582,24 @@ class SnapshotCommitHistoryTests(unittest.TestCase):
     def test_a_commit_outside_the_branch_history_is_reported(self):
         """The defect this class exists to catch, planted back.
 
-        ``80d8eef6`` is the commit the report used to name.  It exists
-        -- the guard must not complain that it is absent -- but it is
-        not an ancestor of HEAD, which is exactly the condition that
-        made the delivery red.
+        ``80d8eef6`` is the commit the report used to name.  It is not
+        an ancestor of HEAD, which is exactly the condition that made
+        the delivery red.
+
+        The assertion is on the phrase that holds in BOTH trees.  The
+        commit may or may not be in the local object store -- it is on
+        another branch, so a working tree that has fetched that branch
+        has it and a clone of the delivery does not -- and the guard
+        says which of the two it found.  The part that does not vary is
+        that the commit is NOT in this branch's history, and that is
+        what the guard must say either way.
         """
         tree = self._tree()
         self._plant(tree, "80d8eef6")
         problems = measurements.snapshot_commit_is_in_history(tree)
         self.assertTrue(
             problems,
-            "a commit that exists but is not in the branch's history was "
-            "not reported",
+            "a commit that is not in the branch's history was not reported",
         )
         joined = " ".join(problems)
         self.assertIn("80d8eef6", joined)
@@ -1604,7 +1610,9 @@ class SnapshotCommitHistoryTests(unittest.TestCase):
         self._plant(tree, "0" * 40)
         problems = measurements.snapshot_commit_is_in_history(tree)
         self.assertTrue(problems, "a commit that does not exist was not reported")
-        self.assertIn("does not exist at all", " ".join(problems))
+        joined = " ".join(problems)
+        self.assertIn("not in this branch's history", joined)
+        self.assertIn("does not exist in this repository at all", joined)
 
     def test_a_report_that_names_no_commit_is_reported(self):
         """The check must not go quiet when it finds nothing to read."""

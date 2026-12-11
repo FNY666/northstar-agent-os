@@ -280,30 +280,36 @@ def snapshot_commit_is_in_history(root: Path = ROOT) -> list[str]:
         return problems
     sha = match.group("sha")
 
-    in_object_store = subprocess.run(
-        ["git", "-C", str(ROOT), "cat-file", "-e", "%s^{commit}" % sha],
-        capture_output=True,
-        timeout=120,
-    )
-    if in_object_store.returncode != 0:
-        problems.append(
-            "the report names commit %s for the pre-pruning snapshot, and "
-            "that commit does not exist at all" % sha
-        )
-        return problems
-
+    # HISTORY FIRST.  Whether the object exists in this machine's object
+    # store depends on which branches have been fetched here, so it is
+    # not a property of the branch and it differs between a working
+    # tree and a clone of the same commit.  Ancestry is: it is a
+    # property of the branch alone, and it is the property that
+    # determines whether the delivery can verify the claim.
     in_history = subprocess.run(
         ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", sha, "HEAD"],
         capture_output=True,
         timeout=120,
     )
     if in_history.returncode != 0:
+        in_object_store = subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "-e", "%s^{commit}" % sha],
+            capture_output=True,
+            timeout=120,
+        )
+        if in_object_store.returncode == 0:
+            detail = (
+                "the commit exists on this machine but on another branch, "
+                "so a bundle of this branch does not carry it"
+            )
+        else:
+            detail = "the commit does not exist in this repository at all"
         problems.append(
             "the report names commit %s for the pre-pruning snapshot, but "
-            "that commit is not in this branch's history, so a delivery "
-            "bundle of this branch cannot verify the claim and every "
-            "check that reads it fails in the clone the parent receives"
-            % sha
+            "that commit is not in this branch's history: %s.  So a "
+            "delivery bundle of this branch cannot verify the claim, and "
+            "every check that reads it fails in the clone the parent "
+            "receives" % (sha, detail)
         )
     return problems
 
