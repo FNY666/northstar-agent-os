@@ -55,8 +55,14 @@ const USER_HEAP_END: u64 = USER_PRIVATE_PAGE;
 const USER_ELF_WINDOW_END: u64 = USER_HEAP_START;
 const USER_ELF_PHYS_BASE: u64 = 0x0008_0000;
 const USER_ELF_MAX_BYTES: usize = 120 * 512;
+#[cfg(northstar_fat16_boot)]
+const MAX_PROCESS_ELF_BYTES: usize = USER_ELF_MAX_BYTES;
+#[cfg(northstar_fat16_boot)]
+const MAX_PROCESS_ARGUMENT_BYTES: usize = 128;
 const MAX_RUNTIME_TASKS: usize = 3;
 const PAGE_TABLE_FRAME_COUNT: usize = 4;
+#[cfg(northstar_fat16_boot)]
+const PROCESS_KERNEL_STACK_PAGES: usize = 4;
 const MAX_TASK_OWNED_FRAMES: usize = MAX_ELF_PAGES + 7 + MAX_DEMAND_PAGES;
 const FRAME_TEST_POOL_FRAMES: usize = 24;
 #[cfg(northstar_high_frame_test)]
@@ -90,6 +96,10 @@ const SYS_FS_OPEN: u64 = 10;
 const SYS_FS_READ: u64 = 11;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_CLOSE: u64 = 12;
+#[cfg(northstar_fat16_boot)]
+const SYS_PROCESS_SPAWN: u64 = 13;
+#[cfg(northstar_fat16_boot)]
+const SYS_PROCESS_WAIT: u64 = 14;
 const ABI_PERMISSION_DENIED: i64 = -2;
 const ABI_TASK_NOT_FOUND: i64 = -3;
 const ABI_INVALID_STATE: i64 = -4;
@@ -117,6 +127,12 @@ const ABI_FILE_TOO_LARGE: i64 = -27;
 const ABI_IS_DIRECTORY: i64 = -21;
 #[cfg(northstar_fat16_boot)]
 const ABI_IO_ERROR: i64 = -5;
+#[cfg(northstar_fat16_boot)]
+const ABI_EXEC_FORMAT: i64 = -8;
+#[cfg(northstar_fat16_boot)]
+const ABI_ARGUMENT_LIST_TOO_LONG: i64 = -7;
+#[cfg(northstar_fat16_boot)]
+const ABI_TRY_AGAIN: i64 = -11;
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE_SIZE]);
@@ -238,6 +254,8 @@ static mut FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::empty();
 static mut FAT16_DEVICE_SECTORS: u32 = 0;
 #[cfg(northstar_fat16_boot)]
 static mut FAT16_READ_SCRATCH: [u8; MAX_READ_BYTES] = [0; MAX_READ_BYTES];
+#[cfg(northstar_fat16_boot)]
+static mut PROCESS_ELF_SCRATCH: [u8; MAX_PROCESS_ELF_BYTES] = [0; MAX_PROCESS_ELF_BYTES];
 static mut NX_ENABLED: bool = false;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
@@ -305,6 +323,8 @@ static mut OBSERVED_CHILD_SLOT_REUSED: bool = false;
 static mut OBSERVED_CHILD_SECOND_EXIT: bool = false;
 #[cfg(northstar_process_lifecycle_test)]
 static mut OBSERVED_CHILD_SECOND_REAPED: bool = false;
+#[cfg(northstar_fat16_process_test)]
+static mut PROCESS_TEST_FREE_FRAMES_BASELINE: usize = 0;
 #[unsafe(no_mangle)]
 static mut IDLE_CONTEXT_ACTIVE: bool = false;
 
@@ -980,6 +1000,26 @@ fn allocate_owned_frame(owned: &mut OwnedFrames) -> Option<u64> {
     Some(physical_address)
 }
 
+#[cfg(northstar_fat16_boot)]
+fn allocate_owned_contiguous_frames(owned: &mut OwnedFrames, count: usize) -> bool {
+    if count == 0 || owned.count.saturating_add(count) > MAX_TASK_OWNED_FRAMES {
+        return false;
+    }
+    let Some(first_frame) = frame_allocator_mut().allocate_contiguous(count) else {
+        return false;
+    };
+    for offset in 0..count {
+        let Some(physical_address) = FrameAllocator::physical_address(first_frame + offset) else {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL contiguous_frame_address\r\n");
+            exit_qemu(0x11);
+        };
+        unsafe { clear_physical_frame(physical_address) };
+        owned.addresses[owned.count] = physical_address;
+        owned.count += 1;
+    }
+    true
+}
+
 fn release_owned_frames(owned: &mut OwnedFrames) -> bool {
     let mut valid = true;
     while owned.count != 0 {
@@ -1038,6 +1078,21 @@ fn owned_frames_are_disjoint(left: &OwnedFrames, right: &OwnedFrames) -> bool {
     !left.addresses[..left.count]
         .iter()
         .any(|frame| right.addresses[..right.count].contains(frame))
+}
+
+#[cfg(northstar_fat16_process_test)]
+fn private_page_frame(runtime: &RuntimeTask) -> u64 {
+    if runtime.owned_frames.count <= 3 {
+        return 0;
+    }
+    let page_table = runtime.owned_frames.addresses[3] as *const u64;
+    let index = ((USER_PRIVATE_PAGE - USER_BASE) / PAGE_SIZE as u64) as usize;
+    let entry = unsafe { page_table.add(index).read() };
+    if entry & 0x5 != 0x5 {
+        0
+    } else {
+        entry & 0x000f_ffff_ffff_f000
+    }
 }
 
 #[cfg(any(
@@ -1452,6 +1507,305 @@ fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn load_fat16_child_image(path: &str) -> Result<LoadedImage, i64> {
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return Err(ABI_IO_ERROR);
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = fat16::Volume::mount(&mut device).map_err(fat16_error_code)?;
+    let file = volume
+        .open_file(&mut device, path)
+        .map_err(fat16_error_code)?;
+    let length = file.len();
+    if length == 0 {
+        return Err(ABI_EXEC_FORMAT);
+    }
+    if length > MAX_PROCESS_ELF_BYTES {
+        return Err(ABI_FILE_TOO_LARGE);
+    }
+    let elf_bytes = unsafe {
+        core::slice::from_raw_parts_mut(addr_of_mut!(PROCESS_ELF_SCRATCH).cast::<u8>(), length)
+    };
+    let amount = volume
+        .read_file_at(&mut device, file, 0, elf_bytes)
+        .map_err(fat16_error_code)?;
+    if amount != length {
+        return Err(ABI_IO_ERROR);
+    }
+    let bytes = unsafe { from_raw_parts(addr_of!(PROCESS_ELF_SCRATCH).cast::<u8>(), length) };
+    let loaded = unsafe {
+        let frames = &mut *addr_of_mut!(ELF_LOAD_SCRATCH.0);
+        load_elf(bytes, USER_BASE, USER_ELF_WINDOW_END, frames)
+    }
+    .map_err(|_| ABI_EXEC_FORMAT)?;
+    if loaded.page_count == 0 || loaded.page_count > MAX_ELF_PAGES {
+        return Err(ABI_EXEC_FORMAT);
+    }
+    Ok(loaded)
+}
+
+#[cfg(northstar_fat16_boot)]
+fn spawn_fat16_child(
+    kernel: &mut Kernel,
+    parent_index: usize,
+    path_address: u64,
+    argument_address: u64,
+    argument_length: u64,
+) -> Result<TaskId, i64> {
+    if argument_length as usize > MAX_PROCESS_ARGUMENT_BYTES {
+        return Err(ABI_ARGUMENT_LIST_TOO_LONG);
+    }
+    let mut arguments = [0u8; MAX_PROCESS_ARGUMENT_BYTES];
+    let argument_length = argument_length as usize;
+    if argument_length != 0
+        && !copy_from_user(
+            parent_index,
+            argument_address,
+            &mut arguments[..argument_length],
+        )
+    {
+        return Err(ABI_BAD_ADDRESS);
+    }
+    if arguments[..argument_length].contains(&0) {
+        return Err(ABI_INVALID_ARGUMENT);
+    }
+    let (path_bytes, path_length) = read_user_path(parent_index, path_address)?;
+    let path =
+        core::str::from_utf8(&path_bytes[..path_length]).map_err(|_| ABI_INVALID_ARGUMENT)?;
+    let runtimes = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let Some(child_slot) = runtimes
+        .iter()
+        .position(|runtime| runtime.cr3 == 0 && runtime.task_id == ROOT_TASK_ID)
+    else {
+        return Err(ABI_TRY_AGAIN);
+    };
+    let loaded = load_fat16_child_image(path)?;
+    let free_count_before = frame_allocator_mut().free_count();
+    let mut owned_frames = EMPTY_OWNED_FRAMES;
+    let requested_frames = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 2;
+    if allocate_owned_frames(&mut owned_frames, requested_frames).is_err() {
+        return Err(ABI_TRY_AGAIN);
+    }
+    if !allocate_owned_contiguous_frames(&mut owned_frames, PROCESS_KERNEL_STACK_PAGES) {
+        if !release_owned_frames(&mut owned_frames) {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL process_stack_allocation_rollback\r\n");
+            exit_qemu(0x11);
+        }
+        return Err(ABI_TRY_AGAIN);
+    }
+    let cr3 = owned_frames.addresses[0];
+    let pt = owned_frames.addresses[3] as *mut u64;
+    let nx_enabled = enable_nx_if_supported();
+    unsafe {
+        build_address_space(
+            cr3 as *mut u64,
+            owned_frames.addresses[1] as *mut u64,
+            owned_frames.addresses[2] as *mut u64,
+            pt,
+        );
+        let elf_page_base = addr_of!(ELF_LOAD_SCRATCH.0).cast::<u8>();
+        for mapping in &loaded.mappings[..loaded.page_count] {
+            let physical = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + mapping.frame_index];
+            copy_nonoverlapping(
+                elf_page_base.add(mapping.frame_index * PAGE_SIZE),
+                physical as *mut u8,
+                PAGE_SIZE,
+            );
+            if !map_user_page(
+                pt,
+                mapping.virtual_address,
+                physical as *const u8,
+                mapping.flags,
+                nx_enabled,
+            ) {
+                let _ = release_owned_frames(&mut owned_frames);
+                return Err(ABI_EXEC_FORMAT);
+            }
+        }
+    }
+    let stack_frame = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count];
+    let private_frame = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1];
+    let kernel_stack = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 2];
+    if !unsafe {
+        map_user_page(
+            pt,
+            USER_STACK_PAGE,
+            stack_frame as *const u8,
+            PF_R | PF_W,
+            nx_enabled,
+        ) && map_user_page(
+            pt,
+            USER_PRIVATE_PAGE,
+            private_frame as *const u8,
+            PF_R | PF_W,
+            nx_enabled,
+        )
+    } {
+        let _ = release_owned_frames(&mut owned_frames);
+        return Err(ABI_EXEC_FORMAT);
+    }
+    let argument_virtual_address = USER_STACK_TOP - argument_length as u64;
+    if argument_length != 0 {
+        unsafe {
+            copy_nonoverlapping(
+                arguments.as_ptr(),
+                (stack_frame + PAGE_SIZE as u64 - argument_length as u64) as *mut u8,
+                argument_length,
+            );
+        }
+        if argument_virtual_address < USER_STACK_PAGE {
+            let _ = release_owned_frames(&mut owned_frames);
+            return Err(ABI_ARGUMENT_LIST_TOO_LONG);
+        }
+    }
+    for runtime in &runtimes {
+        if runtime.cr3 != 0 && !owned_frames_are_disjoint(&owned_frames, &runtime.owned_frames) {
+            let _ = release_owned_frames(&mut owned_frames);
+            return Err(ABI_INVALID_STATE);
+        }
+    }
+    let parent_runtime = runtimes[parent_index];
+    let parent_task_id = parent_runtime.task_id;
+    let task_id = match dispatch_from_trap(
+        kernel,
+        parent_task_id.get(),
+        Syscall::SpawnChildTask {
+            job_id: parent_task_id.get() as u64,
+            run_id: 1,
+            session_id: 1,
+        },
+    ) {
+        Ok(KernelReply::TaskCreated(task_id)) => task_id,
+        Err(error) => {
+            let _ = release_owned_frames(&mut owned_frames);
+            return Err(syscall_error(error));
+        }
+        _ => {
+            let _ = release_owned_frames(&mut owned_frames);
+            return Err(ABI_INVALID_STATE);
+        }
+    };
+    let parent_principal = kernel
+        .task_record(parent_task_id)
+        .map(|record| record.principal_id);
+    let identity_valid = parent_principal == Some(ROOT_PRINCIPAL_ID)
+        && kernel.task_record(task_id).is_some_and(|record| {
+            record.parent_task == Some(parent_task_id)
+                && record.principal_id == parent_principal.unwrap_or(ROOT_PRINCIPAL_ID)
+        });
+    if !identity_valid {
+        let _ = root_dispatch(
+            kernel,
+            Syscall::TerminateTask {
+                task_id,
+                exit_code: ABI_INVALID_STATE as i32,
+            },
+        );
+        let _ = root_dispatch(kernel, Syscall::ReapTask { task_id });
+        let _ = release_owned_frames(&mut owned_frames);
+        return Err(ABI_INVALID_STATE);
+    }
+    #[cfg(northstar_fat16_process_test)]
+    {
+        let child_private = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1];
+        let parent_private = private_page_frame(&parent_runtime);
+        if cr3 == parent_runtime.cr3 || child_private == parent_private {
+            let _ = root_dispatch(
+                kernel,
+                Syscall::TerminateTask {
+                    task_id,
+                    exit_code: ABI_INVALID_STATE as i32,
+                },
+            );
+            let _ = root_dispatch(kernel, Syscall::ReapTask { task_id });
+            let _ = release_owned_frames(&mut owned_frames);
+            return Err(ABI_INVALID_STATE);
+        }
+    }
+    let runtime = RuntimeTask {
+        task_id,
+        cr3,
+        heap_break: USER_HEAP_START,
+        heap_frames: [0; MAX_DEMAND_PAGES],
+        kernel_stack_top: kernel_stack + (PROCESS_KERNEL_STACK_PAGES * PAGE_SIZE) as u64,
+        user_entry: loaded.entry,
+        saved_frame: core::ptr::null_mut(),
+        dynamic_child: true,
+        fault_record: None,
+        owned_frames,
+        #[cfg(northstar_fat16_boot)]
+        file_table: FileTable::EMPTY,
+        #[cfg(any(
+            northstar_process_lifecycle_test,
+            northstar_user_fault_test,
+            northstar_demand_paging_test,
+            northstar_brk_test
+        ))]
+        free_count_before_allocation: free_count_before,
+    };
+    unsafe {
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(child_slot)
+            .write(runtime);
+        let frame = make_initial_frame(child_slot, loaded.entry);
+        (*frame).rdi = if argument_length == 0 {
+            0
+        } else {
+            argument_virtual_address
+        };
+        (*frame).rsi = argument_length as u64;
+        (*frame).rdx = task_id.get() as u64;
+        let mut child = addr_of!(RUNTIME_TASKS).read()[child_slot];
+        child.saved_frame = frame;
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(child_slot)
+            .write(child);
+        addr_of_mut!(USER_FPU_STATES)
+            .cast::<FpuState>()
+            .add(child_slot)
+            .write(FpuState([0; 512]));
+    }
+    let free_after = frame_allocator_mut().free_count();
+    serial_write(b"NORTHSTAR_PROCESS_SPAWNED task=");
+    serial_write_u32(task_id.get());
+    serial_write(b" parent=");
+    serial_write_u32(parent_task_id.get());
+    serial_write(b" source=fat16_root pages=");
+    serial_write_u32(loaded.page_count as u32);
+    serial_write(b" arguments=");
+    serial_write_u32(argument_length as u32);
+    serial_write(b" fd_table=empty frames=");
+    serial_write_u32((free_count_before - free_after) as u32);
+    serial_write(b"\r\n");
+    #[cfg(northstar_fat16_process_test)]
+    {
+        serial_write(b"NORTHSTAR_PROCESS_ISOLATION_CHECK parent=");
+        serial_write_u32(parent_task_id.get());
+        serial_write(b" child=");
+        serial_write_u32(task_id.get());
+        serial_write(b" root_principal=1 cpl=3 separate_cr3=1 private_page=1 owned_frames=disjoint fd_table=empty\r\n");
+    }
+    Ok(task_id)
+}
+
+#[cfg(northstar_fat16_process_test)]
+fn process_test_slot_snapshot() -> [(u32, u64, usize, bool); MAX_RUNTIME_TASKS] {
+    unsafe {
+        addr_of!(RUNTIME_TASKS).read().map(|runtime| {
+            (
+                runtime.task_id.get(),
+                runtime.cr3,
+                runtime.owned_frames.count,
+                runtime.dynamic_child,
+            )
+        })
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
 fn clear_runtime_file_descriptors(runtime: &mut RuntimeTask, reason: &[u8]) -> usize {
     let count = runtime.file_table.clear();
     if count != 0 {
@@ -1514,6 +1868,11 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     {
         return false;
     }
+    #[cfg(northstar_fat16_process_test)]
+    if !allocate_owned_contiguous_frames(&mut a_frames, PROCESS_KERNEL_STACK_PAGES) {
+        let _ = release_owned_frames(&mut a_frames);
+        return false;
+    }
     let a_cr3 = a_frames.addresses[0];
     let a_pt = a_frames.addresses[3] as *mut u64;
     unsafe {
@@ -1571,8 +1930,33 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
         release_owned_frames(&mut a_frames);
         return false;
     }
+    #[cfg(northstar_fat16_process_test)]
+    let a_private_frame = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1];
+    #[cfg(northstar_fat16_process_test)]
+    if !unsafe {
+        map_user_page(
+            a_pt,
+            USER_PRIVATE_PAGE,
+            a_private_frame as *const u8,
+            PF_R | PF_W,
+            nx_enabled,
+        )
+    } {
+        release_owned_frames(&mut a_frames);
+        return false;
+    }
+    let a_kernel_stack_index = PAGE_TABLE_FRAME_COUNT
+        + loaded.page_count
+        + if cfg!(northstar_fat16_process_test) {
+            2
+        } else {
+            1
+        };
+    #[cfg(northstar_fat16_process_test)]
     let a_kernel_stack_top =
-        a_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1] + PAGE_SIZE as u64;
+        a_frames.addresses[a_kernel_stack_index] + (PROCESS_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
+    #[cfg(not(northstar_fat16_process_test))]
+    let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index] + PAGE_SIZE as u64;
 
     #[cfg(any(
         northstar_process_lifecycle_test,
@@ -3205,6 +3589,148 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame.rax = handle_fs_close(index, frame.rdi) as u64;
             frame as *mut TrapFrame
         }
+        #[cfg(northstar_fat16_boot)]
+        SYS_PROCESS_SPAWN => {
+            #[cfg(northstar_fat16_process_test)]
+            let free_before = frame_allocator_mut().free_count();
+            #[cfg(northstar_fat16_process_test)]
+            let slots_before = process_test_slot_snapshot();
+            let result = {
+                let kernel = unsafe { kernel_mut() };
+                spawn_fat16_child(kernel, index, frame.rdi, frame.rsi, frame.rdx)
+            };
+            #[cfg(northstar_fat16_process_test)]
+            if let Err(error) = result {
+                let free_unchanged = frame_allocator_mut().free_count() == free_before;
+                let slots_unchanged = process_test_slot_snapshot() == slots_before;
+                if !free_unchanged || !slots_unchanged {
+                    serial_write(
+                        b"NORTHSTAR_KERNEL_FAIL process_spawn_rejection_leaked_resources\r\n",
+                    );
+                    exit_qemu(0x11);
+                }
+                serial_write(b"NORTHSTAR_PROCESS_SPAWN_REJECT_CLEAN error=");
+                serial_write_u32(error as u32);
+                serial_write(b" frames_unchanged=1 slots_unchanged=1\r\n");
+            }
+            frame.rax = match result {
+                Ok(task_id) => task_id.get() as u64,
+                Err(error) => error as u64,
+            };
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_PROCESS_WAIT => {
+            if frame.rdi >> 32 != 0 {
+                frame.rax = ABI_INVALID_ARGUMENT as u64;
+                return frame as *mut TrapFrame;
+            }
+            let child_raw = frame.rdi as u32;
+            let result = {
+                let kernel = unsafe { kernel_mut() };
+                task_id_from_raw(kernel, child_raw).map(|child_task_id| {
+                    dispatch_from_trap(
+                        kernel,
+                        task_id,
+                        Syscall::WaitChild {
+                            task_id: child_task_id,
+                        },
+                    )
+                })
+            };
+            match result {
+                Some(Ok(KernelReply::TaskBlocked(_))) => {
+                    if frame.rip < USER_BASE + 2 {
+                        serial_write(b"NORTHSTAR_KERNEL_FAIL wait_syscall_rip_underflow\r\n");
+                        exit_qemu(0x11);
+                    }
+                    frame.rip -= 2; // retry int $0x80 after the parent is woken
+                    serial_write(b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=");
+                    serial_write_u32(task_id);
+                    serial_write(b" child=");
+                    serial_write_u32(child_raw);
+                    serial_write(b"\r\n");
+                    schedule_after_current(frame)
+                }
+                Some(Ok(KernelReply::Task(child_record))) => {
+                    let child_index =
+                        unsafe { addr_of!(RUNTIME_TASKS).read() }
+                            .iter()
+                            .position(|runtime| {
+                                runtime.task_id == child_record.id && runtime.dynamic_child
+                            });
+                    let Some(child_index) = child_index else {
+                        frame.rax = ABI_INVALID_STATE as u64;
+                        return frame as *mut TrapFrame;
+                    };
+                    let mut child_runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[child_index] };
+                    if child_runtime.cr3 == 0 || child_runtime.owned_frames.count == 0 {
+                        serial_write(b"NORTHSTAR_KERNEL_FAIL waited_child_missing_resources\r\n");
+                        exit_qemu(0x11);
+                    }
+                    let reaped = {
+                        let kernel = unsafe { kernel_mut() };
+                        root_dispatch(
+                            kernel,
+                            Syscall::ReapTask {
+                                task_id: child_record.id,
+                            },
+                        )
+                    };
+                    if !matches!(reaped, Ok(KernelReply::TaskReaped(_))) {
+                        serial_write(b"NORTHSTAR_KERNEL_FAIL waited_child_reap_rejected\r\n");
+                        exit_qemu(0x11);
+                    }
+                    let released_frames = child_runtime.owned_frames.count;
+                    let released = release_owned_frames(&mut child_runtime.owned_frames);
+                    if !released || child_runtime.owned_frames.count != 0 {
+                        serial_write(b"NORTHSTAR_KERNEL_FAIL waited_child_frame_release\r\n");
+                        exit_qemu(0x11);
+                    }
+                    unsafe {
+                        addr_of_mut!(USER_FPU_STATES)
+                            .cast::<FpuState>()
+                            .add(child_index)
+                            .write(FpuState([0; 512]));
+                        addr_of_mut!(RUNTIME_TASKS)
+                            .cast::<RuntimeTask>()
+                            .add(child_index)
+                            .write(EMPTY_RUNTIME_TASK);
+                    }
+                    let exit_code = child_record.exit_code.unwrap_or(ABI_INVALID_STATE as i32);
+                    serial_write(b"NORTHSTAR_PROCESS_REAPED task=");
+                    serial_write_u32(child_raw);
+                    serial_write(b" parent=");
+                    serial_write_u32(task_id);
+                    serial_write(b" state=");
+                    serial_write(match child_record.state {
+                        TaskState::Exited => b"exited" as &[u8],
+                        TaskState::Faulted => b"faulted",
+                        TaskState::Terminated => b"terminated",
+                        _ => b"invalid",
+                    });
+                    serial_write(b" status=");
+                    serial_write_u32(exit_code as u32);
+                    serial_write(b" frames_released=");
+                    serial_write_u32(released_frames as u32);
+                    serial_write(b" cr3_cleared=1 fd_table_cleared=1\r\n");
+                    frame.rax = exit_code as i64 as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                None => {
+                    frame.rax = ABI_TASK_NOT_FOUND as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(_)) => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
         _ => {
             serial_write(b"NORTHSTAR_SYSCALL_REJECTED unsupported_number\r\n");
             frame.rax = ABI_UNSUPPORTED as u64;
@@ -3561,12 +4087,165 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_fat16_process_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let runtimes = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let parent_id = runtimes[0].task_id;
+    let sibling_id = runtimes[1].task_id;
+    let parent = kernel.task_record(parent_id);
+    let sibling = kernel.task_record(sibling_id);
+    let root = kernel.task_record(ROOT_TASK_ID);
+    let child_ids = [4, 5, 6, 7];
+    let all_reaped = child_ids
+        .into_iter()
+        .all(|raw_id| kernel.lookup_task_id(raw_id).is_none());
+    let all_spawn_audits_root_owned = child_ids.into_iter().all(|raw_id| {
+        (0..kernel.audit_count())
+            .filter_map(|index| kernel.audit_record(index))
+            .any(|record| {
+                record.operation == Operation::SpawnChildTask
+                    && record.actor_task == Some(parent_id)
+                    && record.target_task.is_some_and(|task| task.get() == raw_id)
+                    && record.actor_principal == Some(ROOT_PRINCIPAL_ID)
+                    && record.target_principal == Some(ROOT_PRINCIPAL_ID)
+                    && record.outcome == Outcome::Success
+            })
+    });
+    let all_waits_blocked_and_completed = child_ids.into_iter().all(|raw_id| {
+        audit_contains(
+            kernel,
+            Operation::WaitChild,
+            parent_id.get(),
+            Some(raw_id),
+            Outcome::Blocked,
+        ) && audit_contains(
+            kernel,
+            Operation::WaitChild,
+            parent_id.get(),
+            Some(raw_id),
+            Outcome::Success,
+        )
+    });
+    let all_reap_audits_root_owned = child_ids.into_iter().all(|raw_id| {
+        audit_contains(
+            kernel,
+            Operation::ReapTask,
+            ROOT_TASK_ID.get(),
+            Some(raw_id),
+            Outcome::Success,
+        )
+    });
+    let normal_child_exits = [4, 5, 7].into_iter().all(|raw_id| {
+        audit_contains(
+            kernel,
+            Operation::ExitSelf,
+            raw_id,
+            Some(raw_id),
+            Outcome::Success,
+        )
+    });
+    let fault_child_faulted =
+        audit_contains(kernel, Operation::FaultSelf, 6, Some(6), Outcome::Success);
+    let raw_create_denied = audit_contains(
+        kernel,
+        Operation::CreateTask,
+        parent_id.get(),
+        None,
+        Outcome::Denied,
+    );
+    let unrelated_wait_denied = audit_contains(
+        kernel,
+        Operation::WaitChild,
+        parent_id.get(),
+        Some(sibling_id.get()),
+        Outcome::Denied,
+    );
+    let runtime_slot_reused = runtimes[2].task_id == ROOT_TASK_ID
+        && runtimes[2].cr3 == 0
+        && runtimes[2].owned_frames.count == 0
+        && !runtimes[2].dynamic_child;
+    let frames_restored = frame_allocator_mut().free_count()
+        == unsafe { addr_of!(PROCESS_TEST_FREE_FRAMES_BASELINE).read() };
+    let all_observed = parent.is_some_and(|task| {
+        task.state == TaskState::Exited
+            && task.exit_code == Some(0)
+            && task.principal_id == ROOT_PRINCIPAL_ID
+            && task.class == TaskClass::SystemService
+    }) && sibling.is_some_and(|task| task.state == TaskState::Exited)
+        && root.is_some_and(|task| task.state == TaskState::Running)
+        && all_reaped
+        && all_spawn_audits_root_owned
+        && all_waits_blocked_and_completed
+        && all_reap_audits_root_owned
+        && normal_child_exits
+        && fault_child_faulted
+        && raw_create_denied
+        && unrelated_wait_denied
+        && runtime_slot_reused
+        && frames_restored
+        && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
+        && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 3 };
+    if all_observed {
+        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7 principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 wait_blocking=4 exit=3 fault=1 reaped=4 frames_restored=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slot_reuse=1 address_spaces_private=1 fd_tables_private=1\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_PROCESS_FINAL_STATE all_reaped=");
+    serial_write_byte(if all_reaped { b'1' } else { b'0' });
+    serial_write(b" spawn_audits=");
+    serial_write_byte(if all_spawn_audits_root_owned {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" waits=");
+    serial_write_byte(if all_waits_blocked_and_completed {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" reap_audits=");
+    serial_write_byte(if all_reap_audits_root_owned {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" exits=");
+    serial_write_byte(if normal_child_exits { b'1' } else { b'0' });
+    serial_write(b" fault=");
+    serial_write_byte(if fault_child_faulted { b'1' } else { b'0' });
+    serial_write(b" identity=");
+    serial_write_byte(if raw_create_denied && unrelated_wait_denied {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" slot=");
+    serial_write_byte(if runtime_slot_reused { b'1' } else { b'0' });
+    serial_write(b" frames=");
+    serial_write_byte(if frames_restored { b'1' } else { b'0' });
+    serial_write(b" free=");
+    serial_write_u32(frame_allocator_mut().free_count() as u32);
+    serial_write(b" baseline=");
+    serial_write_u32(unsafe { addr_of!(PROCESS_TEST_FREE_FRAMES_BASELINE).read() } as u32);
+    serial_write(b" ring3=");
+    serial_write_u32(unsafe { addr_of!(OBSERVED_RING3_MASK).read() } as u32);
+    serial_write(b" switches=");
+    serial_write_u32(unsafe { addr_of!(OBSERVED_SWITCHES).read() });
+    serial_write(b"\r\n");
+    serial_write(b"NORTHSTAR_KERNEL_FAIL fat16_process_spawn_final_invariant_check\r\n");
+    exit_qemu(0x11)
+}
+
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_idle_task_test),
     not(northstar_process_lifecycle_test),
     not(northstar_user_fault_test),
-    not(northstar_elf_page_permissions_test)
+    not(northstar_elf_page_permissions_test),
+    not(northstar_fat16_process_test)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -4125,6 +4804,22 @@ extern "C" fn kernel_main() -> ! {
     let mut kernel = Kernel::boot();
     let root_principal = ROOT_PRINCIPAL_ID.get();
     let root_task = kernel.root_task_id();
+    #[cfg(northstar_fat16_process_test)]
+    let task_a = match root_dispatch(
+        &mut kernel,
+        Syscall::CreateRootTask {
+            job_id: 1001,
+            run_id: 1,
+            session_id: 1,
+        },
+    ) {
+        Ok(KernelReply::TaskCreated(id)) => id,
+        _ => {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL create_root_process_test_parent\r\n");
+            exit_qemu(0x11);
+        }
+    };
+    #[cfg(not(northstar_fat16_process_test))]
     let task_a = match root_dispatch(
         &mut kernel,
         Syscall::CreateTask {
@@ -4199,6 +4894,10 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_KERNEL_FAIL user_task_image_setup\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(northstar_fat16_process_test)]
+    unsafe {
+        addr_of_mut!(PROCESS_TEST_FREE_FRAMES_BASELINE).write(frame_allocator_mut().free_count());
+    }
     #[cfg(northstar_frame_allocator_test)]
     verify_frame_allocator_exhaustion(&mut kernel);
     #[cfg(any(
@@ -4229,11 +4928,14 @@ extern "C" fn kernel_main() -> ! {
     let first_task_index = 0usize;
     #[cfg(northstar_brk_test)]
     let first_task_index = 0usize;
+    #[cfg(northstar_fat16_process_test)]
+    let first_task_index = 0usize;
     #[cfg(all(
         not(northstar_timer_preemption_test),
         not(northstar_user_fault_test),
         not(northstar_elf_page_permissions_test),
-        not(northstar_brk_test)
+        not(northstar_brk_test),
+        not(northstar_fat16_process_test)
     ))]
     let first_task_index = 1usize;
     let first_task_id = if first_task_index == 0 {

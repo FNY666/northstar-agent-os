@@ -1,0 +1,119 @@
+.section .text.entry,"ax",@progbits
+.global user_entry
+.type user_entry,@function
+user_entry:
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    cmpq $4, %r14
+    jb child_fail
+
+    cmpq $128, %r13
+    je child_check_128
+    cmpq $5, %r13
+    jne child_fail
+    cmpb $'p', 0(%r12)
+    je child_probe
+    cmpb $'f', 0(%r12)
+    je child_fault
+    jmp child_fail
+
+child_check_128:
+    xorq %rcx, %rcx
+child_check_128_loop:
+    cmpb $0x41, (%r12,%rcx)
+    jne child_fail
+    incq %rcx
+    cmpq $128, %rcx
+    jne child_check_128_loop
+    movq $3, %rax
+    movq $28, %rdi
+    int $0x80
+    jmp child_hang
+
+child_probe:
+    cmpb $'r', 1(%r12)
+    jne child_fail
+    cmpb $'o', 2(%r12)
+    jne child_fail
+    cmpb $'b', 3(%r12)
+    jne child_fail
+    cmpb $'e', 4(%r12)
+    jne child_fail
+
+    /* Parent already owns fd 0; this new process must start with no fds. */
+    movq $11, %rax
+    xorq %rdi, %rdi
+    leaq child_buffer(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $-9, %rax
+    jne child_fail
+
+    movq $10, %rax
+    leaq child_probe_path(%rip), %rdi
+    int $0x80
+    cmpq $0, %rax
+    jne child_fail
+    movq $11, %rax
+    xorq %rdi, %rdi
+    leaq child_buffer(%rip), %rsi
+    movq $40, %rdx
+    int $0x80
+    cmpq $40, %rax
+    jne child_fail
+    leaq child_buffer(%rip), %rdi
+    leaq probe_text(%rip), %rsi
+    movq $40, %rcx
+    cld
+    repe cmpsb
+    jne child_fail
+    movq $12, %rax
+    xorq %rdi, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne child_fail
+
+    /* Same virtual address, different CR3-owned physical page. */
+    movabsq $0x401fe000, %r11
+    movb $0x42, (%r11)
+    movq $3, %rax
+    xorq %rdi, %rdi
+    int $0x80
+    jmp child_hang
+
+child_fault:
+    cmpb $'a', 1(%r12)
+    jne child_fail
+    cmpb $'u', 2(%r12)
+    jne child_fail
+    cmpb $'l', 3(%r12)
+    jne child_fail
+    cmpb $'t', 4(%r12)
+    jne child_fail
+    movq $10, %rax
+    leaq child_probe_path(%rip), %rdi
+    int $0x80
+    cmpq $0, %rax
+    jne child_fail
+    /* UD2 from CPL3: exception containment must fault only this child. */
+    ud2
+    jmp child_hang
+
+child_fail:
+    movq $3, %rax
+    movq $88, %rdi
+    int $0x80
+child_hang:
+    jmp child_hang
+
+.section .rodata.process_child,"a",@progbits
+child_probe_path:
+    .asciz "PROBE.TXT"
+probe_text:
+    .ascii "Northstar FAT16 read-only ABI probe v1.\n"
+
+.section .bss.process_child,"aw",@nobits
+.align 16
+child_buffer:
+    .skip 64

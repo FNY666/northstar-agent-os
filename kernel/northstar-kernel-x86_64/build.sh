@@ -17,6 +17,7 @@ fi
 mkdir -p "$BUILD_DIR"
 if [ "${NORTHSTAR_FAT16_BOOT:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
+  || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_TEST+x}" = x ]; then
   echo "FAT16 boot build: enabling size optimization for the 120-sector BIOS payload cap"
   CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_TARGET_DIR="$BUILD_DIR/cargo-target" cargo build \

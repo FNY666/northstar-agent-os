@@ -45,12 +45,18 @@ fn main() {
     let fat16_test = env::var("NORTHSTAR_FAT16_TEST").ok();
     let fat16_user_abi_test =
         env::var("NORTHSTAR_FAT16_USER_ABI_TEST").ok().as_deref() == Some("1");
+    let fat16_process_test =
+        env::var("NORTHSTAR_FAT16_PROCESS_TEST").ok().as_deref() == Some("1");
     if fat16_user_abi_test && fat16_test.is_some() {
         panic!("NORTHSTAR_FAT16_USER_ABI_TEST cannot be combined with NORTHSTAR_FAT16_TEST");
     }
+    if fat16_process_test && (fat16_test.is_some() || fat16_user_abi_test) {
+        panic!("NORTHSTAR_FAT16_PROCESS_TEST cannot be combined with another FAT16 test mode");
+    }
     let fat16_boot = env::var("NORTHSTAR_FAT16_BOOT").ok().as_deref() == Some("1")
         || fat16_test.is_some()
-        || fat16_user_abi_test;
+        || fat16_user_abi_test
+        || fat16_process_test;
     if let Some(scenario) = fat16_test.as_deref() {
         if !matches!(
             scenario,
@@ -90,6 +96,8 @@ fn main() {
     let boot_source = manifest.join("src/boot.S");
     let user_source = manifest.join(if fat16_user_abi_test {
         "src/user_tasks_fat16_abi.S"
+    } else if fat16_process_test {
+        "src/user_tasks_fat16_process.S"
     } else if process_lifecycle_test {
         "src/user_tasks_process.S"
     } else if user_fault_test {
@@ -175,6 +183,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_USER_ABI_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_PROCESS_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_BOOT");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
@@ -189,6 +198,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_user_abi_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_fat16_process_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_boot)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
@@ -239,6 +249,9 @@ fn main() {
     }
     if fat16_user_abi_test {
         println!("cargo:rustc-cfg=northstar_fat16_user_abi_test");
+    }
+    if fat16_process_test {
+        println!("cargo:rustc-cfg=northstar_fat16_process_test");
     }
     println!(
         "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",

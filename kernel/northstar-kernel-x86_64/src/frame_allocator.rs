@@ -370,6 +370,37 @@ impl FrameAllocator {
         None
     }
 
+    /// Allocate a physically contiguous run of free managed frames.
+    ///
+    /// The run is reserved only after a complete candidate has been found, so
+    /// failure leaves the bitmap and free count unchanged.
+    #[cfg(any(northstar_fat16_boot, test))]
+    pub fn allocate_contiguous(&mut self, count: usize) -> Option<usize> {
+        if count == 0 || count > self.free_count {
+            return None;
+        }
+        let mut run_start = 0usize;
+        let mut run_length = 0usize;
+        for frame in 0..FRAME_COUNT {
+            if self.is_managed(frame) && self.is_free(frame) {
+                if run_length == 0 {
+                    run_start = frame;
+                }
+                run_length += 1;
+                if run_length == count {
+                    for allocated in run_start..run_start + count {
+                        self.set_free(allocated, false);
+                    }
+                    self.free_count -= count;
+                    return Some(run_start);
+                }
+            } else {
+                run_length = 0;
+            }
+        }
+        None
+    }
+
     /// Return an allocated managed frame to the pool. Reserved frames cannot be released.
     pub fn release(&mut self, frame: usize) -> Result<(), FreeError> {
         if frame >= FRAME_COUNT || !self.is_managed(frame) {
@@ -464,4 +495,33 @@ pub fn decode_e820_entry(bytes: &[u8]) -> Option<E820Entry> {
 /// Clear a full page before it is handed to a task or page-table builder.
 pub fn zero_frame(frame: &mut [u8; PAGE_SIZE]) {
     frame.fill(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameAllocator;
+
+    #[test]
+    fn contiguous_allocation_reserves_and_releases_adjacent_frames() {
+        let mut allocator = FrameAllocator::with_limit(8).unwrap();
+        assert_eq!(allocator.allocate_contiguous(3), Some(0));
+        assert_eq!(allocator.free_count(), 5);
+        let frames = [0, 1, 2];
+        allocator.release_batch(&frames).unwrap();
+        assert_eq!(allocator.allocate_contiguous(3), Some(0));
+        assert_eq!(allocator.free_count(), 5);
+    }
+
+    #[test]
+    fn contiguous_allocation_failure_does_not_change_state() {
+        let mut allocator = FrameAllocator::with_limit(5).unwrap();
+        assert_eq!(allocator.allocate(), Some(0));
+        assert_eq!(allocator.allocate(), Some(1));
+        assert_eq!(allocator.allocate(), Some(2));
+        assert_eq!(allocator.allocate(), Some(3));
+        assert_eq!(allocator.allocate_contiguous(2), None);
+        assert_eq!(allocator.free_count(), 1);
+        assert_eq!(allocator.allocate_contiguous(0), None);
+        assert_eq!(allocator.free_count(), 1);
+    }
 }

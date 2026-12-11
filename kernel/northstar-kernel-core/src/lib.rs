@@ -180,8 +180,18 @@ const EMPTY_IPC_MAILBOX: IpcMailbox = IpcMailbox {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Syscall {
+    CreateRootTask {
+        job_id: u64,
+        run_id: u64,
+        session_id: u64,
+    },
     CreateTask {
         class: TaskClass,
+        job_id: u64,
+        run_id: u64,
+        session_id: u64,
+    },
+    SpawnChildTask {
         job_id: u64,
         run_id: u64,
         session_id: u64,
@@ -197,6 +207,9 @@ pub enum Syscall {
         exit_code: i32,
     },
     ReapTask {
+        task_id: TaskId,
+    },
+    WaitChild {
         task_id: TaskId,
     },
     ExitSelf {
@@ -248,11 +261,14 @@ pub enum KernelError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     KernelBoot,
+    CreateRootTask,
     CreateTask,
+    SpawnChildTask,
     StartTask,
     InspectTask,
     TerminateTask,
     ReapTask,
+    WaitChild,
     ExitSelf,
     YieldSelf,
     FaultSelf,
@@ -343,6 +359,7 @@ pub struct Kernel {
     timer_ticks: u64,
     timer_wakeups: u64,
     sleep_deadlines: [Option<u64>; MAX_TASKS],
+    waiting_for_child: [Option<TaskId>; MAX_TASKS],
     next_principal_id: u32,
     next_task_id: u32,
     next_ipc_sequence: u64,
@@ -400,6 +417,7 @@ impl Kernel {
             timer_ticks: 0,
             timer_wakeups: 0,
             sleep_deadlines: [None; MAX_TASKS],
+            waiting_for_child: [None; MAX_TASKS],
             next_principal_id: 2,
             next_task_id: 2,
             next_ipc_sequence: 1,
@@ -455,6 +473,9 @@ impl Kernel {
             Err(KernelError::IpcQueueFull) => Outcome::QueueFull,
         };
         let final_target = match result {
+            Ok(KernelReply::TaskBlocked(_)) if operation == Operation::WaitChild => {
+                requested_target
+            }
             Ok(
                 KernelReply::TaskCreated(task_id)
                 | KernelReply::TaskStarted(task_id)
@@ -462,9 +483,9 @@ impl Kernel {
                 | KernelReply::TaskTerminated(task_id)
                 | KernelReply::TaskReaped(task_id)
                 | KernelReply::TaskExited(task_id)
-                | KernelReply::TaskFaulted(task_id)
-                | KernelReply::TaskBlocked(task_id),
+                | KernelReply::TaskFaulted(task_id),
             ) => Some(task_id),
+            Ok(KernelReply::TaskBlocked(task_id)) => Some(task_id),
             Ok(KernelReply::Task(task)) => Some(task.id),
             Ok(KernelReply::MessageSent { recipient, .. }) => Some(recipient),
             Ok(KernelReply::MessageReceived(message)) => Some(message.sender),
@@ -610,11 +631,14 @@ impl Kernel {
 
     fn describe_call(call: Syscall) -> (Operation, Option<TaskId>) {
         match call {
+            Syscall::CreateRootTask { .. } => (Operation::CreateRootTask, None),
             Syscall::CreateTask { .. } => (Operation::CreateTask, None),
+            Syscall::SpawnChildTask { .. } => (Operation::SpawnChildTask, None),
             Syscall::StartTask { task_id } => (Operation::StartTask, Some(task_id)),
             Syscall::InspectTask { task_id } => (Operation::InspectTask, Some(task_id)),
             Syscall::TerminateTask { task_id, .. } => (Operation::TerminateTask, Some(task_id)),
             Syscall::ReapTask { task_id } => (Operation::ReapTask, Some(task_id)),
+            Syscall::WaitChild { task_id } => (Operation::WaitChild, Some(task_id)),
             Syscall::ExitSelf { .. } => (Operation::ExitSelf, None),
             Syscall::YieldSelf => (Operation::YieldSelf, None),
             Syscall::FaultSelf { .. } => (Operation::FaultSelf, None),
@@ -633,13 +657,53 @@ impl Kernel {
             .ok_or(KernelError::InvalidCaller)?;
 
         match call {
+            Syscall::CreateRootTask {
+                job_id,
+                run_id,
+                session_id,
+            } => {
+                if caller_task_id != ROOT_TASK_ID || principal.kind != PrincipalKind::OsRoot {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if self.task_count >= MAX_TASKS {
+                    return Err(KernelError::TaskTableFull);
+                }
+                let task_slot = self
+                    .tasks
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(KernelError::TaskTableFull)?;
+                let following_task_id = self
+                    .next_task_id
+                    .checked_add(1)
+                    .ok_or(KernelError::IdentifierExhausted)?;
+                let task_id = TaskId(self.next_task_id);
+                self.tasks[task_slot] = Some(TaskRecord {
+                    id: task_id,
+                    principal_id: principal.id,
+                    parent_task: Some(caller_task_id),
+                    class: TaskClass::SystemService,
+                    state: TaskState::Ready,
+                    job_id,
+                    run_id,
+                    session_id,
+                    exit_code: None,
+                });
+                self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
+                self.waiting_for_child[task_slot] = None;
+                self.task_count += 1;
+                self.next_task_id = following_task_id;
+                Ok(KernelReply::TaskCreated(task_id))
+            }
             Syscall::CreateTask {
                 class,
                 job_id,
                 run_id,
                 session_id,
             } => {
-                if !principal.capabilities.contains(Capabilities::TASK_CREATE) {
+                if caller_task_id != ROOT_TASK_ID
+                    || !principal.capabilities.contains(Capabilities::TASK_CREATE)
+                {
                     return Err(KernelError::PermissionDenied);
                 }
                 if self.task_count >= MAX_TASKS {
@@ -688,9 +752,52 @@ impl Kernel {
                 self.principals[principal_slot] = Some(child_principal);
                 self.tasks[task_slot] = Some(child_task);
                 self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
+                self.waiting_for_child[task_slot] = None;
                 self.principal_count += 1;
                 self.task_count += 1;
                 self.next_principal_id = following_principal_id;
+                self.next_task_id = following_task_id;
+                Ok(KernelReply::TaskCreated(task_id))
+            }
+            Syscall::SpawnChildTask {
+                job_id,
+                run_id,
+                session_id,
+            } => {
+                if caller_task_id == ROOT_TASK_ID
+                    || caller.state != TaskState::Running
+                    || principal.kind != PrincipalKind::OsRoot
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if self.task_count >= MAX_TASKS {
+                    return Err(KernelError::TaskTableFull);
+                }
+                let task_slot = self
+                    .tasks
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(KernelError::TaskTableFull)?;
+                let following_task_id = self
+                    .next_task_id
+                    .checked_add(1)
+                    .ok_or(KernelError::IdentifierExhausted)?;
+                let task_id = TaskId(self.next_task_id);
+                let child_task = TaskRecord {
+                    id: task_id,
+                    principal_id: principal.id,
+                    parent_task: Some(caller_task_id),
+                    class: caller.class,
+                    state: TaskState::Ready,
+                    job_id,
+                    run_id,
+                    session_id,
+                    exit_code: None,
+                };
+                self.tasks[task_slot] = Some(child_task);
+                self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
+                self.waiting_for_child[task_slot] = None;
+                self.task_count += 1;
                 self.next_task_id = following_task_id;
                 Ok(KernelReply::TaskCreated(task_id))
             }
@@ -760,6 +867,7 @@ impl Kernel {
                 self.tasks[target_slot] = Some(target);
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 self.sleep_deadlines[target_slot] = None;
+                self.wake_waiting_parent(task_id);
                 if is_self {
                     Ok(KernelReply::TaskExited(task_id))
                 } else {
@@ -781,20 +889,58 @@ impl Kernel {
                 ) {
                     return Err(KernelError::InvalidTaskState);
                 }
-                let principal_slot = self
-                    .principals
+                let principal_is_shared = self
+                    .tasks
                     .iter()
-                    .position(|record| {
-                        record.is_some_and(|record| record.id == target.principal_id)
-                    })
-                    .ok_or(KernelError::InvalidCaller)?;
+                    .flatten()
+                    .any(|task| task.id != task_id && task.principal_id == target.principal_id);
+                let principal_slot = if principal_is_shared {
+                    None
+                } else {
+                    Some(
+                        self.principals
+                            .iter()
+                            .position(|record| {
+                                record.is_some_and(|record| record.id == target.principal_id)
+                            })
+                            .ok_or(KernelError::InvalidCaller)?,
+                    )
+                };
                 self.tasks[target_slot] = None;
-                self.principals[principal_slot] = None;
+                if let Some(principal_slot) = principal_slot {
+                    self.principals[principal_slot] = None;
+                    self.principal_count -= 1;
+                }
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 self.sleep_deadlines[target_slot] = None;
+                self.waiting_for_child[target_slot] = None;
                 self.task_count -= 1;
-                self.principal_count -= 1;
                 Ok(KernelReply::TaskReaped(task_id))
+            }
+            Syscall::WaitChild { task_id } => {
+                if caller_task_id == ROOT_TASK_ID || caller.state != TaskState::Running {
+                    return Err(KernelError::PermissionDenied);
+                }
+                let target_slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                let target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
+                if target.parent_task != Some(caller_task_id) {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if matches!(
+                    target.state,
+                    TaskState::Exited | TaskState::Terminated | TaskState::Faulted
+                ) {
+                    return Ok(KernelReply::Task(target));
+                }
+                let caller_slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                let mut blocked = caller;
+                blocked.state = TaskState::Blocked;
+                self.tasks[caller_slot] = Some(blocked);
+                self.waiting_for_child[caller_slot] = Some(task_id);
+                self.sleep_deadlines[caller_slot] = None;
+                Ok(KernelReply::TaskBlocked(caller_task_id))
             }
             Syscall::ExitSelf { exit_code } => {
                 if !principal
@@ -818,6 +964,7 @@ impl Kernel {
                 self.tasks[target_slot] = Some(target);
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 self.sleep_deadlines[target_slot] = None;
+                self.wake_waiting_parent(caller_task_id);
                 Ok(KernelReply::TaskExited(caller_task_id))
             }
             Syscall::YieldSelf => {
@@ -889,6 +1036,7 @@ impl Kernel {
                 self.tasks[target_slot] = Some(target);
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 self.sleep_deadlines[target_slot] = None;
+                self.wake_waiting_parent(caller_task_id);
                 Ok(KernelReply::TaskFaulted(caller_task_id))
             }
             Syscall::SendMessage {
@@ -976,6 +1124,28 @@ impl Kernel {
                 Ok(KernelReply::MessageReceived(message))
             }
         }
+    }
+
+    fn wake_waiting_parent(&mut self, child_task_id: TaskId) {
+        let Some(child) = self.task_record(child_task_id) else {
+            return;
+        };
+        let Some(parent_task_id) = child.parent_task else {
+            return;
+        };
+        let Some(parent_slot) = self.task_slot(parent_task_id) else {
+            return;
+        };
+        if self.waiting_for_child[parent_slot] != Some(child_task_id) {
+            return;
+        }
+        if let Some(mut parent) = self.tasks[parent_slot] {
+            if parent.state == TaskState::Blocked {
+                parent.state = TaskState::Ready;
+                self.tasks[parent_slot] = Some(parent);
+            }
+        }
+        self.waiting_for_child[parent_slot] = None;
     }
 
     fn task_slot(&self, task_id: TaskId) -> Option<usize> {
@@ -1067,6 +1237,24 @@ mod tests {
             },
         )
         .expect("root can create a skill task")
+        {
+            KernelReply::TaskCreated(task_id) => task_id,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        dispatch_root(kernel, Syscall::StartTask { task_id }).expect("root can start a task");
+        task_id
+    }
+
+    fn create_running_root_service(kernel: &mut Kernel) -> TaskId {
+        let task_id = match dispatch_root(
+            kernel,
+            Syscall::CreateRootTask {
+                job_id: 901,
+                run_id: 902,
+                session_id: 903,
+            },
+        )
+        .expect("kernel root can create a root-owned service task")
         {
             KernelReply::TaskCreated(task_id) => task_id,
             other => panic!("unexpected reply: {other:?}"),
@@ -1939,6 +2127,190 @@ mod tests {
                 .unwrap()
                 .outcome,
             Outcome::Blocked
+        );
+    }
+
+    #[test]
+    fn root_principal_parent_spawns_root_child_and_waits_for_exit() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let unrelated_parent = create_running_skill(&mut kernel);
+        let parent_principal = kernel.task_record(parent).unwrap().principal_id;
+        let parent_context = SyscallContext::from_kernel_current_task(parent);
+        let child = match kernel
+            .dispatch(
+                parent_context,
+                Syscall::SpawnChildTask {
+                    job_id: 12,
+                    run_id: 23,
+                    session_id: 34,
+                },
+            )
+            .unwrap()
+        {
+            KernelReply::TaskCreated(task_id) => task_id,
+            other => panic!("unexpected child spawn reply: {other:?}"),
+        };
+        let child_record = kernel.task_record(child).unwrap();
+        assert_eq!(child_record.parent_task, Some(parent));
+        assert_eq!(child_record.class, TaskClass::SystemService);
+        assert_eq!(child_record.principal_id, parent_principal);
+        assert_eq!(child_record.state, TaskState::Ready);
+        let child_principal = kernel.principal_record(child_record.principal_id).unwrap();
+        assert_eq!(child_principal.kind, PrincipalKind::OsRoot);
+        assert_eq!(child_principal.capabilities, Capabilities::ROOT);
+        assert_eq!(
+            kernel.dispatch(
+                parent_context,
+                Syscall::CreateTask {
+                    class: TaskClass::UntrustedSkill,
+                    job_id: 1,
+                    run_id: 1,
+                    session_id: 1,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(unrelated_parent),
+                Syscall::WaitChild { task_id: child },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            kernel.dispatch(parent_context, Syscall::WaitChild { task_id: child }),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        let wait_audit = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        assert_eq!(wait_audit.actor_task, Some(parent));
+        assert_eq!(wait_audit.target_task, Some(child));
+        assert_eq!(wait_audit.operation, Operation::WaitChild);
+        assert_eq!(wait_audit.outcome, Outcome::Blocked);
+        assert_eq!(
+            kernel.task_record(parent).unwrap().state,
+            TaskState::Blocked
+        );
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: child }).unwrap();
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(child),
+                Syscall::ExitSelf { exit_code: 23 },
+            ),
+            Ok(KernelReply::TaskExited(child))
+        );
+        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Ready);
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        assert_eq!(
+            kernel.dispatch(parent_context, Syscall::WaitChild { task_id: child }),
+            Ok(KernelReply::Task(TaskRecord {
+                state: TaskState::Exited,
+                exit_code: Some(23),
+                ..child_record
+            }))
+        );
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: child }),
+            Ok(KernelReply::TaskReaped(child))
+        );
+        assert!(kernel.task_record(child).is_none());
+        assert_eq!(
+            kernel.principal_record(parent_principal).unwrap().kind,
+            PrincipalKind::OsRoot
+        );
+        assert_eq!(kernel.principal_count, 2);
+        assert!(kernel.audit_records().any(|record| {
+            record.operation == Operation::SpawnChildTask
+                && record.actor_task == Some(parent)
+                && record.target_task == Some(child)
+                && record.outcome == Outcome::Success
+        }));
+    }
+
+    #[test]
+    fn untrusted_parent_cannot_spawn_a_root_child_or_consume_a_task_slot() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_skill(&mut kernel);
+        let before_count = kernel.task_count();
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::SpawnChildTask {
+                    job_id: 1,
+                    run_id: 2,
+                    session_id: 3,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(kernel.task_count(), before_count);
+        assert_eq!(
+            kernel.task_record(parent).unwrap().principal_id,
+            PrincipalId(2)
+        );
+        assert_eq!(
+            kernel
+                .audit_record(kernel.audit_count() - 1)
+                .unwrap()
+                .outcome,
+            Outcome::Denied
+        );
+    }
+
+    #[test]
+    fn child_fault_wakes_only_the_parent_waiting_for_that_child() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let child = match kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::SpawnChildTask {
+                    job_id: 1,
+                    run_id: 1,
+                    session_id: 1,
+                },
+            )
+            .unwrap()
+        {
+            KernelReply::TaskCreated(task_id) => task_id,
+            other => panic!("unexpected child spawn reply: {other:?}"),
+        };
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::WaitChild { task_id: child },
+            ),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: child }).unwrap();
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(child),
+                Syscall::FaultSelf {
+                    fault_code: 0x000e_0005
+                },
+            ),
+            Ok(KernelReply::TaskFaulted(child))
+        );
+        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Ready);
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        let result = kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::WaitChild { task_id: child },
+            )
+            .unwrap();
+        assert!(matches!(
+            result,
+            KernelReply::Task(TaskRecord {
+                state: TaskState::Faulted,
+                exit_code: Some(0x000e_0005),
+                ..
+            })
+        ));
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: child }),
+            Ok(KernelReply::TaskReaped(child))
         );
     }
 
