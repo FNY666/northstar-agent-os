@@ -1,6 +1,6 @@
 # northstar-kernel
 
-Northstar Agent OS 的本地内核 v0.5c（runtime 接入 v0.6）：**进程表 + 调度器 + POSIX 子进程监督器 + 可选 cgroup v2 资源治理 + 可选 Landlock 文件系统隔离 + 可选 seccomp 系统调用拒绝列表 + 可选 user/mount/PID namespace + 可选 rootfs/pivot_root + 常驻 watch**。
+Northstar Agent OS 的本地内核 v0.8（runtime 接入 v0.6，资源预算 v0.7）：**进程表 + 调度器 + POSIX 子进程监督器 + 可选 cgroup v2 资源治理 + 可选 Landlock 文件系统隔离 + 可选 seccomp 系统调用拒绝列表 + 可选 user/mount/PID namespace + 可选 rootfs/pivot_root + 递归只读 rootfs bind + 常驻 watch**。
 
 它回答的是操作系统最基础的问题，而不是“模型该说什么”：
 
@@ -194,7 +194,7 @@ cd components/northstar-kernel
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-当前 74 个测试（1 项 x86_64 专用测试在 aarch64 上跳过），覆盖：契约校验、状态迁移、成功/非零退出/启动失败（含 `SubprocessError`）、超时进程组击杀、信号、并发上限、单例锁、重开持久化、cgroup 限额写入/统计解析/fail-closed、状态文件原子写/校验、常驻 watch 的提交/空闲/超时/优雅停机、Landlock 契约/持久化/损坏记录/真实允许与拒绝/非 Linux 与旧 ABI fail-closed、seccomp 默认 profile/非 Linux/未知架构/未知系统调用 fail-closed/真实子进程拒绝/与 Landlock 组合/不可用启动失败、namespace 真实 L/I/T 身份/私有 `/proc`/Landlock 组合/seccomp 组合/I 退出清理/目标 mount 被拒绝/cgroup 预迁移/不可用启动失败/非 Linux fail-closed、rootfs 真实视图/宿主根不可见/私有 tmp/Landlock 拒绝/暂存目录清理/额外只读 bind/最小 `/dev`/组合校验、CLI 端到端（含资源、隔离、namespace、rootfs 与 rootfs-bind 参数）。
+当前 74 个测试（1 项 x86_64 专用测试在 aarch64 上跳过），覆盖：契约校验、状态迁移、成功/非零退出/启动失败（含 `SubprocessError`）、超时进程组击杀、信号、并发上限、单例锁、重开持久化、cgroup 限额写入/统计解析/fail-closed、状态文件原子写/校验、常驻 watch 的提交/空闲/超时/优雅停机、Landlock 契约/持久化/损坏记录/真实允许与拒绝/非 Linux 与旧 ABI fail-closed、seccomp 默认 profile/非 Linux/未知架构/未知系统调用 fail-closed/真实子进程拒绝/与 Landlock 组合/不可用启动失败、namespace 真实 L/I/T 身份/私有 `/proc`/Landlock 组合/seccomp 组合/I 退出清理/目标 mount 被拒绝/cgroup 预迁移/不可用启动失败/非 Linux fail-closed、rootfs 真实视图/宿主根不可见/私有 tmp/Landlock 拒绝/暂存目录清理/额外只读 bind/最小 `/dev`/组合校验、mountinfo 只读断言（`/usr`、`/etc`、额外 bind 为 `ro`，`/workspace` 为 `rw`）、CLI 端到端（含资源、隔离、namespace、rootfs 与 rootfs-bind 参数）。
 
 ## 路线
 
@@ -205,6 +205,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 - v0.5b：实现 L（launcher）/I（PID 1 init）/T（PID 2 target）三层，组合 user + mount + PID namespace、私有 `/proc`、Landlock 和 seccomp；cgroup 在 fork 前预迁移；默认关闭，显式请求，失败即拒绝。
 - v0.5c（已完成）：在 namespace 之上增加可选 rootfs：I 在嵌套 mount namespace 中挂 tmpfs 根、只读 bind 系统目录、bind cwd 到 `/workspace`、挂私有 `/proc` 和 `/tmp`，`pivot_root` 后 detach 旧根；T 在 Landlock 中追加 `/tmp` 可写规则；L 清理暂存目录。rootfs 是宿主系统树的受控视图，不是独立镜像，不含 `/dev`/`/sys`/`/run`，没有大小配额。设计、伪代码和平台策略见 [namespace launcher](../../docs/architecture/namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](../../docs/architecture/namespace-isolation-evaluation.zh-CN.md)。
 - v0.6（已完成）：把 rootfs 接入 `northstar run --kernel`；增加只读 rootfs 额外 bind、最小 `/dev`、rootfs 根目录/设备 Landlock 遍历规则、runtime checkout 自动 bind、guest 路径改写、子进程环境翻译和真实外部 workspace 集成测试。内核测试 74 项；runtime 包装测试 16 项。
-- v0.7（本轮）：runtime 把内存/PID/CPU 预算传入内核 `ResourceLimits`，覆盖整个 L/I/T 进程树；cgroup 不可写即拒绝；host 能力不足统一返回配置错误 64。
+- v0.7（已完成）：runtime 把内存/PID/CPU 预算传入内核 `ResourceLimits`，覆盖整个 L/I/T 进程树；cgroup 不可写即拒绝；host 能力不足统一返回配置错误 64。
+- v0.8（本轮）：rootfs 系统目录与额外 bind 在 `MS_BIND|MS_REC` 后用 `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` 递归只读；旧 libc/内核回退 `MS_REMOUNT|MS_RDONLY`，顶层仍只读；测试接受 `EROFS` 并用 mountinfo 断言 `ro`/`rw`。
 - v1：接入 durable-run 的 run lease / step journal，为重复提交提供幂等键。
 - v2：让内核成为 agent run 的默认进程管理层，并补 network/UTS/IPC/cgroup namespace 与持久化 rootfs。

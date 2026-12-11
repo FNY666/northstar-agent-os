@@ -932,6 +932,17 @@ print('home=%s' % pathlib.Path('/home').exists())
 print('oldroot=%s' % pathlib.Path('/.oldroot').exists())
 print('host-tmp-secret=%s' % pathlib.Path({str(host_tmp_secret)!r}).exists())
 print('etc-hostname=' + pathlib.Path('/etc/hostname').read_text().strip())
+
+def mount_options(target):
+    for line in pathlib.Path('/proc/self/mountinfo').read_text().splitlines():
+        fields = line.split()
+        if len(fields) > 5 and fields[4] == target:
+            return fields[5]
+    return 'missing'
+
+print('etc-mount=' + mount_options('/etc'))
+print('usr-mount=' + mount_options('/usr'))
+print('workspace-mount=' + mount_options('/workspace'))
 pathlib.Path('inside.txt').write_text('workspace-ok')
 print('workspace=ok')
 pathlib.Path({str(target_tmp_file)!r}).write_text('tmp-ok')
@@ -939,7 +950,7 @@ print('tmp=ok')
 try:
     pathlib.Path('/etc/northstar-denied').write_text('denied')
     print('etc-write=ok')
-except PermissionError:
+except OSError:
     print('etc-write=denied')
 libc = ctypes.CDLL(None, use_errno=True)
 libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
@@ -966,6 +977,9 @@ print('mount=%d errno=%d' % (result, ctypes.get_errno()))
                 self.assertIn("oldroot=False", log)
                 self.assertIn("host-tmp-secret=False", log)
                 self.assertIn("etc-hostname=", log)
+                self.assertIn("etc-mount=ro", log)
+                self.assertIn("usr-mount=ro", log)
+                self.assertIn("workspace-mount=rw", log)
                 self.assertIn("workspace=ok", log)
                 self.assertIn("tmp=ok", log)
                 self.assertIn("etc-write=denied", log)
@@ -994,10 +1008,14 @@ path = pathlib.Path('/opt/northstar-extra/marker.txt')
 print('marker=' + path.read_text())
 print('host-path=' + str(pathlib.Path({str(extra)!r}).exists()))
 print('workspace=' + str(pathlib.Path('/workspace').is_dir()))
+for line in pathlib.Path('/proc/self/mountinfo').read_text().splitlines():
+    fields = line.split()
+    if len(fields) > 5 and fields[4] == '/opt/northstar-extra':
+        print('extra-mount=' + fields[5])
 try:
     pathlib.Path('/opt/northstar-extra/written.txt').write_text('denied')
     print('write=ok')
-except PermissionError:
+except OSError:
     print('write=denied')
 """
             policy = IsolationPolicy(
@@ -1015,6 +1033,7 @@ except PermissionError:
                 self.assertIn("marker=extra-ok", log)
                 self.assertIn("host-path=False", log)
                 self.assertIn("workspace=True", log)
+                self.assertIn("extra-mount=ro", log)
                 self.assertIn("write=denied", log)
                 detail = [
                     event["detail"]

@@ -1,6 +1,6 @@
-# Agent OS 内核：进程、调度与监督（v0.5c + v0.6 runtime 接入）
+# Agent OS 内核：进程、调度与监督（v0.5c + v0.6 runtime 接入 + v0.8 rootfs 加固）
 
-> 状态：2026-12-11 实现 v0.5c，并在 v0.6 接入 `northstar run --kernel`，v0.7 增加 runtime 资源预算。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 74 项（1 项 x86_64 专用测试在 aarch64 上跳过）；runtime 包装测试 16 项。v0.5c 的 L/I/T 启动协议、rootfs/pivot_root 与跨平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
+> 状态：2026-12-11 实现 v0.5c，并在 v0.6 接入 `northstar run --kernel`，v0.7 增加 runtime 资源预算，v0.8 把 rootfs 系统目录与额外 bind 升级为递归只读挂载。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 74 项（1 项 x86_64 专用测试在 aarch64 上跳过）；runtime 包装测试 16 项。v0.5c 的 L/I/T 启动协议、rootfs/pivot_root 与跨平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
 
 ## 1. 为什么 Agent OS 需要内核层
 
@@ -189,7 +189,8 @@ v0.6 已把内核接入 `northstar run --kernel`，但保持组件边界：`kern
 | v0.5b | L/I/T launcher、user+mount+PID namespace、私有 `/proc`、Landlock/seccomp 组合、cgroup 预迁移；67 项测试 | 真实 PID 2/PPID 1/私有 proc；失败即拒绝；目标 mount 被 Landlock 拒绝；双架构语义一致 |
 | v0.5c（已完成） | 可选 rootfs + rootless `pivot_root`：tmpfs 根、只读系统目录 bind、`/workspace`、私有 `/tmp`、嵌套 mount namespace、Landlock `/tmp` 规则、L 侧清理；71 项测试 | 目标 cwd `/workspace`、宿主根不可见、私有 proc/tmp、`/etc` 可读、workspace/tmp 可写、Landlock 拒绝 `/etc` 写与 mount、暂存目录清理 |
 | v0.6（已完成） | `northstar run --kernel`：runtime 包装、guest 路径改写、runtime checkout 自动只读 bind、最小 `/dev`、rootfs 根/设备 Landlock 规则、额外 rootfs bind；74 项内核测试 + 16 项 runtime 包装测试 | 真实 scripted run 在 checkout 外 workspace 中 `pwd=/workspace`、Write 落盘、session 持久化；宿主路径不可见；不可用即拒绝 |
-| v0.7（本轮） | runtime 资源预算：`--kernel-memory-mb`/`--kernel-pids-max`/`--kernel-cpu-quota-us` 传入 cgroup v2 `ResourceLimits`，覆盖 L/I/T 进程树；`--kernel-cgroup-root` 支持委托挂载点；能力不足返回 64 | 真实内核 run 写入 `memory.max`/`pids.max`/`cpu.max`；cgroup 不可写即拒绝；预算不影响 rootfs 与 Landlock |
+| v0.7（已完成） | runtime 资源预算：`--kernel-memory-mb`/`--kernel-pids-max`/`--kernel-cpu-quota-us` 传入 cgroup v2 `ResourceLimits`，覆盖 L/I/T 进程树；`--kernel-cgroup-root` 支持委托挂载点；能力不足返回 64 | 真实内核 run 写入 `memory.max`/`pids.max`/`cpu.max`；cgroup 不可写即拒绝；预算不影响 rootfs 与 Landlock |
+| v0.8（本轮） | rootfs 只读加固：系统目录与额外 bind 在 `MS_BIND|MS_REC` 后用 `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` 递归只读；旧内核回退 `MS_REMOUNT|MS_RDONLY` | mountinfo 显示 `/usr`、`/etc` 与额外 bind 为 `ro`，`/workspace` 为 `rw`；写入返回 `EROFS`；74 项内核测试通过 |
 | v1 | 接入 durable-run 的 run lease / step journal | 崩溃后 `lost` 可解释；重复提交有幂等键 |
 | v2 | 成为 agent run 的默认进程管理层，补 network/UTS/IPC/cgroup namespace 与持久化 rootfs | 多 run 并发、信号、审计端到端 |
 

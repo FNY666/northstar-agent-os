@@ -235,4 +235,12 @@ python3 tests/docbuild.py verify
 - 真实验证：在本地用 fake cgroup v2 目录运行真实 scripted agent，确认 `memory.max=268435456`、`pids.max=32`、`cpu.max=50000 200000`，run 退出码 0；cgroup 缺失时返回 64。该测试在本机实际执行，在 CI runner 不支持 rootless namespace 时明确 skip。
 - 测试：`tests/test_kernel_run.py` 从 10 项增至 **16 项**；runtime 全量 **19,781 项通过**（跳过 25），内核仍为 **74 项通过**（跳过 1）。
 - 验证（2026-12-11 最终复跑）：完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 74（跳过 1）、runtime 19,781（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 **21,493 项**；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,911 个模块）；`sh examples/install_smoke.sh` 退出码 0（七个本地 wheel + 内核入口）。
+- CI：提交 `b3d5bd23` 对应的 Northstar tests、Security contract tests、Network red-team security gate 三个 GitHub Actions workflow 均已完成且结论为 success。
 - 限制：资源预算依赖 cgroup v2 的委托挂载与写权限；不创建 cgroup namespace，仍没有 network/UTS/IPC/time namespace；rootfs 仍是宿主系统树视图，没有持久化镜像或大小配额。
+
+## 2026-12-11 进程内核 v0.8：rootfs 只读挂载加固
+
+- v0.8 把 rootfs 的 `/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc` 系统目录 bind 和所有 `--rootfs-bind` 从“Landlock 只读规则”升级为真正的只读挂载：先 `MS_BIND|MS_REC` 建立 bind，再用 `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` 把整个挂载树设为只读。
+- 兼容性：libc 或内核不支持 `mount_setattr` 时回退到 `MS_BIND|MS_REMOUNT|MS_RDONLY`，至少保护顶层挂载；该回退只覆盖顶层，嵌套 submount 的只读边界仍由 Landlock 规则保证。
+- 测试：`test_rootfs_pivots_into_private_view` 和 `test_rootfs_extra_bind_is_visible_but_read_only` 现在接受只读挂载返回的 `EROFS`（不再只捕获 Landlock 的 `EACCES`），并读取 `/proc/self/mountinfo` 断言 `/etc`、`/usr` 与额外 bind 的挂载选项包含 `ro`，`/workspace` 保持 `rw`。
+- 验证（2026-12-11 复跑）：完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 74（跳过 1）、runtime 19,781（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 **21,493 项**；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,911 个模块）；`sh examples/install_smoke.sh` 退出码 0（七个本地 wheel + 内核入口）。该加固不改变 runtime 参数和 cgroup 预算语义，也不把 rootfs 变成独立镜像。

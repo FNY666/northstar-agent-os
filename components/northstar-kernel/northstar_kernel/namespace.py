@@ -48,11 +48,17 @@ _CLONE_NEWUSER = 0x10000000
 
 _MS_REC = 0x4000
 _MS_BIND = 0x1000
+_MS_RDONLY = 0x1
+_MS_REMOUNT = 0x20
 _MS_PRIVATE = 1 << 18
 _MS_NOSUID = 0x2
 _MS_NODEV = 0x4
 _MS_NOEXEC = 0x8
 _MNT_DETACH = 0x2
+
+_AT_FDCWD = -100
+_AT_RECURSIVE = 0x8000
+_MOUNT_ATTR_RDONLY = 0x1
 
 _ROOTFS_SYSTEM_DIRS = ("usr", "bin", "sbin", "lib", "lib64", "etc")
 _ROOTFS_DEVICES = ("null", "zero", "random", "urandom")
@@ -61,6 +67,17 @@ _EXIT_NAMESPACE = 126
 _EXIT_EXEC = 127
 
 _LIBC: ctypes.CDLL | None = None
+
+
+class _MountAttr(ctypes.Structure):
+    """Linux ``struct mount_attr`` from ``linux/mount.h``."""
+
+    _fields_ = [
+        ("attr_set", ctypes.c_uint64),
+        ("attr_clr", ctypes.c_uint64),
+        ("propagation", ctypes.c_uint64),
+        ("userns_fd", ctypes.c_uint64),
+    ]
 
 
 class NamespaceUnavailable(RuntimeError):
@@ -121,6 +138,42 @@ def _mount(
         flags,
         None,
     )
+
+
+def _mount_setattr_read_only(target: str | Path) -> bool:
+    """Make a bind mount and all of its submounts read-only.
+
+    ``mount_setattr(AT_RECURSIVE)`` is the only interface that atomically
+    applies a mount attribute to a whole mount tree.  Older libc/kernel
+    combinations may not expose it; return ``False`` so the caller can fall
+    back to a top-level ``MS_REMOUNT|MS_RDONLY``.
+    """
+    libc = _libc()
+    if not hasattr(libc, "mount_setattr"):
+        return False
+    libc.mount_setattr.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+        ctypes.POINTER(_MountAttr),
+        ctypes.c_size_t,
+    ]
+    libc.mount_setattr.restype = ctypes.c_int
+    attributes = _MountAttr(attr_set=_MOUNT_ATTR_RDONLY, attr_clr=0, propagation=0, userns_fd=0)
+    ctypes.set_errno(0)
+    result = libc.mount_setattr(
+        _AT_FDCWD,
+        os.fsencode(str(target)),
+        _AT_RECURSIVE,
+        ctypes.byref(attributes),
+        ctypes.sizeof(attributes),
+    )
+    if result == 0:
+        return True
+    error = ctypes.get_errno()
+    if error in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+        return False
+    raise NamespaceUnavailable(_errno_message(f"mount_setattr({target}, readonly)", error))
 
 
 def _write_text(path: str | Path, text: str) -> None:
@@ -323,6 +376,33 @@ class NamespaceLauncher:
         shutil.rmtree(self.rootfs_path, ignore_errors=True)
         self.rootfs_path = None
 
+    @staticmethod
+    def _bind_read_only(source: str | Path, destination: str | Path, label: str) -> None:
+        """Bind ``source`` and make the resulting mount tree read-only.
+
+        A bind mount inherits the source's writable flag.  Landlock already
+        denies writes to these paths, but the mount itself should not remain
+        writable if the LSM is bypassed or a future backend lacks Landlock.
+        ``mount_setattr(AT_RECURSIVE)`` covers nested submounts when the kernel
+        supports it; the ``MS_REMOUNT`` fallback protects the top-level mount
+        on older kernels.
+        """
+        _check(
+            _mount(source, destination, None, _MS_BIND | _MS_REC),
+            f"bind({label})",
+        )
+        if _mount_setattr_read_only(destination):
+            return
+        _check(
+            _mount(
+                None,
+                destination,
+                None,
+                _MS_BIND | _MS_REMOUNT | _MS_RDONLY,
+            ),
+            f"remount({label}, readonly)",
+        )
+
     def _write_id_maps(self) -> None:
         # The outer IDs must be captured before unshare.  After unshare, but
         # before the map is written, getuid() reports the overflow UID 65534.
@@ -394,10 +474,7 @@ class NamespaceLauncher:
                 destination.mkdir()
             except OSError as error:
                 raise NamespaceUnavailable(f"cannot create rootfs {destination}: {error}") from error
-            _check(
-                _mount(resolved, destination, None, _MS_BIND | _MS_REC),
-                f"bind({source})",
-            )
+            self._bind_read_only(resolved, destination, str(source))
 
         # The runtime and every subprocess need /dev/null; without it Python's
         # subprocess.Popen fails before the Shell tool can run.  Bind only the
@@ -443,10 +520,7 @@ class NamespaceLauncher:
                 raise NamespaceUnavailable(
                     f"cannot create rootfs bind destination {destination}: {error}"
                 ) from error
-            _check(
-                _mount(source, destination_path, None, _MS_BIND | _MS_REC),
-                f"bind({destination})",
-            )
+            self._bind_read_only(source, destination_path, destination)
 
         for name in ("proc", "tmp", "workspace", ".oldroot"):
             try:
