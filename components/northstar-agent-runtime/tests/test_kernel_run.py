@@ -22,9 +22,11 @@ from support import text_turn, tool_turn
 
 from cli import USAGE_ERROR, main
 from kernel_run import (
+    GUEST_PYTHON,
     GUEST_RUNTIME,
     GUEST_WORKSPACE,
     KernelRunError,
+    _python_guest,
     child_environment,
     rewrite_argv,
     run_under_kernel,
@@ -148,6 +150,23 @@ class RewriteTests(unittest.TestCase):
         self.assertEqual(child["OPENAI_API_KEY"], "secret")
         self.assertIn("/usr/bin", child["PATH"].split(os.pathsep))
         self.assertIn("/workspace/bin", child["PATH"].split(os.pathsep))
+
+    def test_external_python_prefix_is_bound_read_only(self):
+        prefix = Path(self.temp.name) / "toolcache" / "python"
+        executable = prefix / "bin" / "python3.12"
+        executable.parent.mkdir(parents=True)
+        executable.write_text("", encoding="utf-8")
+        guest, binds, read_only = _python_guest(
+            str(executable),
+            self.workspace,
+            RUNTIME_DIR,
+            GUEST_RUNTIME,
+            prefix=prefix,
+        )
+        resolved = prefix.resolve()
+        self.assertEqual(guest, f"{GUEST_PYTHON}/bin/python3.12")
+        self.assertEqual(binds, ((str(resolved), GUEST_PYTHON),))
+        self.assertEqual(read_only, (str(resolved),))
 
 
 class MainTests(unittest.TestCase):

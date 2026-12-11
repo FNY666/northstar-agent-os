@@ -98,6 +98,11 @@ The adapter in `kernel_run.py`:
   safely;
 - exposes a runtime checkout outside the workspace at `/opt/northstar-runtime`
   through an extra read-only rootfs bind plus a matching Landlock read rule;
+- when the interpreter lives in a self-contained prefix outside the workspace
+  and system trees (pyenv, CI toolcache, a standalone Python build), binds that
+  prefix read-only at `/opt/northstar-python` and executes the interpreter
+  through the same relative path, so its stdlib and extension modules resolve
+  inside the guest;
 - translates `PYTHONPATH`, `PATH`, `LD_LIBRARY_PATH`, `VIRTUAL_ENV` and `HOME`
   into the guest view and drops host-only entries, so a host path cannot leak
   into a child through the environment;
@@ -1793,10 +1798,10 @@ The test runner dependency is kept separate from runtime requirements. After
 installing it, the suite itself is offline and deterministic: the scripted
 provider is the only model, and `test_integration_sidecar.py` runs the real
 sidecar `serve()` over a Unix socket with a 100,000-Chinese-character prompt.
-`tests/test_kernel_run.py` adds nine cases: path/environment rewriting and
-refusals, CLI delegation, and one real scripted run in a temporary workspace
-outside the checkout (which exercises the automatic `/opt/northstar-runtime`
-bind and the guest `/workspace` view).
+`tests/test_kernel_run.py` adds ten cases: path/environment rewriting and
+refusals, CLI delegation, external Python-prefix mapping, and one real scripted
+run in a temporary workspace outside the checkout (which exercises the
+automatic `/opt/northstar-runtime` bind and the guest `/workspace` view).
 
 The TypeScript face adds 57 more, run without a build step or a package install:
 

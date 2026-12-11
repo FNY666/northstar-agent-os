@@ -37,6 +37,7 @@ from typing import Iterable, Sequence
 KERNEL_CHILD_ENV = "NORTHSTAR_KERNEL_CHILD"
 GUEST_WORKSPACE = "/workspace"
 GUEST_RUNTIME = "/opt/northstar-runtime"
+GUEST_PYTHON = "/opt/northstar-python"
 DEFAULT_KERNEL_TIMEOUT = 24 * 3600.0
 
 #: Trees that the v0.5c rootfs exposes read-only.  A path below one of these
@@ -220,21 +221,56 @@ def _runtime_guest(runtime_dir: Path, workspace: Path) -> tuple[str, tuple[tuple
     return GUEST_RUNTIME, ((str(runtime_dir), GUEST_RUNTIME),), (str(runtime_dir),)
 
 
-def _python_guest(executable: str, workspace: Path, runtime_dir: Path, runtime_guest: str) -> str:
+def _python_guest(
+    executable: str,
+    workspace: Path,
+    runtime_dir: Path,
+    runtime_guest: str,
+    *,
+    prefix: Path | None = None,
+) -> tuple[str, tuple[tuple[str, str], ...], tuple[str, ...]]:
+    """Map the interpreter and, when needed, bind its installation prefix.
+
+    A system Python is already covered by the rootfs's read-only system
+    trees.  A pyenv, CI toolcache or other self-contained prefix is not, so
+    bind that prefix read-only at ``/opt/northstar-python`` and execute the
+    interpreter through the same relative path.  Python then discovers its
+    stdlib and extension modules below the guest prefix.
+    """
     path = Path(executable).resolve()
     if _is_under(path, workspace):
         relative = path.relative_to(workspace)
-        return GUEST_WORKSPACE if not relative.parts else f"{GUEST_WORKSPACE}/{relative.as_posix()}"
+        return (
+            GUEST_WORKSPACE if not relative.parts else f"{GUEST_WORKSPACE}/{relative.as_posix()}",
+            (),
+            (),
+        )
     for root_name in SYSTEM_TREES:
         if _is_under(path, Path(root_name)):
-            return str(path)
+            return str(path), (), ()
     if _is_under(path, runtime_dir):
         relative = path.relative_to(runtime_dir)
-        return f"{runtime_guest}/{relative.as_posix()}"
+        return f"{runtime_guest}/{relative.as_posix()}", (), ()
+    python_prefix = Path(sys.prefix).expanduser() if prefix is None else prefix
+    try:
+        python_prefix = python_prefix.resolve()
+    except OSError:
+        python_prefix = Path("/")
+    if (
+        python_prefix != Path("/")
+        and python_prefix.is_dir()
+        and _is_under(path, python_prefix)
+    ):
+        relative = path.relative_to(python_prefix)
+        return (
+            f"{GUEST_PYTHON}/{relative.as_posix()}",
+            ((str(python_prefix), GUEST_PYTHON),),
+            (str(python_prefix),),
+        )
     raise KernelRunError(
         f"the Python executable {str(path)!r} is outside the kernel-visible "
-        "workspace, runtime and system trees; use a system Python or place the "
-        "interpreter under the workspace"
+        "workspace, runtime, system trees and its own installation prefix; "
+        "use a system Python or place the interpreter under the workspace"
     )
 
 
@@ -436,7 +472,14 @@ def run_under_kernel(
 
     runtime_dir = Path(__file__).resolve().parent
     runtime_guest, binds, read_only = _runtime_guest(runtime_dir, host_workspace)
-    python_guest = _python_guest(sys.executable, host_workspace, runtime_dir, runtime_guest)
+    python_guest, python_binds, python_read_only = _python_guest(
+        sys.executable,
+        host_workspace,
+        runtime_dir,
+        runtime_guest,
+    )
+    binds = binds + python_binds
+    read_only = read_only + python_read_only
     rewritten = rewrite_argv(
         argv,
         workspace=host_workspace,
