@@ -37,11 +37,13 @@ if [ "$status" -ne 33 ]; then
 fi
 required_markers='NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1
 NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=2 isolation=per_task_cr3
+NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=floppy entry=0x0000000040000000 segments=2 pages=2
 NORTHSTAR_CPL3_ENTER task=2 cpl=3
+NORTHSTAR_ELF_RW_SEGMENT_OK task=2
 NORTHSTAR_CPL3_ENTER task=3 cpl=3
 NORTHSTAR_SYSCALL_DENIED actor=2 target=3 reason=permission_denied
 NORTHSTAR_DENIED_RETURN_OK task=2
-NORTHSTAR_USER_PAGE_FAULT task=2 addr=0x0000000040003000
+NORTHSTAR_USER_PAGE_FAULT task=2 addr=0x00000000401fe000
 NORTHSTAR_PRIVATE_PAGE_WRITE_OK owner_task=3
 NORTHSTAR_TASK_EXITED task=3
 NORTHSTAR_TASK_STATES task=2:faulted task=3:exited

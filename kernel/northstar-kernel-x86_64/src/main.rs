@@ -5,15 +5,28 @@ use core::arch::asm;
 use core::mem::{size_of, MaybeUninit};
 use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
+use core::slice::from_raw_parts;
 use northstar_kernel_core::{
     AuditRecord, Kernel, KernelError, KernelReply, Operation, Outcome, Syscall, SyscallContext,
     TaskClass, TaskId, TaskState, ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
 };
+mod elf_loader;
+use elf_loader::{
+    load as load_elf, Error as ElfError, LoadedImage, MAX_ELF_PAGES, PAGE_SIZE as ELF_PAGE_SIZE,
+    PF_R, PF_W, PF_X,
+};
 
-const PAGE_SIZE: usize = 4096;
+const PAGE_SIZE: usize = ELF_PAGE_SIZE;
 const USER_BASE: u64 = 0x4000_0000;
 const USER_CODE: u64 = USER_BASE;
-const USER_STACK_TOP: u64 = USER_BASE + 0x2000;
+const USER_WINDOW_SIZE: u64 = 0x20_0000;
+const USER_PRIVATE_PAGE: u64 = USER_BASE + USER_WINDOW_SIZE - 2 * PAGE_SIZE as u64;
+const USER_STACK_PAGE: u64 = USER_BASE + USER_WINDOW_SIZE - PAGE_SIZE as u64;
+const USER_STACK_TOP: u64 = USER_BASE + USER_WINDOW_SIZE;
+const USER_ELF_WINDOW_END: u64 = USER_PRIVATE_PAGE;
+const USER_ELF_PHYS_BASE: u64 = 0x0008_0000;
+const USER_ELF_MAX_BYTES: usize = 120 * 512;
+const BOOT_ELF_SIZE_ADDR: u64 = 0x0600;
 const KERNEL_CODE_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u64 = 0x23;
 const USER_CODE_SELECTOR: u64 = 0x2b;
@@ -35,6 +48,9 @@ struct PageTable([u64; 512]);
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE_SIZE]);
+
+#[repr(C, align(4096))]
+struct ElfPageSet([[u8; PAGE_SIZE]; MAX_ELF_PAGES]);
 
 /*
  * This exactly follows the architectural long-mode TSS byte layout. The I/O
@@ -94,6 +110,7 @@ struct RuntimeTask {
     task_id: TaskId,
     cr3: u64,
     kernel_stack_top: u64,
+    user_entry: u64,
     saved_frame: *mut TrapFrame,
 }
 
@@ -101,6 +118,7 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     task_id: ROOT_TASK_ID,
     cr3: 0,
     kernel_stack_top: 0,
+    user_entry: 0,
     saved_frame: core::ptr::null_mut(),
 };
 const EMPTY_IDT_ENTRY: IdtEntry = IdtEntry {
@@ -123,6 +141,7 @@ static mut OBSERVED_RING3_MASK: u8 = 0;
 static mut OBSERVED_SWITCHES: u32 = 0;
 static mut OBSERVED_DENIAL: bool = false;
 static mut OBSERVED_PRIVATE_WRITE: bool = false;
+static mut OBSERVED_ELF_DATA_WRITE: bool = false;
 static mut OBSERVED_USER_FAULT: bool = false;
 
 static mut TASK_A_PML4: PageTable = PageTable([0; 512]);
@@ -134,7 +153,7 @@ static mut TASK_B_PDPT: PageTable = PageTable([0; 512]);
 static mut TASK_B_PD: PageTable = PageTable([0; 512]);
 static mut TASK_B_PT: PageTable = PageTable([0; 512]);
 
-static mut USER_A_CODE: Page = Page([0; PAGE_SIZE]);
+static mut USER_A_ELF_PAGES: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
 static mut USER_A_STACK: Page = Page([0; PAGE_SIZE]);
 static mut USER_B_CODE: Page = Page([0; PAGE_SIZE]);
 static mut USER_B_STACK: Page = Page([0; PAGE_SIZE]);
@@ -147,8 +166,6 @@ unsafe extern "C" {
     static mut gdt_tss_low: u64;
     static mut gdt_tss_high: u64;
     static mut __pd: [u64; 512];
-    static user_a_image_start: u8;
-    static user_a_image_end: u8;
     static user_b_image_start: u8;
     static user_b_image_end: u8;
     fn enter_user_frame(frame: *mut TrapFrame) -> !;
@@ -344,16 +361,7 @@ fn enable_nx_if_supported() -> bool {
     supported
 }
 
-unsafe fn build_address_space(
-    pml4: *mut u64,
-    pdpt: *mut u64,
-    pd: *mut u64,
-    pt: *mut u64,
-    code_page: *const Page,
-    stack_page: *const Page,
-    private_page: Option<*const Page>,
-    nx_enabled: bool,
-) -> u64 {
+unsafe fn build_address_space(pml4: *mut u64, pdpt: *mut u64, pd: *mut u64, pt: *mut u64) -> u64 {
     unsafe {
         write_bytes(pml4, 0, 512);
         write_bytes(pdpt, 0, 512);
@@ -361,88 +369,159 @@ unsafe fn build_address_space(
         write_bytes(pt, 0, 512);
 
         let pml4_address = pml4 as u64;
-        let pdpt_address = pdpt as u64;
-        let pd_address = pd as u64;
-        let pt_address = pt as u64;
-        pml4.add(0).write(pdpt_address | 0x7); // P|W|U; leafs still enforce supervisor
-        pdpt.add(0).write(addr_of!(__pd) as u64 | 0x3); // shared kernel identity map
-        pdpt.add(1).write(pd_address | 0x7); // private 1..2 GiB user window
-        pd.add(0).write(pt_address | 0x7);
-
-        let nx = if nx_enabled { 1u64 << 63 } else { 0 };
-        pt.add(0).write(code_page as u64 | 0x5); // user, present, read/execute
-        pt.add(1).write(stack_page as u64 | 0x7 | nx); // user read/write, NX where supported
-        if let Some(private) = private_page {
-            pt.add(3).write(private as u64 | 0x7 | nx);
-        }
+        pml4.add(0).write(pdpt as u64 | 0x7); // parent U/S; kernel leafs remain supervisor-only
+        pdpt.add(0).write(addr_of!(__pd) as u64 | 0x3); // shared first-GiB kernel identity map
+        pdpt.add(1).write(pd as u64 | 0x7); // private user window at 0x40000000
+        pd.add(0).write(pt as u64 | 0x7); // one bounded 2-MiB user page-table window
         pml4_address
     }
 }
 
-fn copy_user_images() -> Result<(), &'static [u8]> {
+unsafe fn map_user_page(
+    pt: *mut u64,
+    virtual_address: u64,
+    physical_page: *const u8,
+    segment_flags: u32,
+    nx_enabled: bool,
+) -> bool {
+    if virtual_address < USER_BASE
+        || virtual_address >= USER_BASE + USER_WINDOW_SIZE
+        || virtual_address & (PAGE_SIZE as u64 - 1) != 0
+        || physical_page as u64 & (PAGE_SIZE as u64 - 1) != 0
+    {
+        return false;
+    }
+    let index = ((virtual_address - USER_BASE) / PAGE_SIZE as u64) as usize;
+    if index >= 512 {
+        return false;
+    }
+    let mut entry = physical_page as u64 | 0x5; // present + user, read-only unless PF_W
+    if segment_flags & PF_W != 0 {
+        entry |= 0x2;
+    }
+    if nx_enabled && segment_flags & PF_X == 0 {
+        entry |= 1u64 << 63;
+    }
+    unsafe { pt.add(index).write(entry) };
+    true
+}
+
+fn copy_user_b_image() -> Result<(), &'static [u8]> {
     unsafe {
-        let a_start = addr_of!(user_a_image_start) as usize;
-        let a_end = addr_of!(user_a_image_end) as usize;
-        let b_start = addr_of!(user_b_image_start) as usize;
-        let b_end = addr_of!(user_b_image_end) as usize;
-        let a_size = a_end.saturating_sub(a_start);
-        let b_size = b_end.saturating_sub(b_start);
-        if a_size == 0 || b_size == 0 || a_size > PAGE_SIZE || b_size > PAGE_SIZE {
-            return Err(b"NORTHSTAR_KERNEL_FAIL invalid_user_image_size\r\n");
+        let start = addr_of!(user_b_image_start) as usize;
+        let end = addr_of!(user_b_image_end) as usize;
+        let size = end.saturating_sub(start);
+        if size == 0 || size > PAGE_SIZE {
+            return Err(b"NORTHSTAR_KERNEL_FAIL invalid_builtin_user_image_size\r\n");
         }
         copy_nonoverlapping(
-            a_start as *const u8,
-            addr_of_mut!(USER_A_CODE.0).cast::<u8>(),
-            a_size,
-        );
-        copy_nonoverlapping(
-            b_start as *const u8,
+            start as *const u8,
             addr_of_mut!(USER_B_CODE.0).cast::<u8>(),
-            b_size,
+            size,
         );
     }
     Ok(())
 }
 
-fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId) -> bool {
-    if copy_user_images().is_err() {
+fn load_external_user_elf(elf_bytes: &[u8]) -> Result<LoadedImage, ElfError> {
+    unsafe {
+        let frames = &mut *addr_of_mut!(USER_A_ELF_PAGES.0);
+        load_elf(elf_bytes, USER_BASE, USER_ELF_WINDOW_END, frames)
+    }
+}
+
+fn boot_user_elf_bytes() -> Option<&'static [u8]> {
+    let size = unsafe { (BOOT_ELF_SIZE_ADDR as *const u32).read_unaligned() as usize };
+    if size == 0 || size > USER_ELF_MAX_BYTES {
+        return None;
+    }
+    Some(unsafe { from_raw_parts(USER_ELF_PHYS_BASE as *const u8, size) })
+}
+
+fn report_elf_rejection(error: ElfError) -> ! {
+    serial_write(b"NORTHSTAR_ELF_REJECTED reason=");
+    serial_write(error.as_str().as_bytes());
+    serial_write(b"\r\n");
+    exit_qemu(0x12)
+}
+
+fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage) -> bool {
+    if copy_user_b_image().is_err() || loaded.page_count == 0 || loaded.page_count > MAX_ELF_PAGES {
         return false;
     }
     let nx_enabled = enable_nx_if_supported();
     unsafe {
         let a_stack_top = addr_of!(TASK_A_KERNEL_STACK) as u64 + PAGE_SIZE as u64;
         let b_stack_top = addr_of!(TASK_B_KERNEL_STACK) as u64 + PAGE_SIZE as u64;
+        let a_pt = addr_of_mut!(TASK_A_PT.0).cast::<u64>();
+        let b_pt = addr_of_mut!(TASK_B_PT.0).cast::<u64>();
         let a_cr3 = build_address_space(
             addr_of_mut!(TASK_A_PML4.0).cast::<u64>(),
             addr_of_mut!(TASK_A_PDPT.0).cast::<u64>(),
             addr_of_mut!(TASK_A_PD.0).cast::<u64>(),
-            addr_of_mut!(TASK_A_PT.0).cast::<u64>(),
-            addr_of!(USER_A_CODE),
-            addr_of!(USER_A_STACK),
-            None,
-            nx_enabled,
+            a_pt,
         );
         let b_cr3 = build_address_space(
             addr_of_mut!(TASK_B_PML4.0).cast::<u64>(),
             addr_of_mut!(TASK_B_PDPT.0).cast::<u64>(),
             addr_of_mut!(TASK_B_PD.0).cast::<u64>(),
-            addr_of_mut!(TASK_B_PT.0).cast::<u64>(),
-            addr_of!(USER_B_CODE),
-            addr_of!(USER_B_STACK),
-            Some(addr_of!(USER_B_PRIVATE)),
-            nx_enabled,
+            b_pt,
         );
+
+        let elf_page_base = addr_of!(USER_A_ELF_PAGES.0).cast::<u8>();
+        for mapping in &loaded.mappings[..loaded.page_count] {
+            let physical = elf_page_base.add(mapping.frame_index * PAGE_SIZE);
+            if !map_user_page(
+                a_pt,
+                mapping.virtual_address,
+                physical,
+                mapping.flags,
+                nx_enabled,
+            ) {
+                return false;
+            }
+        }
+        if !map_user_page(
+            a_pt,
+            USER_STACK_PAGE,
+            addr_of!(USER_A_STACK.0).cast::<u8>(),
+            PF_R | PF_W,
+            nx_enabled,
+        ) || !map_user_page(
+            b_pt,
+            USER_CODE,
+            addr_of!(USER_B_CODE.0).cast::<u8>(),
+            PF_R | PF_X,
+            nx_enabled,
+        ) || !map_user_page(
+            b_pt,
+            USER_STACK_PAGE,
+            addr_of!(USER_B_STACK.0).cast::<u8>(),
+            PF_R | PF_W,
+            nx_enabled,
+        ) || !map_user_page(
+            b_pt,
+            USER_PRIVATE_PAGE,
+            addr_of!(USER_B_PRIVATE.0).cast::<u8>(),
+            PF_R | PF_W,
+            nx_enabled,
+        ) {
+            return false;
+        }
+
         addr_of_mut!(RUNTIME_TASKS).write([
             RuntimeTask {
                 task_id: task_a,
                 cr3: a_cr3,
                 kernel_stack_top: a_stack_top,
+                user_entry: loaded.entry,
                 saved_frame: core::ptr::null_mut(),
             },
             RuntimeTask {
                 task_id: task_b,
                 cr3: b_cr3,
                 kernel_stack_top: b_stack_top,
+                user_entry: USER_CODE,
                 saved_frame: core::ptr::null_mut(),
             },
         ]);
@@ -559,6 +638,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             serial_write(b"NORTHSTAR_PRIVATE_PAGE_WRITE_OK owner_task=3\r\n");
             0
         }
+        (0, 5) => {
+            unsafe { addr_of_mut!(OBSERVED_ELF_DATA_WRITE).write(true) };
+            serial_write(b"NORTHSTAR_ELF_RW_SEGMENT_OK task=2\r\n");
+            0
+        }
         _ => {
             serial_write(b"NORTHSTAR_SYSCALL_REJECTED invalid_report\r\n");
             ABI_UNSUPPORTED
@@ -593,7 +677,7 @@ fn start_ready_task(kernel: &mut Kernel, index: usize) -> Option<*mut TrapFrame>
         asm!("mov cr3, {}", in(reg) runtime.cr3, options(nostack, preserves_flags));
     }
     let frame = if runtime.saved_frame.is_null() {
-        unsafe { make_initial_frame(index, USER_CODE) }
+        unsafe { make_initial_frame(index, runtime.user_entry) }
     } else {
         runtime.saved_frame
     };
@@ -865,6 +949,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && switches >= 3
         && unsafe { addr_of!(OBSERVED_DENIAL).read() }
         && unsafe { addr_of!(OBSERVED_PRIVATE_WRITE).read() }
+        && unsafe { addr_of!(OBSERVED_ELF_DATA_WRITE).read() }
         && unsafe { addr_of!(OBSERVED_USER_FAULT).read() };
     if all_observed {
         serial_write(b"NORTHSTAR_TASK_STATES task=2:faulted task=3:exited\r\n");
@@ -925,7 +1010,29 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_KERNEL_FAIL unexpected_root_or_task_identity\r\n");
         exit_qemu(0x11);
     }
-    if !initialize_runtime_tasks(task_a, task_b) {
+
+    let elf_bytes = match boot_user_elf_bytes() {
+        Some(bytes) => bytes,
+        None => {
+            serial_write(b"NORTHSTAR_ELF_REJECTED reason=BootMetadata\r\n");
+            exit_qemu(0x12);
+        }
+    };
+    let loaded = match load_external_user_elf(elf_bytes) {
+        Ok(image) => image,
+        Err(error) => report_elf_rejection(error),
+    };
+    serial_write(b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=floppy entry=");
+    serial_write_hex(loaded.entry);
+    serial_write(b" segments=");
+    serial_write_u32(loaded.segment_count as u32);
+    serial_write(b" pages=");
+    serial_write_u32(loaded.page_count as u32);
+    serial_write(b" bytes=");
+    serial_write_u32(elf_bytes.len() as u32);
+    serial_write(b"\r\n");
+
+    if !initialize_runtime_tasks(task_a, task_b, &loaded) {
         serial_write(b"NORTHSTAR_KERNEL_FAIL user_task_image_setup\r\n");
         exit_qemu(0x11);
     }
@@ -941,7 +1048,8 @@ extern "C" fn kernel_main() -> ! {
         addr_of_mut!(KERNEL).write(MaybeUninit::new(kernel));
         addr_of_mut!(CURRENT_TASK_INDEX).write(0);
         addr_of_mut!(CURRENT_TASK_ID).write(task_a.get());
-        let frame = make_initial_frame(0, USER_CODE);
+        let first_entry = addr_of!(RUNTIME_TASKS).read()[0].user_entry;
+        let frame = make_initial_frame(0, first_entry);
         let runtime = addr_of_mut!(RUNTIME_TASKS).cast::<RuntimeTask>();
         let mut task = runtime.read();
         task.saved_frame = frame;

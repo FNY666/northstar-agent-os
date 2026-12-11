@@ -30,7 +30,15 @@ protected_mode_entry:
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %ss
-    movl $0x90000, %esp
+    movl $0xA0000, %esp
+
+    /* Preserve the sector-appended external ELF before clearing kernel BSS.
+       The boot sector stores its load address at 0x604 and byte count at 0x600. */
+    cld
+    movzwl 0x0604, %esi
+    movl $0x00080000, %edi
+    movl 0x0600, %ecx
+    rep movsb
 
     /* Clear all BSS, including boot and per-task page tables. */
     movl $__bss_start, %edi
@@ -86,7 +94,7 @@ long_mode_entry:
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %ss
-    movq $0x90000, %rsp
+    movq $0xA0000, %rsp
     andq $-16, %rsp
     call kernel_main
 2:

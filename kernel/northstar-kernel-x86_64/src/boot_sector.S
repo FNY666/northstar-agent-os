@@ -50,6 +50,15 @@ read_next_sector:
     jmp read_next_sector
 
 boot_loaded:
+    /* Tiny boot-info handoff below the IVT/BDA: exact ELF byte count and the
+       byte offset of its sector-padded position following the kernel payload. */
+    movl user_elf_bytes, %eax
+    movl %eax, 0x0600
+    movw kernel_sector_count, %ax
+    shlw $9, %ax
+    addw $0x1000, %ax
+    movw %ax, 0x0604
+
     movw $0x00e9, %dx
     movb $'B', %al
     outb %al, %dx
@@ -78,6 +87,10 @@ destination_offset:
     .word 0
 remaining_sectors:
     .word 0xb007
+kernel_sector_count:
+    .word 0x4b53
+user_elf_bytes:
+    .long 0xdeadbeef
 
 .org 510
 .word 0xaa55

@@ -4,7 +4,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BUILD_DIR=${NORTHSTAR_KERNEL_BUILD_DIR:-"$ROOT/build"}
 TARGET=x86_64-unknown-none
 
-for tool in cargo rustc rustup as ld objcopy python3; do
+for tool in cargo rustc rustup as ld objcopy python3 cp; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "required build tool not found: $tool" >&2
     exit 1
@@ -19,51 +19,80 @@ CARGO_TARGET_DIR="$BUILD_DIR/cargo-target" cargo build \
   --manifest-path "$ROOT/Cargo.toml" \
   --target "$TARGET" --release
 
-ELF="$BUILD_DIR/cargo-target/$TARGET/release/northstar-kernel-x86_64"
-PAYLOAD="$BUILD_DIR/northstar-kernel.payload"
+KERNEL_ELF="$BUILD_DIR/cargo-target/$TARGET/release/northstar-kernel-x86_64"
+KERNEL_PAYLOAD="$BUILD_DIR/northstar-kernel.payload"
+USER_ELF="$BUILD_DIR/northstar-user-a.elf"
 BOOT_OBJ="$BUILD_DIR/boot-sector.o"
 BOOT_BIN="$BUILD_DIR/boot-sector.bin"
 IMAGE="$BUILD_DIR/northstar-kernel.img"
-objcopy -O binary "$ELF" "$PAYLOAD"
+objcopy -O binary "$KERNEL_ELF" "$KERNEL_PAYLOAD"
 
-payload_bytes=$(wc -c < "$PAYLOAD" | tr -d ' ')
-max_bytes=$((120 * 512))
-if [ "$payload_bytes" -eq 0 ] || [ "$payload_bytes" -gt "$max_bytes" ]; then
-  echo "kernel payload is $payload_bytes bytes; BIOS loader limit is 1..$max_bytes bytes" >&2
-  exit 1
+if [ "${NORTHSTAR_USER_ELF+x}" = x ]; then
+  cp "$NORTHSTAR_USER_ELF" "$USER_ELF"
+else
+  USER_OBJ="$BUILD_DIR/user-task-a.o"
+  as --64 "$ROOT/src/user_task_a.S" -o "$USER_OBJ"
+  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+    -o "$USER_ELF" "$USER_OBJ"
 fi
+
 as --32 "$ROOT/src/boot_sector.S" -o "$BOOT_OBJ"
 ld -m elf_i386 -Ttext 0x7c00 -e boot_sector_entry --build-id=none \
   --oformat binary -o "$BOOT_BIN" "$BOOT_OBJ"
-boot_bytes=$(wc -c < "$BOOT_BIN" | tr -d ' ')
-if [ "$boot_bytes" -ne 512 ]; then
-  echo "boot sector must be exactly 512 bytes, got $boot_bytes" >&2
-  exit 1
-fi
 
-python3 - "$BOOT_BIN" "$PAYLOAD" "$IMAGE" <<'PY'
+python3 - "$BOOT_BIN" "$KERNEL_PAYLOAD" "$USER_ELF" "$IMAGE" <<'PY'
 from pathlib import Path
 import sys
 
-boot = bytearray(Path(sys.argv[1]).read_bytes())
-payload = Path(sys.argv[2]).read_bytes()
-image = bytearray(2880 * 512)
-if len(boot) != 512 or boot[510:512] != b"\x55\xaa":
-    raise SystemExit("invalid BIOS boot sector or signature")
-sectors = (len(payload) + 511) // 512
-if not 1 <= sectors <= 120:
-    raise SystemExit(f"payload needs {sectors} sectors; BIOS loader limit is 120")
-marker = b"\x07\xb0"  # .word 0xb007 in boot_sector.S
-positions = [offset for offset in range(len(boot)) if boot.startswith(marker, offset)]
-if len(positions) != 1:
-    raise SystemExit(f"expected one sector-count marker in boot sector; found {len(positions)}")
-offset = positions[0]
-boot[offset:offset + 2] = sectors.to_bytes(2, "little")
-image[:512] = boot
-image[512:512 + len(payload)] = payload
-Path(sys.argv[3]).write_bytes(image)
-print(f"Boot sectors loaded: {sectors}")
-PY
+boot_path, kernel_path, user_path, image_path = map(Path, sys.argv[1:])
+boot = bytearray(boot_path.read_bytes())
+kernel = kernel_path.read_bytes()
+user_elf = user_path.read_bytes()
 
-printf 'ELF: %s\nImage: %s\nPayload bytes: %s / %s\n' \
-  "$ELF" "$IMAGE" "$payload_bytes" "$max_bytes"
+SECTOR = 512
+FLOPPY_SECTORS = 2880
+BIOS_MAX_SECTORS = 120
+if len(boot) != SECTOR or boot[510:512] != b"\x55\xaa":
+    raise SystemExit("invalid BIOS boot sector or signature")
+if not kernel:
+    raise SystemExit("kernel payload must not be empty")
+if not user_elf:
+    raise SystemExit("user ELF must not be empty")
+if len(user_elf) > BIOS_MAX_SECTORS * SECTOR:
+    raise SystemExit("user ELF exceeds the BIOS staging limit")
+
+kernel_sectors = (len(kernel) + SECTOR - 1) // SECTOR
+user_sectors = (len(user_elf) + SECTOR - 1) // SECTOR
+total_sectors = kernel_sectors + user_sectors
+if not 1 <= total_sectors <= BIOS_MAX_SECTORS:
+    raise SystemExit(
+        f"kernel + user ELF needs {total_sectors} sectors; BIOS loader limit is {BIOS_MAX_SECTORS}"
+    )
+if kernel_sectors > 0x7F or len(kernel) > 0xFFFF:
+    raise SystemExit("kernel sector metadata exceeds the boot handoff encoding")
+
+
+def patch_unique(marker: bytes, value: bytes, name: str) -> None:
+    positions = [offset for offset in range(len(boot)) if boot.startswith(marker, offset)]
+    if len(positions) != 1:
+        raise SystemExit(f"expected one {name} marker in boot sector; found {len(positions)}")
+    offset = positions[0]
+    boot[offset:offset + len(value)] = value
+
+
+patch_unique(b"\x07\xb0", total_sectors.to_bytes(2, "little"), "total-sector count")
+patch_unique(b"\x53\x4b", kernel_sectors.to_bytes(2, "little"), "kernel-sector count")
+patch_unique(b"\xef\xbe\xad\xde", len(user_elf).to_bytes(4, "little"), "user-ELF size")
+
+image = bytearray(FLOPPY_SECTORS * SECTOR)
+image[:SECTOR] = boot
+kernel_offset = SECTOR
+image[kernel_offset:kernel_offset + len(kernel)] = kernel
+user_offset = SECTOR + kernel_sectors * SECTOR
+image[user_offset:user_offset + len(user_elf)] = user_elf
+image_path.write_bytes(image)
+print(f"BIOS payload sectors: {total_sectors} (kernel={kernel_sectors}, user_elf={user_sectors})")
+print(f"User ELF: {user_path} ({len(user_elf)} bytes, disk LBA {1 + kernel_sectors})")
+print(f"Image: {image_path}")
+print(f"Kernel payload bytes: {len(kernel)} / {BIOS_MAX_SECTORS * SECTOR}")
+PY
