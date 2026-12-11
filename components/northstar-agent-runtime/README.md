@@ -1802,6 +1802,8 @@ sidecar `serve()` over a Unix socket with a 100,000-Chinese-character prompt.
 refusals, CLI delegation, external Python-prefix mapping, and one real scripted
 run in a temporary workspace outside the checkout (which exercises the
 automatic `/opt/northstar-runtime` bind and the guest `/workspace` view).
+The real run is skipped, never faked, when the host cannot create rootless
+user/mount/PID namespaces.
 
 The TypeScript face adds 57 more, run without a build step or a package install:
 

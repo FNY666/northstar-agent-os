@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,25 @@ from kernel_run import (
 )
 
 RUNTIME_DIR = Path(__file__).resolve().parents[1]
+
+
+def namespace_probe() -> bool:
+    """Whether this host can create the rootless namespaces the kernel needs."""
+    if not sys.platform.startswith("linux"):
+        return False
+    unshare = shutil.which("unshare")
+    if unshare is None:
+        return False
+    try:
+        result = subprocess.run(
+            [unshare, "-Urmpf", "--mount-proc", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 class RewriteTests(unittest.TestCase):
@@ -199,6 +219,8 @@ class MainTests(unittest.TestCase):
 
 class RealKernelIntegrationTests(unittest.TestCase):
     def test_external_workspace_runs_under_the_kernel_rootfs(self):
+        if not namespace_probe():
+            self.skipTest("user/mount/PID namespaces are unavailable on this host")
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory) / "project"
             workspace.mkdir()
@@ -237,9 +259,15 @@ class RealKernelIntegrationTests(unittest.TestCase):
                 timeout=120,
             )
             combined = proc.stdout + proc.stderr
-            if proc.returncode == USAGE_ERROR and any(
+            if proc.returncode in (USAGE_ERROR, 126) and any(
                 marker in combined
-                for marker in ("namespace", "Landlock", "Operation not permitted", "user namespace")
+                for marker in (
+                    "namespace",
+                    "Landlock",
+                    "Operation not permitted",
+                    "user namespace",
+                    "setgroups",
+                )
             ):
                 self.skipTest(f"kernel isolation unavailable on this host: {combined[-500:]}")
             self.assertEqual(proc.returncode, 0, combined)
