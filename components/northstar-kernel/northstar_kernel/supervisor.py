@@ -30,6 +30,7 @@ from .cgroup import DEFAULT_CGROUP_ROOT, CgroupScope, CgroupUnavailable
 from .kernel_contract import ProcessRecord
 from .landlock import LandlockRuleset, LandlockUnavailable
 from .process_table import KernelStateError, ProcessTable
+from .seccomp import SeccompFilter, SeccompUnavailable
 
 POLL_SECONDS = 0.05
 TERM_GRACE_SECONDS = 1.0
@@ -113,6 +114,18 @@ class Supervisor:
                 self.table.mark_start_failure(record.pid, f"landlock unavailable: {error}")
                 raise
 
+        seccomp_filter: SeccompFilter | None = None
+        if isolation is not None and isolation.seccomp:
+            try:
+                seccomp_filter = SeccompFilter()
+            except SeccompUnavailable as error:
+                if scope is not None:
+                    scope.close()
+                if ruleset is not None:
+                    ruleset.close()
+                self.table.mark_start_failure(record.pid, f"seccomp unavailable: {error}")
+                raise
+
         try:
             log_file = open(log_path, "ab", buffering=0)
         except OSError as error:
@@ -132,8 +145,21 @@ class Supervisor:
                 "close_fds": True,
                 "shell": False,
             }
+            preexec_fns = []
             if ruleset is not None:
-                popen_kwargs["preexec_fn"] = ruleset.preexec_fn()
+                preexec_fns.append(ruleset.preexec_fn())
+            if seccomp_filter is not None:
+                preexec_fns.append(seccomp_filter.preexec_fn())
+            if len(preexec_fns) == 1:
+                popen_kwargs["preexec_fn"] = preexec_fns[0]
+            elif preexec_fns:
+
+                def enforce_isolation() -> None:
+                    for enforce in preexec_fns:
+                        enforce()
+
+                popen_kwargs["preexec_fn"] = enforce_isolation
+            if ruleset is not None:
                 popen_kwargs["pass_fds"] = (ruleset.fd,)
             process = subprocess.Popen(list(record.spec.argv), **popen_kwargs)
         except (OSError, subprocess.SubprocessError) as error:
@@ -165,7 +191,10 @@ class Supervisor:
             if scope is not None:
                 self.table.set_resource_usage(record.pid, cgroup_path=str(scope.path))
             if ruleset is not None:
-                self.table.add_event(record.pid, "isolation", ruleset.summary())
+                detail = ruleset.summary()
+                if seccomp_filter is not None:
+                    detail["seccomp"] = seccomp_filter.summary()
+                self.table.add_event(record.pid, "isolation", detail)
         except Exception:
             self._kill_started(process)
             if scope is not None:

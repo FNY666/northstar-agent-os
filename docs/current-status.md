@@ -10,7 +10,7 @@
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
 - 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime`、`northstar-kernel` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
-- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账和可选 Landlock 文件系统隔离（默认关闭）；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离和可选 seccomp 系统调用拒绝列表（所有隔离默认关闭）；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
 
 ## 当前验证结果
 
@@ -170,3 +170,14 @@ python3 tests/docbuild.py verify
 - 验证：内核 46 项通过；`python3 tests/docbuild.py verify` 通过（8 个组件、1,910 个模块、179 个 Markdown 文件）；完整 `make test` EXIT=0：sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（11 skip）、interop 260、kernel 46、runtime 19,765（25 skip）、TypeScript 62、仓库文档 520（5 skip）；`make install-smoke` 通过（七个本地 wheel + 内核入口）。
 - 边界：这是**文件系统**限制，不是容器或 VM。不提供 PID/mount/user/network namespace、seccomp、网络隔离，也不阻止同 UID 进程间信号或 ptrace（若宿主允许）；这些仍由 runtime 的隔离执行后端与宿主策略负责。未列入规则的 `/tmp`、`/dev`、`/proc` 等文件系统访问在 Landlock 处理的权限范围内被拒绝；已由父进程打开并继承的 fd 不受影响。
 - 文档：组件 README、根 README、中文 README、内核架构文档同步 v0.3；架构文档新增“可选 Landlock 文件系统隔离”章节，路线表加入 v0.3，并把 namespace/seccomp 评估推迟到 v0.4。
+
+## 2026-12-11 进程内核 v0.4：可选 seccomp 系统调用拒绝列表
+
+- 用户指令“继续开发”落地为内核 v0.4 的第二个隔离切片：在 v0.3 Landlock 之上增加**可选的 seccomp-BPF denylist**，仍然默认关闭，必须显式使用 `--isolation landlock --seccomp`。seccomp 只减少系统调用攻击面，不是完整沙箱，不替代 namespace、容器或 VM。
+- 新增 `northstar_kernel/seccomp.py`：ctypes 构造 `sock_filter`/`sock_fprog`，子进程在 `exec` 前设置 `PR_SET_NO_NEW_PRIVS`，再调用 `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)`。固定 profile `northstar-v1` 拒绝 32 个高风险系统调用（mount/umount2/reboot/kexec、模块加载、ptrace、process_vm_readv/writev、setns/unshare、keyring、bpf、perf_event_open、userfaultfd、name_to_handle_at/open_by_handle_at、kcmp、io_uring、较新的 mount API），命中返回 `SECCOMP_RET_ERRNO | EPERM`；BPF 先检查 audit 架构，不匹配时 `SECCOMP_RET_KILL_PROCESS`，避免 compat 模式绕过；x86_64 还在编号比较前拒绝带 bit 30 的 x32 系统调用范围，并用内置 BPF 解释器测试该分支。
+- 架构门控：只支持 x86_64/aarch64（含 amd64/arm64 别名），系统调用号按架构查表；未知架构、未知系统调用、超过 64 条 denylist 或 BPF 构建失败在父进程抛出 `SeccompUnavailable`，进程记录为 `failed`，不会启动无过滤子进程。子进程安装失败写 stderr 并以 126 退出，同样记录为 `failed`。
+- 契约/进程表/CLI/监督器/调度器：`IsolationPolicy` 增加 `seccomp: bool`（旧 `isolation_json` 缺省为 false）；`ProcessSpec.as_dict()` 持久化；`submit --seccomp` 必须与 `--isolation landlock` 同时使用，否则返回 64。监督器先构建 Landlock ruleset，再构建 seccomp filter；组合 preexec 先强制 Landlock、再安装 seccomp；成功启动的 `isolation` 事件附带 `seccomp` 对象（profile/architecture/denied_syscalls）。调度器捕获 `SeccompUnavailable`，单个失败不会卡死队列。
+- 真实行为验证：自定义 denylist 在真实子进程中拒绝 `kill`（返回 EPERM）而允许 `getpid`；Landlock+seccomp 组合下 cwd 仍可写、正常 Python 子进程可启动；手动 CLI 提交中 `bpf` 系统调用返回 `EPERM`，进程最终 `exited/0`，`isolation` 事件记录 ABI 7、aarch64、`northstar-v1`；模拟 `SeccompUnavailable` 时进程记录为 `failed`。测试从 46 项增至 **58 项**。
+- 验证（2026-12-11 最终复跑）：内核 58 项通过（本机 aarch64 跳过 1 项 x86_64 专属 x32 测试）；完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 58（跳过 1）、runtime 19,765（跳过 25）、TypeScript 62、仓库文档 520（跳过 5）；`python3 tests/docbuild.py verify` 退出码 0（179 个 Markdown 文件、1,910 个模块）；`sh examples/install_smoke.sh` 退出码 0。
+- 边界：denylist 不检查系统调用参数，不能阻止 `clone(CLONE_NEW*)` 创建命名空间，也不约束文件路径、网络或进程身份；未列入的攻击面仍然存在。它是可审计的纵深防御层，不是“安全沙箱”证明。仅记录内核实际观察到的策略安装和进程退出事实。
+- 文档：组件 README、根 README、中文 README、内核架构文档同步 v0.4；架构文档新增“可选 seccomp 系统调用拒绝列表”章节，路线表把 namespace 评估推迟到 v0.5。

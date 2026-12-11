@@ -27,7 +27,7 @@ Northstar 面向希望**把活交给 AI 同事**、并要求其在明确边界�
 
 - **产品入口** `northstar` / `bin/northstar` — Agent OS CLI（`code` / `agent` / `resume`；`run` 是显式治理循环路径）
 - `../components/northstar-agent-runtime/` — 受治理智能体循环（事件、hooks、三层权限门、预算、子智能体、仅追加会话、MCP、skills、插件）  
-- `../components/northstar-kernel/`（`bin/northstar-kernel`）— 本地进程内核：SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机、可选 cgroup v2 限额与记账、可选 Landlock 文件系统隔离（默认关闭）
+- `../components/northstar-kernel/`（`bin/northstar-kernel`）— 本地进程内核：SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机、可选 cgroup v2 限额与记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表（所有隔离默认关闭）
 - `../components/northstar-codex-sidecar/` — **Northstar Codex Sidecar**，本地 Unix socket 服务：校验请求，以 read-only 模式运行 Codex，限制 I/O，脱敏错误，清理超时进程组
 - `../components/northstar-run-contract/` — 版本化 Run Request/Receipt、HMAC Run Binding、严格适配边界  
 - 以及 host / durable-run / agent-interop 等内核子系统（见英文 README 全表）
@@ -81,9 +81,10 @@ bin/northstar-kernel --root /tmp/ns-kernel ps
 
 # 可选 Landlock 文件系统隔离（默认关闭；需要 ABI >= 3）：
 # cwd 可写，系统运行路径只读，其余拒绝。
+# 加 --seccomp 可叠加固定系统调用拒绝列表（仅 x86_64/aarch64）。
 bin/northstar-kernel --root /tmp/ns-kernel submit \
-  --argv '["python3","-c","print("confined")"]' --cwd /tmp/ns-kernel \
-  --isolation landlock
+  --argv '["python3","-c","print(\"confined\")"]' --cwd /tmp/ns-kernel \
+  --isolation landlock --seccomp
 
 # 常驻模式：另一个终端可并发提交或读取状态
 bin/northstar-kernel --root /tmp/ns-kernel up --watch --status-interval 0.5

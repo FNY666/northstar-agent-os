@@ -5,6 +5,7 @@ from .kernel_contract import SCHEMA, IsolationPolicy, ProcessRecord, ProcessSpec
 from .landlock import LandlockRuleset, LandlockUnavailable
 from .process_table import ProcessTable
 from .scheduler import Scheduler
+from .seccomp import SeccompFilter, SeccompUnavailable
 from .service import KernelBusyError, KernelService
 from .status import KernelStatus, KernelStatusError
 from .supervisor import Supervisor
@@ -27,6 +28,8 @@ __all__ = [
     "IsolationPolicy",
     "LandlockRuleset",
     "LandlockUnavailable",
+    "SeccompFilter",
+    "SeccompUnavailable",
 ]
 
 __version__ = "0.1.0.dev0"

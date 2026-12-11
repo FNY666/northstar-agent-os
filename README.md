@@ -30,7 +30,7 @@ Absorb / refuse rules: [docs/next-gen-agent-blueprint.zh-CN.md](docs/next-gen-ag
 | --- | --- | --- |
 | **Product entry** | `northstar` / `bin/northstar` | Agent OS CLI (`code`, `agent`, `resume`; `run` is the explicit governed-loop path) |
 | **Runtime** | `components/northstar-agent-runtime/` | Governed loop: events, lifecycle hooks, three-layer permission gate, turn/tool/USD ceilings, subagents, append-only sessions, safe-boundary compaction, span tracing, MCP, skills, plugins |
-| **Process kernel** | `components/northstar-kernel/` (`bin/northstar-kernel`) | SQLite process table, priority admission, POSIX process-group supervision, singleton lock, crash recovery, resident `up --watch` with atomic heartbeat status, graceful shutdown, optional cgroup v2 limits/accounting, optional Landlock filesystem confinement (default off) |
+| **Process kernel** | `components/northstar-kernel/` (`bin/northstar-kernel`) | SQLite process table, priority admission, POSIX process-group supervision, singleton lock, crash recovery, resident `up --watch` with atomic heartbeat status, graceful shutdown, optional cgroup v2 limits/accounting, optional Landlock filesystem confinement, optional seccomp syscall denylist (all isolation default off) |
 | **Execution adapter** | `components/northstar-codex-sidecar/` | Local Unix-socket worker: validates requests, runs Codex read-only, bounds I/O, redacts errors, cleans up timed-out process groups |
 | **Contract** | `components/northstar-run-contract/` | Versioned Run Request/Receipt, expiring HMAC Run Binding, strict adapter boundary |
 | **Host candidate** | `components/northstar-host/` | Explicit host policy grants and opaque private workspaces (local; not production identity) |
@@ -73,9 +73,10 @@ bin/northstar-kernel --root /tmp/ns-kernel ps
 
 # Optional Landlock filesystem confinement (default off; needs ABI >= 3):
 # cwd writable, system runtime paths read-only, everything else denied.
+# Add --seccomp for the fixed syscall denylist (x86_64/aarch64 only).
 bin/northstar-kernel --root /tmp/ns-kernel submit \
-  --argv '["python3","-c","print("confined")"]' --cwd /tmp/ns-kernel \
-  --isolation landlock
+  --argv '["python3","-c","print(\"confined\")"]' --cwd /tmp/ns-kernel \
+  --isolation landlock --seccomp
 
 # Resident mode: watch while another terminal submits or reads status
 bin/northstar-kernel --root /tmp/ns-kernel up --watch --status-interval 0.5

@@ -21,6 +21,7 @@ from typing import Callable
 from .cgroup import CgroupUnavailable
 from .landlock import LandlockUnavailable
 from .process_table import ProcessTable
+from .seccomp import SeccompUnavailable
 from .supervisor import Supervisor
 
 
@@ -50,7 +51,13 @@ class Scheduler:
             record = queued[0]
             try:
                 self.supervisor.start(record)
-            except (OSError, subprocess.SubprocessError, CgroupUnavailable, LandlockUnavailable):
+            except (
+                OSError,
+                subprocess.SubprocessError,
+                CgroupUnavailable,
+                LandlockUnavailable,
+                SeccompUnavailable,
+            ):
                 # The start failure is already recorded on the row; continue
                 # with the next candidate instead of wedging the queue.
                 continue

@@ -31,6 +31,13 @@ from northstar_kernel.landlock import (  # noqa: E402
     landlock_abi_version,
 )
 from northstar_kernel.process_table import KernelStateError, ProcessTable  # noqa: E402
+from northstar_kernel.seccomp import (  # noqa: E402
+    _AARCH64_SYSCALLS,
+    _X86_64_SYSCALLS,
+    DEFAULT_DENIED_SYSCALLS,
+    SeccompFilter,
+    SeccompUnavailable,
+)
 from northstar_kernel.service import KernelBusyError, KernelService  # noqa: E402
 from northstar_kernel.status import (  # noqa: E402
     KernelStatus,
@@ -106,6 +113,7 @@ class ContractTests(unittest.TestCase):
                     "backend": "landlock",
                     "read_only_paths": [str(extra)],
                     "writable_paths": [],
+                    "seccomp": False,
                 },
             )
             with self.assertRaises(KernelContractError):
@@ -123,6 +131,8 @@ class ContractTests(unittest.TestCase):
                 )
             with self.assertRaises(KernelContractError):
                 IsolationPolicy(backend="namespace")
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(seccomp="yes")
             with self.assertRaises(KernelContractError):
                 ProcessSpec(argv=("true",), cwd=directory, isolation="landlock")
             with self.assertRaises(KernelContractError):
@@ -189,7 +199,7 @@ class ProcessTableTests(unittest.TestCase):
             database = Path(directory) / "kernel.db"
             extra = Path(directory) / "extra"
             extra.mkdir()
-            policy = IsolationPolicy(writable_paths=(str(extra),))
+            policy = IsolationPolicy(writable_paths=(str(extra),), seccomp=True)
             table = ProcessTable(database)
             record = table.add(spec("print(1)", cwd=directory, isolation=policy))
             self.assertEqual(record.spec.isolation, policy)
@@ -202,6 +212,7 @@ class ProcessTableTests(unittest.TestCase):
                 restored.spec.as_dict()["isolation"]["writable_paths"],
                 [str(extra)],
             )
+            self.assertTrue(restored.spec.as_dict()["isolation"]["seccomp"])
             reopened.close()
 
     def test_corrupt_isolation_json_is_a_state_error(self):
@@ -221,6 +232,35 @@ class ProcessTableTests(unittest.TestCase):
             reopened = ProcessTable(database)
             with self.assertRaises(KernelStateError):
                 reopened.require(record.pid)
+            reopened.close()
+
+    def test_legacy_isolation_json_defaults_seccomp_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "kernel.db"
+            table = ProcessTable(database)
+            record = table.add(spec("print(1)", cwd=directory, isolation=IsolationPolicy()))
+            table.close()
+            connection = sqlite3.connect(database)
+            connection.execute(
+                "UPDATE processes SET isolation_json=? WHERE pid=?",
+                (
+                    json.dumps(
+                        {
+                            "backend": "landlock",
+                            "read_only_paths": [],
+                            "writable_paths": [],
+                        }
+                    ),
+                    record.pid,
+                ),
+            )
+            connection.commit()
+            connection.close()
+
+            reopened = ProcessTable(database)
+            restored = reopened.require(record.pid)
+            self.assertIsNotNone(restored.spec.isolation)
+            self.assertFalse(restored.spec.isolation.seccomp)
             reopened.close()
 
     def test_old_process_table_is_migrated_forward(self):
@@ -532,6 +572,177 @@ attempt('system-read', lambda: pathlib.Path('/etc/hostname').read_text())
                     self.assertEqual(done.state, "failed")
                     self.assertIsNone(done.exit_code)
                     self.assertIn("landlock unavailable", done.error)
+
+    def test_supervisor_composes_landlock_with_seccomp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory) / "work"
+            cwd.mkdir()
+            script = (
+                "import pathlib\n"
+                "pathlib.Path('inside.txt').write_text('landlock-seccomp-ok')\n"
+                "print('alive')\n"
+            )
+            policy = IsolationPolicy(seccomp=True)
+            with KernelService(directory) as service:
+                record = service.submit(spec(script, cwd=str(cwd), isolation=policy))
+                service.run(poll_interval=0.02)
+                done = service.show(record.pid)
+                self.assertEqual(done.state, "exited", done.error)
+                self.assertIn("alive", service.read_log(record.pid))
+                self.assertTrue((cwd / "inside.txt").exists())
+                isolation_events = [
+                    event
+                    for event in service.table.events(record.pid)
+                    if event["kind"] == "isolation"
+                ]
+                self.assertEqual(len(isolation_events), 1)
+                detail = isolation_events[0]["detail"]
+                self.assertEqual(detail["backend"], "landlock")
+                self.assertEqual(detail["seccomp"]["backend"], "seccomp")
+                self.assertEqual(detail["seccomp"]["profile"], "northstar-v1")
+
+    def test_unavailable_seccomp_is_recorded_as_a_start_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            policy = IsolationPolicy(seccomp=True)
+            with mock.patch(
+                "northstar_kernel.supervisor.SeccompFilter",
+                side_effect=SeccompUnavailable("probe failed"),
+            ):
+                with KernelService(directory) as service:
+                    record = service.submit(spec("print('never')", cwd=directory, isolation=policy))
+                    service.run(poll_interval=0.02)
+                    done = service.show(record.pid)
+                    self.assertEqual(done.state, "failed")
+                    self.assertIsNone(done.exit_code)
+                    self.assertIn("seccomp unavailable", done.error)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "seccomp requires Linux")
+class SeccompTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.filter = SeccompFilter()
+        except SeccompUnavailable as error:
+            self.skipTest(f"seccomp is unavailable: {error}")
+
+    def test_default_profile_is_deterministic(self):
+        self.assertEqual(self.filter.denied_syscalls, tuple(sorted(DEFAULT_DENIED_SYSCALLS)))
+        self.assertEqual(self.filter.profile, "northstar-v1")
+        self.assertIn(self.filter.architecture, {"aarch64", "arm64", "x86_64", "amd64"})
+        summary = self.filter.summary()
+        self.assertEqual(summary["backend"], "seccomp")
+        self.assertEqual(summary["profile"], "northstar-v1")
+        self.assertEqual(summary["denied_syscalls"], list(sorted(DEFAULT_DENIED_SYSCALLS)))
+        self.assertNotIn("kill", summary["denied_syscalls"])
+
+    def test_non_linux_platform_fails_closed(self):
+        with mock.patch("northstar_kernel.seccomp.sys.platform", "darwin"):
+            with self.assertRaisesRegex(SeccompUnavailable, "Linux-only"):
+                SeccompFilter()
+
+    def test_unsupported_architecture_fails_closed(self):
+        with mock.patch("northstar_kernel.seccomp.platform.machine", return_value="riscv64"):
+            with self.assertRaisesRegex(SeccompUnavailable, "unsupported seccomp architecture"):
+                SeccompFilter()
+
+    def test_unknown_syscall_fails_closed(self):
+        with self.assertRaisesRegex(SeccompUnavailable, "unknown syscall"):
+            SeccompFilter(denied_syscalls=("definitely_not_a_syscall",))
+
+    def test_architecture_tables_cover_the_profile(self):
+        for table in (_X86_64_SYSCALLS, _AARCH64_SYSCALLS):
+            self.assertTrue(set(DEFAULT_DENIED_SYSCALLS) <= set(table))
+            self.assertEqual(table["mount"], 165 if table is _X86_64_SYSCALLS else 40)
+            self.assertEqual(table["unshare"], 272 if table is _X86_64_SYSCALLS else 97)
+            self.assertEqual(table["bpf"], 321 if table is _X86_64_SYSCALLS else 280)
+            self.assertEqual(table["io_uring_setup"], 425)
+            self.assertEqual(table["kill"], 62 if table is _X86_64_SYSCALLS else 129)
+            self.assertEqual(table["getpid"], 39 if table is _X86_64_SYSCALLS else 172)
+
+    @staticmethod
+    def _bpf_result(seccomp_filter: SeccompFilter, arch: int, syscall_number: int) -> int:
+        """Evaluate the tiny classic-BPF program without installing it."""
+        instructions = seccomp_filter._filters
+        pc = 0
+        accumulator = 0
+        while True:
+            instruction = instructions[pc]
+            if instruction.code == 0x20:  # BPF_LD | BPF_W | BPF_ABS
+                accumulator = arch if instruction.k == 4 else syscall_number
+                pc += 1
+            elif instruction.code == 0x15:  # BPF_JMP | BPF_JEQ | BPF_K
+                pc += 1 + (instruction.jt if accumulator == instruction.k else instruction.jf)
+            elif instruction.code == 0x35:  # BPF_JMP | BPF_JGE | BPF_K
+                pc += 1 + (instruction.jt if accumulator >= instruction.k else instruction.jf)
+            elif instruction.code == 0x06:  # BPF_RET | BPF_K
+                return int(instruction.k)
+            else:
+                raise AssertionError(f"unexpected BPF instruction: {instruction.code:#x}")
+
+    def test_bpf_program_denies_x32_and_unknown_arch(self):
+        seccomp_filter = SeccompFilter(denied_syscalls=("kill",))
+        table = (
+            _X86_64_SYSCALLS
+            if seccomp_filter.architecture in {"x86_64", "amd64"}
+            else _AARCH64_SYSCALLS
+        )
+        self.assertEqual(
+            self._bpf_result(seccomp_filter, seccomp_filter.audit_arch, table["kill"]),
+            0x00050001,
+        )
+        self.assertEqual(
+            self._bpf_result(seccomp_filter, seccomp_filter.audit_arch, table["getpid"]),
+            0x7FFF0000,
+        )
+        self.assertEqual(
+            self._bpf_result(seccomp_filter, seccomp_filter.audit_arch, 0x40000000 | 39),
+            0x00050001,
+        )
+        self.assertEqual(
+            self._bpf_result(seccomp_filter, 0xDEADBEEF, table["getpid"]),
+            0x80000000,
+        )
+
+    def test_custom_denylist_is_enforced_in_a_child(self):
+        seccomp_filter = SeccompFilter(denied_syscalls=("kill",))
+        script = (
+            "import ctypes, os\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "ctypes.set_errno(0)\n"
+            "result = libc.kill(0, 0)\n"
+            "print(f'kill={result}:{ctypes.get_errno()}')\n"
+            "print(f'pid={libc.getpid()}')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            preexec_fn=seccomp_filter.preexec_fn(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("kill=-1:1", result.stdout)
+        self.assertRegex(result.stdout, r"pid=\d+")
+
+    @unittest.skipUnless(os.uname().machine == "x86_64", "x32 exists only on x86_64")
+    def test_x32_syscall_range_is_rejected(self):
+        seccomp_filter = SeccompFilter(denied_syscalls=("kill",))
+        script = (
+            "import ctypes\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "ctypes.set_errno(0)\n"
+            "result = libc.syscall(0x40000000 | 39)\n"
+            "print(f'x32={result}:{ctypes.get_errno()}')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            preexec_fn=seccomp_filter.preexec_fn(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("x32=-1:1", result.stdout)
 
 
 class KernelWatchTests(unittest.TestCase):
@@ -985,7 +1196,33 @@ class KernelServiceTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(result.returncode, 64)
-            self.assertIn("isolation paths require --isolation landlock", result.stderr)
+            self.assertIn("isolation options require --isolation landlock", result.stderr)
+
+    def test_cli_seccomp_requires_landlock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "northstar_kernel",
+                    "--root",
+                    directory,
+                    "submit",
+                    "--argv",
+                    json.dumps([sys.executable, "-c", "print(1)"]),
+                    "--cwd",
+                    directory,
+                    "--seccomp",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 64)
+            self.assertIn("isolation options require --isolation landlock", result.stderr)
 
     def test_cli_landlock_submit_run_and_logs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1015,6 +1252,7 @@ class KernelServiceTests(unittest.TestCase):
                     str(cwd),
                     "--isolation",
                     "landlock",
+                    "--seccomp",
                     "--json",
                 ],
                 capture_output=True,
@@ -1025,6 +1263,7 @@ class KernelServiceTests(unittest.TestCase):
             self.assertEqual(submit.returncode, 0, submit.stderr)
             record = json.loads(submit.stdout)
             self.assertEqual(record["process"]["isolation"]["backend"], "landlock")
+            self.assertTrue(record["process"]["isolation"]["seccomp"])
             up = subprocess.run(base + ["up"], capture_output=True, text=True, env=env, timeout=30)
             self.assertEqual(up.returncode, 0, up.stderr)
             ps = subprocess.run(base + ["ps", "--json"], capture_output=True, text=True, env=env, timeout=30)
@@ -1032,6 +1271,7 @@ class KernelServiceTests(unittest.TestCase):
             done = json.loads(ps.stdout)[0]
             self.assertEqual(done["state"], "exited")
             self.assertEqual(done["process"]["isolation"]["backend"], "landlock")
+            self.assertTrue(done["process"]["isolation"]["seccomp"])
             logs = subprocess.run(
                 base + ["logs", record["pid"]],
                 capture_output=True,
