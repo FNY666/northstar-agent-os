@@ -10,11 +10,11 @@ user_b_image_start:
     int $0x80
 
 .Lreceive_message:
-    /* Receive is nonblocking; yield and retry if task A has not sent yet. */
+    /* An empty receive blocks in the kernel; after wakeup, retry the syscall. */
     movq $6, %rax
     int $0x80
     cmpq $-12, %rax
-    je .Lwait_for_message
+    je .Lreceive_message
     movabsq $0x0123456789abcdef, %rbx
     cmpq %rbx, %rax
     jne user_b_unexpected_return
@@ -27,10 +27,6 @@ user_b_image_start:
     int $0x80
 
     jmp .Lmessage_received
-.Lwait_for_message:
-    movq $2, %rax
-    int $0x80
-    jmp .Lreceive_message
 .Lmessage_received:
     movq $2, %rax
     int $0x80

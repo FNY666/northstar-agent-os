@@ -167,6 +167,8 @@ static mut OBSERVED_FPU_A_OK: bool = false;
 static mut OBSERVED_FPU_B_OK: bool = false;
 static mut OBSERVED_IPC_SEND: bool = false;
 static mut OBSERVED_IPC_RECEIVE: bool = false;
+static mut OBSERVED_IPC_BLOCK: bool = false;
+static mut OBSERVED_IPC_WAKE: bool = false;
 
 static mut TASK_A_PML4: PageTable = PageTable([0; 512]);
 static mut TASK_A_PDPT: PageTable = PageTable([0; 512]);
@@ -211,7 +213,7 @@ fn fpu_features_available() -> bool {
     core::arch::x86_64::__cpuid(1).edx & required == required
 }
 
-fn initialize_pic_pit() {
+fn initialize_pic_pit(timer_enabled: bool) {
     // Mask both legacy PICs before remapping IRQs away from CPU exceptions.
     port_out(0x21, 0xff);
     port_out(0xa1, 0xff);
@@ -230,10 +232,15 @@ fn initialize_pic_pit() {
     port_out(0x40, divisor as u8);
     port_out(0x40, (divisor >> 8) as u8);
 
-    // Only IRQ0 is enabled; all other master/slave IRQ lines remain masked.
-    port_out(0x21, 0xfe);
+    // Enable IRQ0 only for the dedicated timer-preemption build. The ordinary
+    // IPC smoke test masks it so the receiver deterministically blocks first.
+    port_out(0x21, if timer_enabled { 0xfe } else { 0xff });
     port_out(0xa1, 0xff);
-    serial_write(b"NORTHSTAR_TIMER_READY hz=100 vector=32\r\n");
+    if timer_enabled {
+        serial_write(b"NORTHSTAR_TIMER_READY hz=100 vector=32\r\n");
+    } else {
+        serial_write(b"NORTHSTAR_TIMER_MASKED reason=deterministic_ipc_block\r\n");
+    }
 }
 
 fn serial_init() {
@@ -347,7 +354,6 @@ fn syscall_error(error: KernelError) -> i64 {
         KernelError::InvalidTaskState => ABI_INVALID_STATE,
         KernelError::AuditFull => ABI_AUDIT_FULL,
         KernelError::IpcQueueFull => ABI_IPC_QUEUE_FULL,
-        KernelError::IpcWouldBlock => ABI_IPC_WOULD_BLOCK,
         KernelError::TaskTableFull
         | KernelError::PrincipalTableFull
         | KernelError::IdentifierExhausted => ABI_INVALID_STATE,
@@ -977,23 +983,40 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         SYS_IPC_SEND => {
             let target_raw = frame.rdi as u32;
             let payload = frame.rsi;
-            let result = {
+            let (result, target_was_blocked) = {
                 let kernel = unsafe { kernel_mut() };
-                task_id_from_raw(kernel, target_raw).map(|target_task| {
-                    dispatch_from_trap(
-                        kernel,
-                        task_id,
-                        Syscall::SendMessage {
-                            target_task,
-                            payload,
-                        },
-                    )
-                })
+                match task_id_from_raw(kernel, target_raw) {
+                    Some(target_task) => {
+                        let was_blocked = kernel
+                            .task_record(target_task)
+                            .is_some_and(|task| task.state == TaskState::Blocked);
+                        (
+                            Some(dispatch_from_trap(
+                                kernel,
+                                task_id,
+                                Syscall::SendMessage {
+                                    target_task,
+                                    payload,
+                                },
+                            )),
+                            was_blocked,
+                        )
+                    }
+                    None => (None, false),
+                }
             };
             match result {
                 Some(Ok(KernelReply::MessageSent { sequence, .. })) => {
                     if index == 0 {
                         unsafe { addr_of_mut!(OBSERVED_IPC_SEND).write(true) };
+                    }
+                    if target_was_blocked {
+                        unsafe { addr_of_mut!(OBSERVED_IPC_WAKE).write(true) };
+                        serial_write(b"NORTHSTAR_IPC_WAKE task=");
+                        serial_write_u32(target_raw);
+                        serial_write(b" sender=");
+                        serial_write_u32(task_id);
+                        serial_write(b"\r\n");
                     }
                     frame.rax = 0;
                     frame.rdx = sequence;
@@ -1028,6 +1051,16 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     frame.rdx = message.sender.get() as u64;
                     frame.rcx = message.sequence;
                     frame as *mut TrapFrame
+                }
+                Ok(KernelReply::TaskBlocked(_)) => {
+                    if index == 1 {
+                        unsafe { addr_of_mut!(OBSERVED_IPC_BLOCK).write(true) };
+                    }
+                    serial_write(b"NORTHSTAR_IPC_BLOCK task=");
+                    serial_write_u32(task_id);
+                    serial_write(b"\r\n");
+                    frame.rax = ABI_IPC_WOULD_BLOCK as u64;
+                    schedule_after_current(frame)
                 }
                 Err(error) => {
                     frame.rax = syscall_error(error) as u64;
@@ -1189,6 +1222,13 @@ extern "C" fn kernel_schedule_finished() -> ! {
         Some(tasks[0].task_id.get()),
         Outcome::Success,
     );
+    let ipc_blocked = audit_contains(
+        kernel,
+        Operation::ReceiveMessage,
+        tasks[1].task_id.get(),
+        Some(tasks[1].task_id.get()),
+        Outcome::Blocked,
+    );
     let ring3_mask = unsafe { addr_of!(OBSERVED_RING3_MASK).read() };
     let switches = unsafe { addr_of!(OBSERVED_SWITCHES).read() };
     let all_observed = task_a.is_some_and(|task| task.state == TaskState::Faulted)
@@ -1200,6 +1240,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && yielded_b
         && ipc_sent
         && ipc_received
+        && ipc_blocked
         && ring3_mask == 3
         && switches >= 3
         && unsafe { addr_of!(OBSERVED_DENIAL).read() }
@@ -1207,13 +1248,15 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && unsafe { addr_of!(OBSERVED_ELF_DATA_WRITE).read() }
         && unsafe { addr_of!(OBSERVED_USER_FAULT).read() }
         && unsafe { addr_of!(OBSERVED_IPC_SEND).read() }
-        && unsafe { addr_of!(OBSERVED_IPC_RECEIVE).read() };
+        && unsafe { addr_of!(OBSERVED_IPC_RECEIVE).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_BLOCK).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_WAKE).read() };
     if all_observed {
         serial_write(b"NORTHSTAR_TASK_STATES task=2:faulted task=3:exited\r\n");
         serial_write(b"NORTHSTAR_SCHEDULER_EVIDENCE ring3_tasks=2 switches=");
         serial_write_u32(switches);
-        serial_write(b" audit_denied=1 audit_yields=2 audit_ipc=2 fault_contained=1\r\n");
-        serial_write(b"NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1\r\n");
+        serial_write(b" audit_denied=1 audit_yields=2 audit_ipc=3 ipc_blocking=1 ipc_wakeup=1 fault_contained=1\r\n");
+        serial_write(b"NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");
@@ -1341,30 +1384,47 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     install_tss_and_idt();
-    initialize_pic_pit();
+    initialize_pic_pit(cfg!(northstar_timer_preemption_test));
+    #[cfg(northstar_timer_preemption_test)]
+    let first_task_index = 0usize;
+    #[cfg(not(northstar_timer_preemption_test))]
+    let first_task_index = 1usize;
+    let first_task_id = if first_task_index == 0 {
+        task_a
+    } else {
+        task_b
+    };
     if !matches!(
-        root_dispatch(&mut kernel, Syscall::StartTask { task_id: task_a }),
+        root_dispatch(
+            &mut kernel,
+            Syscall::StartTask {
+                task_id: first_task_id
+            }
+        ),
         Ok(KernelReply::TaskStarted(_))
     ) {
-        serial_write(b"NORTHSTAR_KERNEL_FAIL start_task_a\r\n");
+        serial_write(b"NORTHSTAR_KERNEL_FAIL start_first_user_task\r\n");
         exit_qemu(0x11);
     }
     unsafe {
         addr_of_mut!(KERNEL).write(MaybeUninit::new(kernel));
-        addr_of_mut!(CURRENT_TASK_INDEX).write(0);
-        addr_of_mut!(CURRENT_TASK_ID).write(task_a.get());
-        let first_entry = addr_of!(RUNTIME_TASKS).read()[0].user_entry;
-        let frame = make_initial_frame(0, first_entry);
-        let runtime = addr_of_mut!(RUNTIME_TASKS).cast::<RuntimeTask>();
+        addr_of_mut!(CURRENT_TASK_INDEX).write(first_task_index);
+        addr_of_mut!(CURRENT_TASK_ID).write(first_task_id.get());
+        let first_entry = addr_of!(RUNTIME_TASKS).read()[first_task_index].user_entry;
+        let frame = make_initial_frame(first_task_index, first_entry);
+        let runtime = addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(first_task_index);
         let mut task = runtime.read();
         task.saved_frame = frame;
         runtime.write(task);
-        asm!("mov cr3, {}", in(reg) cr3_for_task(0), options(nostack, preserves_flags));
+        set_tss_rsp0(kernel_stack_for_task(first_task_index));
+        asm!("mov cr3, {}", in(reg) cr3_for_task(first_task_index), options(nostack, preserves_flags));
     }
 
     serial_write(b"NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1\r\n");
     serial_write(b"NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=2 isolation=per_task_cr3\r\n");
-    let first_frame = unsafe { addr_of!(RUNTIME_TASKS).read()[0].saved_frame };
+    let first_frame = unsafe { addr_of!(RUNTIME_TASKS).read()[first_task_index].saved_frame };
     unsafe { enter_user_frame(first_frame) }
 }
 

@@ -38,10 +38,12 @@ fi
 required_markers='NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1
 NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=2 isolation=per_task_cr3
 NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=floppy entry=0x0000000040000000 segments=2 pages=2
+NORTHSTAR_CPL3_ENTER task=3 cpl=3
+NORTHSTAR_IPC_BLOCK task=3
 NORTHSTAR_CPL3_ENTER task=2 cpl=3
 NORTHSTAR_ELF_RW_SEGMENT_OK task=2
 NORTHSTAR_IPC_SEND_OK task=2 target=3 sequence=1 payload=0x0123456789abcdef
-NORTHSTAR_CPL3_ENTER task=3 cpl=3
+NORTHSTAR_IPC_WAKE task=3 sender=2
 NORTHSTAR_IPC_RECEIVE_OK task=3 sender=2 sequence=1 payload=0x0123456789abcdef
 NORTHSTAR_SYSCALL_DENIED actor=2 target=3 reason=permission_denied
 NORTHSTAR_DENIED_RETURN_OK task=2
@@ -50,7 +52,8 @@ NORTHSTAR_PRIVATE_PAGE_WRITE_OK owner_task=3
 NORTHSTAR_TASK_EXITED task=3
 NORTHSTAR_TASK_STATES task=2:faulted task=3:exited
 NORTHSTAR_SCHEDULER_EVIDENCE ring3_tasks=2 switches=
-NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1'
+audit_ipc=3 ipc_blocking=1 ipc_wakeup=1
+NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$SERIAL"; then
     echo "required QEMU evidence missing: $marker" >&2
@@ -67,4 +70,4 @@ if printf '%s\n' "$actual_switches" | grep -Ev '^NORTHSTAR_SCHED_SWITCH from=(2 
   echo "invalid scheduler task transition:" >&2
   exit 1
 fi
-echo "QEMU CPL3/trap/scheduler/IPC smoke test passed"
+echo "QEMU CPL3/trap/scheduler/blocking-IPC smoke test passed"
