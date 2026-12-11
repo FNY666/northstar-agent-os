@@ -397,6 +397,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="host cgroup v2 mount used by requested limits (default: /sys/fs/cgroup; requires --kernel)",
     )
+    run.add_argument(
+        "--kernel-durable-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "record the kernel run in a durable-run event/lease journal under DIR "
+            "(outside the workspace; requires --kernel and --run-id)"
+        ),
+    )
 
     code_resume = sub.add_parser(
         "code-resume",
@@ -1813,6 +1822,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--kernel-cpu-quota-us" if getattr(args, "kernel_cpu_quota_us", None) is not None else "",
             "--kernel-cpu-period-us" if getattr(args, "kernel_cpu_period_us", None) is not None else "",
             "--kernel-cgroup-root" if getattr(args, "kernel_cgroup_root", None) is not None else "",
+            "--kernel-durable-dir" if getattr(args, "kernel_durable_dir", None) is not None else "",
         ]
         requested = [name for name in kernel_only if name]
         if requested:
@@ -1821,6 +1831,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "run" and getattr(args, "kernel", False):
         if getattr(args, "kernel_cpu_period_us", None) is not None and getattr(args, "kernel_cpu_quota_us", None) is None:
             print("configuration error: --kernel-cpu-period-us requires --kernel-cpu-quota-us", file=sys.stderr)
+            return USAGE_ERROR
+        if getattr(args, "kernel_durable_dir", None) and not getattr(args, "run_id", ""):
+            print("configuration error: --kernel-durable-dir requires --run-id", file=sys.stderr)
             return USAGE_ERROR
     if args.command == "run" and getattr(args, "kernel", False):
         from kernel_run import KernelRunError, is_kernel_child, run_under_kernel
@@ -1836,6 +1849,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     cpu_quota_us=getattr(args, "kernel_cpu_quota_us", None),
                     cpu_period_us=getattr(args, "kernel_cpu_period_us", None) or 100_000,
                     cgroup_root=getattr(args, "kernel_cgroup_root", None),
+                    durable_dir=getattr(args, "kernel_durable_dir", None),
+                    run_id=getattr(args, "run_id", "") or "",
                 )
             except KernelRunError as error:
                 print(f"configuration error: {error}", file=sys.stderr)

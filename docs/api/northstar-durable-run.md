@@ -147,7 +147,8 @@ A single-owner, expiring local lease with fencing tokens.
   - Renew the lease from inside a still-running action.
 - `check_token(owner_id: str, *, token: int)`
   - Fail closed unless this owner still holds the current fencing epoch.
-- `release(owner_id: str)`
+- `release(owner_id: str, *, token: int | None=None)`
+  - Release a lease, optionally only within a specific fencing epoch.
 #### `RunSupervisor`
 
 Orchestrator-side execution-lease holder for one durable run.
@@ -594,6 +595,33 @@ Bind admitted plan steps to gateway-authorized tool execution.
 
 - `register_plan(plan: AgentPlan)`
 - `bind(tool_name: str)`
+### `kernel_journal`
+
+Source: `components/northstar-durable-run/kernel_journal.py`
+
+Durable event and lease journal for one kernel-managed agent run.
+
+#### `KernelJournalError`
+
+The kernel run journal cannot be opened or updated safely.
+
+#### `KernelRunJournal`
+
+Record one kernel process as a durable run with a fenced lease.
+
+- `state()`
+  - The current derived durable state, or ``None`` before creation.
+- `terminal_state()`
+- `open()`
+  - Claim the run and create its first event.
+- `started(record: Any)`
+  - Record the kernel process id after successful submission.
+- `finish(record: Any)`
+  - Record a terminal kernel record and release the lease.
+- `fail(message: str)`
+  - Record a failure that happened before or during kernel execution.
+- `close()`
+  - Stop heartbeating and release this owner's lease, if held.
 ### `planner_adapter`
 
 Source: `components/northstar-durable-run/planner_adapter.py`

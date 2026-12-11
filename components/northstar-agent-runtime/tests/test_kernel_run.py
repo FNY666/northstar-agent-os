@@ -138,6 +138,37 @@ class RewriteTests(unittest.TestCase):
                 workspace=self.workspace,
             )
 
+    def test_kernel_durable_dir_is_removed_from_child_argv(self):
+        durable = Path(self.temp.name) / "durable"
+        rewritten = rewrite_argv(
+            [
+                "run",
+                "--kernel",
+                "--kernel-durable-dir",
+                str(durable),
+                "--workspace",
+                str(self.workspace),
+                "--prompt",
+                "x",
+            ],
+            workspace=self.workspace,
+        )
+        self.assertNotIn("--kernel-durable-dir", rewritten)
+        self.assertNotIn(str(durable), rewritten)
+
+        equals = rewrite_argv(
+            [
+                "run",
+                f"--kernel-durable-dir={durable}",
+                "--workspace",
+                str(self.workspace),
+                "--prompt",
+                "x",
+            ],
+            workspace=self.workspace,
+        )
+        self.assertNotIn("--kernel-durable-dir", " ".join(equals))
+
     def test_workspace_mismatch_is_refused(self):
         other = Path(self.temp.name) / "other"
         other.mkdir()
@@ -242,6 +273,36 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, USAGE_ERROR)
         wrapped.assert_not_called()
 
+    def test_kernel_durable_dir_requires_run_id(self):
+        with mock.patch("kernel_run.run_under_kernel") as wrapped:
+            code = main(
+                [
+                    "run", "--kernel",
+                    "--kernel-durable-dir", str(Path(self.temp.name) / "durable"),
+                    "--workspace", str(self.workspace), "--prompt", "x",
+                ]
+            )
+        self.assertEqual(code, USAGE_ERROR)
+        wrapped.assert_not_called()
+
+    def test_kernel_durable_dir_is_forwarded(self):
+        durable = Path(self.temp.name) / "durable"
+        with mock.patch("kernel_run.run_under_kernel", return_value=0) as wrapped, \
+             mock.patch("cli._run") as run:
+            code = main(
+                [
+                    "run", "--kernel",
+                    "--kernel-durable-dir", str(durable),
+                    "--run-id", "durable-e2e",
+                    "--workspace", str(self.workspace), "--prompt", "x",
+                ]
+            )
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+        kwargs = wrapped.call_args.kwargs
+        self.assertEqual(kwargs["durable_dir"], str(durable))
+        self.assertEqual(kwargs["run_id"], "durable-e2e")
+
     def test_kernel_resource_flags_are_forwarded(self):
         with mock.patch("kernel_run.run_under_kernel", return_value=0) as wrapped, \
              mock.patch("cli._run") as run:
@@ -280,7 +341,7 @@ class ResourceWiringTests(unittest.TestCase):
         self.temp.cleanup()
 
     def _fake_kernel(self, state="exited", error=""):
-        captured = {}
+        captured = {"submits": 0}
         log_path = str(self.log)
 
         class FakeService:
@@ -289,6 +350,7 @@ class ResourceWiringTests(unittest.TestCase):
 
             def submit(self, spec):
                 captured["spec"] = spec
+                captured["submits"] += 1
                 return SimpleNamespace(pid=1, log_path=log_path)
 
             def run(self, poll_interval=0.05):
@@ -358,8 +420,171 @@ class ResourceWiringTests(unittest.TestCase):
             )
         self.assertEqual(code, 64)
 
+    def test_durable_journal_records_terminal_run_and_is_idempotent(self):
+        captured, kernel = self._fake_kernel()
+        durable = Path(self.temp.name) / "durable"
+        run_dir = durable / "durable-run-1"
+        argv = ["run", "--workspace", str(self.workspace), "--prompt", "x"]
+        with mock.patch("kernel_run._load_kernel", return_value=kernel):
+            first = run_under_kernel(
+                argv,
+                workspace=self.workspace,
+                durable_dir=durable,
+                run_id="durable-run-1",
+            )
+            second = run_under_kernel(
+                argv,
+                workspace=self.workspace,
+                durable_dir=durable,
+                run_id="durable-run-1",
+            )
+        self.assertEqual(first, 0)
+        self.assertEqual(second, 0)
+        self.assertEqual(captured["submits"], 1)
+        events = [
+            json.loads(line)
+            for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(
+            [event["event_type"] for event in events],
+            ["run.created", "run.started", "run.finished"],
+        )
+        self.assertFalse((run_dir / "lease.json").exists())
+
+    def test_durable_dir_inside_workspace_is_refused(self):
+        _captured, kernel = self._fake_kernel()
+        with mock.patch("kernel_run._load_kernel", return_value=kernel):
+            with self.assertRaisesRegex(KernelRunError, "outside the workspace"):
+                run_under_kernel(
+                    ["run", "--workspace", str(self.workspace), "--prompt", "x"],
+                    workspace=self.workspace,
+                    durable_dir=self.workspace / "durable",
+                    run_id="durable-run-2",
+                )
+
+    def test_durable_journal_records_a_failed_run(self):
+        captured, kernel = self._fake_kernel(
+            state="failed",
+            error="cgroup unavailable: missing cgroup.controllers",
+        )
+        durable = Path(self.temp.name) / "durable"
+        run_dir = durable / "durable-run-failed"
+        argv = ["run", "--workspace", str(self.workspace), "--prompt", "x"]
+        with mock.patch("kernel_run._load_kernel", return_value=kernel):
+            first = run_under_kernel(
+                argv,
+                workspace=self.workspace,
+                memory_mb=64,
+                cgroup_root=self.cgroup,
+                durable_dir=durable,
+                run_id="durable-run-failed",
+            )
+            second = run_under_kernel(
+                argv,
+                workspace=self.workspace,
+                memory_mb=64,
+                cgroup_root=self.cgroup,
+                durable_dir=durable,
+                run_id="durable-run-failed",
+            )
+        self.assertEqual(first, 64)
+        self.assertEqual(second, 1)
+        self.assertEqual(captured["submits"], 1)
+        events = [
+            json.loads(line)
+            for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(
+            [event["event_type"] for event in events],
+            ["run.created", "run.started", "run.failed"],
+        )
+
+    def test_durable_journal_requires_run_id(self):
+        _captured, kernel = self._fake_kernel()
+        with mock.patch("kernel_run._load_kernel", return_value=kernel):
+            with self.assertRaisesRegex(KernelRunError, "requires --run-id"):
+                run_under_kernel(
+                    ["run", "--workspace", str(self.workspace), "--prompt", "x"],
+                    workspace=self.workspace,
+                    durable_dir=Path(self.temp.name) / "durable",
+                )
+            with self.assertRaisesRegex(KernelRunError, "cannot open durable journal"):
+                run_under_kernel(
+                    ["run", "--workspace", str(self.workspace), "--prompt", "x"],
+                    workspace=self.workspace,
+                    durable_dir=Path(self.temp.name) / "durable",
+                    run_id="..",
+                )
+
 
 class RealKernelIntegrationTests(unittest.TestCase):
+    def test_durable_journal_records_a_real_kernel_run(self):
+        if not namespace_probe():
+            self.skipTest("user/mount/PID namespaces are unavailable on this host")
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "project"
+            workspace.mkdir()
+            script = workspace / "script.json"
+            script.write_text(
+                json.dumps({"turns": [text_turn("durable-e2e-ok")]}),
+                encoding="utf-8",
+            )
+            durable = Path(directory) / "durable"
+            run_dir = durable / "kernel-durable-e2e"
+            env = dict(os.environ, PYTHONPATH=str(RUNTIME_DIR))
+            command = [
+                sys.executable, "-m", "cli", "run", "--kernel",
+                "--kernel-durable-dir", str(durable),
+                "--run-id", "kernel-durable-e2e",
+                "--workspace", str(workspace),
+                "--provider", "scripted",
+                "--script", str(script),
+                "--prompt", "hello",
+                "--max-turns", "1",
+            ]
+            proc = subprocess.run(
+                command,
+                cwd=RUNTIME_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            combined = proc.stdout + proc.stderr
+            if proc.returncode in (USAGE_ERROR, 126) and any(
+                marker in combined
+                for marker in ("namespace", "Landlock", "Operation not permitted", "user namespace")
+            ):
+                self.skipTest(f"kernel isolation unavailable on this host: {combined[-500:]}")
+            self.assertEqual(proc.returncode, 0, combined)
+            self.assertIn("durable-e2e-ok", proc.stdout)
+            events = [
+                json.loads(line)
+                for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(
+                [event["event_type"] for event in events],
+                ["run.created", "run.started", "run.finished"],
+            )
+            self.assertFalse((run_dir / "lease.json").exists())
+
+            repeated = subprocess.run(
+                command,
+                cwd=RUNTIME_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+            self.assertIn("already finished", repeated.stdout + repeated.stderr)
+            self.assertEqual(
+                len((run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()),
+                3,
+            )
+
     def test_resource_limits_are_applied_to_a_real_kernel_run(self):
         if not namespace_probe():
             self.skipTest("user/mount/PID namespaces are unavailable on this host")

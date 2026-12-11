@@ -21,9 +21,9 @@ pip install .  # resolves the declared dependencies once published
 ```
 
 The wheel installs the slice modules (`durable_contract`, `event_store`,
-`durable_audit`, `action_gateway`, `runner`, `verifier`, `trace_metrics`, `evaluation`) as
-top-level modules; the version (`0.1.0.dev0`, unreleased) is declared in
-`pyproject.toml`.
+`durable_audit`, `action_gateway`, `runner`, `verifier`, `trace_metrics`,
+`evaluation`, `kernel_journal`) as top-level modules; the version
+(`0.1.0.dev0`, unreleased) is declared in `pyproject.toml`.
 
 ## Boundaries
 
@@ -98,6 +98,33 @@ action key. `RunSupervisor.supervise(owner_id, now, spawn_worker)` runs one
 cycle — acquire, heartbeat in a background thread, watch the spawned process —
 and reports `"completed"` or `"worker-died"`. The lease is a local file, so
 supervision is single-host by design.
+
+### Kernel run journal
+
+`kernel_journal.py` is the bridge from a kernel-managed agent run to this
+component. A kernel process is represented as one durable run:
+
+```text
+KernelRunJournal.open()
+  → run.created (once)
+  → run.started (kernel pid)
+  → run.finished | run.failed
+  → lease released
+```
+
+The journal holds a `LeaseManager` lease while the kernel process is alive,
+heartbeats it in a background thread, and fence-checks every append. A
+terminal history is returned without re-execution, which makes a repeated
+`--kernel-durable-dir` + `--run-id` submission idempotent. Each run is stored
+under `DIR/<run_id>/`, so one durable root can host independent runs without
+mixing their `events.jsonl` streams. An unfinished history is marked `run.failed` with reason `lost` only after the previous
+lease has expired; an active lease is refused. The kernel process itself is
+still owned by `northstar-kernel`; this module records facts, it does not
+schedule or sandbox anything.
+
+The runtime adapter is in `components/northstar-agent-runtime/kernel_run.py`
+(`--kernel-durable-dir`). The journal directory must be outside the workspace
+so the guest cannot alter its own evidence.
 
 ### Tool-effect ledger: three-state reconcile
 

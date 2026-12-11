@@ -206,6 +206,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 - v0.5c（已完成）：在 namespace 之上增加可选 rootfs：I 在嵌套 mount namespace 中挂 tmpfs 根、只读 bind 系统目录、bind cwd 到 `/workspace`、挂私有 `/proc` 和 `/tmp`，`pivot_root` 后 detach 旧根；T 在 Landlock 中追加 `/tmp` 可写规则；L 清理暂存目录。rootfs 是宿主系统树的受控视图，不是独立镜像，不含 `/dev`/`/sys`/`/run`，没有大小配额。设计、伪代码和平台策略见 [namespace launcher](../../docs/architecture/namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](../../docs/architecture/namespace-isolation-evaluation.zh-CN.md)。
 - v0.6（已完成）：把 rootfs 接入 `northstar run --kernel`；增加只读 rootfs 额外 bind、最小 `/dev`、rootfs 根目录/设备 Landlock 遍历规则、runtime checkout 自动 bind、guest 路径改写、子进程环境翻译和真实外部 workspace 集成测试。内核测试 74 项；runtime 包装测试 16 项。
 - v0.7（已完成）：runtime 把内存/PID/CPU 预算传入内核 `ResourceLimits`，覆盖整个 L/I/T 进程树；cgroup 不可写即拒绝；host 能力不足统一返回配置错误 64。
-- v0.8（本轮）：rootfs 系统目录与额外 bind 在 `MS_BIND|MS_REC` 后用 `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` 递归只读；旧 libc/内核回退 `MS_REMOUNT|MS_RDONLY`，顶层仍只读；测试接受 `EROFS` 并用 mountinfo 断言 `ro`/`rw`。
-- v1：接入 durable-run 的 run lease / step journal，为重复提交提供幂等键。
+- v0.8（已完成）：rootfs 系统目录与额外 bind 在 `MS_BIND|MS_REC` 后用 `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` 递归只读；旧 libc/内核回退 `MS_REMOUNT|MS_RDONLY`，顶层仍只读；测试接受 `EROFS` 并用 mountinfo 断言 `ro`/`rw`。
+- v0.9（本轮）：runtime 通过 `--kernel-durable-dir` + `--run-id` 把 kernel run 映射到 durable-run 事件历史与租约；`run.created`/`run.started`/`run.finished|failed`、后台心跳、fencing、终态幂等与 `lost` 记录由 runtime/durable-run 桥接层负责，内核本身仍只记录进程事实。
+- v1（下一阶段）：把 runtime 的 turn/tool 步骤接入同一 step journal，并让 `--resume` 从事件/检查点恢复。
 - v2：让内核成为 agent run 的默认进程管理层，并补 network/UTS/IPC/cgroup namespace 与持久化 rootfs。

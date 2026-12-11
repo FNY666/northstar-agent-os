@@ -41,6 +41,7 @@ py-modules = [
     "event_migration",
     "event_store",
     "governed_dispatch",
+    "kernel_journal",
     "openai_compatible_planner",
     "planner_adapter",
     "repo_read",

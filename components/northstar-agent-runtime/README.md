@@ -82,6 +82,8 @@ child process see `/workspace` as the host workspace and the kernel's private
 northstar run --kernel \
   --kernel-memory-mb 512 --kernel-pids-max 64 \
   --kernel-cpu-quota-us 50000 \
+  --kernel-durable-dir ~/.local/state/northstar/kernel-runs \
+  --run-id run-20261211-001 \
   --workspace /path/to/project \
   --provider scripted --script /path/to/project/script.json \
   --prompt "hello" --max-turns 1 \
@@ -117,6 +119,15 @@ The adapter in `kernel_run.py`:
   `/sys/fs/cgroup`). A requested limit is fail-closed: if the cgroup cannot
   be created or written, the runtime is not started. Host capability failures
   return configuration error 64 rather than pretending the run succeeded.
+- `--kernel-durable-dir DIR` (with `--run-id`) mirrors the kernel process into
+  the durable-run event history and lease under `DIR`: `run.created`,
+  `run.started`, then `run.finished` or `run.failed`, with a stable
+  idempotency key per run and phase. A repeated submission of a terminal run
+  returns its recorded exit status instead of executing again; an active
+  lease is refused; an unfinished history whose lease expired is recorded as
+  `lost` rather than silently replayed. Each run is stored under
+  `DIR/<run_id>/`; `DIR` must be outside the workspace because the guest can
+  write the workspace and must not be able to alter its own journal.
 
 The kernel is a separate component. From a checkout it is found next to the
 runtime automatically; an installed runtime needs the `northstar-kernel`
@@ -129,7 +140,11 @@ This is still not a container or VM. There is no network/UTS/IPC/cgroup
 namespace, no persistent rootfs image, no `/sys` or `/run`, and the rootfs has
 no size quota. Requested cgroup v2 limits cover the whole process tree but do
 not create a cgroup namespace. Sidecar sockets must live inside the workspace
-to be reachable; the kernel timeout ceiling is 24 hours.
+to be reachable; the kernel timeout ceiling is 24 hours. The durable journal
+records run-level kernel facts, not every model/tool step; step-level journal
+integration remains runtime work. Event payloads are stored as plaintext
+content-addressed blobs, so choose a private directory and do not put secrets
+in labels or errors.
 
 ## Programming tasks
 
@@ -1807,11 +1822,12 @@ The test runner dependency is kept separate from runtime requirements. After
 installing it, the suite itself is offline and deterministic: the scripted
 provider is the only model, and `test_integration_sidecar.py` runs the real
 sidecar `serve()` over a Unix socket with a 100,000-Chinese-character prompt.
-`tests/test_kernel_run.py` adds sixteen cases: path/environment rewriting and
-refusals, CLI delegation, external Python-prefix mapping, resource-limit
-wiring, and real scripted runs in temporary workspaces outside the checkout
-(which exercise the automatic `/opt/northstar-runtime` bind, the guest
-`/workspace` view, and a real cgroup v2 scope).
+`tests/test_kernel_run.py` adds twenty-four cases: path/environment rewriting
+and refusals, CLI delegation, external Python-prefix mapping, resource-limit
+wiring, durable-journal lifecycle/idempotency/lease checks, and real scripted
+runs in temporary workspaces outside the checkout (which exercise the
+automatic `/opt/northstar-runtime` bind, the guest `/workspace` view, a real
+cgroup v2 scope, and the durable journal).
 The real run is skipped, never faked, when the host cannot create rootless
 user/mount/PID namespaces.
 

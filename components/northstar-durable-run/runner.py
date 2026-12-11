@@ -401,13 +401,25 @@ class LeaseManager:
             )
         return current
 
-    def release(self, owner_id: str) -> None:
+    def release(self, owner_id: str, *, token: int | None = None) -> None:
+        """Release a lease, optionally only within a specific fencing epoch.
+
+        Passing ``token`` makes release safe for a stale owner whose lease was
+        taken over under the same owner id: the epoch mismatch is a
+        :class:`FencingError` and the current owner's lease is left untouched.
+        """
         with self._file_lock:
             current = self._read()
             if current is None:
                 return
             if current["owner_id"] != owner_id:
                 raise ValueError("lease owner does not match")
+            if token is not None:
+                _require_fencing_token(token)
+                if current["fencing_token"] != token:
+                    raise FencingError(
+                        "fencing token mismatch: the lease was taken over by another owner"
+                    )
             try:
                 self.path.unlink()
             except FileNotFoundError:

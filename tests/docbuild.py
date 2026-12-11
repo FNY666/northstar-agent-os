@@ -65,6 +65,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
         "agent_entry",
         "agent_driver",
         "governed_dispatch",
+        "kernel_journal",
         "planner_adapter",
         "openai_compatible_planner",
         "repo_read",

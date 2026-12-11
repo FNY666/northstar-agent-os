@@ -31,6 +31,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -60,6 +61,8 @@ _PATH_OPTIONS = {
     "--session-dir",
     "--run-evidence-dir",
 }
+
+_KERNEL_ONLY_VALUE_OPTIONS = frozenset({"--kernel-durable-dir"})
 
 _POLICY_NAMES = {
     "--dataflow-policy": frozenset({"default", "camel", "camel-strict"}),
@@ -156,6 +159,13 @@ def rewrite_argv(
                 "--mcp-server is not supported under --kernel yet: its command "
                 "and arguments may contain host paths that cannot be rewritten safely"
             )
+        if name in _KERNEL_ONLY_VALUE_OPTIONS:
+            # The durable journal is host-side state and must never be visible
+            # to the guest.  Drop it from the child's normalized argv.
+            if not equals:
+                _take_value(args, index, name)
+            index += 1 if equals else 2
+            continue
         if name == "--verify":
             value = inline if equals else _take_value(args, index, name)
             rewritten.append("--verify")
@@ -381,6 +391,82 @@ def _load_kernel():
     return IsolationPolicy, ProcessSpec, ResourceLimits, KernelService
 
 
+def _load_durable_run():
+    try:
+        from kernel_journal import KernelJournalError, KernelRunJournal
+    except ImportError as first_error:
+        component = Path(__file__).resolve().parents[1] / "northstar-durable-run"
+        if not component.is_dir():
+            raise KernelRunError(
+                "the northstar-durable-run component is not importable; install it "
+                "or keep it next to the runtime component"
+            ) from first_error
+        sys.path.insert(0, str(component))
+        try:
+            from kernel_journal import KernelJournalError, KernelRunJournal
+        except ImportError as second_error:
+            raise KernelRunError(
+                f"the northstar-durable-run component could not be imported: {second_error}"
+            ) from second_error
+    return KernelJournalError, KernelRunJournal
+
+
+def _open_durable_journal(
+    directory: Path,
+    run_id: str,
+    timeout_seconds: float,
+):
+    """Open the durable journal and return ``(journal, existing_state)``."""
+    KernelJournalError, KernelRunJournal = _load_durable_run()
+    try:
+        from durable_contract import RUN_SCHEMA_VERSION, RunContract
+    except ImportError as first_error:
+        component = Path(__file__).resolve().parents[1] / "northstar-durable-run"
+        sys.path.insert(0, str(component))
+        try:
+            from durable_contract import RUN_SCHEMA_VERSION, RunContract
+        except ImportError as second_error:
+            raise KernelRunError(
+                f"the durable-run contract module could not be imported: {second_error}"
+            ) from second_error
+    now = int(time.time())
+    try:
+        contract = RunContract.from_dict(
+            {
+                "schema_version": RUN_SCHEMA_VERSION,
+                "task_id": run_id,
+                "thread_id": run_id,
+                "run_id": run_id,
+                "parent_run_id": None,
+                "status": "planned",
+                "deadline_at": now + max(1, int(timeout_seconds)),
+                "scope_snapshot": ["workspace:kernel"],
+                "trace_id": run_id,
+            }
+        )
+    except ValueError as error:
+        raise KernelRunError(f"invalid --run-id for the durable journal: {error}") from error
+    try:
+        journal = KernelRunJournal(directory, contract)
+    except Exception as error:
+        raise KernelRunError(f"cannot open durable journal: {error}") from error
+    try:
+        existing = journal.open()
+    except Exception as error:
+        journal.close()
+        raise KernelRunError(f"cannot open durable journal: {error}") from error
+    return journal, existing
+
+
+def _journal_failure(journal, message: str) -> None:
+    if journal is None:
+        return
+    try:
+        journal.fail(message)
+    except Exception as error:  # never mask the original failure
+        print(f"northstar: durable journal could not record failure: {error}", file=sys.stderr)
+
+
 def _kernel_root(workspace: Path) -> Path:
     """A staging directory the guest cannot see, even when workspace is /tmp."""
     for parent in (Path("/tmp"), Path("/var/tmp"), Path.home()):
@@ -465,13 +551,18 @@ def run_under_kernel(
     cpu_quota_us: int | None = None,
     cpu_period_us: int = 100_000,
     cgroup_root: str | Path | None = None,
+    durable_dir: str | Path | None = None,
+    run_id: str = "",
 ) -> int:
     """Run a normalized ``run`` argv under the kernel and return its exit code.
 
     The function is synchronous: it owns one temporary kernel state directory,
     drains one queued process, forwards its log, then removes the directory.
     It never falls back to an unisolated run when a requested boundary cannot
-    be built.
+    be built.  With ``durable_dir`` and a caller-supplied ``run_id``, the
+    kernel process is mirrored into the durable-run event history and lease;
+    a repeated submission of a terminal run returns its recorded result
+    instead of executing the process again.
     """
     host_workspace = Path(workspace).expanduser()
     if not host_workspace.is_absolute():
@@ -489,6 +580,25 @@ def run_under_kernel(
             raise KernelRunError(
                 f"workspace {host_workspace} is inside the read-only system tree "
                 f"{root_name}; choose a project directory"
+            )
+
+    durable_path: Path | None = None
+    if durable_dir is not None:
+        if not run_id:
+            raise KernelRunError("--kernel-durable-dir requires --run-id")
+        durable_path = Path(durable_dir).expanduser()
+        if not durable_path.is_absolute():
+            durable_path = Path.cwd() / durable_path
+        try:
+            durable_path = durable_path.resolve()
+        except OSError as error:
+            raise KernelRunError(f"cannot resolve --kernel-durable-dir: {error}") from error
+        if durable_path.exists() and not durable_path.is_dir():
+            raise KernelRunError(f"--kernel-durable-dir is not a directory: {durable_path}")
+        if _is_under(durable_path, host_workspace):
+            raise KernelRunError(
+                "--kernel-durable-dir must be outside the workspace: the guest "
+                "can write the workspace and must not be able to alter its own journal"
             )
 
     runtime_dir = Path(__file__).resolve().parent
@@ -541,11 +651,32 @@ def run_under_kernel(
             raise KernelRunError(f"cannot resolve --kernel-cgroup-root: {error}") from error
         if not cgroup_path.is_dir():
             raise KernelRunError(f"--kernel-cgroup-root is not a directory: {cgroup_path}")
-    kernel_root = _kernel_root(host_workspace)
+    journal = None
+    kernel_root: Path | None = None
     service = None
     stop = threading.Event()
     pump: threading.Thread | None = None
     try:
+        if durable_path is not None:
+            journal, existing = _open_durable_journal(
+                durable_path,
+                run_id,
+                timeout_seconds,
+            )
+            if existing is not None:
+                status = existing["status"]
+                print(
+                    f"northstar: durable run {run_id} is already {status}; "
+                    "refusing to re-execute it",
+                    file=sys.stderr,
+                )
+                if status == "finished":
+                    return 0
+                if status == "cancelled":
+                    return 130
+                return 1
+
+        kernel_root = _kernel_root(host_workspace)
         try:
             service = KernelService(kernel_root, cgroup_root=cgroup_path)
             record = service.submit(
@@ -563,7 +694,10 @@ def run_under_kernel(
                     ),
                 )
             )
+            if journal is not None:
+                journal.started(record)
         except Exception as error:  # kernel contract / host capability errors
+            _journal_failure(journal, f"cannot submit the isolated runtime: {error}")
             raise KernelRunError(f"cannot submit the isolated runtime: {error}") from error
 
         pump = threading.Thread(
@@ -581,6 +715,7 @@ def run_under_kernel(
             try:
                 service.run(poll_interval=0.05)
             except Exception as error:
+                _journal_failure(journal, f"kernel run failed: {error}")
                 raise KernelRunError(f"kernel run failed: {error}") from error
         finally:
             os.environ.clear()
@@ -592,7 +727,15 @@ def run_under_kernel(
         try:
             done = service.show(record.pid)
         except Exception as error:
+            _journal_failure(journal, f"cannot read the kernel process record: {error}")
             raise KernelRunError(f"cannot read the kernel process record: {error}") from error
+        if journal is not None:
+            try:
+                journal.finish(done)
+            except Exception as error:
+                raise KernelRunError(
+                    f"durable journal could not record the terminal state: {error}"
+                ) from error
         if done.state != "exited":
             detail = done.error or done.state
             print(
@@ -606,8 +749,11 @@ def run_under_kernel(
         stop.set()
         if pump is not None:
             pump.join(timeout=1.0)
+        if journal is not None:
+            journal.close()
         try:
             if service is not None:
                 service.close()
         finally:
-            shutil.rmtree(kernel_root, ignore_errors=True)
+            if kernel_root is not None:
+                shutil.rmtree(kernel_root, ignore_errors=True)

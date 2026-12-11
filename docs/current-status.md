@@ -244,3 +244,14 @@ python3 tests/docbuild.py verify
 - 兼容性：libc 或内核不支持 `mount_setattr` 时回退到 `MS_BIND|MS_REMOUNT|MS_RDONLY`，至少保护顶层挂载；该回退只覆盖顶层，嵌套 submount 的只读边界仍由 Landlock 规则保证。
 - 测试：`test_rootfs_pivots_into_private_view` 和 `test_rootfs_extra_bind_is_visible_but_read_only` 现在接受只读挂载返回的 `EROFS`（不再只捕获 Landlock 的 `EACCES`），并读取 `/proc/self/mountinfo` 断言 `/etc`、`/usr` 与额外 bind 的挂载选项包含 `ro`，`/workspace` 保持 `rw`。
 - 验证（2026-12-11 复跑）：完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 74（跳过 1）、runtime 19,781（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 **21,493 项**；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,911 个模块）；`sh examples/install_smoke.sh` 退出码 0（七个本地 wheel + 内核入口）。该加固不改变 runtime 参数和 cgroup 预算语义，也不把 rootfs 变成独立镜像。
+
+## 2026-12-11 进程内核 v0.9：kernel run 接入 durable-run 日志与租约
+
+- v0.9 开始兑现 v1 的第一阶段：kernel 仍然只拥有进程事实，runtime 新增 `--kernel-durable-dir DIR`（必须同时提供 `--run-id`）把一次 kernel run 镜像成 durable-run 的 run 级事件历史。
+- 事件序列：提交前写 `run.created`，内核进程创建后写 `run.started`，结束时写 `run.finished`（退出码 0）或 `run.failed`（非零、超时、killed、lost、配置失败）；每条事件都有稳定的 `kernel:<run_id>:<phase>` 幂等键，payload 以内容寻址 blob 保存。
+- 租约与恢复：`KernelRunJournal` 持有 `LeaseManager` 单写者租约，后台线程按 TTL 心跳，每次 append 前校验 fencing token；终态历史重复提交直接返回已记录结果，不重新执行；活跃租约拒绝第二个提交；上一租约过期但历史未完成时写 `run.failed` 并标记 `reason=lost`，不静默重放。
+- 目录边界：`--kernel-durable-dir` 必须在 workspace 之外，避免 guest 通过可写 workspace 篡改自己的 journal；事件、lease 和 blob 都是宿主侧本地文件，按 `DIR/<run_id>` 分目录存放，不进入 rootfs；同一根目录可以并行承载多个 run，不会混写 events.jsonl。
+- 实现位置：`components/northstar-durable-run/kernel_journal.py`；runtime 适配在 `kernel_run.py`，CLI 参数在 `cli.py`。
+- 测试：durable-run 新增 9 项（全量 **508 项通过**，跳过 11）；runtime `test_kernel_run.py` 从 16 项增至 **24 项**，runtime 全量 **19,789 项通过**（跳过 25）；真实 scripted kernel run 写出 `run.created`/`run.started`/`run.finished` 三条事件并释放租约，重复提交只打印 `already finished`、不创建第二个内核进程。
+- 验证（2026-12-11）：完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 508（跳过 11）、interop 260、kernel 74（跳过 1）、runtime 19,789（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 **21,510 项**；`python3 tests/docbuild.py build/verify` 通过（182 个 Markdown 文件、1,912 个模块）；`sh examples/install_smoke.sh` 退出码 0。
+- 限制：当前是 run 级 journal，不是 turn/tool 级 step journal；租约是单宿主本地文件，跨宿主不成立；journal payload 是明文，目录权限和内容脱敏由调用者负责。
