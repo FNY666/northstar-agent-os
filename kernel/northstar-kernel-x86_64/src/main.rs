@@ -28,6 +28,7 @@ const USER_STACK_TOP: u64 = USER_BASE + USER_WINDOW_SIZE;
 const USER_ELF_WINDOW_END: u64 = USER_PRIVATE_PAGE;
 const USER_ELF_PHYS_BASE: u64 = 0x0008_0000;
 const USER_ELF_MAX_BYTES: usize = 120 * 512;
+const MAX_RUNTIME_TASKS: usize = 3;
 const BOOT_ELF_SIZE_ADDR: u64 = 0x0600;
 const KERNEL_CODE_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u64 = 0x23;
@@ -45,6 +46,7 @@ const SYS_TERMINATE: u64 = 4;
 const SYS_IPC_SEND: u64 = 5;
 const SYS_IPC_RECEIVE: u64 = 6;
 const SYS_SLEEP: u64 = 7;
+const SYS_CREATE: u64 = 8;
 const ABI_PERMISSION_DENIED: i64 = -2;
 const ABI_TASK_NOT_FOUND: i64 = -3;
 const ABI_INVALID_STATE: i64 = -4;
@@ -64,6 +66,7 @@ struct ElfPageSet([[u8; PAGE_SIZE]; MAX_ELF_PAGES]);
 
 #[allow(dead_code)]
 #[repr(C, align(16))]
+#[derive(Clone, Copy)]
 struct FpuState([u8; 512]);
 
 /*
@@ -126,6 +129,7 @@ struct RuntimeTask {
     kernel_stack_top: u64,
     user_entry: u64,
     saved_frame: *mut TrapFrame,
+    dynamic_child: bool,
 }
 
 const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
@@ -134,6 +138,7 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     kernel_stack_top: 0,
     user_entry: 0,
     saved_frame: core::ptr::null_mut(),
+    dynamic_child: false,
 };
 const EMPTY_IDT_ENTRY: IdtEntry = IdtEntry {
     offset_low: 0,
@@ -148,9 +153,10 @@ const EMPTY_IDT_ENTRY: IdtEntry = IdtEntry {
 static mut KERNEL: MaybeUninit<Kernel> = MaybeUninit::uninit();
 static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
 static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
-static mut RUNTIME_TASKS: [RuntimeTask; 2] = [EMPTY_RUNTIME_TASK; 2];
+static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
+    [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
 #[unsafe(no_mangle)]
-static mut USER_FPU_STATES: [FpuState; 2] = [FpuState([0; 512]), FpuState([0; 512])];
+static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
 #[unsafe(no_mangle)]
 static mut CURRENT_TASK_INDEX: usize = 0;
 static mut CURRENT_TASK_ID: u32 = ROOT_TASK_ID.get();
@@ -175,6 +181,24 @@ static mut OBSERVED_IDLE_ALL_USER_BLOCKED: bool = false;
 static mut OBSERVED_IDLE_TICK: bool = false;
 static mut OBSERVED_IDLE_WAKE: bool = false;
 static mut OBSERVED_IDLE_USER_RESUMED: bool = false;
+#[cfg(northstar_process_lifecycle_test)]
+static mut OBSERVED_CHILD_EXECUTIONS: u32 = 0;
+#[cfg(northstar_process_lifecycle_test)]
+static mut OBSERVED_CHILD_CREATE_DENIAL: bool = false;
+#[cfg(northstar_process_lifecycle_test)]
+static mut OBSERVED_CHILD_MAILBOX_PENDING: bool = false;
+#[cfg(northstar_process_lifecycle_test)]
+static mut OBSERVED_CHILD_MAILBOX_CLEARED: bool = false;
+#[cfg(northstar_process_lifecycle_test)]
+static mut OBSERVED_CHILD_FIRST_EXIT: bool = false;
+#[cfg(northstar_process_lifecycle_test)]
+static mut OBSERVED_CHILD_FIRST_REAPED: bool = false;
+#[cfg(northstar_process_lifecycle_test)]
+static mut OBSERVED_CHILD_SLOT_REUSED: bool = false;
+#[cfg(northstar_process_lifecycle_test)]
+static mut OBSERVED_CHILD_SECOND_EXIT: bool = false;
+#[cfg(northstar_process_lifecycle_test)]
+static mut OBSERVED_CHILD_SECOND_REAPED: bool = false;
 #[unsafe(no_mangle)]
 static mut IDLE_CONTEXT_ACTIVE: bool = false;
 
@@ -186,17 +210,36 @@ static mut TASK_B_PML4: PageTable = PageTable([0; 512]);
 static mut TASK_B_PDPT: PageTable = PageTable([0; 512]);
 static mut TASK_B_PD: PageTable = PageTable([0; 512]);
 static mut TASK_B_PT: PageTable = PageTable([0; 512]);
+#[cfg(northstar_process_lifecycle_test)]
+static mut TASK_C_PML4: PageTable = PageTable([0; 512]);
+#[cfg(northstar_process_lifecycle_test)]
+static mut TASK_C_PDPT: PageTable = PageTable([0; 512]);
+#[cfg(northstar_process_lifecycle_test)]
+static mut TASK_C_PD: PageTable = PageTable([0; 512]);
+#[cfg(northstar_process_lifecycle_test)]
+static mut TASK_C_PT: PageTable = PageTable([0; 512]);
 
 static mut USER_A_ELF_PAGES: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
 static mut USER_A_STACK: Page = Page([0; PAGE_SIZE]);
 static mut USER_B_CODE: Page = Page([0; PAGE_SIZE]);
 static mut USER_B_STACK: Page = Page([0; PAGE_SIZE]);
 static mut USER_B_PRIVATE: Page = Page([0; PAGE_SIZE]);
+#[cfg(northstar_process_lifecycle_test)]
+static mut PROCESS_CHILD_ELF_PAGES: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
+#[cfg(northstar_process_lifecycle_test)]
+static mut PROCESS_CHILD_STACK: Page = Page([0; PAGE_SIZE]);
+#[cfg(northstar_process_lifecycle_test)]
+static mut PROCESS_CHILD_PRIVATE: Page = Page([0; PAGE_SIZE]);
 static mut TASK_A_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
 static mut TASK_B_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
+#[cfg(northstar_process_lifecycle_test)]
+static mut PROCESS_CHILD_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
 static mut IDLE_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
 #[unsafe(no_mangle)]
 static mut IDLE_FPU_STATE: FpuState = FpuState([0; 512]);
+
+#[cfg(northstar_process_lifecycle_test)]
+static PROCESS_CHILD_ELF: &[u8] = include_bytes!(env!("NORTHSTAR_PROCESS_CHILD_ELF"));
 
 unsafe extern "C" {
     static isr_stub_table: [u64; 256];
@@ -590,6 +633,7 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 kernel_stack_top: a_stack_top,
                 user_entry: loaded.entry,
                 saved_frame: core::ptr::null_mut(),
+                dynamic_child: false,
             },
             RuntimeTask {
                 task_id: task_b,
@@ -597,11 +641,224 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 kernel_stack_top: b_stack_top,
                 user_entry: USER_CODE,
                 saved_frame: core::ptr::null_mut(),
+                dynamic_child: false,
             },
+            EMPTY_RUNTIME_TASK,
         ]);
         set_tss_rsp0(a_stack_top);
     }
     true
+}
+
+#[cfg(northstar_process_lifecycle_test)]
+fn create_process_child(kernel: &mut Kernel) -> Option<TaskId> {
+    let slot = 2usize;
+    if slot >= MAX_RUNTIME_TASKS
+        || unsafe { addr_of!(RUNTIME_TASKS).read()[slot].task_id != ROOT_TASK_ID }
+    {
+        return None;
+    }
+
+    let loaded = unsafe {
+        let frames = &mut *addr_of_mut!(PROCESS_CHILD_ELF_PAGES.0);
+        load_elf(PROCESS_CHILD_ELF, USER_BASE, USER_ELF_WINDOW_END, frames)
+    }
+    .ok()?;
+    if loaded.page_count == 0 || loaded.page_count > MAX_ELF_PAGES {
+        return None;
+    }
+
+    let task_id = match root_dispatch(
+        kernel,
+        Syscall::CreateTask {
+            class: TaskClass::UntrustedSkill,
+            job_id: 5000 + unsafe { addr_of!(OBSERVED_CHILD_EXECUTIONS).read() as u64 },
+            run_id: 1,
+            session_id: 1,
+        },
+    ) {
+        Ok(KernelReply::TaskCreated(task_id)) => task_id,
+        _ => return None,
+    };
+
+    let nx_enabled = enable_nx_if_supported();
+    let (cr3, stack_top) = unsafe {
+        let pml4 = addr_of_mut!(TASK_C_PML4.0).cast::<u64>();
+        let pdpt = addr_of_mut!(TASK_C_PDPT.0).cast::<u64>();
+        let pd = addr_of_mut!(TASK_C_PD.0).cast::<u64>();
+        let pt = addr_of_mut!(TASK_C_PT.0).cast::<u64>();
+        let cr3 = build_address_space(pml4, pdpt, pd, pt);
+        let elf_page_base = addr_of!(PROCESS_CHILD_ELF_PAGES.0).cast::<u8>();
+        for mapping in &loaded.mappings[..loaded.page_count] {
+            let physical = elf_page_base.add(mapping.frame_index * PAGE_SIZE);
+            if !map_user_page(
+                pt,
+                mapping.virtual_address,
+                physical,
+                mapping.flags,
+                nx_enabled,
+            ) {
+                return None;
+            }
+        }
+        if !map_user_page(
+            pt,
+            USER_STACK_PAGE,
+            addr_of!(PROCESS_CHILD_STACK.0).cast::<u8>(),
+            PF_R | PF_W,
+            nx_enabled,
+        ) || !map_user_page(
+            pt,
+            USER_PRIVATE_PAGE,
+            addr_of!(PROCESS_CHILD_PRIVATE.0).cast::<u8>(),
+            PF_R | PF_W,
+            nx_enabled,
+        ) {
+            return None;
+        }
+        let stack_top = addr_of!(PROCESS_CHILD_KERNEL_STACK) as u64 + PAGE_SIZE as u64;
+        let runtime = RuntimeTask {
+            task_id,
+            cr3,
+            kernel_stack_top: stack_top,
+            user_entry: loaded.entry,
+            saved_frame: core::ptr::null_mut(),
+            dynamic_child: true,
+        };
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(slot)
+            .write(runtime);
+        let fpu_states = addr_of_mut!(USER_FPU_STATES).cast::<FpuState>();
+        copy_nonoverlapping(fpu_states, fpu_states.add(slot), 1);
+        (cr3, stack_top)
+    };
+    serial_write(b"NORTHSTAR_CHILD_SPAWN_OK task=");
+    serial_write_u32(task_id.get());
+    serial_write(b" parent=1 class=untrusted_skill source=kernel_preloaded_elf64 cr3=");
+    serial_write_hex(cr3);
+    serial_write(b" kernel_stack_top=");
+    serial_write_hex(stack_top);
+    serial_write(b" verified_pages=");
+    serial_write_u32(loaded.page_count as u32);
+    serial_write(b"\r\n");
+    Some(task_id)
+}
+
+#[cfg(northstar_process_lifecycle_test)]
+fn clear_process_child_resources() {
+    unsafe {
+        write_bytes(addr_of_mut!(TASK_C_PML4.0).cast::<u8>(), 0, PAGE_SIZE);
+        write_bytes(addr_of_mut!(TASK_C_PDPT.0).cast::<u8>(), 0, PAGE_SIZE);
+        write_bytes(addr_of_mut!(TASK_C_PD.0).cast::<u8>(), 0, PAGE_SIZE);
+        write_bytes(addr_of_mut!(TASK_C_PT.0).cast::<u8>(), 0, PAGE_SIZE);
+        write_bytes(
+            addr_of_mut!(PROCESS_CHILD_ELF_PAGES.0).cast::<u8>(),
+            0,
+            size_of::<ElfPageSet>(),
+        );
+        write_bytes(
+            addr_of_mut!(PROCESS_CHILD_STACK.0).cast::<u8>(),
+            0,
+            PAGE_SIZE,
+        );
+        write_bytes(
+            addr_of_mut!(PROCESS_CHILD_PRIVATE.0).cast::<u8>(),
+            0,
+            PAGE_SIZE,
+        );
+        write_bytes(
+            addr_of_mut!(PROCESS_CHILD_KERNEL_STACK.0).cast::<u8>(),
+            0,
+            PAGE_SIZE,
+        );
+        addr_of_mut!(USER_FPU_STATES)
+            .cast::<FpuState>()
+            .add(2)
+            .write(FpuState([0; 512]));
+    }
+}
+
+#[cfg(northstar_process_lifecycle_test)]
+fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
+    for slot in 0..MAX_RUNTIME_TASKS {
+        if slot == current_slot {
+            continue;
+        }
+        let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[slot] };
+        if !runtime.dynamic_child {
+            continue;
+        }
+        let Some(task) = kernel.task_record(runtime.task_id) else {
+            continue;
+        };
+        if !matches!(
+            task.state,
+            TaskState::Exited | TaskState::Terminated | TaskState::Faulted
+        ) {
+            continue;
+        }
+        if kernel.pending_message_count(runtime.task_id) != Some(0) {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL child_mailbox_not_empty_at_reap task=");
+            serial_write_u32(runtime.task_id.get());
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        if !matches!(
+            root_dispatch(
+                kernel,
+                Syscall::ReapTask {
+                    task_id: runtime.task_id
+                }
+            ),
+            Ok(KernelReply::TaskReaped(_))
+        ) {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL child_reap_rejected task=");
+            serial_write_u32(runtime.task_id.get());
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        let retired_id = runtime.task_id;
+        clear_process_child_resources();
+        unsafe {
+            addr_of_mut!(RUNTIME_TASKS)
+                .cast::<RuntimeTask>()
+                .add(slot)
+                .write(EMPTY_RUNTIME_TASK);
+        }
+        serial_write(b"NORTHSTAR_CHILD_REAP_OK task=");
+        serial_write_u32(retired_id.get());
+        serial_write(b" slot=");
+        serial_write_u32(slot as u32);
+        serial_write(
+            b" mailbox=empty mappings=cleared user_stack=cleared kernel_stack=cleared\r\n",
+        );
+
+        if retired_id.get() == 5 {
+            unsafe { addr_of_mut!(OBSERVED_CHILD_SECOND_REAPED).write(true) };
+        }
+
+        if retired_id.get() == 4 && !unsafe { addr_of!(OBSERVED_CHILD_FIRST_REAPED).read() } {
+            unsafe { addr_of_mut!(OBSERVED_CHILD_FIRST_REAPED).write(true) };
+            let replacement = match create_process_child(kernel) {
+                Some(task_id) => task_id,
+                None => {
+                    serial_write(b"NORTHSTAR_KERNEL_FAIL child_slot_reuse_spawn\r\n");
+                    exit_qemu(0x11);
+                }
+            };
+            if replacement.get() != 5
+                || unsafe { addr_of!(RUNTIME_TASKS).read()[slot].task_id } != replacement
+            {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL child_slot_reuse_identity\r\n");
+                exit_qemu(0x11);
+            }
+            unsafe { addr_of_mut!(OBSERVED_CHILD_SLOT_REUSED).write(true) };
+            serial_write(b"NORTHSTAR_CHILD_SLOT_REUSE_OK old=4 new=5 slot=");
+            serial_write_u32(slot as u32);
+            serial_write(b" identity=monotonic\r\n");
+        }
+    }
 }
 
 fn install_tss_and_idt() {
@@ -652,6 +909,7 @@ fn install_tss_and_idt() {
 
 unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
     unsafe {
+        let runtime = addr_of!(RUNTIME_TASKS).read()[index];
         let stack_top = kernel_stack_for_task(index) as *mut u8;
         let frame = stack_top.sub(size_of::<TrapFrame>()).cast::<TrapFrame>();
         frame.write(TrapFrame {
@@ -664,7 +922,11 @@ unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
             r9: 0,
             r8: 0,
             rbp: 0,
-            rdi: 0,
+            rdi: if runtime.dynamic_child {
+                runtime.task_id.get() as u64
+            } else {
+                0
+            },
             rsi: 0,
             rdx: 0,
             rcx: 0,
@@ -746,6 +1008,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         (1, 11) if unsafe { addr_of!(OBSERVED_IPC_RECEIVE).read() } => {
+            #[cfg(northstar_process_lifecycle_test)]
+            serial_write(
+                b"NORTHSTAR_IPC_RECEIVE_OK task=3 sender=2 sequence=3 payload=0x0123456789abcdef\r\n",
+            );
+            #[cfg(not(northstar_process_lifecycle_test))]
             serial_write(
                 b"NORTHSTAR_IPC_RECEIVE_OK task=3 sender=2 sequence=1 payload=0x0123456789abcdef\r\n",
             );
@@ -759,6 +1026,64 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             unsafe { addr_of_mut!(OBSERVED_IDLE_USER_RESUMED).write(true) };
             serial_write(b"NORTHSTAR_IDLE_USER_RESUMED task=2 cpl=3\r\n");
             0
+        }
+        #[cfg(northstar_process_lifecycle_test)]
+        (2, 20) => {
+            let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+            let child = tasks[2];
+            let unique = child.dynamic_child
+                && child.task_id.get() == current_id()
+                && child.cr3 != 0
+                && child.cr3 != tasks[0].cr3
+                && child.cr3 != tasks[1].cr3
+                && child.kernel_stack_top != tasks[0].kernel_stack_top
+                && child.kernel_stack_top != tasks[1].kernel_stack_top
+                && addr_of!(PROCESS_CHILD_STACK) as u64 != addr_of!(USER_A_STACK) as u64
+                && addr_of!(PROCESS_CHILD_STACK) as u64 != addr_of!(USER_B_STACK) as u64
+                && addr_of!(PROCESS_CHILD_PRIVATE) as u64 != addr_of!(USER_B_PRIVATE) as u64;
+            if !unique {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL child_resource_alias\r\n");
+                return -1;
+            }
+            unsafe {
+                addr_of_mut!(OBSERVED_CHILD_EXECUTIONS)
+                    .write(addr_of!(OBSERVED_CHILD_EXECUTIONS).read().saturating_add(1));
+            }
+            serial_write(b"NORTHSTAR_CHILD_EXECUTED task=");
+            serial_write_u32(child.task_id.get());
+            serial_write(b" cpl=3\r\nNORTHSTAR_CHILD_ISOLATION_OK cr3=unique kernel_stack=unique user_stack=unique private_page=unique\r\n");
+            0
+        }
+        #[cfg(northstar_process_lifecycle_test)]
+        (2, 21) if unsafe { addr_of!(OBSERVED_CHILD_CREATE_DENIAL).read() } => {
+            serial_write(b"NORTHSTAR_CHILD_CREATE_DENIED task=");
+            serial_write_u32(current_id());
+            serial_write(b" requested_class=system_service principal=non_root\r\n");
+            0
+        }
+        #[cfg(northstar_process_lifecycle_test)]
+        (2, 22) => {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL child_create_or_ipc_expectation\r\n");
+            -1
+        }
+        #[cfg(northstar_process_lifecycle_test)]
+        (2, 23) => {
+            let pending = {
+                let kernel = unsafe { kernel_mut() };
+                kernel
+                    .lookup_task_id(current_id())
+                    .and_then(|task_id| kernel.pending_message_count(task_id))
+            };
+            if pending == Some(1) {
+                unsafe { addr_of_mut!(OBSERVED_CHILD_MAILBOX_PENDING).write(true) };
+                serial_write(b"NORTHSTAR_CHILD_MAILBOX_PENDING task=");
+                serial_write_u32(current_id());
+                serial_write(b" count=1\r\n");
+                0
+            } else {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL child_mailbox_remainder\r\n");
+                -1
+            }
         }
         _ => {
             serial_write(b"NORTHSTAR_SYSCALL_REJECTED invalid_report\r\n");
@@ -828,9 +1153,14 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
         tasks.add(previous).write(current);
     }
     let kernel = unsafe { kernel_mut() };
-    for offset in 1..=2 {
-        let candidate = (previous + offset) % 2;
+    #[cfg(northstar_process_lifecycle_test)]
+    reap_inactive_process_children(kernel, previous);
+    for offset in 1..MAX_RUNTIME_TASKS {
+        let candidate = (previous + offset) % MAX_RUNTIME_TASKS;
         let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[candidate] };
+        if runtime.task_id == ROOT_TASK_ID || runtime.cr3 == 0 {
+            continue;
+        }
         let state = kernel
             .task_record(runtime.task_id)
             .map(|record| record.state);
@@ -1007,10 +1337,90 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             };
             match result {
                 Ok(KernelReply::TaskExited(_)) => {
+                    #[cfg(northstar_process_lifecycle_test)]
+                    if index == 2 {
+                        let pending = {
+                            let kernel = unsafe { kernel_mut() };
+                            kernel
+                                .lookup_task_id(task_id)
+                                .and_then(|id| kernel.pending_message_count(id))
+                        };
+                        if pending != Some(0) {
+                            serial_write(b"NORTHSTAR_KERNEL_FAIL child_exit_mailbox_not_empty\r\n");
+                            exit_qemu(0x11);
+                        }
+                        if task_id == 4 {
+                            unsafe {
+                                addr_of_mut!(OBSERVED_CHILD_FIRST_EXIT).write(true);
+                                addr_of_mut!(OBSERVED_CHILD_MAILBOX_CLEARED).write(true);
+                            }
+                            if unsafe { addr_of!(OBSERVED_CHILD_MAILBOX_PENDING).read() } {
+                                serial_write(
+                                    b"NORTHSTAR_CHILD_MAILBOX_CLEARED task=4 discarded=1\r\n",
+                                );
+                            }
+                        } else if task_id == 5 {
+                            unsafe { addr_of_mut!(OBSERVED_CHILD_SECOND_EXIT).write(true) };
+                        }
+                    }
                     serial_write(b"NORTHSTAR_TASK_EXITED task=");
                     serial_write_u32(task_id);
                     serial_write(b"\r\n");
                     schedule_after_current(frame)
+                }
+                Err(error) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                _ => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_CREATE => {
+            let requested_class = match frame.rdi {
+                0 => TaskClass::SystemService,
+                1 => TaskClass::Agent,
+                _ => TaskClass::UntrustedSkill,
+            };
+            let result = {
+                let kernel = unsafe { kernel_mut() };
+                dispatch_from_trap(
+                    kernel,
+                    task_id,
+                    Syscall::CreateTask {
+                        class: requested_class,
+                        job_id: frame.rsi,
+                        run_id: frame.rdx,
+                        session_id: frame.rcx,
+                    },
+                )
+            };
+            match result {
+                Err(KernelError::PermissionDenied) => {
+                    #[cfg(northstar_process_lifecycle_test)]
+                    if index == 2 {
+                        unsafe { addr_of_mut!(OBSERVED_CHILD_CREATE_DENIAL).write(true) };
+                    }
+                    serial_write(b"NORTHSTAR_SYSCALL_DENIED actor=");
+                    serial_write_u32(task_id);
+                    serial_write(b" operation=create requested_class=");
+                    serial_write(match requested_class {
+                        TaskClass::SystemService => b"system_service",
+                        TaskClass::Agent => b"agent",
+                        TaskClass::UntrustedSkill => b"untrusted_skill",
+                    });
+                    serial_write(b" reason=permission_denied\r\n");
+                    frame.rax = ABI_PERMISSION_DENIED as u64;
+                    frame as *mut TrapFrame
+                }
+                Ok(KernelReply::TaskCreated(created)) => {
+                    serial_write(b"NORTHSTAR_KERNEL_FAIL unprivileged_created_task id=");
+                    serial_write_u32(created.get());
+                    serial_write(b"\r\n");
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
                 }
                 Err(error) => {
                     frame.rax = syscall_error(error) as u64;
@@ -1275,7 +1685,11 @@ fn audit_contains(
         })
 }
 
-#[cfg(all(not(northstar_timer_preemption_test), not(northstar_idle_task_test)))]
+#[cfg(all(
+    not(northstar_timer_preemption_test),
+    not(northstar_idle_task_test),
+    not(northstar_process_lifecycle_test)
+))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
     let kernel = unsafe { kernel_mut() };
@@ -1369,6 +1783,64 @@ extern "C" fn kernel_schedule_finished() -> ! {
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");
+    exit_qemu(0x11)
+}
+
+#[cfg(northstar_process_lifecycle_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let task_a = kernel.task_record(tasks[0].task_id);
+    let task_b = kernel.task_record(tasks[1].task_id);
+    let child4_reaped = kernel.lookup_task_id(4).is_none()
+        && audit_contains(
+            kernel,
+            Operation::ReapTask,
+            ROOT_TASK_ID.get(),
+            Some(4),
+            Outcome::Success,
+        );
+    let child5_reaped = kernel.lookup_task_id(5).is_none()
+        && audit_contains(kernel, Operation::ExitSelf, 5, Some(5), Outcome::Success)
+        && audit_contains(
+            kernel,
+            Operation::ReapTask,
+            ROOT_TASK_ID.get(),
+            Some(5),
+            Outcome::Success,
+        );
+    let child4_create_denied =
+        audit_contains(kernel, Operation::CreateTask, 4, None, Outcome::Denied);
+    let child5_create_denied =
+        audit_contains(kernel, Operation::CreateTask, 5, None, Outcome::Denied);
+    let all_observed = task_a.is_some_and(|task| task.state == TaskState::Exited)
+        && task_b.is_some_and(|task| task.state == TaskState::Exited)
+        && child4_reaped
+        && child5_reaped
+        && child4_create_denied
+        && child5_create_denied
+        && unsafe { addr_of!(OBSERVED_CHILD_EXECUTIONS).read() == 2 }
+        && unsafe { addr_of!(OBSERVED_CHILD_CREATE_DENIAL).read() }
+        && unsafe { addr_of!(OBSERVED_CHILD_MAILBOX_PENDING).read() }
+        && unsafe { addr_of!(OBSERVED_CHILD_MAILBOX_CLEARED).read() }
+        && unsafe { addr_of!(OBSERVED_CHILD_FIRST_EXIT).read() }
+        && unsafe { addr_of!(OBSERVED_CHILD_FIRST_REAPED).read() }
+        && unsafe { addr_of!(OBSERVED_CHILD_SLOT_REUSED).read() }
+        && unsafe { addr_of!(OBSERVED_CHILD_SECOND_EXIT).read() }
+        && unsafe { addr_of!(OBSERVED_CHILD_SECOND_REAPED).read() }
+        && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
+        && unsafe { addr_of!(OBSERVED_IPC_SEND).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_RECEIVE).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_BLOCK).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_WAKE).read() }
+        && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 5 };
+    if all_observed {
+        serial_write(b"NORTHSTAR_PROCESS_LIFECYCLE_EVIDENCE initial_child=4 cpl3_executions=2 create_denied=2 mailbox_pending_then_cleared=1 reaped=4,5 mappings_cleared=1 slot_reused=2 replacement=5 replacement_exited=1 replacement_reaped=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_LIFECYCLE_OK root_managed=1 bounded_runtime_slots=3 per_child_cr3=1 per_child_stacks=1 identity_monotonic=1\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_KERNEL_FAIL process_lifecycle_final_invariant_check\r\n");
     exit_qemu(0x11)
 }
 
@@ -1558,6 +2030,11 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_KERNEL_FAIL user_task_image_setup\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(northstar_process_lifecycle_test)]
+    if create_process_child(&mut kernel).is_none() {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL root_child_spawn\r\n");
+        exit_qemu(0x11);
+    }
     install_tss_and_idt();
     initialize_pic_pit(cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test));
     #[cfg(northstar_timer_preemption_test)]
@@ -1598,6 +2075,9 @@ extern "C" fn kernel_main() -> ! {
     }
 
     serial_write(b"NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1\r\n");
+    #[cfg(northstar_process_lifecycle_test)]
+    serial_write(b"NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=3 isolation=per_task_cr3 child_source=kernel_preloaded_elf64\r\n");
+    #[cfg(not(northstar_process_lifecycle_test))]
     serial_write(b"NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=2 isolation=per_task_cr3\r\n");
     let first_frame = unsafe { addr_of!(RUNTIME_TASKS).read()[first_task_index].saved_frame };
     unsafe { enter_user_frame(first_frame) }

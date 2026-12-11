@@ -16,18 +16,31 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let timer_test = env::var("NORTHSTAR_TIMER_PREEMPTION_TEST").ok().as_deref() == Some("1");
     let idle_test = env::var("NORTHSTAR_IDLE_TASK_TEST").ok().as_deref() == Some("1");
-    if timer_test && idle_test {
-        panic!("timer-preemption and idle-task test builds are mutually exclusive");
+    let process_lifecycle_test =
+        env::var("NORTHSTAR_PROCESS_LIFECYCLE_TEST").ok().as_deref() == Some("1");
+    if [timer_test, idle_test, process_lifecycle_test]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count()
+        > 1
+    {
+        panic!("kernel runtime test builds are mutually exclusive");
     }
     let boot_source = manifest.join("src/boot.S");
-    let user_source = manifest.join(if timer_test {
+    let user_source = manifest.join(if process_lifecycle_test {
+        "src/user_tasks_process.S"
+    } else if timer_test {
         "src/user_tasks_timer.S"
     } else {
         "src/user_tasks.S"
     });
+    let child_source = manifest.join("src/user_task_process_child.S");
     let boot_object = out.join("boot64.o");
     let user_object = out.join("user_tasks.o");
+    let child_object = out.join("user_process_child.o");
+    let child_elf = out.join("northstar-process-child.elf");
     let linker_script = manifest.join("linker.ld");
+    let user_linker_script = manifest.join("user_elf.ld");
 
     let mut assembler = Command::new("as");
     assembler
@@ -45,19 +58,53 @@ fn main() {
         .arg(&user_object);
     run(user_assembler, "GNU assembler for CPL3 user task images");
 
+    let mut child_assembler = Command::new("as");
+    child_assembler
+        .arg("--64")
+        .arg(&child_source)
+        .arg("-o")
+        .arg(&child_object);
+    run(
+        child_assembler,
+        "GNU assembler for the preloaded process child ELF",
+    );
+
+    let mut child_linker = Command::new("ld");
+    child_linker
+        .arg("-m")
+        .arg("elf_x86_64")
+        .arg("-T")
+        .arg(&user_linker_script)
+        .arg("--build-id=none")
+        .arg("-o")
+        .arg(&child_elf)
+        .arg(&child_object);
+    run(child_linker, "linker for the preloaded process child ELF");
+
     println!("cargo:rerun-if-changed={}", boot_source.display());
     println!("cargo:rerun-if-changed={}", user_source.display());
+    println!("cargo:rerun-if-changed={}", child_source.display());
     println!("cargo:rerun-if-changed={}", linker_script.display());
+    println!("cargo:rerun-if-changed={}", user_linker_script.display());
     println!("cargo:rerun-if-env-changed=NORTHSTAR_TIMER_PREEMPTION_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_IDLE_TASK_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_PROCESS_LIFECYCLE_TEST");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_process_lifecycle_test)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
     }
     if idle_test {
         println!("cargo:rustc-cfg=northstar_idle_task_test");
     }
+    if process_lifecycle_test {
+        println!("cargo:rustc-cfg=northstar_process_lifecycle_test");
+    }
+    println!(
+        "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",
+        child_elf.display()
+    );
     println!("cargo:rustc-link-arg={}", boot_object.display());
     println!("cargo:rustc-link-arg={}", user_object.display());
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());

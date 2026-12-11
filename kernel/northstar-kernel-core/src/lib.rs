@@ -64,12 +64,14 @@ impl Capabilities {
     const IPC_SEND: Self = Self(1 << 8);
     const IPC_RECEIVE: Self = Self(1 << 9);
     const TASK_SLEEP_SELF: Self = Self(1 << 10);
+    const TASK_REAP_ANY: Self = Self(1 << 11);
 
     const ROOT: Self = Self(
         Self::TASK_CREATE.0
             | Self::TASK_START_ANY.0
             | Self::TASK_INSPECT_ANY.0
             | Self::TASK_TERMINATE_ANY.0
+            | Self::TASK_REAP_ANY.0
             | Self::TASK_INSPECT_SELF.0
             | Self::TASK_EXIT_SELF.0
             | Self::TASK_FAULT_SELF.0
@@ -194,6 +196,9 @@ pub enum Syscall {
         task_id: TaskId,
         exit_code: i32,
     },
+    ReapTask {
+        task_id: TaskId,
+    },
     ExitSelf {
         exit_code: i32,
     },
@@ -217,6 +222,7 @@ pub enum KernelReply {
     TaskStarted(TaskId),
     Task(TaskRecord),
     TaskTerminated(TaskId),
+    TaskReaped(TaskId),
     TaskExited(TaskId),
     TaskYielded(TaskId),
     TaskFaulted(TaskId),
@@ -246,6 +252,7 @@ pub enum Operation {
     StartTask,
     InspectTask,
     TerminateTask,
+    ReapTask,
     ExitSelf,
     YieldSelf,
     FaultSelf,
@@ -453,6 +460,7 @@ impl Kernel {
                 | KernelReply::TaskStarted(task_id)
                 | KernelReply::TaskYielded(task_id)
                 | KernelReply::TaskTerminated(task_id)
+                | KernelReply::TaskReaped(task_id)
                 | KernelReply::TaskExited(task_id)
                 | KernelReply::TaskFaulted(task_id)
                 | KernelReply::TaskBlocked(task_id),
@@ -606,6 +614,7 @@ impl Kernel {
             Syscall::StartTask { task_id } => (Operation::StartTask, Some(task_id)),
             Syscall::InspectTask { task_id } => (Operation::InspectTask, Some(task_id)),
             Syscall::TerminateTask { task_id, .. } => (Operation::TerminateTask, Some(task_id)),
+            Syscall::ReapTask { task_id } => (Operation::ReapTask, Some(task_id)),
             Syscall::ExitSelf { .. } => (Operation::ExitSelf, None),
             Syscall::YieldSelf => (Operation::YieldSelf, None),
             Syscall::FaultSelf { .. } => (Operation::FaultSelf, None),
@@ -756,6 +765,36 @@ impl Kernel {
                 } else {
                     Ok(KernelReply::TaskTerminated(task_id))
                 }
+            }
+            Syscall::ReapTask { task_id } => {
+                if !principal.capabilities.contains(Capabilities::TASK_REAP_ANY) {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if task_id == ROOT_TASK_ID {
+                    return Err(KernelError::RootProtected);
+                }
+                let target_slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                let target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
+                if !matches!(
+                    target.state,
+                    TaskState::Exited | TaskState::Terminated | TaskState::Faulted
+                ) {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                let principal_slot = self
+                    .principals
+                    .iter()
+                    .position(|record| {
+                        record.is_some_and(|record| record.id == target.principal_id)
+                    })
+                    .ok_or(KernelError::InvalidCaller)?;
+                self.tasks[target_slot] = None;
+                self.principals[principal_slot] = None;
+                self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
+                self.sleep_deadlines[target_slot] = None;
+                self.task_count -= 1;
+                self.principal_count -= 1;
+                Ok(KernelReply::TaskReaped(task_id))
             }
             Syscall::ExitSelf { exit_code } => {
                 if !principal
@@ -947,6 +986,13 @@ impl Kernel {
 
     pub fn task_record(&self, task_id: TaskId) -> Option<TaskRecord> {
         self.task_slot(task_id).and_then(|index| self.tasks[index])
+    }
+
+    /// Number of queued scalar messages for an existing task. This is a
+    /// read-only kernel inspection aid; it does not expose mailbox storage.
+    pub fn pending_message_count(&self, task_id: TaskId) -> Option<usize> {
+        self.task_slot(task_id)
+            .map(|index| self.mailboxes[index].len)
     }
 
     /// Resolve an untrusted numeric task reference to an existing opaque ID.
@@ -1157,13 +1203,17 @@ mod tests {
             ),
             Err(KernelError::PermissionDenied)
         );
+        assert_eq!(
+            kernel.dispatch(skill_context, Syscall::ReapTask { task_id: unrelated }),
+            Err(KernelError::PermissionDenied)
+        );
         assert_eq!(kernel.task_record(unrelated), Some(before));
 
         let denied: std::vec::Vec<_> = kernel
             .audit_records()
             .filter(|entry| entry.actor_task == Some(skill))
             .collect();
-        assert_eq!(denied.len(), 4);
+        assert_eq!(denied.len(), 5);
         assert!(denied.iter().all(|entry| {
             entry.actor_principal == Some(skill_principal) && entry.outcome == Outcome::Denied
         }));
@@ -1618,6 +1668,86 @@ mod tests {
         let slot = kernel.task_slot(blocked).unwrap();
         assert_eq!(kernel.mailboxes[slot].len, 0);
         assert!(kernel.mailboxes[slot].messages.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn root_reaps_only_terminal_tasks_and_reuses_slots_without_reusing_identity() {
+        let mut kernel = Kernel::boot();
+        assert_eq!(
+            dispatch_root(
+                &mut kernel,
+                Syscall::ReapTask {
+                    task_id: ROOT_TASK_ID
+                }
+            ),
+            Err(KernelError::RootProtected)
+        );
+        let first = create_running_skill(&mut kernel);
+        let first_slot = kernel.task_slot(first).unwrap();
+        let first_context = SyscallContext::from_kernel_current_task(first);
+        assert_eq!(
+            kernel.dispatch(
+                first_context,
+                Syscall::SendMessage {
+                    target_task: first,
+                    payload: 0xfeed,
+                },
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient: first,
+                sequence: 1,
+            })
+        );
+        assert_eq!(kernel.pending_message_count(first), Some(1));
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: first }),
+            Err(KernelError::InvalidTaskState)
+        );
+        assert_eq!(kernel.task_record(first).unwrap().state, TaskState::Running);
+
+        assert_eq!(
+            kernel.dispatch(first_context, Syscall::ExitSelf { exit_code: 17 }),
+            Ok(KernelReply::TaskExited(first))
+        );
+        assert_eq!(kernel.pending_message_count(first), Some(0));
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: first }),
+            Ok(KernelReply::TaskReaped(first))
+        );
+        assert_eq!(kernel.task_record(first), None);
+        assert_eq!(kernel.lookup_task_id(first.get()), None);
+        assert_eq!(kernel.pending_message_count(first), None);
+
+        let second = match dispatch_root(
+            &mut kernel,
+            Syscall::CreateTask {
+                class: TaskClass::Agent,
+                job_id: 808,
+                run_id: 909,
+                session_id: 1001,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::TaskCreated(task_id) => task_id,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_ne!(first, second);
+        assert_eq!(kernel.task_slot(second), Some(first_slot));
+        assert_eq!(kernel.pending_message_count(second), Some(0));
+        assert_eq!(
+            kernel.task_record(second).unwrap().principal_id,
+            PrincipalId(3)
+        );
+        let reaped = kernel
+            .audit_records()
+            .find(|record| {
+                record.operation == Operation::ReapTask && record.outcome == Outcome::Success
+            })
+            .unwrap();
+        assert_eq!(reaped.actor_task, Some(ROOT_TASK_ID));
+        assert_eq!(reaped.target_task, Some(first));
+        assert_eq!(reaped.outcome, Outcome::Success);
     }
 
     #[test]
