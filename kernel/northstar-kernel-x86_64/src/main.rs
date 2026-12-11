@@ -57,6 +57,10 @@ struct Page([u8; PAGE_SIZE]);
 #[repr(C, align(4096))]
 struct ElfPageSet([[u8; PAGE_SIZE]; MAX_ELF_PAGES]);
 
+#[allow(dead_code)]
+#[repr(C, align(16))]
+struct FpuState([u8; 512]);
+
 /*
  * This exactly follows the architectural long-mode TSS byte layout. The I/O
  * bitmap offset is set to 104 while the descriptor limit is 103, so CPL3 I/O
@@ -140,6 +144,9 @@ static mut KERNEL: MaybeUninit<Kernel> = MaybeUninit::uninit();
 static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
 static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
 static mut RUNTIME_TASKS: [RuntimeTask; 2] = [EMPTY_RUNTIME_TASK; 2];
+#[unsafe(no_mangle)]
+static mut USER_FPU_STATES: [FpuState; 2] = [FpuState([0; 512]), FpuState([0; 512])];
+#[unsafe(no_mangle)]
 static mut CURRENT_TASK_INDEX: usize = 0;
 static mut CURRENT_TASK_ID: u32 = ROOT_TASK_ID.get();
 static mut OBSERVED_RING3_MASK: u8 = 0;
@@ -152,6 +159,8 @@ static mut OBSERVED_TIMER_TICKS: u32 = 0;
 static mut OBSERVED_TIMER_PREEMPTIONS: u32 = 0;
 static mut OBSERVED_TIMER_A_DONE: bool = false;
 static mut OBSERVED_TIMER_B_DONE: bool = false;
+static mut OBSERVED_FPU_A_OK: bool = false;
+static mut OBSERVED_FPU_B_OK: bool = false;
 
 static mut TASK_A_PML4: PageTable = PageTable([0; 512]);
 static mut TASK_A_PDPT: PageTable = PageTable([0; 512]);
@@ -189,6 +198,11 @@ fn port_out(port: u16, value: u8) {
             options(nomem, nostack, preserves_flags)
         );
     }
+}
+
+fn fpu_features_available() -> bool {
+    let required = (1 << 24) | (1 << 25) | (1 << 26); // FXSR, SSE, SSE2
+    core::arch::x86_64::__cpuid(1).edx & required == required
 }
 
 fn initialize_pic_pit() {
@@ -679,12 +693,24 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         }
         (0, 6) => {
             unsafe { addr_of_mut!(OBSERVED_TIMER_A_DONE).write(true) };
+            unsafe { addr_of_mut!(OBSERVED_FPU_A_OK).write(true) };
             serial_write(b"NORTHSTAR_TIMER_TASK_DONE task=2\r\n");
+            serial_write(b"NORTHSTAR_FPU_CONTEXT_OK task=2\r\n");
             0
         }
         (1, 7) => {
             unsafe { addr_of_mut!(OBSERVED_TIMER_B_DONE).write(true) };
+            unsafe { addr_of_mut!(OBSERVED_FPU_B_OK).write(true) };
             serial_write(b"NORTHSTAR_TIMER_TASK_DONE task=3\r\n");
+            serial_write(b"NORTHSTAR_FPU_CONTEXT_OK task=3\r\n");
+            0
+        }
+        (0, 8) => {
+            serial_write(b"NORTHSTAR_FPU_CONTEXT_FAIL task=2\r\n");
+            0
+        }
+        (1, 9) => {
+            serial_write(b"NORTHSTAR_FPU_CONTEXT_FAIL task=3\r\n");
             0
         }
         _ => {
@@ -1105,6 +1131,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && task_b.is_some_and(|task| task.state == TaskState::Exited)
         && unsafe { addr_of!(OBSERVED_TIMER_A_DONE).read() }
         && unsafe { addr_of!(OBSERVED_TIMER_B_DONE).read() }
+        && unsafe { addr_of!(OBSERVED_FPU_A_OK).read() }
+        && unsafe { addr_of!(OBSERVED_FPU_B_OK).read() }
         && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
         && ticks >= 2
         && preemptions >= 2
@@ -1134,6 +1162,10 @@ extern "C" fn kernel_main() -> ! {
     unsafe { asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags)) };
     if cs & 3 != 0 {
         serial_write(b"NORTHSTAR_KERNEL_FAIL entry_not_cpl0\r\n");
+        exit_qemu(0x11);
+    }
+    if !fpu_features_available() {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL fpu_sse2_unavailable\r\n");
         exit_qemu(0x11);
     }
 

@@ -2,6 +2,8 @@
 .code16
 .global _start
 .type _start,@function
+.extern CURRENT_TASK_INDEX
+.extern USER_FPU_STATES
 _start:
     cli
     cld
@@ -90,6 +92,37 @@ long_mode_entry:
     movw %ax, %ss
     movq $0xA0000, %rsp
     andq $-16, %rsp
+    /* Enable x87/SSE state management before entering compiled Rust code. */
+    movq %cr0, %rax
+    andq $-13, %rax               /* clear CR0.EM and CR0.TS */
+    orq $0x22, %rax               /* CR0.MP and CR0.NE */
+    movq %rax, %cr0
+    movq %cr4, %rax
+    andq $-262145, %rax           /* keep CR4.OSXSAVE clear */
+    orq $0x600, %rax              /* CR4.OSFXSR and CR4.OSXMMEXCPT */
+    movq %rax, %cr4
+    fninit
+    ldmxcsr .Ldefault_mxcsr(%rip)
+    pxor %xmm0, %xmm0
+    pxor %xmm1, %xmm1
+    pxor %xmm2, %xmm2
+    pxor %xmm3, %xmm3
+    pxor %xmm4, %xmm4
+    pxor %xmm5, %xmm5
+    pxor %xmm6, %xmm6
+    pxor %xmm7, %xmm7
+    pxor %xmm8, %xmm8
+    pxor %xmm9, %xmm9
+    pxor %xmm10, %xmm10
+    pxor %xmm11, %xmm11
+    pxor %xmm12, %xmm12
+    pxor %xmm13, %xmm13
+    pxor %xmm14, %xmm14
+    pxor %xmm15, %xmm15
+    leaq USER_FPU_STATES(%rip), %rdx
+    fxsave64 (%rdx)
+    addq $512, %rdx
+    fxsave64 (%rdx)
     call kernel_main
 2:
     cli
@@ -137,6 +170,11 @@ __pd:
  * r15..rax, vector, error, RIP, CS, RFLAGS, user RSP, user SS.
  * Every hardware exception vector has a dedicated error-code normalizer.
  */
+.section .rodata,"a",@progbits
+.align 4
+.Ldefault_mxcsr:
+    .long 0x1f80
+
 .section .text,"ax"
 .code64
 .macro ISR_NOERR number
@@ -222,6 +260,13 @@ isr_common:
     pushq %r14
     pushq %r15
 
+    /* Save the interrupted user's x87/SSE state before Rust may clobber it. */
+    movq CURRENT_TASK_INDEX(%rip), %rax
+    shlq $9, %rax
+    leaq USER_FPU_STATES(%rip), %rdx
+    addq %rax, %rdx
+    fxsave64 (%rdx)
+
     movq %rsp, %rdi
     call trap_dispatch
     testq %rax, %rax
@@ -243,6 +288,12 @@ enter_user_frame:
     movq %rdi, %rsp
 
 restore_trap_frame:
+    /* Initial entry and every trap return restore the selected task state. */
+    movq CURRENT_TASK_INDEX(%rip), %rax
+    shlq $9, %rax
+    leaq USER_FPU_STATES(%rip), %rdx
+    addq %rax, %rdx
+    fxrstor64 (%rdx)
     popq %r15
     popq %r14
     popq %r13

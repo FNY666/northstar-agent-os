@@ -48,6 +48,8 @@ NORTHSTAR_CPL3_ENTER task=3 cpl=3
 NORTHSTAR_TIMER_PREEMPT from=3 to=2
 NORTHSTAR_TIMER_TASK_DONE task=2
 NORTHSTAR_TIMER_TASK_DONE task=3
+NORTHSTAR_FPU_CONTEXT_OK task=2
+NORTHSTAR_FPU_CONTEXT_OK task=3
 NORTHSTAR_TIMER_PREEMPTION_OK'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$SERIAL"; then
@@ -74,6 +76,10 @@ if [ "$to_b" -ge "$b_entry" ] || [ "$b_entry" -ge "$to_a" ] || \
 fi
 if grep -Fq 'NORTHSTAR_KERNEL_FAIL' "$SERIAL"; then
   echo "kernel reported a timer-test invariant failure" >&2
+  exit 1
+fi
+if grep -Fq 'NORTHSTAR_FPU_CONTEXT_FAIL' "$SERIAL"; then
+  echo "task reported corrupted x87/SSE state" >&2
   exit 1
 fi
 echo "QEMU hardware timer preemption test passed"
