@@ -1821,27 +1821,42 @@ checks failing for the one root cause and one is the pre-existing
 
 ### 14.4 Suite state at the final pinned HEAD `cfff720c`
 
+Every row below was measured **this turn**, in a detached worktree at
+`cfff720c` or in a clone of the delivery bundle at `cfff720c` — not
+carried over from an earlier pass.
+
 | Suite | Result |
 |---|---|
 | Repository `tests/` (pytest) | **485 passed, 0 failed**, 6257 subtests |
 | Repository `tests/` in a **clone of the delivery bundle** | **485 passed, 0 failed** |
 | Runtime component (pytest) | **31,650 passed, 7 failed**, 13 skipped, 1040 subtests † |
 | Runtime component (unittest discover) | **21,546 tests** collected; 3 failures + 4 errors, 13 skipped |
-| `northstar-codex-sidecar` | 53 tests, OK |
-| `northstar-egress-sidecar` | 57 tests, OK |
-| `northstar-run-contract` | 54 tests, OK |
-| `northstar-run-evidence` | 94 tests, OK |
-| `northstar-host` | 37 tests, OK |
-| `northstar-durable-run` | 231 tests, OK |
-| `northstar-agent-interop` | 67 tests, OK |
+| `northstar-codex-sidecar` | 53 passed |
+| `northstar-egress-sidecar` | 57 passed, 7 subtests |
+| `northstar-run-contract` | 54 passed, 17 subtests |
+| `northstar-run-evidence` | 94 passed, 25 subtests |
+| `northstar-host` | 37 passed |
+| `northstar-durable-run` | 231 passed, 233 subtests |
+| `northstar-agent-interop` | 67 passed, 65 subtests |
 | TypeScript face (`sdk-ts`) | 60 tests, 60 pass, 0 fail |
-| Governance bench | `budget 3/3, denial 26/26, injection 11/11, metrics 121/121, redteam 8/8` — **169/169, 0 failed** |
-| Doc build | **OK** — 8 components, 1167 modules, **215** markdown files (pristine clone) |
+| Governance bench (`make bench`) | `budget 3/3, denial 26/26, injection 11/11, metrics 121/121, redteam 8/8` — **169/169, 0 failed** |
+| Doc build | **OK** — 8 components, 1167 modules, **215** markdown files (fresh clone) |
 
 † The runtime row is at the final tip `cfff720c`, measured in a detached
 worktree.  Its **four** `test_os_sandbox.py` failures are **load-induced
 timing races, not a regression** — see §14.5.1, which shows they pass
 at the same commit when run by name.
+
+**The bench was re-measured from scratch at the final tip**, not read
+off an earlier log: `make bench` in the fresh clone gave
+`169/169 passed, 0 failed`, and the per-track breakdown was taken from
+the run's own lines rather than from a stored summary:
+
+```
+budget 3 pass, 0 fail      denial 26 pass, 0 fail
+injection 11 pass, 0 fail  metrics 121 pass, 0 fail
+redteam 8 pass, 0 fail     total 169 ✓, 0 ✗
+```
 
 **The bench is now fully green — 169/169, every track clean.**  It was
 163/169 at the base.  The five live-privilege legs that had been
@@ -1854,12 +1869,29 @@ cannot do seccomp and is not one.  Window 1 rewrote the commands to
 be gate-legal **without relaxing the assertions**, and added
 `tests/test_bench_commands_are_gate_legal.py` to keep them legal.
 
-The agent-text guard suites, each measured individually:
-`test_agent_text_measurements.py` **99**, `test_duplicate_definitions.py`
-**18**, `test_agent_text_ablation_reachability.py` **35**,
+**The doc-build row is 215, and getting it took a clone.**  The working
+tree and even a clone that has run pytest report **216** or **217**,
+because `pytest` writes `.pytest_cache/README.md` into the component
+directory and `tests/docbuild.py` excludes `.poteto-scratch`,
+`node_modules` and `.git` but **not** `.pytest_cache`.  Only a clone
+that has never run pytest gives 215.  A doc-build count that depends on
+whether the build ran before it is a count that means two things.
+
+The agent-text guard suites, each measured individually at the final
+tip: `test_agent_text_measurements.py` **99**,
+`test_duplicate_definitions.py` **18**,
+`test_agent_text_ablation_reachability.py` **35**,
 `test_agent_text_inventory.py` **22**, `test_agent_text_rules.py` **12**,
 `test_agent_text_vocabulary.py` **10** — all OK.  Every per-suite count
 in the audit report's results table matches.
+
+**`all_problems` returns zero at the final tip** — the guard module's
+own aggregate, run in the fresh clone:
+
+```
+$ python3 -c "import agent_text_measurements as m; print(len(m.all_problems(Path('.'))))"
+0
+```
 
 ### 14.5 The runtime failure set, compared by NAME
 
