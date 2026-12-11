@@ -2043,6 +2043,30 @@ failed, 64 passed for the three files), so they are not this batch's
 failures.  They are a property of the host and of the sibling branches,
 and the batch's own change made **24 of the 27** go away.
 
+**Also verified this turn: the two guards Window 1 added in round 5 are
+shown able to fail.**
+
+The CI-extra guard (`tests/test_ci_installs_test_extras.py`, added in
+`5718ef72`) is what stops the pipeline reading green while five
+`test_tool_input_schema.py` guards SKIP.  With the extra removed from
+the workflow in a **copy** of the tree, it fails loudly and says what
+the skip costs:
+
+```
+E  AssertionError: 'json-schema' not found in '- name: Install
+   run: | ... pip install -r requirements-test.txt' : the runtime
+   component's CI job does not install the json-schema extra, so the
+   five tests that guard it SKIP instead of running: the pipeline is
+   green without ever measuring them
+2 failed, 2 passed
+```
+
+Restored, it is 4 passed.  The gate-legality guard
+(`tests/test_bench_commands_are_gate_legal.py`, added in `69ec9344`) is
+6 passed, 12 subtests — it is what keeps the bench's own commands legal
+under the gate the bench runs behind, which is what makes the bench's
+169/169 mean anything.
+
 ### 14.6 A flaky test found in the act of measuring
 
 `test_r6_manifest_subject.py::TestDeterminism::test_h_two_consecutive_runs_agree`
