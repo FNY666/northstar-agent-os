@@ -10,7 +10,7 @@
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
 - 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime`、`northstar-kernel` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
-- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表和可选 user + mount + PID namespace（所有隔离默认关闭，显式请求失败即拒绝）；v0.5b 已实现 L/I/T 三层与私有 `/proc`，尚未接入 `northstar run`。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表、可选 user + mount + PID namespace 和可选 rootfs/pivot_root（所有隔离默认关闭，显式请求失败即拒绝）；v0.5c 已实现 L/I/T 三层、私有 `/proc` 与受控 rootfs 视图，尚未接入 `northstar run`。
 
 ## 当前验证结果
 
@@ -202,5 +202,15 @@ python3 tests/docbuild.py verify
 - 限制：第一版不做 rootfs/`pivot_root`，不创建 network/UTS/IPC/cgroup/time namespace；Landlock 文档明确禁止受限制进程自行 `mount`/`pivot_root`，因此原 tmpfs 传播测试改为“目标 mount 被拒绝”，私有 `/proc` 仍证明 mount namespace 生效；没有在 Popen 后二次读取 `/proc/<pid>/cgroup`，因为 L 在 fork 前写入失败会以 126 退出，目标根本不会 exec。
 - 文档：新增 [namespace launcher](architecture/namespace-launcher.zh-CN.md)，包含 L/I/T 伪代码、启动顺序、失败矩阵、x86_64/aarch64 架构无关性和多平台/应用兼容性策略；评估文档、组件 README、内核架构文档同步 v0.5b。
 - 平台方向：Northstar 是自研 OS，Linux namespace 是第一个可运行后端，不是最终形态；隔离后端与 ABI/运行时适配器分离，未来分别实现 Windows Job Objects/AppContainer、macOS sandbox/launchd、FreeBSD jails/Capsicum 以及 Northstar 原生内核原语。当前不声称支持所有平台或所有 App。
-- 验证（2026-12-11 最终复跑）：内核 **67 项通过**（aarch64 跳过 1 项 x86_64 专属 x32 测试）；完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 67（跳过 1）、runtime 19,765（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 21,470 项；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,910 个模块）；`sh examples/install_smoke.sh` 退出码 0。CI 的内核 job 增加 `ubuntu-latest` + `ubuntu-24.04-arm` 矩阵，同一套测试在 x86_64 与 aarch64 上运行；不支持 user namespace 的 runner 会跳过真实 namespace 测试而不是伪造通过。
+- v0.5b 验证（2026-12-11）：内核 **67 项通过**（aarch64 跳过 1 项 x86_64 专属 x32 测试）；完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 67（跳过 1）、runtime 19,765（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 21,470 项；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,910 个模块）；`sh examples/install_smoke.sh` 退出码 0。CI 的内核 job 增加 `ubuntu-latest` + `ubuntu-24.04-arm` 矩阵，同一套测试在 x86_64 与 aarch64 上运行；不支持 user namespace 的 runner 会跳过真实 namespace 测试而不是伪造通过。
 - 平台方向文档：新增 [Northstar 平台战略](architecture/platform-strategy.zh-CN.md)，把“任何芯片/任何平台/任何平台的软件 App”拆成硬件抽象、平台后端、ABI 适配器、Northstar 原生 ABI 四层，明确当前只有 Linux 后端、未实现 Windows/macOS/BSD/Android/WASM 兼容层，并给出 v0.5c→v0.7 的阶段路线。
+
+## 2026-12-11 进程内核 v0.5c：可选 rootfs 与 rootless pivot_root
+
+- 用户指令“继续开发”落地为 v0.5c：在 v0.5b 的 L/I/T 之上增加可选的 rootfs 视图与 rootless `pivot_root`；仍然默认关闭，必须显式 `--isolation landlock --namespaces --rootfs`，任何挂载/pivot/umount 失败都 fail-closed。
+- 实现：L 在 `/tmp` 创建 `northstar-rootfs-*` 暂存目录，并在 I 退出后清理；I 先 `unshare(CLONE_NEWNS)` 创建嵌套 mount namespace（L 保留宿主根以便清理），再挂 tmpfs 根、只读 bind `/usr`/`/bin`/`/sbin`/`/lib`/`/lib64`/`/etc`、bind cwd 到 `/workspace`、挂私有 `/proc` 和 `/tmp`，`pivot_root` 后 `chdir("/workspace")`、`umount2("/.oldroot", MNT_DETACH)`、删除 `/.oldroot`；T 在 Landlock 中追加 `/tmp` 可写规则，再 enforce/seccomp/exec。
+- 契约/CLI：`IsolationPolicy.rootfs` 默认 false，类型校验，`rootfs=True` 必须同时 `namespaces=True`；CLI 新增 `--rootfs`，缺少 `--namespaces` 返回 64；旧 JSON 缺省 false；`as_dict` 持久化 `rootfs`；supervisor 把 `isolation.rootfs` 传给 launcher。
+- 安全边界：rootfs 是宿主系统树的受控视图，不是独立镜像；不含 `/dev`、`/sys`、`/run`、`/home`、`/root`、`/var`，没有 overlay/快照/持久化根，也没有 rootfs 大小配额；目标在 Landlock 生效后仍不能自行 `mount`/`pivot_root`。rootfs 暂存目录清理是尽力而为：L 被 `SIGKILL` 可能留下空目录。
+- 真实测试：目标 cwd `/workspace`、PID 2/PPID 1、UID 0；私有 `/proc` 只显示 PID 1/2；宿主 `/home` 不可见；宿主 `/tmp` 秘密文件在私有 `/tmp` 中不可见；`/etc/hostname` 可读；workspace 与 `/tmp` 可写；`/etc` 写入和 `mount(2)` 被 Landlock 拒绝；`/.oldroot` 不存在；运行后暂存目录被清理。另有契约/CLI/旧 JSON/非 Linux/缺 Landlock 的 fail-closed 测试。
+- 文档：更新 [namespace launcher](architecture/namespace-launcher.zh-CN.md)（rootfs/pivot 伪代码、嵌套 mount namespace、顺序与限制）、评估文档、组件 README、内核架构文档和路线表。
+- 验证（2026-12-11 最终复跑）：内核 **71 项通过**（aarch64 跳过 1 项 x86_64 专属 x32 测试）；完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 71（跳过 1）、runtime 19,765（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 21,474 项；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,910 个模块）；`sh examples/install_smoke.sh` 退出码 0。

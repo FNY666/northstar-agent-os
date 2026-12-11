@@ -120,6 +120,7 @@ class ContractTests(unittest.TestCase):
                     "writable_paths": [],
                     "seccomp": False,
                     "namespaces": False,
+                    "rootfs": False,
                 },
             )
             with self.assertRaises(KernelContractError):
@@ -142,7 +143,13 @@ class ContractTests(unittest.TestCase):
             with self.assertRaises(KernelContractError):
                 IsolationPolicy(namespaces="yes")
             with self.assertRaises(KernelContractError):
+                IsolationPolicy(namespaces=True, rootfs="yes")
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(rootfs=True)
+            with self.assertRaises(KernelContractError):
                 IsolationPolicy(backend="namespace", namespaces=True)
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(backend="namespace", namespaces=True, rootfs=True)
             with self.assertRaises(KernelContractError):
                 ProcessSpec(argv=("true",), cwd=directory, isolation="landlock")
             with self.assertRaises(KernelContractError):
@@ -210,7 +217,10 @@ class ProcessTableTests(unittest.TestCase):
             extra = Path(directory) / "extra"
             extra.mkdir()
             policy = IsolationPolicy(
-                writable_paths=(str(extra),), seccomp=True, namespaces=True
+                writable_paths=(str(extra),),
+                seccomp=True,
+                namespaces=True,
+                rootfs=True,
             )
             table = ProcessTable(database)
             record = table.add(spec("print(1)", cwd=directory, isolation=policy))
@@ -226,6 +236,7 @@ class ProcessTableTests(unittest.TestCase):
             )
             self.assertTrue(restored.spec.as_dict()["isolation"]["seccomp"])
             self.assertTrue(restored.spec.as_dict()["isolation"]["namespaces"])
+            self.assertTrue(restored.spec.as_dict()["isolation"]["rootfs"])
             reopened.close()
 
     def test_corrupt_isolation_json_is_a_state_error(self):
@@ -275,6 +286,7 @@ class ProcessTableTests(unittest.TestCase):
             self.assertIsNotNone(restored.spec.isolation)
             self.assertFalse(restored.spec.isolation.seccomp)
             self.assertFalse(restored.spec.isolation.namespaces)
+            self.assertFalse(restored.spec.isolation.rootfs)
             reopened.close()
 
     def test_old_process_table_is_migrated_forward(self):
@@ -502,6 +514,14 @@ class LandlockTests(unittest.TestCase):
                     LandlockRuleset(directory, writable_paths=("/opt",))
             with self.assertRaisesRegex(LandlockUnavailable, "protected path"):
                 LandlockRuleset("/usr")
+            ruleset = LandlockRuleset(directory)
+            try:
+                with self.assertRaisesRegex(LandlockUnavailable, "protected path"):
+                    ruleset.add_writable_path("/")
+                with self.assertRaisesRegex(LandlockUnavailable, "protected path"):
+                    ruleset.add_writable_path("/usr")
+            finally:
+                ruleset.close()
 
     def test_supervisor_allows_cwd_and_denies_outside_paths(self):
         with tempfile.TemporaryDirectory() as parent:
@@ -805,6 +825,88 @@ print('cwd=ok')
                 # lost.  Drain through the scheduler directly instead.
                 service.scheduler.run_until_idle(poll_interval=0.02)
                 self.assertEqual(service.show(record.pid).state, "exited")
+
+    def test_rootfs_pivots_into_private_view(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory) / "work"
+            cwd.mkdir()
+            host_tmp_secret = Path("/tmp") / f"northstar-host-secret-{os.getpid()}"
+            host_tmp_secret.write_text("host", encoding="utf-8")
+            self.addCleanup(host_tmp_secret.unlink, missing_ok=True)
+            target_tmp_file = Path("/tmp") / "northstar-rootfs-target-tmp.txt"
+            self.addCleanup(target_tmp_file.unlink, missing_ok=True)
+            before = set(Path("/tmp").glob("northstar-rootfs-*"))
+            script = f"""
+import ctypes, os, pathlib
+print('cwd=' + os.getcwd())
+print('pid=%d' % os.getpid())
+print('ppid=%d' % os.getppid())
+print('uid=%d' % os.getuid())
+pids = sorted(p.name for p in pathlib.Path('/proc').iterdir() if p.name.isdigit())
+print('proc=' + ','.join(pids))
+print('home=%s' % pathlib.Path('/home').exists())
+print('oldroot=%s' % pathlib.Path('/.oldroot').exists())
+print('host-tmp-secret=%s' % pathlib.Path({str(host_tmp_secret)!r}).exists())
+print('etc-hostname=' + pathlib.Path('/etc/hostname').read_text().strip())
+pathlib.Path('inside.txt').write_text('workspace-ok')
+print('workspace=ok')
+pathlib.Path({str(target_tmp_file)!r}).write_text('tmp-ok')
+print('tmp=ok')
+try:
+    pathlib.Path('/etc/northstar-denied').write_text('denied')
+    print('etc-write=ok')
+except PermissionError:
+    print('etc-write=denied')
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+libc.mount.restype = ctypes.c_int
+mnt = pathlib.Path('/tmp/mnt')
+mnt.mkdir()
+ctypes.set_errno(0)
+result = libc.mount(b'tmpfs', str(mnt).encode(), b'tmpfs', 0, None)
+print('mount=%d errno=%d' % (result, ctypes.get_errno()))
+"""
+            policy = IsolationPolicy(namespaces=True, rootfs=True)
+            with KernelService(directory) as service:
+                record = service.submit(spec(script, cwd=str(cwd), isolation=policy))
+                service.run(poll_interval=0.02)
+                done = service.show(record.pid)
+                self.assertEqual(done.state, "exited", done.error)
+                log = service.read_log(record.pid)
+                self.assertIn("cwd=/workspace", log)
+                self.assertIn("pid=2", log)
+                self.assertIn("ppid=1", log)
+                self.assertIn("uid=0", log)
+                self.assertIn("proc=1,2", log)
+                self.assertIn("home=False", log)
+                self.assertIn("oldroot=False", log)
+                self.assertIn("host-tmp-secret=False", log)
+                self.assertIn("etc-hostname=", log)
+                self.assertIn("workspace=ok", log)
+                self.assertIn("tmp=ok", log)
+                self.assertIn("etc-write=denied", log)
+                self.assertIn("mount=-1 errno=1", log)
+                self.assertTrue((cwd / "inside.txt").exists())
+                self.assertFalse(target_tmp_file.exists())
+                detail = [
+                    event["detail"]
+                    for event in service.table.events(record.pid)
+                    if event["kind"] == "isolation"
+                ][0]
+                self.assertEqual(detail["backend"], "namespace")
+                self.assertTrue(detail["rootfs"])
+            self.assertEqual(set(Path("/tmp").glob("northstar-rootfs-*")), before)
+
+    def test_rootfs_requires_landlock_and_linux(self):
+        with self.assertRaisesRegex(NamespaceUnavailable, "rootfs requires a Landlock"):
+            NamespaceLauncher((sys.executable, "-c", "pass"), rootfs=True)
+        with mock.patch("northstar_kernel.namespace.sys.platform", "darwin"):
+            with self.assertRaisesRegex(NamespaceUnavailable, "Linux-only"):
+                NamespaceLauncher(
+                    (sys.executable, "-c", "pass"),
+                    landlock=mock.Mock(),
+                    rootfs=True,
+                )
 
     def test_unavailable_namespace_is_recorded_as_a_start_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1491,6 +1593,66 @@ class KernelServiceTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             record = json.loads(result.stdout)
             self.assertTrue(record["process"]["isolation"]["namespaces"])
+
+    def test_cli_rootfs_requires_namespaces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "northstar_kernel",
+                    "--root",
+                    directory,
+                    "submit",
+                    "--argv",
+                    json.dumps([sys.executable, "-c", "print(1)"]),
+                    "--cwd",
+                    directory,
+                    "--isolation",
+                    "landlock",
+                    "--rootfs",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 64)
+            self.assertIn("--rootfs requires --namespaces", result.stderr)
+
+    def test_cli_rootfs_is_persisted_with_namespaces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "northstar_kernel",
+                    "--root",
+                    directory,
+                    "submit",
+                    "--argv",
+                    json.dumps([sys.executable, "-c", "print(1)"]),
+                    "--cwd",
+                    directory,
+                    "--isolation",
+                    "landlock",
+                    "--namespaces",
+                    "--rootfs",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads(result.stdout)
+            self.assertTrue(record["process"]["isolation"]["namespaces"])
+            self.assertTrue(record["process"]["isolation"]["rootfs"])
 
     def test_cli_landlock_submit_run_and_logs(self):
         with tempfile.TemporaryDirectory() as directory:

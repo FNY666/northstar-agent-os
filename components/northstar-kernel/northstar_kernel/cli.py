@@ -67,9 +67,16 @@ def cmd_submit(args: argparse.Namespace) -> int:
         key, value = item.split("=", 1)
         labels[key] = value
     if args.isolation == "none" and (
-        args.read_only_path or args.writable_path or args.seccomp or args.namespaces
+        args.read_only_path
+        or args.writable_path
+        or args.seccomp
+        or args.namespaces
+        or args.rootfs
     ):
         print("kernel: isolation options require --isolation landlock", file=sys.stderr)
+        return 64
+    if args.rootfs and not args.namespaces:
+        print("kernel: --rootfs requires --namespaces", file=sys.stderr)
         return 64
     try:
         resources = None
@@ -88,6 +95,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 writable_paths=tuple(args.writable_path or ()),
                 seccomp=args.seccomp,
                 namespaces=args.namespaces,
+                rootfs=args.rootfs,
             )
         spec = ProcessSpec(
             argv=tuple(argv),
@@ -353,6 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--namespaces",
         action="store_true",
         help="add rootless user + mount + PID namespaces to --isolation landlock",
+    )
+    submit.add_argument(
+        "--rootfs",
+        action="store_true",
+        help="build a private root filesystem and pivot_root (requires --namespaces)",
     )
     submit.add_argument("--json", action="store_true", help="print the full record as JSON")
     submit.set_defaults(func=cmd_submit)

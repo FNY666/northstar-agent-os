@@ -29,8 +29,10 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import shutil
 import signal
 import sys
+import tempfile
 from pathlib import Path
 from typing import Iterable
 
@@ -45,10 +47,14 @@ _CLONE_NEWPID = 0x20000000
 _CLONE_NEWUSER = 0x10000000
 
 _MS_REC = 0x4000
+_MS_BIND = 0x1000
 _MS_PRIVATE = 1 << 18
 _MS_NOSUID = 0x2
 _MS_NODEV = 0x4
 _MS_NOEXEC = 0x8
+_MNT_DETACH = 0x2
+
+_ROOTFS_SYSTEM_DIRS = ("usr", "bin", "sbin", "lib", "lib64", "etc")
 
 _EXIT_NAMESPACE = 126
 _EXIT_EXEC = 127
@@ -67,8 +73,13 @@ def _libc() -> ctypes.CDLL:
             libc = ctypes.CDLL(None, use_errno=True)
         except OSError as error:
             raise NamespaceUnavailable(f"cannot load libc: {error}") from error
-        if not hasattr(libc, "unshare") or not hasattr(libc, "mount"):
-            raise NamespaceUnavailable("libc does not expose unshare/mount")
+        if (
+            not hasattr(libc, "unshare")
+            or not hasattr(libc, "mount")
+            or not hasattr(libc, "pivot_root")
+            or not hasattr(libc, "umount2")
+        ):
+            raise NamespaceUnavailable("libc does not expose unshare/mount/pivot_root/umount2")
         libc.unshare.argtypes = [ctypes.c_int]
         libc.unshare.restype = ctypes.c_int
         libc.mount.argtypes = [
@@ -79,6 +90,10 @@ def _libc() -> ctypes.CDLL:
             ctypes.c_void_p,
         ]
         libc.mount.restype = ctypes.c_int
+        libc.pivot_root.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        libc.pivot_root.restype = ctypes.c_int
+        libc.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.umount2.restype = ctypes.c_int
         _LIBC = libc
     return _LIBC
 
@@ -90,6 +105,21 @@ def _errno_message(operation: str, error: int) -> str:
 def _check(result: int, operation: str) -> None:
     if result != 0:
         raise NamespaceUnavailable(_errno_message(operation, ctypes.get_errno()))
+
+
+def _mount(
+    source: str | Path | None,
+    target: str | Path,
+    fstype: str | None,
+    flags: int,
+) -> int:
+    return _libc().mount(
+        None if source is None else os.fsencode(str(source)),
+        os.fsencode(str(target)),
+        None if fstype is None else fstype.encode("ascii"),
+        flags,
+        None,
+    )
 
 
 def _write_text(path: str | Path, text: str) -> None:
@@ -157,17 +187,23 @@ class NamespaceLauncher:
         landlock: LandlockRuleset | None = None,
         seccomp: SeccompFilter | None = None,
         cgroup_path: str | Path | None = None,
+        rootfs: bool = False,
     ):
         if not sys.platform.startswith("linux"):
             raise NamespaceUnavailable("namespaces are Linux-only")
         target = tuple(argv)
         if not target or not target[0]:
             raise NamespaceUnavailable("namespace target argv is empty")
+        if rootfs and landlock is None:
+            raise NamespaceUnavailable("rootfs requires a Landlock ruleset")
         _libc()
         self.argv = target
         self.landlock = landlock
         self.seccomp = seccomp
         self.cgroup_path = None if cgroup_path is None else str(cgroup_path)
+        self.rootfs = bool(rootfs)
+        self.rootfs_path: str | None = None
+        self.target_cwd: str | None = None
         self.outer_uid = os.getuid()
         self.outer_gid = os.getgid()
 
@@ -200,11 +236,13 @@ class NamespaceLauncher:
             "gid_map": f"0:{self.outer_gid}:1",
             "pid_init": 1,
             "target_pid": 2,
+            "rootfs": self.rootfs,
         }
 
     # -- L -----------------------------------------------------------------
     def _launch(self) -> None:
         _hold_signals()
+        self.target_cwd = os.getcwd()
         if self.cgroup_path is not None:
             # L is the process created by Popen, so os.getpid() here is its
             # host PID.  Do this before unshare: cgroupfs writes use outer
@@ -222,15 +260,41 @@ class NamespaceLauncher:
             "mount(MS_PRIVATE)",
         )
 
-        init = os.fork()
-        if init == 0:
-            try:
-                self._init()
-            except BaseException as error:
-                _write_stderr("namespace init", error)
-                os._exit(_EXIT_NAMESPACE)
-        status = _wait_pid(init)
+        try:
+            if self.rootfs:
+                self._create_rootfs_dir()
+            init = os.fork()
+            if init == 0:
+                try:
+                    self._init()
+                except BaseException as error:
+                    _write_stderr("namespace init", error)
+                    os._exit(_EXIT_NAMESPACE)
+            status = _wait_pid(init)
+        finally:
+            self._cleanup_rootfs()
         os._exit(_exit_code(status))
+
+    def _create_rootfs_dir(self) -> None:
+        if self.target_cwd is None:
+            raise NamespaceUnavailable("rootfs target cwd is unknown")
+        try:
+            self.rootfs_path = tempfile.mkdtemp(prefix="northstar-rootfs-", dir="/tmp")
+        except OSError as error:
+            raise NamespaceUnavailable(f"cannot create rootfs directory: {error}") from error
+        if Path(self.rootfs_path).is_relative_to(Path(self.target_cwd)):
+            raise NamespaceUnavailable(
+                "rootfs directory would be inside the target cwd; use a narrower cwd"
+            )
+
+    def _cleanup_rootfs(self) -> None:
+        if self.rootfs_path is None:
+            return
+        # The mounts live in I's nested mount namespace.  L deliberately kept
+        # the host mount namespace, so this directory is still an ordinary
+        # directory here and can be removed after I exits.
+        shutil.rmtree(self.rootfs_path, ignore_errors=True)
+        self.rootfs_path = None
 
     def _write_id_maps(self) -> None:
         # The outer IDs must be captured before unshare.  After unshare, but
@@ -251,22 +315,104 @@ class NamespaceLauncher:
         _hold_signals()
         if os.getpid() != 1:
             raise NamespaceUnavailable(f"namespace init has PID {os.getpid()}, expected 1")
-        _check(
-            _libc().mount(
-                b"proc",
-                b"/proc",
-                b"proc",
-                _MS_NOSUID | _MS_NODEV | _MS_NOEXEC,
-                None,
-            ),
-            "mount(/proc)",
-        )
+        if self.rootfs:
+            self._prepare_rootfs()
+        else:
+            _check(
+                _libc().mount(
+                    b"proc",
+                    b"/proc",
+                    b"proc",
+                    _MS_NOSUID | _MS_NODEV | _MS_NOEXEC,
+                    None,
+                ),
+                "mount(/proc)",
+            )
 
         target = os.fork()
         if target == 0:
             self._target()
         target_status = self._wait_target(target)
         os._exit(_exit_code(target_status))
+
+    def _prepare_rootfs(self) -> None:
+        if self.rootfs_path is None or self.target_cwd is None:
+            raise NamespaceUnavailable("rootfs state is incomplete")
+        # I gets its own nested mount namespace.  L stays in the parent mount
+        # namespace, so L can remove the empty staging directory after I exits.
+        _check(
+            _libc().unshare(_CLONE_NEWNS),
+            "unshare(CLONE_NEWNS) for rootfs",
+        )
+        root = Path(self.rootfs_path)
+        try:
+            root.mkdir(mode=0o700, exist_ok=True)
+        except OSError as error:
+            raise NamespaceUnavailable(f"cannot create rootfs: {error}") from error
+        _check(
+            _mount("tmpfs", root, "tmpfs", _MS_NOSUID | _MS_NODEV),
+            "mount(rootfs tmpfs)",
+        )
+
+        for name in _ROOTFS_SYSTEM_DIRS:
+            source = Path("/") / name
+            if not source.exists():
+                continue
+            try:
+                resolved = source.resolve()
+            except OSError as error:
+                raise NamespaceUnavailable(f"cannot resolve {source}: {error}") from error
+            destination = root / name
+            try:
+                destination.mkdir()
+            except OSError as error:
+                raise NamespaceUnavailable(f"cannot create rootfs {destination}: {error}") from error
+            _check(
+                _mount(resolved, destination, None, _MS_BIND | _MS_REC),
+                f"bind({source})",
+            )
+
+        for name in ("proc", "tmp", "workspace", ".oldroot"):
+            try:
+                (root / name).mkdir()
+            except OSError as error:
+                raise NamespaceUnavailable(f"cannot create rootfs {name}: {error}") from error
+        _check(
+            _mount(self.target_cwd, root / "workspace", None, _MS_BIND | _MS_REC),
+            "bind(workspace)",
+        )
+        _check(
+            _mount(
+                "proc",
+                root / "proc",
+                "proc",
+                _MS_NOSUID | _MS_NODEV | _MS_NOEXEC,
+            ),
+            "mount(rootfs /proc)",
+        )
+        _check(
+            _mount("tmpfs", root / "tmp", "tmpfs", _MS_NOSUID | _MS_NODEV),
+            "mount(rootfs /tmp)",
+        )
+        _check(
+            _libc().pivot_root(
+                os.fsencode(str(root)),
+                os.fsencode(str(root / ".oldroot")),
+            ),
+            "pivot_root",
+        )
+        try:
+            os.chdir("/workspace")
+        except OSError as error:
+            raise NamespaceUnavailable(f"cannot chdir /workspace: {error}") from error
+        _check(
+            _libc().umount2(b"/.oldroot", _MNT_DETACH),
+            "umount2(/.oldroot)",
+        )
+        try:
+            os.rmdir("/.oldroot")
+        except OSError as error:
+            raise NamespaceUnavailable(f"cannot remove /.oldroot: {error}") from error
 
     def _wait_target(self, target: int) -> int:
         target_status: int | None = None
@@ -293,6 +439,10 @@ class NamespaceLauncher:
                 # The parent ruleset covers host /proc.  The new procfs is a
                 # different inode, so add it before restricting this process.
                 self.landlock.add_read_only_path("/proc")
+                if self.rootfs:
+                    # /tmp is a fresh tmpfs mounted by I; it has no rule in
+                    # the inherited ruleset, unlike the host /tmp.
+                    self.landlock.add_writable_path("/tmp")
                 self.landlock.enforce()
             if self.seccomp is not None:
                 self.seccomp.enforce()

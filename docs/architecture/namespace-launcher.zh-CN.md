@@ -1,10 +1,10 @@
-# v0.5b namespace launcher：L/I/T 三进程模型（2026-12-11）
+# v0.5c namespace launcher：L/I/T 与可选 rootfs（2026-12-11）
 
-> 状态：已实现并通过真实进程测试。本文描述 `northstar-ns-v1` 的启动协议、失败边界和平台策略；它是 v0.5b 的设计说明，不是“完整容器”或“跨平台沙箱”的完成声明。
+> 状态：v0.5b 的 L/I/T 已实现；v0.5c 增加可选的 rootfs 视图与 rootless `pivot_root`，并通过真实进程测试。本文描述 `northstar-ns-v1` 的启动协议、失败边界和平台策略；它不是“完整容器”或“跨平台沙箱”的完成声明。
 
 ## 1. 目标与边界
 
-v0.5b 的目标是把 v0.5 评估中的 rootless user + mount + PID namespace 组合落成一个可运行的 launcher，并与已有的 Landlock、seccomp、cgroup 层按固定顺序组合。
+v0.5c 的目标是在 v0.5b 的 rootless user + mount + PID namespace 组合上，增加一个**显式请求、默认关闭**的 rootfs 视图：I 在嵌套 mount namespace 中挂载 tmpfs 根、bind 系统目录和 workspace、挂载私有 `/proc` 与 `/tmp`，然后 `pivot_root`；T 仍然先应用 Landlock、再安装 seccomp、最后 exec。
 
 它保证：
 
@@ -13,12 +13,16 @@ v0.5b 的目标是把 v0.5 评估中的 rootless user + mount + PID namespace �
 - user namespace 把调用者的 UID/GID 映射为命名空间内的 0；`setgroups` 被拒绝，避免组映射绕过。
 - mount namespace 的传播被设为 private；宿主挂载变化不会传播进来，命名空间内的挂载也不会传播出去。
 - 目标在 exec 前已经应用 Landlock；请求 seccomp 时，seccomp 最后安装。
+- 请求 `rootfs=True`（CLI：`--rootfs`）时，目标看到的是新的根视图：`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc` 来自宿主只读 bind mount，`/proc` 是私有 procfs，`/tmp` 是私有 tmpfs，`/workspace` 是目标 cwd 的 bind mount；宿主根的其他目录不可见。
+- rootfs 与 namespace、Landlock 必须同时显式请求；任何挂载、bind、`pivot_root`、`umount2` 或清理失败都在目标 exec 前终止。
 - 任何一步失败都在目标 exec 前终止：launcher 写 stderr，L 以 126 退出；exec 失败以 127 退出。不会出现“namespace 没建成但目标照常运行”的静默降级。
 - cgroup 请求存在时，L 在 fork 前把自己写入 `cgroup.procs`，I/T 通过 fork 继承；目标不会先在没有 cgroup 的情况下运行。
 
 它不保证：
 
-- 不是完整容器或 VM；没有 rootfs 构建、`pivot_root`、network/UTS/IPC/cgroup/time namespace。
+- 不是完整容器或 VM；rootfs 是可选的宿主系统树视图，不是独立 OS 镜像；没有 network/UTS/IPC/cgroup/time namespace。
+- rootfs 不包含 `/dev`、`/sys`、`/run`、`/home`、`/root`、`/var`；依赖这些路径的程序可能失败，失败是显式的，不是静默回退到宿主根。
+- rootfs 的系统目录来自宿主 bind mount，不是 Northstar 自己的包管理或镜像层；没有 overlay、快照、持久化根文件系统或 rootfs 大小配额。
 - 不提供网络隔离、设备隔离、内核漏洞防护或对恶意内核代码的防护。
 - 不改变目标程序自身的权限模型；目标在命名空间内是 root，但仍受 Landlock/seccomp 和宿主内核策略约束。
 - 不是“所有平台已经可用”。当前只有 Linux 后端；其他平台必须实现自己的原语，缺失时拒绝启动。
@@ -36,22 +40,23 @@ v0.5b 的目标是把 v0.5 评估中的 rootless user + mount + PID namespace �
 ```
 
 - **L（launcher）**：负责创建 user/mount/PID namespace、写 UID/GID 映射、设置 mount private、预迁移 cgroup，然后 fork I 并等待 I。
-- **I（init）**：PID 1。挂载私有 `/proc`，fork T，回收 namespace 内被 reparent 的后代；T 结束后以 T 的状态退出。I 退出时内核会杀死该 PID namespace 中仍存活的进程。
-- **T（target）**：PID 2。恢复默认信号处置，向继承的 Landlock ruleset 追加新 `/proc` 规则，强制 Landlock，安装 seccomp，最后 `execvpe` 目标 argv。
+- **I（init）**：PID 1。普通模式下挂载私有 `/proc`；rootfs 模式下先 `unshare(CLONE_NEWNS)` 创建嵌套 mount namespace，再构建 rootfs 并 `pivot_root`。之后 fork T，回收 namespace 内被 reparent 的后代；T 结束后以 T 的状态退出。I 退出时内核会杀死该 PID namespace 中仍存活的进程。
+- **T（target）**：PID 2。恢复默认信号处置，向继承的 Landlock ruleset 追加新 `/proc` 规则；rootfs 模式下再追加 `/tmp` 可写规则；强制 Landlock，安装 seccomp，最后 `execvpe` 目标 argv。
 
-这个设计把“命名空间生命周期”与“目标程序”分开：目标可以普通地退出，I 负责收尾；目标意外退出时，I 退出会触发内核清理，避免后台进程逃逸。
+这个设计把“命名空间生命周期”与“目标程序”分开：目标可以普通地退出，I 负责收尾；目标意外退出时，I 退出会触发内核清理，避免后台进程逃逸。rootfs 模式下 I 使用**嵌套** mount namespace，L 仍留在宿主 mount namespace；这样 I 退出后 L 还能看到并删除临时 rootfs 目录，而目标从未看到宿主根。
 
 ## 3. 启动协议（伪代码）
 
 下面是实际实现的等价伪代码。错误路径全部落到 `_exit(126)` 或 `_exit(127)`，`preexec_fn` 永不返回。
 
 ```text
-NamespaceLauncher(argv, landlock, seccomp, cgroup_path):
+NamespaceLauncher(argv, landlock, seccomp, cgroup_path, rootfs=False):
     require Linux
     require argv non-empty
+    if rootfs: require landlock is not None
     outer_uid = getuid()          # 必须在 unshare 前保存
     outer_gid = getgid()
-    store argv, landlock, seccomp, cgroup_path
+    store argv, landlock, seccomp, cgroup_path, rootfs
 
 preexec_fn():                     # 由 subprocess.Popen 在 fork 后的子进程调用
     return start
@@ -65,6 +70,7 @@ start():
 
 L():
     hold TERM/INT/HUP with no-op handlers
+    target_cwd = getcwd()          # Popen 已设置 cwd；rootfs 的 /workspace 源
 
     if cgroup_path:
         write cgroup.procs = getpid()   # L 的宿主 PID，不是 supervisor 的 PID
@@ -78,22 +84,48 @@ L():
 
     mount(NULL, "/", NULL, MS_REC|MS_PRIVATE, NULL)
 
-    init = fork()
-    if init == 0:
-        try:
-            I()
-        except any error:
-            write stderr "namespace init: ..."
-            _exit(126)
+    try:
+        if rootfs:
+            rootfs_path = mkdtemp(prefix="northstar-rootfs-", dir="/tmp")
+            require rootfs_path is not inside target_cwd
 
-    status = waitpid(init)
+        init = fork()
+        if init == 0:
+            try:
+                I()
+            except any error:
+                write stderr "namespace init: ..."
+                _exit(126)
+
+        status = waitpid(init)
+    finally:
+        if rootfs:
+            rmtree(rootfs_path, ignore_errors=True)
     _exit(exit_code(status))       # 把 I/T 的退出码传回 supervisor
 
 I():                               # PID 1
     hold TERM/INT/HUP with no-op handlers
     require getpid() == 1
 
-    mount("proc", "/proc", "proc", MS_NOSUID|MS_NODEV|MS_NOEXEC, NULL)
+    if rootfs:
+        unshare(CLONE_NEWNS)       # 嵌套 mount namespace；L 保留宿主根
+        mount("tmpfs", rootfs_path, "tmpfs", MS_NOSUID|MS_NODEV, NULL)
+        for name in ("usr","bin","sbin","lib","lib64","etc"):
+            if exists("/" + name):
+                bind_recursive(resolve("/" + name), rootfs_path + "/" + name)
+        mkdir(rootfs_path + "/proc")
+        mkdir(rootfs_path + "/tmp")
+        mkdir(rootfs_path + "/workspace")
+        mkdir(rootfs_path + "/.oldroot")
+        bind_recursive(target_cwd, rootfs_path + "/workspace")
+        mount("proc", rootfs_path + "/proc", "proc", MS_NOSUID|MS_NODEV|MS_NOEXEC, NULL)
+        mount("tmpfs", rootfs_path + "/tmp", "tmpfs", MS_NOSUID|MS_NODEV, NULL)
+        pivot_root(rootfs_path, rootfs_path + "/.oldroot")
+        chdir("/workspace")
+        umount2("/.oldroot", MNT_DETACH)
+        rmdir("/.oldroot")
+    else:
+        mount("proc", "/proc", "proc", MS_NOSUID|MS_NODEV|MS_NOEXEC, NULL)
 
     target = fork()
     if target == 0:
@@ -114,6 +146,8 @@ T():                               # PID 2
 
     if landlock:
         landlock.add_read_only_path("/proc")  # 新 procfs 是不同 inode
+        if rootfs:
+            landlock.add_writable_path("/tmp") # rootfs /tmp 是新 tmpfs
         landlock.enforce()                     # 内部 PR_SET_NO_NEW_PRIVS
 
     if seccomp:
@@ -134,6 +168,9 @@ T():                               # PID 2
 5. **I 先挂 `/proc`，T 再追加 Landlock 规则**。父进程创建的 Landlock 规则绑定的是宿主 `/proc` 的 inode；新 mount namespace 里的 procfs 是另一个实例，必须由 T 在 `landlock_restrict_self` 前追加 `/proc` 只读规则。
 6. **seccomp 最后安装**。当前 `northstar-v1` profile 拒绝 `mount`、`unshare`、`setns` 等；如果在 I 挂载 `/proc` 前安装，I 自己就无法完成私有 procfs 挂载。T 先完成所有需要特权的准备，再安装 seccomp，之后只 exec。
 7. **T exec 前恢复信号默认处置**。L/I 用 no-op handler 保护自己不被 supervisor 的组信号提前终止；但被忽略的 disposition 会跨 `execve` 保留。T 必须恢复 `SIG_DFL`，否则目标会继承“忽略 TERM/INT/HUP”的错误语义。
+8. **rootfs 的 I 必须在自己的嵌套 mount namespace 中 pivot**。如果 I 直接在 L 的 mount namespace 中 pivot，L 的根也会被替换，L 就找不到 `/tmp/northstar-rootfs-*` 做清理；嵌套后 L 保持宿主根，I 的挂载和 pivot 只影响 I/T。
+9. **rootfs 的 `chdir("/workspace")` 必须在 `umount2("/.oldroot")` 前**。目标需要一个仍然存在的 cwd；旧根 detach 后，`/workspace` 仍由 bind mount 提供。先 chdir 再 detach 也避免在旧根上留下 cwd 引用。
+10. **rootfs 的 `/tmp` 必须重新加入 Landlock**。继承的 ruleset 覆盖宿主 `/tmp` 的 inode，而 I 挂载的是新的 tmpfs；不追加可写规则，目标会在 `/tmp` 得到 `EACCES`。`/proc` 同理需要只读规则。
 
 ### 3.2 退出码与状态传播
 
@@ -143,6 +180,7 @@ T():                               # PID 2
 | 目标非零退出 | 目标码 | `failed` |
 | 目标被信号杀死 | `128 + signum` | `failed`（超时场景由 supervisor 标记 `timed_out`） |
 | namespace 建立/映射/挂载失败 | 126 | `failed`，stderr 有原因 |
+| rootfs 构建/bind/`pivot_root`/`umount2` 失败 | 126 | `failed`，stderr 有原因 |
 | Landlock/seccomp 强制失败 | 126 | `failed`，stderr 有原因 |
 | `execvpe` 失败 | 127 | `failed`，stderr 有原因 |
 
@@ -157,7 +195,10 @@ I 以 T 的状态退出，L 以 I 的状态退出；因此 supervisor 观察到�
 | `--isolation landlock --seccomp` | 否 | 是 | 是 | 可选 | 原有组合 preexec 路径 |
 | `--isolation landlock --namespaces` | 是 | 是 | 否 | 可选 | L/I/T；T 强制 Landlock |
 | `--isolation landlock --namespaces --seccomp` | 是 | 是 | 是 | 可选 | L/I/T；T 按 Landlock→seccomp 顺序 |
+| `--isolation landlock --namespaces --rootfs` | 是 | 是 | 否 | 可选 | L/I/T + 私有 rootfs；T 额外允许 `/tmp` 可写 |
+| `--isolation landlock --namespaces --rootfs --seccomp` | 是 | 是 | 是 | 可选 | 同上，seccomp 最后安装 |
 | 只给 `--namespaces` | 拒绝 64 | — | — | — | 不静默创建无文件系统隔离的 namespace |
+| 只给 `--rootfs`，或 `--rootfs` 不带 `--namespaces` | 拒绝 64 | — | — | — | rootfs 依赖 namespace 与 Landlock |
 | 非 Linux / 缺 user namespace / 缺映射 / 挂载失败 | 拒绝 | — | — | — | 启动失败，目标不 exec |
 
 `IsolationPolicy.__post_init__` 也拒绝 `namespaces=True` 与不兼容 backend 的组合；CLI 的 64 退出码只是更早的用户错误提示，不是唯一防线。
@@ -166,7 +207,7 @@ I 以 T 的状态退出，L 以 I 的状态退出；因此 supervisor 观察到�
 
 ### 5.1 当前：Linux 第一后端
 
-v0.5b 的 Linux 实现是 Northstar 的第一个可运行隔离后端，不是 Northstar 的最终形态。代码不写死 CPU 架构：
+v0.5c 的 Linux 实现是 Northstar 的第一个可运行隔离后端，不是 Northstar 的最终形态。代码不写死 CPU 架构：
 
 - `CLONE_NEWUSER`、`CLONE_NEWNS`、`CLONE_NEWPID`、`MS_*` 是 Linux UAPI 常量，x86_64 与 aarch64 共用。
 - Landlock 使用通用 syscall 号 444/445/446；这些是当前支持架构的通用编号。
@@ -181,7 +222,7 @@ v0.5b 的 Linux 实现是 Northstar 的第一个可运行隔离后端，不是 N
 
 | 平台 | 候选原语 | 状态 |
 | --- | --- | --- |
-| Linux | user/mount/PID namespace、Landlock、seccomp、cgroup v2 | v0.5b 已实现 |
+| Linux | user/mount/PID namespace、Landlock、seccomp、cgroup v2、rootfs/pivot_root | v0.5c 已实现（rootfs 为可选视图） |
 | Windows | Job Objects、AppContainer、restricted token、mitigation policies | 未实现；需要独立后端 |
 | macOS | App Sandbox、seatbelt profiles、launchd 进程边界 | 未实现；需要独立后端 |
 | FreeBSD | jails、Capsicum、rctl | 未实现；需要独立后端 |
@@ -209,7 +250,7 @@ v0.5b 的 Linux 实现是 Northstar 的第一个可运行隔离后端，不是 N
 
 隔离后端和 ABI 适配器必须正交组合：同一个 Northstar 进程策略可以约束原生应用、Linux 兼容进程或 WASM 实例；不能因为“用了某个平台的兼容层”就绕过 Northstar 的权限、资源和审计。每个适配器都必须报告自己实际支持的系统调用/框架子集；未实现的接口返回明确错误，不能静默替换成语义不同的实现。
 
-这是长期生态路线，不是 v0.5b 的已交付能力。v0.5b 只提供 Linux 上的隔离后端和可验证的启动协议；ABI 兼容层需要单独的加载器、系统服务桥和测试套件。
+这是长期生态路线，不是 v0.5c 的已交付能力。v0.5c 只提供 Linux 上的隔离后端、可验证的启动协议和可选的 rootfs 视图；ABI 兼容层需要单独的加载器、系统服务桥和测试套件。
 
 ### 5.4 自研 OS 的边界
 
@@ -222,13 +263,16 @@ Northstar 的目标是自研 OS，不是 Linux 发行版封装。当前代码运
 - 调度、资源核算与回收；
 - 设备与网络边界。
 
-在这些原语存在前，不能把 Linux 后端称为“Northstar 原生内核”。v0.5b 的价值是固定了 launcher 协议、失败语义和测试方法，为后续替换后端提供可验证的行为基线。
+在这些原语存在前，不能把 Linux 后端称为“Northstar 原生内核”。v0.5c 的价值是固定了 launcher 协议、rootfs/pivot 顺序、失败语义和测试方法，为后续替换后端提供可验证的行为基线。
 
 更完整的芯片、平台、应用兼容层和阶段路线见 [Northstar 平台战略](platform-strategy.zh-CN.md)。
 
 ## 6. 已知限制与后续
 
-- **没有 rootfs/pivot_root**：目标看到宿主文件系统视图，只靠 Landlock 限制路径；这不是完整容器隔离。v0.5c 再评估只读系统树和 `pivot_root`。
+- **rootfs 不是独立 OS 镜像**：系统目录是宿主 `/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc` 的只读 bind mount；没有 `/dev`、`/sys`、`/run`、`/home`、`/root`、`/var`，没有包管理、overlay、快照或持久化根文件系统。
+- **rootfs 没有大小配额**：根是 tmpfs，`/tmp` 也是 tmpfs，二者会消耗内存；当前没有对 rootfs 的独立容量限制，后续需要结合 cgroup/配额或改用受控的持久化层。
+- **rootfs 暂存目录清理是尽力而为**：L 在 I 退出后删除 `/tmp/northstar-rootfs-*`；如果 L 被 `SIGKILL` 直接杀死，可能留下空目录。目录本身不包含目标数据，但需要宿主侧清理策略。
+- **cwd 不能是 `/tmp`**：暂存目录位于 `/tmp`；如果目标 cwd 恰好是 `/tmp`，bind mount 会把暂存目录递归包含进 `/workspace`，因此启动器拒绝该组合（cwd 为 `/tmp` 的子目录仍可用）。
 - **目标不能修改挂载拓扑**：Landlock 的文件系统限制明确拒绝 `mount(2)`/`pivot_root(2)`；这是纵深防御，不是 bug。私有 `/proc` 由 I 在 Landlock 前挂载。
 - **PID 1 退出即清理**：I 只等到 T 退出就退出；T 的后台后代会被内核杀死。这是有意的 containment 语义，不是通用 init 的“等所有后代自然结束”。
 - **cgroup 仍需宿主委托**：rootless user namespace 不会自动获得 cgroupfs 写权限；请求限额时，宿主必须提供可写的 delegated cgroup。失败即拒绝启动。
@@ -238,7 +282,7 @@ Northstar 的目标是自研 OS，不是 Linux 发行版封装。当前代码运
 
 ## 7. 测试与验证
 
-当前内核测试为 67 项（1 项在非 x86_64 上跳过），其中 namespace 真实测试覆盖：
+当前内核测试为 71 项（1 项在非 x86_64 上跳过），其中 namespace 真实测试覆盖：
 
 - T 是 PID 2，父进程是 PID 1，UID/GID 为 0；
 - 私有 `/proc` 只显示 PID 1/2；
@@ -250,6 +294,13 @@ Northstar 的目标是自研 OS，不是 Linux 发行版封装。当前代码运
 - 模拟 `NamespaceUnavailable` 时记录启动失败；
 - 非 Linux 构造 launcher 时 fail-closed；
 - CLI `--namespaces` 必须与 `--isolation landlock` 同时使用，且持久化到进程表。
+- rootfs 目标 cwd 为 `/workspace`，PID 2/PPID 1，私有 `/proc` 只显示 PID 1/2；
+- rootfs 目标看不到宿主 `/home` 和宿主 `/tmp` 的秘密文件，`/.oldroot` 已不存在；
+- rootfs 中 `/etc/hostname` 可读，workspace 与私有 `/tmp` 可写，`/etc` 写入被 Landlock 拒绝；
+- rootfs 中目标 `mount(2)` 仍被 Landlock 拒绝，证明 rootfs 不放松挂载拓扑限制；
+- rootfs 运行结束后 `/tmp/northstar-rootfs-*` 暂存目录被清理；
+- `rootfs=True` 缺少 Landlock、非 Linux 平台、CLI 组合错误和旧 JSON 缺省值均 fail-closed；
+- rootfs 摘要持久化 `rootfs: true`，旧进程表缺少该字段时默认 false。
 
 测试命令：
 

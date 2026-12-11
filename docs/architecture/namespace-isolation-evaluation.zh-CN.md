@@ -1,7 +1,7 @@
 # v0.5 namespace 隔离评估：PID 与 mount（2026-12-11）
 
-> 状态：评估完成；v0.5b 的 L/I/T launcher 已实现并通过真实进程测试。本文保留为设计输入和权限矩阵记录；实现细节、伪代码与平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)。
-> 结论先行：在当前无特权运行环境中，**rootless user namespace 是 PID/mount namespace 的前置条件**；单独的 PID 或 mount namespace 都会因缺少 `CAP_SYS_ADMIN` 失败。可行方案是 user + mount + PID 三层一起启用，由一个专用 init 进程承担 PID 1，目标进程作为 PID 2。第一版不做 `pivot_root` 根文件系统改造，只做私有 mount 传播和私有 `/proc`。
+> 状态：评估完成；v0.5b 的 L/I/T launcher 和 v0.5c 的可选 rootfs/pivot_root 已实现并通过真实进程测试。本文保留为设计输入和权限矩阵记录；实现细节、伪代码与平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)。
+> 结论先行：在当前无特权运行环境中，**rootless user namespace 是 PID/mount namespace 的前置条件**；单独的 PID 或 mount namespace 都会因缺少 `CAP_SYS_ADMIN` 失败。可行方案是 user + mount + PID 三层一起启用，由一个专用 init 进程承担 PID 1，目标进程作为 PID 2。v0.5b 第一版只做私有 mount 传播和私有 `/proc`；v0.5c 已把 `pivot_root` 和受控 rootfs 视图做成显式可选层，默认仍关闭。
 
 ## 1. 评估范围
 
@@ -119,7 +119,7 @@ Landlock 是路径/inode 规则，不是 mount 规则。新的 `/proc` 是一个
 - mount namespace：根挂载递归设为 private；
 - PID namespace：专用 init 进程为 PID 1，目标进程为 PID 2；
 - `/proc`：init 在目标 fork 前挂载新的 procfs；
-- 不执行 `pivot_root`，不构建新的 rootfs；
+- v0.5b 第一版不执行 `pivot_root`，不构建新的 rootfs；v0.5c 已作为显式可选层实现，见 [namespace launcher](namespace-launcher.zh-CN.md) 的 rootfs 章节；
 - 默认关闭，必须显式请求；任何一步失败都 fail-closed；
 - 与 Landlock、seccomp 组合时，namespace 建立最早，Landlock 次之，seccomp 最后。
 

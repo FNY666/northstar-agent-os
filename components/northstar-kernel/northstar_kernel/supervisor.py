@@ -139,6 +139,7 @@ class Supervisor:
                     # leader afterwards: by then I/T may already exist in the
                     # old cgroup.
                     cgroup_path=None if scope is None else scope.path,
+                    rootfs=isolation.rootfs,
                 )
             except NamespaceUnavailable as error:
                 if scope is not None:

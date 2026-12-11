@@ -254,6 +254,21 @@ class LandlockRuleset:
             raise LandlockUnavailable("Landlock ruleset is closed")
         self._add_path(Path(path).expanduser().resolve(), read_only=True)
 
+    def add_writable_path(self, path: str | Path) -> None:
+        """Add one writable path before :meth:`enforce`.
+
+        The namespace rootfs launcher uses this for its private tmpfs
+        ``/tmp``.  The path must already exist in the new mount namespace.
+        This trusted helper still refuses ``/`` and protected system roots,
+        matching the construction-time writable-path policy.
+        """
+        if self._closed:
+            raise LandlockUnavailable("Landlock ruleset is closed")
+        resolved = Path(path).expanduser().resolve()
+        if _is_protected_write_path(resolved):
+            raise LandlockUnavailable(f"refusing to make protected path writable: {resolved}")
+        self._add_path(resolved, read_only=False)
+
     def enforce(self) -> None:
         """Apply this ruleset to the current process and close its fd.
 
