@@ -7,6 +7,7 @@ SECTIONS
     .text : ALIGN(16) {
         KEEP(*(.text.boot))
         *(.text .text.*)
+        KEEP(*(.user_images))
     }
     .rodata : ALIGN(16) { *(.rodata .rodata.*) }
     .data : ALIGN(16) { *(.data .data.*) }
@@ -22,4 +23,5 @@ SECTIONS
         *(.note .note.*)
         *(.eh_frame .eh_frame.*)
     }
+    ASSERT(__kernel_end < 0x80000, "kernel image/BSS overlaps the BIOS bootstrap stack")
 }

@@ -35,8 +35,37 @@ if [ "$status" -ne 33 ]; then
   echo "QEMU exited with status $status (expected 33 from kernel debug-exit)" >&2
   exit 1
 fi
-if ! grep -Fq 'NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1' "$SERIAL"; then
-  echo "kernel boot marker missing" >&2
+required_markers='NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1
+NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=2 isolation=per_task_cr3
+NORTHSTAR_CPL3_ENTER task=2 cpl=3
+NORTHSTAR_CPL3_ENTER task=3 cpl=3
+NORTHSTAR_SYSCALL_DENIED actor=2 target=3 reason=permission_denied
+NORTHSTAR_DENIED_RETURN_OK task=2
+NORTHSTAR_USER_PAGE_FAULT task=2 addr=0x0000000040003000
+NORTHSTAR_PRIVATE_PAGE_WRITE_OK owner_task=3
+NORTHSTAR_TASK_EXITED task=3
+NORTHSTAR_TASK_STATES task=2:faulted task=3:exited
+NORTHSTAR_SCHEDULER_EVIDENCE ring3_tasks=2 switches=3 audit_denied=1 audit_yields=2 fault_contained=1
+NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1'
+printf '%s\n' "$required_markers" | while IFS= read -r marker; do
+  if ! grep -Fq "$marker" "$SERIAL"; then
+    echo "required QEMU evidence missing: $marker" >&2
+    exit 1
+  fi
+done
+switch_count=$(grep -Fc 'NORTHSTAR_SCHED_SWITCH ' "$SERIAL" || true)
+if [ "$switch_count" -lt 3 ]; then
+  echo "expected at least three real scheduler switches, observed $switch_count" >&2
   exit 1
 fi
-echo "QEMU boot smoke test passed"
+actual_switches=$(grep -F 'NORTHSTAR_SCHED_SWITCH ' "$SERIAL" | sed 's/\r$//')
+expected_switches=$(printf '%s\n' \
+  'NORTHSTAR_SCHED_SWITCH from=2 to=3' \
+  'NORTHSTAR_SCHED_SWITCH from=3 to=2' \
+  'NORTHSTAR_SCHED_SWITCH from=2 to=3')
+if [ "$actual_switches" != "$expected_switches" ]; then
+  echo "unexpected scheduler switch sequence:" >&2
+  printf '%s\n' "$actual_switches" >&2
+  exit 1
+fi
+echo "QEMU CPL3/trap/scheduler smoke test passed"

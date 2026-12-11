@@ -15,7 +15,9 @@ fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let boot_source = manifest.join("src/boot.S");
+    let user_source = manifest.join("src/user_tasks.S");
     let boot_object = out.join("boot64.o");
+    let user_object = out.join("user_tasks.o");
     let linker_script = manifest.join("linker.ld");
 
     let mut assembler = Command::new("as");
@@ -26,9 +28,19 @@ fn main() {
         .arg(&boot_object);
     run(assembler, "GNU assembler for x86_64 boot entry");
 
+    let mut user_assembler = Command::new("as");
+    user_assembler
+        .arg("--64")
+        .arg(&user_source)
+        .arg("-o")
+        .arg(&user_object);
+    run(user_assembler, "GNU assembler for CPL3 user task images");
+
     println!("cargo:rerun-if-changed={}", boot_source.display());
+    println!("cargo:rerun-if-changed={}", user_source.display());
     println!("cargo:rerun-if-changed={}", linker_script.display());
     println!("cargo:rustc-link-arg={}", boot_object.display());
+    println!("cargo:rustc-link-arg={}", user_object.display());
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());
     println!("cargo:rustc-link-arg=-nostdlib");
     println!("cargo:rustc-link-arg=-static");

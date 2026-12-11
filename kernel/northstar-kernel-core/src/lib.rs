@@ -1,5 +1,5 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Freestanding reference core for Northstar's kernel-owned principal and task
 //! control plane.
@@ -59,6 +59,7 @@ impl Capabilities {
     const TASK_INSPECT_SELF: Self = Self(1 << 4);
     const TASK_EXIT_SELF: Self = Self(1 << 5);
     const TASK_FAULT_SELF: Self = Self(1 << 6);
+    const TASK_YIELD_SELF: Self = Self(1 << 7);
 
     const ROOT: Self = Self(
         Self::TASK_CREATE.0
@@ -67,10 +68,15 @@ impl Capabilities {
             | Self::TASK_TERMINATE_ANY.0
             | Self::TASK_INSPECT_SELF.0
             | Self::TASK_EXIT_SELF.0
-            | Self::TASK_FAULT_SELF.0,
+            | Self::TASK_FAULT_SELF.0
+            | Self::TASK_YIELD_SELF.0,
     );
-    const NON_ROOT: Self =
-        Self(Self::TASK_INSPECT_SELF.0 | Self::TASK_EXIT_SELF.0 | Self::TASK_FAULT_SELF.0);
+    const NON_ROOT: Self = Self(
+        Self::TASK_INSPECT_SELF.0
+            | Self::TASK_EXIT_SELF.0
+            | Self::TASK_FAULT_SELF.0
+            | Self::TASK_YIELD_SELF.0,
+    );
 
     pub const fn bits(self) -> u16 {
         self.0
@@ -162,6 +168,7 @@ pub enum Syscall {
     ExitSelf {
         exit_code: i32,
     },
+    YieldSelf,
     FaultSelf {
         fault_code: i32,
     },
@@ -174,6 +181,7 @@ pub enum KernelReply {
     Task(TaskRecord),
     TaskTerminated(TaskId),
     TaskExited(TaskId),
+    TaskYielded(TaskId),
     TaskFaulted(TaskId),
 }
 
@@ -198,6 +206,7 @@ pub enum Operation {
     InspectTask,
     TerminateTask,
     ExitSelf,
+    YieldSelf,
     FaultSelf,
 }
 
@@ -246,6 +255,20 @@ impl SyscallContext {
     #[allow(dead_code)]
     pub(crate) const fn from_kernel_current_task(caller_task: TaskId) -> Self {
         Self { caller_task }
+    }
+
+    /// Mint a syscall context from the architecture scheduler's current task.
+    ///
+    /// # Safety
+    /// `caller_task_id` must come from trusted kernel scheduler state for the
+    /// task that was interrupted. It must never be copied from user registers
+    /// or another user-controlled request field, or this lets a caller forge
+    /// the kernel's audit identity and authority.
+    #[allow(unsafe_code)]
+    pub unsafe fn from_arch_current_task(caller_task_id: u32) -> Self {
+        Self {
+            caller_task: TaskId(caller_task_id),
+        }
     }
 }
 
@@ -367,6 +390,7 @@ impl Kernel {
             Ok(
                 KernelReply::TaskCreated(task_id)
                 | KernelReply::TaskStarted(task_id)
+                | KernelReply::TaskYielded(task_id)
                 | KernelReply::TaskTerminated(task_id)
                 | KernelReply::TaskExited(task_id)
                 | KernelReply::TaskFaulted(task_id),
@@ -413,6 +437,7 @@ impl Kernel {
             Syscall::InspectTask { task_id } => (Operation::InspectTask, Some(task_id)),
             Syscall::TerminateTask { task_id, .. } => (Operation::TerminateTask, Some(task_id)),
             Syscall::ExitSelf { .. } => (Operation::ExitSelf, None),
+            Syscall::YieldSelf => (Operation::YieldSelf, None),
             Syscall::FaultSelf { .. } => (Operation::FaultSelf, None),
         }
     }
@@ -575,6 +600,27 @@ impl Kernel {
                 self.tasks[target_slot] = Some(target);
                 Ok(KernelReply::TaskExited(caller_task_id))
             }
+            Syscall::YieldSelf => {
+                if !principal
+                    .capabilities
+                    .contains(Capabilities::TASK_YIELD_SELF)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if caller_task_id == ROOT_TASK_ID {
+                    return Err(KernelError::RootProtected);
+                }
+                let target_slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                let mut target = self.tasks[target_slot].ok_or(KernelError::InvalidCaller)?;
+                if target.state != TaskState::Running {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                target.state = TaskState::Ready;
+                self.tasks[target_slot] = Some(target);
+                Ok(KernelReply::TaskYielded(caller_task_id))
+            }
             Syscall::FaultSelf { fault_code } => {
                 if !principal
                     .capabilities
@@ -606,8 +652,33 @@ impl Kernel {
             .position(|record| record.is_some_and(|task| task.id == task_id))
     }
 
-    fn task_record(&self, task_id: TaskId) -> Option<TaskRecord> {
+    pub fn task_record(&self, task_id: TaskId) -> Option<TaskRecord> {
         self.task_slot(task_id).and_then(|index| self.tasks[index])
+    }
+
+    /// Resolve an untrusted numeric task reference to an existing opaque ID.
+    /// The returned identifier grants no capability; dispatch still applies
+    /// the caller's kernel-owned principal policy.
+    pub fn lookup_task_id(&self, raw_id: u32) -> Option<TaskId> {
+        self.tasks
+            .iter()
+            .flatten()
+            .find(|task| task.id.get() == raw_id)
+            .map(|task| task.id)
+    }
+
+    /// Number of append-only audit records retained by this kernel instance.
+    pub const fn audit_count(&self) -> usize {
+        self.audit_count
+    }
+
+    /// Return one immutable kernel audit record by its zero-based sequence slot.
+    pub fn audit_record(&self, index: usize) -> Option<AuditRecord> {
+        if index < self.audit_count {
+            self.audit[index]
+        } else {
+            None
+        }
     }
 
     fn principal_record(&self, principal_id: PrincipalId) -> Option<PrincipalRecord> {
@@ -888,6 +959,35 @@ mod tests {
         let last = kernel.audit_records().last().unwrap();
         assert_eq!(last.actor_principal, Some(skill_principal));
         assert_eq!(last.outcome, Outcome::Success);
+    }
+
+    #[test]
+    fn untrusted_task_can_yield_only_its_own_running_state() {
+        let mut kernel = Kernel::boot();
+        let skill = create_running_skill(&mut kernel);
+        let context = SyscallContext::from_kernel_current_task(skill);
+
+        assert_eq!(
+            kernel.dispatch(context, Syscall::YieldSelf),
+            Ok(KernelReply::TaskYielded(skill))
+        );
+        assert_eq!(kernel.task_record(skill).unwrap().state, TaskState::Ready);
+        let last = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        assert_eq!(last.actor_task, Some(skill));
+        assert_eq!(last.operation, Operation::YieldSelf);
+        assert_eq!(last.outcome, Outcome::Success);
+
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(ROOT_TASK_ID),
+                Syscall::YieldSelf
+            ),
+            Err(KernelError::RootProtected)
+        );
+        assert_eq!(
+            kernel.task_record(ROOT_TASK_ID).unwrap().state,
+            TaskState::Running
+        );
     }
 
     #[test]
