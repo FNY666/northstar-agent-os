@@ -42,10 +42,14 @@ const SYS_REPORT: u64 = 1;
 const SYS_YIELD: u64 = 2;
 const SYS_EXIT: u64 = 3;
 const SYS_TERMINATE: u64 = 4;
+const SYS_IPC_SEND: u64 = 5;
+const SYS_IPC_RECEIVE: u64 = 6;
 const ABI_PERMISSION_DENIED: i64 = -2;
 const ABI_TASK_NOT_FOUND: i64 = -3;
 const ABI_INVALID_STATE: i64 = -4;
 const ABI_AUDIT_FULL: i64 = -5;
+const ABI_IPC_QUEUE_FULL: i64 = -11;
+const ABI_IPC_WOULD_BLOCK: i64 = -12;
 const ABI_UNSUPPORTED: i64 = -38;
 
 #[repr(C, align(4096))]
@@ -161,6 +165,8 @@ static mut OBSERVED_TIMER_A_DONE: bool = false;
 static mut OBSERVED_TIMER_B_DONE: bool = false;
 static mut OBSERVED_FPU_A_OK: bool = false;
 static mut OBSERVED_FPU_B_OK: bool = false;
+static mut OBSERVED_IPC_SEND: bool = false;
+static mut OBSERVED_IPC_RECEIVE: bool = false;
 
 static mut TASK_A_PML4: PageTable = PageTable([0; 512]);
 static mut TASK_A_PDPT: PageTable = PageTable([0; 512]);
@@ -340,6 +346,8 @@ fn syscall_error(error: KernelError) -> i64 {
         KernelError::TaskNotFound | KernelError::InvalidCaller => ABI_TASK_NOT_FOUND,
         KernelError::InvalidTaskState => ABI_INVALID_STATE,
         KernelError::AuditFull => ABI_AUDIT_FULL,
+        KernelError::IpcQueueFull => ABI_IPC_QUEUE_FULL,
+        KernelError::IpcWouldBlock => ABI_IPC_WOULD_BLOCK,
         KernelError::TaskTableFull
         | KernelError::PrincipalTableFull
         | KernelError::IdentifierExhausted => ABI_INVALID_STATE,
@@ -713,6 +721,18 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             serial_write(b"NORTHSTAR_FPU_CONTEXT_FAIL task=3\r\n");
             0
         }
+        (0, 10) if unsafe { addr_of!(OBSERVED_IPC_SEND).read() } => {
+            serial_write(
+                b"NORTHSTAR_IPC_SEND_OK task=2 target=3 sequence=1 payload=0x0123456789abcdef\r\n",
+            );
+            0
+        }
+        (1, 11) if unsafe { addr_of!(OBSERVED_IPC_RECEIVE).read() } => {
+            serial_write(
+                b"NORTHSTAR_IPC_RECEIVE_OK task=3 sender=2 sequence=1 payload=0x0123456789abcdef\r\n",
+            );
+            0
+        }
         _ => {
             serial_write(b"NORTHSTAR_SYSCALL_REJECTED invalid_report\r\n");
             ABI_UNSUPPORTED
@@ -954,6 +974,71 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 }
             }
         }
+        SYS_IPC_SEND => {
+            let target_raw = frame.rdi as u32;
+            let payload = frame.rsi;
+            let result = {
+                let kernel = unsafe { kernel_mut() };
+                task_id_from_raw(kernel, target_raw).map(|target_task| {
+                    dispatch_from_trap(
+                        kernel,
+                        task_id,
+                        Syscall::SendMessage {
+                            target_task,
+                            payload,
+                        },
+                    )
+                })
+            };
+            match result {
+                Some(Ok(KernelReply::MessageSent { sequence, .. })) => {
+                    if index == 0 {
+                        unsafe { addr_of_mut!(OBSERVED_IPC_SEND).write(true) };
+                    }
+                    frame.rax = 0;
+                    frame.rdx = sequence;
+                    frame.rcx = 0;
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                None => {
+                    frame.rax = ABI_TASK_NOT_FOUND as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(_)) => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_IPC_RECEIVE => {
+            let result = {
+                let kernel = unsafe { kernel_mut() };
+                dispatch_from_trap(kernel, task_id, Syscall::ReceiveMessage)
+            };
+            match result {
+                Ok(KernelReply::MessageReceived(message)) => {
+                    if index == 1 {
+                        unsafe { addr_of_mut!(OBSERVED_IPC_RECEIVE).write(true) };
+                    }
+                    frame.rax = message.payload;
+                    frame.rdx = message.sender.get() as u64;
+                    frame.rcx = message.sequence;
+                    frame as *mut TrapFrame
+                }
+                Err(error) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                _ => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
         _ => {
             serial_write(b"NORTHSTAR_SYSCALL_REJECTED unsupported_number\r\n");
             frame.rax = ABI_UNSUPPORTED as u64;
@@ -1090,6 +1175,20 @@ extern "C" fn kernel_schedule_finished() -> ! {
         Some(tasks[1].task_id.get()),
         Outcome::Success,
     );
+    let ipc_sent = audit_contains(
+        kernel,
+        Operation::SendMessage,
+        tasks[0].task_id.get(),
+        Some(tasks[1].task_id.get()),
+        Outcome::Success,
+    );
+    let ipc_received = audit_contains(
+        kernel,
+        Operation::ReceiveMessage,
+        tasks[1].task_id.get(),
+        Some(tasks[0].task_id.get()),
+        Outcome::Success,
+    );
     let ring3_mask = unsafe { addr_of!(OBSERVED_RING3_MASK).read() };
     let switches = unsafe { addr_of!(OBSERVED_SWITCHES).read() };
     let all_observed = task_a.is_some_and(|task| task.state == TaskState::Faulted)
@@ -1099,18 +1198,22 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && exited
         && yielded_a
         && yielded_b
+        && ipc_sent
+        && ipc_received
         && ring3_mask == 3
         && switches >= 3
         && unsafe { addr_of!(OBSERVED_DENIAL).read() }
         && unsafe { addr_of!(OBSERVED_PRIVATE_WRITE).read() }
         && unsafe { addr_of!(OBSERVED_ELF_DATA_WRITE).read() }
-        && unsafe { addr_of!(OBSERVED_USER_FAULT).read() };
+        && unsafe { addr_of!(OBSERVED_USER_FAULT).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_SEND).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_RECEIVE).read() };
     if all_observed {
         serial_write(b"NORTHSTAR_TASK_STATES task=2:faulted task=3:exited\r\n");
         serial_write(b"NORTHSTAR_SCHEDULER_EVIDENCE ring3_tasks=2 switches=");
         serial_write_u32(switches);
-        serial_write(b" audit_denied=1 audit_yields=2 fault_contained=1\r\n");
-        serial_write(b"NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1\r\n");
+        serial_write(b" audit_denied=1 audit_yields=2 audit_ipc=2 fault_contained=1\r\n");
+        serial_write(b"NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");

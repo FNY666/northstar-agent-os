@@ -18,6 +18,7 @@ extern crate std;
 pub const MAX_TASKS: usize = 64;
 pub const MAX_PRINCIPALS: usize = 64;
 pub const MAX_AUDIT_RECORDS: usize = 256;
+pub const MAX_IPC_MESSAGES_PER_TASK: usize = 8;
 
 /// The built-in Northstar OS root principal, created only by [`Kernel::boot`].
 pub const ROOT_PRINCIPAL_ID: PrincipalId = PrincipalId(1);
@@ -60,6 +61,8 @@ impl Capabilities {
     const TASK_EXIT_SELF: Self = Self(1 << 5);
     const TASK_FAULT_SELF: Self = Self(1 << 6);
     const TASK_YIELD_SELF: Self = Self(1 << 7);
+    const IPC_SEND: Self = Self(1 << 8);
+    const IPC_RECEIVE: Self = Self(1 << 9);
 
     const ROOT: Self = Self(
         Self::TASK_CREATE.0
@@ -75,7 +78,9 @@ impl Capabilities {
         Self::TASK_INSPECT_SELF.0
             | Self::TASK_EXIT_SELF.0
             | Self::TASK_FAULT_SELF.0
-            | Self::TASK_YIELD_SELF.0,
+            | Self::TASK_YIELD_SELF.0
+            | Self::IPC_SEND.0
+            | Self::IPC_RECEIVE.0,
     );
 
     pub const fn bits(self) -> u16 {
@@ -147,6 +152,27 @@ pub struct TaskRecord {
     pub exit_code: Option<i32>,
 }
 
+/// A scalar kernel-mediated message; payload pointers are never accepted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IpcMessage {
+    pub sequence: u64,
+    pub sender: TaskId,
+    pub payload: u64,
+}
+
+#[derive(Clone, Copy)]
+struct IpcMailbox {
+    messages: [Option<IpcMessage>; MAX_IPC_MESSAGES_PER_TASK],
+    head: usize,
+    len: usize,
+}
+
+const EMPTY_IPC_MAILBOX: IpcMailbox = IpcMailbox {
+    messages: [None; MAX_IPC_MESSAGES_PER_TASK],
+    head: 0,
+    len: 0,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Syscall {
     CreateTask {
@@ -172,6 +198,11 @@ pub enum Syscall {
     FaultSelf {
         fault_code: i32,
     },
+    SendMessage {
+        target_task: TaskId,
+        payload: u64,
+    },
+    ReceiveMessage,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,6 +214,8 @@ pub enum KernelReply {
     TaskExited(TaskId),
     TaskYielded(TaskId),
     TaskFaulted(TaskId),
+    MessageSent { recipient: TaskId, sequence: u64 },
+    MessageReceived(IpcMessage),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,6 +229,8 @@ pub enum KernelError {
     PrincipalTableFull,
     IdentifierExhausted,
     AuditFull,
+    IpcQueueFull,
+    IpcWouldBlock,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,6 +243,8 @@ pub enum Operation {
     ExitSelf,
     YieldSelf,
     FaultSelf,
+    SendMessage,
+    ReceiveMessage,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,6 +257,8 @@ pub enum Outcome {
     RootProtected,
     CapacityExceeded,
     IdentifierExhausted,
+    QueueFull,
+    WouldBlock,
 }
 
 /// Append-only audit entry for a control-plane operation.
@@ -281,6 +320,7 @@ impl SyscallContext {
 pub struct Kernel {
     principals: [Option<PrincipalRecord>; MAX_PRINCIPALS],
     tasks: [Option<TaskRecord>; MAX_TASKS],
+    mailboxes: [IpcMailbox; MAX_TASKS],
     audit: [Option<AuditRecord>; MAX_AUDIT_RECORDS],
     principal_count: usize,
     task_count: usize,
@@ -288,6 +328,7 @@ pub struct Kernel {
     timer_preemptions: u64,
     next_principal_id: u32,
     next_task_id: u32,
+    next_ipc_sequence: u64,
     next_audit_sequence: u64,
     audit_sealed: bool,
 }
@@ -314,6 +355,7 @@ impl Kernel {
         };
         let mut principals = [None; MAX_PRINCIPALS];
         let mut tasks = [None; MAX_TASKS];
+        let mailboxes = [EMPTY_IPC_MAILBOX; MAX_TASKS];
         let mut audit = [None; MAX_AUDIT_RECORDS];
         principals[0] = Some(root_principal);
         tasks[0] = Some(root_task);
@@ -332,6 +374,7 @@ impl Kernel {
         Self {
             principals,
             tasks,
+            mailboxes,
             audit,
             principal_count: 1,
             task_count: 1,
@@ -339,6 +382,7 @@ impl Kernel {
             timer_preemptions: 0,
             next_principal_id: 2,
             next_task_id: 2,
+            next_ipc_sequence: 1,
             next_audit_sequence: 1,
             audit_sealed: false,
         }
@@ -387,6 +431,8 @@ impl Kernel {
             }
             Err(KernelError::IdentifierExhausted) => Outcome::IdentifierExhausted,
             Err(KernelError::AuditFull) => Outcome::CapacityExceeded,
+            Err(KernelError::IpcQueueFull) => Outcome::QueueFull,
+            Err(KernelError::IpcWouldBlock) => Outcome::WouldBlock,
         };
         let final_target = match result {
             Ok(
@@ -398,6 +444,8 @@ impl Kernel {
                 | KernelReply::TaskFaulted(task_id),
             ) => Some(task_id),
             Ok(KernelReply::Task(task)) => Some(task.id),
+            Ok(KernelReply::MessageSent { recipient, .. }) => Some(recipient),
+            Ok(KernelReply::MessageReceived(message)) => Some(message.sender),
             Err(_) => requested_target,
         };
         let final_target_principal = final_target
@@ -487,6 +535,8 @@ impl Kernel {
             Syscall::ExitSelf { .. } => (Operation::ExitSelf, None),
             Syscall::YieldSelf => (Operation::YieldSelf, None),
             Syscall::FaultSelf { .. } => (Operation::FaultSelf, None),
+            Syscall::SendMessage { target_task, .. } => (Operation::SendMessage, Some(target_task)),
+            Syscall::ReceiveMessage => (Operation::ReceiveMessage, None),
         }
     }
 
@@ -553,6 +603,7 @@ impl Kernel {
                 };
                 self.principals[principal_slot] = Some(child_principal);
                 self.tasks[task_slot] = Some(child_task);
+                self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
                 self.principal_count += 1;
                 self.task_count += 1;
                 self.next_principal_id = following_principal_id;
@@ -620,6 +671,7 @@ impl Kernel {
                 };
                 target.exit_code = Some(exit_code);
                 self.tasks[target_slot] = Some(target);
+                self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 if is_self {
                     Ok(KernelReply::TaskExited(task_id))
                 } else {
@@ -646,6 +698,7 @@ impl Kernel {
                 target.state = TaskState::Exited;
                 target.exit_code = Some(exit_code);
                 self.tasks[target_slot] = Some(target);
+                self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 Ok(KernelReply::TaskExited(caller_task_id))
             }
             Syscall::YieldSelf => {
@@ -689,7 +742,81 @@ impl Kernel {
                 target.state = TaskState::Faulted;
                 target.exit_code = Some(fault_code);
                 self.tasks[target_slot] = Some(target);
+                self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 Ok(KernelReply::TaskFaulted(caller_task_id))
+            }
+            Syscall::SendMessage {
+                target_task,
+                payload,
+            } => {
+                if caller_task_id == ROOT_TASK_ID
+                    || !principal.capabilities.contains(Capabilities::IPC_SEND)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if caller.state != TaskState::Running {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                let target_slot = self
+                    .task_slot(target_task)
+                    .ok_or(KernelError::TaskNotFound)?;
+                let target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
+                if target.id == ROOT_TASK_ID
+                    || target.parent_task != caller.parent_task
+                    || target.run_id != caller.run_id
+                    || target.session_id != caller.session_id
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if !matches!(target.state, TaskState::Ready | TaskState::Running) {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                let mailbox = &mut self.mailboxes[target_slot];
+                if mailbox.len >= MAX_IPC_MESSAGES_PER_TASK {
+                    return Err(KernelError::IpcQueueFull);
+                }
+                let sequence = self.next_ipc_sequence;
+                let following_sequence = sequence
+                    .checked_add(1)
+                    .ok_or(KernelError::IdentifierExhausted)?;
+                let tail = (mailbox.head + mailbox.len) % MAX_IPC_MESSAGES_PER_TASK;
+                if mailbox.messages[tail].is_some() {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                mailbox.messages[tail] = Some(IpcMessage {
+                    sequence,
+                    sender: caller_task_id,
+                    payload,
+                });
+                mailbox.len += 1;
+                self.next_ipc_sequence = following_sequence;
+                Ok(KernelReply::MessageSent {
+                    recipient: target_task,
+                    sequence,
+                })
+            }
+            Syscall::ReceiveMessage => {
+                if caller_task_id == ROOT_TASK_ID
+                    || !principal.capabilities.contains(Capabilities::IPC_RECEIVE)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if caller.state != TaskState::Running {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                let caller_slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                let mailbox = &mut self.mailboxes[caller_slot];
+                if mailbox.len == 0 {
+                    return Err(KernelError::IpcWouldBlock);
+                }
+                let Some(message) = mailbox.messages[mailbox.head].take() else {
+                    return Err(KernelError::InvalidTaskState);
+                };
+                mailbox.head = (mailbox.head + 1) % MAX_IPC_MESSAGES_PER_TASK;
+                mailbox.len -= 1;
+                Ok(KernelReply::MessageReceived(message))
             }
         }
     }
@@ -1183,6 +1310,193 @@ mod tests {
                 }
             ),
             Err(KernelError::AuditFull)
+        );
+    }
+
+    fn create_running_task(
+        kernel: &mut Kernel,
+        class: TaskClass,
+        job_id: u64,
+        run_id: u64,
+        session_id: u64,
+    ) -> TaskId {
+        let task_id = match dispatch_root(
+            kernel,
+            Syscall::CreateTask {
+                class,
+                job_id,
+                run_id,
+                session_id,
+            },
+        )
+        .expect("root can create a task")
+        {
+            KernelReply::TaskCreated(task_id) => task_id,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        dispatch_root(kernel, Syscall::StartTask { task_id }).expect("root can start a task");
+        task_id
+    }
+
+    #[test]
+    fn sibling_tasks_exchange_scalar_messages_with_kernel_sender_provenance() {
+        let mut kernel = Kernel::boot();
+        let sender = create_running_skill(&mut kernel);
+        let recipient = create_running_task(&mut kernel, TaskClass::Agent, 999, 202, 303);
+        let payload = 0xfeed_cafe_d00d_1234;
+
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage {
+                    target_task: recipient,
+                    payload,
+                },
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient,
+                sequence: 1,
+            })
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(recipient),
+                Syscall::ReceiveMessage,
+            ),
+            Ok(KernelReply::MessageReceived(IpcMessage {
+                sequence: 1,
+                sender,
+                payload,
+            }))
+        );
+
+        let sent = kernel.audit_record(kernel.audit_count() - 2).unwrap();
+        assert_eq!(sent.actor_task, Some(sender));
+        assert_eq!(sent.target_task, Some(recipient));
+        assert_eq!(sent.operation, Operation::SendMessage);
+        assert_eq!(sent.outcome, Outcome::Success);
+        assert_eq!((sent.actor_run_id, sent.actor_session_id), (202, 303));
+        let received = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        assert_eq!(received.actor_task, Some(recipient));
+        assert_eq!(received.target_task, Some(sender));
+        assert_eq!(received.operation, Operation::ReceiveMessage);
+        assert_eq!(received.outcome, Outcome::Success);
+    }
+
+    #[test]
+    fn ipc_mailbox_is_fifo_bounded_and_nonblocking_when_empty() {
+        let mut kernel = Kernel::boot();
+        let sender = create_running_skill(&mut kernel);
+        let recipient = create_running_skill(&mut kernel);
+        let sender_context = SyscallContext::from_kernel_current_task(sender);
+        let recipient_context = SyscallContext::from_kernel_current_task(recipient);
+
+        for ordinal in 0..MAX_IPC_MESSAGES_PER_TASK {
+            let payload = 0xcafe_0000 + ordinal as u64;
+            assert_eq!(
+                kernel.dispatch(
+                    sender_context,
+                    Syscall::SendMessage {
+                        target_task: recipient,
+                        payload,
+                    },
+                ),
+                Ok(KernelReply::MessageSent {
+                    recipient,
+                    sequence: ordinal as u64 + 1,
+                })
+            );
+        }
+        assert_eq!(
+            kernel.dispatch(
+                sender_context,
+                Syscall::SendMessage {
+                    target_task: recipient,
+                    payload: 0,
+                },
+            ),
+            Err(KernelError::IpcQueueFull)
+        );
+        let full = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        assert_eq!(full.target_task, Some(recipient));
+        assert_eq!(full.operation, Operation::SendMessage);
+        assert_eq!(full.outcome, Outcome::QueueFull);
+
+        for ordinal in 0..MAX_IPC_MESSAGES_PER_TASK {
+            assert_eq!(
+                kernel.dispatch(recipient_context, Syscall::ReceiveMessage),
+                Ok(KernelReply::MessageReceived(IpcMessage {
+                    sequence: ordinal as u64 + 1,
+                    sender,
+                    payload: 0xcafe_0000 + ordinal as u64,
+                }))
+            );
+        }
+        assert_eq!(
+            kernel.dispatch(recipient_context, Syscall::ReceiveMessage),
+            Err(KernelError::IpcWouldBlock)
+        );
+        let empty = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        assert_eq!(empty.operation, Operation::ReceiveMessage);
+        assert_eq!(empty.outcome, Outcome::WouldBlock);
+
+        assert_eq!(
+            kernel.dispatch(
+                sender_context,
+                Syscall::SendMessage {
+                    target_task: recipient,
+                    payload: 0x55,
+                },
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient,
+                sequence: MAX_IPC_MESSAGES_PER_TASK as u64 + 1,
+            })
+        );
+    }
+
+    #[test]
+    fn ipc_rejects_other_runs_sessions_and_root_with_audited_denials() {
+        let mut kernel = Kernel::boot();
+        let sender = create_running_skill(&mut kernel);
+        let other_session = create_running_task(&mut kernel, TaskClass::Agent, 101, 202, 404);
+        let other_run = create_running_task(&mut kernel, TaskClass::Agent, 101, 999, 303);
+        let sender_context = SyscallContext::from_kernel_current_task(sender);
+
+        for target_task in [other_session, other_run] {
+            assert_eq!(
+                kernel.dispatch(
+                    sender_context,
+                    Syscall::SendMessage {
+                        target_task,
+                        payload: 7,
+                    },
+                ),
+                Err(KernelError::PermissionDenied)
+            );
+            let denied = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+            assert_eq!(denied.actor_task, Some(sender));
+            assert_eq!(denied.target_task, Some(target_task));
+            assert_eq!(denied.operation, Operation::SendMessage);
+            assert_eq!(denied.outcome, Outcome::Denied);
+        }
+        assert_eq!(
+            dispatch_root(
+                &mut kernel,
+                Syscall::SendMessage {
+                    target_task: sender,
+                    payload: 8,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::ReceiveMessage),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            kernel.dispatch(sender_context, Syscall::ReceiveMessage),
+            Err(KernelError::IpcWouldBlock)
         );
     }
 }

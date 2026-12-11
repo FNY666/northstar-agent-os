@@ -9,6 +9,29 @@ user_b_image_start:
     movq $2, %rdi
     int $0x80
 
+.Lreceive_message:
+    /* Receive is nonblocking; yield and retry if task A has not sent yet. */
+    movq $6, %rax
+    int $0x80
+    cmpq $-12, %rax
+    je .Lwait_for_message
+    movabsq $0x0123456789abcdef, %rbx
+    cmpq %rbx, %rax
+    jne user_b_unexpected_return
+    cmpq $2, %rdx
+    jne user_b_unexpected_return
+    cmpq $1, %rcx
+    jne user_b_unexpected_return
+    movq $1, %rax
+    movq $11, %rdi
+    int $0x80
+
+    jmp .Lmessage_received
+.Lwait_for_message:
+    movq $2, %rax
+    int $0x80
+    jmp .Lreceive_message
+.Lmessage_received:
     movq $2, %rax
     int $0x80
 

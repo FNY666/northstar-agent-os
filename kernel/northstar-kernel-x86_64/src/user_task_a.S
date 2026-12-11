@@ -15,6 +15,19 @@ user_entry:
     movq $5, %rdi
     int $0x80
 
+    /* Send a scalar IPC message to sibling task 3; sequence is kernel-owned. */
+    movq $5, %rax
+    movq $3, %rdi
+    movabsq $0x0123456789abcdef, %rsi
+    int $0x80
+    cmpq $0, %rax
+    jne user_a_unexpected_return
+    cmpq $1, %rdx
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $10, %rdi
+    int $0x80
+
     /* Ask to terminate task B. The kernel policy core must deny the request. */
     movq $4, %rax
     movq $3, %rdi
