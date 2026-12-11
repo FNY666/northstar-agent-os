@@ -168,9 +168,10 @@ __pd:
     .skip 4096
 
 /*
- * Common trap frame layout, from low to high addresses:
+ * Common CPL3 trap frame layout, from low to high addresses:
  * r15..rax, vector, error, RIP, CS, RFLAGS, user RSP, user SS.
- * Every hardware exception vector has a dedicated error-code normalizer.
+ * #UD (6) pushes a synthetic zero error slot; #GP (13) and #PF (14) retain
+ * their CPU-pushed error codes. The ISR_NOERR/ISR_ERR stubs normalize both.
  */
 .section .rodata,"a",@progbits
 .align 4

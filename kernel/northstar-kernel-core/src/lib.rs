@@ -1305,6 +1305,62 @@ mod tests {
     }
 
     #[test]
+    fn root_reaps_faulted_task_after_fault_clears_its_mailbox() {
+        let mut kernel = Kernel::boot();
+        let skill = create_running_skill(&mut kernel);
+        let skill_principal = kernel.task_record(skill).unwrap().principal_id;
+        let skill_context = SyscallContext::from_kernel_current_task(skill);
+        let root_before = kernel.task_record(ROOT_TASK_ID).unwrap();
+
+        assert_eq!(
+            kernel.dispatch(
+                skill_context,
+                Syscall::SendMessage {
+                    target_task: skill,
+                    payload: 0xfeed_face,
+                },
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient: skill,
+                sequence: 1,
+            })
+        );
+        assert_eq!(kernel.pending_message_count(skill), Some(1));
+        assert_eq!(
+            kernel.dispatch(
+                skill_context,
+                Syscall::FaultSelf {
+                    fault_code: 0x0e0004
+                }
+            ),
+            Ok(KernelReply::TaskFaulted(skill))
+        );
+        assert_eq!(kernel.task_record(skill).unwrap().state, TaskState::Faulted);
+        assert_eq!(kernel.task_record(skill).unwrap().exit_code, Some(0x0e0004));
+        assert_eq!(kernel.pending_message_count(skill), Some(0));
+        assert!(
+            kernel.mailboxes[kernel.task_slot(skill).unwrap()]
+                .messages
+                .iter()
+                .all(Option::is_none)
+        );
+
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: skill }),
+            Ok(KernelReply::TaskReaped(skill))
+        );
+        assert_eq!(kernel.task_record(skill), None);
+        assert_eq!(kernel.principal_record(skill_principal), None);
+        assert_eq!(kernel.pending_message_count(skill), None);
+        assert_eq!(kernel.task_record(ROOT_TASK_ID), Some(root_before));
+        let reaped = kernel.audit_records().last().unwrap();
+        assert_eq!(reaped.actor_task, Some(ROOT_TASK_ID));
+        assert_eq!(reaped.target_task, Some(skill));
+        assert_eq!(reaped.operation, Operation::ReapTask);
+        assert_eq!(reaped.outcome, Outcome::Success);
+    }
+
+    #[test]
     fn untrusted_task_can_yield_only_its_own_running_state() {
         let mut kernel = Kernel::boot();
         let skill = create_running_skill(&mut kernel);

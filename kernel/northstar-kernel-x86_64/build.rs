@@ -18,10 +18,19 @@ fn main() {
     let idle_test = env::var("NORTHSTAR_IDLE_TASK_TEST").ok().as_deref() == Some("1");
     let process_lifecycle_test =
         env::var("NORTHSTAR_PROCESS_LIFECYCLE_TEST").ok().as_deref() == Some("1");
-    if [timer_test, idle_test, process_lifecycle_test]
-        .into_iter()
-        .filter(|enabled| *enabled)
-        .count()
+    let user_fault_test = env::var("NORTHSTAR_USER_FAULT_TEST").ok().as_deref() == Some("1");
+    let kernel_exception_test =
+        env::var("NORTHSTAR_KERNEL_EXCEPTION_TEST").ok().as_deref() == Some("1");
+    if [
+        timer_test,
+        idle_test,
+        process_lifecycle_test,
+        user_fault_test,
+        kernel_exception_test,
+    ]
+    .into_iter()
+    .filter(|enabled| *enabled)
+    .count()
         > 1
     {
         panic!("kernel runtime test builds are mutually exclusive");
@@ -29,12 +38,18 @@ fn main() {
     let boot_source = manifest.join("src/boot.S");
     let user_source = manifest.join(if process_lifecycle_test {
         "src/user_tasks_process.S"
+    } else if user_fault_test {
+        "src/user_tasks_fault.S"
     } else if timer_test {
         "src/user_tasks_timer.S"
     } else {
         "src/user_tasks.S"
     });
-    let child_source = manifest.join("src/user_task_process_child.S");
+    let child_source = manifest.join(if user_fault_test {
+        "src/user_task_fault_child.S"
+    } else {
+        "src/user_task_process_child.S"
+    });
     let boot_object = out.join("boot64.o");
     let user_object = out.join("user_tasks.o");
     let child_object = out.join("user_process_child.o");
@@ -89,9 +104,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_TIMER_PREEMPTION_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_IDLE_TASK_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_PROCESS_LIFECYCLE_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_USER_FAULT_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_EXCEPTION_TEST");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_process_lifecycle_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_user_fault_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_kernel_exception_test)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
     }
@@ -100,6 +119,12 @@ fn main() {
     }
     if process_lifecycle_test {
         println!("cargo:rustc-cfg=northstar_process_lifecycle_test");
+    }
+    if user_fault_test {
+        println!("cargo:rustc-cfg=northstar_user_fault_test");
+    }
+    if kernel_exception_test {
+        println!("cargo:rustc-cfg=northstar_kernel_exception_test");
     }
     println!(
         "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",

@@ -14,6 +14,9 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-timer-preemption-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-idle-task-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-process-lifecycle-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-trap-frame-tests.sh
+./kernel/northstar-kernel-x86_64/tests/run-user-fault-isolation-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-kernel-exception-qemu.sh
 ```
 
 `build.sh` 会单独汇编并链接 `src/user_task_a.S`，把生成的 ELF64 `ET_EXEC` 作为独立文件按扇区边界追加到 BIOS floppy 镜像，而不是嵌入内核 ELF。也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换默认程序；自定义镜像仍由内核 loader 检查。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
@@ -24,19 +27,23 @@ rustup target add x86_64-unknown-none
 
 `tests/run-process-lifecycle-qemu.sh` 由 OS root 在内核启动流程中创建一个不可信 CPL3 child。child ELF 在构建时生成并作为内核预载模块嵌入，再经同一 ELF64 loader 校验；这不是从文件系统读取的运行时动态加载。child 获得独立 CR3、用户栈、内核栈、私有页和单调递增的 task ID；QEMU 验证它实际运行于 CPL3、用户态创建 `SystemService` 被拒、退出时 mailbox 清空。root 在切出 child 后清除页表映射和资源，再 reap 并复用唯一 child slot，随后启动 replacement 并再次验证退出/回收。此测试构建有 3 个 runtime user slots：两个既有回归任务和一个可复用 child slot；不是通用多进程或文件系统执行环境。
 
+`tests/run-user-fault-isolation-qemu.sh` 通过 BIOS floppy 冷启动，让独立 CPL3 child 4 执行真实 `ud2`（#UD），child 5 读未映射用户页触发 #PF，child 6 对 present 的 DPL0 IDT gate 执行 `int $0x81` 触发 #GP。两名健康 CPL3 sibling 在每次 fault 前后继续运行；内核按真实 vector、硬件 error code 和 #PF 的 CR2 记录 fault，将当前 task 标记为 `Faulted` 并立即切出，再由 root 在后续调度点清空 mailbox、清除页表/栈资源、reap task 并复用 child slot。测试先给 child 4 留下待处理 IPC 消息，再验证 fault 时邮箱清空。`run-kernel-exception-qemu.sh` 另在 CPL0 执行 `ud2`，要求内核记录 vector 6 后 fail-closed 停止，不走用户 task containment。`run-trap-frame-tests.sh` 与 kernel-core host tests 覆盖归一化 error slot 和 faulted task 清理/reap。
+
 ## 硬件加载与隔离路径
 
 - BIOS boot sector 从软盘 sector 2 起将连续 kernel+ELF payload 读到物理 `0x10000` 起始区，并通过 32 位物理地址及 ELF 精确字节数传递 handoff。这个独立区避免大于 54 个扇区的 payload 覆盖 `0x7C00` boot sector；总 payload 上限 120 扇区（结束于 `0x1F000`）。进入保护模式后，汇编先把 ELF 搬到物理地址 `0x80000`，再清理内核 BSS；kernel 当前链接在 `0x10000`，自身 BSS/静态页帧必须低于 `0x80000`。保护模式与长模式入口栈顶均设为 `0xA0000` 并向低地址增长。ELF staging 绝对上限 61,440 字节（结束于 `0x8F000`），与栈顶之间至少留 68 KiB；此固定布局没有 guard page。
 - `src/elf_loader.rs` 以固定容量、无动态分配的方式解析真实 ELF64 header 和 program headers，校验 little-endian、x86_64、`ET_EXEC`、文件/地址边界、加法溢出、对齐、入口及段页权限。它复制每个 `PT_LOAD` 的文件字节，清零 `p_memsz - p_filesz` 的 BSS 区，并返回逐页虚拟地址和权限。当前最多 4 个非重叠 `PT_LOAD`、16 个 4 KiB 页；加载窗口是 `0x40000000` 起的 2 MiB 用户页表范围，顶部两页留给栈和任务 B 私有页。
 - 普通 smoke 中，task A 运行由独立源文件生成、从 floppy 载入的 ELF，包含只读可执行 text 和独立可写 data 两个 PT_LOAD；task B 使用内核内置的小型回归镜像。进程生命周期测试再为 root 创建的 child 用现有 loader 验证预载 ELF 模块。每个运行中的用户任务分别有 PML4/PDPT/PD/PT、ring0 栈和 CR3；共享内核 identity map 的叶项保持 supervisor-only，用户映射只在自己的页表中可见。
 - ELF `PT_LOAD` 必须有 `PF_R`；`PF_W | PF_X`、未知权限位和未知非空 program header 一律拒绝。文本页按只读/可执行映射，写页按可写映射；若 CPU 支持 NX，非执行页被标为不可执行。用户 ELF 段不能覆盖固定栈或私有页。用户页不会获得 supervisor 权限。
-- 内核以 `iretq` 进入 CPL3。用户通过 DPL3 `int 0x80` 门调用限量 ABI：受限报告、协作 `YieldSelf`、定时 `SleepSelf`、`ExitSelf`、由内核策略核心裁决的 `TerminateTask`，以及 IPC send/receive。调用身份来自内核调度器状态而不是用户寄存器。页故障仅隔离当前任务；root task 保持内核级管理者身份，并核对策略审计与结束状态。
+- 内核以 `iretq` 进入 CPL3。用户通过 DPL3 `int 0x80` 门调用限量 ABI：受限报告、协作 `YieldSelf`、定时 `SleepSelf`、`ExitSelf`、由内核策略核心裁决的 `TerminateTask`，以及 IPC send/receive。调用身份来自内核调度器状态而不是用户寄存器。IDT 对 #UD（vector 6，无 CPU error code）、#GP（13）和 #PF（14）使用对应的归一化入口；只有确认来源为 CPL3 且 CS/SS selector 正确，才将这三个向量隔离为当前 task 的 `Faulted` 状态。内核记录 vector/error code 与 #PF 的 CR2，清空该 task 的 IPC mailbox，再切换到健康用户 task 或 idle；root 随后清除 child 地址空间/栈并 reap。相同异常若来自 CPL0，或向量/上下文格式不支持，则 fail-closed 停止内核，不将它误记为用户 task fault。
 - IPC 使用 syscall 5 发送（`rdi=目标 task ID`、`rsi=64-bit scalar payload`；成功时 `rax=0`、`rdx=内核消息序号`），syscall 6 接收（成功时 `rax=payload`、`rdx=内核记录的 sender task ID`、`rcx=sequence`）。每个 task 独立固定容量队列最多 8 条，FIFO；空队列会将调用者标为 Blocked 并切出，不向用户态返回，直到合法发送入队并将其唤醒为 Ready；恢复后 syscall 返回 `-12`，用户程序应立即重试以取走消息。队列满返回 `-11`，发送失败不会唤醒收件人。只有非 root 同 parent、同 run ID、同 session ID 的活动/就绪/阻塞任务可互通；job ID 不单独授权或拒绝 IPC。队列记录的发送者来自 trap 当前 task，而非用户 payload；payload 是标量，不接受或解引用用户指针。task 退出、终止或故障时其接收队列会清空；root 仍可终止阻塞任务。阻塞及每次发送/接收和被拒绝的尝试均写入有界 syscall audit。
 - timer-preemption 构建把 PIT 设为 100 Hz，PIC remap 后只开放 IRQ0；普通 IPC smoke 则屏蔽 IRQ0，确保接收者先阻塞。vector 32 的硬件中断帧由 IDT stub 保存；CPL3 IRQ0 可调用 core `timer_preempt`，切换保存帧、TSS `RSP0` 和 CR3，再由 `iretq` 恢复另一用户任务。若没有 Ready 任务但仍有 Blocked 用户任务，内核改切到专用 idle 栈执行 `sti; hlt`；idle 中的 IRQ0 推进 core deadline，只将到期 sleeper 置为 Ready，再从 idle IRQ 直接选择其已保存的 CPL3 trap frame。IPC-blocked 任务不会被定时器错误唤醒，仍须由授权消息唤醒。每个用户任务有独立、16 字节对齐的 512-byte `FXSAVE64` 区；idle IRQ 使用独立 FPU 保存区，避免覆盖阻塞用户帧的 x87/SSE/MXCSR 状态。独立 timer-preemption 计数器不占用有限容量 syscall audit；QEMU 已验证硬件 tick、idle 唤醒、用户帧恢复与既有的双向抢占/FPU 保留。
 
+异常处理只把 #UD、#GP、#PF 纳入用户任务 containment；其他 CPL3 异常目前报告为 unsupported 后 fail-closed，尚无逐任务恢复策略。内核态异常（包括当前未专门恢复的 double fault、NMI、machine check、保护错误和其他同步异常）均停止内核；本测试验证的是同步 #UD 的 CPL0 路径。此范围不替代异常栈、IST/双重故障恢复、SMP 或生产级 panic/recovery 设计。
+
 ## 加载器当前边界
 
-这是有边界的静态启动介质加载器，不是完整文件系统或通用动态进程执行环境。只接受 64 位 little-endian x86_64 `ET_EXEC`，最多 4 个不共享页的 `PT_LOAD`，总计不超过 16 页；BIOS 启动 payload（内核与 ELF 合计）最多 120 个扇区。`ET_DYN`/PIE、动态链接、解释器、重定位、共享页段合并、未知 program header/权限位、运行时块设备读取和文件系统均未实现。ELF 载入只做格式与边界/权限校验，不验证签名或启动介质真实性。若 CPU 不支持 NX，loader 仍拒绝 W+X 段并保持代码页只读，但硬件无法禁止数据/栈页执行。页帧和地址空间容量固定；进程生命周期验收场景只有两个基础 runtime user slots 和一个由 OS root 管理、退出后清理并复用的 child slot，不是可并发扩展的通用进程表。IPC 当前只支持同一 parent/run/session 的 64-bit 消息队列（每 task 8 条）、一个阻塞接收者在入队成功后被唤醒，没有共享内存、端点名称、跨 session 通信或权限委托。所有任务阻塞时现在会进入内核 idle loop，不再走 final-invariant failure-exit；此里程碑只实现 PIT tick deadline 睡眠与 IRQ0 驱动唤醒，不是通用等待队列，IPC-blocked 任务仍等待授权消息。定时器调度只支持单核双用户任务和 idle 中的 IRQ0；其他 CPL0 trap 仍致命停止，SMP、AVX/AVX-512/更高 xstate 保存未实现。用户态上下文仅保存 legacy x87/SSE 区（MXCSR 与 XMM0–15），`CR4.OSXSAVE` 未启用；IRQ0 以外的 PIC IRQ 保持屏蔽，也没有通用用户进程管理。
+这是有边界的静态启动介质加载器，不是完整文件系统或通用动态进程执行环境。只接受 64 位 little-endian x86_64 `ET_EXEC`，最多 4 个不共享页的 `PT_LOAD`，总计不超过 16 页；BIOS 启动 payload（内核与 ELF 合计）最多 120 个扇区。`ET_DYN`/PIE、动态链接、解释器、重定位、共享页段合并、未知 program header/权限位、运行时块设备读取和文件系统均未实现。ELF 载入只做格式与边界/权限校验，不验证签名或启动介质真实性。若 CPU 不支持 NX，loader 仍拒绝 W+X 段并保持代码页只读，但硬件无法禁止数据/栈页执行。页帧和地址空间容量固定；进程生命周期验收场景只有两个基础 runtime user slots 和一个由 OS root 管理、退出后清理并复用的 child slot，不是可并发扩展的通用进程表。IPC 当前只支持同一 parent/run/session 的 64-bit 消息队列（每 task 8 条）、一个阻塞接收者在入队成功后被唤醒，没有共享内存、端点名称、跨 session 通信或权限委托。所有任务阻塞时现在会进入内核 idle loop，不再走 final-invariant failure-exit；此里程碑只实现 PIT tick deadline 睡眠与 IRQ0 驱动唤醒，不是通用等待队列，IPC-blocked 任务仍等待授权消息。定时器调度只支持单核双用户任务和 idle 中的 IRQ0；AVX/AVX-512/更高 xstate 保存未实现。用户态上下文仅保存 legacy x87/SSE 区（MXCSR 与 XMM0–15），`CR4.OSXSAVE` 未启用；IRQ0 以外的 PIC IRQ 保持屏蔽，也没有通用用户进程管理。
 因此，本版本可实测从 BIOS floppy 载入独立构建的 ELF64、校验 `PT_LOAD` 并以用户权限执行；它不等于通用 Unix ELF ABI、生产级 OS 或经全面审计的恶意代码沙箱。
 
 ## 相关实现
@@ -47,6 +54,7 @@ rustup target add x86_64-unknown-none
 - `src/user_task_a.S` / `user_elf.ld`：单独构建的用户程序和最小静态 ELF 链接布局。
 - `src/user_task_a_idle.S`：idle 测试专用定时睡眠任务；`tests/run-idle-task-qemu.sh`：全部用户任务阻塞、进入 CPL0 idle、PIT 唤醒和 CPL3 恢复的 BIOS/QEMU 验收。
 - `src/user_task_a_process.S` / `src/user_task_process_child.S`：进程生命周期测试的基础任务与预载 child ELF；`tests/run-process-lifecycle-qemu.sh`：root 创建、CPL3 执行、拒绝提权、退出清理、延迟回收和 child slot 复用的 BIOS/QEMU 验收。
+- `src/user_task_a_fault.S` / `src/user_tasks_fault.S` / `src/user_task_fault_child.S`：fault containment 测试的两个健康 sibling 与三种异常 child；`src/trap_frame.rs` 和 `tests/run-trap-frame-tests.sh`：归一化 trap-frame ABI/错误码 host tests；fault 与 CPL0 负测由 `tests/run-user-fault-isolation-qemu.sh`、`tests/run-kernel-exception-qemu.sh` 验收。
 - `src/user_tasks.S`：task B 的内置回归镜像。
 - `src/main.rs`：启动介质映射、页表权限映射、受限 syscall、异常隔离、调度与串口断言。
 - `build.sh` / `run-qemu.sh`：软盘镜像构建及正向 QEMU 验收；`tests/run-elf-rejection-qemu.sh`：负向拒绝验证。
