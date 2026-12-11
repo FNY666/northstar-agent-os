@@ -1807,11 +1807,13 @@ suite was run **in the clone**:
 | `5718ef72` | okay, complete history | matches | 479 tests, **4 failures** ← Window 1's new guard + the report's total not yet updated |
 | `cfff720c` (final) | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
 
-**The final delivery was verified twice, from two independent clones.**
-One clone of the bundle at `cfff720c` gave **485 passed, 6257
-subtests** (581.80 s); the bundle regenerated at this window's own tip
-(`7f3e4b65`) and cloned again gave **485 passed, 6257 subtests**
-(774.97 s).  The clone's tree was compared byte-for-byte against the
+**The final delivery was verified three times, from three independent
+clones.**  One clone of the bundle at `cfff720c` gave **485 passed,
+6257 subtests** (581.80 s); the bundle regenerated at this window's own
+tip (`7f3e4b65`) and cloned again gave **485 passed, 6257 subtests**
+(774.97 s); and the bundle regenerated at the tip after that
+(`02db9c79`) and cloned a third time gave **485 passed, 6257 subtests**
+(416.82 s).  The clone's tree was compared byte-for-byte against the
 pinned worktree — **no differences** apart from build artifacts
 (`build/`, `*.egg-info`) and generated `__pycache__` / `.pytest_cache` —
 and `git rev-list --objects --all | grep '\.bundle$' | wc -l` = **0**:
