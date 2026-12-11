@@ -1933,6 +1933,38 @@ sorted `FAILED` lines):
 | `5718ef72` | **3 failed** |
 | `cfff720c` (final tip) | **7 failed** — 3 of them the same three, 4 of them a load race |
 
+**A confound in the base's own numbers, found while re-measuring.**
+Window 1 landed `f0e4c69b` during this pass, naming it: the base's
+27-name list was recorded on a host **without** the `regex` package, so
+three of those names failed there for a missing dependency rather than
+for anything in the base's code.  That is checkable, and it checks out:
+
+```
+$ ls -ld --time-style=+%m-%d_%H:%M ~/.local/lib/python3.14/site-packages/regex
+drwxr-xr-x 3 muse-newapi muse-newapi 4096 12-11_16:08 regex
+$ ls -l --time-style=+%m-%d_%H:%M b173-tmp/p55base-runtime.log
+-rw-rw-r-- 1 muse-newapi muse-newapi 112764 12-11_10:47 p55base-runtime.log
+```
+
+The package landed at **16:08**; the base run was at **10:47**.  And
+the three base failures say so themselves:
+
+```
+E  tool_input_schema.ToolInputSchemaError: pattern validation requires the regex extra
+```
+
+**With `regex` installed, those three pass on the base too:**
+
+```
+$ python3 -m pytest tests/test_tool_input_schema.py -q -k "draft_2020_local_refs_and_regex_are_supported or pattern_properties_validate_matched_keys or regex_timeout_cannot_be_treated"
+3 passed, 22 deselected in 4.27s
+```
+
+So the base's *code* was never what was broken there; its host was.
+**This window's own §14.5 comparison carries the same confound**, and it
+is corrected by re-measuring the base and the tip **together, under the
+same host state** — see §14.5.2.
+
 `comm` on the `5718ef72` set against the base set: **24 base failures
 fixed, 0 new.**  The three that remain are the three `r8`
 commit-attribution tests, which read `~/b173-*.files` manifests whose
