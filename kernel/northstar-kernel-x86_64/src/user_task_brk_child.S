@@ -1,0 +1,61 @@
+.section .text.entry,"ax",@progbits
+.global user_entry
+.type user_entry,@function
+user_entry:
+    /* Child task starts with its own empty break, despite sharing the VA. */
+    movq $9, %rax
+    xorq %rdi, %rdi
+    int $0x80
+    movabsq $0x401ee000, %rbx
+    cmpq %rbx, %rax
+    jne brk_child_fail
+
+    movq $9, %rax
+    movabsq $0x401ef020, %rdi
+    int $0x80
+    movabsq $0x401ef020, %rbx
+    cmpq %rbx, %rax
+    jne brk_child_fail
+
+    movabsq $0x401ee000, %r12
+    movq (%r12), %rax
+    testq %rax, %rax
+    jne brk_child_fail
+    movabsq $0x401ef000, %r13
+    movq (%r13), %rax
+    testq %rax, %rax
+    jne brk_child_fail
+
+    movabsq $0xa1a2a3a4a5a6a7a8, %rax
+    movq %rax, 4092(%r12)
+    cmpq %rax, 4092(%r12)
+    jne brk_child_fail
+
+    movq $1, %rax
+    movq $41, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne brk_child_fail
+
+    movq $3, %rax
+    xorq %rdi, %rdi
+    int $0x80
+1:
+    jmp 1b
+
+brk_child_fail:
+    movq $1, %rax
+    movq $42, %rdi
+    int $0x80
+    movq $3, %rax
+    movq $99, %rdi
+    int $0x80
+2:
+    jmp 2b
+.size user_entry, .-user_entry
+
+.section .data,"aw",@progbits
+.align 8
+.global brk_child_data_sentinel
+brk_child_data_sentinel:
+    .quad 0

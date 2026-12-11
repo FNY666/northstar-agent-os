@@ -341,7 +341,8 @@ impl FrameAllocator {
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
         northstar_frame_allocator_test,
-        northstar_demand_paging_test
+        northstar_demand_paging_test,
+        northstar_brk_test
     ))]
     pub fn is_managed_address(&self, physical_address: u64) -> bool {
         Self::frame_index(physical_address)
@@ -379,6 +380,25 @@ impl FrameAllocator {
         }
         self.set_free(frame, true);
         self.free_count += 1;
+        Ok(())
+    }
+
+    /// Release a bounded set of frames atomically with respect to validation.
+    /// No bitmap or count changes unless every frame is managed, allocated,
+    /// in range, and unique.
+    pub fn release_batch(&mut self, frames: &[usize]) -> Result<(), FreeError> {
+        for (position, &frame) in frames.iter().enumerate() {
+            if frame >= FRAME_COUNT || !self.is_managed(frame) {
+                return Err(FreeError::OutOfRange);
+            }
+            if self.is_free(frame) || frames[..position].contains(&frame) {
+                return Err(FreeError::AlreadyFree);
+            }
+        }
+        for &frame in frames {
+            self.set_free(frame, true);
+        }
+        self.free_count += frames.len();
         Ok(())
     }
 

@@ -88,6 +88,33 @@ fn out_of_range_and_duplicate_release_are_rejected_without_count_corruption() {
 }
 
 #[test]
+fn batch_release_validates_every_frame_before_mutating_allocator_state() {
+    let mut allocator = FrameAllocator::with_limit(4).unwrap();
+    let a = allocator.allocate().unwrap();
+    let b = allocator.allocate().unwrap();
+    let c = allocator.allocate().unwrap();
+    assert_eq!(allocator.free_count(), 1);
+
+    assert_eq!(
+        allocator.release_batch(&[a, 3]),
+        Err(FreeError::AlreadyFree)
+    );
+    assert_eq!(allocator.free_count(), 1);
+    assert_eq!(allocator.allocate(), Some(3));
+    assert_eq!(allocator.free_count(), 0);
+    assert_eq!(
+        allocator.release_batch(&[b, b]),
+        Err(FreeError::AlreadyFree)
+    );
+    assert_eq!(allocator.free_count(), 0);
+
+    allocator.release_batch(&[a, b, c]).unwrap();
+    assert_eq!(allocator.free_count(), 3);
+    assert_eq!(allocator.allocate(), Some(a));
+    assert_eq!(allocator.free_count(), 2);
+}
+
+#[test]
 fn allocator_limits_are_checked() {
     assert_eq!(
         FrameAllocator::with_limit(0).err(),

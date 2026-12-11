@@ -28,6 +28,7 @@ use elf_loader::{
 };
 mod demand_page;
 use demand_page::{candidate_page, MAX_DEMAND_PAGES};
+mod brk;
 
 const PAGE_SIZE: usize = ELF_PAGE_SIZE;
 const USER_BASE: u64 = 0x4000_0000;
@@ -68,6 +69,7 @@ const SYS_IPC_SEND: u64 = 5;
 const SYS_IPC_RECEIVE: u64 = 6;
 const SYS_SLEEP: u64 = 7;
 const SYS_CREATE: u64 = 8;
+const SYS_BRK: u64 = 9;
 const ABI_PERMISSION_DENIED: i64 = -2;
 const ABI_TASK_NOT_FOUND: i64 = -3;
 const ABI_INVALID_STATE: i64 = -4;
@@ -128,6 +130,8 @@ const EMPTY_OWNED_FRAMES: OwnedFrames = OwnedFrames {
 struct RuntimeTask {
     task_id: TaskId,
     cr3: u64,
+    heap_break: u64,
+    heap_frames: [u64; MAX_DEMAND_PAGES],
     kernel_stack_top: u64,
     user_entry: u64,
     saved_frame: *mut TrapFrame,
@@ -137,7 +141,8 @@ struct RuntimeTask {
     #[cfg(any(
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
-        northstar_demand_paging_test
+        northstar_demand_paging_test,
+        northstar_brk_test
     ))]
     free_count_before_allocation: usize,
 }
@@ -153,6 +158,8 @@ struct UserFaultRecord {
 const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     task_id: ROOT_TASK_ID,
     cr3: 0,
+    heap_break: USER_HEAP_START,
+    heap_frames: [0; MAX_DEMAND_PAGES],
     kernel_stack_top: 0,
     user_entry: 0,
     saved_frame: core::ptr::null_mut(),
@@ -162,7 +169,8 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     #[cfg(any(
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
-        northstar_demand_paging_test
+        northstar_demand_paging_test,
+        northstar_brk_test
     ))]
     free_count_before_allocation: 0,
 };
@@ -209,12 +217,16 @@ static mut OBSERVED_IDLE_ALL_USER_BLOCKED: bool = false;
 static mut OBSERVED_IDLE_TICK: bool = false;
 static mut OBSERVED_IDLE_WAKE: bool = false;
 static mut OBSERVED_IDLE_USER_RESUMED: bool = false;
-#[cfg(northstar_demand_paging_test)]
+#[cfg(any(northstar_demand_paging_test, northstar_brk_test))]
 static mut OBSERVED_DEMAND_PAGE_COUNTS: [u8; MAX_RUNTIME_TASKS] = [0; MAX_RUNTIME_TASKS];
 #[cfg(northstar_demand_paging_test)]
 static mut OBSERVED_DEMAND_USER_CHECK_A: bool = false;
 #[cfg(northstar_demand_paging_test)]
 static mut OBSERVED_DEMAND_CHILD_CHECK: bool = false;
+#[cfg(northstar_brk_test)]
+static mut OBSERVED_BRK_TASK_A_CHECK: bool = false;
+#[cfg(northstar_brk_test)]
+static mut OBSERVED_BRK_CHILD_CHECK: bool = false;
 #[cfg(northstar_process_lifecycle_test)]
 static mut OBSERVED_CHILD_EXECUTIONS: u32 = 0;
 #[cfg(northstar_process_lifecycle_test)]
@@ -245,7 +257,8 @@ static mut IDLE_FPU_STATE: FpuState = FpuState([0; 512]);
     northstar_process_lifecycle_test,
     northstar_user_fault_test,
     northstar_frame_allocator_test,
-    northstar_demand_paging_test
+    northstar_demand_paging_test,
+    northstar_brk_test
 ))]
 static PROCESS_CHILD_ELF: &[u8] = include_bytes!(env!("NORTHSTAR_PROCESS_CHILD_ELF"));
 
@@ -532,12 +545,19 @@ unsafe fn map_user_page(
     true
 }
 
-fn resolve_demand_zero_page(runtime: &mut RuntimeTask, fault_address: u64, error_code: u64) -> bool {
+fn resolve_demand_zero_page(
+    runtime: &mut RuntimeTask,
+    fault_address: u64,
+    error_code: u64,
+) -> bool {
+    if runtime.heap_break < USER_HEAP_START || runtime.heap_break > USER_HEAP_END {
+        return false;
+    }
     let Some(page_address) = candidate_page(
         fault_address,
         error_code,
         USER_HEAP_START,
-        USER_HEAP_END,
+        runtime.heap_break,
     ) else {
         return false;
     };
@@ -552,16 +572,13 @@ fn resolve_demand_zero_page(runtime: &mut RuntimeTask, fault_address: u64, error
     if index >= 512 {
         return false;
     }
+    let heap_slot = ((page_address - USER_HEAP_START) / PAGE_SIZE as u64) as usize;
+    if heap_slot >= MAX_DEMAND_PAGES || runtime.heap_frames[heap_slot] != 0 {
+        return false;
+    }
     let page_table = table_frame as *mut u64;
     let old_entry = unsafe { page_table.add(index).read() };
     if old_entry != 0 {
-        return false;
-    }
-    let heap_first_index = ((USER_HEAP_START - USER_BASE) / PAGE_SIZE as u64) as usize;
-    let mapped_pages = (0..MAX_DEMAND_PAGES)
-        .filter(|offset| unsafe { page_table.add(heap_first_index + offset).read() & 1 != 0 })
-        .count();
-    if mapped_pages >= MAX_DEMAND_PAGES {
         return false;
     }
     let Some(physical_address) = allocate_owned_frame(&mut runtime.owned_frames) else {
@@ -575,7 +592,8 @@ fn resolve_demand_zero_page(runtime: &mut RuntimeTask, fault_address: u64, error
         page_table.add(index).write(entry);
         asm!("invlpg [{}]", in(reg) page_address, options(nostack, preserves_flags));
     }
-    #[cfg(northstar_demand_paging_test)]
+    runtime.heap_frames[heap_slot] = physical_address;
+    #[cfg(any(northstar_demand_paging_test, northstar_brk_test))]
     unsafe {
         let task_index = current_index();
         let counts = addr_of_mut!(OBSERVED_DEMAND_PAGE_COUNTS);
@@ -600,6 +618,102 @@ fn resolve_demand_zero_page(runtime: &mut RuntimeTask, fault_address: u64, error
     true
 }
 
+fn release_heap_mappings(runtime: &mut RuntimeTask, release_start: u64, release_end: u64) -> bool {
+    if release_start == release_end {
+        return true;
+    }
+    if release_start < USER_HEAP_START
+        || release_end > USER_HEAP_END
+        || release_start >= release_end
+        || release_start & (PAGE_SIZE as u64 - 1) != 0
+        || release_end & (PAGE_SIZE as u64 - 1) != 0
+        || runtime.owned_frames.count <= 3
+    {
+        return false;
+    }
+    let table_frame = runtime.owned_frames.addresses[3];
+    if table_frame == 0 || table_frame & (PAGE_SIZE as u64 - 1) != 0 {
+        return false;
+    }
+
+    let mut pages = [0u64; MAX_DEMAND_PAGES];
+    let mut physical_frames = [0u64; MAX_DEMAND_PAGES];
+    let mut frame_indices = [0usize; MAX_DEMAND_PAGES];
+    let mut count = 0usize;
+    let page_table = table_frame as *mut u64;
+    let mut address = release_start;
+    while address < release_end {
+        let heap_slot = ((address - USER_HEAP_START) / PAGE_SIZE as u64) as usize;
+        let page_index = ((address - USER_BASE) / PAGE_SIZE as u64) as usize;
+        if heap_slot >= MAX_DEMAND_PAGES || page_index >= 512 || count >= MAX_DEMAND_PAGES {
+            return false;
+        }
+        let entry = unsafe { page_table.add(page_index).read() };
+        let owned_frame = runtime.heap_frames[heap_slot];
+        if owned_frame == 0 {
+            if entry != 0 {
+                return false;
+            }
+        } else {
+            if entry & 0x5 != 0x5
+                || entry & 0x000f_ffff_ffff_f000 != owned_frame
+                || !runtime.owned_frames.addresses[..runtime.owned_frames.count]
+                    .contains(&owned_frame)
+            {
+                return false;
+            }
+            let Some(frame_index) = FrameAllocator::frame_index(owned_frame) else {
+                return false;
+            };
+            pages[count] = address;
+            physical_frames[count] = owned_frame;
+            frame_indices[count] = frame_index;
+            count += 1;
+        }
+        address += PAGE_SIZE as u64;
+    }
+
+    if count != 0
+        && frame_allocator_mut()
+            .release_batch(&frame_indices[..count])
+            .is_err()
+    {
+        return false;
+    }
+    for index in 0..count {
+        unsafe {
+            clear_physical_frame(physical_frames[index]);
+            let page_index = ((pages[index] - USER_BASE) / PAGE_SIZE as u64) as usize;
+            page_table.add(page_index).write(0);
+            asm!("invlpg [{}]", in(reg) pages[index], options(nostack, preserves_flags));
+        }
+        let heap_slot = ((pages[index] - USER_HEAP_START) / PAGE_SIZE as u64) as usize;
+        runtime.heap_frames[heap_slot] = 0;
+    }
+
+    if count != 0 {
+        let mut write_index = 0usize;
+        for read_index in 0..runtime.owned_frames.count {
+            let frame = runtime.owned_frames.addresses[read_index];
+            if physical_frames[..count].contains(&frame) {
+                continue;
+            }
+            runtime.owned_frames.addresses[write_index] = frame;
+            write_index += 1;
+        }
+        runtime.owned_frames.addresses[write_index..runtime.owned_frames.count].fill(0);
+        runtime.owned_frames.count = write_index;
+        #[cfg(any(northstar_demand_paging_test, northstar_brk_test))]
+        unsafe {
+            let task_index = current_index();
+            let counts = addr_of_mut!(OBSERVED_DEMAND_PAGE_COUNTS);
+            let count_slot = counts.cast::<u8>().add(task_index);
+            count_slot.write(count_slot.read().saturating_sub(count as u8));
+        }
+    }
+    true
+}
+
 unsafe fn clear_physical_frame(physical_address: u64) {
     let page = unsafe { &mut *(physical_address as *mut [u8; PAGE_SIZE]) };
     zero_frame(page);
@@ -609,7 +723,8 @@ unsafe fn clear_physical_frame(physical_address: u64) {
     northstar_process_lifecycle_test,
     northstar_user_fault_test,
     northstar_frame_allocator_test,
-    northstar_demand_paging_test
+    northstar_demand_paging_test,
+    northstar_brk_test
 ))]
 unsafe fn physical_frame_is_zero(physical_address: u64) -> bool {
     unsafe { from_raw_parts(physical_address as *const u8, PAGE_SIZE) }
@@ -839,7 +954,8 @@ fn allocate_owned_frames(owned: &mut OwnedFrames, requested: usize) -> Result<()
     northstar_process_lifecycle_test,
     northstar_user_fault_test,
     northstar_frame_allocator_test,
-    northstar_demand_paging_test
+    northstar_demand_paging_test,
+    northstar_brk_test
 ))]
 fn owned_frames_are_zero(owned: &OwnedFrames) -> bool {
     owned.addresses[..owned.count]
@@ -857,7 +973,8 @@ fn owned_frames_are_disjoint(left: &OwnedFrames, right: &OwnedFrames) -> bool {
     northstar_process_lifecycle_test,
     northstar_user_fault_test,
     northstar_frame_allocator_test,
-    northstar_demand_paging_test
+    northstar_demand_paging_test,
+    northstar_brk_test
 ))]
 fn count_reused_frames(previous: &OwnedFrames, current: &OwnedFrames) -> usize {
     previous.addresses[..previous.count]
@@ -910,7 +1027,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     #[cfg(any(
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
-        northstar_demand_paging_test
+        northstar_demand_paging_test,
+        northstar_brk_test
     ))]
     let a_free_before = frame_allocator_mut().free_count();
     let mut a_frames = EMPTY_OWNED_FRAMES;
@@ -970,7 +1088,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     #[cfg(any(
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
-        northstar_demand_paging_test
+        northstar_demand_paging_test,
+        northstar_brk_test
     ))]
     let b_free_before = frame_allocator_mut().free_count();
     let mut b_frames = EMPTY_OWNED_FRAMES;
@@ -1049,6 +1168,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
             RuntimeTask {
                 task_id: task_a,
                 cr3: a_cr3,
+                heap_break: USER_HEAP_START,
+                heap_frames: [0; MAX_DEMAND_PAGES],
                 kernel_stack_top: a_kernel_stack_top,
                 user_entry: loaded.entry,
                 saved_frame: core::ptr::null_mut(),
@@ -1058,13 +1179,16 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 #[cfg(any(
                     northstar_process_lifecycle_test,
                     northstar_user_fault_test,
-                    northstar_demand_paging_test
+                    northstar_demand_paging_test,
+                    northstar_brk_test
                 ))]
                 free_count_before_allocation: a_free_before,
             },
             RuntimeTask {
                 task_id: task_b,
                 cr3: b_cr3,
+                heap_break: USER_HEAP_START,
+                heap_frames: [0; MAX_DEMAND_PAGES],
                 kernel_stack_top: b_kernel_stack_top,
                 user_entry: USER_CODE,
                 saved_frame: core::ptr::null_mut(),
@@ -1074,7 +1198,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 #[cfg(any(
                     northstar_process_lifecycle_test,
                     northstar_user_fault_test,
-                    northstar_demand_paging_test
+                    northstar_demand_paging_test,
+                    northstar_brk_test
                 ))]
                 free_count_before_allocation: b_free_before,
             },
@@ -1111,7 +1236,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     northstar_process_lifecycle_test,
     northstar_user_fault_test,
     northstar_frame_allocator_test,
-    northstar_demand_paging_test
+    northstar_demand_paging_test,
+    northstar_brk_test
 ))]
 fn create_process_child(
     kernel: &mut Kernel,
@@ -1130,11 +1256,11 @@ fn create_process_child(
     };
     let loaded = match loaded {
         Ok(loaded) => loaded,
-        Err(error) => {
-            #[cfg(northstar_demand_paging_test)]
+        Err(_error) => {
+            #[cfg(any(northstar_demand_paging_test, northstar_brk_test))]
             {
                 serial_write(b"NORTHSTAR_DEMAND_CHILD_SETUP_FAIL stage=elf_load error=");
-                serial_write(error.as_str().as_bytes());
+                serial_write(_error.as_str().as_bytes());
                 serial_write(b"\r\n");
             }
             return None;
@@ -1183,6 +1309,8 @@ fn create_process_child(
     let job_id = 6000 + unsafe { addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() as u64 };
     #[cfg(northstar_demand_paging_test)]
     let job_id = 8000;
+    #[cfg(northstar_brk_test)]
+    let job_id = 9000;
     #[cfg(northstar_frame_allocator_test)]
     let job_id = 7000;
 
@@ -1297,6 +1425,8 @@ fn create_process_child(
     let runtime = RuntimeTask {
         task_id,
         cr3,
+        heap_break: USER_HEAP_START,
+        heap_frames: [0; MAX_DEMAND_PAGES],
         kernel_stack_top: stack_top,
         user_entry: loaded.entry,
         saved_frame: core::ptr::null_mut(),
@@ -1306,7 +1436,8 @@ fn create_process_child(
         #[cfg(any(
             northstar_process_lifecycle_test,
             northstar_user_fault_test,
-            northstar_demand_paging_test
+            northstar_demand_paging_test,
+            northstar_brk_test
         ))]
         free_count_before_allocation: free_before,
     };
@@ -1392,7 +1523,8 @@ fn create_process_child(
 #[cfg(any(
     northstar_process_lifecycle_test,
     northstar_user_fault_test,
-    northstar_demand_paging_test
+    northstar_demand_paging_test,
+    northstar_brk_test
 ))]
 fn clear_process_child_resources(runtime: &RuntimeTask) -> bool {
     let mut owned = runtime.owned_frames;
@@ -1409,7 +1541,8 @@ fn clear_process_child_resources(runtime: &RuntimeTask) -> bool {
 #[cfg(any(
     northstar_process_lifecycle_test,
     northstar_user_fault_test,
-    northstar_demand_paging_test
+    northstar_demand_paging_test,
+    northstar_brk_test
 ))]
 fn poison_child_frames_for_test(owned: &OwnedFrames) {
     for physical_address in &owned.addresses[..owned.count] {
@@ -1422,7 +1555,8 @@ fn poison_child_frames_for_test(owned: &OwnedFrames) {
 #[cfg(any(
     northstar_process_lifecycle_test,
     northstar_user_fault_test,
-    northstar_demand_paging_test
+    northstar_demand_paging_test,
+    northstar_brk_test
 ))]
 fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
     for slot in 0..MAX_RUNTIME_TASKS {
@@ -1489,7 +1623,7 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
         }
         let frames_zero = owned_frames_are_zero(&runtime.owned_frames);
         let free_after_reclaim = frame_allocator_mut().free_count();
-        #[cfg(northstar_demand_paging_test)]
+        #[cfg(any(northstar_demand_paging_test, northstar_brk_test))]
         let free_count_restored = {
             let counts = unsafe { addr_of!(OBSERVED_DEMAND_PAGE_COUNTS).read() };
             let other_demand_pages: usize = counts
@@ -1503,7 +1637,7 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
                     .free_count_before_allocation
                     .saturating_sub(other_demand_pages)
         };
-        #[cfg(not(northstar_demand_paging_test))]
+        #[cfg(not(any(northstar_demand_paging_test, northstar_brk_test)))]
         let free_count_restored = free_after_reclaim == runtime.free_count_before_allocation;
         if !frames_zero
             || !free_count_restored
@@ -1752,6 +1886,21 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             serial_write(b"NORTHSTAR_DEMAND_ZERO_USER_OK task=2 pages=2 zero_read_write=1\r\n");
             0
         }
+        #[cfg(northstar_brk_test)]
+        (0, 40) => {
+            let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[0] };
+            if runtime.task_id.get() != 2
+                || runtime.heap_break != USER_HEAP_START + PAGE_SIZE as u64
+                || runtime.heap_frames[0] == 0
+                || runtime.heap_frames[1] != 0
+            {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL brk_task_a_state\r\n");
+                return -1;
+            }
+            unsafe { addr_of_mut!(OBSERVED_BRK_TASK_A_CHECK).write(true) };
+            serial_write(b"NORTHSTAR_BRK_TASK_A_OK invalid_rollback=1 shrink_release=1 regrow_zero=1 cross_page_rw=1\r\n");
+            0
+        }
         (0, 6) => {
             unsafe { addr_of_mut!(OBSERVED_TIMER_A_DONE).write(true) };
             unsafe { addr_of_mut!(OBSERVED_FPU_A_OK).write(true) };
@@ -1804,6 +1953,27 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (2, 24) => {
             unsafe { addr_of_mut!(OBSERVED_DEMAND_CHILD_CHECK).write(true) };
             serial_write(b"NORTHSTAR_DEMAND_ZERO_CHILD_OK task=4 pages=2 zero_read_write=1 cr3_private=1\r\n");
+            0
+        }
+        #[cfg(northstar_brk_test)]
+        (2, 41) => {
+            let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+            let child = tasks[2];
+            let parent = tasks[0];
+            let private = current_id() == 4
+                && child.heap_break == USER_HEAP_START + PAGE_SIZE as u64 + 32
+                && child.heap_frames[0] != 0
+                && child.heap_frames[1] != 0
+                && parent.heap_frames[0] != 0
+                && parent.heap_frames[1] == 0
+                && child.heap_frames[0] != parent.heap_frames[0]
+                && child.cr3 != parent.cr3;
+            if !private {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL brk_child_isolation\r\n");
+                return -1;
+            }
+            unsafe { addr_of_mut!(OBSERVED_BRK_CHILD_CHECK).write(true) };
+            serial_write(b"NORTHSTAR_BRK_CHILD_OK task=4 pages=2 zero_read_write=1 same_virtual_address=1 private_cr3=1\r\n");
             0
         }
         #[cfg(northstar_user_fault_test)]
@@ -1985,7 +2155,8 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
     #[cfg(any(
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
-        northstar_demand_paging_test
+        northstar_demand_paging_test,
+        northstar_brk_test
     ))]
     reap_inactive_process_children(kernel, previous);
     for offset in 1..MAX_RUNTIME_TASKS {
@@ -2417,6 +2588,67 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 }
             }
         }
+        SYS_BRK => {
+            let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+            let previous = runtime.heap_break;
+            let requested = frame.rdi;
+            let mut status = b"invalid" as &[u8];
+            let mut released_pages = 0usize;
+            let mut result_break = previous;
+            if runtime.task_id.get() == task_id {
+                if let Some(transition) =
+                    brk::transition(USER_HEAP_START, USER_HEAP_END, previous, requested)
+                {
+                    if transition.next < previous {
+                        let page_count = ((transition.release_end - transition.release_start)
+                            / PAGE_SIZE as u64) as usize;
+                        if release_heap_mappings(
+                            &mut runtime,
+                            transition.release_start,
+                            transition.release_end,
+                        ) {
+                            runtime.heap_break = transition.next;
+                            released_pages = page_count;
+                            result_break = transition.next;
+                            status = b"shrink";
+                        } else {
+                            status = b"rollback";
+                        }
+                    } else {
+                        runtime.heap_break = transition.next;
+                        result_break = transition.next;
+                        status = if requested == 0 {
+                            b"query"
+                        } else if transition.next > previous {
+                            b"grow"
+                        } else {
+                            b"current"
+                        };
+                    }
+                    unsafe {
+                        addr_of_mut!(RUNTIME_TASKS)
+                            .cast::<RuntimeTask>()
+                            .add(index)
+                            .write(runtime);
+                    }
+                }
+            }
+            serial_write(b"NORTHSTAR_BRK_CALL task=");
+            serial_write_u32(task_id);
+            serial_write(b" requested=");
+            serial_write_hex(requested);
+            serial_write(b" old=");
+            serial_write_hex(previous);
+            serial_write(b" new=");
+            serial_write_hex(result_break);
+            serial_write(b" status=");
+            serial_write(status);
+            serial_write(b" released_pages=");
+            serial_write_u32(released_pages as u32);
+            serial_write(b"\r\n");
+            frame.rax = result_break;
+            frame as *mut TrapFrame
+        }
         _ => {
             serial_write(b"NORTHSTAR_SYSCALL_REJECTED unsupported_number\r\n");
             frame.rax = ABI_UNSUPPORTED as u64;
@@ -2750,9 +2982,31 @@ extern "C" fn kernel_schedule_finished() -> ! {
     };
     #[cfg(not(northstar_demand_paging_test))]
     let demand_pages_valid = true;
+    #[cfg(northstar_brk_test)]
+    let brk_heap_valid = {
+        let runtime = unsafe { addr_of!(RUNTIME_TASKS).read() };
+        runtime[0].task_id == tasks[0].task_id
+            && runtime[0].heap_break == USER_HEAP_START + PAGE_SIZE as u64
+            && runtime[0].heap_frames[0] != 0
+            && runtime[0].heap_frames[1] == 0
+            && runtime[2].task_id == ROOT_TASK_ID
+            && kernel.lookup_task_id(4).is_none()
+            && audit_contains(
+                kernel,
+                Operation::ReapTask,
+                ROOT_TASK_ID.get(),
+                Some(4),
+                Outcome::Success,
+            )
+            && unsafe { addr_of!(OBSERVED_BRK_TASK_A_CHECK).read() }
+            && unsafe { addr_of!(OBSERVED_BRK_CHILD_CHECK).read() }
+    };
+    #[cfg(not(northstar_brk_test))]
+    let brk_heap_valid = true;
     let all_observed = task_a.is_some_and(|task| task.state == TaskState::Faulted)
         && task_b.is_some_and(|task| task.state == TaskState::Exited)
         && demand_pages_valid
+        && brk_heap_valid
         && denied
         && faulted
         && exited
@@ -2779,6 +3033,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
         serial_write(b"NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1\r\n");
         #[cfg(northstar_demand_paging_test)]
         serial_write(b"NORTHSTAR_DEMAND_ZERO_PAGING_OK heap_pages=16 tasks=2,4 per_cr3=1 zeros=1 writable=1 child_reap=zeroed\r\n");
+        #[cfg(northstar_brk_test)]
+        serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");
@@ -3086,7 +3342,8 @@ extern "C" fn kernel_main() -> ! {
     #[cfg(any(
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
-        northstar_demand_paging_test
+        northstar_demand_paging_test,
+        northstar_brk_test
     ))]
     if create_process_child(&mut kernel, None).is_none() {
         serial_write(b"NORTHSTAR_KERNEL_FAIL root_child_spawn\r\n");
@@ -3102,7 +3359,13 @@ extern "C" fn kernel_main() -> ! {
     let first_task_index = 0usize;
     #[cfg(northstar_user_fault_test)]
     let first_task_index = 0usize;
-    #[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
+    #[cfg(northstar_brk_test)]
+    let first_task_index = 0usize;
+    #[cfg(all(
+        not(northstar_timer_preemption_test),
+        not(northstar_user_fault_test),
+        not(northstar_brk_test)
+    ))]
     let first_task_index = 1usize;
     let first_task_id = if first_task_index == 0 {
         task_a

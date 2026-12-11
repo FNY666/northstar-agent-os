@@ -10,8 +10,9 @@ pub const PF_INSTRUCTION: u64 = 1 << 4;
 
 /// Return the page-aligned virtual address eligible for anonymous zero-fill.
 ///
-/// Only non-present user data accesses inside the reserved, page-aligned heap
-/// window are eligible. Protection faults, reserved-bit faults, supervisor
+/// Only non-present user data accesses below the current break and inside the
+/// reserved heap window are eligible. The heap start is page-aligned; the break
+/// may be byte-granular. Protection faults, reserved-bit faults, supervisor
 /// faults, and instruction fetches remain ordinary contained task faults.
 pub fn candidate_page(
     fault_address: u64,
@@ -21,7 +22,7 @@ pub fn candidate_page(
 ) -> Option<u64> {
     if heap_start >= heap_end
         || heap_start & (PAGE_SIZE - 1) != 0
-        || heap_end & (PAGE_SIZE - 1) != 0
+        || heap_end <= heap_start
         || error_code & !(PF_USER | PF_WRITE) != 0
         || error_code & (PF_PRESENT | PF_USER | PF_RESERVED | PF_INSTRUCTION) != PF_USER
         || fault_address < heap_start

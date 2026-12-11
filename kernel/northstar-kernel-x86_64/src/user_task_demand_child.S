@@ -2,6 +2,14 @@
 .global user_entry
 .type user_entry,@function
 user_entry:
+    /* Each task owns its own break, initially at the empty heap base. */
+    movq $9, %rax
+    movabsq $0x401f0000, %rbx
+    movq %rbx, %rdi
+    int $0x80
+    cmpq %rbx, %rax
+    jne demand_child_unexpected_return
+
     /* The same heap virtual addresses used by task 2 must be zero and private. */
     movabsq $0x401ee000, %r12
     movq (%r12), %rax

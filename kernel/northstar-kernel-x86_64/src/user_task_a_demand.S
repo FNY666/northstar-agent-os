@@ -2,6 +2,14 @@
 .global user_entry
 .type user_entry,@function
 user_entry:
+    /* The heap starts empty; explicitly extend it before the first page fault. */
+    movq $9, %rax
+    movabsq $0x401f0000, %rbx
+    movq %rbx, %rdi
+    int $0x80
+    cmpq %rbx, %rax
+    jne user_a_unexpected_return
+
     /* First accesses must fault in two fresh zeroed pages in task A's CR3. */
     movabsq $0x401ee000, %r12
     movq (%r12), %rax

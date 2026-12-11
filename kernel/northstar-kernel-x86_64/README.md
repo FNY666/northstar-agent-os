@@ -23,6 +23,8 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-kernel-exception-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-demand-page-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-demand-paging-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-brk-tests.sh
+./kernel/northstar-kernel-x86_64/tests/run-brk-qemu.sh
 ```
 
 `build.sh` 会单独汇编并链接 `src/user_task_a.S`，把生成的 ELF64 `ET_EXEC` 作为独立文件按扇区边界追加到 BIOS floppy 镜像，而不是嵌入内核 ELF。也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换默认程序；自定义镜像仍由内核 loader 检查。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
@@ -47,9 +49,9 @@ rustup target add x86_64-unknown-none
 
 ## 有界按需匿名页
 
-每个 CPL3 地址空间在 ELF 装载范围之后预留 16 个 4 KiB 匿名堆页，虚拟地址范围为 `[0x401ee000, 0x401fe000)`；上方仍分别保留任务私有页与用户栈，ELF loader 不得占用堆区。缺页路径只接纳该窗口内的 non-present、用户态、非保留位、非指令取指访问；首次读写时从 E820 页框池分配并清零一帧，写入当前 task 私有页表中的 user/read-write PTE（CPU 支持时标记 NX），再执行 `invlpg`。页框加入该 task 的所有权记录，child 被 root reap 时与其余资源一起清零回收；窗口外访问、对现有只读页的写保护错误及其他异常仍按用户故障隔离处理。
+每个 CPL3 地址空间在 ELF 装载范围之后预留最多 16 个 4 KiB 匿名堆页，虚拟地址范围为 `[0x401ee000, 0x401fe000)`；每个任务从空堆起点 `0x401ee000` 开始，break 按字节变化并独立保存在该任务运行时状态中。syscall 9 使用 `RAX=9`、`RDI=请求的绝对 break 地址`，返回值 `RAX` 是新 break；传入 `RDI=0` 查询当前值。合法请求必须在含闭合上界的 `[0x401ee000, 0x401fe000]` 内。越界或内部释放校验失败时返回旧 break，保持 break、页表和页框所有权一致。缩堆仅回收完全落在新 break 之外的页：先预检 PTE 与帧所有权，再原子验证批量释放，清除映射、失效 TLB 并清零帧；增长本身不预先分配，首次读写缺页才按需分配零页。上方仍分别保留任务私有页与用户栈，ELF loader 不得占用堆区；缺页路径只接纳堆窗口内且低于当前 byte break 的 non-present 用户访问。页框属于当前 task 的 CR3 与所有权记录，child 被 root reap 时与其余资源一起清零回收；窗口外访问、break 以上访问、对现有只读页的写保护错误及其他异常仍按用户故障隔离处理。
 
-`tests/run-demand-page-tests.sh` 覆盖允许/拒绝的 fault 分类；`tests/run-demand-paging-qemu.sh` 让 task 2 与 root 创建的 child task 4 分别触碰相同两个虚拟页，实际验证读到零、写入保持、各自 CR3 映射到不同物理帧、PTE 的 present/user/RW/NX 位，以及 child 退出后的帧清零与回收。当前功能仅为预留的 16 页、单层 2 MiB 用户映射窗口中的匿名按需零页；没有 `brk`/`mmap` ABI、一般堆管理器、按需文件映射、写时复制、换页或超过窗口的扩展。
+`tests/run-demand-page-tests.sh` 覆盖允许/拒绝的 fault 分类；`tests/run-demand-paging-qemu.sh` 让 task 2 与 root 创建的 child task 4 分别触碰相同两个虚拟页，实际验证读到零、写入保持、各自 CR3 映射到不同物理帧、PTE 的 present/user/RW/NX 位，以及 child 退出后的帧清零与回收。`tests/run-brk-tests.sh` 覆盖 break 转换、非页对齐边界及批量释放计划；`tests/run-brk-qemu.sh` 实测查询、非法请求回滚、跨页读写、缩堆后重扩读零、task/child 的同虚拟地址隔离、child 帧回收，以及缩堆后访问被拒并作为用户 #PF 隔离。当前堆仍严格限于预留的 16 页和单层 2 MiB 用户映射窗口；没有通用堆分配器、`mmap`、按需文件映射、写时复制、换页或超出窗口的扩展。
 
 ## 硬件加载与隔离路径
 
@@ -59,6 +61,7 @@ rustup target add x86_64-unknown-none
 - ELF `PT_LOAD` 必须有 `PF_R`；`PF_W | PF_X`、未知权限位和未知非空 program header 一律拒绝。文本页按只读/可执行映射，写页按可写映射；若 CPU 支持 NX，非执行页被标为不可执行。用户 ELF 段不能覆盖固定栈或私有页。用户页不会获得 supervisor 权限。
 - 内核以 `iretq` 进入 CPL3。用户通过 DPL3 `int 0x80` 门调用限量 ABI：受限报告、协作 `YieldSelf`、定时 `SleepSelf`、`ExitSelf`、由内核策略核心裁决的 `TerminateTask`，以及 IPC send/receive。调用身份来自内核调度器状态而不是用户寄存器。IDT 对 #UD（vector 6，无 CPU error code）、#GP（13）和 #PF（14）使用对应的归一化入口；只有确认来源为 CPL3 且 CS/SS selector 正确，才将这三个向量隔离为当前 task 的 `Faulted` 状态。内核记录 vector/error code 与 #PF 的 CR2，清空该 task 的 IPC mailbox，再切换到健康用户 task 或 idle；root 随后清除 child 地址空间/栈并 reap。相同异常若来自 CPL0，或向量/上下文格式不支持，则 fail-closed 停止内核，不将它误记为用户 task fault。
 - IPC 使用 syscall 5 发送（`rdi=目标 task ID`、`rsi=64-bit scalar payload`；成功时 `rax=0`、`rdx=内核消息序号`），syscall 6 接收（成功时 `rax=payload`、`rdx=内核记录的 sender task ID`、`rcx=sequence`）。每个 task 独立固定容量队列最多 8 条，FIFO；空队列会将调用者标为 Blocked 并切出，不向用户态返回，直到合法发送入队并将其唤醒为 Ready；恢复后 syscall 返回 `-12`，用户程序应立即重试以取走消息。队列满返回 `-11`，发送失败不会唤醒收件人。只有非 root 同 parent、同 run ID、同 session ID 的活动/就绪/阻塞任务可互通；job ID 不单独授权或拒绝 IPC。队列记录的发送者来自 trap 当前 task，而非用户 payload；payload 是标量，不接受或解引用用户指针。task 退出、终止或故障时其接收队列会清空；root 仍可终止阻塞任务。阻塞及每次发送/接收和被拒绝的尝试均写入有界 syscall audit。
+- `brk` 使用 syscall 9：`RAX=9`、`RDI=绝对 break 地址`、返回 `RAX=新 break`；`RDI=0` 查询，非法地址或失败回滚返回旧值。仅允许范围 `[0x401ee000, 0x401fe000]`，每个 CPL3 task 的 break 和页框所有权互相独立；其余地址空间不受此调用改变。
 - timer-preemption 构建把 PIT 设为 100 Hz，PIC remap 后只开放 IRQ0；普通 IPC smoke 则屏蔽 IRQ0，确保接收者先阻塞。vector 32 的硬件中断帧由 IDT stub 保存；CPL3 IRQ0 可调用 core `timer_preempt`，切换保存帧、TSS `RSP0` 和 CR3，再由 `iretq` 恢复另一用户任务。若没有 Ready 任务但仍有 Blocked 用户任务，内核改切到专用 idle 栈执行 `sti; hlt`；idle 中的 IRQ0 推进 core deadline，只将到期 sleeper 置为 Ready，再从 idle IRQ 直接选择其已保存的 CPL3 trap frame。IPC-blocked 任务不会被定时器错误唤醒，仍须由授权消息唤醒。每个用户任务有独立、16 字节对齐的 512-byte `FXSAVE64` 区；idle IRQ 使用独立 FPU 保存区，避免覆盖阻塞用户帧的 x87/SSE/MXCSR 状态。独立 timer-preemption 计数器不占用有限容量 syscall audit；QEMU 已验证硬件 tick、idle 唤醒、用户帧恢复与既有的双向抢占/FPU 保留。
 
 异常处理只把 #UD、#GP、#PF 纳入用户任务 containment；其他 CPL3 异常目前报告为 unsupported 后 fail-closed，尚无逐任务恢复策略。内核态异常（包括当前未专门恢复的 double fault、NMI、machine check、保护错误和其他同步异常）均停止内核；本测试验证的是同步 #UD 的 CPL0 路径。此范围不替代异常栈、IST/双重故障恢复、SMP 或生产级 panic/recovery 设计。
@@ -79,6 +82,7 @@ rustup target add x86_64-unknown-none
 - `src/user_task_a_fault.S` / `src/user_tasks_fault.S` / `src/user_task_fault_child.S`：fault containment 测试的两个健康 sibling 与三种异常 child；`src/trap_frame.rs` 和 `tests/run-trap-frame-tests.sh`：归一化 trap-frame ABI/错误码 host tests；fault 与 CPL0 负测由 `tests/run-user-fault-isolation-qemu.sh`、`tests/run-kernel-exception-qemu.sh` 验收。
 - `src/frame_allocator.rs` 与 `tests/frame_allocator_tests.rs`：E820-validated 有界物理页框 bitmap allocator/host tests；`tests/run-frame-allocator-qemu.sh`：物理帧隔离、分配失败回滚、耗尽拒绝和既有 task 继续执行的 QEMU 验收；`tests/run-e820-qemu.sh`：BIOS map 与 32/64/128 MiB RAM matrix 实测。
 - `src/demand_page.rs`、`src/user_task_a_demand.S`、`src/user_task_demand_child.S` 与 `tests/demand_page_tests.rs`：有界 fault 分类、两个 CPL3 task 的匿名零页访问和 child 页框回收；由 `tests/run-demand-page-tests.sh` 与 `tests/run-demand-paging-qemu.sh` 验收。
+- `src/brk.rs`、`src/user_task_a_brk.S`、`src/user_task_brk_child.S` 与 `tests/brk_tests.rs`：动态 break 验证、每任务堆帧所有权及子任务隔离；由 `tests/run-brk-tests.sh` 与 `tests/run-brk-qemu.sh` 验收。
 - `src/user_tasks.S`：task B 的内置回归镜像。
 - `src/main.rs`：启动介质映射、页表权限映射、受限 syscall、异常隔离、调度与串口断言。
 - `build.sh` / `run-qemu.sh`：软盘镜像构建及正向 QEMU 验收；`tests/run-elf-rejection-qemu.sh`：负向拒绝验证。

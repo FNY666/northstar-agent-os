@@ -29,7 +29,11 @@ fn rejects_protection_faults_and_non_user_or_instruction_accesses() {
         0,
         PF_WRITE,
     ] {
-        assert_eq!(candidate_page(START, error, START, END), None, "error={error:#x}");
+        assert_eq!(
+            candidate_page(START, error, START, END),
+            None,
+            "error={error:#x}"
+        );
     }
 }
 
@@ -39,4 +43,17 @@ fn rejects_addresses_outside_window_and_malformed_window() {
     assert_eq!(candidate_page(END, PF_USER, START, END), None);
     assert_eq!(candidate_page(START, PF_USER, START + 1, END), None);
     assert_eq!(candidate_page(START, PF_USER, END, START), None);
+}
+
+#[test]
+fn accepts_only_fault_addresses_below_an_unaligned_current_break() {
+    let current_break = START + 2 * 4096 + 17;
+    assert_eq!(
+        candidate_page(current_break - 1, PF_USER, START, current_break),
+        Some(START + 2 * 4096)
+    );
+    assert_eq!(
+        candidate_page(current_break, PF_USER, START, current_break),
+        None
+    );
 }
