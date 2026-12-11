@@ -7,7 +7,7 @@ TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-15s}
 VALID_ELF="$BUILD_DIR/northstar-user-a.elf"
 mkdir -p "$BUILD_DIR"
 
-NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR" "$ROOT/build.sh"
+NORTHSTAR_COMPAT_BUILD=1 NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR" "$ROOT/build.sh"
 BAD_MAGIC="$BUILD_DIR/bad-magic.elf"
 BAD_FLAGS="$BUILD_DIR/write-execute.elf"
 python3 - "$VALID_ELF" "$BAD_MAGIC" "$BAD_FLAGS" <<'PY'
@@ -40,7 +40,8 @@ run_rejection() {
   label=$3
   serial="$BUILD_DIR/reject-$label.serial"
   rm -f "$serial"
-  NORTHSTAR_USER_ELF="$candidate" NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR" "$ROOT/build.sh"
+  NORTHSTAR_COMPAT_BUILD=1 NORTHSTAR_USER_ELF="$candidate" \
+    NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR" "$ROOT/build.sh"
   set +e
   timeout "$TIMEOUT" "$QEMU" \
     -machine pc,accel=tcg \

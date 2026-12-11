@@ -5030,6 +5030,21 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_KERNEL_FAIL unexpected_root_or_task_identity\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(northstar_serial_shell)]
+    {
+        let shell_is_os_root = kernel.task_record(task_a).is_some_and(|record| {
+            record.principal_id == ROOT_PRINCIPAL_ID
+                && record.parent_task == Some(root_task)
+                && record.class == TaskClass::SystemService
+        });
+        if !shell_is_os_root {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL shell_not_os_root\r\n");
+            exit_qemu(0x11);
+        }
+        serial_write(
+            b"NORTHSTAR_OS_ROOT_SHELL_IDENTITY task=2 principal=1 class=system_service\r\n",
+        );
+    }
 
     #[cfg(northstar_fat16_boot)]
     let elf_bytes = match load_fat16_user_elf() {

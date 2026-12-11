@@ -14,6 +14,12 @@ fn run(mut command: Command, label: &str) {
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    let compat_build = env::var("NORTHSTAR_COMPAT_BUILD").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_COMPAT_BUILD") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_COMPAT_BUILD must be 0 or 1");
+        }
+    }
     let timer_test = env::var("NORTHSTAR_TIMER_PREEMPTION_TEST").ok().as_deref() == Some("1");
     let idle_test = env::var("NORTHSTAR_IDLE_TASK_TEST").ok().as_deref() == Some("1");
     let process_lifecycle_test =
@@ -47,8 +53,32 @@ fn main() {
         env::var("NORTHSTAR_FAT16_USER_ABI_TEST").ok().as_deref() == Some("1");
     let fat16_process_test = env::var("NORTHSTAR_FAT16_PROCESS_TEST").ok().as_deref() == Some("1");
     let serial_shell_test = env::var("NORTHSTAR_SERIAL_SHELL_TEST").ok().as_deref() == Some("1");
-    let serial_shell =
+    let serial_shell_requested =
         serial_shell_test || env::var("NORTHSTAR_SERIAL_SHELL").ok().as_deref() == Some("1");
+    let runtime_test_build = timer_test
+        || idle_test
+        || process_lifecycle_test
+        || user_fault_test_mode
+        || elf_page_permissions_test
+        || kernel_exception_test
+        || frame_allocator_test
+        || high_frame_test
+        || demand_paging_test
+        || brk_test
+        || ata_pio_test.is_some()
+        || fat16_test.is_some()
+        || fat16_user_abi_test
+        || fat16_process_test;
+    if compat_build
+        && (serial_shell_requested
+            || env::var("NORTHSTAR_FAT16_BOOT").ok().as_deref() == Some("1")
+            || runtime_test_build)
+    {
+        panic!(
+            "NORTHSTAR_COMPAT_BUILD cannot be combined with shell, FAT16, or runtime-test modes"
+        );
+    }
+    let serial_shell = !compat_build && (serial_shell_requested || !runtime_test_build);
     if fat16_user_abi_test && fat16_test.is_some() {
         panic!("NORTHSTAR_FAT16_USER_ABI_TEST cannot be combined with NORTHSTAR_FAT16_TEST");
     }
@@ -58,11 +88,12 @@ fn main() {
     if serial_shell && (fat16_test.is_some() || fat16_user_abi_test || fat16_process_test) {
         panic!("NORTHSTAR_SERIAL_SHELL cannot be combined with another FAT16 test mode");
     }
-    let fat16_boot = env::var("NORTHSTAR_FAT16_BOOT").ok().as_deref() == Some("1")
-        || fat16_test.is_some()
-        || fat16_user_abi_test
-        || fat16_process_test
-        || serial_shell;
+    let fat16_boot = !compat_build
+        && (env::var("NORTHSTAR_FAT16_BOOT").ok().as_deref() == Some("1")
+            || fat16_test.is_some()
+            || fat16_user_abi_test
+            || fat16_process_test
+            || serial_shell);
     if let Some(scenario) = fat16_test.as_deref() {
         if !matches!(
             scenario,
@@ -193,6 +224,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_BOOT");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_COMPAT_BUILD");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_process_lifecycle_test)");

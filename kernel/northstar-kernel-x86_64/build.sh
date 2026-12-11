@@ -3,6 +3,35 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BUILD_DIR=${NORTHSTAR_KERNEL_BUILD_DIR:-"$ROOT/build"}
 TARGET=x86_64-unknown-none
+COMPAT_BUILD=${NORTHSTAR_COMPAT_BUILD:-0}
+case "$COMPAT_BUILD" in
+  0|1) ;;
+  *) echo "NORTHSTAR_COMPAT_BUILD must be 0 or 1" >&2; exit 1 ;;
+esac
+ROOT_SHELL_BUILD=0
+if [ "$COMPAT_BUILD" != 1 ]; then
+  if [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
+    || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ]; then
+    ROOT_SHELL_BUILD=1
+  elif [ "${NORTHSTAR_FAT16_TEST+x}" = x ] \
+    || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_ATA_PIO_TEST+x}" = x ] \
+    || [ "${NORTHSTAR_TIMER_PREEMPTION_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_IDLE_TASK_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_PROCESS_LIFECYCLE_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_USER_FAULT_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_KERNEL_EXCEPTION_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_FRAME_ALLOCATOR_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_HIGH_FRAME_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ]; then
+    ROOT_SHELL_BUILD=0
+  else
+    ROOT_SHELL_BUILD=1
+  fi
+fi
 
 for tool in cargo rustc rustup as ld objcopy python3 cp; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -15,7 +44,8 @@ if ! rustup target list --installed | grep -Fxq "$TARGET"; then
   exit 1
 fi
 mkdir -p "$BUILD_DIR"
-if [ "${NORTHSTAR_FAT16_BOOT:-0}" = 1 ] \
+if [ "$ROOT_SHELL_BUILD" = 1 ] \
+  || [ "${NORTHSTAR_FAT16_BOOT:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
@@ -41,8 +71,7 @@ objcopy -O binary "$KERNEL_ELF" "$KERNEL_PAYLOAD"
 
 if [ "${NORTHSTAR_USER_ELF+x}" = x ]; then
   cp "$NORTHSTAR_USER_ELF" "$USER_ELF"
-elif [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
-  || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ]; then
+elif [ "$ROOT_SHELL_BUILD" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-root-shell.o"
   as --64 "$ROOT/src/user_task_root_shell.S" -o "$USER_OBJ"
   ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
@@ -160,3 +189,94 @@ print(f"User ELF: {user_path} ({len(user_elf)} bytes, disk LBA {1 + kernel_secto
 print(f"Image: {image_path}")
 print(f"Kernel payload bytes: {len(kernel)} / {BIOS_MAX_SECTORS * SECTOR}")
 PY
+
+if [ "$ROOT_SHELL_BUILD" = 1 ]; then
+  CHILD_OBJ="$BUILD_DIR/user-task-root-shell-child.o"
+  CHILD_ELF="$BUILD_DIR/northstar-root-shell-child.elf"
+  ROOT_DISK="$BUILD_DIR/northstar-fat16-root.img"
+  as --64 "$ROOT/src/user_task_root_shell_child.S" -o "$CHILD_OBJ"
+  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+    -o "$CHILD_ELF" "$CHILD_OBJ"
+  python3 - "$ROOT_DISK" "$USER_ELF" "$CHILD_ELF" <<'PY'
+from pathlib import Path
+import math
+import struct
+import sys
+
+image_path, init_path, child_path = map(Path, sys.argv[1:])
+files = [
+    (b"INIT    ELF", init_path.read_bytes()),
+    (b"CHILD   ELF", child_path.read_bytes()),
+    (b"README  TXT", b"Northstar OS_ROOT FAT16 volume.\r\n"),
+]
+if any(not data for _, data in files):
+    raise SystemExit("root volume files must not be empty")
+if len(files[0][1]) > 120 * 512:
+    raise SystemExit("INIT.ELF exceeds the BIOS staging limit")
+if len(files[1][1]) > 60 * 1024:
+    raise SystemExit("CHILD.ELF exceeds the process loader limit")
+
+SECTOR = 512
+TOTAL_SECTORS = 32768
+FAT_SECTORS = 128
+ROOT_ENTRIES = 512
+ROOT_SECTORS = ROOT_ENTRIES * 32 // SECTOR
+DATA_START = 1 + 2 * FAT_SECTORS + ROOT_SECTORS
+CLUSTER_COUNT = TOTAL_SECTORS - DATA_START
+if not 4085 <= CLUSTER_COUNT <= 65524:
+    raise SystemExit(f"image geometry is not FAT16: {CLUSTER_COUNT} clusters")
+
+image = bytearray(TOTAL_SECTORS * SECTOR)
+boot = memoryview(image)[:SECTOR]
+boot[0:3] = b"\xeb\x3c\x90"
+boot[3:11] = b"NORTHSTR"
+struct.pack_into("<H", boot, 11, SECTOR)
+boot[13] = 1
+struct.pack_into("<H", boot, 14, 1)
+boot[16] = 2
+struct.pack_into("<H", boot, 17, ROOT_ENTRIES)
+struct.pack_into("<H", boot, 19, 0)
+boot[21] = 0xF8
+struct.pack_into("<H", boot, 22, FAT_SECTORS)
+struct.pack_into("<HH", boot, 24, 63, 16)
+struct.pack_into("<I", boot, 28, 0)
+struct.pack_into("<I", boot, 32, TOTAL_SECTORS)
+boot[36] = 0x80
+boot[38] = 0x29
+struct.pack_into("<I", boot, 39, 0x4E535441)
+boot[43:54] = b"NORTHSTAR  "
+boot[54:62] = b"FAT16   "
+boot[510:512] = b"\x55\xaa"
+
+fat = bytearray(FAT_SECTORS * SECTOR)
+def set_fat(cluster, value):
+    struct.pack_into("<H", fat, cluster * 2, value)
+set_fat(0, 0xFFF8)
+set_fat(1, 0xFFFF)
+root_start = (1 + 2 * FAT_SECTORS) * SECTOR
+root = memoryview(image)[root_start:root_start + ROOT_SECTORS * SECTOR]
+next_cluster = 2
+for slot, (name, contents) in enumerate(files):
+    cluster_count = max(1, math.ceil(len(contents) / SECTOR))
+    if next_cluster + cluster_count - 2 > CLUSTER_COUNT:
+        raise SystemExit(f"FAT16 data region exhausted while adding {name!r}")
+    clusters = list(range(next_cluster, next_cluster + cluster_count))
+    for index, cluster in enumerate(clusters):
+        set_fat(cluster, clusters[index + 1] if index + 1 < len(clusters) else 0xFFFF)
+        offset = (DATA_START + cluster - 2) * SECTOR
+        chunk = contents[index * SECTOR:(index + 1) * SECTOR]
+        image[offset:offset + len(chunk)] = chunk
+    offset = slot * 32
+    root[offset:offset + 11] = name
+    root[offset + 11] = 0x20
+    struct.pack_into("<H", root, offset + 26, clusters[0])
+    struct.pack_into("<I", root, offset + 28, len(contents))
+    next_cluster += cluster_count
+
+for copy in range(2):
+    start = (1 + copy * FAT_SECTORS) * SECTOR
+    image[start:start + len(fat)] = fat
+image_path.write_bytes(image)
+print(f"Default FAT16 root image: {image_path} ({TOTAL_SECTORS} sectors, files=INIT.ELF,CHILD.ELF,README.TXT)")
+PY
+fi

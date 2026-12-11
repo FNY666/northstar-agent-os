@@ -1,12 +1,14 @@
 # Northstar x86_64 CPL3、ELF64 用户程序加载与 legacy FPU 上下文
 
-这是独立 BIOS 启动的 Northstar 自研 OS x86_64 内核目标。QEMU 冷启动后，内核在 CPL0 建立内核级 `OsRoot` principal（ID 1）和 root 控制 task（ID 1），再创建两个不可信用户任务。root 身份属于 Northstar OS 内核，不是 Linux 宿主 root，也不是对现有 Android/Linux 设备的替换或越狱方案。
+这是独立 BIOS 启动的 Northstar 自研 OS x86_64 内核目标。QEMU 冷启动后，内核在 CPL0 建立内核级 `OsRoot` principal（ID 1）和 root 控制 task（ID 1），默认再创建继承 `OS_ROOT` 身份的 CPL3 shell task 与一个不可信用户任务。root 身份属于 Northstar OS 内核，不是 Linux 宿主 root，也不是对现有 Android/Linux 设备的替换或越狱方案。
 
 ## 构建与 QEMU 验收
 
 需要 Rust stable、`x86_64-unknown-none`、GNU binutils、Python 3 和 QEMU x86 系统模拟器：
 
-默认启动仍从软盘 handoff 加载 ELF。设置 `NORTHSTAR_FAT16_BOOT=1` 构建时，内核改为从 primary-master ATA 盘的 FAT16 superfloppy 根目录只读加载 `INIT.ELF`，并将文件交给同一个 ELF64 loader；该选项不启用写入、分区扫描、子目录或 LFN。
+默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；`run-qemu.sh` 默认把两张镜像都接入 QEMU，并将串口连到终端。进入 shell 后可用 `help`、`list` 和 `run CHILD.ELF`；缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed。FAT16 仍不支持写入、分区扫描、子目录或 LFN。
+
+旧的软盘 ELF 与双不可信任务 smoke 路径保留为显式兼容模式：`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/build.sh` 构建它，`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 运行原 smoke 验收。兼容模式不包含 OS_ROOT shell 或 FAT16 启动逻辑。
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -16,6 +18,7 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-fat16-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-fat16-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-fat16-user-abi-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-root-shell-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-e820-qemu.sh
@@ -34,9 +37,9 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-brk-qemu.sh
 ```
 
-`build.sh` 会单独汇编并链接 `src/user_task_a.S`，把生成的 ELF64 `ET_EXEC` 作为独立文件按扇区边界追加到 BIOS floppy 镜像，而不是嵌入内核 ELF。也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换默认程序；自定义镜像仍由内核 loader 检查。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
+默认 `build.sh` 会编译 `src/user_task_root_shell.S`，把 `INIT.ELF` 和磁盘子程序 `CHILD.ELF` 放进生成的 FAT16 根盘；也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换 `INIT.ELF`，并由内核 loader 校验。兼容模式才会选用旧的 `src/user_task_a.S`。内核与 BIOS staging ELF 的合计 payload 仍限制为 120 个扇区。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
 
-`run-qemu.sh` 会通过 BIOS 冷启动镜像并检查串口标记与 `isa-debug-exit` 状态。成功输出证明 floppy 上的 ELF 有两个 PT_LOAD/两个映射页，task A 从解析出的 entry 进入 CPL3 并实际写读独立 RW 数据段；task B 先对空队列执行阻塞接收，内核切换到 task A，task A 发送后唤醒 task B，task B 恢复并重试接收，在 CPL3 核验 payload、内核派生的 sender task ID 和消息序号。普通 IPC smoke 会屏蔽 PIT IRQ0，确保验收顺序确定为先阻塞、再发送；独立 timer 测试仍开启 100 Hz IRQ0。脚本同时检查 syscall 权限拒绝、用户页故障、scheduler 合法切换、阻塞/唤醒标记和最终审计断言。负向 QEMU 脚本分别启动坏 magic 与含 W+X `PT_LOAD` 的 ELF，并要求内核报告拒绝原因后退出。timer 测试以独立 CPU-bound ELF 和内置 CPU-bound task B 启动，检查 PIT IRQ0 的 tick、两个任务方向的 timer preemption、双方用户态进度，以及跨 syscall/抢占的 x87 control word、MXCSR 舍入模式和 XMM 哨兵保留。
+默认 `run-qemu.sh` 通过 BIOS 冷启动并打开交互式串口 OS_ROOT shell。`tests/run-root-shell-qemu.sh` 驱动这个默认启动器，验证 root 身份、FAT16 文件列表、输入边界、磁盘 ELF 子进程实际运行/等待/回收并回到提示符、缺盘 fail-closed，以及兼容模式旧 smoke。兼容模式 `run-qemu.sh` 仍检查原双 CPL3 任务的 ELF、IPC 阻塞/唤醒、权限拒绝、页故障和合法调度切换。负向 ELF QEMU 脚本显式使用兼容模式，分别启动坏 magic 与含 W+X `PT_LOAD` 的 ELF，并要求内核报告拒绝原因后退出。timer 测试仍单独验证 PIT IRQ0 抢占和跨 syscall/抢占的 x87/SSE 状态保留。
 
 `tests/run-ata-pio-qemu.sh` 把 BIOS 启动 floppy 与独立 16 MiB primary-master IDE raw 镜像连接到同一 QEMU。内核通过 IDENTIFY 读取 LBA28 容量，实测 LBA 42 的 256-word PIO 写入、FLUSH CACHE 和读回；随后启动全新的 QEMU 进程，只读同一镜像验证冷启动后数据保留。其他阶段检查无盘探测、设备返回的 ATA ERR/错误寄存器，以及容量边界和 LBA28 上界在发出硬件 I/O 前被拒绝。`tests/run-ata-pio-tests.sh` 覆盖状态解析、错误分类、LBA28 范围与有界轮询超时。
 
