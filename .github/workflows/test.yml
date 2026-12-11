@@ -179,9 +179,17 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install
+        # The `json-schema` extra carries `jsonschema` and `regex`.  Five
+        # tests in `tests/test_tool_input_schema.py` are guarded with
+        # `skipIf(_jsonschema is None)`, so without the extra they SKIP --
+        # and a skipped guard measures nothing while the pipeline still
+        # reads green.  The extra stays optional in `pyproject.toml` (the
+        # runtime has no hard dependencies on purpose), but the job that
+        # runs the suite must install it so the guards actually run.
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-tracing.txt -r requirements-test.txt
+          pip install --quiet '.[json-schema]'
       - name: Compile
         run: |
           # Every module the component ships, by glob rather than by hand: a curated list
