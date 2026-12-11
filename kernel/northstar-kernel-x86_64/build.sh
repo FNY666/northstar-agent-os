@@ -29,6 +29,11 @@ objcopy -O binary "$KERNEL_ELF" "$KERNEL_PAYLOAD"
 
 if [ "${NORTHSTAR_USER_ELF+x}" = x ]; then
   cp "$NORTHSTAR_USER_ELF" "$USER_ELF"
+elif [ "${NORTHSTAR_TIMER_PREEMPTION_TEST:-0}" = 1 ]; then
+  USER_OBJ="$BUILD_DIR/user-task-a-timer.o"
+  as --64 "$ROOT/src/user_task_timer_a.S" -o "$USER_OBJ"
+  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+    -o "$USER_ELF" "$USER_OBJ"
 else
   USER_OBJ="$BUILD_DIR/user-task-a.o"
   as --64 "$ROOT/src/user_task_a.S" -o "$USER_OBJ"

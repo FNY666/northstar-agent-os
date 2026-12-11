@@ -285,6 +285,7 @@ pub struct Kernel {
     principal_count: usize,
     task_count: usize,
     audit_count: usize,
+    timer_preemptions: u64,
     next_principal_id: u32,
     next_task_id: u32,
     next_audit_sequence: u64,
@@ -335,6 +336,7 @@ impl Kernel {
             principal_count: 1,
             task_count: 1,
             audit_count: 1,
+            timer_preemptions: 0,
             next_principal_id: 2,
             next_task_id: 2,
             next_audit_sequence: 1,
@@ -428,6 +430,52 @@ impl Kernel {
         self.audit_count += 1;
         self.next_audit_sequence = next_audit_sequence;
         result
+    }
+
+    /// Transition the interrupted task to Ready and its selected peer to
+    /// Running as one timer-driven scheduler operation. Hardware timer ticks
+    /// are counted separately rather than appended to the bounded syscall
+    /// security ledger, so regular preemption cannot exhaust that ledger.
+    ///
+    /// # Safety
+    /// The caller must be trusted kernel scheduler code handling a timer
+    /// interrupt from a user task. Both task IDs must come from kernel-owned
+    /// scheduler state; the current task must own the interrupted frame.
+    #[allow(unsafe_code)]
+    pub unsafe fn timer_preempt(
+        &mut self,
+        current_task_id: u32,
+        next_task_id: u32,
+    ) -> Result<(), KernelError> {
+        if current_task_id == next_task_id {
+            return Err(KernelError::InvalidTaskState);
+        }
+        let current_id = TaskId(current_task_id);
+        let next_id = TaskId(next_task_id);
+        if current_id == ROOT_TASK_ID || next_id == ROOT_TASK_ID {
+            return Err(KernelError::RootProtected);
+        }
+        let current_slot = self
+            .task_slot(current_id)
+            .ok_or(KernelError::TaskNotFound)?;
+        let next_slot = self.task_slot(next_id).ok_or(KernelError::TaskNotFound)?;
+        let mut current = self.tasks[current_slot].ok_or(KernelError::TaskNotFound)?;
+        let mut next = self.tasks[next_slot].ok_or(KernelError::TaskNotFound)?;
+        if current.state != TaskState::Running || next.state != TaskState::Ready {
+            return Err(KernelError::InvalidTaskState);
+        }
+        current.state = TaskState::Ready;
+        next.state = TaskState::Running;
+        self.tasks[current_slot] = Some(current);
+        self.tasks[next_slot] = Some(next);
+        self.timer_preemptions = self.timer_preemptions.saturating_add(1);
+        Ok(())
+    }
+
+    /// Number of architecture timer preemptions since boot. These are separate
+    /// from the bounded syscall security audit log.
+    pub const fn timer_preemptions(&self) -> u64 {
+        self.timer_preemptions
     }
 
     fn describe_call(call: Syscall) -> (Operation, Option<TaskId>) {
@@ -988,6 +1036,77 @@ mod tests {
             kernel.task_record(ROOT_TASK_ID).unwrap().state,
             TaskState::Running
         );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn hardware_timer_preemption_is_atomic_and_does_not_consume_syscall_audit() {
+        let mut kernel = Kernel::boot();
+        let current = create_running_skill(&mut kernel);
+        let next = match dispatch_root(
+            &mut kernel,
+            Syscall::CreateTask {
+                class: TaskClass::UntrustedSkill,
+                job_id: 404,
+                run_id: 1,
+                session_id: 1,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::TaskCreated(task_id) => task_id,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        let audit_before = kernel.audit_count();
+
+        unsafe { kernel.timer_preempt(current.get(), next.get()) }.unwrap();
+        assert_eq!(kernel.task_record(current).unwrap().state, TaskState::Ready);
+        assert_eq!(kernel.task_record(next).unwrap().state, TaskState::Running);
+        assert_eq!(kernel.timer_preemptions(), 1);
+        assert_eq!(kernel.audit_count(), audit_before);
+
+        unsafe { kernel.timer_preempt(next.get(), current.get()) }.unwrap();
+        assert_eq!(
+            kernel.task_record(current).unwrap().state,
+            TaskState::Running
+        );
+        assert_eq!(kernel.task_record(next).unwrap().state, TaskState::Ready);
+        assert_eq!(kernel.timer_preemptions(), 2);
+        assert_eq!(kernel.audit_count(), audit_before);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn invalid_hardware_timer_preemption_leaves_task_states_unchanged() {
+        let mut kernel = Kernel::boot();
+        let running = create_running_skill(&mut kernel);
+        let ready = match dispatch_root(
+            &mut kernel,
+            Syscall::CreateTask {
+                class: TaskClass::UntrustedSkill,
+                job_id: 505,
+                run_id: 1,
+                session_id: 1,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::TaskCreated(task_id) => task_id,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        let audit_before = kernel.audit_count();
+
+        assert_eq!(
+            unsafe { kernel.timer_preempt(ready.get(), running.get()) },
+            Err(KernelError::InvalidTaskState)
+        );
+        assert_eq!(
+            kernel.task_record(running).unwrap().state,
+            TaskState::Running
+        );
+        assert_eq!(kernel.task_record(ready).unwrap().state, TaskState::Ready);
+        assert_eq!(kernel.timer_preemptions(), 0);
+        assert_eq!(kernel.audit_count(), audit_before);
     }
 
     #[test]

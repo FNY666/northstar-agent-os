@@ -14,8 +14,13 @@ fn run(mut command: Command, label: &str) {
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    let timer_test = env::var("NORTHSTAR_TIMER_PREEMPTION_TEST").ok().as_deref() == Some("1");
     let boot_source = manifest.join("src/boot.S");
-    let user_source = manifest.join("src/user_tasks.S");
+    let user_source = manifest.join(if timer_test {
+        "src/user_tasks_timer.S"
+    } else {
+        "src/user_tasks.S"
+    });
     let boot_object = out.join("boot64.o");
     let user_object = out.join("user_tasks.o");
     let linker_script = manifest.join("linker.ld");
@@ -39,6 +44,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", boot_source.display());
     println!("cargo:rerun-if-changed={}", user_source.display());
     println!("cargo:rerun-if-changed={}", linker_script.display());
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_TIMER_PREEMPTION_TEST");
+    println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
+    if timer_test {
+        println!("cargo:rustc-cfg=northstar_timer_preemption_test");
+    }
     println!("cargo:rustc-link-arg={}", boot_object.display());
     println!("cargo:rustc-link-arg={}", user_object.display());
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());

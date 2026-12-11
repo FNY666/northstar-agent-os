@@ -6,9 +6,11 @@ use core::mem::{size_of, MaybeUninit};
 use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
+#[cfg(not(northstar_timer_preemption_test))]
+use northstar_kernel_core::{AuditRecord, Operation, Outcome};
 use northstar_kernel_core::{
-    AuditRecord, Kernel, KernelError, KernelReply, Operation, Outcome, Syscall, SyscallContext,
-    TaskClass, TaskId, TaskState, ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
+    Kernel, KernelError, KernelReply, Syscall, SyscallContext, TaskClass, TaskId, TaskState,
+    ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
 };
 mod elf_loader;
 use elf_loader::{
@@ -31,7 +33,10 @@ const KERNEL_CODE_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u64 = 0x23;
 const USER_CODE_SELECTOR: u64 = 0x2b;
 const TSS_SELECTOR: u16 = 0x30;
+const IDT_TIMER_VECTOR: u64 = 32;
 const IDT_SYSCALL_VECTOR: u64 = 128;
+const PIT_INPUT_HZ: u32 = 1_193_182;
+const PIT_TARGET_HZ: u32 = 100;
 
 const SYS_REPORT: u64 = 1;
 const SYS_YIELD: u64 = 2;
@@ -55,7 +60,7 @@ struct ElfPageSet([[u8; PAGE_SIZE]; MAX_ELF_PAGES]);
 /*
  * This exactly follows the architectural long-mode TSS byte layout. The I/O
  * bitmap offset is set to 104 while the descriptor limit is 103, so CPL3 I/O
- * instructions are denied. All user RFLAGS have IOPL=0 and IF=0 as well.
+ * instructions are denied. User RFLAGS keep IOPL=0 and enable IF for IRQ0.
  */
 #[repr(C, align(16))]
 struct TssBytes([u8; 104]);
@@ -143,6 +148,10 @@ static mut OBSERVED_DENIAL: bool = false;
 static mut OBSERVED_PRIVATE_WRITE: bool = false;
 static mut OBSERVED_ELF_DATA_WRITE: bool = false;
 static mut OBSERVED_USER_FAULT: bool = false;
+static mut OBSERVED_TIMER_TICKS: u32 = 0;
+static mut OBSERVED_TIMER_PREEMPTIONS: u32 = 0;
+static mut OBSERVED_TIMER_A_DONE: bool = false;
+static mut OBSERVED_TIMER_B_DONE: bool = false;
 
 static mut TASK_A_PML4: PageTable = PageTable([0; 512]);
 static mut TASK_A_PDPT: PageTable = PageTable([0; 512]);
@@ -180,6 +189,31 @@ fn port_out(port: u16, value: u8) {
             options(nomem, nostack, preserves_flags)
         );
     }
+}
+
+fn initialize_pic_pit() {
+    // Mask both legacy PICs before remapping IRQs away from CPU exceptions.
+    port_out(0x21, 0xff);
+    port_out(0xa1, 0xff);
+    port_out(0x20, 0x11);
+    port_out(0xa0, 0x11);
+    port_out(0x21, 0x20);
+    port_out(0xa1, 0x28);
+    port_out(0x21, 0x04);
+    port_out(0xa1, 0x02);
+    port_out(0x21, 0x01);
+    port_out(0xa1, 0x01);
+
+    // Program PIT channel 0 in square-wave mode at a bounded 100 Hz rate.
+    let divisor = (PIT_INPUT_HZ / PIT_TARGET_HZ) as u16;
+    port_out(0x43, 0x36);
+    port_out(0x40, divisor as u8);
+    port_out(0x40, (divisor >> 8) as u8);
+
+    // Only IRQ0 is enabled; all other master/slave IRQ lines remain masked.
+    port_out(0x21, 0xfe);
+    port_out(0xa1, 0xff);
+    serial_write(b"NORTHSTAR_TIMER_READY hz=100 vector=32\r\n");
 }
 
 fn serial_init() {
@@ -600,7 +634,7 @@ unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
             error_code: 0,
             rip: user_rip,
             cs: USER_CODE_SELECTOR,
-            rflags: 0x2, // reserved bit only: IF=0, IOPL=0, DF=0
+            rflags: 0x202, // reserved bit + IF; IOPL=0 and DF=0
             rsp: USER_STACK_TOP,
             ss: USER_DATA_SELECTOR,
         });
@@ -641,6 +675,16 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (0, 5) => {
             unsafe { addr_of_mut!(OBSERVED_ELF_DATA_WRITE).write(true) };
             serial_write(b"NORTHSTAR_ELF_RW_SEGMENT_OK task=2\r\n");
+            0
+        }
+        (0, 6) => {
+            unsafe { addr_of_mut!(OBSERVED_TIMER_A_DONE).write(true) };
+            serial_write(b"NORTHSTAR_TIMER_TASK_DONE task=2\r\n");
+            0
+        }
+        (1, 7) => {
+            unsafe { addr_of_mut!(OBSERVED_TIMER_B_DONE).write(true) };
+            serial_write(b"NORTHSTAR_TIMER_TASK_DONE task=3\r\n");
             0
         }
         _ => {
@@ -704,6 +748,87 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
         }
     }
     core::ptr::null_mut()
+}
+
+fn handle_timer_interrupt(frame: &mut TrapFrame) -> *mut TrapFrame {
+    // Acknowledge IRQ0 before any context switch so the master PIC can deliver
+    // later ticks while this user task is running.
+    port_out(0x20, 0x20);
+    let ticks = unsafe {
+        let value = addr_of!(OBSERVED_TIMER_TICKS).read().saturating_add(1);
+        addr_of_mut!(OBSERVED_TIMER_TICKS).write(value);
+        value
+    };
+    if ticks == 1 {
+        serial_write(b"NORTHSTAR_TIMER_TICK count=1 current=");
+        serial_write_u32(current_id());
+        serial_write(b"\r\n");
+    }
+
+    let current = current_index();
+    let next = (current + 1) % 2;
+    let current_runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[current] };
+    let next_runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[next] };
+    let runnable_peer = {
+        let kernel = unsafe { kernel_mut() };
+        kernel
+            .task_record(current_runtime.task_id)
+            .is_some_and(|task| task.state == TaskState::Running)
+            && kernel
+                .task_record(next_runtime.task_id)
+                .is_some_and(|task| task.state == TaskState::Ready)
+    };
+    if !runnable_peer {
+        return frame;
+    }
+
+    let frame_ptr = frame as *mut TrapFrame;
+    unsafe {
+        let tasks = addr_of_mut!(RUNTIME_TASKS).cast::<RuntimeTask>();
+        let mut interrupted = tasks.add(current).read();
+        interrupted.saved_frame = frame_ptr;
+        tasks.add(current).write(interrupted);
+
+        let mut selected = tasks.add(next).read();
+        if selected.saved_frame.is_null() {
+            selected.saved_frame = make_initial_frame(next, selected.user_entry);
+            tasks.add(next).write(selected);
+        }
+    }
+
+    let transition = unsafe {
+        kernel_mut().timer_preempt(current_runtime.task_id.get(), next_runtime.task_id.get())
+    };
+    if transition.is_err() {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL timer_preempt_transition\r\n");
+        exit_qemu(0x11);
+    }
+
+    let selected = unsafe { addr_of!(RUNTIME_TASKS).read()[next] };
+    let preemptions = unsafe {
+        let value = addr_of!(OBSERVED_TIMER_PREEMPTIONS)
+            .read()
+            .saturating_add(1);
+        addr_of_mut!(OBSERVED_TIMER_PREEMPTIONS).write(value);
+        value
+    };
+    unsafe {
+        addr_of_mut!(CURRENT_TASK_INDEX).write(next);
+        addr_of_mut!(CURRENT_TASK_ID).write(selected.task_id.get());
+        addr_of_mut!(OBSERVED_SWITCHES).write(addr_of!(OBSERVED_SWITCHES).read() + 1);
+        set_tss_rsp0(selected.kernel_stack_top);
+        asm!("mov cr3, {}", in(reg) selected.cr3, options(nostack, preserves_flags));
+    }
+    if preemptions <= 4 {
+        serial_write(b"NORTHSTAR_TIMER_PREEMPT from=");
+        serial_write_u32(current_runtime.task_id.get());
+        serial_write(b" to=");
+        serial_write_u32(selected.task_id.get());
+        serial_write(b" tick=");
+        serial_write_u32(ticks);
+        serial_write(b"\r\n");
+    }
+    selected.saved_frame
 }
 
 fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
@@ -866,6 +991,7 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     }
     match frame.vector {
         IDT_SYSCALL_VECTOR => handle_syscall(frame),
+        IDT_TIMER_VECTOR => handle_timer_interrupt(frame),
         14 | 13 | 6 | 0 => handle_user_fault(frame),
         vector => {
             serial_write(b"NORTHSTAR_USER_EXCEPTION task=");
@@ -878,6 +1004,7 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     }
 }
 
+#[cfg(not(northstar_timer_preemption_test))]
 fn audit_contains(
     kernel: &Kernel,
     operation: Operation,
@@ -895,6 +1022,7 @@ fn audit_contains(
         })
 }
 
+#[cfg(not(northstar_timer_preemption_test))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
     let kernel = unsafe { kernel_mut() };
@@ -963,6 +1091,42 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_timer_preemption_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let task_a = kernel.task_record(tasks[0].task_id);
+    let task_b = kernel.task_record(tasks[1].task_id);
+    let ticks = unsafe { addr_of!(OBSERVED_TIMER_TICKS).read() };
+    let preemptions = unsafe { addr_of!(OBSERVED_TIMER_PREEMPTIONS).read() };
+    let core_preemptions = kernel.timer_preemptions();
+    let all_observed = task_a.is_some_and(|task| task.state == TaskState::Exited)
+        && task_b.is_some_and(|task| task.state == TaskState::Exited)
+        && unsafe { addr_of!(OBSERVED_TIMER_A_DONE).read() }
+        && unsafe { addr_of!(OBSERVED_TIMER_B_DONE).read() }
+        && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
+        && ticks >= 2
+        && preemptions >= 2
+        && core_preemptions >= 2;
+    if all_observed {
+        serial_write(b"NORTHSTAR_TIMER_SCHEDULER_EVIDENCE ticks=");
+        serial_write_u32(ticks);
+        serial_write(b" timer_preemptions=");
+        serial_write_u32(preemptions);
+        serial_write(b" core_preemptions=");
+        serial_write_u32(core_preemptions.min(u32::MAX as u64) as u32);
+        serial_write(b"\r\nNORTHSTAR_TIMER_PREEMPTION_OK\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_KERNEL_FAIL timer_final_invariant_check ticks=");
+    serial_write_u32(ticks);
+    serial_write(b" preemptions=");
+    serial_write_u32(preemptions);
+    serial_write(b"\r\n");
+    exit_qemu(0x11)
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main() -> ! {
     serial_init();
@@ -1014,7 +1178,12 @@ extern "C" fn kernel_main() -> ! {
     let elf_bytes = match boot_user_elf_bytes() {
         Some(bytes) => bytes,
         None => {
-            serial_write(b"NORTHSTAR_ELF_REJECTED reason=BootMetadata\r\n");
+            let size = unsafe { (BOOT_ELF_SIZE_ADDR as *const u32).read_unaligned() };
+            serial_write(b"NORTHSTAR_ELF_BOOTINFO bytes=");
+            serial_write_u32(size);
+            serial_write(b" max=");
+            serial_write_u32(USER_ELF_MAX_BYTES as u32);
+            serial_write(b"\r\nNORTHSTAR_ELF_REJECTED reason=BootMetadata\r\n");
             exit_qemu(0x12);
         }
     };
@@ -1037,6 +1206,7 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     install_tss_and_idt();
+    initialize_pic_pit();
     if !matches!(
         root_dispatch(&mut kernel, Syscall::StartTask { task_id: task_a }),
         Ok(KernelReply::TaskStarted(_))

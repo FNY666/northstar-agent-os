@@ -12,7 +12,7 @@ _start:
     movw %ax, %ss
     movw $0xfff0, %sp
 
-    lgdt gdt_descriptor
+    addr32 lgdt gdt_descriptor
     movl %cr0, %eax
     orl $0x1, %eax
     movl %eax, %cr0
@@ -23,9 +23,6 @@ _start:
 
 .code32
 protected_mode_entry:
-    movw $0x00e9, %dx
-    movb $'C', %al
-    outb %al, %dx
     movw $0x10, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -33,9 +30,9 @@ protected_mode_entry:
     movl $0xA0000, %esp
 
     /* Preserve the sector-appended external ELF before clearing kernel BSS.
-       The boot sector stores its load address at 0x604 and byte count at 0x600. */
+       The boot sector stores its physical load address at 0x604 and byte count at 0x600. */
     cld
-    movzwl 0x0604, %esi
+    movl 0x0604, %esi
     movl $0x00080000, %edi
     movl 0x0600, %ecx
     rep movsb
@@ -87,9 +84,6 @@ protected_mode_entry:
 
 .code64
 long_mode_entry:
-    movw $0x00e9, %dx
-    movb $'D', %al
-    outb %al, %dx
     movw $0x10, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -194,6 +188,7 @@ ISR_NOERR 28
 ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
+ISR_NOERR 32
 
 .globl isr_syscall
 .type isr_syscall,@function
@@ -274,7 +269,8 @@ isr_stub_table:
     .quad isr_8, isr_9, isr_10, isr_11, isr_12, isr_13, isr_14, isr_15
     .quad isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23
     .quad isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31
-    .rept 96
+    .quad isr_32
+    .rept 95
     .quad isr_unexpected
     .endr
     .quad isr_syscall
