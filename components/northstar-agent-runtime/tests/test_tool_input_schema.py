@@ -127,7 +127,10 @@ class ToolInputSchemaTests(unittest.TestCase):
         with self.assertRaises(ToolInputSchemaError):
             validate_tool_input({"value": {"flag": 1}}, schema)
 
-    @unittest.skipIf(tool_input_schema._jsonschema is None, "install the json-schema extra")
+    @unittest.skipIf(
+        tool_input_schema._jsonschema is None or tool_input_schema._safe_regex is None,
+        "install the json-schema extra (jsonschema AND regex)",
+    )
     def test_draft_2020_local_refs_and_regex_are_supported(self):
         schema = {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -149,7 +152,10 @@ class ToolInputSchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolInputSchemaError, "remote JSON Schema references are disabled"):
             validate_tool_input({}, schema)
 
-    @unittest.skipIf(tool_input_schema._jsonschema is None, "install the json-schema extra")
+    @unittest.skipIf(
+        tool_input_schema._jsonschema is None or tool_input_schema._safe_regex is None,
+        "install the json-schema extra (jsonschema AND regex)",
+    )
     def test_regex_backtracking_is_bounded(self):
         schema = {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -159,7 +165,10 @@ class ToolInputSchemaTests(unittest.TestCase):
         with self.assertRaises(ToolInputSchemaError):
             validate_tool_input({"value": "a" * 5000 + "!"}, schema)
 
-    @unittest.skipIf(tool_input_schema._jsonschema is None, "install the json-schema extra")
+    @unittest.skipIf(
+        tool_input_schema._jsonschema is None or tool_input_schema._safe_regex is None,
+        "install the json-schema extra (jsonschema AND regex)",
+    )
     def test_regex_timeout_cannot_be_treated_as_a_failed_one_of_branch(self):
         schema = {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -176,7 +185,10 @@ class ToolInputSchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolInputSchemaError, "timed out|time budget"):
             validate_tool_input({"value": "a" * 5000 + "!"}, schema)
 
-    @unittest.skipIf(tool_input_schema._jsonschema is None, "install the json-schema extra")
+    @unittest.skipIf(
+        tool_input_schema._jsonschema is None or tool_input_schema._safe_regex is None,
+        "install the json-schema extra (jsonschema AND regex)",
+    )
     def test_pattern_properties_validate_matched_keys(self):
         schema = {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
