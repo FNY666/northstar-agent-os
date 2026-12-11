@@ -1877,6 +1877,147 @@ def suite_count_drift(root: Path = ROOT) -> list[str]:
     return problems
 
 
+#: The results table's row for the repository's OWN suite.  Its suite
+#: name is a directory, which is why ``suite_count_drift`` skips it.
+_REPOSITORY_SUITE_ROW = re.compile(
+    r"^\|\s*`tests/`[^|]*?(?P<count>\d+)\s+tests?\b",
+    re.MULTILINE,
+)
+
+
+#: The pattern the CI runner selects the repository's test files with.
+#: Pinned against ``.github/workflows/test.yml`` by a test.
+TEST_FILE_PATTERN = "test_*.py"
+
+
+def _repository_test_files(root: Path) -> list[Path]:
+    """The repository's own test files, by the runner's own pattern.
+
+    ``.github/workflows/test.yml`` runs
+    ``python -m unittest discover -s tests -p 'test_*.py'``, so the
+    repository's test total is the set of files that pattern selects.
+
+    The pattern is written here, and PINNED to the runner's by a test
+    in ``tests/test_agent_text_measurements.py``: a change to the
+    workflow's pattern would otherwise leave this derivation quietly
+    counting a different set of files than CI runs.
+    """
+    return sorted((root / "tests").glob(TEST_FILE_PATTERN))
+
+
+def _repository_test_total(root: Path) -> tuple[int | None, list[str]]:
+    """How many tests the repository's own suite holds, DERIVED.
+
+    The total is derived, not measured, because it is a property of the
+    source: it is the sum over ``tests/test_*.py`` of the number of
+    ``test`` methods each file defines.
+
+    Two facts make this derivation trustworthy, and both were measured
+    before the guard was written:
+
+    * ``ast`` counts the same tests that ``unittest discover``
+      resolves -- the loader collects the same functions this counts,
+      because a test method is a function whose name starts with
+      ``test``; and
+    * ``pytest --collect-only`` collects the same tests again.
+
+    So "derived" and "measured" are the same number here, which is
+    what lets the report state one and the guard check it.  The
+    agreement is asserted by a test rather than recorded here: a
+    number written in this docstring would rot exactly the way the
+    report's number used to.
+
+    The second element of the return value lists the files that could
+    not be parsed.  A file that does not parse yields NO count, and a
+    guard that counted it as an empty one would call a broken file a
+    file with no tests -- and the total it derived would be wrong in a
+    way no reader could see.
+    """
+    files = _repository_test_files(root)
+    if not files:
+        return None, []
+    total = 0
+    broken: list[str] = []
+    for path in files:
+        count = _count_test_methods(path)
+        if count is None:
+            broken.append(str(path.relative_to(root)))
+            continue
+        total += count
+    if broken:
+        return None, broken
+    return total, []
+
+
+def _stated_repository_total(text: str) -> int | None:
+    """The repository's test total as the results table states it."""
+    section = _section(text, "Test results")
+    if not section:
+        return None
+    match = _REPOSITORY_SUITE_ROW.search(section)
+    if match is None:
+        return None
+    return int(match.group("count"))
+
+
+def repository_total_drift(root: Path = ROOT) -> list[str]:
+    """The results table's repository total must be the DERIVED total.
+
+    The verification window found the gap this check closes
+    (§13.10, item 4).  The results table states the repository's own
+    test total, and NO check looked at it: ``suite_count_drift`` skips
+    a row whose suite is a DIRECTORY, on the sound ground that a
+    component suite's count is "measured, not derived".
+
+    That ground is right for a component and wrong here.  The
+    repository's own total IS derivable -- it is the sum of the
+    ``test`` methods in ``tests/test_*.py`` -- and it was checked by
+    nothing.  So a test added anywhere in ``tests/`` would move the
+    real total, leave the report's number where it was, and do so
+    SILENTLY, because the one check that reads that row steps over it.
+
+    This check derives the total and holds the report to it.  It also
+    reports the two ways it can be unable to: a report that stops
+    stating the total, and a test file that does not parse.  Both are
+    failures of the check's premise, and a check whose premise has
+    failed must say so rather than pass quietly.
+    """
+    problems: list[str] = []
+    section = _require_section(root, "Test results", problems)
+    if not section:
+        return problems
+
+    stated = _stated_repository_total(_report_text(root))
+    if stated is None:
+        problems.append(
+            "the results table states no repository test total, so the "
+            "repository suite's size cannot be checked against the tree"
+        )
+        return problems
+
+    derived, broken = _repository_test_total(root)
+    if broken:
+        problems.append(
+            "these test files do not parse, so the repository test total "
+            "cannot be derived and the stated total (%d) cannot be "
+            "checked: %s" % (stated, ", ".join(broken))
+        )
+        return problems
+    if derived is None:
+        problems.append(
+            "the repository holds no test files, so the stated total (%d) "
+            "cannot be checked" % stated
+        )
+        return problems
+
+    if derived != stated:
+        problems.append(
+            "the results table says the repository suite has %d tests; "
+            "the tree holds %d" % (stated, derived)
+        )
+    return problems
+
+
 def _count_test_methods(path: Path) -> int | None:
     """How many ``test`` methods a test file defines, by parsing it.
 
@@ -2017,6 +2158,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(leak_audit_drift(root))
     problems.extend(gitignore_count_drift(root))
     problems.extend(suite_count_drift(root))
+    problems.extend(repository_total_drift(root))
     problems.extend(snapshot_path_drift(root))
     return problems
 

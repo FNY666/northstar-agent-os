@@ -366,6 +366,78 @@ repository takes two to three minutes (133 s and 181 s on two runs), so
 the CLI check reads the instrument and the whole-tree coverage lives in
 the test suite, which runs it once.
 
+### 2.2 The repository's own test total, derived and pinned
+
+The verification window found a number in this report that no check
+looked at (§13.10, item 4).  The results table states the repository
+suite's size — the count in the `tests/` row of §8 — in a row whose
+suite is a DIRECTORY, ``tests/``.  And ``suite_count_drift`` skips a
+directory row, on the sound ground that a component suite's count is
+*measured, not derived*: what ``unittest discover`` runs is what the
+loader resolves, so it depends on what imports succeed and is not a
+property of the source.
+
+That ground is right for a component and wrong for the repository's own
+suite.  **The repository's total IS derivable.**  It is the sum over
+``tests/test_*.py`` of the ``test`` methods each file defines, and the
+AST can count them exactly.  Three independent counts agree, measured
+before the guard was written:
+
+| Count | Agrees with the others |
+|---|---|
+| `ast` over `tests/test_*.py` | yes |
+| `python -m unittest discover -s tests -p 'test_*.py'` | yes |
+| `python -m pytest --collect-only tests` | yes |
+
+(The agreement is asserted by a test rather than recorded here: a
+number written in this section would rot exactly the way the report's
+number did.)
+
+So "derived" and "measured" are the same number here, which is what
+lets the report state one and a guard check it.  `repository_total_drift`
+now derives the total and holds the report to it, and reports the two
+ways it can be unable to: a report that stops stating the total, and a
+test file that does not parse.  Both are failures of the check's
+premise, and a check whose premise has failed must say so rather than
+pass quietly.
+
+The counting rule is itself a copy that could drift, so it is pinned
+too: the derivation's file pattern is asserted against the pattern
+``.github/workflows/test.yml`` actually runs with.  A change to the
+workflow's pattern would otherwise leave the derivation counting a
+suite CI does not run.
+
+### 2.3 A control that failed as an ERROR, not a FAILURE
+
+The same window found a diagnostic that was weaker than it needed to be
+(§13.10, item 5).  The duplicate guard's coverage control compares the
+scan's file list against git's index, and it did so with
+``check=True``.  ``git ls-files`` exits 128 outside a repository, so the
+call raised ``CalledProcessError`` — and under the runner CI uses for
+that file (``python -m unittest``) that is reported as an **ERROR**, not
+a FAILURE.
+
+The assertion was sound; git's index is the right thing to compare
+against.  But an error aborts a test file's accounting in a way a
+failure does not, and the message the reader saw was a subprocess
+traceback where a sentence should be.  The control now makes the git
+call explicit and turns its failure into an assertion that says what
+is missing:
+
+```
+the coverage control needs git's index, but `git ls-files` failed in
+/tmp (exit 128): ['fatal: not a git repository ...']
+This control compares the scan against the files the repository tracks,
+so it cannot run outside a git repository.
+```
+
+The control is unchanged in substance — it still compares the scan
+against what the repository tracks — and it now FAILS where it used to
+ERROR.  The tests that prove it run the control's own code path against
+a directory that is deliberately not a repository, and assert the
+exception type explicitly, so a regression to the old behaviour fails
+rather than passing.
+
 ### The test-file convention
 
 The logic lives in modules, not in test files, and the tests exercise
@@ -1302,17 +1374,17 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 460 tests) | 459 pass, 1 fail |
+| `tests/` (repository documentation, 471 tests) | 470 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
 | `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
-| `tests/test_agent_text_measurements.py` | OK — 81 tests |
+| `tests/test_agent_text_measurements.py` | OK — 89 tests |
 | `tests/test_agent_text_inventory.py` | OK — 22 tests |
 | `tests/test_agent_text_rules.py` | OK — 12 tests |
 | `tests/test_agent_text_vocabulary.py` | OK — 10 tests |
-| `tests/test_duplicate_definitions.py` | OK — 15 tests |
+| `tests/test_duplicate_definitions.py` | OK — 18 tests |
 | `make bench` | budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline** |
 
 The runtime component suite is **not green**, and did not become red

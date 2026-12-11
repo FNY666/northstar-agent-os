@@ -968,6 +968,7 @@ class SilentPassTests(unittest.TestCase):
         ("pruning_breakdown_drift", "The finding the measurement produced"),
         ("total_drift", "What was pruned"),
         ("suite_count_drift", "Test results"),
+        ("repository_total_drift", "Test results"),
         ("snapshot_path_drift", "The conditions"),
         ("diff_scope_drift", "Test results"),
     )
@@ -1010,6 +1011,16 @@ class SilentPassTests(unittest.TestCase):
             target = directory / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / relative, target)
+        # The repository-total check DERIVES the suite's size from the
+        # test FILES, not from the rows the table names.  So the tree
+        # needs every test file the runner's own pattern selects, or
+        # the derivation sees a subset and the sweep's "the real tree
+        # is quiet" half fails for a reason that has nothing to do with
+        # the report.
+        tests = directory / "tests"
+        tests.mkdir(parents=True, exist_ok=True)
+        for source in sorted((ROOT / "tests").glob("test_*.py")):
+            shutil.copy2(source, tests / source.name)
         component = directory / "components" / "northstar-agent-runtime" / "tests"
         component.mkdir(parents=True, exist_ok=True)
         (component / "test_placeholder.py").write_text(
@@ -1237,6 +1248,260 @@ class GitignoreCountDriftTests(unittest.TestCase):
         self.assertEqual(measurements.gitignore_count_drift(ROOT), [])
 
 
+class RepositoryTotalDriftTests(unittest.TestCase):
+    """The repository suite's own TOTAL must be checked, not trusted.
+
+    The verification window found the gap this class closes
+    (§13.10, item 4).  The results table states the repository's test
+    total in a row whose suite is a DIRECTORY, ``tests/``.  And
+    ``suite_count_drift`` SKIPS a directory row: a component suite's
+    count is "measured, not derived", so the check only verifies the
+    directory holds tests.
+
+    That reasoning is right for a COMPONENT, whose count depends on
+    what ``unittest discover`` resolves.  It is wrong for the
+    repository's OWN suite, whose total IS derivable: it is the sum of
+    the ``test`` methods in ``tests/test_*.py``, and the AST can count
+    them exactly.
+
+    So the total was stated, and checked by nothing.  A test added
+    anywhere in ``tests/`` would move the real total and leave the
+    report's number where it was -- silently, because the row that
+    would have caught it was skipped.
+
+    The guard DERIVES the total and holds the report to it.  It does
+    not guess the counting rule: the rule is stated in the report, so
+    the report can be checked against it.
+    """
+
+    def _state_total(self, tree: Path, total: int) -> None:
+        """Rewrite the report's repository total to ``total``."""
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        stated = measurements._stated_repository_total(text)
+        self.assertIsNotNone(stated)
+        report.write_text(
+            text.replace("%d tests" % stated, "%d tests" % total, 1),
+            encoding="utf-8",
+        )
+
+    def _tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-repo-total-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        # The guard derives the total from the test FILES, so the
+        # throwaway tree needs them.
+        tests = directory / "tests"
+        tests.mkdir(parents=True, exist_ok=True)
+        for source in sorted((ROOT / "tests").glob("test_*.py")):
+            shutil.copy2(source, tests / source.name)
+        return directory
+
+    def test_the_derived_total_equals_the_measured_total(self):
+        """Derived and MEASURED must be the same number.
+
+        The guard's whole claim is that the repository's total is
+        *derivable* -- that the number the report states can be
+        computed from the source rather than merely observed.  That
+        claim is only worth anything if the derivation agrees with
+        what the runner actually collects, so the agreement is
+        measured here rather than asserted in prose.
+
+        ``unittest discover`` is the runner CI uses, and it is the
+        measurement that matters: if the derivation counted a
+        different set of tests than the runner runs, the guard would
+        be checking the report against a number CI never produces.
+        """
+        import unittest as unittest_module
+
+        loader = unittest_module.TestLoader()
+        suite = loader.discover(str(ROOT / "tests"), pattern=measurements.TEST_FILE_PATTERN)
+
+        def _count(node) -> int:
+            total = 0
+            for item in node:
+                if isinstance(item, unittest_module.TestSuite):
+                    total += _count(item)
+                else:
+                    total += 1
+            return total
+
+        measured = _count(suite)
+        derived, broken = measurements._repository_test_total(ROOT)
+        self.assertEqual(broken, [])
+        self.assertIsNotNone(derived)
+        self.assertEqual(
+            derived,
+            measured,
+            "the derived total (%d) and the measured total (%d) disagree, "
+            "so the derivation is not counting what the runner runs"
+            % (derived, measured),
+        )
+
+    def test_the_derivation_uses_the_runners_own_pattern(self):
+        """The derivation must count the files CI actually runs.
+
+        The repository's test total is derived by globbing
+        ``tests/test_*.py``.  That glob is a COPY of the pattern CI
+        runs with, and a copy that drifts from its source is the exact
+        defect class this module exists to catch -- with the copy in
+        the guard rather than in the report.
+
+        So the pattern is pinned to the workflow that runs it.  If CI
+        ever selects a different set of files, this fails rather than
+        leaving the derivation counting a suite CI does not run.
+        """
+        workflow = ROOT / ".github/workflows/test.yml"
+        self.assertTrue(workflow.is_file(), "the CI workflow is not in the tree")
+        text = workflow.read_text(encoding="utf-8")
+        self.assertIn(
+            "unittest discover -s tests -p '%s'" % measurements.TEST_FILE_PATTERN,
+            text,
+            "the CI runner no longer selects test files with the "
+            "pattern this guard derives its total from: %r"
+            % measurements.TEST_FILE_PATTERN,
+        )
+        # And the derivation must actually use that pattern.
+        files = measurements._repository_test_files(ROOT)
+        self.assertTrue(files, "the derivation selected no files at all")
+        for path in files:
+            self.assertTrue(
+                path.name.startswith("test_"),
+                "the derivation selected a file the runner would not: %s" % path,
+            )
+
+    def test_the_real_tree_has_no_total_drift(self):
+        self.assertEqual(measurements.repository_total_drift(ROOT), [])
+
+    def test_the_derived_total_is_the_real_total(self):
+        """The derivation must produce the number the report states.
+
+        This is the control for the guard: if the derivation were
+        wrong, the guard would be comparing the report against a wrong
+        number, and the two would agree while both were wrong.
+        """
+        derived, broken = measurements._repository_test_total(ROOT)
+        self.assertEqual(broken, [], "the derivation could not read every file")
+        self.assertIsNotNone(derived, "the total could not be derived")
+        self.assertGreater(derived, 0, "the derivation found no tests at all")
+        text = measurements._report_text(ROOT)
+        stated = measurements._stated_repository_total(text)
+        self.assertIsNotNone(stated, "the report states no repository total")
+        self.assertEqual(
+            derived,
+            stated,
+            "the derived total (%d) and the stated total (%d) disagree"
+            % (derived, stated),
+        )
+
+    def test_a_wrong_total_is_reported(self):
+        """The defect this class exists to catch, planted back."""
+        tree = self._tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        stated = measurements._stated_repository_total(text)
+        self.assertIsNotNone(stated)
+        planted = text.replace(
+            "%d tests" % stated, "%d tests" % (stated + 1), 1
+        )
+        self.assertNotEqual(planted, text, "the plant did not match the report")
+        report.write_text(planted, encoding="utf-8")
+        problems = measurements.repository_total_drift(tree)
+        self.assertTrue(problems, "the wrong repository total was not reported")
+        joined = " ".join(problems)
+        self.assertIn(str(stated + 1), joined)
+
+    def test_a_test_added_to_the_tree_moves_the_total(self):
+        """Non-vacuity control: the guard must FAIL when a test lands.
+
+        The failure mode this guards against is silent: a test is added
+        to ``tests/``, the real total moves, and the report's number
+        does not.  So the control starts from a tree whose report states
+        the RIGHT total -- quiet -- adds a test file, and requires the
+        guard to complain.
+
+        Starting from a quiet tree is what makes this non-vacuous: a
+        guard that always complained would pass this control too, and
+        so would one that never derived anything.  The assertion is
+        that the verdict flips because of the added file and nothing
+        else.
+        """
+        tree = self._tree()
+        # Make the tree QUIET: state the total the tree actually has.
+        derived, broken = measurements._repository_test_total(tree)
+        self.assertEqual(broken, [])
+        self.assertIsNotNone(derived)
+        self._state_total(tree, derived)
+        self.assertEqual(
+            measurements.repository_total_drift(tree),
+            [],
+            "the control tree could not be made quiet, so the rest of "
+            "this test would prove nothing",
+        )
+
+        added = tree / "tests/test_b173_added.py"
+        added.write_text(
+            "import unittest\n\n\n"
+            "class AddedTests(unittest.TestCase):\n"
+            "    def test_added(self):\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        moved, broken = measurements._repository_test_total(tree)
+        self.assertEqual(broken, [])
+        self.assertEqual(
+            moved,
+            derived + 1,
+            "adding a test file did not move the derived total",
+        )
+        problems = measurements.repository_total_drift(tree)
+        self.assertTrue(
+            problems,
+            "adding a test to the tree did not move the guard's verdict",
+        )
+        joined = " ".join(problems)
+        self.assertIn(str(derived), joined)
+        self.assertIn(str(moved), joined)
+        self.assertNotIn("parse", joined)
+
+    def test_a_total_that_is_not_stated_is_reported(self):
+        """A report that stops stating the total cannot be checked.
+
+        The check's failure mode must never be silence: if the report
+        drops the number, the guard has to say so rather than quietly
+        pass on a claim that is no longer there.
+        """
+        tree = self._tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        stated = measurements._stated_repository_total(text)
+        self.assertIsNotNone(stated)
+        report.write_text(
+            text.replace("%d tests" % stated, "some tests", 1),
+            encoding="utf-8",
+        )
+        problems = measurements.repository_total_drift(tree)
+        self.assertTrue(problems, "the missing total was not reported")
+        self.assertIn("no repository test total", " ".join(problems))
+
+    def test_a_test_file_that_does_not_parse_is_reported(self):
+        """An unparseable test file makes the total underivable.
+
+        A guard that counted an unreadable file as an empty one would
+        call a broken file a file with no tests, and the total it
+        derived would be wrong in a way no reader could see.
+        """
+        tree = self._tree()
+        (tree / "tests/test_b173_broken.py").write_text(
+            "def broken(:\n", encoding="utf-8"
+        )
+        problems = measurements.repository_total_drift(tree)
+        self.assertTrue(problems, "an unparseable test file was not reported")
+        self.assertIn("do not parse", " ".join(problems))
+        self.assertIn("test_b173_broken.py", " ".join(problems))
+
+
 class SuiteCountDriftTests(unittest.TestCase):
     """The results table's per-suite test counts must be the real counts.
 
@@ -1317,8 +1582,17 @@ class SuiteCountDriftTests(unittest.TestCase):
         # The row has to go INSIDE the table: a row appended after the
         # table is not in the section the check reads, and a plant that
         # lands outside the claim proves nothing.
-        marker = "| `tests/test_duplicate_definitions.py` | OK — 15 tests |"
-        self.assertIn(marker, text, "the results table row moved")
+        # The row is DERIVED from the report, not written here: a
+        # hard-coded count rots the moment a test is added, which is
+        # the very defect this class exists to catch -- and did, in
+        # the copy that sat in this line.
+        match = re.search(
+            r"^\| `tests/test_duplicate_definitions\.py` \| OK — \d+ tests \|$",
+            text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(match, "the results table row moved")
+        marker = match.group(0)
         report.write_text(
             text.replace(
                 marker,

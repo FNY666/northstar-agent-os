@@ -98,6 +98,9 @@ pins is about DEFINITIONS, and it says so.
 from __future__ import annotations
 
 import ast
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -149,8 +152,8 @@ EXCLUDED_DIR_NAMES = frozenset(
 )
 
 
-def _source_files() -> list[Path]:
-    """Every ``.py`` file that is part of the repository's own source.
+def _source_files_in(root: Path) -> list[Path]:
+    """Every ``.py`` file under ``root`` that is part of the source.
 
     The list of directories is the one above, and the walk is a plain
     ``rglob``.  Both facts are checked by the tests below: a scan whose
@@ -160,15 +163,20 @@ def _source_files() -> list[Path]:
     """
     found: list[Path] = []
     for name in SOURCE_DIRS:
-        base = ROOT / name
+        base = root / name
         if not base.is_dir():
             continue
         for path in base.rglob("*.py"):
-            relative = path.relative_to(ROOT)
+            relative = path.relative_to(root)
             if EXCLUDED_DIR_NAMES.intersection(relative.parts):
                 continue
             found.append(path)
     return sorted(found)
+
+
+def _source_files() -> list[Path]:
+    """Every ``.py`` file that is part of the repository's own source."""
+    return _source_files_in(ROOT)
 
 
 def duplicate_top_level_definitions(source: str) -> list[tuple[str, bool]]:
@@ -217,6 +225,58 @@ def _load(path: Path, name: str):
     spec.loader.exec_module(module)
     return module
 
+
+
+def _assert_scan_covers_tracked(root: Path = ROOT) -> None:
+    """Every tracked Python file must be inside the scan.
+
+    The scan's coverage is the thing this file pins, and git's index
+    is the ground truth for what the repository tracks.  A tracked file
+    under a directory the scan does not walk is a hole, and a hole that
+    opens because somebody added a directory is how this guard was
+    blind for two rounds.
+
+    The comparison needs git, and git is not always there: a checkout
+    of a single file, an unpacked source tree, a CI step that runs the
+    tests outside a repository.  In that case ``git ls-files`` exits
+    128, and the old code let the ``CalledProcessError`` escape -- an
+    ERROR under the runner CI uses, with a subprocess traceback where
+    a sentence should be.
+
+    So the git call is made explicit, and its failure becomes an
+    assertion with a message that says what is missing.  The control
+    now FAILS where it used to ERROR, and says why.
+    """
+    result = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "*.py"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            "the coverage control needs git's index, but `git ls-files` "
+            "failed in %s (exit %d): %s\n"
+            "This control compares the scan against the files the "
+            "repository tracks, so it cannot run outside a git "
+            "repository."
+            % (
+                root,
+                result.returncode,
+                (result.stderr or "").strip().splitlines()[:1],
+            )
+        )
+    tracked = result.stdout.split()
+    scanned = {str(path.relative_to(root)) for path in _source_files_in(root)}
+    # A tracked file under a directory the scan does not walk is a
+    # hole.  `examples/demo/workspace/.northstar/` is inside
+    # `examples/`, which IS walked, so it is not a hole.
+    uncovered = sorted(set(tracked) - scanned)
+    if uncovered:
+        raise AssertionError(
+            "these tracked Python files are not scanned, so a duplicate "
+            "definition in them is invisible: %s" % uncovered[:20]
+        )
 
 
 class DuplicateDefinitionTests(unittest.TestCase):
@@ -319,29 +379,10 @@ class ScanCoverageTests(unittest.TestCase):
         scan's file list against git's own index closes that door for
         every future directory.
         """
-        import subprocess
-
-        tracked = subprocess.run(
-            ["git", "ls-files", "*.py"],
-            cwd=str(ROOT),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            check=True,
-        ).stdout.split()
-        scanned = {
-            str(path.relative_to(ROOT)) for path in _source_files()
-        }
-        # A tracked file under a directory the scan does not walk is a
-        # hole.  `examples/demo/workspace/.northstar/` is inside
-        # `examples/`, which IS walked, so it is not a hole.
-        uncovered = sorted(set(tracked) - scanned)
-        self.assertEqual(
-            uncovered,
-            [],
-            "these tracked Python files are not scanned, so a duplicate "
-            "definition in them is invisible: %s" % uncovered[:20],
-        )
+        # The comparison and its diagnostic live in one place, so the
+        # control and the tests that exercise the diagnostic are the
+        # same code path rather than two copies that can drift.
+        _assert_scan_covers_tracked(ROOT)
 
     def test_the_scan_reaches_the_guard_module_itself(self):
         """The instrument must be inside the instrument's own scan.
@@ -362,6 +403,104 @@ class ScanCoverageTests(unittest.TestCase):
             "the repository-wide scan does not reach the audit's guard "
             "module, so a duplicate definition in it is invisible",
         )
+
+
+class OutOfRepositoryDiagnosticTests(unittest.TestCase):
+    """Outside a git repository the coverage control must FAIL, not ERROR.
+
+    The verification window found this (§13.10, item 5).  The coverage
+    control compares the scan's file list against git's own index, and
+    it did so with ``check=True``.  ``git ls-files`` exits 128 outside a
+    repository, so the call raised ``CalledProcessError``, and under
+    the runner CI uses for this file (``python -m unittest``) that is
+    reported as an ERROR, not a FAILURE.
+
+    The difference is not cosmetic.  An error in a test file aborts
+    the run's accounting in a way a failure does not, and the message
+    the reader sees is a subprocess traceback rather than a sentence
+    about what the control was trying to establish.  The ASSERTION is
+    sound -- git's index is the right thing to compare against; only
+    the DIAGNOSTIC is weaker than it needs to be.
+
+    So the control is given a helper that turns "this is not a git
+    repository" into a clear FAILURE, and these tests prove it: they
+    run the control's own code path against a directory that is
+    deliberately NOT a repository, and require an ``AssertionError``
+    naming the problem.  An error here would be the bug this class
+    exists to close, so the test distinguishes the two explicitly.
+    """
+
+    def _not_a_repository(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="b173-not-a-repo-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        # A directory with no ``.git`` anywhere above it.  ``/tmp`` is
+        # not inside a repository, so the temporary directory is not
+        # either -- but the control reads git's own answer rather than
+        # assuming it, so this is confirmed rather than assumed.
+        result = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--git-dir"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.assertNotEqual(
+            result.returncode,
+            0,
+            "the control directory is inside a git repository, so this "
+            "test would prove nothing",
+        )
+        return directory
+
+    def test_the_control_fails_with_a_clear_message_outside_a_repository(self):
+        """The defect the window found, reproduced and fixed."""
+        directory = self._not_a_repository()
+        with self.assertRaises(AssertionError) as caught:
+            _assert_scan_covers_tracked(directory)
+        message = str(caught.exception)
+        self.assertIn("git", message.lower())
+        self.assertIn("repository", message.lower())
+        self.assertIn(str(directory), message)
+
+    def test_the_control_does_not_raise_a_subprocess_error(self):
+        """The control must not ERROR where it used to.
+
+        ``CalledProcessError`` is an ERROR under unittest; the fix has
+        to turn it into a FAILURE.  Asserting the exact exception type
+        is what pins that: a plain ``assertRaises(Exception)`` would
+        pass for the buggy behaviour too.
+        """
+        directory = self._not_a_repository()
+        try:
+            _assert_scan_covers_tracked(directory)
+        except AssertionError:
+            pass
+        except subprocess.CalledProcessError as error:  # pragma: no cover
+            self.fail(
+                "the control still raises a subprocess error rather than "
+                "failing: %r" % (error,)
+            )
+        else:  # pragma: no cover
+            self.fail("the control did not complain at all")
+
+    def test_the_control_is_quiet_inside_a_real_repository(self):
+        """The fix must not make the control complain where it should not.
+
+        A diagnostic that always fires is as useless as one that never
+        does, so the control is run against the repository itself and
+        required to pass.
+
+        When this file is run OUTSIDE a repository -- a single-file
+        checkout, an unpacked tarball -- the premise does not hold and
+        the test says so rather than failing: the control is *supposed*
+        to complain there, and the test above is what pins that.
+        """
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--git-dir"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if result.returncode != 0:
+            self.skipTest("this checkout is not a git repository")
+        _assert_scan_covers_tracked(ROOT)
 
 
 class RepairedFamilyTests(unittest.TestCase):
