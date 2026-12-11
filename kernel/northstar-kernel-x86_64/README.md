@@ -6,7 +6,7 @@
 
 需要 Rust stable、`x86_64-unknown-none`、GNU binutils、Python 3 和 QEMU x86 系统模拟器：
 
-默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；默认 shell 使用 VGA 80×25 文本控制台和 PS/2 键盘，串口同步镜像输出用于诊断。`run-qemu.sh` 默认把两张镜像都接入 QEMU。进入 shell 后可用 `help`、`list` 和 `run CHILD.ELF`；缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed。FAT16 文件 syscall 仅允许在固定根目录独占新建并顺序追加；不支持覆盖已有文件、分区扫描、子目录或 LFN。
+默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；默认 shell 使用 VGA 80×25 文本控制台和 PS/2 键盘，串口同步镜像输出用于诊断。`run-qemu.sh` 默认把两张镜像都接入 QEMU。shell 提供 `help`、`list`、`cat FILE.TXT`、`write FILE.TXT TEXT` 和 `run NAME.ELF`。`cat` 以 512 字节块读取固定根目录文件，文件上限为 61,440 字节；`write` 只接受非空 ASCII 文本与 FAT16 8.3 名称，整行最多 128 字节，最长 12 字符的文件名下正文最多 109 字节。它只独占创建新文件，不会覆盖或截断同名文件；若创建后写入遇到磁盘空间耗尽，会明确报错且新文件可能保留为空。缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed；FAT16 不支持分区扫描、子目录或 LFN。
 
 `NORTHSTAR_SERIAL_SHELL=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 可启用串口交互后端作兼容/诊断用途。VGA/PS/2 默认路径使用 set-1 扫描码、有界 64-byte 键盘队列及 128-byte 行编辑器；队列饱和会丢弃新字节并让当前行丢弃到 Enter 后恢复。
 
@@ -43,7 +43,7 @@ rustup target add x86_64-unknown-none
 
 默认 `build.sh` 会编译 `src/user_task_root_shell.S`，把 `INIT.ELF` 和磁盘子程序 `CHILD.ELF` 放进生成的 FAT16 根盘；也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换 `INIT.ELF`，并由内核 loader 校验。FAT16 启动直接从 IDE 根盘加载 `INIT.ELF`，不把它追加进 BIOS floppy payload。BIOS stage1 只负责读取固定 4 扇区 stage2；stage2 再逐扇区加载 kernel 与可选 staging ELF。总 payload 的上限由物理载入窗口决定，为 896 扇区（`[0x10000, 0x80000)`）；单独 staging 的软盘 ELF 仍限制为 120 扇区。非 FAT16 的软盘 ELF/兼容路径继续使用 staging ELF，兼容模式选用旧的 `src/user_task_a.S`。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
 
-默认 `run-qemu.sh` 通过 BIOS 冷启动并打开 OS_ROOT shell。`tests/run-root-shell-qemu.sh` 通过 QMP 发送真实 PS/2 按键，验证退格、help、FAT16 文件列表、超长行/路径拒绝、磁盘 ELF 子进程实际运行/等待/回收并回到提示符；还从 QEMU 物理地址 `0xB8000` 读取 VGA 文本缓冲，并回归串口交互和缺盘 fail-closed。兼容模式 `run-qemu.sh` 仍检查原双 CPL3 任务的 ELF、IPC 阻塞/唤醒、权限拒绝、页故障和合法调度切换。负向 ELF QEMU 脚本显式使用兼容模式，分别启动坏 magic 与含 W+X `PT_LOAD` 的 ELF，并要求内核报告拒绝原因后退出。timer 测试仍单独验证 PIT IRQ0 抢占和跨 syscall/抢占的 x87/SSE 状态保留。
+默认 `run-qemu.sh` 通过 BIOS 冷启动并打开 OS_ROOT shell。`tests/run-root-shell-qemu.sh` 通过 QMP 发送 PS/2 按键，验证退格、help、文件列表、`cat`/`write`、最长 8.3 名称、同名拒绝且旧内容不变、非法名/缺失文件、超长行恢复、磁盘 ELF 子进程运行/等待/回收；之后关闭并重新启动 QEMU、挂接同一 IDE 镜像，再用 `cat` 逐字节核验内容持久化。另用隔离的满盘副本检查磁盘满提示及空文件状态，从 QEMU 物理地址 `0xB8000` 读取 VGA 文本，并回归串口交互和缺盘 fail-closed。兼容模式 `run-qemu.sh` 仍检查原双 CPL3 任务的 ELF、IPC 阻塞/唤醒、权限拒绝、页故障和合法调度切换。负向 ELF QEMU 脚本显式使用兼容模式，分别启动坏 magic 与含 W+X `PT_LOAD` 的 ELF，并要求内核报告拒绝原因后退出。timer 测试仍单独验证 PIT IRQ0 抢占和跨 syscall/抢占的 x87/SSE 状态保留。
 
 `tests/run-ata-pio-qemu.sh` 把 BIOS 启动 floppy 与独立 16 MiB primary-master IDE raw 镜像连接到同一 QEMU。内核通过 IDENTIFY 读取 LBA28 容量，实测 LBA 42 的 256-word PIO 写入、FLUSH CACHE 和读回；随后启动全新的 QEMU 进程，只读同一镜像验证冷启动后数据保留。其他阶段检查无盘探测、设备返回的 ATA ERR/错误寄存器，以及容量边界和 LBA28 上界在发出硬件 I/O 前被拒绝。`tests/run-ata-pio-tests.sh` 覆盖状态解析、错误分类、LBA28 范围与有界轮询超时。
 

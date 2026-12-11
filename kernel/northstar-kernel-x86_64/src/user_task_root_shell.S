@@ -32,7 +32,7 @@ shell_read_line:
     jz shell_prompt
 
     cmpq $4, %r12
-    jne check_run_prefix
+    jne check_cat_prefix
     leaq input_buffer(%rip), %rdi
     leaq help_literal(%rip), %rsi
     movq $4, %rcx
@@ -43,6 +43,113 @@ shell_read_line:
     movq $4, %rcx
     repe cmpsb
     je list_files
+check_cat_prefix:
+    cmpq $3, %r12
+    jb check_write_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq cat_literal(%rip), %rsi
+    movq $3, %rcx
+    repe cmpsb
+    jne check_write_prefix
+    cmpq $3, %r12
+    je cat_missing_path
+    cmpb $' ', input_buffer+3(%rip)
+    jne unknown_command
+    cmpq $4, %r12
+    je cat_missing_path
+    leaq input_buffer+4(%rip), %r13
+    movq %r12, %rcx
+    subq $4, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je cat_bad_syntax
+    movq $10, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    js cat_open_failed
+    movq %rax, %r12
+cat_read_loop:
+    movq $11, %rax
+    movq %r12, %rdi
+    leaq cat_buffer(%rip), %rsi
+    movq $512, %rdx
+    int $0x80
+    testq %rax, %rax
+    js cat_read_failed
+    jz cat_eof
+    movq %rax, %r13
+    movq $16, %rax
+    leaq cat_buffer(%rip), %rdi
+    movq %r13, %rsi
+    int $0x80
+    cmpq %r13, %rax
+    jne cat_output_failed
+    jmp cat_read_loop
+cat_eof:
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    testq %rax, %rax
+    js cat_close_failed
+    leaq line_break(%rip), %rdi
+    movq $2, %rsi
+    call tty_write
+    jmp shell_prompt
+check_write_prefix:
+    cmpq $5, %r12
+    jb check_run_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq write_literal(%rip), %rsi
+    movq $5, %rcx
+    repe cmpsb
+    jne check_run_prefix
+    cmpq $5, %r12
+    je write_missing_arguments
+    cmpb $' ', input_buffer+5(%rip)
+    jne unknown_command
+    cmpq $6, %r12
+    jbe write_missing_arguments
+    leaq input_buffer+6(%rip), %r13
+    movq %r12, %r14
+    subq $6, %r14
+    movq %r13, %rdi
+    movq %r14, %rcx
+    movb $' ', %al
+    repne scasb
+    jne write_missing_text
+    movq %rdi, %r15
+    movq %r15, %r11
+    subq %r13, %r11
+    cmpq $2, %r11
+    jb write_missing_name
+    movb $0, -1(%r15)
+    subq %r11, %r14
+    testq %r14, %r14
+    jz write_missing_text
+    movq %r13, %rdi
+    movq $19, %rax
+    int $0x80
+    testq %rax, %rax
+    js write_create_failed
+    movq %rax, %r12
+    movq $18, %rax
+    movq %r12, %rdi
+    movq %r15, %rsi
+    movq %r14, %rdx
+    int $0x80
+    cmpq %r14, %rax
+    jne write_data_failed
+    movq %r12, %rdi
+    movq $12, %rax
+    int $0x80
+    testq %rax, %rax
+    js write_close_failed
+    leaq write_success_text(%rip), %rdi
+    movq $write_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 
 check_run_prefix:
     cmpq $4, %r12
@@ -173,6 +280,141 @@ list_failed:
     movq $list_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
+cat_missing_path:
+    leaq cat_missing_path_text(%rip), %rdi
+    movq $cat_missing_path_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cat_bad_syntax:
+    leaq cat_usage_text(%rip), %rdi
+    movq $cat_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cat_open_failed:
+    cmpq $-2, %rax
+    je file_not_found
+    cmpq $-22, %rax
+    je invalid_filename
+    cmpq $-36, %rax
+    je filename_too_long
+    cmpq $-24, %rax
+    je too_many_open_files
+    jmp cat_io_failed
+cat_read_failed:
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    jmp cat_io_failed
+cat_output_failed:
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    leaq terminal_output_error_text(%rip), %rdi
+    movq $terminal_output_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cat_close_failed:
+    leaq file_close_error_text(%rip), %rdi
+    movq $file_close_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cat_io_failed:
+    leaq cat_io_error_text(%rip), %rdi
+    movq $cat_io_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_missing_arguments:
+    leaq write_usage_text(%rip), %rdi
+    movq $write_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_missing_name:
+    leaq write_missing_name_text(%rip), %rdi
+    movq $write_missing_name_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_missing_text:
+    leaq write_missing_text_text(%rip), %rdi
+    movq $write_missing_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_create_failed:
+    cmpq $-17, %rax
+    je write_already_exists
+    cmpq $-22, %rax
+    je invalid_filename
+    cmpq $-36, %rax
+    je filename_too_long
+    cmpq $-28, %rax
+    je write_root_full
+    cmpq $-24, %rax
+    je too_many_open_files
+    jmp write_create_io_failed
+write_already_exists:
+    leaq file_exists_text(%rip), %rdi
+    movq $file_exists_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_root_full:
+    leaq root_directory_full_text(%rip), %rdi
+    movq $root_directory_full_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_create_io_failed:
+    leaq write_create_error_text(%rip), %rdi
+    movq $write_create_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_data_failed:
+    movq %rax, %r15
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    cmpq $-28, %r15
+    je write_disk_full
+    cmpq $-27, %r15
+    je write_too_large
+    jmp write_io_failed
+write_disk_full:
+    leaq disk_full_text(%rip), %rdi
+    movq $disk_full_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_too_large:
+    leaq write_too_large_text(%rip), %rdi
+    movq $write_too_large_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_io_failed:
+    leaq write_error_text(%rip), %rdi
+    movq $write_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+write_close_failed:
+    leaq file_close_error_text(%rip), %rdi
+    movq $file_close_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+invalid_filename:
+    leaq invalid_filename_text(%rip), %rdi
+    movq $invalid_filename_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+filename_too_long:
+    leaq filename_too_long_text(%rip), %rdi
+    movq $filename_too_long_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+file_not_found:
+    leaq file_not_found_text(%rip), %rdi
+    movq $file_not_found_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+too_many_open_files:
+    leaq too_many_files_text(%rip), %rdi
+    movq $too_many_files_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 launch_rejected:
     leaq launch_error_text(%rip), %rdi
     movq $launch_error_text_len, %rsi
@@ -205,15 +447,25 @@ help_literal:
     .ascii "help"
 list_literal:
     .ascii "list"
+cat_literal:
+    .ascii "cat"
+write_literal:
+    .ascii "write"
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, run NAME.ELF\r\n"
-    .ascii "list shows regular FAT16 root files; run launches an ELF and waits for it.\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF\r\n"
+    .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
+    .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_len, .-help_text
 child_status_prefix:
     .ascii "child exit code: "
 .set child_status_prefix_len, .-child_status_prefix
+line_break:
+    .ascii "\r\n"
+write_success_text:
+    .ascii "file created and text written\r\n"
+.set write_success_text_len, .-write_success_text
 line_too_long_text:
     .ascii "error: input line too long (limit 128); discarded\r\n"
 .set line_too_long_text_len, .-line_too_long_text
@@ -223,6 +475,60 @@ input_error_text:
 list_error_text:
     .ascii "error: FAT16 root listing unavailable or exceeds 32 files\r\n"
 .set list_error_text_len, .-list_error_text
+cat_missing_path_text:
+    .ascii "error: cat requires a FAT16 filename\r\n"
+.set cat_missing_path_text_len, .-cat_missing_path_text
+cat_usage_text:
+    .ascii "usage: cat FILE.TXT (one root filename)\r\n"
+.set cat_usage_text_len, .-cat_usage_text
+cat_io_error_text:
+    .ascii "error: FAT16 file could not be read\r\n"
+.set cat_io_error_text_len, .-cat_io_error_text
+file_not_found_text:
+    .ascii "error: file not found\r\n"
+.set file_not_found_text_len, .-file_not_found_text
+invalid_filename_text:
+    .ascii "error: invalid FAT16 8.3 filename\r\n"
+.set invalid_filename_text_len, .-invalid_filename_text
+filename_too_long_text:
+    .ascii "error: filename exceeds FAT16 8.3 limit\r\n"
+.set filename_too_long_text_len, .-filename_too_long_text
+too_many_files_text:
+    .ascii "error: too many open files\r\n"
+.set too_many_files_text_len, .-too_many_files_text
+terminal_output_error_text:
+    .ascii "error: terminal output failed while displaying file\r\n"
+.set terminal_output_error_text_len, .-terminal_output_error_text
+file_close_error_text:
+    .ascii "error: could not close FAT16 file\r\n"
+.set file_close_error_text_len, .-file_close_error_text
+write_usage_text:
+    .ascii "usage: write FILE.TXT TEXT\r\n"
+.set write_usage_text_len, .-write_usage_text
+write_missing_name_text:
+    .ascii "error: write requires a filename\r\n"
+.set write_missing_name_text_len, .-write_missing_name_text
+write_missing_text_text:
+    .ascii "error: write requires non-empty text after the filename\r\n"
+.set write_missing_text_len, .-write_missing_text_text
+file_exists_text:
+    .ascii "error: file already exists; it was not changed\r\n"
+.set file_exists_text_len, .-file_exists_text
+root_directory_full_text:
+    .ascii "error: FAT16 root directory is full; file was not created\r\n"
+.set root_directory_full_text_len, .-root_directory_full_text
+write_create_error_text:
+    .ascii "error: could not create FAT16 file\r\n"
+.set write_create_error_text_len, .-write_create_error_text
+disk_full_text:
+    .ascii "error: disk full; new file remains empty\r\n"
+.set disk_full_text_len, .-disk_full_text
+write_too_large_text:
+    .ascii "error: text exceeds FAT16 file limit\r\n"
+.set write_too_large_text_len, .-write_too_large_text
+write_error_text:
+    .ascii "error: FAT16 write failed; new file may be empty\r\n"
+.set write_error_text_len, .-write_error_text
 launch_error_text:
     .ascii "error: launch rejected (8.3 FAT16 ELF path required)\r\n"
 .set launch_error_text_len, .-launch_error_text
@@ -241,5 +547,7 @@ root_names:
     .skip 32 * 11
 list_name_buffer:
     .skip 16
+cat_buffer:
+    .skip 512
 status_buffer:
     .skip 16

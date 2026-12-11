@@ -58,6 +58,34 @@ if staged_user_sectors != 0:
 if disk.stat().st_size != 32768 * 512:
     raise SystemExit("default FAT16 disk image has unexpected geometry or size")
 
+# Build an isolated copy with every free data cluster marked bad so the shell
+# can exercise the real CPL3 disk-full path without touching the normal image.
+full_disk = build_dir / "northstar-fat16-full.img"
+full_image = bytearray(disk.read_bytes())
+bytes_per_sector = int.from_bytes(full_image[11:13], "little")
+sectors_per_cluster = full_image[13]
+reserved_sectors = int.from_bytes(full_image[14:16], "little")
+fat_count = full_image[16]
+root_entries = int.from_bytes(full_image[17:19], "little")
+total_sectors = int.from_bytes(full_image[19:21], "little") or int.from_bytes(full_image[32:36], "little")
+sectors_per_fat = int.from_bytes(full_image[22:24], "little")
+if bytes_per_sector != 512 or not sectors_per_cluster or not fat_count or not sectors_per_fat:
+    raise SystemExit("cannot construct full-disk test image from unexpected FAT16 geometry")
+root_sectors = (root_entries * 32 + bytes_per_sector - 1) // bytes_per_sector
+data_start = reserved_sectors + fat_count * sectors_per_fat + root_sectors
+cluster_count = (total_sectors - data_start) // sectors_per_cluster
+free_clusters = 0
+for fat_index in range(fat_count):
+    fat_offset = (reserved_sectors + fat_index * sectors_per_fat) * bytes_per_sector
+    for cluster in range(2, cluster_count + 2):
+        entry_offset = fat_offset + cluster * 2
+        if full_image[entry_offset:entry_offset + 2] == b"\0\0":
+            full_image[entry_offset:entry_offset + 2] = b"\xf7\xff"
+            free_clusters += fat_index == 0
+full_disk.write_bytes(full_image)
+if free_clusters == 0:
+    raise SystemExit("full-disk fixture did not find any free FAT16 clusters to exhaust")
+
 proc = subprocess.Popen(
     [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
      "-drive", f"file={floppy},format=raw,if=floppy",
@@ -169,7 +197,7 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list, run NAME.ELF", cursor)
+    cursor, _ = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("list\n")
@@ -178,6 +206,37 @@ try:
     for name in (b"INIT.ELF", b"CHILD.ELF", b"README.TXT"):
         if name not in listing:
             raise RuntimeError(f"default FAT16 root listing omitted {name!r}: {listing[-3000:]!r}")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("cat README.TXT\n")
+    cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    persistence_text = "this file survives a cold reboot"
+    type_text(f"write PERSIST1.TXT {persistence_text}\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat PERSIST1.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("write PERSIST1.TXT overwrite attempt\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(b"error: file already exists; it was not changed", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat PERSIST1.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("write BAD/NAME.TXT invalid\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat MISSING.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(b"error: file not found", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     # Exercise the independent 128-byte line-editing limit using real key events.
@@ -206,8 +265,11 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list, run NAME.ELF",
+        b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
+        b"file created and text written", persistence_text.encode(),
+        b"error: file already exists; it was not changed",
+        b"error: invalid FAT16 8.3 filename", b"error: file not found",
         b"error: input line too long", b"error: launch rejected",
         b"child exit code: 23",
     ]
@@ -228,7 +290,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP keyboard: make/break, backspace, help, FAT16 list, path rejection, long-line recovery, child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/cat/write, 8.3 validation, no-overwrite, long-line recovery, child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -246,8 +308,112 @@ finally:
             proc.wait(timeout=3)
     if proc.stderr:
         stderr = proc.stderr.read()
+    if proc.returncode not in (0, -15, 143) and stderr:
+        sys.stderr.write(stderr.decode("utf-8", errors="replace"))
+
+# Cold-start a fresh QEMU process against the same IDE image to verify persistence.
+serial = build_dir / "cold-reboot.serial"
+qmp_path = build_dir / "cold-reboot-qmp.sock"
+qmp_socket = None
+qmp_file = None
+qmp_id = 0
+proc = subprocess.Popen(
+    [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
+     "-drive", f"file={floppy},format=raw,if=floppy",
+     "-drive", f"file={disk},format=raw,if=ide,index=0", "-boot", "order=a",
+     "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
+     "-monitor", "none", "-display", "none", "-no-reboot", "-no-shutdown"],
+    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+)
+try:
+    connect_qmp()
+    cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", seconds=60)
+    cursor, _ = wait_for(b"NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1", cursor, 45)
+    cursor, _ = wait_for(b"northstar# ", cursor, 45)
+    type_text("cat PERSIST1.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    if b"NORTHSTAR_KERNEL_FAIL" in reboot_output or b"NORTHSTAR_KERNEL_PANIC" in reboot_output:
+        raise RuntimeError("kernel failure appeared during the persistent-disk cold reboot")
+finally:
+    if qmp_file:
+        qmp_file.close()
+    if qmp_socket:
+        qmp_socket.close()
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    if proc.stderr:
+        stderr = proc.stderr.read()
         if proc.returncode not in (0, -15, 143) and stderr:
             sys.stderr.write(stderr.decode("utf-8", errors="replace"))
+print("QEMU cold reboot with the same IDE FAT16 image: created text remained identical")
+
+# Exercise the real no-free-cluster write path on the disposable full-volume copy.
+serial = build_dir / "full-disk.serial"
+qmp_path = build_dir / "full-disk-qmp.sock"
+qmp_socket = None
+qmp_file = None
+qmp_id = 0
+proc = subprocess.Popen(
+    [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
+     "-drive", f"file={floppy},format=raw,if=floppy",
+     "-drive", f"file={full_disk},format=raw,if=ide,index=0", "-boot", "order=a",
+     "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
+     "-monitor", "none", "-display", "none", "-no-reboot", "-no-shutdown"],
+    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+)
+try:
+    connect_qmp()
+    cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", seconds=45)
+    cursor, _ = wait_for(b"northstar# ", cursor, 45)
+    type_text("write FULLDISK.TXT payload\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(b"error: disk full; new file remains empty", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat FULLDISK.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    prompt_end, empty_output = wait_for(b"northstar# ", line_end)
+    if b"payload" in empty_output[line_end:prompt_end]:
+        raise RuntimeError("disk-full file unexpectedly contained the rejected payload")
+    if b"NORTHSTAR_KERNEL_FAIL" in empty_output or b"NORTHSTAR_KERNEL_PANIC" in empty_output:
+        raise RuntimeError("kernel failure appeared during the disk-full shell test")
+finally:
+    if qmp_file:
+        qmp_file.close()
+    if qmp_socket:
+        qmp_socket.close()
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    if proc.stderr:
+        stderr = proc.stderr.read()
+        if proc.returncode not in (0, -15, 143) and stderr:
+            sys.stderr.write(stderr.decode("utf-8", errors="replace"))
+
+full_bytes = full_disk.read_bytes()
+root_start = (reserved_sectors + fat_count * sectors_per_fat) * bytes_per_sector
+root_end = root_start + root_entries * 32
+root_entries_data = full_bytes[root_start:root_end]
+full_name = b"FULLDISKTXT"
+empty_entry = None
+for offset in range(0, len(root_entries_data), 32):
+    entry = root_entries_data[offset:offset + 32]
+    if entry[:11] == full_name:
+        empty_entry = entry
+        break
+if empty_entry is None or int.from_bytes(empty_entry[28:32], "little") != 0:
+    raise SystemExit("disk-full operation did not leave its exclusively created file empty")
+print("QEMU QMP PS/2 keyboard: full FAT16 volume rejected payload clearly; the created file remained empty")
 
 # The default kernel must fail closed and name the failure when its root disk is absent.
 missing_serial = build_dir / "missing-disk.serial"
@@ -329,7 +495,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list, run NAME.ELF", cursor)
+    cursor = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)
