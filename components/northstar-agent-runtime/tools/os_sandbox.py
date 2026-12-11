@@ -316,6 +316,14 @@ def probe_capabilities(*, force: bool = False, bwrap_bin: str | None = None) -> 
             with tempfile.TemporaryFile() as filter_file:
                 filter_file.write(build_default_filter())
                 filter_file.flush()
+                # bwrap reads the filter from the fd's CURRENT OFFSET, so
+                # the fd has to be rewound.  Without this the offset is
+                # EOF, bwrap reads zero bytes of program, and its
+                # prctl(PR_SET_SECCOMP) fails with EINVAL -- which the
+                # probe then reports as "this kernel has no
+                # CONFIG_SECCOMP_FILTER".  It does not: the kernel is
+                # fine, and the probe was reading nothing.
+                filter_file.seek(0)
                 seccomp_probe = _probe_bwrap_feature(path, seccomp_fd=filter_file.fileno())
             seccomp_usable = seccomp_probe.returncode == 0
             seccomp_output = (seccomp_probe.stderr or seccomp_probe.stdout or "").strip().splitlines()
@@ -1010,6 +1018,9 @@ def run_sandboxed(
             try:
                 seccomp_file.write(build_default_filter())
                 seccomp_file.flush()
+                # Rewind for the same reason as the probe above: bwrap
+                # reads the program from the fd's current offset.
+                seccomp_file.seek(0)
                 seccomp_fd = seccomp_file.fileno()
                 pass_fds.append(seccomp_fd)
                 detail += "; seccomp denies network socket creation and escape syscalls (EPERM)"

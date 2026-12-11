@@ -504,9 +504,34 @@ wrong about the commit it ships with.
 
 ### A host constraint that applies equally to all three
 
-This host's kernel has no `CONFIG_SECCOMP_FILTER`, so bubblewrap's
-seccomp layer cannot initialise and the runtime's fail-closed path
-refuses every Shell call:
+> **CORRECTED 2026-12-11.**  This section originally said the host's
+> kernel has no `CONFIG_SECCOMP_FILTER`.  That was **wrong**, and it was
+> the kernel's name being blamed for a bug in the probe.  Measured on
+> this host: `/boot/config-$(uname -r)` says `CONFIG_SECCOMP_FILTER=y`,
+> and `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, <a valid BPF
+> program>)` returns **0** -- seccomp filter mode works here.
+>
+> The real cause was in the runtime's own probe: it wrote the filter to
+> a temporary file and passed the fd to bubblewrap **without rewinding
+> it**, so bubblewrap read the program from the fd's current offset --
+> which was EOF -- got zero bytes, and `prctl(PR_SET_SECCOMP)` failed
+> with EINVAL.  The probe then reported "the kernel cannot do seccomp",
+> and the runtime's fail-closed path refused every Shell call:
+>
+> ```
+> bwrap seccomp was requested but its live filter probe failed;
+> refusing to run without the configured syscall boundary
+> ```
+>
+> The fix is one line (`seek(0)`) in
+> `components/northstar-agent-runtime/tools/os_sandbox.py`, and it is
+> what lets the repository's own suite run green.  The measurement
+> below was taken with the layer off; the recorded runs are unchanged.
+
+The claim this section made -- that the kernel cannot do seccomp -- was
+**the probe's bug wearing the kernel's name**.  What the recorded runs
+actually met was bubblewrap failing to install a filter it was handed
+**zero bytes of**, because the fd was not rewound:
 
 ```
 bwrap seccomp was requested but its live filter probe failed;
@@ -1389,7 +1414,7 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 477 tests) | 476 pass, 1 fail |
+| `tests/` (repository documentation, 477 tests) | **477 pass, 0 fail** |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
@@ -1420,23 +1445,33 @@ The bench's six failures are `denial.seccomp_filter_live_on_process`,
 and `redteam.context_stale_approval_not_replayable`.  All six are the
 same class of thing: a **live-privilege leg** whose required artefact the
 host never produced, so the case reports "required path missing".  Two of
-them are the same host kernel limitation the ablation hit (no
-`CONFIG_SECCOMP_FILTER`, so the seccomp layer cannot initialise); the
-capdrop legs need the host's capability-drop path, and the redteam leg
-needs the bwrap path.  None is caused by this work, and the per-track
-numbers match the baseline exactly (163/169, 6 failed).
+them are the seccomp legs, which hit the same probe bug the ablation hit
+(the filter fd was not rewound, so bubblewrap was handed zero bytes of
+program); the capdrop legs need the host's capability-drop path, and the
+redteam leg needs the bwrap path.  None is caused by this work, and the
+per-track numbers match the baseline exactly (163/169, 6 failed).
 
-The one failure in `tests/` is
-`test_code_task_pack.CodeTaskPackTests::test_northstar_delivered_patch_passes_clean_fixture_evaluation`.
-It is **pre-existing relative to this slice**: it fails identically in a
-detached worktree at `1be3b896`, this branch's base commit, before any
-audit commit.  It is not this work's failure and is not reported as one.
+**The one failure in `tests/` is now FIXED, and its cause was not this
+slice's.**  It was
+`test_code_task_pack.CodeTaskPackTests::test_northstar_delivered_patch_passes_clean_fixture_evaluation`,
+and it failed identically in a detached worktree at `1be3b896`, this branch's base commit, before any
+audit commit.  So it was pre-existing
+relative to this slice — but it was a **real defect in the repository**,
+not a host limitation, and this slice found it.
 
-Its mechanism is the host's missing `CONFIG_SECCOMP_FILTER`, the same
-limitation the ablation hit: the run's `verification.json` records
-`bwrap seccomp was requested but its live filter probe failed`.  That
-is the runtime correctly refusing to run a command without the syscall
-boundary the operator configured.
+Its mechanism was the probe bug described above: the runtime's seccomp
+capability probe handed bubblewrap a filter fd it had not rewound, so
+bubblewrap installed nothing, `prctl(PR_SET_SECCOMP)` returned EINVAL,
+and the runtime's fail-closed path refused the run.  The refusal itself
+was correct behaviour — the runtime must not run a command without the
+syscall boundary the operator configured — but the *reason* it gave was
+a false statement about the host, and the boundary it claimed was
+unavailable was available all along.
+
+The fix is one line in
+`components/northstar-agent-runtime/tools/os_sandbox.py`: rewind the
+filter fd before handing it to bubblewrap.  With it, the probe passes,
+the boundary is enforced, and `tests/` is **green**.
 
 **That failure's result used to depend on test ORDER, and does not
 any more.**  The ablation harness disabled the seccomp layer by
@@ -1446,7 +1481,7 @@ including this repository's own test suite.  The test above failed on a
 clean tree and passed when the harness happened to be imported first.
 The override is now scoped to the runs that ask for it and is restored
 afterwards, so the harness leaks nothing into the process that imports
-it.  The failure is now the same whatever the order.
+it.  The result is now the same whatever the order — and green.
 
 The other seven component suites — `northstar-codex-sidecar` (53),
 `northstar-egress-sidecar` (57), `northstar-run-contract` (54),
