@@ -1,0 +1,10 @@
+[package]
+name = "northstar-kernel-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[profile.dev]
+panic = "abort"

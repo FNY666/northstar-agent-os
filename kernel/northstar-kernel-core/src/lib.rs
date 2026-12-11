@@ -1,0 +1,969 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Freestanding reference core for Northstar's kernel-owned principal and task
+//! control plane.
+//!
+//! This crate intentionally has no host-process, POSIX UID, systemd, filesystem,
+//! or allocator dependency. Architecture-specific trap entry must create a
+//! [`SyscallContext`] from the kernel's current-task state and call
+//! [`Kernel::dispatch`]. The context constructor is crate private, so ordinary
+//! safe userspace code cannot supply an arbitrary caller ID via this API. This
+//! reference core is not a bootable kernel and does not schedule
+//! CPU time or kill host processes.
+
+#[cfg(test)]
+extern crate std;
+
+pub const MAX_TASKS: usize = 64;
+pub const MAX_PRINCIPALS: usize = 64;
+pub const MAX_AUDIT_RECORDS: usize = 256;
+
+/// The built-in Northstar OS root principal, created only by [`Kernel::boot`].
+pub const ROOT_PRINCIPAL_ID: PrincipalId = PrincipalId(1);
+/// The initial kernel control task bound to [`ROOT_PRINCIPAL_ID`].
+pub const ROOT_TASK_ID: TaskId = TaskId(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[repr(transparent)]
+pub struct PrincipalId(u32);
+
+impl PrincipalId {
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[repr(transparent)]
+pub struct TaskId(u32);
+
+impl TaskId {
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Capabilities understood by this kernel task-control slice.
+///
+/// The tuple field is private: callers cannot manufacture capability masks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct Capabilities(u16);
+
+impl Capabilities {
+    const TASK_CREATE: Self = Self(1 << 0);
+    const TASK_START_ANY: Self = Self(1 << 1);
+    const TASK_INSPECT_ANY: Self = Self(1 << 2);
+    const TASK_TERMINATE_ANY: Self = Self(1 << 3);
+    const TASK_INSPECT_SELF: Self = Self(1 << 4);
+    const TASK_EXIT_SELF: Self = Self(1 << 5);
+    const TASK_FAULT_SELF: Self = Self(1 << 6);
+
+    const ROOT: Self = Self(
+        Self::TASK_CREATE.0
+            | Self::TASK_START_ANY.0
+            | Self::TASK_INSPECT_ANY.0
+            | Self::TASK_TERMINATE_ANY.0
+            | Self::TASK_INSPECT_SELF.0
+            | Self::TASK_EXIT_SELF.0
+            | Self::TASK_FAULT_SELF.0,
+    );
+    const NON_ROOT: Self =
+        Self(Self::TASK_INSPECT_SELF.0 | Self::TASK_EXIT_SELF.0 | Self::TASK_FAULT_SELF.0);
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    const fn contains(self, required: Self) -> bool {
+        self.0 & required.0 == required.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrincipalKind {
+    OsRoot,
+    SystemService,
+    Agent,
+    UntrustedSkill,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskClass {
+    SystemService,
+    Agent,
+    UntrustedSkill,
+}
+
+impl TaskClass {
+    const fn principal_kind(self) -> PrincipalKind {
+        match self {
+            Self::SystemService => PrincipalKind::SystemService,
+            Self::Agent => PrincipalKind::Agent,
+            Self::UntrustedSkill => PrincipalKind::UntrustedSkill,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskState {
+    Ready,
+    Running,
+    Exited,
+    Terminated,
+    Faulted,
+}
+
+/// Immutable kernel-owned principal metadata; it contains no host UID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrincipalRecord {
+    pub id: PrincipalId,
+    pub parent: Option<PrincipalId>,
+    pub kind: PrincipalKind,
+    pub capabilities: Capabilities,
+}
+
+/// Kernel task metadata and explicit run/job/session correlation identifiers.
+///
+/// The identifiers are opaque correlation values only. They do not grant
+/// authority and contain no user-provided strings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TaskRecord {
+    pub id: TaskId,
+    pub principal_id: PrincipalId,
+    pub parent_task: Option<TaskId>,
+    pub class: TaskClass,
+    pub state: TaskState,
+    pub job_id: u64,
+    pub run_id: u64,
+    pub session_id: u64,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Syscall {
+    CreateTask {
+        class: TaskClass,
+        job_id: u64,
+        run_id: u64,
+        session_id: u64,
+    },
+    StartTask {
+        task_id: TaskId,
+    },
+    InspectTask {
+        task_id: TaskId,
+    },
+    TerminateTask {
+        task_id: TaskId,
+        exit_code: i32,
+    },
+    ExitSelf {
+        exit_code: i32,
+    },
+    FaultSelf {
+        fault_code: i32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KernelReply {
+    TaskCreated(TaskId),
+    TaskStarted(TaskId),
+    Task(TaskRecord),
+    TaskTerminated(TaskId),
+    TaskExited(TaskId),
+    TaskFaulted(TaskId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KernelError {
+    InvalidCaller,
+    PermissionDenied,
+    TaskNotFound,
+    InvalidTaskState,
+    RootProtected,
+    TaskTableFull,
+    PrincipalTableFull,
+    IdentifierExhausted,
+    AuditFull,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    KernelBoot,
+    CreateTask,
+    StartTask,
+    InspectTask,
+    TerminateTask,
+    ExitSelf,
+    FaultSelf,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Success,
+    InvalidCaller,
+    Denied,
+    NotFound,
+    InvalidState,
+    RootProtected,
+    CapacityExceeded,
+    IdentifierExhausted,
+}
+
+/// Append-only audit entry for a control-plane operation.
+///
+/// `actor_*` is derived from kernel task state, never from syscall arguments.
+/// `target_*` is recorded when the target exists; failed lookups still preserve
+/// the requested target task ID. Context IDs are copied from the actor task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuditRecord {
+    pub sequence: u64,
+    pub actor_task: Option<TaskId>,
+    pub actor_principal: Option<PrincipalId>,
+    pub actor_job_id: u64,
+    pub actor_run_id: u64,
+    pub actor_session_id: u64,
+    pub target_task: Option<TaskId>,
+    pub target_principal: Option<PrincipalId>,
+    pub operation: Operation,
+    pub outcome: Outcome,
+}
+
+/// Kernel-created trap identity. Only crate-internal architecture glue may
+/// construct this value from the scheduler's current-task register/state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SyscallContext {
+    caller_task: TaskId,
+}
+
+impl SyscallContext {
+    // Reserved for the future architecture trap-entry/scheduler adapter.
+    // Until that adapter exists this factory is intentionally unused by the
+    // freestanding library build; tests exercise the same internal boundary.
+    #[allow(dead_code)]
+    pub(crate) const fn from_kernel_current_task(caller_task: TaskId) -> Self {
+        Self { caller_task }
+    }
+}
+
+/// Fixed-capacity, freestanding kernel task-control state.
+///
+/// The public constructor is the kernel boot path, not a userspace endpoint.
+/// The context constructor is crate-private for architecture trap-entry
+/// code; no POSIX UID, Linux capability, `sudo`, or systemd state is
+/// consulted.
+pub struct Kernel {
+    principals: [Option<PrincipalRecord>; MAX_PRINCIPALS],
+    tasks: [Option<TaskRecord>; MAX_TASKS],
+    audit: [Option<AuditRecord>; MAX_AUDIT_RECORDS],
+    principal_count: usize,
+    task_count: usize,
+    audit_count: usize,
+    next_principal_id: u32,
+    next_task_id: u32,
+    next_audit_sequence: u64,
+    audit_sealed: bool,
+}
+
+impl Kernel {
+    /// Initialize the built-in OS root principal and the initial control task.
+    pub fn boot() -> Self {
+        let root_principal = PrincipalRecord {
+            id: ROOT_PRINCIPAL_ID,
+            parent: None,
+            kind: PrincipalKind::OsRoot,
+            capabilities: Capabilities::ROOT,
+        };
+        let root_task = TaskRecord {
+            id: ROOT_TASK_ID,
+            principal_id: ROOT_PRINCIPAL_ID,
+            parent_task: None,
+            class: TaskClass::SystemService,
+            state: TaskState::Running,
+            job_id: 0,
+            run_id: 0,
+            session_id: 0,
+            exit_code: None,
+        };
+        let mut principals = [None; MAX_PRINCIPALS];
+        let mut tasks = [None; MAX_TASKS];
+        let mut audit = [None; MAX_AUDIT_RECORDS];
+        principals[0] = Some(root_principal);
+        tasks[0] = Some(root_task);
+        audit[0] = Some(AuditRecord {
+            sequence: 0,
+            actor_task: Some(ROOT_TASK_ID),
+            actor_principal: Some(ROOT_PRINCIPAL_ID),
+            actor_job_id: 0,
+            actor_run_id: 0,
+            actor_session_id: 0,
+            target_task: Some(ROOT_TASK_ID),
+            target_principal: Some(ROOT_PRINCIPAL_ID),
+            operation: Operation::KernelBoot,
+            outcome: Outcome::Success,
+        });
+        Self {
+            principals,
+            tasks,
+            audit,
+            principal_count: 1,
+            task_count: 1,
+            audit_count: 1,
+            next_principal_id: 2,
+            next_task_id: 2,
+            next_audit_sequence: 1,
+            audit_sealed: false,
+        }
+    }
+
+    /// The kernel's initial control task; this is not a host process identifier.
+    pub const fn root_task_id(&self) -> TaskId {
+        ROOT_TASK_ID
+    }
+
+    /// Kernel-internal system-call dispatch entry for an architecture adapter.
+    ///
+    /// The caller identity comes from [`SyscallContext`], which must be minted
+    /// by trusted trap-entry code from the kernel's current-task state. The
+    /// request cannot supply or override a principal identity.
+    pub fn dispatch(
+        &mut self,
+        context: SyscallContext,
+        call: Syscall,
+    ) -> Result<KernelReply, KernelError> {
+        let Some(next_audit_sequence) = self.next_audit_sequence.checked_add(1) else {
+            self.audit_sealed = true;
+            return Err(KernelError::AuditFull);
+        };
+        if self.audit_sealed || self.audit_count >= MAX_AUDIT_RECORDS {
+            self.audit_sealed = true;
+            return Err(KernelError::AuditFull);
+        }
+
+        let caller = self.task_record(context.caller_task);
+        let actor_principal = caller.map(|task| task.principal_id);
+        let (operation, requested_target) = Self::describe_call(call);
+        let requested_target_principal = requested_target
+            .and_then(|target| self.task_record(target))
+            .map(|task| task.principal_id);
+        let result = self.apply(context.caller_task, call);
+        let outcome = match result {
+            Ok(_) => Outcome::Success,
+            Err(KernelError::InvalidCaller) => Outcome::InvalidCaller,
+            Err(KernelError::PermissionDenied) => Outcome::Denied,
+            Err(KernelError::TaskNotFound) => Outcome::NotFound,
+            Err(KernelError::InvalidTaskState) => Outcome::InvalidState,
+            Err(KernelError::RootProtected) => Outcome::RootProtected,
+            Err(KernelError::TaskTableFull | KernelError::PrincipalTableFull) => {
+                Outcome::CapacityExceeded
+            }
+            Err(KernelError::IdentifierExhausted) => Outcome::IdentifierExhausted,
+            Err(KernelError::AuditFull) => Outcome::CapacityExceeded,
+        };
+        let final_target = match result {
+            Ok(
+                KernelReply::TaskCreated(task_id)
+                | KernelReply::TaskStarted(task_id)
+                | KernelReply::TaskTerminated(task_id)
+                | KernelReply::TaskExited(task_id)
+                | KernelReply::TaskFaulted(task_id),
+            ) => Some(task_id),
+            Ok(KernelReply::Task(task)) => Some(task.id),
+            Err(_) => requested_target,
+        };
+        let final_target_principal = final_target
+            .and_then(|target| self.task_record(target))
+            .map(|task| task.principal_id)
+            .or(requested_target_principal);
+        let actor_context = caller.unwrap_or(TaskRecord {
+            id: context.caller_task,
+            principal_id: PrincipalId(0),
+            parent_task: None,
+            class: TaskClass::Agent,
+            state: TaskState::Faulted,
+            job_id: 0,
+            run_id: 0,
+            session_id: 0,
+            exit_code: None,
+        });
+        self.audit[self.audit_count] = Some(AuditRecord {
+            sequence: self.next_audit_sequence,
+            actor_task: caller.map(|task| task.id),
+            actor_principal,
+            actor_job_id: actor_context.job_id,
+            actor_run_id: actor_context.run_id,
+            actor_session_id: actor_context.session_id,
+            target_task: final_target,
+            target_principal: final_target_principal,
+            operation,
+            outcome,
+        });
+        self.audit_count += 1;
+        self.next_audit_sequence = next_audit_sequence;
+        result
+    }
+
+    fn describe_call(call: Syscall) -> (Operation, Option<TaskId>) {
+        match call {
+            Syscall::CreateTask { .. } => (Operation::CreateTask, None),
+            Syscall::StartTask { task_id } => (Operation::StartTask, Some(task_id)),
+            Syscall::InspectTask { task_id } => (Operation::InspectTask, Some(task_id)),
+            Syscall::TerminateTask { task_id, .. } => (Operation::TerminateTask, Some(task_id)),
+            Syscall::ExitSelf { .. } => (Operation::ExitSelf, None),
+            Syscall::FaultSelf { .. } => (Operation::FaultSelf, None),
+        }
+    }
+
+    fn apply(&mut self, caller_task_id: TaskId, call: Syscall) -> Result<KernelReply, KernelError> {
+        let caller = self
+            .task_record(caller_task_id)
+            .ok_or(KernelError::InvalidCaller)?;
+        let principal = self
+            .principal_record(caller.principal_id)
+            .ok_or(KernelError::InvalidCaller)?;
+
+        match call {
+            Syscall::CreateTask {
+                class,
+                job_id,
+                run_id,
+                session_id,
+            } => {
+                if !principal.capabilities.contains(Capabilities::TASK_CREATE) {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if self.task_count >= MAX_TASKS {
+                    return Err(KernelError::TaskTableFull);
+                }
+                if self.principal_count >= MAX_PRINCIPALS {
+                    return Err(KernelError::PrincipalTableFull);
+                }
+                let principal_slot = self
+                    .principals
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(KernelError::PrincipalTableFull)?;
+                let task_slot = self
+                    .tasks
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(KernelError::TaskTableFull)?;
+                let following_principal_id = self
+                    .next_principal_id
+                    .checked_add(1)
+                    .ok_or(KernelError::IdentifierExhausted)?;
+                let following_task_id = self
+                    .next_task_id
+                    .checked_add(1)
+                    .ok_or(KernelError::IdentifierExhausted)?;
+                let principal_id = PrincipalId(self.next_principal_id);
+                let task_id = TaskId(self.next_task_id);
+                let child_principal = PrincipalRecord {
+                    id: principal_id,
+                    parent: Some(principal.id),
+                    kind: class.principal_kind(),
+                    capabilities: Capabilities::NON_ROOT,
+                };
+                let child_task = TaskRecord {
+                    id: task_id,
+                    principal_id,
+                    parent_task: Some(caller_task_id),
+                    class,
+                    state: TaskState::Ready,
+                    job_id,
+                    run_id,
+                    session_id,
+                    exit_code: None,
+                };
+                self.principals[principal_slot] = Some(child_principal);
+                self.tasks[task_slot] = Some(child_task);
+                self.principal_count += 1;
+                self.task_count += 1;
+                self.next_principal_id = following_principal_id;
+                self.next_task_id = following_task_id;
+                Ok(KernelReply::TaskCreated(task_id))
+            }
+            Syscall::StartTask { task_id } => {
+                if !principal
+                    .capabilities
+                    .contains(Capabilities::TASK_START_ANY)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                let target_slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                let mut target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
+                if target.state != TaskState::Ready {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                target.state = TaskState::Running;
+                self.tasks[target_slot] = Some(target);
+                Ok(KernelReply::TaskStarted(task_id))
+            }
+            Syscall::InspectTask { task_id } => {
+                let target_slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                let target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
+                let may_inspect_any = principal
+                    .capabilities
+                    .contains(Capabilities::TASK_INSPECT_ANY);
+                let may_inspect_self = task_id == caller_task_id
+                    && principal
+                        .capabilities
+                        .contains(Capabilities::TASK_INSPECT_SELF);
+                if !may_inspect_any && !may_inspect_self {
+                    return Err(KernelError::PermissionDenied);
+                }
+                Ok(KernelReply::Task(target))
+            }
+            Syscall::TerminateTask { task_id, exit_code } => {
+                if task_id == ROOT_TASK_ID {
+                    return Err(KernelError::RootProtected);
+                }
+                let is_self = task_id == caller_task_id;
+                if is_self {
+                    if !principal
+                        .capabilities
+                        .contains(Capabilities::TASK_EXIT_SELF)
+                    {
+                        return Err(KernelError::PermissionDenied);
+                    }
+                } else if !principal
+                    .capabilities
+                    .contains(Capabilities::TASK_TERMINATE_ANY)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                let target_slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                let mut target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
+                if !matches!(target.state, TaskState::Ready | TaskState::Running) {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                target.state = if is_self {
+                    TaskState::Exited
+                } else {
+                    TaskState::Terminated
+                };
+                target.exit_code = Some(exit_code);
+                self.tasks[target_slot] = Some(target);
+                if is_self {
+                    Ok(KernelReply::TaskExited(task_id))
+                } else {
+                    Ok(KernelReply::TaskTerminated(task_id))
+                }
+            }
+            Syscall::ExitSelf { exit_code } => {
+                if !principal
+                    .capabilities
+                    .contains(Capabilities::TASK_EXIT_SELF)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                let target_slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                let mut target = self.tasks[target_slot].ok_or(KernelError::InvalidCaller)?;
+                if target.id == ROOT_TASK_ID {
+                    return Err(KernelError::RootProtected);
+                }
+                if !matches!(target.state, TaskState::Ready | TaskState::Running) {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                target.state = TaskState::Exited;
+                target.exit_code = Some(exit_code);
+                self.tasks[target_slot] = Some(target);
+                Ok(KernelReply::TaskExited(caller_task_id))
+            }
+            Syscall::FaultSelf { fault_code } => {
+                if !principal
+                    .capabilities
+                    .contains(Capabilities::TASK_FAULT_SELF)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                let target_slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                let mut target = self.tasks[target_slot].ok_or(KernelError::InvalidCaller)?;
+                if target.id == ROOT_TASK_ID {
+                    return Err(KernelError::RootProtected);
+                }
+                if !matches!(target.state, TaskState::Ready | TaskState::Running) {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                target.state = TaskState::Faulted;
+                target.exit_code = Some(fault_code);
+                self.tasks[target_slot] = Some(target);
+                Ok(KernelReply::TaskFaulted(caller_task_id))
+            }
+        }
+    }
+
+    fn task_slot(&self, task_id: TaskId) -> Option<usize> {
+        self.tasks
+            .iter()
+            .position(|record| record.is_some_and(|task| task.id == task_id))
+    }
+
+    fn task_record(&self, task_id: TaskId) -> Option<TaskRecord> {
+        self.task_slot(task_id).and_then(|index| self.tasks[index])
+    }
+
+    fn principal_record(&self, principal_id: PrincipalId) -> Option<PrincipalRecord> {
+        self.principals
+            .iter()
+            .flatten()
+            .copied()
+            .find(|principal| principal.id == principal_id)
+    }
+
+    #[cfg(test)]
+    fn audit_records(&self) -> impl Iterator<Item = AuditRecord> + '_ {
+        self.audit[..self.audit_count].iter().flatten().copied()
+    }
+
+    #[cfg(test)]
+    fn task_count(&self) -> usize {
+        self.task_count
+    }
+
+    #[cfg(test)]
+    fn audit_is_sealed(&self) -> bool {
+        self.audit_sealed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root_context() -> SyscallContext {
+        SyscallContext::from_kernel_current_task(ROOT_TASK_ID)
+    }
+
+    fn dispatch_root(kernel: &mut Kernel, call: Syscall) -> Result<KernelReply, KernelError> {
+        kernel.dispatch(root_context(), call)
+    }
+
+    fn create_running_skill(kernel: &mut Kernel) -> TaskId {
+        let task_id = match dispatch_root(
+            kernel,
+            Syscall::CreateTask {
+                class: TaskClass::UntrustedSkill,
+                job_id: 101,
+                run_id: 202,
+                session_id: 303,
+            },
+        )
+        .expect("root can create a skill task")
+        {
+            KernelReply::TaskCreated(task_id) => task_id,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        dispatch_root(kernel, Syscall::StartTask { task_id }).expect("root can start a task");
+        task_id
+    }
+
+    #[test]
+    fn boot_installs_kernel_owned_root_and_an_explicit_genesis_record() {
+        let kernel = Kernel::boot();
+        let root = kernel.principal_record(ROOT_PRINCIPAL_ID).unwrap();
+        assert_eq!(root.kind, PrincipalKind::OsRoot);
+        assert_eq!(root.parent, None);
+        assert_eq!(root.capabilities, Capabilities::ROOT);
+        assert_eq!(kernel.root_task_id(), ROOT_TASK_ID);
+        assert_eq!(
+            kernel.task_record(ROOT_TASK_ID).unwrap().principal_id,
+            ROOT_PRINCIPAL_ID
+        );
+        assert_eq!(
+            kernel.task_record(ROOT_TASK_ID).unwrap().state,
+            TaskState::Running
+        );
+
+        let genesis = kernel.audit_records().next().unwrap();
+        assert_eq!(genesis.operation, Operation::KernelBoot);
+        assert_eq!(genesis.actor_principal, Some(ROOT_PRINCIPAL_ID));
+        assert_eq!(genesis.target_principal, Some(ROOT_PRINCIPAL_ID));
+        assert_eq!(genesis.outcome, Outcome::Success);
+    }
+
+    #[test]
+    fn root_can_create_and_start_a_task_with_explicit_job_run_session_subjects() {
+        let mut kernel = Kernel::boot();
+        let task_id = match dispatch_root(
+            &mut kernel,
+            Syscall::CreateTask {
+                class: TaskClass::Agent,
+                job_id: 11,
+                run_id: 22,
+                session_id: 33,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::TaskCreated(task_id) => task_id,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(
+            kernel.task_record(task_id),
+            Some(TaskRecord {
+                id: task_id,
+                principal_id: PrincipalId(2),
+                parent_task: Some(ROOT_TASK_ID),
+                class: TaskClass::Agent,
+                state: TaskState::Ready,
+                job_id: 11,
+                run_id: 22,
+                session_id: 33,
+                exit_code: None,
+            })
+        );
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id }).unwrap();
+        assert_eq!(
+            kernel.task_record(task_id).unwrap().state,
+            TaskState::Running
+        );
+
+        let records: std::vec::Vec<_> = kernel.audit_records().collect();
+        let created = records
+            .iter()
+            .find(|entry| entry.operation == Operation::CreateTask)
+            .unwrap();
+        assert_eq!(created.actor_task, Some(ROOT_TASK_ID));
+        assert_eq!(created.actor_principal, Some(ROOT_PRINCIPAL_ID));
+        assert_eq!(
+            (
+                created.actor_job_id,
+                created.actor_run_id,
+                created.actor_session_id
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(created.target_task, Some(task_id));
+        assert_eq!(
+            created.target_principal,
+            Some(kernel.task_record(task_id).unwrap().principal_id)
+        );
+        let started = records
+            .iter()
+            .find(|entry| entry.operation == Operation::StartTask)
+            .unwrap();
+        assert_eq!(started.target_task, Some(task_id));
+        assert_eq!(started.outcome, Outcome::Success);
+    }
+
+    #[test]
+    fn untrusted_skill_syscalls_cannot_manage_other_tasks_or_self_elevate() {
+        let mut kernel = Kernel::boot();
+        let skill = create_running_skill(&mut kernel);
+        let unrelated = create_running_skill(&mut kernel);
+        let skill_principal = kernel.task_record(skill).unwrap().principal_id;
+        let before = kernel.task_record(unrelated).unwrap();
+        let skill_context = SyscallContext::from_kernel_current_task(skill);
+
+        assert_eq!(
+            kernel.dispatch(
+                skill_context,
+                Syscall::CreateTask {
+                    class: TaskClass::SystemService,
+                    job_id: 0,
+                    run_id: 0,
+                    session_id: 0,
+                }
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            kernel.dispatch(skill_context, Syscall::StartTask { task_id: unrelated }),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            kernel.dispatch(skill_context, Syscall::InspectTask { task_id: unrelated }),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            kernel.dispatch(
+                skill_context,
+                Syscall::TerminateTask {
+                    task_id: unrelated,
+                    exit_code: 9,
+                }
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(kernel.task_record(unrelated), Some(before));
+
+        let denied: std::vec::Vec<_> = kernel
+            .audit_records()
+            .filter(|entry| entry.actor_task == Some(skill))
+            .collect();
+        assert_eq!(denied.len(), 4);
+        assert!(denied.iter().all(|entry| {
+            entry.actor_principal == Some(skill_principal) && entry.outcome == Outcome::Denied
+        }));
+
+        assert_eq!(
+            kernel.dispatch(skill_context, Syscall::ExitSelf { exit_code: 0 }),
+            Ok(KernelReply::TaskExited(skill))
+        );
+        assert_eq!(kernel.task_record(skill).unwrap().state, TaskState::Exited);
+        assert_eq!(
+            kernel.task_record(unrelated).unwrap().state,
+            TaskState::Running
+        );
+    }
+
+    #[test]
+    fn root_cannot_be_terminated_and_failed_operations_do_not_partially_mutate() {
+        let mut kernel = Kernel::boot();
+        let before_count = kernel.task_count();
+        assert_eq!(
+            dispatch_root(
+                &mut kernel,
+                Syscall::TerminateTask {
+                    task_id: ROOT_TASK_ID,
+                    exit_code: -1,
+                }
+            ),
+            Err(KernelError::RootProtected)
+        );
+        assert_eq!(kernel.task_count(), before_count);
+        assert_eq!(
+            kernel.task_record(ROOT_TASK_ID).unwrap().state,
+            TaskState::Running
+        );
+
+        assert_eq!(
+            dispatch_root(
+                &mut kernel,
+                Syscall::StartTask {
+                    task_id: TaskId(999)
+                }
+            ),
+            Err(KernelError::TaskNotFound)
+        );
+        assert_eq!(kernel.task_count(), before_count);
+        let last = kernel.audit_records().last().unwrap();
+        assert_eq!(last.operation, Operation::StartTask);
+        assert_eq!(last.target_task, Some(TaskId(999)));
+        assert_eq!(last.outcome, Outcome::NotFound);
+    }
+
+    #[test]
+    fn caller_identity_is_derived_from_kernel_task_state_not_syscall_payload() {
+        let mut kernel = Kernel::boot();
+        let skill = create_running_skill(&mut kernel);
+        let skill_principal = kernel.task_record(skill).unwrap().principal_id;
+        let skill_context = SyscallContext::from_kernel_current_task(skill);
+        kernel
+            .dispatch(skill_context, Syscall::InspectTask { task_id: skill })
+            .unwrap();
+        let last = kernel.audit_records().last().unwrap();
+        assert_eq!(last.actor_task, Some(skill));
+        assert_eq!(last.actor_principal, Some(skill_principal));
+        assert_eq!(
+            (last.actor_job_id, last.actor_run_id, last.actor_session_id),
+            (101, 202, 303)
+        );
+        assert_eq!(last.target_task, Some(skill));
+        assert_eq!(last.operation, Operation::InspectTask);
+    }
+
+    #[test]
+    fn task_fault_is_contained_to_the_faulting_task() {
+        let mut kernel = Kernel::boot();
+        let skill = create_running_skill(&mut kernel);
+        let skill_principal = kernel.task_record(skill).unwrap().principal_id;
+        let before_root = kernel.task_record(ROOT_TASK_ID).unwrap();
+        let context = SyscallContext::from_kernel_current_task(skill);
+        assert_eq!(
+            kernel.dispatch(context, Syscall::FaultSelf { fault_code: 71 }),
+            Ok(KernelReply::TaskFaulted(skill))
+        );
+        assert_eq!(kernel.task_record(skill).unwrap().state, TaskState::Faulted);
+        assert_eq!(kernel.task_record(skill).unwrap().exit_code, Some(71));
+        assert_eq!(kernel.task_record(ROOT_TASK_ID), Some(before_root));
+        let last = kernel.audit_records().last().unwrap();
+        assert_eq!(last.actor_principal, Some(skill_principal));
+        assert_eq!(last.outcome, Outcome::Success);
+    }
+
+    #[test]
+    fn task_table_exhaustion_is_audited_and_leaves_state_unchanged() {
+        let mut kernel = Kernel::boot();
+        for ordinal in 1..MAX_TASKS {
+            dispatch_root(
+                &mut kernel,
+                Syscall::CreateTask {
+                    class: TaskClass::Agent,
+                    job_id: ordinal as u64,
+                    run_id: 1,
+                    session_id: 1,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(kernel.task_count(), MAX_TASKS);
+        let audit_count = kernel.audit_records().count();
+        assert_eq!(
+            dispatch_root(
+                &mut kernel,
+                Syscall::CreateTask {
+                    class: TaskClass::Agent,
+                    job_id: 999,
+                    run_id: 999,
+                    session_id: 999,
+                }
+            ),
+            Err(KernelError::TaskTableFull)
+        );
+        assert_eq!(kernel.task_count(), MAX_TASKS);
+        assert_eq!(kernel.audit_records().count(), audit_count + 1);
+        assert_eq!(
+            kernel.audit_records().last().unwrap().outcome,
+            Outcome::CapacityExceeded
+        );
+    }
+
+    #[test]
+    fn audit_capacity_exhaustion_fails_closed_before_state_change() {
+        let mut kernel = Kernel::boot();
+        for _ in 0..(MAX_AUDIT_RECORDS - 1) {
+            dispatch_root(
+                &mut kernel,
+                Syscall::InspectTask {
+                    task_id: ROOT_TASK_ID,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(kernel.audit_records().count(), MAX_AUDIT_RECORDS);
+        let task_count = kernel.task_count();
+        assert_eq!(
+            dispatch_root(
+                &mut kernel,
+                Syscall::CreateTask {
+                    class: TaskClass::Agent,
+                    job_id: 1,
+                    run_id: 1,
+                    session_id: 1,
+                }
+            ),
+            Err(KernelError::AuditFull)
+        );
+        assert_eq!(kernel.task_count(), task_count);
+        assert_eq!(kernel.audit_records().count(), MAX_AUDIT_RECORDS);
+        assert!(kernel.audit_is_sealed());
+        assert_eq!(
+            dispatch_root(
+                &mut kernel,
+                Syscall::InspectTask {
+                    task_id: ROOT_TASK_ID
+                }
+            ),
+            Err(KernelError::AuditFull)
+        );
+    }
+}

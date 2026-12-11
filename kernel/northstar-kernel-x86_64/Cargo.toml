@@ -1,0 +1,18 @@
+[package]
+name = "northstar-kernel-x86_64"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+northstar-kernel-core = { path = "../northstar-kernel-core" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
