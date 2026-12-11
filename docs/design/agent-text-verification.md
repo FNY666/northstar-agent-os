@@ -1807,10 +1807,15 @@ suite was run **in the clone**:
 | `5718ef72` | okay, complete history | matches | 479 tests, **4 failures** ← Window 1's new guard + the report's total not yet updated |
 | `cfff720c` (final) | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
 
-The clone's tree was compared byte-for-byte against the pinned
-worktree (only generated `__pycache__` / `.pytest_cache` differ), and
-`git rev-list --objects --all | grep '\.bundle$' | wc -l` = **0** — the
-bundle carries no bundle.
+**The final delivery was verified twice, from two independent clones.**
+One clone of the bundle at `cfff720c` gave **485 passed, 6257
+subtests** (581.80 s); the bundle regenerated at this window's own tip
+(`7f3e4b65`) and cloned again gave **485 passed, 6257 subtests**
+(774.97 s).  The clone's tree was compared byte-for-byte against the
+pinned worktree — **no differences** apart from build artifacts
+(`build/`, `*.egg-info`) and generated `__pycache__` / `.pytest_cache` —
+and `git rev-list --objects --all | grep '\.bundle$' | wc -l` = **0**:
+the bundle carries no bundle.
 
 **The `54c1e01f` row is reproduced, not remembered.**  A bundle was
 built at that commit specifically (`git update-ref` to a temporary ref,
@@ -1830,7 +1835,7 @@ carried over from an earlier pass.
 | Repository `tests/` (pytest) | **485 passed, 0 failed**, 6257 subtests |
 | Repository `tests/` in a **clone of the delivery bundle** | **485 passed, 0 failed** |
 | Runtime component (pytest) | **31,650 passed, 7 failed**, 13 skipped, 1040 subtests † |
-| Runtime component (unittest discover) | **21,546 tests** collected; 3 failures + 4 errors, 13 skipped |
+| Runtime component (unittest discover) | **21,546 tests**, 4 failures, 0 errors, 13 skipped |
 | `northstar-codex-sidecar` | 53 passed |
 | `northstar-egress-sidecar` | 57 passed, 7 subtests |
 | `northstar-run-contract` | 54 passed, 17 subtests |
@@ -1846,6 +1851,25 @@ carried over from an earlier pass.
 worktree.  Its **four** `test_os_sandbox.py` failures are **load-induced
 timing races, not a regression** — see §14.5.1, which shows they pass
 at the same commit when run by name.
+
+**The two runners see the same tree and disagree on the count, and the
+disagreement is informative.**  `pytest` at the final tip: **31,650
+passed, 7 failed**.  `unittest discover` at the same tip: **21,546
+tests, 4 failures, 0 errors**.  The counts differ because the runners
+count different things (pytest collects standalone test functions and
+subtests that `discover` does not see), so "how many tests" is
+runner-dependent and only a same-runner comparison carries information.
+
+**The `unittest discover` run is the one that answers the audit
+report's question**, because the audit report's runtime row is stated
+in `unittest` terms: `21,546 tests, 3 failures, 0 errors`.  Measured
+now: **21,546 tests, 4 failures, 0 errors** — the count is exactly
+right, the failure count is one higher, and the extra one is the
+`test_os_sandbox` race.  The **four errors the report's own history
+carried are gone**: the two `test_sessions` transcript-symlink errors
+(fixed by Window 1's fixture change, `e24c1c58`) and the two
+`test_tool_input_schema` errors (fixed by the skip guard naming both
+halves of the extra, `27256781`).  **Zero errors at the final tip.**
 
 **The bench was re-measured from scratch at the final tip**, not read
 off an earlier log: `make bench` in the fresh clone gave
@@ -1951,6 +1975,21 @@ $ python3 -m pytest tests/test_os_sandbox.py -q -k process_backend
 $ python3 -m pytest tests/test_os_sandbox.py -q
 55 passed, 2 skipped, 5 subtests passed in 14.10s
 ```
+
+**The `unittest discover` run at the same tip agrees.**  It reports the
+four failures by name —
+
+```
+FAIL: test_process_backend_enforces_cpu_time_limit (test_os_sandbox...)
+FAIL: test_a_slices_own_commits_carry_every_manifest_file (test_r8_...)
+FAIL: test_every_slice_owns_a_commit_the_referee_can_find (test_r8_...)
+FAIL: test_the_manifest_named_test_file_is_not_the_only_thing_kept (test_r8_...)
+Ran 21546 tests in 2130.795s
+FAILED (failures=4, skipped=13)
+```
+
+— and re-running the `os_sandbox` one by name at that commit gives
+`16 passed`.  Two runners, two counts, one verdict: **race**.
 
 **The mechanism is load, not code.**  The failures are timing
 assertions — `AssertionError: -15 != 0` (the child was killed by the
@@ -2213,10 +2252,10 @@ branch's history** and are corrected here rather than left standing:
 | 4 | The baseline failure list this report carried was **not a stable baseline** — measured on 2026-11-19 at `e3aa9c57`, and re-measuring that same commit today gives a set that differs in eight places, because the failure set at a fixed commit is not stable across days on this host | this report, §13 | **CORRECTED** in §14.5 |
 | 5 | The audit report's bench row was **stale** (redteam 7/8 → **8/8**; 163/169 → **169/169**) | `docs/design/agent-text-audit.md:1428`, `:1467` | **FIXED by Window 1** in `69ec9344` and after — evidence and the fixed text in §14.7 |
 | 6 | The referee's determinism test is **flaky** — it compares verdict lines that embed a wall-clock duration | `/home/muse-newapi/b173-accept.sh` (outside the repository) | **REPORTED** — not a repository file; §14.6 |
-| 7 | The runtime suite went from **27 failed** at the base to **3 failed** at `5718ef72`, with **0 new** | runtime component | **RESULT** — 24 fixed; §14.5 |
-| 8 | The repository suite is **fully green** in a fresh clone of the delivery bundle (**485/485**) | delivery | **RESULT** — §14.3 |
+| 7 | The runtime suite went from **27 failed** at the base to **3 failed** at `5718ef72`, with **0 new**; the `unittest` run at the final tip is **21,546 tests, 4 failures, 0 errors** — the 4 errors the report's history carried are gone | runtime component | **RESULT** — 24 fixed; §14.5 |
+| 8 | The repository suite is **fully green** in a fresh clone of the delivery bundle (**485/485**), and again in a second fresh clone | delivery | **RESULT** — §14.3 |
 | 9 | The bench's five remaining live legs were **the bench's own commands tripping the Shell gate**, not a host that cannot do seccomp | `components/northstar-agent-runtime/governance_bench.py` | **FIXED by Window 1** in `69ec9344`; bench now 169/169 — §14.7 |
-| 10 | The runtime failure count rose from 3 to 7 at the final tip — **a load-induced timing race, not a regression** (the two commits in between touch no runtime file; the four tests pass by name and the whole file passes) | runtime component | **RESOLVED as a RACE** — §14.5.1 |
+| 10 | The runtime failure count rose from 3 to 7 at the final tip — **a load-induced timing race, not a regression** (the two commits in between touch no runtime file; the four tests pass by name and the whole file passes, under both runners) | runtime component | **RESOLVED as a RACE** — §14.5.1 |
 | 11 | The audit report and the duplicate guard's docstring state **3,626** tracked Python files; the tree now holds **3,630**, and **no guard checks that number** | `docs/design/agent-text-audit.md:325`, `:350`; `tests/test_duplicate_definitions.py:75`, `:84`, `:89`, `:118` | **REPORTED, not fixed** — Window 1's files; the rule still holds over all 3,630 — §14.7.1 |
 
 Nothing else is open in this window's own scope.  Window 1's
