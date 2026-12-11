@@ -184,12 +184,19 @@ def pruning_before_drift(root: Path = ROOT) -> list[str]:
     The ``after`` column is checked against the working tree; the
     ``before`` column is a claim about a COMMIT, and it was checked by
     nobody.  The report names the commit the snapshot came from
-    (``80d8eef6``), so the check reads the commit out of the report
+    (``cfd554fb``), so the check reads the commit out of the report
     rather than guessing it -- a check that guessed would be checking a
     different thing than the report claims.
 
     A ``before`` size that does not match the commit is a number the
     reader cannot check and the tree cannot confirm.
+
+    The named commit must be one the BRANCH's history carries.  A commit
+    that exists only in some other branch is true of the snapshot and
+    unverifiable in the delivery bundle, and the bundle carries one
+    branch's history -- so the check would report "the report names no
+    commit" in the clone the parent receives while passing in the
+    working tree.
     """
     problems: list[str] = []
     section = _require_section(root, "What was pruned", problems)
@@ -238,6 +245,67 @@ def _snapshot_commit(root: Path = ROOT) -> str | None:
         timeout=120,
     )
     return sha if exists.returncode == 0 else None
+
+
+def snapshot_commit_is_in_history(root: Path = ROOT) -> list[str]:
+    """The commit the report names must be one the BRANCH carries.
+
+    A commit that exists only in some other branch is true of the
+    snapshot and unverifiable in the delivery bundle: a bundle carries
+    one branch's history, so the clone the parent receives does not
+    have the object, and every check that reads it reports "the report
+    names no commit" instead of checking anything.
+
+    That is exactly what happened.  The report named ``80d8eef6``, which
+    carries the same four blobs as the commit it should have named but
+    lives on ``fix/verify-skill-body-on-read``.  In the working tree the
+    object is present -- the shared repository's object store holds
+    every branch -- so the check passed; in the bundle clone it is
+    absent, so seven tests failed.
+
+    The distinction this check makes is between "the object exists
+    somewhere on this machine" and "the branch carries it".  Only the
+    second survives delivery.
+    """
+    problems: list[str] = []
+    text = _report_text(root)
+    match = re.search(
+        r"byte-identical to commit `(?P<sha>[0-9a-f]{7,40})`", text
+    )
+    if match is None:
+        problems.append(
+            "the report names no commit for the pre-pruning snapshot, so "
+            "the snapshot's provenance cannot be checked against history"
+        )
+        return problems
+    sha = match.group("sha")
+
+    in_object_store = subprocess.run(
+        ["git", "-C", str(ROOT), "cat-file", "-e", "%s^{commit}" % sha],
+        capture_output=True,
+        timeout=120,
+    )
+    if in_object_store.returncode != 0:
+        problems.append(
+            "the report names commit %s for the pre-pruning snapshot, and "
+            "that commit does not exist at all" % sha
+        )
+        return problems
+
+    in_history = subprocess.run(
+        ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", sha, "HEAD"],
+        capture_output=True,
+        timeout=120,
+    )
+    if in_history.returncode != 0:
+        problems.append(
+            "the report names commit %s for the pre-pruning snapshot, but "
+            "that commit is not in this branch's history, so a delivery "
+            "bundle of this branch cannot verify the claim and every "
+            "check that reads it fails in the clone the parent receives"
+            % sha
+        )
+    return problems
 
 
 def pruning_breakdown_drift(root: Path = ROOT) -> list[str]:
@@ -2143,6 +2211,7 @@ def all_problems(root: Path = ROOT) -> list[str]:
     problems.extend(pruning_drift(root))
     problems.extend(pruning_before_drift(root))
     problems.extend(pruning_breakdown_drift(root))
+    problems.extend(snapshot_commit_is_in_history(root))
     problems.extend(total_drift(root))
     problems.extend(classification_drift(root))
     problems.extend(classification_total_drift(root))

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1062,13 +1063,21 @@ class SilentPassTests(unittest.TestCase):
     #: contradicted by a branch that actually changed a component, so
     #: the probe cannot plant it.  ``harness_duplicate_definitions``
     #: is structural: it needs a duplicate definition PLANTED in a
-    #: harness module, and a renamed heading cannot create one.  Each
-    #: has its own control in its own test class.
+    #: harness module, and a renamed heading cannot create one.
+    #: ``snapshot_commit_is_in_history`` is structural in the same way:
+    #: it compares the commit the report names against the branch's
+    #: real history, so contradicting it means naming a commit that is
+    #: not an ancestor of HEAD -- a rename cannot do that.  Each has its
+    #: own control in its own test class.
     #:
     #: They are listed here so that the invariant below can be exact:
     #: every wired check is either swept or explicitly exempt, and
     #: every swept check is wired.
-    NOT_SWEEPABLE = ("component_diff_drift", "harness_duplicate_definitions")
+    NOT_SWEEPABLE = (
+        "component_diff_drift",
+        "harness_duplicate_definitions",
+        "snapshot_commit_is_in_history",
+    )
 
     def test_every_check_in_the_sweep_is_wired_into_all_problems(self):
         """**A check the CI entry point never calls is a check CI never runs.**
@@ -1500,6 +1509,136 @@ class RepositoryTotalDriftTests(unittest.TestCase):
         self.assertTrue(problems, "an unparseable test file was not reported")
         self.assertIn("do not parse", " ".join(problems))
         self.assertIn("test_b173_broken.py", " ".join(problems))
+
+
+class SnapshotCommitHistoryTests(unittest.TestCase):
+    """The commit the report names must be one the BRANCH carries.
+
+    The verification window found this by verifying the delivery the way
+    the parent receives it: it built the bundle, cloned it, and ran the
+    suite in the clone.  Seven tests failed, all with the same message
+    -- "the report names no commit for the pre-pruning snapshot" -- and
+    the reason was that the report named ``80d8eef6``, which carries
+    the snapshot's blobs but lives on another branch.
+
+    The working tree passed.  The working tree's object store holds
+    every branch's objects, so the commit was there and the check was
+    satisfied by an object the DELIVERY does not contain.  A bundle
+    carries one branch's history.
+
+    So the defect was invisible to every check in the module and to
+    every run in the working tree, and it made the delivery red.  These
+    tests pin the distinction the guard makes: "the object exists
+    somewhere on this machine" is not "the branch carries it".
+    """
+
+    def _tree(self) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="agent-text-snapshot-commit-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / measurements.REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / measurements.REPORT, directory / measurements.REPORT)
+        return directory
+
+    def _plant(self, tree: Path, sha: str) -> None:
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        match = re.search(
+            r"byte-identical to commit `(?P<sha>[0-9a-f]{7,40})`", text
+        )
+        self.assertIsNotNone(match, "the report names no commit to replace")
+        report.write_text(
+            text.replace(match.group("sha"), sha, 1), encoding="utf-8"
+        )
+
+    def test_the_real_tree_names_a_commit_in_its_history(self):
+        self.assertEqual(measurements.snapshot_commit_is_in_history(ROOT), [])
+
+    def test_the_named_commit_is_an_ancestor_of_head(self):
+        """The control for the guard: the commit the report names.
+
+        Without this, the guard could pass because it never looks at
+        anything -- the failure mode this module exists to catch.  The
+        commit the report names must be one the branch's history
+        carries, which is the property the whole guard is about.
+        """
+        text = measurements._report_text(ROOT)
+        match = re.search(
+            r"byte-identical to commit `(?P<sha>[0-9a-f]{7,40})`", text
+        )
+        self.assertIsNotNone(match, "the report names no commit")
+        sha = match.group("sha")
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", sha, "HEAD"],
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            "the commit the report names (%s) is not in this branch's "
+            "history" % sha,
+        )
+
+    def test_a_commit_outside_the_branch_history_is_reported(self):
+        """The defect this class exists to catch, planted back.
+
+        ``80d8eef6`` is the commit the report used to name.  It exists
+        -- the guard must not complain that it is absent -- but it is
+        not an ancestor of HEAD, which is exactly the condition that
+        made the delivery red.
+        """
+        tree = self._tree()
+        self._plant(tree, "80d8eef6")
+        problems = measurements.snapshot_commit_is_in_history(tree)
+        self.assertTrue(
+            problems,
+            "a commit that exists but is not in the branch's history was "
+            "not reported",
+        )
+        joined = " ".join(problems)
+        self.assertIn("80d8eef6", joined)
+        self.assertIn("not in this branch's history", joined)
+
+    def test_a_commit_that_does_not_exist_at_all_is_reported(self):
+        tree = self._tree()
+        self._plant(tree, "0" * 40)
+        problems = measurements.snapshot_commit_is_in_history(tree)
+        self.assertTrue(problems, "a commit that does not exist was not reported")
+        self.assertIn("does not exist at all", " ".join(problems))
+
+    def test_a_report_that_names_no_commit_is_reported(self):
+        """The check must not go quiet when it finds nothing to read."""
+        tree = self._tree()
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        report.write_text(
+            re.sub(
+                r"byte-identical to commit `(?P<sha>[0-9a-f]{7,40})`",
+                "byte-identical to the pre-pruning tree",
+                text,
+            ),
+            encoding="utf-8",
+        )
+        problems = measurements.snapshot_commit_is_in_history(tree)
+        self.assertTrue(problems, "a report naming no commit was not reported")
+        self.assertIn("names no commit", " ".join(problems))
+
+    def test_the_check_is_wired_into_all_problems(self):
+        """A check the CI entry point never calls is a check CI never runs.
+
+        This is the defect class §11.7 recorded: a check present in the
+        test list but absent from ``all_problems`` proves nothing,
+        because CI never runs it.
+        """
+        import inspect
+
+        source = inspect.getsource(measurements.all_problems)
+        self.assertIn(
+            "problems.extend(snapshot_commit_is_in_history(",
+            source,
+            "the snapshot-commit guard is not wired into all_problems, so "
+            "CI never runs it",
+        )
 
 
 class SuiteCountDriftTests(unittest.TestCase):

@@ -474,12 +474,27 @@ conditions read the live files, the audit's own step 2 would change the
 experiment halfway through it, and the three arms would no longer differ
 only in the text that was measured.
 
-The snapshot is byte-identical to commit `80d8eef6` (`test(skills): cover
-the verified skill read path`), the last commit before any pruning:
-4625 bytes for `CLAUDE.md`, 12364 for the security-audit skill, 2741 for
-northstar-batch and 2153 for northstar-verify.  Those are the sizes the
-audit's own pruning report quotes as the "before" numbers, so the arm the
-experiment measured and the arm the report describes are the same text.
+The snapshot is byte-identical to commit `cfd554fb` (`B173 agent-text-checks:
+let the canonical list be the authority, not the prose`), the last commit
+before any pruning: 4625 bytes for `CLAUDE.md`, 12364 for the
+security-audit skill, 2741 for northstar-batch and 2153 for
+northstar-verify.  Those are the sizes the audit's own pruning report
+quotes as the "before" numbers, so the arm the experiment measured and
+the arm the report describes are the same text.
+
+That commit is named because it is the one a reader can actually check.
+An earlier version of this sentence named `80d8eef6` (`test(skills):
+cover the verified skill read path`), which carries the same four blobs
+— the snapshot is byte-identical to it too — but which lives on another
+branch and is **not in this branch's history**.  A delivery bundle
+carries one branch's history, so in the clone the parent receives the
+named commit does not exist, and the two guards that verify this
+paragraph against history (`pruning_before_drift` and
+`pruning_breakdown_drift`) reported "the report names no commit" and
+failed.  The claim was true and the suite was red: the difference
+between the two is exactly the kind this audit keeps finding — a
+number, or a name, that is right about the tree it was measured in and
+wrong about the commit it ships with.
 
 | Condition | Instructions | Bytes | Tokens |
 |---|---|---|---|
@@ -1374,13 +1389,13 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 471 tests) | 470 pass, 1 fail |
+| `tests/` (repository documentation, 477 tests) | 476 pass, 1 fail |
 | `components/northstar-agent-runtime` | 21531 tests, 14 failures, 12 errors — **the same failure set as the base commit** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
 | `tests/test_agent_text_ablation_reachability.py` | OK — 35 tests |
-| `tests/test_agent_text_measurements.py` | OK — 89 tests |
+| `tests/test_agent_text_measurements.py` | OK — 95 tests |
 | `tests/test_agent_text_inventory.py` | OK — 22 tests |
 | `tests/test_agent_text_rules.py` | OK — 12 tests |
 | `tests/test_agent_text_vocabulary.py` | OK — 10 tests |

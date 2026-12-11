@@ -44,11 +44,16 @@ The pruning rule was fixed **before** any run:
 
 ## The text snapshot
 
-`textsets/` is byte-identical to commit `80d8eef6`, the last commit before
+`textsets/` is byte-identical to commit `cfd554fb`, the last commit before
 the audit's pruning.  The conditions read the snapshot, never the live
 files: if they read the live files, the audit's own step 2 would change
 the experiment halfway through it, and the arms would no longer differ
 only in the text that was measured.
+
+The commit named here is one that is in this branch's history, so a
+reader who clones the delivered bundle can check the claim; `80d8eef6`
+carries the same blobs but lives on another branch, and a bundle carries
+one branch's history.
 
 ## Running it
 
