@@ -44,6 +44,7 @@ const SYS_EXIT: u64 = 3;
 const SYS_TERMINATE: u64 = 4;
 const SYS_IPC_SEND: u64 = 5;
 const SYS_IPC_RECEIVE: u64 = 6;
+const SYS_SLEEP: u64 = 7;
 const ABI_PERMISSION_DENIED: i64 = -2;
 const ABI_TASK_NOT_FOUND: i64 = -3;
 const ABI_INVALID_STATE: i64 = -4;
@@ -169,6 +170,13 @@ static mut OBSERVED_IPC_SEND: bool = false;
 static mut OBSERVED_IPC_RECEIVE: bool = false;
 static mut OBSERVED_IPC_BLOCK: bool = false;
 static mut OBSERVED_IPC_WAKE: bool = false;
+static mut OBSERVED_IDLE_ENTERED: bool = false;
+static mut OBSERVED_IDLE_ALL_USER_BLOCKED: bool = false;
+static mut OBSERVED_IDLE_TICK: bool = false;
+static mut OBSERVED_IDLE_WAKE: bool = false;
+static mut OBSERVED_IDLE_USER_RESUMED: bool = false;
+#[unsafe(no_mangle)]
+static mut IDLE_CONTEXT_ACTIVE: bool = false;
 
 static mut TASK_A_PML4: PageTable = PageTable([0; 512]);
 static mut TASK_A_PDPT: PageTable = PageTable([0; 512]);
@@ -186,6 +194,9 @@ static mut USER_B_STACK: Page = Page([0; PAGE_SIZE]);
 static mut USER_B_PRIVATE: Page = Page([0; PAGE_SIZE]);
 static mut TASK_A_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
 static mut TASK_B_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
+static mut IDLE_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
+#[unsafe(no_mangle)]
+static mut IDLE_FPU_STATE: FpuState = FpuState([0; 512]);
 
 unsafe extern "C" {
     static isr_stub_table: [u64; 256];
@@ -195,6 +206,7 @@ unsafe extern "C" {
     static user_b_image_start: u8;
     static user_b_image_end: u8;
     fn enter_user_frame(frame: *mut TrapFrame) -> !;
+    fn kernel_idle_enter(stack_top: u64) -> !;
 }
 
 fn port_out(port: u16, value: u8) {
@@ -739,6 +751,15 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             );
             0
         }
+        (0, 12)
+            if unsafe {
+                addr_of!(OBSERVED_IDLE_ENTERED).read() && addr_of!(OBSERVED_IDLE_WAKE).read()
+            } =>
+        {
+            unsafe { addr_of_mut!(OBSERVED_IDLE_USER_RESUMED).write(true) };
+            serial_write(b"NORTHSTAR_IDLE_USER_RESUMED task=2 cpl=3\r\n");
+            0
+        }
         _ => {
             serial_write(b"NORTHSTAR_SYSCALL_REJECTED invalid_report\r\n");
             ABI_UNSUPPORTED
@@ -769,6 +790,7 @@ fn start_ready_task(kernel: &mut Kernel, index: usize) -> Option<*mut TrapFrame>
         }
         addr_of_mut!(CURRENT_TASK_INDEX).write(index);
         addr_of_mut!(CURRENT_TASK_ID).write(runtime.task_id.get());
+        addr_of_mut!(IDLE_CONTEXT_ACTIVE).write(false);
         set_tss_rsp0(runtime.kernel_stack_top);
         asm!("mov cr3, {}", in(reg) runtime.cr3, options(nostack, preserves_flags));
     }
@@ -778,6 +800,23 @@ fn start_ready_task(kernel: &mut Kernel, index: usize) -> Option<*mut TrapFrame>
         runtime.saved_frame
     };
     Some(frame)
+}
+
+fn enter_idle_context(all_user_tasks_blocked: bool) -> ! {
+    unsafe {
+        if !addr_of!(OBSERVED_IDLE_ENTERED).read() {
+            serial_write(b"NORTHSTAR_IDLE_ENTER all_user_tasks_blocked=");
+            serial_write_byte(if all_user_tasks_blocked { b'1' } else { b'0' });
+            serial_write(b" context=cpl0 hlt=1\r\n");
+            addr_of_mut!(OBSERVED_IDLE_ALL_USER_BLOCKED).write(all_user_tasks_blocked);
+            addr_of_mut!(OBSERVED_IDLE_ENTERED).write(true);
+        }
+        addr_of_mut!(IDLE_CONTEXT_ACTIVE).write(true);
+        let stack_top = addr_of_mut!(IDLE_KERNEL_STACK.0)
+            .cast::<u8>()
+            .add(PAGE_SIZE) as u64;
+        kernel_idle_enter(stack_top)
+    }
 }
 
 fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
@@ -799,6 +838,10 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
             return start_ready_task(kernel, candidate).unwrap_or(core::ptr::null_mut());
         }
     }
+    if kernel.has_blocked_user_tasks() {
+        let all_user_tasks_blocked = kernel.all_user_tasks_blocked();
+        enter_idle_context(all_user_tasks_blocked);
+    }
     core::ptr::null_mut()
 }
 
@@ -815,6 +858,46 @@ fn handle_timer_interrupt(frame: &mut TrapFrame) -> *mut TrapFrame {
         serial_write(b"NORTHSTAR_TIMER_TICK count=1 current=");
         serial_write_u32(current_id());
         serial_write(b"\r\n");
+    }
+    let woken = unsafe { kernel_mut().timer_tick() };
+    if unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() } {
+        if !unsafe { addr_of!(OBSERVED_IDLE_TICK).read() } {
+            unsafe { addr_of_mut!(OBSERVED_IDLE_TICK).write(true) };
+            serial_write(b"NORTHSTAR_IDLE_PIT_TICK tick=");
+            serial_write_u32(ticks);
+            serial_write(b" woken=");
+            serial_write_u32(woken as u32);
+            serial_write(b"\r\n");
+        }
+        let previous = current_index();
+        let ready_index = {
+            let kernel = unsafe { kernel_mut() };
+            (1..=2)
+                .map(|offset| (previous + offset) % 2)
+                .find(|&candidate| {
+                    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[candidate] };
+                    kernel
+                        .task_record(runtime.task_id)
+                        .is_some_and(|task| task.state == TaskState::Ready)
+                })
+        };
+        if let Some(index) = ready_index {
+            let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+            if woken != 0 {
+                unsafe { addr_of_mut!(OBSERVED_IDLE_WAKE).write(true) };
+                serial_write(b"NORTHSTAR_IDLE_WAKE_EVENT source=PIT task=");
+                serial_write_u32(runtime.task_id.get());
+                serial_write(b" tick=");
+                serial_write_u32(ticks);
+                serial_write(b"\r\n");
+            }
+            serial_write(b"NORTHSTAR_IDLE_SCHED_SWITCH from=kernel_idle to_task=");
+            serial_write_u32(runtime.task_id.get());
+            serial_write(b" frame=saved_user\r\n");
+            let kernel = unsafe { kernel_mut() };
+            return start_ready_task(kernel, index).unwrap_or(core::ptr::null_mut());
+        }
+        return frame as *mut TrapFrame;
     }
 
     let current = current_index();
@@ -980,6 +1063,26 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 }
             }
         }
+        SYS_SLEEP => {
+            let result = {
+                let kernel = unsafe { kernel_mut() };
+                dispatch_from_trap(kernel, task_id, Syscall::SleepSelf { ticks: frame.rdi })
+            };
+            match result {
+                Ok(KernelReply::TaskBlocked(_)) => {
+                    frame.rax = 0;
+                    schedule_after_current(frame)
+                }
+                Err(error) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                _ => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
         SYS_IPC_SEND => {
             let target_raw = frame.rdi as u32;
             let payload = frame.rsi;
@@ -1121,6 +1224,12 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         exit_qemu(0x11);
     }
     let frame = unsafe { &mut *frame_ptr };
+    if frame.cs & 3 == 0
+        && frame.vector == IDT_TIMER_VECTOR
+        && unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() }
+    {
+        return handle_timer_interrupt(frame);
+    }
     if frame.cs & 3 != 3 {
         serial_write(b"NORTHSTAR_KERNEL_EXCEPTION cpl=0 vector=");
         serial_write_u32(frame.vector as u32);
@@ -1166,7 +1275,7 @@ fn audit_contains(
         })
 }
 
-#[cfg(not(northstar_timer_preemption_test))]
+#[cfg(all(not(northstar_timer_preemption_test), not(northstar_idle_task_test)))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
     let kernel = unsafe { kernel_mut() };
@@ -1260,6 +1369,72 @@ extern "C" fn kernel_schedule_finished() -> ! {
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");
+    exit_qemu(0x11)
+}
+
+#[cfg(northstar_idle_task_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let task_a = kernel.task_record(tasks[0].task_id);
+    let task_b = kernel.task_record(tasks[1].task_id);
+    let sleep_blocked = audit_contains(
+        kernel,
+        Operation::SleepSelf,
+        tasks[0].task_id.get(),
+        Some(tasks[0].task_id.get()),
+        Outcome::Blocked,
+    );
+    let ipc_blocked = audit_contains(
+        kernel,
+        Operation::ReceiveMessage,
+        tasks[1].task_id.get(),
+        Some(tasks[1].task_id.get()),
+        Outcome::Blocked,
+    );
+    let ipc_sent = audit_contains(
+        kernel,
+        Operation::SendMessage,
+        tasks[0].task_id.get(),
+        Some(tasks[1].task_id.get()),
+        Outcome::Success,
+    );
+    let ipc_received = audit_contains(
+        kernel,
+        Operation::ReceiveMessage,
+        tasks[1].task_id.get(),
+        Some(tasks[0].task_id.get()),
+        Outcome::Success,
+    );
+    let all_observed = task_a.is_some_and(|task| task.state == TaskState::Exited)
+        && task_b.is_some_and(|task| task.state == TaskState::Exited)
+        && sleep_blocked
+        && ipc_blocked
+        && ipc_sent
+        && ipc_received
+        && kernel.timer_ticks() >= 1
+        && kernel.timer_wakeups() >= 1
+        && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
+        && unsafe { addr_of!(OBSERVED_IDLE_ENTERED).read() }
+        && unsafe { addr_of!(OBSERVED_IDLE_ALL_USER_BLOCKED).read() }
+        && unsafe { addr_of!(OBSERVED_IDLE_WAKE).read() }
+        && unsafe { addr_of!(OBSERVED_IDLE_USER_RESUMED).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_BLOCK).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_WAKE).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_SEND).read() }
+        && unsafe { addr_of!(OBSERVED_IPC_RECEIVE).read() }
+        && unsafe { addr_of!(OBSERVED_PRIVATE_WRITE).read() };
+    if all_observed {
+        serial_write(
+            b"NORTHSTAR_IDLE_SCHEDULER_EVIDENCE all_user_tasks_blocked=1 idle=sti_hlt pit_wakeups=",
+        );
+        serial_write_u32(kernel.timer_wakeups().min(u32::MAX as u64) as u32);
+        serial_write(b" resumed_cpl3=1 ipc_blocking=1 ipc_wakeup=1\r\n");
+        serial_write(b"NORTHSTAR_IDLE_TASK_OK\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_KERNEL_FAIL idle_final_invariant_check\r\n");
     exit_qemu(0x11)
 }
 
@@ -1384,7 +1559,7 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     install_tss_and_idt();
-    initialize_pic_pit(cfg!(northstar_timer_preemption_test));
+    initialize_pic_pit(cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test));
     #[cfg(northstar_timer_preemption_test)]
     let first_task_index = 0usize;
     #[cfg(not(northstar_timer_preemption_test))]

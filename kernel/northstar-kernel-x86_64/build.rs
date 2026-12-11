@@ -15,6 +15,10 @@ fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let timer_test = env::var("NORTHSTAR_TIMER_PREEMPTION_TEST").ok().as_deref() == Some("1");
+    let idle_test = env::var("NORTHSTAR_IDLE_TASK_TEST").ok().as_deref() == Some("1");
+    if timer_test && idle_test {
+        panic!("timer-preemption and idle-task test builds are mutually exclusive");
+    }
     let boot_source = manifest.join("src/boot.S");
     let user_source = manifest.join(if timer_test {
         "src/user_tasks_timer.S"
@@ -45,9 +49,14 @@ fn main() {
     println!("cargo:rerun-if-changed={}", user_source.display());
     println!("cargo:rerun-if-changed={}", linker_script.display());
     println!("cargo:rerun-if-env-changed=NORTHSTAR_TIMER_PREEMPTION_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_IDLE_TASK_TEST");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
+    }
+    if idle_test {
+        println!("cargo:rustc-cfg=northstar_idle_task_test");
     }
     println!("cargo:rustc-link-arg={}", boot_object.display());
     println!("cargo:rustc-link-arg={}", user_object.display());

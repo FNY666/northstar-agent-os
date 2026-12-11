@@ -63,6 +63,7 @@ impl Capabilities {
     const TASK_YIELD_SELF: Self = Self(1 << 7);
     const IPC_SEND: Self = Self(1 << 8);
     const IPC_RECEIVE: Self = Self(1 << 9);
+    const TASK_SLEEP_SELF: Self = Self(1 << 10);
 
     const ROOT: Self = Self(
         Self::TASK_CREATE.0
@@ -80,7 +81,8 @@ impl Capabilities {
             | Self::TASK_FAULT_SELF.0
             | Self::TASK_YIELD_SELF.0
             | Self::IPC_SEND.0
-            | Self::IPC_RECEIVE.0,
+            | Self::IPC_RECEIVE.0
+            | Self::TASK_SLEEP_SELF.0,
     );
 
     pub const fn bits(self) -> u16 {
@@ -204,6 +206,9 @@ pub enum Syscall {
         payload: u64,
     },
     ReceiveMessage,
+    SleepSelf {
+        ticks: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,6 +251,7 @@ pub enum Operation {
     FaultSelf,
     SendMessage,
     ReceiveMessage,
+    SleepSelf,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -327,6 +333,9 @@ pub struct Kernel {
     task_count: usize,
     audit_count: usize,
     timer_preemptions: u64,
+    timer_ticks: u64,
+    timer_wakeups: u64,
+    sleep_deadlines: [Option<u64>; MAX_TASKS],
     next_principal_id: u32,
     next_task_id: u32,
     next_ipc_sequence: u64,
@@ -381,6 +390,9 @@ impl Kernel {
             task_count: 1,
             audit_count: 1,
             timer_preemptions: 0,
+            timer_ticks: 0,
+            timer_wakeups: 0,
+            sleep_deadlines: [None; MAX_TASKS],
             next_principal_id: 2,
             next_task_id: 2,
             next_ipc_sequence: 1,
@@ -528,6 +540,66 @@ impl Kernel {
         self.timer_preemptions
     }
 
+    /// Advance the monotonic hardware-tick clock and make expired sleepers
+    /// Ready. PIT activity is outside the bounded syscall audit log.
+    pub fn timer_tick(&mut self) -> usize {
+        self.timer_ticks = self.timer_ticks.saturating_add(1);
+        let now = self.timer_ticks;
+        let mut woken = 0usize;
+        for index in 0..MAX_TASKS {
+            let Some(deadline) = self.sleep_deadlines[index] else {
+                continue;
+            };
+            if deadline > now {
+                continue;
+            }
+            self.sleep_deadlines[index] = None;
+            if let Some(mut task) = self.tasks[index] {
+                if task.state == TaskState::Blocked {
+                    task.state = TaskState::Ready;
+                    self.tasks[index] = Some(task);
+                    woken += 1;
+                }
+            }
+        }
+        self.timer_wakeups = self.timer_wakeups.saturating_add(woken as u64);
+        woken
+    }
+
+    /// Number of PIT ticks used by task sleep deadlines since boot.
+    pub const fn timer_ticks(&self) -> u64 {
+        self.timer_ticks
+    }
+
+    /// Number of tasks transitioned from Blocked to Ready by timer expiry.
+    pub const fn timer_wakeups(&self) -> u64 {
+        self.timer_wakeups
+    }
+
+    /// Whether a non-root task is blocked and the architecture scheduler
+    /// should wait in its kernel idle context rather than declare completion.
+    pub fn has_blocked_user_tasks(&self) -> bool {
+        self.tasks
+            .iter()
+            .flatten()
+            .any(|task| task.id != ROOT_TASK_ID && task.state == TaskState::Blocked)
+    }
+
+    /// Whether at least one user task exists and every user task is Blocked.
+    pub fn all_user_tasks_blocked(&self) -> bool {
+        let mut found_user_task = false;
+        for task in self.tasks.iter().flatten() {
+            if task.id == ROOT_TASK_ID {
+                continue;
+            }
+            found_user_task = true;
+            if task.state != TaskState::Blocked {
+                return false;
+            }
+        }
+        found_user_task
+    }
+
     fn describe_call(call: Syscall) -> (Operation, Option<TaskId>) {
         match call {
             Syscall::CreateTask { .. } => (Operation::CreateTask, None),
@@ -539,6 +611,7 @@ impl Kernel {
             Syscall::FaultSelf { .. } => (Operation::FaultSelf, None),
             Syscall::SendMessage { target_task, .. } => (Operation::SendMessage, Some(target_task)),
             Syscall::ReceiveMessage => (Operation::ReceiveMessage, None),
+            Syscall::SleepSelf { .. } => (Operation::SleepSelf, None),
         }
     }
 
@@ -677,6 +750,7 @@ impl Kernel {
                 target.exit_code = Some(exit_code);
                 self.tasks[target_slot] = Some(target);
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
+                self.sleep_deadlines[target_slot] = None;
                 if is_self {
                     Ok(KernelReply::TaskExited(task_id))
                 } else {
@@ -704,6 +778,7 @@ impl Kernel {
                 target.exit_code = Some(exit_code);
                 self.tasks[target_slot] = Some(target);
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
+                self.sleep_deadlines[target_slot] = None;
                 Ok(KernelReply::TaskExited(caller_task_id))
             }
             Syscall::YieldSelf => {
@@ -727,6 +802,32 @@ impl Kernel {
                 self.tasks[target_slot] = Some(target);
                 Ok(KernelReply::TaskYielded(caller_task_id))
             }
+            Syscall::SleepSelf { ticks } => {
+                if !principal
+                    .capabilities
+                    .contains(Capabilities::TASK_SLEEP_SELF)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if caller_task_id == ROOT_TASK_ID || ticks == 0 {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                let deadline = self
+                    .timer_ticks
+                    .checked_add(ticks)
+                    .ok_or(KernelError::InvalidTaskState)?;
+                let target_slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                let mut target = self.tasks[target_slot].ok_or(KernelError::InvalidCaller)?;
+                if target.state != TaskState::Running {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                target.state = TaskState::Blocked;
+                self.tasks[target_slot] = Some(target);
+                self.sleep_deadlines[target_slot] = Some(deadline);
+                Ok(KernelReply::TaskBlocked(caller_task_id))
+            }
             Syscall::FaultSelf { fault_code } => {
                 if !principal
                     .capabilities
@@ -748,6 +849,7 @@ impl Kernel {
                 target.exit_code = Some(fault_code);
                 self.tasks[target_slot] = Some(target);
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
+                self.sleep_deadlines[target_slot] = None;
                 Ok(KernelReply::TaskFaulted(caller_task_id))
             }
             Syscall::SendMessage {
@@ -797,7 +899,8 @@ impl Kernel {
                     payload,
                 });
                 self.mailboxes[target_slot].len += 1;
-                if target.state == TaskState::Blocked {
+                if target.state == TaskState::Blocked && self.sleep_deadlines[target_slot].is_none()
+                {
                     target.state = TaskState::Ready;
                     self.tasks[target_slot] = Some(target);
                 }
@@ -1651,5 +1754,122 @@ mod tests {
                 .outcome,
             Outcome::Blocked
         );
+    }
+
+    #[test]
+    fn all_blocked_users_idle_until_only_the_due_sleeper_becomes_ready() {
+        let mut kernel = Kernel::boot();
+        let sleeper = create_running_skill(&mut kernel);
+        let ipc_waiter = create_running_task(&mut kernel, TaskClass::Agent, 102, 202, 303);
+        let sender = create_running_task(&mut kernel, TaskClass::Agent, 103, 202, 303);
+
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(ipc_waiter),
+                Syscall::ReceiveMessage,
+            ),
+            Ok(KernelReply::TaskBlocked(ipc_waiter))
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sleeper),
+                Syscall::SleepSelf { ticks: 2 },
+            ),
+            Ok(KernelReply::TaskBlocked(sleeper))
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage {
+                    target_task: sleeper,
+                    payload: 0x55,
+                },
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient: sleeper,
+                sequence: 1,
+            })
+        );
+        assert_eq!(
+            kernel.task_record(sleeper).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(kernel.mailboxes[kernel.task_slot(sleeper).unwrap()].len, 1);
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SleepSelf { ticks: 4 },
+            ),
+            Ok(KernelReply::TaskBlocked(sender))
+        );
+        let audit_before_ticks = kernel.audit_count();
+        assert_eq!(
+            kernel.task_record(sleeper).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(
+            kernel.task_record(ipc_waiter).unwrap().state,
+            TaskState::Blocked
+        );
+        assert!(kernel.has_blocked_user_tasks());
+        assert!(kernel.all_user_tasks_blocked());
+
+        assert_eq!(kernel.timer_tick(), 0);
+        assert_eq!(
+            kernel.task_record(sleeper).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(
+            kernel.task_record(ipc_waiter).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(
+            kernel.task_record(sender).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(kernel.timer_tick(), 1);
+        assert_eq!(kernel.task_record(sleeper).unwrap().state, TaskState::Ready);
+        assert_eq!(
+            kernel.task_record(ipc_waiter).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(
+            kernel.task_record(sender).unwrap().state,
+            TaskState::Blocked
+        );
+        assert!(kernel.has_blocked_user_tasks());
+        assert!(!kernel.all_user_tasks_blocked());
+        assert_eq!(kernel.timer_ticks(), 2);
+        assert_eq!(kernel.timer_wakeups(), 1);
+        assert_eq!(kernel.audit_count(), audit_before_ticks);
+
+        let sleep_audit = kernel
+            .audit_records()
+            .find(|record| {
+                record.actor_task == Some(sleeper) && record.operation == Operation::SleepSelf
+            })
+            .unwrap();
+        assert_eq!(sleep_audit.actor_task, Some(sleeper));
+        assert_eq!(sleep_audit.operation, Operation::SleepSelf);
+        assert_eq!(sleep_audit.outcome, Outcome::Blocked);
+    }
+
+    #[test]
+    fn invalid_sleep_deadlines_leave_the_running_task_unchanged() {
+        let mut kernel = Kernel::boot();
+        let task = create_running_skill(&mut kernel);
+        let context = SyscallContext::from_kernel_current_task(task);
+
+        assert_eq!(
+            kernel.dispatch(context, Syscall::SleepSelf { ticks: 0 }),
+            Err(KernelError::InvalidTaskState)
+        );
+        kernel.timer_tick();
+        assert_eq!(
+            kernel.dispatch(context, Syscall::SleepSelf { ticks: u64::MAX }),
+            Err(KernelError::InvalidTaskState)
+        );
+        assert_eq!(kernel.task_record(task).unwrap().state, TaskState::Running);
+        assert!(!kernel.has_blocked_user_tasks());
     }
 }

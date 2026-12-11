@@ -4,6 +4,8 @@
 .type _start,@function
 .extern CURRENT_TASK_INDEX
 .extern USER_FPU_STATES
+.extern IDLE_CONTEXT_ACTIVE
+.extern IDLE_FPU_STATE
 _start:
     cli
     cld
@@ -260,12 +262,19 @@ isr_common:
     pushq %r14
     pushq %r15
 
-    /* Save the interrupted user's x87/SSE state before Rust may clobber it. */
+    /* Save interrupted FP/SSE state before Rust; idle IRQs use a separate buffer. */
+    cmpb $0, IDLE_CONTEXT_ACTIVE(%rip)
+    jne .Lsave_idle_fpu
     movq CURRENT_TASK_INDEX(%rip), %rax
     shlq $9, %rax
     leaq USER_FPU_STATES(%rip), %rdx
     addq %rax, %rdx
     fxsave64 (%rdx)
+    jmp .Lfpu_saved
+.Lsave_idle_fpu:
+    leaq IDLE_FPU_STATE(%rip), %rdx
+    fxsave64 (%rdx)
+.Lfpu_saved:
 
     movq %rsp, %rdi
     call trap_dispatch
@@ -280,6 +289,25 @@ isr_common:
     cli
     hlt
     jmp .Lhalt_after_finish
+
+/* Entered by Rust after switching to the dedicated kernel idle stack. */
+.globl kernel_idle_enter
+.type kernel_idle_enter,@function
+kernel_idle_enter:
+    /* RDI is the end of the static idle stack; no user frame is on this stack. */
+    movq %rdi, %rsp
+    andq $-16, %rsp
+    jmp kernel_idle_loop
+.size kernel_idle_enter, .-kernel_idle_enter
+
+.globl kernel_idle_loop
+.type kernel_idle_loop,@function
+kernel_idle_loop:
+.Lkernel_idle:
+    sti
+    hlt
+    jmp .Lkernel_idle
+.size kernel_idle_loop, .-kernel_idle_loop
 
 /* Used both for the first CPL3 entry and for returning from a trap. */
 .globl enter_user_frame
