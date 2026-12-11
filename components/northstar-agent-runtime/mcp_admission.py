@@ -435,6 +435,28 @@ def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
     # A range, alias, malformed date, or absent pin cannot establish that the
     # installed server still uses the latest reviewed trust model.
     return version is None or version > MCP_SERVER_GIT_LAST_REVIEWED_VERSION
+
+
+
+def _mcp_server_git_trust_selector(
+    command: str, args: Sequence[str], spec: _PackageSpec | None
+) -> _PackageSpec | None:
+    """Recover MCP Git PyPI ranges that the general package parser leaves opaque."""
+    if spec is not None and spec.ecosystem == "pypi" and spec.name == "mcp-server-git":
+        return spec
+    base = Path(command).name
+    base = re.sub(r"\.(exe|cmd|bat)$", "", base, flags=re.IGNORECASE).lower()
+    if base not in ("uvx", "pipx"):
+        return None
+    selector = _first_positional([str(arg) for arg in args])
+    prefix = "mcp-server-git"
+    if selector is None or not selector.startswith(prefix):
+        return None
+    constraint = selector[len(prefix):]
+    if re.fullmatch(r"(?:~=|>=|<=|!=|>|<).+", constraint) is None:
+        return None
+    return _PackageSpec(ecosystem="pypi", name=prefix, version=constraint)
+
 def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFinding, ...]:
     """Scan one server entry. Pure function: no IO, no network, no model."""
     findings: list[AdmissionFinding] = []
@@ -447,6 +469,7 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
     # 1. Malicious server package: exact name@version match on the blocklist.
     if command:
         spec = extract_package_spec(command, args)
+        git_spec = _mcp_server_git_trust_selector(command, args, spec)
         if spec is not None:
             vulnerability_ids = _published_package_cves(spec)
             if vulnerability_ids:
@@ -500,12 +523,12 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                         ),
                     )
                 )
-            elif _mcp_server_git_needs_trust_model_review(spec):
-                reviewed_version = _mcp_server_git_version(spec)
+            elif git_spec is not None and _mcp_server_git_needs_trust_model_review(git_spec):
+                reviewed_version = _mcp_server_git_version(git_spec)
                 version_status = (
-                    f"pins mcp-server-git@{spec.version}, newer than the latest reviewed release 2026.12.5"
+                    f"pins mcp-server-git@{git_spec.version}, newer than the latest reviewed release 2026.12.5"
                     if reviewed_version is not None
-                    else f"uses a non-exact mcp-server-git selector ({spec.version or 'unpinned'})"
+                    else f"uses a non-exact mcp-server-git selector ({git_spec.version or 'unpinned'})"
                 )
                 findings.append(
                     AdmissionFinding(

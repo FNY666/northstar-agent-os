@@ -243,7 +243,7 @@ class ScannerTests(unittest.TestCase):
             self.assertTrue(verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0])
 
     def test_mcp_server_git_future_pins_require_trust_model_review(self):
-        for command, version in (("uvx", "2026.12.6"), ("pipx", "2027.01.01")):
+        for command, version in (("uvx", "2026.12.6"), ("uvx", "2026.12.11"), ("pipx", "2027.01.01")):
             with self.subTest(command=command, version=version):
                 findings = scan_server(
                     "git",
