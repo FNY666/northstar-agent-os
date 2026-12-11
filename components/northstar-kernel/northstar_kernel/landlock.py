@@ -222,8 +222,15 @@ class LandlockRuleset:
             FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE
         )
 
-    def _add_path(self, path: Path, *, read_only: bool) -> None:
-        access = self._access_for(path, read_only=read_only)
+    def _add_path(
+        self,
+        path: Path,
+        *,
+        read_only: bool,
+        access: int | None = None,
+    ) -> None:
+        if access is None:
+            access = self._access_for(path, read_only=read_only)
         try:
             path_fd = os.open(str(path), os.O_PATH | os.O_CLOEXEC)
         except OSError as error:
@@ -253,6 +260,23 @@ class LandlockRuleset:
         if self._closed:
             raise LandlockUnavailable("Landlock ruleset is closed")
         self._add_path(Path(path).expanduser().resolve(), read_only=True)
+
+    def add_traverse_path(self, path: str | Path) -> None:
+        """Allow directory lookup on ``path`` without granting file reads.
+
+        The rootfs tools walk a workspace path from ``/`` with no-follow
+        directory descriptors.  A read-only rule on ``/workspace`` alone does
+        not let that walk open the private root directory itself.  This rule
+        grants only ``FS_READ_DIR`` and ``FS_EXECUTE`` on the root; it does not
+        grant ``FS_READ_FILE`` beneath it.
+        """
+        if self._closed:
+            raise LandlockUnavailable("Landlock ruleset is closed")
+        self._add_path(
+            Path(path).expanduser().resolve(),
+            read_only=True,
+            access=FS_EXECUTE | FS_READ_DIR,
+        )
 
     def add_writable_path(self, path: str | Path) -> None:
         """Add one writable path before :meth:`enforce`.

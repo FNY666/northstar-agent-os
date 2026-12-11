@@ -55,6 +55,7 @@ _MS_NOEXEC = 0x8
 _MNT_DETACH = 0x2
 
 _ROOTFS_SYSTEM_DIRS = ("usr", "bin", "sbin", "lib", "lib64", "etc")
+_ROOTFS_DEVICES = ("null", "zero", "random", "urandom")
 
 _EXIT_NAMESPACE = 126
 _EXIT_EXEC = 127
@@ -188,6 +189,7 @@ class NamespaceLauncher:
         seccomp: SeccompFilter | None = None,
         cgroup_path: str | Path | None = None,
         rootfs: bool = False,
+        rootfs_binds: Iterable[tuple[str, str]] = (),
     ):
         if not sys.platform.startswith("linux"):
             raise NamespaceUnavailable("namespaces are Linux-only")
@@ -196,12 +198,16 @@ class NamespaceLauncher:
             raise NamespaceUnavailable("namespace target argv is empty")
         if rootfs and landlock is None:
             raise NamespaceUnavailable("rootfs requires a Landlock ruleset")
+        binds = tuple((str(source), str(destination)) for source, destination in rootfs_binds)
+        if binds and not rootfs:
+            raise NamespaceUnavailable("rootfs_binds requires rootfs")
         _libc()
         self.argv = target
         self.landlock = landlock
         self.seccomp = seccomp
         self.cgroup_path = None if cgroup_path is None else str(cgroup_path)
         self.rootfs = bool(rootfs)
+        self.rootfs_binds = binds
         self.rootfs_path: str | None = None
         self.target_cwd: str | None = None
         self.outer_uid = os.getuid()
@@ -237,6 +243,10 @@ class NamespaceLauncher:
             "pid_init": 1,
             "target_pid": 2,
             "rootfs": self.rootfs,
+            "rootfs_binds": [
+                {"source": source, "destination": destination}
+                for source, destination in self.rootfs_binds
+            ],
         }
 
     # -- L -----------------------------------------------------------------
@@ -278,14 +288,31 @@ class NamespaceLauncher:
     def _create_rootfs_dir(self) -> None:
         if self.target_cwd is None:
             raise NamespaceUnavailable("rootfs target cwd is unknown")
-        try:
-            self.rootfs_path = tempfile.mkdtemp(prefix="northstar-rootfs-", dir="/tmp")
-        except OSError as error:
-            raise NamespaceUnavailable(f"cannot create rootfs directory: {error}") from error
-        if Path(self.rootfs_path).is_relative_to(Path(self.target_cwd)):
-            raise NamespaceUnavailable(
-                "rootfs directory would be inside the target cwd; use a narrower cwd"
-            )
+        target = Path(self.target_cwd)
+        candidates = [Path("/tmp"), Path("/var/tmp")]
+        runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+        if runtime_dir.is_absolute():
+            candidates.append(runtime_dir)
+        last_error: OSError | None = None
+        for parent in candidates:
+            if not parent.is_dir():
+                continue
+            try:
+                candidate = Path(
+                    tempfile.mkdtemp(prefix="northstar-rootfs-", dir=str(parent))
+                )
+            except OSError as error:
+                last_error = error
+                continue
+            if candidate.is_relative_to(target):
+                shutil.rmtree(candidate, ignore_errors=True)
+                continue
+            self.rootfs_path = str(candidate)
+            return
+        detail = f": {last_error}" if last_error is not None else ""
+        raise NamespaceUnavailable(
+            f"cannot create a rootfs staging directory outside {target}{detail}"
+        )
 
     def _cleanup_rootfs(self) -> None:
         if self.rootfs_path is None:
@@ -372,6 +399,55 @@ class NamespaceLauncher:
                 f"bind({source})",
             )
 
+        # The runtime and every subprocess need /dev/null; without it Python's
+        # subprocess.Popen fails before the Shell tool can run.  Bind only the
+        # four safe character devices, never the host /dev tree.
+        dev_root = root / "dev"
+        try:
+            dev_root.mkdir()
+        except OSError as error:
+            raise NamespaceUnavailable(f"cannot create rootfs /dev: {error}") from error
+        for name in _ROOTFS_DEVICES:
+            source = Path("/dev") / name
+            if not source.exists():
+                continue
+            destination = dev_root / name
+            try:
+                destination.touch(mode=0o666)
+            except OSError as error:
+                raise NamespaceUnavailable(
+                    f"cannot create rootfs /dev/{name}: {error}"
+                ) from error
+            _check(
+                _mount(source, destination, None, _MS_BIND),
+                f"bind(/dev/{name})",
+            )
+        for name, target in (
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+        ):
+            try:
+                (dev_root / name).symlink_to(target)
+            except OSError as error:
+                raise NamespaceUnavailable(
+                    f"cannot create rootfs /dev/{name}: {error}"
+                ) from error
+
+        for source, destination in self.rootfs_binds:
+            destination_path = root / destination.lstrip("/")
+            try:
+                destination_path.mkdir(parents=True)
+            except OSError as error:
+                raise NamespaceUnavailable(
+                    f"cannot create rootfs bind destination {destination}: {error}"
+                ) from error
+            _check(
+                _mount(source, destination_path, None, _MS_BIND | _MS_REC),
+                f"bind({destination})",
+            )
+
         for name in ("proc", "tmp", "workspace", ".oldroot"):
             try:
                 (root / name).mkdir()
@@ -438,6 +514,16 @@ class NamespaceLauncher:
             if self.landlock is not None:
                 # The parent ruleset covers host /proc.  The new procfs is a
                 # different inode, so add it before restricting this process.
+                if self.rootfs:
+                    # Tools walk /workspace from the private root with
+                    # no-follow directory descriptors.  The host root rule
+                    # does not cover the new tmpfs root; grant lookup on that
+                    # root without granting file reads.
+                    self.landlock.add_traverse_path("/")
+                    self.landlock.add_traverse_path("/dev")
+                    self.landlock.add_writable_path("/dev/null")
+                    for device in ("/dev/zero", "/dev/random", "/dev/urandom"):
+                        self.landlock.add_read_only_path(device)
                 self.landlock.add_read_only_path("/proc")
                 if self.rootfs:
                     # /tmp is a fresh tmpfs mounted by I; it has no rule in

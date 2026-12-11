@@ -66708,6 +66708,32 @@ Shape an ``audit.ndjson/1`` record for a key-value-store event.
 
 #### `main()`
 
+### `kernel_run`
+
+Source: `components/northstar-agent-runtime/kernel_run.py`
+
+Run one ``northstar run`` under the Northstar kernel and its v0.5c rootfs.
+
+#### `KernelRunError`
+
+The run cannot be represented inside the kernel's guest view.
+
+#### `is_kernel_child()`
+
+Whether this process is already the kernel-launched runtime child.
+
+#### `rewrite_argv(argv: Sequence[str], *, workspace: Path)`
+
+Rewrite path arguments for the guest view.
+
+#### `child_environment(*, workspace: Path, runtime_dir: Path, runtime_guest: str)`
+
+Build the environment inherited by the kernel-launched child.
+
+#### `run_under_kernel(argv: Sequence[str], *, workspace: str | Path, seccomp: bool=False, timeout_seconds: float=DEFAULT_KERNEL_TIMEOUT)`
+
+Run a normalized ``run`` argv under the kernel and return its exit code.
+
 ### `kill_approval_combo`
 
 Source: `components/northstar-agent-runtime/kill_approval_combo.py`

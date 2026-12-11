@@ -913,6 +913,7 @@ py-modules = [
     "key_management",
     "key_rotation",
     "key_value_store",
+    "kernel_run",
     "kill_approval_combo",
     "kill_switch",
     "kill_switch_distributed",

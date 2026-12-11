@@ -10,7 +10,7 @@
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
 - 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime`、`northstar-kernel` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
-- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表、可选 user + mount + PID namespace 和可选 rootfs/pivot_root（所有隔离默认关闭，显式请求失败即拒绝）；v0.5c 已实现 L/I/T 三层、私有 `/proc` 与受控 rootfs 视图，尚未接入 `northstar run`。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表、可选 user + mount + PID namespace 和可选 rootfs/pivot_root（所有隔离默认关闭，显式请求失败即拒绝）；v0.5c 已实现 L/I/T 三层、私有 `/proc`、最小 `/dev`、只读额外 bind 与受控 rootfs 视图，v0.6 已通过 `northstar run --kernel` 接入 runtime。
 
 ## 当前验证结果
 
@@ -214,3 +214,14 @@ python3 tests/docbuild.py verify
 - 真实测试：目标 cwd `/workspace`、PID 2/PPID 1、UID 0；私有 `/proc` 只显示 PID 1/2；宿主 `/home` 不可见；宿主 `/tmp` 秘密文件在私有 `/tmp` 中不可见；`/etc/hostname` 可读；workspace 与 `/tmp` 可写；`/etc` 写入和 `mount(2)` 被 Landlock 拒绝；`/.oldroot` 不存在；运行后暂存目录被清理。另有契约/CLI/旧 JSON/非 Linux/缺 Landlock 的 fail-closed 测试。
 - 文档：更新 [namespace launcher](architecture/namespace-launcher.zh-CN.md)（rootfs/pivot 伪代码、嵌套 mount namespace、顺序与限制）、评估文档、组件 README、内核架构文档和路线表。
 - 验证（2026-12-11 最终复跑）：内核 **71 项通过**（aarch64 跳过 1 项 x86_64 专属 x32 测试）；完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 71（跳过 1）、runtime 19,765（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 21,474 项；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,910 个模块）；`sh examples/install_smoke.sh` 退出码 0。
+
+## 2026-12-11 进程内核 v0.6：`northstar run --kernel` 接入
+
+- 用户指令“将当前的 v0.5c 内核功能正式接入 `northstar run`”落地为 v0.6：runtime 新增 `--kernel` 与 `--kernel-seccomp`，把一次 agent run 包进内核 supervisor 的 L/I/T 进程模型，真正使用私有 mount/PID/user namespace、rootfs `pivot_root`、Landlock 和可选 seccomp，而不是在宿主文件系统里直接执行。
+- runtime 包装：新增 `kernel_run.py`。父 runtime 进程作为内核 child 重新执行自己，`rewrite_argv()` 把 `--workspace`、`--prompt-file`、`--script`、`--context-file`、`--memory-file`、`--dataflow-policy`、`--mcp-config`、`--sidecar-socket`、`--egress-socket`、`--session-dir`、`--run-evidence-dir`、`--verify` 改写到 guest 路径；workspace 必须在 rootfs bind 的 `/workspace` 内，否则 fail closed；`--prompt-file -` 与 `--mcp-server` 明确拒绝。`child_environment()` 翻译 PATH/PYTHONPATH/LD_LIBRARY_PATH/VIRTUAL_ENV，设置 `HOME=/tmp`、`TMPDIR=/tmp`，删除宿主 PYTHONHOME/XDG 路径。runtime checkout 不在 workspace 或系统目录时自动只读 bind 到 `/opt/northstar-runtime`，并加入 Landlock 只读路径。
+- 内核扩展：`IsolationPolicy.rootfs_binds` 支持最多 8 条只读额外 bind（绝对源目录、禁止 `/`/`/proc`/`/sys`/`/dev`/`/run` 及其子树、目标唯一且不占用保留目录）；rootfs 内新增最小 `/dev`（`null`/`zero`/`random`/`urandom` 与 `/dev/fd`、stdin/stdout/stderr 链接）；Landlock 增加 rootfs 私有 `/`、`/dev` 的遍历规则，`/dev/null` 可写、其他设备只读、`/proc` 只读、`/tmp` 可写；`landlock.add_traverse_path()` 修复 runtime Write 工具从 `/` 开始的 no-follow 目录链。
+- CLI/退出语义：runtime `run` 新增 `--kernel`、`--kernel-seccomp`，`--kernel-seccomp` 必须与 `--kernel` 同用；kernel child 用 `NORTHSTAR_KERNEL_CHILD=1` 防止递归包装。内核结果映射为 exited 0/子进程码、failed 70、timed_out 124、killed 137；`KernelRunError` 返回 64。默认 24 小时超时，临时 kernel root 在 run 结束后清理。
+- 真实手工验证：在 checkout 外的 `/home/ubuntu/work/northstar-kernel-e2e` 运行 scripted agent，Shell 输出 `pwd=/workspace`，Write 工具写出 `child.txt`，宿主绝对路径不可见，session 持久化正常；`/opt/northstar-runtime` 可被 guest runtime 导入，但 Shell 工具自身的 Landlock 仍拒绝其 `ls`（纵深防御）。仓库内 workspace 的 dry-run 与真实 scripted run 也通过。
+- 测试：内核 **74 项通过**（aarch64 跳过 1 项 x86_64 专属 x32 测试）；runtime 新增 `tests/test_kernel_run.py` 9 项，覆盖路径改写、workspace 外/stdin/MCP 拒绝、环境翻译、CLI 委托与真实外部 workspace 集成，runtime 全量为 **19,774 项通过**（跳过 25）。
+- 验证（2026-12-11 最终复跑）：完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 74（跳过 1）、runtime 19,774（跳过 25）、TypeScript 62、仓库文档 520（跳过 5），合计 **21,486 项**；`python3 tests/docbuild.py verify` 退出码 0（182 个 Markdown 文件、1,911 个模块）；`sh examples/install_smoke.sh` 退出码 0（七个本地 wheel + 内核入口）。
+- 限制：rootfs 仍是宿主系统树的受控视图，不是独立镜像；不含 `/sys`、`/run`、`/home`、`/root`、`/var`，没有 overlay/快照/持久化根和大小配额；`/dev` 只有四个基本字符设备；没有 network/UTS/IPC/cgroup/time namespace，也没有由 runtime 包装层传入 cgroup 限额。`--kernel` 需要 Linux、Landlock、user/mount/PID namespace 与 rootless `pivot_root`，任一不可用即拒绝，不会静默回退到宿主执行。

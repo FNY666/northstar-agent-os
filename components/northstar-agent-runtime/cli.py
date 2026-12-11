@@ -354,6 +354,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="kernel path: one agent loop, every default explicit")
     _add_run_arguments(run)
+    run.add_argument(
+        "--kernel",
+        action="store_true",
+        help=(
+            "run this agent loop as a kernel-managed process inside the v0.5c "
+            "rootfs (Linux, rootless user/mount/PID namespaces and Landlock "
+            "required); paths outside the workspace and system trees are refused"
+        ),
+    )
+    run.add_argument(
+        "--kernel-seccomp",
+        action="store_true",
+        help="also apply the kernel's fixed seccomp denylist to the runtime child (requires --kernel)",
+    )
 
     code_resume = sub.add_parser(
         "code-resume",
@@ -1757,8 +1771,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             return USAGE_ERROR
         # Re-parse as `run …` so _run() receives the same namespace shape.
         args = parser.parse_args(["run", *welded])
+        run_argv = ["run", *welded]
     else:
         args = parser.parse_args(raw)
+        run_argv = list(raw) if raw is not None else list(sys.argv[1:])
+
+    if args.command == "run" and getattr(args, "kernel_seccomp", False) and not getattr(args, "kernel", False):
+        print("configuration error: --kernel-seccomp requires --kernel", file=sys.stderr)
+        return USAGE_ERROR
+    if args.command == "run" and getattr(args, "kernel", False):
+        from kernel_run import KernelRunError, is_kernel_child, run_under_kernel
+
+        if not is_kernel_child():
+            try:
+                return run_under_kernel(
+                    run_argv,
+                    workspace=args.workspace,
+                    seccomp=bool(getattr(args, "kernel_seccomp", False)),
+                )
+            except KernelRunError as error:
+                print(f"configuration error: {error}", file=sys.stderr)
+                return USAGE_ERROR
 
     if args.command == "tools":
         from tools import build_default_registry

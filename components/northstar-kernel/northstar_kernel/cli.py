@@ -66,12 +66,20 @@ def cmd_submit(args: argparse.Namespace) -> int:
             return 64
         key, value = item.split("=", 1)
         labels[key] = value
+    rootfs_binds: list[tuple[str, str]] = []
+    for item in args.rootfs_bind or []:
+        if ":" not in item:
+            print("kernel: --rootfs-bind must be SRC:DST", file=sys.stderr)
+            return 64
+        source, destination = item.split(":", 1)
+        rootfs_binds.append((source, destination))
     if args.isolation == "none" and (
         args.read_only_path
         or args.writable_path
         or args.seccomp
         or args.namespaces
         or args.rootfs
+        or args.rootfs_bind
     ):
         print("kernel: isolation options require --isolation landlock", file=sys.stderr)
         return 64
@@ -96,6 +104,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 seccomp=args.seccomp,
                 namespaces=args.namespaces,
                 rootfs=args.rootfs,
+                rootfs_binds=tuple(rootfs_binds),
             )
         spec = ProcessSpec(
             argv=tuple(argv),
@@ -366,6 +375,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--rootfs",
         action="store_true",
         help="build a private root filesystem and pivot_root (requires --namespaces)",
+    )
+    submit.add_argument(
+        "--rootfs-bind",
+        action="append",
+        default=[],
+        metavar="SRC:DST",
+        help="extra read-only directory bind into the rootfs (repeatable; requires --rootfs)",
     )
     submit.add_argument("--json", action="store_true", help="print the full record as JSON")
     submit.set_defaults(func=cmd_submit)

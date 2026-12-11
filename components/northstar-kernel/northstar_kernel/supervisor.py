@@ -140,6 +140,7 @@ class Supervisor:
                     # old cgroup.
                     cgroup_path=None if scope is None else scope.path,
                     rootfs=isolation.rootfs,
+                    rootfs_binds=isolation.rootfs_binds,
                 )
             except NamespaceUnavailable as error:
                 if scope is not None:

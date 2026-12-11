@@ -21,6 +21,7 @@ from northstar_kernel.cgroup import CgroupScope, CgroupUnavailable  # noqa: E402
 from northstar_kernel.kernel_contract import (  # noqa: E402
     IsolationPolicy,
     KernelContractError,
+    MAX_ROOTFS_BINDS,
     ProcessSpec,
     ResourceLimits,
     kernel_pid,
@@ -121,6 +122,7 @@ class ContractTests(unittest.TestCase):
                     "seccomp": False,
                     "namespaces": False,
                     "rootfs": False,
+                    "rootfs_binds": [],
                 },
             )
             with self.assertRaises(KernelContractError):
@@ -154,6 +156,88 @@ class ContractTests(unittest.TestCase):
                 ProcessSpec(argv=("true",), cwd=directory, isolation="landlock")
             with self.assertRaises(KernelContractError):
                 ProcessSpec(argv=("true",), cwd="/usr", isolation=policy)
+
+    def test_rootfs_binds_are_validated_and_serialized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extra = Path(directory) / "extra"
+            extra.mkdir()
+            other = Path(directory) / "other"
+            other.mkdir()
+            missing = Path(directory) / "missing"
+            file_source = Path(directory) / "file"
+            file_source.write_text("x", encoding="utf-8")
+            binds = ((str(extra), "/opt/northstar-extra"),)
+            policy = IsolationPolicy(
+                namespaces=True,
+                rootfs=True,
+                rootfs_binds=binds,
+            )
+            self.assertEqual(
+                policy.as_dict()["rootfs_binds"],
+                [{"source": str(extra.resolve()), "destination": "/opt/northstar-extra"}],
+            )
+            # A policy written by an older kernel has no rootfs_binds key.
+            legacy = policy.as_dict()
+            legacy.pop("rootfs_binds")
+            self.assertEqual(IsolationPolicy(**legacy).rootfs_binds, ())
+
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(rootfs_binds=binds)
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(
+                    namespaces=True,
+                    rootfs=True,
+                    rootfs_binds=((str(missing), "/opt/missing"),),
+                )
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(
+                    namespaces=True,
+                    rootfs=True,
+                    rootfs_binds=((str(file_source), "/opt/file"),),
+                )
+            for destination in (
+                "relative",
+                "/",
+                "/proc/extra",
+                "/tmp/extra",
+                "/dev/extra",
+                "/workspace/extra",
+                "/usr/extra",
+                "/opt/../etc/extra",
+            ):
+                with self.subTest(destination=destination):
+                    with self.assertRaises(KernelContractError):
+                        IsolationPolicy(
+                            namespaces=True,
+                            rootfs=True,
+                            rootfs_binds=((str(extra), destination),),
+                        )
+            for source in ("/", "/proc", "/proc/self", "/sys", "/sys/fs/cgroup", "/dev", "/dev/shm", "/run"):
+                with self.subTest(source=source):
+                    with self.assertRaises(KernelContractError):
+                        IsolationPolicy(
+                            namespaces=True,
+                            rootfs=True,
+                            rootfs_binds=((source, "/opt/forbidden"),),
+                        )
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(
+                    namespaces=True,
+                    rootfs=True,
+                    rootfs_binds=(
+                        (str(extra), "/opt/duplicate"),
+                        (str(other), "/opt/duplicate"),
+                    ),
+                )
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(
+                    namespaces=True,
+                    rootfs=True,
+                    rootfs_binds=tuple(
+                        (str(extra), f"/opt/extra-{index}")
+                        for index in range(MAX_ROOTFS_BINDS + 1)
+                    ),
+                )
 
 
 class ProcessTableTests(unittest.TestCase):
@@ -897,9 +981,65 @@ print('mount=%d errno=%d' % (result, ctypes.get_errno()))
                 self.assertTrue(detail["rootfs"])
             self.assertEqual(set(Path("/tmp").glob("northstar-rootfs-*")), before)
 
+    def test_rootfs_extra_bind_is_visible_but_read_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory) / "work"
+            cwd.mkdir()
+            extra = Path(directory) / "extra"
+            extra.mkdir()
+            (extra / "marker.txt").write_text("extra-ok", encoding="utf-8")
+            script = f"""
+import pathlib
+path = pathlib.Path('/opt/northstar-extra/marker.txt')
+print('marker=' + path.read_text())
+print('host-path=' + str(pathlib.Path({str(extra)!r}).exists()))
+print('workspace=' + str(pathlib.Path('/workspace').is_dir()))
+try:
+    pathlib.Path('/opt/northstar-extra/written.txt').write_text('denied')
+    print('write=ok')
+except PermissionError:
+    print('write=denied')
+"""
+            policy = IsolationPolicy(
+                read_only_paths=(str(extra),),
+                namespaces=True,
+                rootfs=True,
+                rootfs_binds=((str(extra), "/opt/northstar-extra"),),
+            )
+            with KernelService(directory) as service:
+                record = service.submit(spec(script, cwd=str(cwd), isolation=policy))
+                service.run(poll_interval=0.02)
+                done = service.show(record.pid)
+                self.assertEqual(done.state, "exited", done.error)
+                log = service.read_log(record.pid)
+                self.assertIn("marker=extra-ok", log)
+                self.assertIn("host-path=False", log)
+                self.assertIn("workspace=True", log)
+                self.assertIn("write=denied", log)
+                detail = [
+                    event["detail"]
+                    for event in service.table.events(record.pid)
+                    if event["kind"] == "isolation"
+                ][0]
+                self.assertEqual(
+                    detail["rootfs_binds"],
+                    [
+                        {
+                            "source": str(extra.resolve()),
+                            "destination": "/opt/northstar-extra",
+                        }
+                    ],
+                )
+
     def test_rootfs_requires_landlock_and_linux(self):
         with self.assertRaisesRegex(NamespaceUnavailable, "rootfs requires a Landlock"):
             NamespaceLauncher((sys.executable, "-c", "pass"), rootfs=True)
+        with self.assertRaisesRegex(NamespaceUnavailable, "rootfs_binds requires rootfs"):
+            NamespaceLauncher(
+                (sys.executable, "-c", "pass"),
+                landlock=mock.Mock(),
+                rootfs_binds=(("/tmp", "/opt/tmp"),),
+            )
         with mock.patch("northstar_kernel.namespace.sys.platform", "darwin"):
             with self.assertRaisesRegex(NamespaceUnavailable, "Linux-only"):
                 NamespaceLauncher(
@@ -1653,6 +1793,54 @@ class KernelServiceTests(unittest.TestCase):
             record = json.loads(result.stdout)
             self.assertTrue(record["process"]["isolation"]["namespaces"])
             self.assertTrue(record["process"]["isolation"]["rootfs"])
+
+    def test_cli_rootfs_bind_is_persisted_and_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extra = Path(directory) / "extra"
+            extra.mkdir()
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            base = [sys.executable, "-m", "northstar_kernel", "--root", directory]
+            submit = base + [
+                "submit",
+                "--argv",
+                json.dumps([sys.executable, "-c", "print(1)"]),
+                "--cwd",
+                directory,
+                "--isolation",
+                "landlock",
+                "--namespaces",
+                "--rootfs",
+                "--rootfs-bind",
+                f"{extra}:/opt/northstar-extra",
+                "--json",
+            ]
+            result = subprocess.run(submit, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads(result.stdout)
+            self.assertEqual(
+                record["process"]["isolation"]["rootfs_binds"],
+                [{"source": str(extra.resolve()), "destination": "/opt/northstar-extra"}],
+            )
+
+            without_rootfs = submit.copy()
+            without_rootfs.remove("--rootfs")
+            result = subprocess.run(without_rootfs, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(result.returncode, 64)
+            self.assertIn("rootfs_binds requires rootfs", result.stderr)
+
+            without_isolation = submit.copy()
+            without_isolation.remove("--isolation")
+            without_isolation.remove("landlock")
+            result = subprocess.run(without_isolation, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(result.returncode, 64)
+            self.assertIn("isolation options require --isolation landlock", result.stderr)
+
+            malformed = submit.copy()
+            malformed[malformed.index("--rootfs-bind") + 1] = str(extra)
+            result = subprocess.run(malformed, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(result.returncode, 64)
+            self.assertIn("SRC:DST", result.stderr)
 
     def test_cli_landlock_submit_run_and_logs(self):
         with tempfile.TemporaryDirectory() as directory:

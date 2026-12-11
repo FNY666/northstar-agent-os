@@ -453,7 +453,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
         "interruptibility", "invitation_manager", "invoice_generator", "irl",
         "iso27001", "iterated_amplification", "jailbreak", "jailbreak_defense",
         "job_queue", "job_scheduler", "jwt_handler", "k8s_operator",
-        "key_derivation", "key_management", "key_rotation", "key_value_store",
+        "key_derivation", "key_management", "key_rotation", "key_value_store", "kernel_run",
         "kill_approval_combo", "kill_switch", "kill_switch_distributed", "kms_interface",
         "kyc_verifier", "labor_algo", "language_cap", "lb_health",
         "leader_election", "ledger", "legal_agents", "legal_hold",

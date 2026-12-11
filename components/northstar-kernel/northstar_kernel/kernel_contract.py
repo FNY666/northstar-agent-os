@@ -58,6 +58,29 @@ MIN_CPU_PERIOD_US = 1_000
 MAX_CPU_PERIOD_US = 10**9
 MAX_ISOLATION_PATHS = 16
 MAX_ISOLATION_PATH_CHARS = 4096
+MAX_ROOTFS_BINDS = 8
+
+_ROOTFS_BIND_RESERVED_PREFIXES = (
+    "/proc",
+    "/tmp",
+    "/dev",
+    "/workspace",
+    "/.oldroot",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc",
+)
+
+_ROOTFS_BIND_FORBIDDEN_SOURCES = (
+    "/",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+)
 
 #: Paths that must never become writable under a filesystem confinement
 #: policy.  The root itself is special-cased; the other entries also protect
@@ -197,6 +220,80 @@ def _clean_isolation_paths(value: Any, name: str) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+def _clean_rootfs_binds(value: Any) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, (tuple, list)):
+        raise KernelContractError("isolation.rootfs_binds must be a tuple or list")
+    if len(value) > MAX_ROOTFS_BINDS:
+        raise KernelContractError("isolation.rootfs_binds has too many entries")
+    cleaned: list[tuple[str, str]] = []
+    destinations: set[str] = set()
+    for index, item in enumerate(value):
+        if isinstance(item, dict):
+            source = item.get("source")
+            destination = item.get("destination")
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            source, destination = item
+        else:
+            raise KernelContractError(
+                f"isolation.rootfs_binds[{index}] must be a source/destination pair"
+            )
+        source_text = _clean_string(
+            source,
+            f"isolation.rootfs_binds[{index}].source",
+            max_chars=MAX_ISOLATION_PATH_CHARS,
+        )
+        source_path = Path(source_text).expanduser()
+        if not source_path.is_absolute():
+            raise KernelContractError(
+                f"isolation.rootfs_binds[{index}].source must be absolute"
+            )
+        source_path = source_path.resolve()
+        if not source_path.is_dir():
+            raise KernelContractError(
+                f"isolation.rootfs_binds[{index}].source must be an existing directory"
+            )
+        if any(
+            source_path == Path(root)
+            or (root != "/" and source_path.is_relative_to(Path(root)))
+            for root in _ROOTFS_BIND_FORBIDDEN_SOURCES
+        ):
+            raise KernelContractError(
+                f"isolation.rootfs_binds[{index}].source is a host pseudo-filesystem "
+                "or the host root and cannot be exposed inside the rootfs"
+            )
+        destination_text = _clean_string(
+            destination,
+            f"isolation.rootfs_binds[{index}].destination",
+            max_chars=MAX_ISOLATION_PATH_CHARS,
+        )
+        destination_path = Path(destination_text)
+        if not destination_path.is_absolute():
+            raise KernelContractError(
+                f"isolation.rootfs_binds[{index}].destination must be absolute"
+            )
+        if ".." in destination_path.parts:
+            raise KernelContractError(
+                f"isolation.rootfs_binds[{index}].destination must not contain .."
+            )
+        destination_norm = destination_path.as_posix()
+        if destination_norm == "/":
+            raise KernelContractError(
+                "isolation.rootfs_binds destination must not be /"
+            )
+        if any(
+            destination_norm == prefix or destination_norm.startswith(prefix + "/")
+            for prefix in _ROOTFS_BIND_RESERVED_PREFIXES
+        ):
+            raise KernelContractError(
+                f"isolation.rootfs_binds[{index}].destination is a reserved rootfs path"
+            )
+        if destination_norm in destinations:
+            raise KernelContractError("isolation.rootfs_binds has duplicate destinations")
+        destinations.add(destination_norm)
+        cleaned.append((str(source_path), destination_norm))
+    return tuple(cleaned)
+
+
 def _is_protected_write_path(path: Path) -> bool:
     if path == Path("/"):
         return True
@@ -228,6 +325,7 @@ class IsolationPolicy:
     seccomp: bool = False
     namespaces: bool = False
     rootfs: bool = False
+    rootfs_binds: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         backend = _clean_string(self.backend, "isolation.backend", max_chars=32)
@@ -239,10 +337,14 @@ class IsolationPolicy:
             raise KernelContractError("isolation.namespaces must be a boolean")
         if not isinstance(self.rootfs, bool):
             raise KernelContractError("isolation.rootfs must be a boolean")
+        if not isinstance(self.rootfs_binds, (tuple, list)):
+            raise KernelContractError("isolation.rootfs_binds must be a tuple or list")
         if self.namespaces and backend != "landlock":
             raise KernelContractError("isolation.namespaces requires the landlock backend")
         if self.rootfs and not self.namespaces:
             raise KernelContractError("isolation.rootfs requires namespaces")
+        if self.rootfs_binds and not self.rootfs:
+            raise KernelContractError("isolation.rootfs_binds requires rootfs")
         object.__setattr__(self, "backend", backend)
         read_only = _clean_isolation_paths(self.read_only_paths, "isolation.read_only_paths")
         writable = _clean_isolation_paths(self.writable_paths, "isolation.writable_paths")
@@ -254,6 +356,7 @@ class IsolationPolicy:
             raise KernelContractError("isolation paths must not be both read-only and writable")
         object.__setattr__(self, "read_only_paths", read_only)
         object.__setattr__(self, "writable_paths", writable)
+        object.__setattr__(self, "rootfs_binds", _clean_rootfs_binds(self.rootfs_binds))
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -263,6 +366,10 @@ class IsolationPolicy:
             "seccomp": self.seccomp,
             "namespaces": self.namespaces,
             "rootfs": self.rootfs,
+            "rootfs_binds": [
+                {"source": source, "destination": destination}
+                for source, destination in self.rootfs_binds
+            ],
         }
 
 

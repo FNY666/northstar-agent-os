@@ -267,12 +267,25 @@ Northstar 的目标是自研 OS，不是 Linux 发行版封装。当前代码运
 
 更完整的芯片、平台、应用兼容层和阶段路线见 [Northstar 平台战略](platform-strategy.zh-CN.md)。
 
+### 5.5 runtime 接入：`northstar run --kernel`
+
+v0.6 把 rootfs 从“可单独调用的内核能力”接到产品入口。`northstar run --kernel` 不是把工具放进另一个沙箱，而是把整个 runtime 进程（包括模型调用、工具循环、子进程和 session 写入）放进 L/I/T 的 rootfs 视图：
+
+- 包装层把 `--workspace` 映射为 `/workspace`；workspace 内的 `--prompt-file`、`--script`、`--context-file`、`--memory-file`、`--dataflow-policy`、`--mcp-config`、`--session-dir`、`--run-evidence-dir`、`--sidecar-socket`、`--egress-socket` 和 `--verify` 路径改写为 guest 路径。
+- workspace 外的路径、`--prompt-file -`（内核子进程 stdin 是 `/dev/null`）和暂不支持的 `--mcp-server` 都 fail-closed，退出 64；不会把宿主路径悄悄留在 argv 里。
+- runtime checkout 不在 workspace 或系统目录时，包装层把 checkout 只读 bind 到 `/opt/northstar-runtime`，并同时把宿主 checkout 加入 Landlock 只读路径。`PYTHONPATH`、`PATH`、`LD_LIBRARY_PATH`、`VIRTUAL_ENV` 和 `HOME` 都翻译到 guest 视图；不可见的宿主条目被删除。
+- 子进程带 `NORTHSTAR_KERNEL_CHILD=1`，防止递归创建内核；内核日志实时转发，`exited`/`failed` 按退出码返回，`timed_out` 返回 124，`killed` 返回 137，`lost` 返回 70。
+- 临时 kernel 状态目录位于 workspace 之外；rootfs 暂存目录优先用 `/tmp`，workspace 恰好是 `/tmp` 时改用 `/var/tmp` 或 `XDG_RUNTIME_DIR`。运行结束清理；L 被 `SIGKILL` 时仍可能留下空暂存目录。
+
+实现边界：`--kernel` 只支持 `run`（以及由 `agent` 产品动词改写出的 `run`），不支持 `code`/`code-resume`；需要 Linux rootless user/mount/PID namespace 和 Landlock ABI ≥ 3，任一不可用即拒绝，不降级为无隔离运行。`--kernel-seccomp` 在 runtime 子进程上再叠加固定 seccomp denylist。`--mcp-server`、workspace 外的 sidecar/egress socket、workspace 外的脚本/提示/证据目录暂不支持。rootfs 仍没有 network/UTS/IPC/cgroup namespace，也没有持久化镜像或大小配额。
+
 ## 6. 已知限制与后续
 
-- **rootfs 不是独立 OS 镜像**：系统目录是宿主 `/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc` 的只读 bind mount；没有 `/dev`、`/sys`、`/run`、`/home`、`/root`、`/var`，没有包管理、overlay、快照或持久化根文件系统。
+- **rootfs 不是独立 OS 镜像**：系统目录是宿主 `/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc` 的只读 bind mount；只含最小 `/dev`（`null`/`zero`/`random`/`urandom` 与 `/dev/fd` 等 stdio 链接），没有 `/sys`、`/run`、`/home`、`/root`、`/var`，没有包管理、overlay、快照或持久化根文件系统。
+- **rootfs 额外 bind 是受限能力**：`--rootfs-bind SRC:DST` 最多 8 条，source 必须是已存在的绝对目录，不能是宿主根或 `/proc`/`/sys`/`/dev`；destination 不能占用 `/`、`/proc`、`/tmp`、`/dev`、`/workspace`、`/.oldroot` 和系统只读目录。额外 bind 仍需要对应的 Landlock 只读/可写规则，否则目标读不到。
 - **rootfs 没有大小配额**：根是 tmpfs，`/tmp` 也是 tmpfs，二者会消耗内存；当前没有对 rootfs 的独立容量限制，后续需要结合 cgroup/配额或改用受控的持久化层。
 - **rootfs 暂存目录清理是尽力而为**：L 在 I 退出后删除 `/tmp/northstar-rootfs-*`；如果 L 被 `SIGKILL` 直接杀死，可能留下空目录。目录本身不包含目标数据，但需要宿主侧清理策略。
-- **cwd 不能是 `/tmp`**：暂存目录位于 `/tmp`；如果目标 cwd 恰好是 `/tmp`，bind mount 会把暂存目录递归包含进 `/workspace`，因此启动器拒绝该组合（cwd 为 `/tmp` 的子目录仍可用）。
+- **暂存目录避开 cwd**：L 优先在 `/tmp` 创建 `northstar-rootfs-*`；如果 cwd 恰好是 `/tmp`，改用 `/var/tmp` 或 `XDG_RUNTIME_DIR`，避免暂存目录被 bind 进 `/workspace`。三个候选都不可用时 fail-closed。
 - **目标不能修改挂载拓扑**：Landlock 的文件系统限制明确拒绝 `mount(2)`/`pivot_root(2)`；这是纵深防御，不是 bug。私有 `/proc` 由 I 在 Landlock 前挂载。
 - **PID 1 退出即清理**：I 只等到 T 退出就退出；T 的后台后代会被内核杀死。这是有意的 containment 语义，不是通用 init 的“等所有后代自然结束”。
 - **cgroup 仍需宿主委托**：rootless user namespace 不会自动获得 cgroupfs 写权限；请求限额时，宿主必须提供可写的 delegated cgroup。失败即拒绝启动。
@@ -282,7 +295,7 @@ Northstar 的目标是自研 OS，不是 Linux 发行版封装。当前代码运
 
 ## 7. 测试与验证
 
-当前内核测试为 71 项（1 项在非 x86_64 上跳过），其中 namespace 真实测试覆盖：
+当前内核测试为 74 项（1 项在非 x86_64 上跳过），其中 namespace 真实测试覆盖：
 
 - T 是 PID 2，父进程是 PID 1，UID/GID 为 0；
 - 私有 `/proc` 只显示 PID 1/2；
@@ -301,6 +314,11 @@ Northstar 的目标是自研 OS，不是 Linux 发行版封装。当前代码运
 - rootfs 运行结束后 `/tmp/northstar-rootfs-*` 暂存目录被清理；
 - `rootfs=True` 缺少 Landlock、非 Linux 平台、CLI 组合错误和旧 JSON 缺省值均 fail-closed；
 - rootfs 摘要持久化 `rootfs: true`，旧进程表缺少该字段时默认 false。
+- rootfs 额外只读 bind 在 `/opt/northstar-extra` 可见，宿主原路径不可见，写入被 Landlock 拒绝；摘要持久化 `rootfs_binds`。
+- 最小 `/dev/null` 可写，Shell 的 `subprocess.DEVNULL` 和 `pwd` 在 rootfs 中可用；私有根目录遍历规则让 no-follow 目录链写入成功。
+- CLI `--rootfs-bind SRC:DST` 持久化、缺少 `--rootfs` 或 `--isolation landlock` 时拒绝、格式错误时拒绝。
+
+runtime 侧另有 9 项包装测试（`components/northstar-agent-runtime/tests/test_kernel_run.py`）：路径改写、workspace 外拒绝、stdin/MCP 拒绝、环境翻译、CLI 委托，以及一个在 checkout 外临时 workspace 中运行的真实 scripted 内核集成测试（`pwd` 输出 `/workspace`、Write 落盘、session 持久化）。
 
 测试命令：
 

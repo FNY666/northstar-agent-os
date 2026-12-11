@@ -70,6 +70,53 @@ identically from a checkout). The version has one source of truth (`_version.py`
 and the test suite asserts it equals the `pyproject.toml` version, so an
 installed wheel and a source checkout can never disagree.
 
+## Kernel-isolated runs (`northstar run --kernel`)
+
+`--kernel` moves the *whole runtime process* under the Northstar kernel's
+v0.5c user/mount/PID namespaces and private rootfs. It is not another
+tool-level sandbox: the Python runtime, its model calls, its tools and every
+child process see `/workspace` as the host workspace and the kernel's private
+`/proc` and `/tmp`; the host root is not visible.
+
+```sh
+northstar run --kernel \
+  --workspace /path/to/project \
+  --provider scripted --script /path/to/project/script.json \
+  --prompt "hello" --max-turns 1 \
+  --session-dir /path/to/project/.northstar/sessions
+```
+
+The adapter in `kernel_run.py`:
+
+- maps `--workspace` to `/workspace` and every path option inside it
+  (`--prompt-file`, `--script`, `--context-file`, `--memory-file`,
+  `--dataflow-policy`, `--mcp-config`, `--session-dir`, `--run-evidence-dir`,
+  `--sidecar-socket`, `--egress-socket`, `--verify`) to its guest path;
+- refuses paths outside the workspace and the read-only system trees, refuses
+  `--prompt-file -` (the kernel starts children with stdin on `/dev/null`),
+  and refuses `--mcp-server` until its command/arguments can be rewritten
+  safely;
+- exposes a runtime checkout outside the workspace at `/opt/northstar-runtime`
+  through an extra read-only rootfs bind plus a matching Landlock read rule;
+- translates `PYTHONPATH`, `PATH`, `LD_LIBRARY_PATH`, `VIRTUAL_ENV` and `HOME`
+  into the guest view and drops host-only entries, so a host path cannot leak
+  into a child through the environment;
+- sets `NORTHSTAR_KERNEL_CHILD=1` to prevent recursive kernel launches,
+  forwards the kernel log, and maps `exited`/`failed`/`timed_out`/`killed`/
+  `lost` to distinct exit codes (timeout 124, lost 70).
+
+The kernel is a separate component. From a checkout it is found next to the
+runtime automatically; an installed runtime needs the `northstar-kernel`
+component importable. `--kernel-seccomp` adds the kernel's fixed syscall
+denylist. `--kernel` requires Linux with rootless user/mount/PID namespaces
+and Landlock; if any of those is unavailable the run is refused, never
+silently downgraded to an unisolated process.
+
+This is still not a container or VM. There is no network/UTS/IPC/cgroup
+namespace, no persistent rootfs image, no `/sys` or `/run`, and the rootfs has
+no size quota. Sidecar sockets must live inside the workspace to be reachable;
+the kernel timeout ceiling is 24 hours.
+
 ## Programming tasks
 
 `northstar code` is the programming product profile. It records the exact
@@ -1691,6 +1738,7 @@ size (`result_chars`), so truncation is visible instead of inferred.
 | `postconditions.py` | independent end-of-run workspace checks (`exists`/`absent`/`changed`/`unchanged`/`contains`) |
 | `checkpoints.py`    | turn-boundary checkpoints: verified resume, inherited ceilings, fork-on-read |
 | `cli.py`            | one governed run from a shell, with distinct exit codes              |
+| `kernel_run.py`     | `run --kernel`: guest path rewrite, runtime bind, child env, kernel submit/log/exit mapping |
 | `doctor.py`         | `cli doctor` environment self-checks (no requests, no file writes)   |
 | `session_view.py`   | `cli sessions list/show/export/checkpoints/replay` - the read-back half of the transcripts |
 | `session_replay.py` | folding a transcript into frames, and verifying a checkpoint's prefix digest without a resume |
@@ -1745,6 +1793,10 @@ The test runner dependency is kept separate from runtime requirements. After
 installing it, the suite itself is offline and deterministic: the scripted
 provider is the only model, and `test_integration_sidecar.py` runs the real
 sidecar `serve()` over a Unix socket with a 100,000-Chinese-character prompt.
+`tests/test_kernel_run.py` adds nine cases: path/environment rewriting and
+refusals, CLI delegation, and one real scripted run in a temporary workspace
+outside the checkout (which exercises the automatic `/opt/northstar-runtime`
+bind and the guest `/workspace` view).
 
 The TypeScript face adds 57 more, run without a build step or a package install:
 
@@ -1780,6 +1832,11 @@ caught by the unit-level compaction tests rather than the loop-level one.
 - **The live Anthropic API is unverified here.** No credentials exist in the
   development sandbox, so request building and response normalisation are tested
   against an injected fake client, not against the network.
+- **Kernel isolation is Linux-only and optional.** `--kernel` relies on
+  unprivileged user namespaces, mount/PID namespaces and Landlock; it refuses
+  to start where they are unavailable. It is a filesystem/process boundary,
+  not network isolation, and it does not replace the Shell tool's own
+  Landlock/seccomp policy.
 - **MCP is a minimal stdio client.** Tool discovery, calls and the
   `input_required` round trip are implemented for both generations
   (`2026-07-28` per-request metadata, plus the `2025-11-25`/`2024-11-05`
