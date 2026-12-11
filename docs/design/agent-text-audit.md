@@ -1445,8 +1445,23 @@ changed files under `components/` for the first time.  It accounts for
 
 **There are no new failures.**  The 3 remaining are the *identical 3
 items* in both trees, verified by diffing the failure NAMES rather than
-counting them.  They are the three `r8` commit-attribution tests, and
-§8.1 below says exactly why they are out of scope.
+counting them: the base's 27-name list minus this HEAD's 3-name list is
+24 fixed and 3 shared, with **0 names on the HEAD side that the base
+side does not have**.  They are the three `r8` commit-attribution tests,
+and §8.1 below says exactly why they are out of scope.
+
+**A note on the base measurement, because the two runs saw different
+hosts.**  The base's 27 names were recorded on a host where the `regex`
+package was NOT installed, and the `regex`-guarded tests failed there
+for that reason.  With `regex` installed, those three pass on the base
+too — so the base's *code* is not what was broken; its host was.  Three
+more of the base's names (`test_concurrent_renders`,
+`test_thread_safety`, `test_a_compaction_offloads_before_it_summarises`)
+are **load flakes**: they fail in a suite under this host's load and
+**pass in isolation** on the base, which is why they are not counted as
+fixed and not claimed as fixed.  The comparison is therefore stated
+against the recorded base list, and the four names whose status depends
+on the host are named here rather than folded into the headline.
 
 Four defects account for the 23 fixed items, and each one is a defect in
 the repository rather than a limitation of the host:
