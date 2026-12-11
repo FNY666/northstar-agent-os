@@ -11,7 +11,7 @@ Northstar Agent OS 的本地内核 v0.4：**进程表 + 调度器 + POSIX 子进
 
 ## 不是什么
 
-这不是容器运行时，也不是 namespace 的替代品。它只管理**本机 POSIX 子进程**；cgroup v2 是可选限额与记账，Landlock 是可选的文件系统限制，seccomp 是可选的高风险系统调用拒绝列表，三者都不提供网络或用户隔离：
+这不是容器运行时，也不是 namespace 的替代品。它只管理**本机 POSIX 子进程**；cgroup v2 是可选限额与记账，Landlock 是可选的文件系统限制，seccomp 是可选的高风险系统调用拒绝列表，三者都不提供网络或用户隔离。namespace 仍是 v0.5 的评估项，当前代码没有实现它：
 
 - 默认**不启用**隔离；只有显式传入 `--isolation landlock` 时才创建 Landlock 规则集，`--seccomp` 还必须在 Landlock 基础上显式开启。
 - Landlock 后端只约束文件系统访问，不创建 namespace、不隔离网络；seccomp 只减少系统调用攻击面，不约束文件路径、网络或进程身份。两者都不能替代容器或 VM。
@@ -138,6 +138,6 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 - v0.2：常驻 `up --watch`、原子心跳 `status`、SIGTERM/SIGINT 优雅停机；`submit`/`ps` 可在 watch 运行时并发使用。
 - v0.3：可选 Landlock 文件系统隔离，默认关闭；不可用时 fail-closed；只记录内核观察到的启动/退出事实。
 - v0.4（本轮）：在 Landlock 基础上增加可选的 seccomp-BPF 系统调用拒绝列表；默认关闭，仅支持 x86_64/aarch64，未知架构/系统调用和安装失败均 fail-closed；不把 denylist 宣传成完整沙箱。
-- v0.5：评估 namespace 后端；受宿主权限限制时保持“显式请求、不可用即拒绝”，不做静默降级。
+- v0.5（评估完成，尚未实现）：评估 user + mount + PID namespace；当前无特权环境必须先用 user namespace 才能创建 PID/mount namespace，且私有 `/proc` 需要由该 user namespace 拥有的 PID namespace。推荐 L（launcher）/I（PID 1 init）/T（PID 2 target）三层，第一版不做 `pivot_root`。完整权限矩阵和实验见 [namespace 隔离评估](../../docs/architecture/namespace-isolation-evaluation.zh-CN.md)；不可用即拒绝，不做静默降级。
 - v1：接入 durable-run 的 run lease / step journal，为重复提交提供幂等键。
 - v2：接入 `northstar run`，成为 agent run 的默认进程管理层。

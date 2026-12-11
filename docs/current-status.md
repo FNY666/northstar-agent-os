@@ -10,7 +10,7 @@
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
 - 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime`、`northstar-kernel` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
-- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离和可选 seccomp 系统调用拒绝列表（所有隔离默认关闭）；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离和可选 seccomp 系统调用拒绝列表（所有隔离默认关闭）；v0.5 已完成 user + mount + PID namespace 评估，尚未实现；它与 runtime 的治理循环分层，尚未接入 `northstar run`。
 
 ## 当前验证结果
 
@@ -181,3 +181,13 @@ python3 tests/docbuild.py verify
 - 验证（2026-12-11 最终复跑）：内核 58 项通过（本机 aarch64 跳过 1 项 x86_64 专属 x32 测试）；完整 `make test` 退出码 0，各套件为 sidecar 53、egress 59、run-contract 54、run-evidence 94、host 37、durable-run 499（跳过 11）、interop 260、kernel 58（跳过 1）、runtime 19,765（跳过 25）、TypeScript 62、仓库文档 520（跳过 5）；`python3 tests/docbuild.py verify` 退出码 0（179 个 Markdown 文件、1,910 个模块）；`sh examples/install_smoke.sh` 退出码 0。
 - 边界：denylist 不检查系统调用参数，不能阻止 `clone(CLONE_NEW*)` 创建命名空间，也不约束文件路径、网络或进程身份；未列入的攻击面仍然存在。它是可审计的纵深防御层，不是“安全沙箱”证明。仅记录内核实际观察到的策略安装和进程退出事实。
 - 文档：组件 README、根 README、中文 README、内核架构文档同步 v0.4；架构文档新增“可选 seccomp 系统调用拒绝列表”章节，路线表把 namespace 评估推迟到 v0.5。
+
+## 2026-12-11 进程内核 v0.5：namespace 隔离评估
+
+- 用户指令“开始评估 v0.5 阶段的 namespace 隔离方案”落地为评估文档，不修改运行时代码。完整权限矩阵、实验记录、推荐实现和测试计划见 [namespace 隔离评估](architecture/namespace-isolation-evaluation.zh-CN.md)。
+- 调研结论：除 user namespace 外，创建 PID/mount namespace 需要当前 user namespace 中的 `CAP_SYS_ADMIN`；`unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)` 会在一次调用中先创建 user namespace，再创建其余 namespace，因此无特权进程也可以使用 rootless 组合。
+- 本机实验（Linux 6.18.38+，aarch64，UID 1000，`CapEff=0`）：`unshare -p` 和 `unshare -m` 均返回 `EPERM`；`unshare -Ur` 成功映射 `0 1000 1`；`unshare -Urmpf --mount-proc` 可得到 PID 1 和只显示 namespace 内进程的 `/proc`；PID 1 退出会清理 namespace 内的 `sleep` 后代；rootless `pivot_root` 机制可用，但第一版不引入完整 rootfs。
+- 关键限制：`unshare -Urm` 中直接挂载 procfs 返回 `EPERM`，因为 procfs 挂载要求调用者在拥有该 PID namespace 的 user namespace 中拥有 `CAP_SYS_ADMIN`；只有同时创建 PID namespace 才能挂载私有 `/proc`。另外，直接 `unshare(CLONE_NEWPID)` 后 exec 不会把调用者移动到新 PID namespace，必须 fork 才能得到 PID 1。
+- 推荐设计：`northstar-ns-v1` 采用 L（launcher）/I（PID 1 init）/T（PID 2 target）三层；L 做 user/mount/PID unshare、UID/GID 映射和 mount private，I 挂载 `/proc` 并回收，T 应用 Landlock/seccomp 后 exec。第一版不创建 network/UTS/IPC/cgroup/time namespace，不做 `pivot_root`；所有失败均 fail-closed。
+- 组合顺序：namespace 建立最早，Landlock 次之（T 在新 mount namespace 中把 `/proc` 加入只读规则），seccomp 最后；当前 seccomp profile 会拒绝 `unshare`/`mount`/`setns`，因此安装后目标不能再修改 namespace。
+- 当前状态：仅完成评估文档与路线更新，内核测试基线仍为 58 项；实现 v0.5b 前不改变 CLI/契约/进程表。评估文档已加入架构文档路线和组件 README。

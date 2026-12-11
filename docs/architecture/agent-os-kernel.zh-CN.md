@@ -1,6 +1,6 @@
-# Agent OS 内核：进程、调度与监督（v0.4）
+# Agent OS 内核：进程、调度与监督（v0.4，v0.5 评估中）
 
-> 状态：2026-12-11 实现 v0.4。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 58 项。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
+> 状态：2026-12-11 实现 v0.4，完成 v0.5 namespace 隔离评估（尚未实现）。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 58 项。v0.5 的权限矩阵、实验和推荐设计见 [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
 
 ## 1. 为什么 Agent OS 需要内核层
 
@@ -17,6 +17,7 @@ Northstar 已有的 runtime 解决的是“一次受治理的 agent 循环”：
 | 资源治理 | 可选的 CPU/内存/PIDs 限额与用量记账 | cgroup v2 文件接口，请求限额时 fail-closed |
 | 文件系统隔离 | 可选的单进程文件系统访问限制 | Landlock path-beneath 规则，默认关闭，显式请求 |
 | 系统调用过滤 | 可选的高风险系统调用拒绝列表 | seccomp-BPF denylist，默认关闭，显式请求 |
+| namespace 隔离（评估中） | 可选的 user + mount + PID namespace | v0.5 评估完成，尚未实现；不可用即拒绝 |
 
 ## 2. 进程模型
 
@@ -157,7 +158,7 @@ v0.4 仍是独立组件，不强行改 runtime 的主循环。这样做的好处
 | v0.2 | 常驻 `up --watch`、原子心跳状态、优雅停机；34 项测试 | `status` 可观测；SIGTERM/SIGINT 有确定退出码；stale 心跳可识别 |
 | v0.3 | 可选 Landlock 文件系统隔离；46 项测试 | 默认无隔离；显式请求时真实允许/拒绝；ABI < 3 与规则失败均 fail-closed |
 | v0.4（本轮） | Landlock 之上可选 seccomp-BPF 系统调用拒绝列表；58 项测试 | 默认无 seccomp；x86_64/aarch64 架构门控；真实子进程拒绝；未知架构/系统调用与安装失败均 fail-closed |
-| v0.5 | 评估 namespace 后端 | 仅在宿主可测试时实现；不可用即拒绝，不做静默降级 |
+| v0.5（评估完成） | 评估 user + mount + PID namespace；推荐 L/I/T 三层与私有 `/proc` | 权限矩阵、实验和实现边界见 [评估文档](namespace-isolation-evaluation.zh-CN.md)；尚未写代码；不可用即拒绝 |
 | v1 | 接入 durable-run 的 run lease / step journal | 崩溃后 `lost` 可解释；重复提交有幂等键 |
 | v2 | 接入 `northstar run`，成为 agent run 的默认进程管理层 | 多 run 并发、信号、审计端到端 |
 
