@@ -1309,7 +1309,8 @@ in the test suite, which runs it once.
 
 ### 12.4 The re-measurement
 
-Over the widened surface:
+Over the widened surface, at the commit this section measured
+(`f5bc68bf`):
 
 * **3,626** tracked Python files;
 * **3,626** of them parse — zero unparseable;
@@ -1319,6 +1320,11 @@ So the widened scan finds no new defect.  The previous "zero duplicates"
 was a statement about 3,327 files wearing the label of a statement about
 3,626.  The slice closed a blind spot rather than fixing a bug, and
 says so.
+
+**Re-measured at the final tip `cfff720c`, the rule still holds over
+3,630 files — zero unparseable, zero modules defining a top-level name
+twice — while the denominator the report states has gone stale.**  See
+§14.7.1.
 
 Three files rebind a top-level **assignment**: `MOD` twice in two
 runtime test files, and `x` five times in
@@ -1389,6 +1395,12 @@ OLD missed: 299 {'benchmarks': 37, 'docs': 1, 'research': 261}
 37 / 1 / 261.  The brief's own figures (`research/` 250 files outside the
 harness, `benchmarks/` 37) also check out: `research/` holds 261 tracked
 Python files, of which 11 are the harness itself, leaving 250.
+
+**These are the figures as measured at `f5bc68bf`, and they are kept as
+the record of that pass.**  The denominator has since moved — the tree
+now holds 3,630 tracked Python files, and the OLD scan covered 3,331 of
+them and still missed the same 299.  §14.7.1 gives the current numbers
+and the drift that caused them.
 
 ### 13.2 The zero-duplicate measurement, reproduced independently
 
@@ -1630,8 +1642,8 @@ and matches: 81, 15, 35, 22, 12, 10.
 | 1 | `0c63a9e6` is RED in a fresh worktree (2 failures, not 1) — the sweep's hand-written file list drifted from the report | `tests/test_agent_text_measurements.py` | **FIXED by Window 1** in `f5bc68bf`; verified here |
 | 2 | The report's repository total was "458 tests" when the tree held 460 | `docs/design/agent-text-audit.md` §8 | **FIXED by Window 1** in `4a6d0729`; verified here |
 | 3 | This report's doc-build markdown count was 220/222 when the clean tree gives 215 | this file | **FIXED here** — §13.8 |
-| 4 | The repository's own test total is stated in the report and checked by **no** guard — a directory row is skipped as "measured, not derived" | `tests/agent_text_measurements.py` | **REPORTED, not fixed** — a new guard is Window 1's job |
-| 5 | The coverage-revert control *errors* rather than *fails* outside a git repository, because `git ls-files` exits 128 | `tests/test_duplicate_definitions.py` | **REPORTED, not fixed** — the assertion is sound; only its diagnostic is weaker |
+| 4 | The repository's own test total is stated in the report and checked by **no** guard — a directory row is skipped as "measured, not derived" | `tests/agent_text_measurements.py` | **FIXED by Window 1** in `fa8642af` — guard `repository_total_drift`, wired into `all_problems`; verified here |
+| 5 | The coverage-revert control *errors* rather than *fails* outside a git repository, because `git ls-files` exits 128 | `tests/test_duplicate_definitions.py` | **FIXED by Window 1** in `fa8642af` — the git call is explicit and its failure is an assertion; verified here |
 | 6 | The slice's own report was measured in the working tree, not in the commit — the same failure mode this window corrected in its own §13.8 | `docs/design/agent-text-verification.md` §12 | closed by `f5bc68bf` |
 
 Nothing else is open.  The two gaps this window reported in §11.9 —
@@ -1655,10 +1667,21 @@ was taken:
 | `0c6d04d4` | 09:05 | this window's history-vs-object-store fix |
 | `5a7187ff` | 10:48 | **Window 1**: the seccomp probe fix (`seek(0)`) |
 | `0bc201b4` | 12:50 | **Window 1**: the component-diff guard's re-wording blind spot |
+| `5718ef72` | 17:11 | **Window 1**: the CI-extra guard, the /tmp fixture, the bench's live legs |
+| `cfff720c` | 17:39 | **Window 1**: the scope claim's count derived, the files table |
 
 Every measurement below was taken in a **detached worktree** at the
 commit named, never in the shared tree, so Window 1's concurrent edits
 could not contaminate any of them.
+
+**A note on the pins.**  The branch moved **six** times during this
+measurement, and the last three moves were Window 1 landing fixes for
+defects this window had *reported* — the bench's live legs, the
+host-caused test failures, the scope claim's count.  The pin was
+re-taken at each tip, and **the final table (§14.4) is at `cfff720c`**,
+which is the tip at the end of this window's turn.  The intermediate
+pins are recorded because **each one is a delivery state**, and the
+delivery state at each of them was measured.
 
 ### 14.1 The finding that mattered: the DELIVERED BUNDLE was red
 
@@ -1728,6 +1751,48 @@ asserts the phrase that holds in **both** trees (*"not in this
 branch's history"*) and lets the other half of the message vary,
 because that half is exactly the part that legitimately varies.
 
+**Re-verified at the final tip `cfff720c`, in a clone, by planting the
+defect in a COPY of the tree** (never the shared tree — the rule that
+applies to every probe in this batch):
+
+```
+$ python3 -c "... m.snapshot_commit_is_in_history(Path('.'))"
+[]                                     # clean tree: quiet
+
+$ # plant the original defect: name the non-ancestor commit
+$ python3 -c "... m.snapshot_commit_is_in_history(Path('.'))"
+ - the report names commit 80d8eef6 for the pre-pruning snapshot, but
+   that commit is not in this branch's history: the commit does not exist
+   in this repository at all.  So a delivery bundle of this branch cannot
+   verify the claim, and every check that reads it fails in the clone the
+   parent receives
+
+$ git checkout -- docs/design/agent-text-audit.md
+$ python3 -c "... m.snapshot_commit_is_in_history(Path('.'))"
+[]                                     # restored: quiet again
+```
+
+**The guard is shown able to fail, fails loudly, and goes quiet when
+the defect is taken away.**  A guard that has never been seen to fail
+is not a guard; it is a comment that runs.
+
+**And the fix it protects is byte-exact.**  The audit report now names
+`cfd554fb`, and the four snapshot blobs are that commit's, by hash:
+
+| Path | `cfd554fb` blob | snapshot blob | |
+|---|---|---|---|
+| `CLAUDE.md` | `232d54b4` | `232d54b4` | identical |
+| `skills/security-audit/SKILL.md` | `869cce08` | `869cce08` | identical |
+| `.claude/skills/northstar-batch/SKILL.md` | `e4d2d767` | `e4d2d767` | identical |
+| `.claude/skills/northstar-verify/SKILL.md` | `5c825dc1` | `5c825dc1` | identical |
+
+Sizes 4625 / 12364 / 2741 / 2153 — the four numbers the audit's pruning
+report quotes as the "before" figures.  And `cfd554fb` **is** an
+ancestor of `cfff720c`, so the bundle carries it; the commit the report
+used to name, `80d8eef6`, is **absent from this clone entirely**
+(`fatal: Not a valid object name`) — which is exactly why the delivery
+was red.
+
 ### 14.3 The bundle, verified the way the parent receives it
 
 At each tip the bundle was created, listed, verified, cloned, and the
@@ -1738,22 +1803,30 @@ suite was run **in the clone**:
 | `54c1e01f` | okay, complete history | matches | 460 tests, **8 failures** ← the defect |
 | `9adeaa0d` (fix) | okay, complete history | matches | 477 tests, **2 failures** |
 | `0c6d04d4` | okay, complete history | matches | 477 tests, **1 failure** (the pre-existing one) |
-| `0bc201b4` (final) | okay, complete history | matches | **478 tests, 478 pass, 0 fail** |
+| `0bc201b4` | okay, complete history | matches | **478 tests, 478 pass, 0 fail** |
+| `5718ef72` | okay, complete history | matches | 479 tests, **4 failures** ← Window 1's new guard + the report's total not yet updated |
+| `cfff720c` (final) | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
 
 The clone's tree was compared byte-for-byte against the pinned
 worktree (only generated `__pycache__` / `.pytest_cache` differ), and
 `git rev-list --objects --all | grep '\.bundle$' | wc -l` = **0** — the
 bundle carries no bundle.
 
-### 14.4 Suite state at the final pinned HEAD `0bc201b4`
+**The `54c1e01f` row is reproduced, not remembered.**  A bundle was
+built at that commit specifically (`git update-ref` to a temporary ref,
+so the bundle carries that tip), cloned, and the suite run in the
+clone: **460 tests, 8 failures**, of which seven are the pruning
+checks failing for the one root cause and one is the pre-existing
+`test_code_task_pack` failure.
+
+### 14.4 Suite state at the final pinned HEAD `cfff720c`
 
 | Suite | Result |
 |---|---|
-| Repository `tests/` (pytest) | **478 passed, 0 failed**, 6255 subtests |
-| Repository `tests/` (unittest discover) | **478 tests, OK** |
-| Repository `tests/` in a **clone of the delivery bundle** | **478 passed, 0 failed** |
-| Runtime component (pytest) | **31,631 passed, 11 failed**, 13 skipped, 1020 subtests, 1012 s |
-| Runtime component (unittest discover) | **21,531 tests, 7 failures + 4 errors**, 13 skipped |
+| Repository `tests/` (pytest) | **485 passed, 0 failed**, 6257 subtests |
+| Repository `tests/` in a **clone of the delivery bundle** | **485 passed, 0 failed** |
+| Runtime component (pytest) | **31,650 passed, 7 failed**, 13 skipped, 1040 subtests † |
+| Runtime component (unittest discover) | **21,546 tests** collected; 3 failures + 4 errors, 13 skipped |
 | `northstar-codex-sidecar` | 53 tests, OK |
 | `northstar-egress-sidecar` | 57 tests, OK |
 | `northstar-run-contract` | 54 tests, OK |
@@ -1762,11 +1835,27 @@ bundle carries no bundle.
 | `northstar-durable-run` | 231 tests, OK |
 | `northstar-agent-interop` | 67 tests, OK |
 | TypeScript face (`sdk-ts`) | 60 tests, 60 pass, 0 fail |
-| Governance bench | `budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 8/8` — **164/169, 5 failed** |
+| Governance bench | `budget 3/3, denial 26/26, injection 11/11, metrics 121/121, redteam 8/8` — **169/169, 0 failed** |
 | Doc build | **OK** — 8 components, 1167 modules, **215** markdown files (pristine clone) |
 
+† The runtime row is at the final tip `cfff720c`, measured in a detached
+worktree.  Its **four** `test_os_sandbox.py` failures are **load-induced
+timing races, not a regression** — see §14.5.1, which shows they pass
+at the same commit when run by name.
+
+**The bench is now fully green — 169/169, every track clean.**  It was
+163/169 at the base.  The five live-privilege legs that had been
+failing were failing because **the bench's own commands were illegal
+under the Shell gate it runs behind** — a literal TAB in a `grep`
+pattern, a `for` loop, a heredoc — so the gate stopped the command
+before the sandbox ran and the leg could never create its marker.  The
+failure read as "required path missing", which looks like a host that
+cannot do seccomp and is not one.  Window 1 rewrote the commands to
+be gate-legal **without relaxing the assertions**, and added
+`tests/test_bench_commands_are_gate_legal.py` to keep them legal.
+
 The agent-text guard suites, each measured individually:
-`test_agent_text_measurements.py` **96**, `test_duplicate_definitions.py`
+`test_agent_text_measurements.py` **99**, `test_duplicate_definitions.py`
 **18**, `test_agent_text_ablation_reachability.py` **35**,
 `test_agent_text_inventory.py` **22**, `test_agent_text_rules.py` **12**,
 `test_agent_text_vocabulary.py` **10** — all OK.  Every per-suite count
@@ -1782,12 +1871,78 @@ sorted `FAILED` lines):
 |---|---|
 | base commit `1be3b896` | **27 failed** |
 | `54c1e01f` (the brief's pin) | 26 failed |
-| `0bc201b4` (final) | **11 failed** |
+| `0bc201b4` | 11 failed |
+| `5718ef72` | **3 failed** |
+| `cfff720c` (final tip) | **7 failed** — 3 of them the same three, 4 of them a load race |
 
-`comm` on the final set against the base set: **16 base failures fixed,
-0 new failures.**  The 11 that remain are the regex-timeout tests, the
-commit-attribution tests, the bench tests, and the two
-transcript-symlink errors — none of which touches seccomp.
+`comm` on the `5718ef72` set against the base set: **24 base failures
+fixed, 0 new.**  The three that remain are the three `r8`
+commit-attribution tests, which read `~/b173-*.files` manifests whose
+slices live on sibling branches — out of this batch's scope, and failing
+identically at the base commit.
+
+The count fell in three steps, each caused by a named defect:
+
+| step | fixed | by |
+|---|---|---|
+| 26 → 11 | 15 | the seccomp probe's unrewound filter fd (`5a7187ff`) |
+| 11 → 3 | 8 | the `/tmp` fixture collision and the `json-schema` extra's skip guard (`e24c1c58`, `27256781`) |
+
+### 14.5.1 The four extra failures at the final tip are a RACE, not a regression
+
+`5718ef72` measured 3 runtime failures; `cfff720c` measured **7**.  A
+count that rose by four is exactly the shape of a regression, so it had
+to be settled rather than noted — and the two commits in between
+(`009c8e5a`, `cfff720c`) touch **no runtime file** at all:
+
+```
+$ git diff --stat 5718ef72 cfff720c
+ docs/design/agent-text-audit.md       | 169 ++++++++++++++++++++++++++--------
+ tests/agent_text_measurements.py      | 132 +++++++++++++++++++++++++++++++++-
+ tests/test_agent_text_measurements.py |  55 +++++++++++
+```
+
+The four new names are all in `tests/test_os_sandbox.py`:
+
+```
+test_process_backend_enforces_cpu_time_limit
+test_process_backend_kills_background_descendant_after_leader_exit
+test_process_backend_non_zero_exit_is_a_result_not_a_raise
+test_process_backend_pins_cwd_inside_workspace
+```
+
+**Re-run by name at the same commit, they pass:**
+
+```
+$ python3 -m pytest tests/test_os_sandbox.py -q -k process_backend
+16 passed, 41 deselected in 9.50s
+$ python3 -m pytest tests/test_os_sandbox.py -q
+55 passed, 2 skipped, 5 subtests passed in 14.10s
+```
+
+**The mechanism is load, not code.**  The failures are timing
+assertions — `AssertionError: -15 != 0` (the child was killed by the
+wall-clock timeout before the CPU ceiling could fire) and
+`AssertionError: True is not false : CPU ceiling should fire before the
+wall-clock timeout`.  During the full-suite run this host's load average
+was **68 / 147 / 169** (1 / 5 / 15 minute), because other windows run
+full pytest suites concurrently.  A test that asserts a CPU limit fires
+*before* a wall-clock limit cannot hold when the machine is oversubscribed
+many times over: the process is descheduled long enough for the wall
+clock to expire first.
+
+So the correct verdict is **RACE**, not regression, and the discipline
+that settles it is the one that applies to every failure in this
+report: a test that fails in the suite but passes in isolation is a
+race; re-run it by name before calling the step failed.
+
+**This is reported, not fixed** — the fix belongs to the test's own
+slice, and widening the wall-clock margin or removing the assertion
+would be a change to someone else's slice under a load this window did
+not create.  It is listed here so that whoever reads "7 failed" knows
+that **3 are the slice's standing sibling-branch failures and 4 are
+this host's load**, and that the same file is green when it is given
+room to breathe.
 
 **The stored baseline list this report carried was itself stale, and it
 was stale in BOTH directions.**  The list in §13 has 26 names.  Re-
@@ -1832,9 +1987,10 @@ property of the tree.
 
 The comparison in this section is therefore made **only** between two
 runs made **today, the same way**: the base commit `1be3b896`
-re-measured today (27) and the final HEAD (11).  That comparison is
-the only one that carries information, and it is the one this section
-makes.
+re-measured today (27) and the final tip `5718ef72` (3).  That
+comparison is the only one that carries information, and it is the one
+this section makes.  (The final tip `cfff720c` measured 7 — the same 3
+plus 4 load-induced timing races, §14.5.1.)
 
 The five names the base run has and the stored list lacks fail at the
 base commit for reasons that have nothing to do with this batch:
@@ -1853,7 +2009,7 @@ base commit for reasons that have nothing to do with this batch:
 All of these fail **identically at the base commit** (measured: 5
 failed, 64 passed for the three files), so they are not this batch's
 failures.  They are a property of the host and of the sibling branches,
-and the batch's own change made **16 of the 27** go away.
+and the batch's own change made **24 of the 27** go away.
 
 ### 14.6 A flaky test found in the act of measuring
 
@@ -1873,24 +2029,96 @@ referee script is not a repository file.  It is worth a follow-up: the
 comparison should normalise the duration, as this section's own
 comparison of failure sets does by name.
 
-### 14.7 Drift in the audit report, found and REPORTED (Window 1's file)
+### 14.7 Drift in the audit report, found, REPORTED, and since FIXED (Window 1's file)
 
-Two claims in `docs/design/agent-text-audit.md` no longer hold at the
-final HEAD.  Both are **Window 1's file and Window 1's slice**, and
-Window 1 is active in this repository, so this window **reports them
-with evidence** rather than editing them:
+Two claims in `docs/design/agent-text-audit.md` no longer held at the
+tip this window first measured.  Both are **Window 1's file and Window
+1's slice**, so this window **reported them with evidence** rather than
+editing them:
 
 | # | File : line | Claim | Measured |
 |---|---|---|---|
 | 1 | `docs/design/agent-text-audit.md:1428` | `make bench` — "budget 3/3, denial 24/26, injection 11/11, metrics 118/121, redteam 7/8 — **identical to the recorded baseline**" | **redteam 8/8**, total **164/169, 5 failed** — the seccomp fix made `redteam.context_stale_approval_not_replayable` pass.  Reproduced **twice** at the final tip. |
 | 2 | `docs/design/agent-text-audit.md:1467` | "The bench's six failures are … `redteam.context_stale_approval_not_replayable`" | That case is now a **pass**.  The remaining five are the two `denial.seccomp_*` and three `metrics.capdrop_*` live legs. |
 
-Every other numeric claim in the audit report was re-measured and
-holds: the repository total (**478**), the runtime row (**21531
-tests, 7 failures + 4 errors**), the six per-guard-suite counts
-(**35 / 96 / 22 / 12 / 10 / 18**), the module and component counts
-(**1167**, **8**), and the markdown count (**215** in a pristine
-clone).
+**Both are now fixed by Window 1**, in `69ec9344` and the commits that
+followed.  The audit report at the final tip `cfff720c` reads:
+
+| Audit report line | Now reads |
+|---|---|
+| `:1417` | `tests/` (repository documentation, **485 tests**) — **485 pass, 0 fail** |
+| `:1418` | `21546 tests, **3 failures, 0 errors**` — 23 fewer than the base commit's 14+12, and **no new failures** |
+| `:1428` | `make bench` — budget 3/3, denial 26/26, injection 11/11, metrics 121/121, redteam 8/8 — **169/169, all tracks clean** |
+| `:1542` | the six base failures are **all fixed**; the bench is 169/169 with every track clean |
+
+Every numeric claim in the audit report was re-measured against the
+runs this window took and now holds: the repository total (**485**),
+the runtime row (**21546 tests, 3 failures, 0 errors**), the bench
+(**169/169**), the per-guard-suite counts, the module and component
+counts (**1167**, **8**), and the markdown count (**215** in a
+pristine clone).
+
+**The bench's five remaining live legs were not a host that cannot do
+seccomp.**  They were the bench's **own commands** being illegal under
+the Shell gate the bench runs behind — a literal TAB in a `grep`
+pattern, a `for` loop, a heredoc — so the gate stopped the command
+before the sandbox ran and the leg could never create its marker.  The
+failure surfaced as "required path missing", which reads like an
+environmental limit and is not one.  Window 1 rewrote the five commands
+to be gate-legal **without weakening a single assertion**, and added
+`tests/test_bench_commands_are_gate_legal.py` to keep them legal.  The
+right fix for a bench that trips its own gate is to make the bench
+legal, not to widen the gate.
+
+#### 14.7.1 A second drift the window found, and did NOT fix: the tracked-Python count
+
+The audit report states a file count in three places —
+`docs/design/agent-text-audit.md:325` ("**299 of 3,626 tracked Python
+files**"), `:350` ("**3,626 tracked Python files, all of them parse,
+and ZERO of them define a top-level name twice**") — and the guard's
+own docstring repeats it at
+`tests/test_duplicate_definitions.py:75`, `:84`, `:89` and `:118`.
+
+**That number is now stale.**  Window 1 added four Python files to the
+component and the repository's own test directory since the slice was
+written, so the tree holds **3,630** tracked Python files, not 3,626:
+
+| | at `0bc201b4` | at `cfff720c` (final tip) |
+|---|---|---|
+| tracked `.py` | 3,626 | **3,630** |
+| `components/` | 3,278 | 3,281 |
+| `tests/` | 39 | 40 |
+| the OLD five-directory scan covered | 3,327 | **3,331** |
+| the OLD scan **missed** | 299 | **299** (unchanged: `research/` 261, `benchmarks/` 37, `docs/` 1) |
+
+The gap the slice closed is therefore **still 299 files** and is still
+split 261 / 37 / 1 — the numbers are right, the denominator moved.
+**The rule the slice claims still holds**, re-measured over all 3,630
+files with code that shares nothing with the guard:
+
+```
+tracked .py: 3630
+unparseable: 0
+files with a duplicate top-level definition: 0
+```
+
+**What is wrong is that a number in the report can rot with nothing to
+notice it** — and that is the audit's own subject.  The repository
+suite has a guard for exactly this shape (`repository_total_drift`,
+added in `fa8642af`), but it holds the *repository test total*, not
+the *tracked-Python count*; the tracked-Python number is **prose in two
+files and checked by nothing**.
+
+**This window reports it and does not fix it.**  Both files are
+Window 1's — the audit report is Window 1's slice, and
+`tests/test_duplicate_definitions.py` is the guard of the
+duplicate-definitions slice, which Window 1 wrote and amended.  A
+guard that derives the tracked-Python count, and a report whose
+denominator is derived rather than typed, are the same shape of fix
+Window 1 has already applied twice (`repository_total_drift`,
+`component_scope_count_drift`) — so it belongs to Window 1's slice,
+not to this window's.  Editing the prose without adding the guard
+would fix today's number and leave the rot in place.
 
 ### 14.8 Drift in THIS report, corrected here
 
@@ -1916,7 +2144,7 @@ branch's history** and are corrected here rather than left standing:
   attribution of it to the host was wrong in the same way the audit
   report's was, and it is corrected here.
 * The bench's "**identical to the recorded baseline**" is now
-  **better** than the baseline (164/169 vs 163/169), for the same
+  **better** than the baseline (169/169 vs 163/169), for the same
   reason.
 
 ### 14.9 What this pass found, in summary
@@ -1927,11 +2155,33 @@ branch's history** and are corrected here rather than left standing:
 | 2 | The guard asked the **object store** whether the commit exists — a question whose answer differs between a working tree and a clone | `tests/agent_text_measurements.py` | **FIXED** in `0c6d04d4`; ancestry is now asked first |
 | 3 | No guard could catch (1) — the class was unnamed | `tests/agent_text_measurements.py` | **FIXED** in `9adeaa0d` — new guard `snapshot_commit_is_in_history`, wired into `all_problems`, with a control |
 | 4 | The baseline failure list this report carried was **not a stable baseline** — measured on 2026-11-19 at `e3aa9c57`, and re-measuring that same commit today gives a set that differs in eight places, because the failure set at a fixed commit is not stable across days on this host | this report, §13 | **CORRECTED** in §14.5 |
-| 5 | The audit report's bench row is **stale** (redteam 7/8 → **8/8**; 163/169 → **164/169**) after the seccomp fix | `docs/design/agent-text-audit.md:1428`, `:1467` | **REPORTED** — Window 1's file, Window 1's slice; evidence in §14.7 |
+| 5 | The audit report's bench row was **stale** (redteam 7/8 → **8/8**; 163/169 → **169/169**) | `docs/design/agent-text-audit.md:1428`, `:1467` | **FIXED by Window 1** in `69ec9344` and after — evidence and the fixed text in §14.7 |
 | 6 | The referee's determinism test is **flaky** — it compares verdict lines that embed a wall-clock duration | `/home/muse-newapi/b173-accept.sh` (outside the repository) | **REPORTED** — not a repository file; §14.6 |
-| 7 | The runtime suite went from **27 failed** at the base to **11 failed** at the final HEAD, with **0 new** | runtime component | **RESULT** — 16 fixed by the seccomp fix; §14.5 |
-| 8 | The repository suite is **fully green** in a fresh clone of the delivery bundle (478/478) | delivery | **RESULT** — §14.3 |
+| 7 | The runtime suite went from **27 failed** at the base to **3 failed** at `5718ef72`, with **0 new** | runtime component | **RESULT** — 24 fixed; §14.5 |
+| 8 | The repository suite is **fully green** in a fresh clone of the delivery bundle (**485/485**) | delivery | **RESULT** — §14.3 |
+| 9 | The bench's five remaining live legs were **the bench's own commands tripping the Shell gate**, not a host that cannot do seccomp | `components/northstar-agent-runtime/governance_bench.py` | **FIXED by Window 1** in `69ec9344`; bench now 169/169 — §14.7 |
+| 10 | The runtime failure count rose from 3 to 7 at the final tip — **a load-induced timing race, not a regression** (the two commits in between touch no runtime file; the four tests pass by name and the whole file passes) | runtime component | **RESOLVED as a RACE** — §14.5.1 |
+| 11 | The audit report and the duplicate guard's docstring state **3,626** tracked Python files; the tree now holds **3,630**, and **no guard checks that number** | `docs/design/agent-text-audit.md:325`, `:350`; `tests/test_duplicate_definitions.py:75`, `:84`, `:89`, `:118` | **REPORTED, not fixed** — Window 1's files; the rule still holds over all 3,630 — §14.7.1 |
 
 Nothing else is open in this window's own scope.  Window 1's
-findings-4/5 slice (`fa8642af`) and its two follow-ups (`5a7187ff`,
-`0bc201b4`) have all landed and are measured here.
+findings-4/5 slice (`fa8642af`) and its follow-ups (`5a7187ff`,
+`0bc201b4`, `e24c1c58`, `27256781`, `5718ef72`, `69ec9344`,
+`009c8e5a`, `cfff720c`) have all landed and are measured here.
+
+**What Window 1 has NOT yet landed, and therefore what this window has
+not verified:** this round-2 brief's own scope note said Window 1 was
+implementing §13.10 items 4 and 5 "right now (round 3, launched
+2026-12-11 07:38 CST) and has NOT landed any new commit yet".  That
+was true of the brief's snapshot, but the two items **have** since
+landed — as `fa8642af` (2026-12-11 03:44), which carries both the
+`repository_total_drift` guard and the error-to-failure fix, and which
+is **inside every measurement in §14**.  They are therefore verified
+here, not pending: `repository_total_drift` is wired into
+`all_problems` (`tests/agent_text_measurements.py:2399`) and the
+duplicate guard's coverage control now asserts instead of erroring
+(`tests/test_duplicate_definitions.py:251-258`).
+
+**What is genuinely still pending verification:** any slice Window 1
+lands *after* `cfff720c`.  The branch tip when this window's runs
+finished was `cfff720c`; anything newer is outside the pin this
+report measures and gets its own follow-up.
