@@ -91,6 +91,34 @@ pub struct Volume {
     cluster_count: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct File {
+    start_cluster: u16,
+    size: u32,
+}
+
+impl File {
+    pub const fn len(self) -> usize {
+        self.size as usize
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.size == 0
+    }
+}
+
+struct ClusterChain {
+    clusters: [u16; MAX_FILE_CLUSTERS],
+    count: usize,
+}
+
+impl ClusterChain {
+    const EMPTY: Self = Self {
+        clusters: [0; MAX_FILE_CLUSTERS],
+        count: 0,
+    };
+}
+
 impl Volume {
     pub fn mount<D: SectorDevice>(device: &mut D) -> Result<Self, Error<D::Error>> {
         let device_sectors = device.sector_count();
@@ -281,6 +309,147 @@ impl Volume {
             return Err(Error::ChainTooShort);
         }
         Ok(written)
+    }
+
+    /// Open and validate a fixed-root 8.3 file, including its complete FAT chain.
+    pub fn open_file<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<File, Error<D::Error>> {
+        let short_name = short_name(path)?;
+        let (start_cluster, size) = self.find_root_file(device, &short_name)?;
+        let file = File {
+            start_cluster,
+            size,
+        };
+        let _ = self.validate_file_chain(device, file)?;
+        Ok(file)
+    }
+
+    /// Read a checked byte range from an already opened file.
+    ///
+    /// The complete cluster chain is checked before any output bytes are changed.
+    pub fn read_file_at<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        file: File,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<usize, Error<D::Error>> {
+        let chain = self.validate_file_chain(device, file)?;
+        let file_len = file.len();
+        if offset >= file_len || output.is_empty() {
+            return Ok(0);
+        }
+
+        let amount = core::cmp::min(output.len(), file_len - offset);
+        let cluster_bytes = self
+            .sectors_per_cluster
+            .checked_mul(SECTOR_SIZE as u32)
+            .ok_or(Error::InvalidGeometry)? as usize;
+        let mut written = 0usize;
+        let mut sector = [0u8; SECTOR_SIZE];
+        for (cluster_index, &cluster) in chain.clusters[..chain.count].iter().enumerate() {
+            let cluster_start = cluster_index
+                .checked_mul(cluster_bytes)
+                .ok_or(Error::InvalidGeometry)?;
+            let cluster_end = cluster_start
+                .checked_add(cluster_bytes)
+                .ok_or(Error::InvalidGeometry)?;
+            if cluster_end <= offset || cluster_start >= offset + amount {
+                continue;
+            }
+            let data_cluster_index = u32::from(cluster) - 2;
+            let cluster_lba = self
+                .data_start
+                .checked_add(
+                    data_cluster_index
+                        .checked_mul(self.sectors_per_cluster)
+                        .ok_or(Error::InvalidGeometry)?,
+                )
+                .ok_or(Error::InvalidGeometry)?;
+            for sector_index in 0..self.sectors_per_cluster as usize {
+                let sector_start = cluster_start
+                    .checked_add(sector_index * SECTOR_SIZE)
+                    .ok_or(Error::InvalidGeometry)?;
+                let sector_end = sector_start
+                    .checked_add(SECTOR_SIZE)
+                    .ok_or(Error::InvalidGeometry)?;
+                if sector_end <= offset || sector_start >= offset + amount {
+                    continue;
+                }
+                let source_start = offset.saturating_sub(sector_start);
+                let source_end = core::cmp::min(SECTOR_SIZE, offset + amount - sector_start);
+                let lba = cluster_lba
+                    .checked_add(sector_index as u32)
+                    .ok_or(Error::InvalidGeometry)?;
+                self.read_checked(device, lba, &mut sector)?;
+                let copied = source_end - source_start;
+                output[written..written + copied]
+                    .copy_from_slice(&sector[source_start..source_end]);
+                written += copied;
+            }
+        }
+        if written != amount {
+            return Err(Error::ChainTooShort);
+        }
+        Ok(written)
+    }
+
+    fn validate_file_chain<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        file: File,
+    ) -> Result<ClusterChain, Error<D::Error>> {
+        let file_len = file.len();
+        if file_len > MAX_FILE_BYTES {
+            return Err(Error::FileTooLarge);
+        }
+        if file_len == 0 {
+            return Ok(ClusterChain::EMPTY);
+        }
+        if file.start_cluster < 2 || u32::from(file.start_cluster) > self.cluster_count + 1 {
+            return Err(Error::InvalidStartCluster);
+        }
+
+        let cluster_bytes = self
+            .sectors_per_cluster
+            .checked_mul(SECTOR_SIZE as u32)
+            .ok_or(Error::InvalidGeometry)?;
+        let needed_clusters_u32 = file
+            .size
+            .checked_add(cluster_bytes - 1)
+            .ok_or(Error::FileTooLarge)?
+            / cluster_bytes;
+        let needed_clusters =
+            usize::try_from(needed_clusters_u32).map_err(|_| Error::FileTooLarge)?;
+        if needed_clusters == 0 || needed_clusters > MAX_FILE_CLUSTERS {
+            return Err(Error::FileTooLarge);
+        }
+
+        let mut chain = ClusterChain::EMPTY;
+        let max_cluster = self.cluster_count + 1;
+        let mut current = file.start_cluster;
+        for index in 0..needed_clusters {
+            let current_u32 = u32::from(current);
+            if current < 2 || current_u32 > max_cluster {
+                return Err(Error::ClusterOutOfRange);
+            }
+            if chain.clusters[..index].contains(&current) {
+                return Err(Error::ClusterLoop);
+            }
+            chain.clusters[index] = current;
+            chain.count = index + 1;
+            let next = self.fat_entry(device, current)?;
+            if index + 1 < needed_clusters {
+                self.validate_next_cluster(next, max_cluster, &chain.clusters[..=index])?;
+                current = next;
+            } else {
+                self.validate_final_cluster(next, max_cluster, &chain.clusters[..=index])?;
+            }
+        }
+        Ok(chain)
     }
 
     fn find_root_file<D: SectorDevice>(

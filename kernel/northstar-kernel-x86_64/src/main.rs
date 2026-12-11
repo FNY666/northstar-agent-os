@@ -36,6 +36,10 @@ mod ata_pio;
 use ata_pio::{AtaError, DeviceInfo};
 #[allow(dead_code)]
 mod fat16;
+#[cfg(northstar_fat16_boot)]
+mod file_abi;
+#[cfg(northstar_fat16_boot)]
+use file_abi::{FileTable, TableError, MAX_OPEN_FILES, MAX_READ_BYTES};
 #[cfg(northstar_elf_page_permissions_test)]
 use page_table::NO_EXECUTE;
 
@@ -80,6 +84,12 @@ const SYS_IPC_RECEIVE: u64 = 6;
 const SYS_SLEEP: u64 = 7;
 const SYS_CREATE: u64 = 8;
 const SYS_BRK: u64 = 9;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_OPEN: u64 = 10;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_READ: u64 = 11;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_CLOSE: u64 = 12;
 const ABI_PERMISSION_DENIED: i64 = -2;
 const ABI_TASK_NOT_FOUND: i64 = -3;
 const ABI_INVALID_STATE: i64 = -4;
@@ -87,6 +97,26 @@ const ABI_AUDIT_FULL: i64 = -5;
 const ABI_IPC_QUEUE_FULL: i64 = -11;
 const ABI_IPC_WOULD_BLOCK: i64 = -12;
 const ABI_UNSUPPORTED: i64 = -38;
+#[cfg(northstar_fat16_boot)]
+const ABI_BAD_ADDRESS: i64 = -14;
+#[cfg(northstar_fat16_boot)]
+const ABI_BAD_DESCRIPTOR: i64 = -9;
+#[cfg(northstar_fat16_boot)]
+const ABI_TOO_MANY_FILES: i64 = -24;
+#[cfg(northstar_fat16_boot)]
+const ABI_FILE_NOT_FOUND: i64 = -2;
+#[cfg(northstar_fat16_boot)]
+const ABI_INVALID_ARGUMENT: i64 = -22;
+#[cfg(northstar_fat16_boot)]
+const ABI_NAME_TOO_LONG: i64 = -36;
+#[cfg(northstar_fat16_boot)]
+const ABI_READ_TOO_LARGE: i64 = -7;
+#[cfg(northstar_fat16_boot)]
+const ABI_FILE_TOO_LARGE: i64 = -27;
+#[cfg(northstar_fat16_boot)]
+const ABI_IS_DIRECTORY: i64 = -21;
+#[cfg(northstar_fat16_boot)]
+const ABI_IO_ERROR: i64 = -5;
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE_SIZE]);
@@ -148,6 +178,8 @@ struct RuntimeTask {
     dynamic_child: bool,
     fault_record: Option<UserFaultRecord>,
     owned_frames: OwnedFrames,
+    #[cfg(northstar_fat16_boot)]
+    file_table: FileTable,
     #[cfg(any(
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
@@ -176,6 +208,8 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     dynamic_child: false,
     fault_record: None,
     owned_frames: EMPTY_OWNED_FRAMES,
+    #[cfg(northstar_fat16_boot)]
+    file_table: FileTable::EMPTY,
     #[cfg(any(
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
@@ -200,6 +234,10 @@ static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
 static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
     [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
 static mut FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::empty();
+#[cfg(northstar_fat16_boot)]
+static mut FAT16_DEVICE_SECTORS: u32 = 0;
+#[cfg(northstar_fat16_boot)]
+static mut FAT16_READ_SCRATCH: [u8; MAX_READ_BYTES] = [0; MAX_READ_BYTES];
 static mut NX_ENABLED: bool = false;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
@@ -226,6 +264,14 @@ static mut OBSERVED_IPC_SEND: bool = false;
 static mut OBSERVED_IPC_RECEIVE: bool = false;
 static mut OBSERVED_IPC_BLOCK: bool = false;
 static mut OBSERVED_IPC_WAKE: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_USER_READ: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_DESCRIPTOR_ISOLATION: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_EXIT_CLEANUP: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_FAULT_CLEANUP: bool = false;
 static mut OBSERVED_IDLE_ENTERED: bool = false;
 static mut OBSERVED_IDLE_ALL_USER_BLOCKED: bool = false;
 static mut OBSERVED_IDLE_TICK: bool = false;
@@ -1092,6 +1138,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(northstar_fat16_boot)]
 fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<AtaError>> {
     let info = initialize_ata_primary_master().map_err(fat16::Error::Device)?;
+    unsafe { addr_of_mut!(FAT16_DEVICE_SECTORS).write(info.sector_count) };
     let mut device = AtaFatDisk {
         sector_count: info.sector_count,
     };
@@ -1122,6 +1169,314 @@ fn report_fat16_rejection(error: fat16::Error<AtaError>) -> ! {
     }
     serial_write(b"\r\n");
     exit_qemu(0x13)
+}
+
+#[cfg(northstar_fat16_boot)]
+fn user_leaf_is_accessible(cr3: u64, address: u64, writable: bool) -> bool {
+    const TABLE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+    const PRESENT_USER: u64 = 0x5;
+    const WRITABLE: u64 = 0x2;
+    const HUGE_PAGE: u64 = 1 << 7;
+
+    fn table_address(entry: u64, writable: bool, huge_allowed: bool) -> Option<u64> {
+        if entry & PRESENT_USER != PRESENT_USER
+            || (writable && entry & WRITABLE == 0)
+            || (!huge_allowed && entry & HUGE_PAGE != 0)
+        {
+            return None;
+        }
+        let address = entry & TABLE_ADDRESS_MASK;
+        (address >= FRAME_POOL_START && address < FRAME_POOL_END).then_some(address)
+    }
+
+    if cr3 & (PAGE_SIZE as u64 - 1) != 0 || cr3 < FRAME_POOL_START || cr3 >= FRAME_POOL_END {
+        return false;
+    }
+    let indices = [
+        ((address >> 39) & 0x1ff) as usize,
+        ((address >> 30) & 0x1ff) as usize,
+        ((address >> 21) & 0x1ff) as usize,
+        ((address >> 12) & 0x1ff) as usize,
+    ];
+    let Some(pdpt) = table_address(
+        unsafe { (cr3 as *const u64).add(indices[0]).read() },
+        writable,
+        false,
+    ) else {
+        return false;
+    };
+    let Some(pd) = table_address(
+        unsafe { (pdpt as *const u64).add(indices[1]).read() },
+        writable,
+        false,
+    ) else {
+        return false;
+    };
+    let Some(pt) = table_address(
+        unsafe { (pd as *const u64).add(indices[2]).read() },
+        writable,
+        false,
+    ) else {
+        return false;
+    };
+    let leaf = unsafe { (pt as *const u64).add(indices[3]).read() };
+    leaf & PRESENT_USER == PRESENT_USER && (!writable || leaf & WRITABLE != 0)
+}
+
+#[cfg(northstar_fat16_boot)]
+fn user_range_is_accessible(index: usize, address: u64, length: usize, writable: bool) -> bool {
+    if length == 0 {
+        return true;
+    }
+    let Some(end) = address.checked_add(length as u64) else {
+        return false;
+    };
+    if address < USER_BASE || end > USER_BASE + USER_WINDOW_SIZE || end <= address {
+        return false;
+    }
+    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() || runtime.cr3 == 0 {
+        return false;
+    }
+    let first_page = address & !(PAGE_SIZE as u64 - 1);
+    let last_page = (end - 1) & !(PAGE_SIZE as u64 - 1);
+    let mut page = first_page;
+    loop {
+        if !user_leaf_is_accessible(runtime.cr3, page, writable) {
+            return false;
+        }
+        if page == last_page {
+            break;
+        }
+        let Some(next_page) = page.checked_add(PAGE_SIZE as u64) else {
+            return false;
+        };
+        page = next_page;
+    }
+    true
+}
+
+#[cfg(northstar_fat16_boot)]
+fn copy_from_user(index: usize, address: u64, output: &mut [u8]) -> bool {
+    if !user_range_is_accessible(index, address, output.len(), false) {
+        return false;
+    }
+    if !output.is_empty() {
+        unsafe {
+            copy_nonoverlapping(address as *const u8, output.as_mut_ptr(), output.len());
+        }
+    }
+    true
+}
+
+#[cfg(northstar_fat16_boot)]
+fn copy_to_user(index: usize, address: u64, input: &[u8]) -> bool {
+    if !user_range_is_accessible(index, address, input.len(), true) {
+        return false;
+    }
+    if !input.is_empty() {
+        unsafe {
+            copy_nonoverlapping(input.as_ptr(), address as *mut u8, input.len());
+        }
+    }
+    true
+}
+
+#[cfg(northstar_fat16_boot)]
+fn read_user_path(index: usize, address: u64) -> Result<([u8; 12], usize), i64> {
+    let mut path = [0u8; 12];
+    for offset in 0..=path.len() {
+        let source = address.checked_add(offset as u64).ok_or(ABI_BAD_ADDRESS)?;
+        let mut byte = [0u8; 1];
+        if !copy_from_user(index, source, &mut byte) {
+            return Err(ABI_BAD_ADDRESS);
+        }
+        if byte[0] == 0 {
+            if offset == 0 || path[..offset].iter().any(|value| !value.is_ascii()) {
+                return Err(ABI_INVALID_ARGUMENT);
+            }
+            return Ok((path, offset));
+        }
+        if offset == path.len() {
+            return Err(ABI_NAME_TOO_LONG);
+        }
+        path[offset] = byte[0];
+    }
+    Err(ABI_NAME_TOO_LONG)
+}
+
+#[cfg(northstar_fat16_boot)]
+fn fat16_error_code(error: fat16::Error<AtaError>) -> i64 {
+    match error {
+        fat16::Error::InvalidPath => ABI_INVALID_ARGUMENT,
+        fat16::Error::FileNotFound => ABI_FILE_NOT_FOUND,
+        fat16::Error::IsDirectory => ABI_IS_DIRECTORY,
+        fat16::Error::FileTooLarge => ABI_FILE_TOO_LARGE,
+        _ => ABI_IO_ERROR,
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn file_table_error_code(error: TableError) -> i64 {
+    match error {
+        TableError::BadDescriptor => ABI_BAD_DESCRIPTOR,
+        TableError::TooManyOpenFiles => ABI_TOO_MANY_FILES,
+        TableError::OffsetOutOfRange => ABI_IO_ERROR,
+        TableError::ReadTooLarge => ABI_READ_TOO_LARGE,
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_open(index: usize, address: u64) -> i64 {
+    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    if runtime.file_table.count() == MAX_OPEN_FILES {
+        return ABI_TOO_MANY_FILES;
+    }
+    let (path_bytes, path_len) = match read_user_path(index, address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let file = match volume.open_file(&mut device, path) {
+        Ok(file) => file,
+        Err(error) => return fat16_error_code(error),
+    };
+    match runtime.file_table.open(file) {
+        Ok(descriptor) => {
+            unsafe {
+                addr_of_mut!(RUNTIME_TASKS)
+                    .cast::<RuntimeTask>()
+                    .add(index)
+                    .write(runtime);
+            }
+            descriptor as i64
+        }
+        Err(error) => file_table_error_code(error),
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -> i64 {
+    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let descriptor_entry = match runtime.file_table.get(descriptor) {
+        Ok(entry) => entry,
+        Err(error) => return file_table_error_code(error),
+    };
+    let count = match file_abi::checked_read_count(requested) {
+        Ok(count) => count,
+        Err(error) => return file_table_error_code(error),
+    };
+    if count == 0 {
+        return 0;
+    }
+    if !user_range_is_accessible(index, address, count, true) {
+        return ABI_BAD_ADDRESS;
+    }
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let scratch = unsafe { &mut *addr_of_mut!(FAT16_READ_SCRATCH) };
+    let amount = match volume.read_file_at(
+        &mut device,
+        descriptor_entry.file,
+        descriptor_entry.offset,
+        &mut scratch[..count],
+    ) {
+        Ok(amount) => amount,
+        Err(error) => return fat16_error_code(error),
+    };
+    if !copy_to_user(index, address, &scratch[..amount]) {
+        return ABI_BAD_ADDRESS;
+    }
+    let Some(next_offset) = descriptor_entry.offset.checked_add(amount) else {
+        return ABI_IO_ERROR;
+    };
+    if runtime
+        .file_table
+        .set_offset(descriptor, next_offset)
+        .is_err()
+    {
+        return ABI_IO_ERROR;
+    }
+    unsafe {
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(index)
+            .write(runtime);
+    }
+    amount as i64
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
+    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    match runtime.file_table.close(descriptor) {
+        Ok(()) => {
+            unsafe {
+                addr_of_mut!(RUNTIME_TASKS)
+                    .cast::<RuntimeTask>()
+                    .add(index)
+                    .write(runtime);
+            }
+            0
+        }
+        Err(error) => file_table_error_code(error),
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn clear_runtime_file_descriptors(runtime: &mut RuntimeTask, reason: &[u8]) -> usize {
+    let count = runtime.file_table.clear();
+    if count != 0 {
+        serial_write(b"NORTHSTAR_FS_FD_CLEANUP task=");
+        serial_write_u32(runtime.task_id.get());
+        serial_write(b" descriptors=");
+        serial_write_u32(count as u32);
+        serial_write(b" reason=");
+        serial_write(reason);
+        serial_write(b" cleared=1\r\n");
+    }
+    count
+}
+
+#[cfg(northstar_fat16_boot)]
+fn clear_task_file_descriptors(index: usize, reason: &[u8]) -> usize {
+    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let count = clear_runtime_file_descriptors(&mut runtime, reason);
+    unsafe {
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(index)
+            .write(runtime);
+    }
+    count
 }
 
 fn report_elf_rejection(error: ElfError) -> ! {
@@ -1310,6 +1665,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 dynamic_child: false,
                 fault_record: None,
                 owned_frames: a_frames,
+                #[cfg(northstar_fat16_boot)]
+                file_table: FileTable::EMPTY,
                 #[cfg(any(
                     northstar_process_lifecycle_test,
                     northstar_user_fault_test,
@@ -1329,6 +1686,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 dynamic_child: false,
                 fault_record: None,
                 owned_frames: b_frames,
+                #[cfg(northstar_fat16_boot)]
+                file_table: FileTable::EMPTY,
                 #[cfg(any(
                     northstar_process_lifecycle_test,
                     northstar_user_fault_test,
@@ -1567,6 +1926,8 @@ fn create_process_child(
         dynamic_child: true,
         fault_record: None,
         owned_frames,
+        #[cfg(northstar_fat16_boot)]
+        file_table: FileTable::EMPTY,
         #[cfg(any(
             northstar_process_lifecycle_test,
             northstar_user_fault_test,
@@ -1710,6 +2071,8 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
         ) {
             continue;
         }
+        #[cfg(northstar_fat16_boot)]
+        let _ = clear_task_file_descriptors(slot, b"reap");
         if kernel.pending_message_count(runtime.task_id) != Some(0) {
             serial_write(b"NORTHSTAR_KERNEL_FAIL child_mailbox_not_empty_at_reap task=");
             serial_write_u32(runtime.task_id.get());
@@ -2027,6 +2390,18 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (0, 5) => {
             unsafe { addr_of_mut!(OBSERVED_ELF_DATA_WRITE).write(true) };
             serial_write(b"NORTHSTAR_ELF_RW_SEGMENT_OK task=2\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 51) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_USER_READ).write(true) };
+            serial_write(b"NORTHSTAR_FS_USER_READ_OK task=2 file=PROBE.TXT bytes=40 eof=1 descriptor_close=1 bounds=1 errors=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (1, 52) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_DESCRIPTOR_ISOLATION).write(true) };
+            serial_write(b"NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 fd=0 result=EBADF other_task_open=1\r\n");
             0
         }
         #[cfg(northstar_demand_paging_test)]
@@ -2489,6 +2864,23 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             };
             match result {
                 Ok(KernelReply::TaskExited(_)) => {
+                    #[cfg(northstar_fat16_user_abi_test)]
+                    let fs_exit_cleanup_count = clear_task_file_descriptors(index, b"exit");
+                    #[cfg(all(northstar_fat16_boot, not(northstar_fat16_user_abi_test)))]
+                    let _ = clear_task_file_descriptors(index, b"exit");
+                    #[cfg(northstar_fat16_user_abi_test)]
+                    if task_id == 3 {
+                        let runtime_after_exit = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+                        if fs_exit_cleanup_count != 1 || runtime_after_exit.file_table.count() != 0
+                        {
+                            serial_write(b"NORTHSTAR_KERNEL_FAIL fs_exit_cleanup_state\r\n");
+                            exit_qemu(0x11);
+                        }
+                        unsafe { addr_of_mut!(OBSERVED_FS_EXIT_CLEANUP).write(true) };
+                        serial_write(
+                            b"NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=1 remaining=0\r\n",
+                        );
+                    }
                     #[cfg(northstar_process_lifecycle_test)]
                     if index == 2 {
                         let pending = {
@@ -2798,6 +3190,21 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame.rax = result_break;
             frame as *mut TrapFrame
         }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_OPEN => {
+            frame.rax = handle_fs_open(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_READ => {
+            frame.rax = handle_fs_read(index, frame.rdi, frame.rsi, frame.rdx) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_CLOSE => {
+            frame.rax = handle_fs_close(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
         _ => {
             serial_write(b"NORTHSTAR_SYSCALL_REJECTED unsupported_number\r\n");
             frame.rax = ABI_UNSUPPORTED as u64;
@@ -2889,6 +3296,10 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         return frame as *mut TrapFrame;
     }
+    #[cfg(northstar_fat16_user_abi_test)]
+    let fs_fault_cleanup_count = clear_runtime_file_descriptors(&mut runtime, b"fault");
+    #[cfg(all(northstar_fat16_boot, not(northstar_fat16_user_abi_test)))]
+    let _ = clear_runtime_file_descriptors(&mut runtime, b"fault");
     runtime.fault_record = Some(UserFaultRecord {
         vector: frame.vector,
         error_code: frame.error_code,
@@ -2899,6 +3310,16 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
             .cast::<RuntimeTask>()
             .add(index)
             .write(runtime);
+    }
+    #[cfg(northstar_fat16_user_abi_test)]
+    if task_id == 2 {
+        let runtime_after_fault = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+        if fs_fault_cleanup_count != MAX_OPEN_FILES || runtime_after_fault.file_table.count() != 0 {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL fs_fault_cleanup_state\r\n");
+            exit_qemu(0x11);
+        }
+        unsafe { addr_of_mut!(OBSERVED_FS_FAULT_CLEANUP).write(true) };
+        serial_write(b"NORTHSTAR_FS_FAULT_CLEANUP_OK task=2 descriptors=4 remaining=0\r\n");
     }
     #[cfg(northstar_user_fault_test)]
     unsafe {
@@ -3251,10 +3672,20 @@ extern "C" fn kernel_schedule_finished() -> ! {
     };
     #[cfg(not(northstar_brk_test))]
     let brk_heap_valid = true;
+    #[cfg(northstar_fat16_user_abi_test)]
+    let fs_abi_valid = unsafe {
+        addr_of!(OBSERVED_FS_USER_READ).read()
+            && addr_of!(OBSERVED_FS_DESCRIPTOR_ISOLATION).read()
+            && addr_of!(OBSERVED_FS_EXIT_CLEANUP).read()
+            && addr_of!(OBSERVED_FS_FAULT_CLEANUP).read()
+    };
+    #[cfg(not(northstar_fat16_user_abi_test))]
+    let fs_abi_valid = true;
     let all_observed = task_a.is_some_and(|task| task.state == TaskState::Faulted)
         && task_b.is_some_and(|task| task.state == TaskState::Exited)
         && demand_pages_valid
         && brk_heap_valid
+        && fs_abi_valid
         && denied
         && faulted
         && exited
@@ -3283,6 +3714,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
         serial_write(b"NORTHSTAR_DEMAND_ZERO_PAGING_OK heap_pages=16 tasks=2,4 per_cr3=1 zeros=1 writable=1 child_reap=zeroed\r\n");
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
+        #[cfg(northstar_fat16_user_abi_test)]
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_close per_task_fds=4 max_read=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");

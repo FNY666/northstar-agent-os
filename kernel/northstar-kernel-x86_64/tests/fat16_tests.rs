@@ -99,11 +99,7 @@ impl SectorDevice for MemoryDisk {
         self.count
     }
 
-    fn read_sector(
-        &mut self,
-        lba: u32,
-        sector: &mut [u8; SECTOR_SIZE],
-    ) -> Result<(), Self::Error> {
+    fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
         self.requests.push(lba);
         if lba >= self.count {
             return Err(DeviceError::OutOfRange);
@@ -134,7 +130,9 @@ fn reads_a_root_8_3_file_across_clusters_and_preserves_exact_bytes() {
     let volume = mounted(&mut disk);
     disk.clear_requests();
     let mut output = [0xa5; 700];
-    let length = volume.read_file(&mut disk, "init.elf", &mut output).unwrap();
+    let length = volume
+        .read_file(&mut disk, "init.elf", &mut output)
+        .unwrap();
 
     assert_eq!(length, 600);
     for index in 0..length {
@@ -149,19 +147,73 @@ fn reads_a_root_8_3_file_across_clusters_and_preserves_exact_bytes() {
 }
 
 #[test]
+fn opens_a_file_and_reads_bounded_ranges_across_sector_and_cluster_boundaries() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let file = volume.open_file(&mut disk, "init.elf").unwrap();
+    assert_eq!(file.len(), 600);
+
+    let mut output = [0xa5; 530];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 250, &mut output),
+        Ok(350)
+    );
+    for (index, byte) in output[..350].iter().enumerate() {
+        assert_eq!(*byte, (index + 250).wrapping_mul(17) as u8);
+    }
+    assert!(output[350..].iter().all(|byte| *byte == 0xa5));
+
+    let mut eof = [0xa5; 4];
+    assert_eq!(volume.read_file_at(&mut disk, file, 600, &mut eof), Ok(0));
+    assert_eq!(volume.read_file_at(&mut disk, file, 700, &mut eof), Ok(0));
+    assert_eq!(eof, [0xa5; 4]);
+}
+
+#[test]
+fn open_validates_the_complete_chain_and_empty_files_read_as_eof() {
+    let mut disk = MemoryDisk::new();
+    disk.set_fat_entry(2, 0);
+    let volume = mounted(&mut disk);
+    assert_eq!(
+        volume.open_file(&mut disk, "INIT.ELF"),
+        Err(Error::FreeCluster)
+    );
+
+    let mut disk = MemoryDisk::new();
+    disk.set_root_entry(b"EMPTY   TXT", 0x20, 0, 0);
+    let volume = mounted(&mut disk);
+    let file = volume.open_file(&mut disk, "EMPTY.TXT").unwrap();
+    assert!(file.is_empty());
+    let mut output = [0xa5; 1];
+    assert_eq!(volume.read_file_at(&mut disk, file, 0, &mut output), Ok(0));
+    assert_eq!(output, [0xa5]);
+}
+
+#[test]
 fn rejects_invalid_paths_before_scanning_the_root_directory() {
     let mut disk = MemoryDisk::new();
     let volume = mounted(&mut disk);
     disk.clear_requests();
     let mut output = [0u8; 700];
-    for path in ["../INIT.ELF", "INIT/ELF", "", ".ELF", "TOOLONGNAME.ELF", "INIT.", "A.B.C"] {
+    for path in [
+        "../INIT.ELF",
+        "INIT/ELF",
+        "",
+        ".ELF",
+        "TOOLONGNAME.ELF",
+        "INIT.",
+        "A.B.C",
+    ] {
         assert_eq!(
             volume.read_file(&mut disk, path, &mut output),
             Err(Error::InvalidPath),
             "path={path}"
         );
     }
-    assert!(disk.requests.is_empty(), "bad paths must cause no disk reads");
+    assert!(
+        disk.requests.is_empty(),
+        "bad paths must cause no disk reads"
+    );
 }
 
 #[test]
@@ -191,7 +243,10 @@ fn rejects_invalid_cluster_geometry_and_fat12_cluster_counts() {
 fn rejects_partitioned_sector_offset_ambiguous_and_out_of_range_volumes() {
     let mut disk = MemoryDisk::new();
     put_u32(disk.boot_mut(), 28, 1);
-    assert_eq!(Volume::mount(&mut disk), Err(Error::UnsupportedPartitionedVolume));
+    assert_eq!(
+        Volume::mount(&mut disk),
+        Err(Error::UnsupportedPartitionedVolume)
+    );
 
     let mut disk = MemoryDisk::new();
     put_u32(disk.boot_mut(), 32, 5_000);
@@ -369,7 +424,10 @@ fn reads_a_file_at_the_last_sector_of_the_declared_volume() {
     disk.clear_requests();
 
     let mut output = [0; SECTOR_SIZE];
-    assert_eq!(volume.read_file(&mut disk, "INIT.ELF", &mut output), Ok(SECTOR_SIZE));
+    assert_eq!(
+        volume.read_file(&mut disk, "INIT.ELF", &mut output),
+        Ok(SECTOR_SIZE)
+    );
     assert_eq!(output, [0x5a; SECTOR_SIZE]);
     assert!(disk.requests.contains(&last_sector));
     assert!(disk.requests.iter().all(|lba| *lba < disk.count));
