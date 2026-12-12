@@ -2250,6 +2250,37 @@ tests/test_r8_commit_attribution.py::CommitSubjectRuleTests::test_every_slice_ow
 tests/test_r8_tests_ran_ownership.py::FilterSemanticsTests::test_the_manifest_named_test_file_is_not_the_only_thing_kept
 ```
 
+**And the paired base run explains the audit report's three different
+numbers, all at once.**  The audit report's own table (`:1440`) states
+the base as **14 failures + 12 errors = 26 items**, its prose at `:1448`
+says "the base's 27-name list", and its new paragraph at `:1449` says
+"24 fixed and 3 shared".  Those are not three mistakes; they are three
+different *measurements* of the same commit:
+
+| the base, measured | items | failures | errors | when |
+|---|---|---|---|---|
+| by `unittest discover` | 26 | 14 | 12 | 02:38 — the report's table |
+| by `pytest` | 27 | 27 | 0 | 15:48 — the report's "27-name list" |
+| by `unittest discover`, `regex` installed | **23** | 13 | 10 | tonight, paired with the tip |
+| by `pytest`, `regex` installed | **24** | 24 | 0 | tonight, paired with the tip |
+
+The difference between the first and the last two rows is **exactly the
+three `regex`-guarded names**:
+
+```
+in the 02:38 base list but not in tonight's paired base list:
+  test_draft_2020_local_refs_and_regex_are_supported
+  test_pattern_properties_validate_matched_keys
+  test_regex_timeout_cannot_be_treated_as_a_failed_one_of_branch
+in tonight's paired base list but not in the 02:38 base list:
+  (none)
+```
+
+So the report's "26 items" and "27 names" are the **same** base, run
+under two runners on a host without `regex`; and tonight's "23" and
+"24" are the same base again, with `regex` present.  **A base measured
+on a host missing the project's own dependency is not a baseline.**
+
 **So the corrected figure is: 21 base failures fixed, 0 new, 3 shared**
 (pytest) and **20 fixed, 0 new, 3 shared** (discover).  Not the 24 the
 headline claimed — and the reason is exactly the confound: the base's
