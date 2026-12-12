@@ -1881,6 +1881,17 @@ pass at the same commit when run by name.  **A suite's failure count is
 a property of the tree AND the host it ran on**, which is why every
 comparison in this report is a *paired* one.
 
+**The brief's three named suites, and where they actually live.**
+The brief asks for "provider, CLI, app-server" suites.  Two of those
+names map onto real suites in this repo; the third does not, and
+saying so is more useful than quietly substituting something else:
+
+| brief's name | in this repo | result at the final tip |
+|---|---|---|
+| provider | `tests/test_providers.py` (36), `test_provider_openai_compat.py` (37), `test_provider_retry.py` (74), `test_oauth2_provider.py` (49), `test_oidc_provider.py` (44), `test_saml_provider.py` (22), `test_terraform_provider.py` (28) | **290 passed, 47 subtests, 0 failed** |
+| CLI | `tests/test_cli.py` (110), `test_code_cli.py` (10), `test_cli_mcp_workspace_root.py` (1) | **121 passed, 5 subtests, 0 failed** |
+| app-server | **does not exist** — `app-server` is a *Codex* surface this repo explicitly does not implement; `docs/dx-benchmark-2026.zh-CN.md:390` records it as a deliberate gap ("差 exec/app-server 长连接协议"), and a repo-wide search finds the term only in that document and in a scratch copy of it | the closest surfaces — `test_sdk.py` (19), `test_api_client_gen.py` (20), `test_sdk_generation.py` (15), `test_http_client.py` (35), `test_mcp_client.py` (93), `test_sidecar_client.py` (42), `test_egress_client.py` (13), `test_integration_sidecar.py` (18) | **255 passed, 58 subtests, 0 failed** |
+
 **The two runners see the same tree and disagree on the count, and the
 disagreement is informative.**  `pytest` at the final tip: **31,654
 passed, 3 failed**.  `unittest discover` at the same tip: **21,546
