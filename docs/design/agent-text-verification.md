@@ -2560,6 +2560,43 @@ Window 1 has already applied twice (`repository_total_drift`,
 not to this window's.  Editing the prose without adding the guard
 would fix today's number and leave the rot in place.
 
+### 14.7.2 The ablation README's claims, re-derived from the artefacts
+
+`research/agent-text-ablation-2026-12/README.md` is the other file
+that names numbers, and the brief's §5 asks for drift in *any* such
+file.  Every claim in it that can be checked was re-derived from the
+run artefacts rather than read off the prose:
+
+| the README says | the artefact says | verdict |
+|---|---|---|
+| "`textsets/` is byte-identical to commit `cfd554fb`" | all **4** files match `cfd554fb` at the same relative path, by blob hash | **holds** |
+| "four of the eighteen runs opened a skill" | **4** of 18 records have a `skills/` entry in `opened_files` | **holds** |
+| "every one of them on the security task (`py-sec-001-archive-path`)" | all 4 are `task_id == py-sec-001-archive-path` | **holds** |
+| "`security-audit` three times, `northstar-batch` three times, `northstar-verify` never" | `security-audit` 3, `northstar-batch` 3, `northstar-verify` 0 | **holds** |
+| "`B-domain` reached for `northstar-batch` in all three replicates of the security task" | B-domain r1/r2/r3 all open `northstar-batch` | **holds** |
+| "all eighteen runs still score 100.0" | 18 records, every `score` = 100.0, every `error` = `''` | **holds** |
+| "a rescore from the saved patches changes **0 of 18**" | every `public_passed`/`public_total` = 1/1, every `hidden_passed` = true | **holds** |
+| the pruning rule is `median(large) - median(small) >= 2 points`, 3 replicates | `pruning_rule`, `pruning_margin` = 2, `replicates` = 3 — all three verdicts have `margin` 0.0 and `keep_larger` false | **holds** |
+| the scorecard "reports an unreachable file separately from a file the model declined to read" | `unreachable` = `[]`, `never_opened` = `[northstar-verify, CLAUDE.md]` | **holds** |
+
+The `textsets` claim was checked as a **blob-hash match at the same
+relative path**, not as a file-count match:
+
+```
+textsets/CLAUDE.md                              -> CLAUDE.md                            (232d54b4)
+textsets/.claude/skills/northstar-batch/SKILL.md -> .claude/skills/northstar-batch/SKILL.md (e4d2d767)
+textsets/.claude/skills/northstar-verify/SKILL.md -> .claude/skills/northstar-verify/SKILL.md (5c825dc1)
+textsets/skills/security-audit/SKILL.md        -> skills/security-audit/SKILL.md        (869cce08)
+```
+
+And `cfd554fb` is **an ancestor of HEAD and carried by the delivered
+bundle** — the check §14.1 exists for, and the reason the README names
+that commit rather than `80d8eef6`.
+
+**No drift found in this file.**  That is a result, not an absence of
+one: the README's numbers are all derived from artefacts that are in
+the tree, so they can be re-derived, and this pass re-derived them.
+
 ### 14.8 Drift in THIS report, corrected here
 
 This report's own header table (§1) still carries the numbers of its
