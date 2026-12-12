@@ -48,6 +48,7 @@ from tools.sandbox import (
     LANDLOCK_MODES,
     default_profile,
     landlock_loader_argv,
+    landlock_report as parse_landlock_report,
     landlock_supported,
 )
 from tools.seccomp import SECCOMP_MODES, SeccompError, build_default_filter, prctl_loader_argv
@@ -159,6 +160,13 @@ class SandboxResult:
     #: Linux only): whitelist, before/after capability sets, per-operation
     #: results. ``None`` when the launcher did not run.
     capdrop: dict[str, Any] | None = None
+    #: Outcome of the Landlock layer (process backend, Linux only): whether
+    #: the filesystem boundary was actually ESTABLISHED, and the step that
+    #: failed if it was not. ``None`` when the Landlock loader did not run
+    #: (the layer was off, or the backend is not the process backend).
+    #: A caller that needs a boundary reads ``landlock["established"]`` --
+    #: it must not infer the boundary from the absence of a warning.
+    landlock: dict[str, Any] | None = None
     aggregate_setup_failed: bool = False
     aggregate_cleanup_failed: bool = False
 
@@ -184,6 +192,7 @@ class SandboxResult:
             "truncated": self.truncated,
             "detail": self.detail,
             "capdrop": self.capdrop,
+            "landlock": self.landlock,
             "aggregate_cleanup_failed": self.aggregate_cleanup_failed,
             "aggregate_setup_failed": self.aggregate_setup_failed,
         }
@@ -1203,12 +1212,23 @@ def run_sandboxed(
             detail += "; capdrop launcher active (capset zeroing, fail-closed)"
         else:
             detail += "; capdrop not applied (non-Linux: no capset/prctl)"
+    landlock_report: dict[str, Any] | None = None
+    landlock_pipe_r: int | None = None
+    landlock_pipe_w: int | None = None
     if landlock_mode != "off" and sys.platform.startswith("linux") and landlock_supported():
         # The Landlock allowlist rides in on an outer python wrapper (see
         # tools/sandbox.py): path layer outside, syscall layer inside.
         spec = default_profile(str(workspace))
         spec["mode"] = landlock_mode
-        exec_argv = landlock_loader_argv(exec_argv, spec, python=python)
+        # The loader reports its outcome through this pipe, so the caller
+        # can tell "the boundary was established" from "the boundary could
+        # not be established and we ran anyway".  A stderr warning alone
+        # would not be a programmatic answer.
+        landlock_pipe_r, landlock_pipe_w = os.pipe()
+        exec_argv = landlock_loader_argv(
+            exec_argv, spec, python=python, report_fd=landlock_pipe_w
+        )
+        capdrop_pass_fds.append(landlock_pipe_w)
         detail += "; landlock path allowlist active (FS deny-by-default, TCP denied)"
     elif landlock_mode != "off":
         # Graceful degradation, stated out loud: the loader would also warn
@@ -1272,8 +1292,38 @@ def run_sandboxed(
             final_detail = final_detail + "; capdrop report unreadable (child killed before reporting?)"
     else:
         final_detail = result.detail
+    if landlock_pipe_r is not None:
+        # Same discipline as the capdrop report: the loader closes the write
+        # end before exec, the child is reaped, so the read terminates.  A
+        # report that cannot be read is NOT evidence of a restriction --
+        # landlock_report() says so, and the result carries that verdict.
+        assert landlock_pipe_w is not None
+        os.close(landlock_pipe_w)
+        try:
+            with os.fdopen(landlock_pipe_r, "r", encoding="utf-8") as handle:
+                raw_landlock = handle.read(1 << 20)
+        except OSError:
+            raw_landlock = ""
+            landlock_pipe_r = None
+        landlock_report = parse_landlock_report(raw_landlock)
+        if landlock_report.get("established"):
+            final_detail = final_detail + "; landlock established (ABI %s)" % (
+                landlock_report.get("abi", "?"),
+            )
+        else:
+            # The honest line: the boundary was NOT established, and why.
+            final_detail = final_detail + "; landlock NOT established (%s: %s)" % (
+                landlock_report.get("step") or "unknown",
+                landlock_report.get("detail") or "no detail",
+            )
     # The audit trail records what the caller asked for, not the wrapper.
-    return replace(result, argv=request.argv, capdrop=capdrop_report, detail=final_detail)
+    return replace(
+        result,
+        argv=request.argv,
+        capdrop=capdrop_report,
+        landlock=landlock_report,
+        detail=final_detail,
+    )
 
 
 __all__ = [

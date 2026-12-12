@@ -43,6 +43,30 @@ Graceful degradation: when the kernel lacks Landlock, mode ``auto`` emits an
 explicit stderr warning and continues with the seccomp layer alone
 (fail-closed *to* seccomp — never to nothing). Mode ``on`` refuses to run
 without Landlock, mirroring ``seccomp="on"`` semantics.
+
+**The contract, and why a warning is not enough.**  A sandbox is a promise
+about what the child cannot do.  When the loader cannot keep that promise,
+the caller must be able to find out — not infer it from the absence of a
+complaint on a stream it may not be reading.  So:
+
+* mode ``on`` is a HARD requirement.  Every failure point — the ABI probe,
+  ``landlock_create_ruleset``, a rule that cannot be added, a path that
+  cannot be opened, ``PR_SET_NO_NEW_PRIVS``, ``landlock_restrict_self`` —
+  exits 126 with the failing step named on stderr.  The child never runs
+  with less isolation than was demanded.
+* mode ``auto`` is a PROBE, and may degrade.  It still reports: the loader
+  writes one line of JSON to the report fd the spec names
+  (``report_fd``), on every path — established, degraded, or failed — with
+  the failing step named.  A caller reads it with :func:`landlock_report`
+  and learns whether the filesystem boundary was actually established.
+  A degraded outcome is reported, not merely warned about.
+* mode ``off`` applies no Landlock layer at all, and says so.
+
+The rule that makes this checkable: **"restricted" and "unrestricted" must
+be distinguishable by a program, not by a human reading stderr.**  A
+missing report is not evidence of a restriction either, so
+:func:`landlock_report` treats an absent or unreadable report as NOT
+established.
 """
 from __future__ import annotations
 
@@ -394,23 +418,59 @@ def network_deny_profile() -> dict:
 #: Mode ``auto`` writes an explicit WARNING to stderr and execs the inner
 #: argv anyway, so the seccomp layer still applies: graceful degradation
 #: that fails closed *to seccomp*, never to nothing.
+#:
+#: **A stderr warning is not an outcome.**  A caller that asked for a
+#: filesystem boundary must be able to tell, programmatically, whether it
+#: got one.  So the loader writes a JSON report to the report fd the spec
+#: names (``report_fd``), in EVERY mode and on EVERY path — established,
+#: degraded, or failed.  The report names the step that failed, so
+#: "degraded" is not a shrug but a fact with a reason.  See
+#: :func:`landlock_report` for the reader and the contract it enforces.
 _LANDLOCK_LOADER = r"""
 import base64 as _b, ctypes as _c, json as _j, os as _o, struct as _st, sys as _s
 _spec = _j.loads(_b.b64decode(_s.argv[1]).decode())
 _mode = _spec.get("mode", "auto")
 _inner = _s.argv[2:]
+#: The outcome, as data.  The loader never lets a caller infer "restricted"
+#: from the absence of a warning: it reports what it did.
+_rep = {"established": False, "status": "failed", "mode": _mode, "abi": 0, "step": "",
+        "detail": "", "rules_added": 0, "rules_dropped": [], "errors": []}
+def _report():
+    # Write the outcome to the report fd, if the spec names one.
+    _fd = _spec.get("report_fd")
+    if _fd is None:
+        return
+    try:
+        _o.write(_fd, (_j.dumps(_rep) + "\n").encode())
+        _o.close(_fd)
+    except (OSError, ValueError):
+        pass
+def _fail_step(step, detail):
+    # The FIRST failure is the one that matters: it is the step where the
+    # policy stopped being the policy that was asked for.  Later steps are
+    # consequences of it.
+    if not _rep["step"]:
+        _rep["step"] = step
+        _rep["detail"] = detail
+        _rep["status"] = "degraded"
+    _rep["errors"].append(step + ": " + detail)
 def _die(_m):
+    _rep["status"] = "failed"
     _o.write(2, ("northstar: landlock: " + _m + "\n").encode())
+    _report()
     _o._exit(126)
 def _warn(_m):
     _o.write(2, ("northstar: landlock WARNING: " + _m + " (seccomp layer still applies)\n").encode())
 _lib = _c.CDLL("libc.so.6", use_errno=True)
 _abi = _lib.syscall(444, None, 0, 1)
 if _abi <= 0:
+    _fail_step("probe", "kernel does not support Landlock")
     if _mode == "on":
         _die("kernel does not support Landlock")
     _warn("kernel does not support Landlock")
+    _report()
     _o.execvp(_inner[0], _inner)
+_rep["abi"] = int(_abi)
 _FSR = {"EXECUTE":(1,1),"WRITE_FILE":(2,1),"READ_FILE":(4,1),"READ_DIR":(8,1),"REMOVE_DIR":(16,1),"REMOVE_FILE":(32,1),"MAKE_CHAR":(64,1),"MAKE_DIR":(128,1),"MAKE_REG":(256,1),"MAKE_SOCK":(512,1),"MAKE_FIFO":(1024,1),"MAKE_BLOCK":(2048,1),"MAKE_SYM":(4096,1),"REFER":(8192,2),"TRUNCATE":(16384,3),"IOCTL_DEV":(32768,5),"RESOLVE_UNIX":(65536,9)}
 _NETR = {"BIND_TCP":(1,4),"CONNECT_TCP":(2,4),"BIND_UDP":(4,10),"CONNECT_SEND_UDP":(8,10)}
 _SCOPE = {"ABSTRACT_UNIX_SOCKET":(1,6)}
@@ -438,9 +498,11 @@ class _RA(_c.Structure):
 _buf = _c.create_string_buffer(_attr)
 _rs = _lib.syscall(444, _c.cast(_buf, _c.c_void_p), len(_attr), 0)
 if _rs < 0:
+    _fail_step("create_ruleset", "landlock_create_ruleset failed, errno %d" % _c.get_errno())
     if _mode == "on":
         _die("landlock_create_ruleset failed")
     _warn("landlock_create_ruleset failed")
+    _report()
     _o.execvp(_inner[0], _inner)
 class _PB(_c.Structure):
     _fields_ = [("allowed", _c.c_uint64), ("parent_fd", _c.c_int32)]
@@ -452,13 +514,24 @@ def _add_path(_path, _rights):
     try:
         _rule = _PB(_rights, _fd)
         if _lib.syscall(445, _rs, 1, _c.byref(_rule), 0) != 0:
+            # A rule that could not be added is a GRANT that did not happen,
+            # so the path is denied rather than allowed: the deviation
+            # makes the sandbox STRICTER, not weaker.  It is still a
+            # deviation from the policy that was asked for, so it is
+            # reported by name rather than dropped in silence.
+            _fail_step("add_rule", "landlock_add_rule failed for " + _path)
+            _rep["rules_dropped"].append(_path)
             _warn("landlock_add_rule failed for " + _path)
+        else:
+            _rep["rules_added"] += 1
     finally:
         _o.close(_fd)
 for _r in _spec.get("rules", []):
     try:
         _add_path(_r["path"], _mask(_r["rights"], _FSR))
     except (OSError, KeyError) as _e:
+        _fail_step("add_rule", "skipping rule for %s: %s" % (_r.get("path"), _e))
+        _rep["rules_dropped"].append(_r.get("path"))
         _warn("skipping rule for %s: %s" % (_r.get("path"), _e))
 if _abi >= 4 and _spec.get("network"):
     class _NP(_c.Structure):
@@ -466,22 +539,55 @@ if _abi >= 4 and _spec.get("network"):
     for _p in _spec.get("tcp_ports", []):
         for _rn in ("BIND_TCP", "CONNECT_TCP"):
             _rule = _NP(_mask((_rn,), _NETR), _p)
-            _lib.syscall(445, _rs, 2, _c.byref(_rule), 0)
+            if _lib.syscall(445, _rs, 2, _c.byref(_rule), 0) != 0:
+                # A network rule that could not be added is a port that was
+                # NOT allowed -- the strict direction again, like a dropped
+                # path rule.  It is still a deviation from the policy that
+                # was written down, so it is reported by name.
+                _fail_step("add_rule", "landlock_add_rule failed for TCP port %d" % _p)
+                _rep["rules_dropped"].append("tcp:%d" % _p)
+                _warn("landlock_add_rule failed for TCP port %d" % _p)
+if _mode == "on" and _rep["rules_dropped"]:
+    # The policy that was asked for could not be applied in full.  The
+    # deviation is in the STRICT direction (a grant that did not happen
+    # means the path is denied), so running is safe -- but the caller asked
+    # for a specific policy, and a policy that is not the one they asked
+    # for is a policy they did not review.  Mode "on" means exactly: run
+    # what I asked for, or not at all.  The check sits AFTER every rule
+    # has been attempted, so a dropped TCP rule counts too.
+    _die("landlock rules could not be added in full: " + ", ".join(str(p) for p in _rep["rules_dropped"]))
 if _lib.prctl(38, 1, 0, 0, 0) != 0:
     _lib.close(_rs)
+    _fail_step("no_new_privs", "PR_SET_NO_NEW_PRIVS failed, errno %d" % _c.get_errno())
     if _mode == "on":
         _die("PR_SET_NO_NEW_PRIVS failed")
     _warn("PR_SET_NO_NEW_PRIVS failed")
+    _report()
     _o.execvp(_inner[0], _inner)
 _flags = 1 if _abi >= 8 else 0
 if _lib.syscall(446, _rs, _flags) != 0:
     _e = _c.get_errno()
     _lib.close(_rs)
+    _fail_step("restrict_self", "landlock_restrict_self failed, errno %d" % _e)
     if _mode == "on":
         _die("landlock_restrict_self failed, errno %d" % _e)
     _warn("landlock_restrict_self failed, errno %d" % _e)
+    _report()
     _o.execvp(_inner[0], _inner)
 _lib.close(_rs)
+# The ruleset is installed and the process is restricted.  Say so, as data.
+# A rule that was dropped is a deviation from the policy, but in the STRICT
+# direction (a grant that did not happen means the path is denied), so the
+# boundary IS established -- just not exactly the one that was written
+# down.  The report says both: ``status`` is the verdict, ``step`` is the
+# first thing that went wrong (or "established" if nothing did).
+_rep["established"] = True
+if not _rep["step"]:
+    _rep["status"] = "established"
+    _rep["step"] = "established"
+elif _rep["status"] != "failed":
+    _rep["status"] = "established_with_deviation"
+_report()
 _o.execvp(_inner[0], _inner)
 """.strip()
 
@@ -491,6 +597,7 @@ def landlock_loader_argv(
     spec: Mapping[str, object],
     *,
     python: str = "python3",
+    report_fd: int | None = None,
 ) -> list[str]:
     """Wrap ``inner_argv`` so the Landlock allowlist is installed before exec.
 
@@ -499,11 +606,62 @@ def landlock_loader_argv(
     (seccomp denylist) inside the path layer (Landlock allowlist). A Landlock
     failure exits 126 in mode ``on``; in mode ``auto`` it warns and execs the
     inner argv so seccomp still applies.
+
+    ``report_fd`` names a file descriptor the loader writes its outcome to as
+    one line of JSON, in every mode and on every path -- established,
+    degraded, or failed.  The report is what lets a caller tell "restricted"
+    from "unrestricted" programmatically; a stderr warning does not.  The
+    descriptor is closed by the loader, and the caller reads it after the
+    child is reaped (the same pattern ``tools/capdrop.py`` uses).
     """
     if not inner_argv:
         raise LandlockError("inner_argv must not be empty")
-    encoded = base64.b64encode(json.dumps(spec, sort_keys=True).encode("utf-8")).decode("ascii")
+    payload = dict(spec)
+    if report_fd is not None:
+        payload["report_fd"] = int(report_fd)
+    encoded = base64.b64encode(json.dumps(payload, sort_keys=True).encode("utf-8")).decode("ascii")
     return [python, "-c", _LANDLOCK_LOADER, encoded, *inner_argv]
+
+
+def landlock_report(raw: str) -> dict:
+    """Parse the loader's JSON outcome line.
+
+    A line that does not parse is not a pass: it means the loader never
+    reported, so the outcome is UNKNOWN, not "restricted".  The returned
+    dictionary always has ``established``, and ``established`` is True only
+    when the loader said the ruleset was installed and the process was
+    restricted.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return {
+            "established": False,
+            "step": "no_report",
+            "detail": "the loader wrote no outcome report",
+            "errors": ["no_report"],
+        }
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return {
+            "established": False,
+            "step": "unreadable_report",
+            "detail": "the loader's outcome report is not JSON",
+            "errors": ["unreadable_report"],
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "established": False,
+            "step": "unreadable_report",
+            "detail": "the loader's outcome report is not an object",
+            "errors": ["unreadable_report"],
+        }
+    parsed.setdefault("established", False)
+    parsed.setdefault("step", "")
+    parsed.setdefault("detail", "")
+    parsed.setdefault("errors", [])
+    parsed.setdefault("rules_dropped", [])
+    return parsed
 
 
 __all__ = [
@@ -513,6 +671,7 @@ __all__ = [
     "default_profile",
     "landlock_abi_version",
     "landlock_loader_argv",
+    "landlock_report",
     "landlock_supported",
     "network_deny_profile",
     "probe_landlock",

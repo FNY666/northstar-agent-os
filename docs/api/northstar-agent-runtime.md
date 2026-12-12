@@ -82133,9 +82133,13 @@ The standard tool-effect profile: system read paths + writable workspace.
 
 Network and cross-domain Unix-socket denial without FS confinement.
 
-#### `landlock_loader_argv(inner_argv: Sequence[str], spec: Mapping[str, object], *, python: str='python3')`
+#### `landlock_loader_argv(inner_argv: Sequence[str], spec: Mapping[str, object], *, python: str='python3', report_fd: int | None=None)`
 
 Wrap ``inner_argv`` so the Landlock allowlist is installed before exec.
+
+#### `landlock_report(raw: str)`
+
+Parse the loader's JSON outcome line.
 
 ### `tools.seccomp`
 

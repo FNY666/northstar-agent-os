@@ -1415,7 +1415,7 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 | Suite | Result |
 |---|---|
 | `tests/` (repository documentation, 508 tests) | **508 pass, 0 fail** |
-| `components/northstar-agent-runtime` | 21546 tests, **3 failures, 0 errors** — 23 fewer than the base commit's 14+12, and **no new failures** |
+| `components/northstar-agent-runtime` | 21574 tests, **3 failures, 0 errors** — 23 fewer than the base commit's 14+12, and **no new failures** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
 | `tests/agent_text_measurements.py` | OK |
@@ -1651,7 +1651,7 @@ source and requires the report to name the same one.  The harness is
 read, not trusted: a check that hard-coded the expected path would be
 checking its own constant.
 
-The COMPONENT suite's 21546 is deliberately **not** recomputed this
+The COMPONENT suite's 21574 is deliberately **not** recomputed this
 way.  What `unittest discover` runs is what the loader *resolves*, and
 resolution depends on imported base classes and on what imports
 succeed — so it is a measurement, not a property of the tree, and a
