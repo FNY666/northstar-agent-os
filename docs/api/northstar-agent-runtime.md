@@ -53686,6 +53686,10 @@ Long-horizon loop harness: Manager rebuilds, Executor does one bounded step, Aud
 
 Fail-closed: a malformed or misused long-horizon input raises.
 
+#### `split_command(command: str)`
+
+Split a declared command into the argv it will be executed as.
+
 #### `verified_head_hash(progress: Sequence['VerifiedProgress'])`
 
 The chain head of the verified progress: a hash over the verified rows.
