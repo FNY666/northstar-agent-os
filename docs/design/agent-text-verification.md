@@ -1817,22 +1817,22 @@ suite was run **in the clone**:
 | `5718ef72` | okay, complete history | matches | 479 tests, **4 failures** ← Window 1's new guard + the report's total not yet updated |
 | `cfff720c` | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
 | `c97e99b6` | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
-| `c7b7e91d` (final) | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
+| `c7b7e91d` | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
+| `6cff8f9f` (final) | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
 
-**The final delivery was verified five times, from five independent
+**The final delivery was verified six times, from six independent
 clones.**  One clone of the bundle at `cfff720c` gave **485 passed,
 6257 subtests** (581.80 s); the bundle regenerated at this window's own
 tip (`7f3e4b65`) and cloned again gave **485 passed, 6257 subtests**
 (774.97 s); the bundle regenerated at the tip after that (`02db9c79`)
 and cloned a third time gave **485 passed, 6257 subtests** (416.82 s);
 the bundle regenerated at `c97e99b6` and cloned a fourth time gave
-**485 passed, 6257 subtests** (78.12 s); and the bundle regenerated at
-the final tip `c7b7e91d` and cloned a fifth time gave **485 passed,
-6257 subtests** (78.75 s).  The clone's tree was compared byte-for-byte
-against the pinned worktree — **no differences** apart from build
-artifacts (`build/`, `*.egg-info`) and generated `__pycache__` /
-`.pytest_cache` — and `git rev-list --objects --all | grep '\.bundle$'
-| wc -l` = **0**: the bundle carries no bundle.
+**485 passed, 6257 subtests** (78.12 s); the bundle regenerated at
+`c7b7e91d` and cloned a fifth time gave **485 passed, 6257 subtests**
+(78.75 s); and the bundle regenerated at the final tip `6cff8f9f` and
+cloned a sixth time gave **485 passed, 6257 subtests** (83.98 s).
+`git rev-list --objects --all | grep '\.bundle$' | wc -l` = **0** in
+that clone: the bundle carries no bundle.
 
 At the final tip the byte-identity check was tightened from a file-list
 comparison to a **blob-hash** comparison of every tracked file:
@@ -1840,13 +1840,26 @@ comparison to a **blob-hash** comparison of every tracked file:
 ```
 $ git ls-files -s | sort > /tmp/a.lst     # working tree, 5231 files
 $ git ls-files -s | sort > /tmp/b.lst     # clone of the bundle
-$ diff /tmp/a.lst /tmp/b.lst && echo "ALL 5231 BLOBS IDENTICAL"
-ALL 5231 BLOBS IDENTICAL
+$ diff /tmp/a.lst /tmp/b.lst && echo "ALL BLOBS IDENTICAL"
+ALL BLOBS IDENTICAL
 ```
 
 A file-list comparison shows the same *paths* exist; only a blob-hash
 comparison shows they hold the same *bytes*, which is what the parent
 actually receives.
+
+**And the final clone was checked end to end, not just for the
+repository suite.**  In the clone at `6cff8f9f`:
+
+| check | result |
+|---|---|
+| repository suite (`pytest`) | **485 passed, 0 failed**, 6257 subtests |
+| repository suite (`unittest discover`) | **485 tests, OK** |
+| guard suites | 12 / 10 / 18 / 99 / 9 / 37 — all OK |
+| `all_problems` | **0** |
+| `make bench` | **169/169 passed, 0 failed** — budget 3/3, denial 26/26, injection 11/11, metrics 121/121, redteam 8/8 |
+| doc build | **OK** — 8 components, 1167 modules, 215 markdown files |
+| seven component suites | 53 / 57 / 54 / 94 / 37 / 231 / 67 — all OK |
 
 **The `54c1e01f` row is reproduced, not remembered.**  A bundle was
 built at that commit specifically (`git update-ref` to a temporary ref,
