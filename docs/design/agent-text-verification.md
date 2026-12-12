@@ -1868,12 +1868,13 @@ clone: **460 tests, 8 failures**, of which seven are the pruning
 checks failing for the one root cause and one is the pre-existing
 `test_code_task_pack` failure.
 
-### 14.4 Suite state at the final pinned HEAD `cfff720c`
+### 14.4 Suite state at the final pinned HEAD `cfff720c`, and at this window's tip `74e4ed29`
 
-Every row below was measured **this turn**, in a detached worktree at
-`cfff720c` or in a clone of the delivery bundle at `cfff720c` or at
-this window's own final tip `c7b7e91d` — not carried over from an
-earlier pass.
+`cfff720c` is the tip Window 1's code reached; `74e4ed29` is this
+window's final tip, and the two differ only in this report.  Every row
+below was measured **this turn**, in a detached worktree at `cfff720c`
+or in a clone of the delivery bundle at `cfff720c` or at this window's
+own tip — not carried over from an earlier pass.
 
 | Suite | Result |
 |---|---|
