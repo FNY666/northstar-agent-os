@@ -2736,11 +2736,11 @@ duplicate guard's coverage control now asserts instead of erroring
 (`tests/test_duplicate_definitions.py:251-258`).
 
 **What is genuinely still pending verification:** any slice Window 1
-lands *after* `cfff720c`.  Window 1's last commit on this branch is
-`f0e4c69b` (19:15), and it is measured here — §14.5.2 and §14.5.3
-settle its claims.  The branch tip when this window's runs finished was
-`c7b7e91d`; anything newer is outside the pin this report measures and
-gets its own follow-up.
+lands *after* `f0e4c69b`, which is Window 1's last commit on this
+branch.  It is measured here — §14.5.2 and §14.5.3 settle its claims.
+The branch tip when this window's runs finished was `ef41e21b`;
+anything newer is outside the pin this report measures and gets its own
+follow-up.
 
 **And the note this window owes the brief.**  The round-2 brief said
 Window 1 was implementing §13.10 items 4 and 5 and "has NOT landed any
@@ -2752,3 +2752,9 @@ window has measured and reported (§14.5.2, §14.5.3) but, being
 Window 1's file, has not edited: the report's headline says "24 fixed"
 where the paired measurement says **21**, and it carries three
 different numbers for that one comparison (`:1438`, `:1446`, `:1466`).
+
+**This window's own commits**, all on `batch-173-moltbook-absorb`:
+`c97e99b6`, `c7b7e91d`, `12f712e7`, `d3c725e2`, `2329fa39`,
+`89089698`, `a80dd8e8`, `6cff8f9f`, `fe203e7a`, `ef41e21b`.  They are
+**all in the delivered bundle**, and the bundle's clone was verified
+green at the final one.
