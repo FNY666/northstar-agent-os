@@ -187,11 +187,34 @@ class ExecutorBoundTests(_WorkspaceCase):
         )
         outcome = executor.run_step(
             state=state,
-            plan=lambda _state: ["exit 3"],
+            # A declared command is an argv line, so a shell builtin is
+            # reached only by naming the shell: "sh -c 'exit 3'" is the
+            # argv ("sh", "-c", "exit 3").
+            plan=lambda _state: ["sh -c 'exit 3'"],
             step_id="s0",
         )
         self.assertEqual(outcome.kind, lh.STEP_FAILED)
         self.assertIn("exited 3", outcome.reason)
+
+    def test_a_command_that_names_no_program_is_a_failed_step_not_a_crash(self) -> None:
+        """A program that is not there is a failed step, not an exception.
+
+        Under a shell, a missing program was exit 127 -- a *failure*.  The
+        argv form raises ``FileNotFoundError`` instead, and a step that
+        raises out of the executor would take the loop down with it.
+        """
+        executor = ExecutorBackend(workspace=self.workspace)
+        state = ManagerBackend().rebuild(
+            objective="do it", verified_progress=(), failures=(), round_index=0
+        )
+        outcome = executor.run_step(
+            state=state,
+            plan=lambda _state: ["no-such-program-anywhere"],
+            step_id="s0",
+        )
+        self.assertEqual(outcome.kind, lh.STEP_FAILED)
+        self.assertIn("could not be run", outcome.reason)
+        self.assertTrue(outcome.evidence)
 
 
 class AuditorIndependenceTests(_WorkspaceCase):
@@ -416,7 +439,7 @@ class RoleIsolationTests(_WorkspaceCase):
         auditor = AuditorBackend(workspace=self.workspace)
         self.assertNotEqual(
             AuditCheck(check_id="a", description="d", command="grep -q MARKER marker.txt").command,
-            "printf 'MARKER\\n' > marker.txt",
+            "sh -c 'printf MARKER > marker.txt'",
         )
         loop = LongHorizonLoop(
             objective="ship it",
@@ -424,7 +447,10 @@ class RoleIsolationTests(_WorkspaceCase):
             executor=executor,
             auditor=auditor,
             plan=lambda state: StepPlan(
-                commands=["printf 'MARKER\\n' > marker.txt"],
+                # A redirection is shell syntax, so the command that uses
+                # one names the shell explicitly: the argv is
+                # ("sh", "-c", "printf MARKER > marker.txt").
+                commands=["sh -c 'printf MARKER > marker.txt'"],
                 artifacts=("marker.txt",),
             ),
             checks=(
@@ -453,14 +479,17 @@ class TwoRoundRealPathTests(_WorkspaceCase):
     def _plan(self, state: RoundState) -> StepPlan:
         # The plan reacts to the rebuilt state: if the last round was
         # rejected, fix the artifact; otherwise write it broken.
+        #
+        # The redirection is shell syntax, so the command names the shell
+        # explicitly: the argv is ("sh", "-c", "printf fixed > artifact.txt").
         if state.failures:
             return StepPlan(
-                commands=["printf 'fixed\\n' > artifact.txt"],
+                commands=["sh -c 'printf fixed > artifact.txt'"],
                 artifacts=("artifact.txt",),
                 summary="I fixed it, it definitely works now",
             )
         return StepPlan(
-            commands=["printf 'broken\\n' > artifact.txt"],
+            commands=["sh -c 'printf broken > artifact.txt'"],
             artifacts=("artifact.txt",),
             summary="I wrote the artifact, it definitely works",
         )

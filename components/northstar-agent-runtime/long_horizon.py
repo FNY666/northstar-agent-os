@@ -56,9 +56,26 @@ Honest scope
   the executor's claims) -- not in failure domain.  A same-host operator can
   still edit the artifacts after the fact; the checkpoint chain records what
   was verified, not that the world stayed that way.
-* The default Executor backend runs shell commands in a workspace.  It is a
+* The default Executor backend runs **commands** in a workspace.  It is a
   bounded step runner, not an agent: the *decision* of what to run comes from
   a host-supplied planner callback.
+
+Command contract
+----------------
+A declared command -- ``StepPlan.commands`` and ``AuditCheck.command`` -- is
+an **argv line, not a shell script**.  It is split with ``shlex.split`` in
+POSIX mode and executed **without a shell** (see :func:`split_command`).
+
+The consequence is that a shell's *syntax* is not available to a declared
+command: ``;``, ``&&``, ``|``, ``$(...)``, backticks and redirections are
+literal argument text, not operators.  ``true; touch /tmp/pwned`` is the
+argv ``("true;", "touch", "/tmp/pwned")`` and creates nothing.
+
+A caller that really wants a shell asks for one explicitly, by naming it:
+``sh -c "<script>"`` is the argv ``("sh", "-c", "<script>")``.  The injection
+surface is then the caller's, and it is visible at the call site rather than
+implied by the shape of a string.
+
 * Checkpoints written here carry only auditor-verified progress.  They are a
   separate store from the session transcript checkpoints in ``checkpoints.py``;
   the reuse is deliberate and narrow: ``checkpoints.digest_transcript``
@@ -70,7 +87,7 @@ House style: frozen dataclasses, stdlib-only, no wall-clock inside the
 runtime path (caller-supplied round indices), fail-closed, version/schema
 pins.
 
-Version pin: ``long-horizon.v1``
+Version pin: ``long-horizon.v2``
 Schema pin: ``northstar.long-horizon.v1``
 """
 
@@ -79,13 +96,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 #: Module version pin.
-LONG_HORIZON_VERSION = "long-horizon.v1"
+#:
+#: ``v2`` is the revision that removed the shell: a declared command is now
+#: an argv line executed without a shell (``v1`` executed it through
+#: ``/bin/sh -c``).  The *shape* of every record this module writes is
+#: unchanged -- the schema pin below did not move -- but the meaning of a
+#: declared command did, and that is what a version pin is for.
+LONG_HORIZON_VERSION = "long-horizon.v2"
 
 #: Schema pin carried by every structured record this module writes.
 SCHEMA_PIN = "northstar.long-horizon.v1"
@@ -119,6 +143,43 @@ def _check_text(value: Any, name: str) -> str:
 def _digest(value: Any) -> str:
     payload = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def split_command(command: str) -> tuple[str, ...]:
+    """Split a declared command into the argv it will be executed as.
+
+    **The contract.** A declared command is an *argv line*, not a shell
+    script.  It is split with :func:`shlex.split` in POSIX mode into the
+    argument vector that is then executed **without a shell**.
+
+    What that buys is not a smaller blast radius but an absent one.  A
+    shell never sees the string, so the shell's *syntax* is never
+    available to it: ``;``, ``&&``, ``|``, ``$(...)``, backticks and
+    redirections are not operators here, they are **literal argument
+    text**.  A command declared as ``true; touch /tmp/pwned`` becomes
+    the argv ``("true;", "touch", "/tmp/pwned")`` -- three arguments to
+    ``true;``, one of which is a filename that is never created.
+
+    This is the same shape ``blind_rerunner.BlindCheck`` already uses,
+    and the same one ``tools/shell.py`` prefers (``argv`` over a
+    ``command`` string).  Where a shell really is wanted, the caller
+    asks for it explicitly by naming ``/bin/sh -c`` as the argv -- the
+    injection surface is then the caller's, and it is visible at the
+    call site rather than implied by a string.
+
+    A string that cannot be split (an unterminated quote) is refused:
+    it raises rather than being repaired, because a repaired command is
+    a command nobody declared.
+    """
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError as error:
+        raise LongHorizonError(
+            "a declared command must be a well-formed argv line: %s" % error
+        ) from error
+    if not tokens:
+        raise LongHorizonError("a declared command must name a program to run")
+    return tuple(tokens)
 
 
 def verified_head_hash(progress: Sequence["VerifiedProgress"]) -> str:
@@ -324,6 +385,12 @@ class StepPlan:
     ``artifacts`` are the paths the step is expected to have produced.  They
     are *declarations* from the host, not evidence: the Auditor reads the
     files and decides whether they are really there.
+
+    ``commands`` are **argv lines, not shell scripts**: each is split with
+    ``shlex.split`` and executed without a shell, so a metacharacter in a
+    command is literal argument text and cannot become syntax.  A command
+    that needs a shell says so explicitly -- ``sh -c "<script>"``.  See the
+    module's "Command contract" section.
     """
 
     commands: tuple[str, ...] = ()
@@ -357,6 +424,12 @@ class AuditCheck:
     ``blind_rerunner`` refuses to produce one (its docstring says "no
     comparison result is a pass/fail verdict"), while an Auditor check must
     produce one -- otherwise nothing can ever become trusted state.
+
+    ``command`` is an **argv line, not a shell script**: it is split with
+    ``shlex.split`` and executed without a shell, so a metacharacter in a
+    check is literal argument text and cannot become syntax.  A check that
+    needs a shell says so explicitly -- ``sh -c "<script>"``.  See the
+    module's "Command contract" section.
     """
 
     check_id: str
@@ -492,13 +565,22 @@ class ExecutorBackend:
     own what "done" means -- the host owns the plan, the auditor owns the
     verdict.
 
+    A planned command is an **argv line, not a shell script**: it is split
+    with ``shlex.split`` and executed without a shell, so a metacharacter in
+    the plan is literal argument text and cannot become syntax.  See the
+    module's "Command contract" section.
+
     The step is bounded twice over: the plan may not exceed
     ``max_tool_calls`` commands, and the produced output may not exceed
     ``max_output_chars``.  Exceeding either is an *aborted* step with
     evidence -- never a silent truncation that looks like success.
     """
 
-    backend_id = "executor.shell.v1"
+    #: The executor's identity, and the ``provider`` label its session
+    #: checkpoints carry.  It says ``argv`` rather than ``shell`` because
+    #: that is what it is: a declared command is executed as an argument
+    #: vector, with no shell involved.
+    backend_id = "executor.argv.v2"
 
     def __init__(
         self,
@@ -580,9 +662,18 @@ class ExecutorBackend:
         total = 0
         for command in commands:
             try:
-                completed = subprocess.run(  # noqa: S603 - the command comes from the host plan
-                    command,
-                    shell=True,
+                argv = split_command(command)
+            except LongHorizonError as error:
+                return StepOutcome(
+                    kind=STEP_FAILED,
+                    step_id=step_id,
+                    summary="",
+                    reason=f"the step declared an unrunnable command: {error}",
+                )
+            try:
+                completed = subprocess.run(  # noqa: S603 - the argv is the host's, and no shell is involved
+                    list(argv),
+                    shell=False,
                     cwd=str(self.workspace),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -598,6 +689,25 @@ class ExecutorBackend:
                     reason=f"the step exceeded its {self.timeout_s:g}s wall-clock budget",
                     evidence=(
                         EvidencePointer(kind=EVIDENCE_COMMAND, path=command, detail="timeout"),
+                    ),
+                )
+            except OSError as error:
+                # The program named by the argv is not there.  This is a
+                # failed step, not a crash: a command the host declared
+                # cannot be run, and the caller must hear that as a
+                # failure of the step.  (A shell would have reported the
+                # same thing as exit 127.)
+                return StepOutcome(
+                    kind=STEP_FAILED,
+                    step_id=step_id,
+                    summary="",
+                    reason=f"the step command could not be run: {error}",
+                    evidence=(
+                        EvidencePointer(
+                            kind=EVIDENCE_COMMAND,
+                            path=command,
+                            detail=f"not-runnable: {error.strerror}",
+                        ),
                     ),
                 )
             output = completed.stdout or ""
@@ -649,9 +759,16 @@ class AuditorBackend:
     The checks are host-declared and never taken from the executor's output.
     The Auditor's verdict is derived from what it read on disk: the command's
     exit status and output, plus the content of the files the check names.
+
+    A check's ``command`` is an **argv line, not a shell script**: it is
+    split with ``shlex.split`` and executed without a shell, so a
+    metacharacter in a check is literal argument text and cannot become
+    syntax.  See the module's "Command contract" section.
     """
 
-    backend_id = "auditor.commands.v1"
+    #: The auditor's identity.  ``argv`` rather than ``shell`` for the same
+    #: reason the executor's says so.
+    backend_id = "auditor.argv.v2"
 
     def __init__(
         self,
@@ -713,9 +830,21 @@ class AuditorBackend:
 
     def _run_check(self, check: "AuditCheck") -> tuple[bool, str, EvidencePointer]:
         try:
-            completed = subprocess.run(  # noqa: S603 - the command is host-declared
-                check.command,
-                shell=True,
+            argv = split_command(check.command)
+        except LongHorizonError as error:
+            return (
+                False,
+                f"the check declares an unrunnable command: {error}",
+                EvidencePointer(
+                    kind=EVIDENCE_COMMAND,
+                    path=check.command,
+                    detail="unrunnable",
+                ),
+            )
+        try:
+            completed = subprocess.run(  # noqa: S603 - the argv is the host's, and no shell is involved
+                list(argv),
+                shell=False,
                 cwd=str(self.workspace),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -728,6 +857,19 @@ class AuditorBackend:
                 False,
                 f"the check timed out after {self.timeout_s:g}s",
                 EvidencePointer(kind=EVIDENCE_COMMAND, path=check.command, detail="timeout"),
+            )
+        except OSError as error:
+            # The program named by the argv is not there.  A check that
+            # cannot be run has NOT passed: it is reported as a failure,
+            # never as a verdict that would let a round become progress.
+            return (
+                False,
+                f"the check could not be run: {error}",
+                EvidencePointer(
+                    kind=EVIDENCE_COMMAND,
+                    path=check.command,
+                    detail=f"not-runnable: {error.strerror}",
+                ),
             )
         output = completed.stdout or ""
         if len(output) > self.max_output_chars:
