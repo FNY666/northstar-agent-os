@@ -57,6 +57,9 @@ class CodeToolTests(unittest.TestCase):
                 "shell_seccomp": "off",
                 "shell_capdrop": "off",
                 "shell_landlock": "off",
+                # Landlock is off, so the effective isolation class is
+                # `none`; the host acknowledges it explicitly (P1-3).
+                "shell_isolation": "none",
                 "shell_aggregate_resource_scope": "off",
             },
         )

@@ -353,12 +353,18 @@ def _check_sandbox(args: argparse.Namespace, findings: list[Finding]) -> str | N
     not be resolved — the seccomp check reuses it so the probe runs once.
     """
     try:
-        from tools.os_sandbox import SandboxError, probe_capabilities, resolve_backend
+        from tools.os_sandbox import (
+            SandboxError,
+            probe_capabilities,
+            resolve_backend,
+            resolve_isolation_class,
+        )
 
         caps = probe_capabilities()
         requested = getattr(args, "sandbox", "auto") or "auto"
         try:
             chosen = resolve_backend(requested, capabilities=caps)
+            isolation_class = resolve_isolation_class(requested, capabilities=caps)
             if chosen == "bwrap":
                 capdrop_setting = getattr(args, "capdrop", "on") or "on"
                 if capdrop_setting == "off":
@@ -374,23 +380,39 @@ def _check_sandbox(args: argparse.Namespace, findings: list[Finding]) -> str | N
                     Finding(
                         "sandbox",
                         "ok",
-                        f"backend=bwrap (OS isolation) — {caps.bwrap_detail}; Shell resource ceilings "
+                        f"backend=bwrap class=os (OS isolation) — {caps.bwrap_detail}; Shell resource ceilings "
                         "are per-process, without runtime-managed aggregate cgroup quotas; "
                         "Shell still denied until --allow-tool Shell",
                     )
                 )
             else:
-                findings.append(
-                    Finding(
+                # The CLASS, not just the backend.  "process" alone cannot
+                # tell a filesystem-confined run from one where the host
+                # filesystem is reachable, and that difference is a
+                # filesystem boundary rather than a performance knob.
+                if isolation_class == "fs":
+                    finding = Finding(
                         "sandbox",
                         "warn",
-                        f"backend=process (cwd+env only; host FS reachable) — {caps.bwrap_detail}. "
+                        f"backend=process class=fs (Landlock path allowlist only; no mount or "
+                        f"network namespace) — {caps.bwrap_detail}. "
                         "Shell enforces per-process CPU/address-space/file-size limits; it does not create "
                         "aggregate process-tree cgroup quotas. Install bubblewrap for OS isolation. "
                         "Shell still denied until --allow-tool Shell. "
                         "See docs/concepts/threat-model.md",
                     )
-                )
+                else:
+                    finding = Finding(
+                        "sandbox",
+                        "warn",
+                        f"backend=process class=none (NO filesystem isolation; host FS reachable) — "
+                        f"{caps.bwrap_detail}. "
+                        "Shell enforces per-process CPU/address-space/file-size limits; it does not create "
+                        "aggregate process-tree cgroup quotas. Install bubblewrap for OS isolation. "
+                        "Shell still denied until --allow-tool Shell. "
+                        "See docs/concepts/threat-model.md",
+                    )
+                findings.append(finding)
             return chosen
         except SandboxError as error:
             findings.append(Finding("sandbox", "fail", str(error)))

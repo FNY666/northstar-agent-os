@@ -226,6 +226,24 @@ Severity means: **P0** = the mechanism's stated guarantee is not held and the
 failure is silent; **P1** = a stated guarantee holds only in a narrower case
 than the prose claims.
 
+**Where the findings stand on this branch.** P1-3 is **fixed** (see its
+section). P1-4 was fixed in the previous slice (see its section). P0-1 and
+P0-2 are **not fixed** — they are blocked by the Phase 0 spec freeze and
+are carried by `docs/design/core-path-p0-handoff.md`, which names each
+finding, its probe evidence, and the gate that blocks the fix. P2-5 and P2-6
+are **informational**: they record what is already sound, and nothing in them
+was changed. No finding is reported as fixed on the strength of a partial
+change.
+
+| finding | severity | status | owner / blocker |
+| --- | --- | --- | --- |
+| P0-1 | P0 | open, blocked | Phase 0 spec freeze (G1, G3) — `core-path-p0-handoff.md` |
+| P0-2 | P0 | open, blocked | Phase 0 spec freeze (G1, G2, G3) — `core-path-p0-handoff.md` |
+| P1-3 | P1 | **fixed on this branch** | this window |
+| P1-4 | P1 | fixed (previous slice) | this window |
+| P2-5 | P2 | informational | — |
+| P2-6 | P2 | informational | — |
+
 ### P0-1 — Lease fencing prevents the stale *write*, not the stale *effect*
 
 `DurableRunner.execute` runs `plan.action(action_key)` first and calls
@@ -330,7 +348,12 @@ performs the effect owns it, shares a lock/lease with the revocation, and
 the revocation waits for a drain acknowledgement. `docs/gap-design-review.md`
 Gap 3 finding 1 already asks for exactly this choice; it has not been made.
 
-### P1-3 — The default shell backend offers no OS isolation, and the runtime's own init says "isolation: process"
+### P1-3 — FIXED on this branch: the effective isolation class is a first-class, host-acknowledged property
+
+**Status: fixed.** The finding below is the original text; the fix and its
+evidence follow it.
+
+#### The finding
 
 `tools/os_sandbox.py` is honest about the two backends:
 
@@ -368,6 +391,94 @@ host-visible property that the host must acknowledge — the same shape the
 runtime already uses for `shell_backend="bwrap"` (fail at construction). A
 host that wants `process` should have to say so, exactly as it has to say
 `--allow-tool Shell` to get the Shell tool at all.
+
+#### A measurement that corrected the premise
+
+The finding said the process backend means "no filesystem isolation at all".
+**That is only true on a host without Landlock**, and the difference is a
+filesystem boundary rather than a detail. Measured on this host
+(`components/northstar-agent-runtime/tools/os_sandbox.py`, a file outside the
+workspace read by the sandboxed command):
+
+| host | effective boundary |
+| --- | --- |
+| bubblewrap usable | OS isolation (mount + network namespace) |
+| no bubblewrap, **Landlock present** | a **real filesystem boundary**: reading the host file returned `Permission denied` |
+| no bubblewrap, **no Landlock** | **no filesystem boundary**: the host file was read |
+
+So the danger P1-3 describes is narrower than the text says — but the
+*silence* is exactly as described. `auto` still became `process` with nobody
+acknowledging it, and the init record's `"isolation": "process"` could not
+tell "filesystem-confined" from "unconfined". The fix below therefore
+resolves a **class**, not a backend.
+
+#### The fix
+
+A new first-class property, `shell_isolation`, on `RuntimeConfig`, and a
+resolver in the sandbox:
+
+| file | what changed |
+| --- | --- |
+| `components/northstar-agent-runtime/tools/os_sandbox.py` | `ISOLATION_CLASSES = ("os", "fs", "none")`, the ladder `ISOLATION_LADDER = ("none", "fs", "os")`, `resolve_isolation_class(...)`, `isolation_class_at_least(...)`, `isolation_class_detail(...)`, and `isolation_class` on `SandboxResult`. |
+| `components/northstar-agent-runtime/loop.py` | The `shell_isolation` config field, its construction-time check, the class in the init record, and the class in the services dict so the tool sees it. |
+| `components/northstar-agent-runtime/tools/shell.py` | The call-time check, and the class in every tool result and in the render line. |
+| `components/northstar-agent-runtime/cli.py` | `--sandbox-isolation {auto,os,fs,none}`. |
+| `components/northstar-agent-runtime/doctor.py` | The status line names the class. |
+| `components/northstar-agent-runtime/tests/test_isolation_class.py` | The teeth (new). |
+
+**The rules.**
+
+1. The class is **resolved** from the host, never asserted: `bwrap` → `os`;
+   the process backend → `fs` with Landlock, `none` without it (and `none`
+   when the operator sets `--landlock off`, because the class follows the
+   setting, not the kernel).
+2. The class is a **ladder**, weakest first: `none` < `fs` < `os`. An
+   acknowledged class is a **minimum** — a host that asked for `fs` and got
+   `os` was not downgraded.
+3. `auto` (the default) **requires at least `fs`**. A host whose effective
+   class is `none` is **refused at construction**, with the way out named in
+   the message. A run that cannot execute any command is not affected:
+   there is no boundary to promise, and refusing it would be refusing a
+   read-only analysis over a setting that cannot affect it.
+4. A host that names a class gets a **refusal** when this host cannot
+   deliver it — the same shape as `bwrap` on a host without bubblewrap.
+5. The class is **re-checked at the call**, because the host's capabilities
+   can change between construction and execution, and because a host
+   approval callback may approve a mutating call that construction could
+   not foresee.
+6. The class is **reported**: the init record's `sandbox.isolation_class`,
+   every Shell tool result's `isolation_class`, the `class=…` in the render
+   line, and the doctor / dry-run status line.
+
+**The teeth** — `components/northstar-agent-runtime/tests/test_isolation_class.py`,
+**31 tests**:
+
+```
+$ python3 -m pytest -q tests/test_isolation_class.py
+31 passed
+```
+
+Every expectation is hard-coded: the ladder is pinned to
+`("none", "fs", "os")`, the default floor to `"fs"`, and the refusals to
+their message text.
+
+**The revert check** — each mutant was applied to a copy, the teeth run
+against it, and the copy deleted:
+
+| mutant | result |
+| --- | --- |
+| the construction-time class gate disabled (`if False and not isolation_class_at_least(...)`) | **5 failed**, 26 passed |
+| the call-time class gate disabled (same mutation in `tools/shell.py`) | **1 failed**, 30 passed |
+
+Neither mutant is left in the tree.
+
+**The cost, stated plainly.** Four existing configurations had to name the
+class they accept, because they turn the path layer off or pin the process
+backend: `tests/test_verification.py`, `tests/test_systemd_scope.py`,
+`tests/test_code_tools.py` and `tests/test_code_cli.py` (which passes
+`--sandbox-isolation none`), and the five governance-bench cases that run
+the process backend. That is the fix working: those runs now say what
+boundary they are getting instead of inheriting one by default.
 
 ### P1-4 — Two `shell=True` sites execute host-declared command strings
 
@@ -651,6 +762,14 @@ stale receipt but not the stale effect; the revocation refuses the new
 admission but not the admitted effect. Nothing in the tree distinguishes the
 two, and the sealed ledger records both as `executed`.
 
+The two P1 findings were a different shape, and they are now fixed: the
+controls were sound but the **product** did not require the host to
+acknowledge what it was getting. A run that got no filesystem boundary said
+`"isolation": "process"`, which is true and useless — the host filesystem
+was reachable and the label could not say so. The isolation class is now a
+first-class property that is resolved from the host, reported everywhere, and
+refused unless the host names it.
+
 ## Reproducing this
 
 ```bash
@@ -678,6 +797,11 @@ python3 scripts/audit-probes/revocation_effect_probe.py
 python3 -m unittest discover \
   -s components/northstar-agent-runtime/tests \
   -p 'test_long_horizon_shell_free.py'
+
+# the P1-3 teeth: the isolation class is resolved, acknowledged, and
+# refused without an acknowledgement (31 tests)
+python3 -m pytest -q \
+  components/northstar-agent-runtime/tests/test_isolation_class.py
 ```
 
 The exclusion set matters, and not only for speed: dropping the harness

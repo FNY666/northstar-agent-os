@@ -81963,6 +81963,18 @@ Discover what isolation this host can provide (cached after first call).
 
 Map ``auto|bwrap|process`` to the backend that will actually run.
 
+#### `resolve_isolation_class(requested: str, *, capabilities: SandboxCapabilities | None=None, landlock: bool | None=None, landlock_mode: str='auto')`
+
+The isolation class a backend actually delivers on THIS host.
+
+#### `isolation_class_at_least(effective: str, required: str)`
+
+True when ``effective`` is at least as strong as ``required``.
+
+#### `isolation_class_detail(isolation_class: str, *, capabilities: SandboxCapabilities | None=None, landlock: bool | None=None)`
+
+One honest sentence about the boundary a class does (or does not) give.
+
 #### `run_sandboxed(request: SandboxRequest, *, backend: str='auto', capabilities: SandboxCapabilities | None=None)`
 
 Run ``request`` under the resolved backend. Never uses ``shell=True``.
@@ -82193,7 +82205,7 @@ Run one governed command in the configured OS sandbox backend.
 
 Build the :class:`ToolSpec` for Shell (lazy import to keep tools package light).
 
-#### `sandbox_status_line(backend: str='auto', aggregate_resource_scope: str='off')`
+#### `sandbox_status_line(backend: str='auto', aggregate_resource_scope: str='off', isolation: str='auto')`
 
 One-line summary for doctor / dry-run.
 

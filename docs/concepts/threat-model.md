@@ -104,10 +104,13 @@ but before execution.
         ▼
   tools.os_sandbox
         ├── bwrap backend   isolation=os      (preferred when usable)
-        └── process backend isolation=process (honest fallback; host FS reachable)
+        ├── process backend isolation=process (honest fallback)
+        │     └── class=fs   Landlock path allowlist; host FS not reachable
+        └── class=none       no path layer; host FS reachable
         │
         ▼
-  audit / session transcript  (backend= and isolation= always recorded)
+  audit / session transcript  (backend=, isolation= and isolation_class=
+                               always recorded)
 ```
 
 Nothing below the permission gate can grant itself access. A subagent cannot
@@ -273,13 +276,21 @@ It does not add a workspace disk quota. The option is off by default, and this
 repository's tests use a fake manager rather than a live PID 1, so deployments
 must validate it on their target systemd host before relying on the guarantee.
 
-**This is not OS isolation.** A determined command can still `cat /etc/passwd`
-or read `~/.ssh`; process-backend network socket creation is denied only when
+**This is not OS isolation.** A determined command can still read the host's
+*readable* paths; process-backend network socket creation is denied only when
 the supported Linux seccomp filter is active. Doctor, dry-run, the init event,
-and every Shell tool result say so out loud (`backend=process isolation=process`).
-There is no separate read-only mount for `.northstar/` on this backend; an
-explicitly approved Shell command can alter workspace governance that a later
-run may consume.
+and every Shell tool result say so out loud
+(`backend=process isolation=process class=fs|none`). There is no separate
+read-only mount for `.northstar/` on this backend; an explicitly approved
+Shell command can alter workspace governance that a later run may consume.
+
+**Whether the host filesystem is reachable at all is the isolation class, not
+the backend name.** On a kernel with Landlock the process backend installs a
+deny-by-default path allowlist, so a command cannot read files outside the
+allowlist — that is class `fs`. Without Landlock, the host filesystem **is**
+reachable — that is class `none`, and a run whose class is `none` is refused
+at construction unless the host names `--sandbox-isolation none`. See
+"The isolation class" below.
 
 When Landlock is unavailable in `auto` mode, the default full pledge set adds
 no narrower per-call rights and may continue under the ordinary process
@@ -304,6 +315,42 @@ allowed when they are actual character devices. This keeps host `/dev/shm` and
 
 A run that promised OS isolation and then could not deliver it is a
 **configuration error**, not a surprising mid-tool downgrade.
+
+### The isolation class (`--sandbox-isolation`)
+
+`--sandbox` names a **backend**; the backend alone does not say what
+boundary the host actually delivered.  The *class* does, and it is a
+property of the host, not of the request:
+
+| Class | What it means |
+| --- | --- |
+| `os` | bwrap: mount namespace, unshared network namespace, read-only host view outside the workspace |
+| `fs` | the process backend **with** a Landlock path allowlist: the filesystem is deny-by-default outside the workspace, so the host filesystem is not reachable — but there is no namespace |
+| `none` | neither: the process backend on a host without Landlock.  cwd is pinned and env is scrubbed, and **the host filesystem is reachable** |
+
+The class is **resolved**, never asserted — two hosts with the same
+configuration get different classes.  It is reported in the init record
+(`sandbox.isolation_class`), in every Shell tool result
+(`isolation_class=…`), and in the doctor/dry-run status line.
+
+`--sandbox-isolation` is how a host acknowledges the class it accepts:
+
+| `--sandbox-isolation` | Behaviour |
+| --- | --- |
+| `auto` (default) | Require at least `fs`.  A host whose effective class is `none` is **refused at construction** — a boundary-less run is a boundary, not a performance knob.  A run that cannot execute any command is not affected. |
+| `os` | Require OS isolation.  Refused if this host cannot deliver it. |
+| `fs` | Require at least a filesystem boundary.  Refused if this host delivers `none`. |
+| `none` | Accept a boundary-less run.  This is the explicit acknowledgement the default refuses to make silently. |
+
+The acknowledged class is a **minimum**: naming `fs` on a host that
+delivers `os` is not a downgrade and is not a refusal.  The class is
+re-checked at the moment a command would run, not only at construction,
+because the host's capabilities can change between the two.
+
+A host that wants the process backend with a real path boundary says
+`--sandbox-isolation fs`; a host on a kernel without Landlock says
+`--sandbox-isolation none` and accepts that the host filesystem is
+reachable.
 
 ## What Shell still cannot do (by design)
 

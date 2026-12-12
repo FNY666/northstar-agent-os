@@ -46,6 +46,12 @@ class VerificationTests(unittest.TestCase):
                     shell_landlock="off",
                     shell_seccomp="off",
                     shell_capdrop="off",
+                    # This run turns the Landlock path layer off, so the
+                    # effective isolation class is `none`: the host
+                    # filesystem is reachable. The host says so
+                    # explicitly (P1-3), rather than the class being
+                    # discovered silently.
+                    shell_isolation="none",
                 ),
             )
             report = runtime.run_collect("finish the task")

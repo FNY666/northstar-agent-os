@@ -43,7 +43,9 @@ from tools.os_sandbox import (
     MAX_TIMEOUT_MS,
     SandboxError,
     SandboxRequest,
+    isolation_class_at_least,
     probe_capabilities,
+    resolve_isolation_class,
     run_sandboxed,
 )
 from tools.capdrop import CapDropError
@@ -262,6 +264,46 @@ def shell_handler(payload: dict[str, Any], ctx: "ToolContext") -> Any:
         # controls below, but must not replace a host-selected bwrap backend
         # with the weaker process backend.
         backend = str(ctx.service("shell_backend") or "auto")
+        # The isolation CLASS the host agreed to run under.  This is checked
+        # HERE, at the call, and not only at construction: the class is a
+        # property of the HOST, so a host whose capabilities change between
+        # construction and the call (a package removed, a namespace policy
+        # tightened) must not silently run a weaker boundary than the one
+        # that was acknowledged.  A refusal is a refusal, not a downgrade.
+        try:
+            acknowledged = str(ctx.service("shell_isolation") or "auto")
+            effective_class = resolve_isolation_class(
+                backend, landlock_mode=str(ctx.service("shell_landlock") or "auto")
+            )
+        except SandboxError as error:
+            return ToolResult.error(str(error))
+        # The floor applies here too, not only at construction.  Construction
+        # cannot know about a host whose capabilities changed afterwards, and
+        # it cannot know that a host's approval callback will approve a
+        # mutating call -- the callback is the host's, and it runs later.
+        # So the class is checked at the moment a command would actually
+        # run, which is the only moment the boundary matters.
+        from tools.os_sandbox import DEFAULT_ISOLATION_CLASS
+
+        required = (
+            DEFAULT_ISOLATION_CLASS if acknowledged == "auto" else acknowledged
+        )
+        if not isolation_class_at_least(effective_class, required):
+            if acknowledged == "auto":
+                return ToolResult.error(
+                    "Shell refused: this host delivers isolation class "
+                    f"{effective_class!r}, which has no filesystem boundary "
+                    "(the host filesystem is reachable). The default requires "
+                    f"at least {DEFAULT_ISOLATION_CLASS!r}. Install bubblewrap "
+                    "for OS isolation, or name the class this run accepts "
+                    "(--sandbox-isolation none)."
+                )
+            return ToolResult.error(
+                f"Shell refused: this host delivers isolation class "
+                f"{effective_class!r}, which is weaker than the {acknowledged!r} "
+                "the run acknowledged. The effective class is a property of the "
+                "host and cannot be weakened at call time."
+            )
         # Seccomp is tighten-only: a per-call payload may move toward "on" but
         # never loosen what the operator configured via --seccomp.
         try:
@@ -362,7 +404,10 @@ def shell_tool_spec():
             "`sh -c` *inside* the sandbox. Denied by default under permission mode "
             "`default` — pass --allow-tool Shell. Isolation is bwrap when available, "
             "otherwise a scrubbed process (cwd pinned; host FS still reachable — see "
-            "docs/concepts/threat-model.md). No network namespace sharing."
+            "docs/concepts/threat-model.md). Every result names the isolation CLASS it "
+            "actually got: os (mount + network namespace), fs (Landlock path allowlist "
+            "only) or none (no filesystem boundary; host FS reachable). No network "
+            "namespace sharing."
         ),
         input_schema={
             "type": "object",
@@ -481,13 +526,24 @@ def shell_tool_spec():
     )
 
 
-def sandbox_status_line(backend: str = "auto", aggregate_resource_scope: str = "off") -> str:
-    """One-line summary for doctor / dry-run."""
+def sandbox_status_line(
+    backend: str = "auto",
+    aggregate_resource_scope: str = "off",
+    isolation: str = "auto",
+) -> str:
+    """One-line summary for doctor / dry-run.
+
+    The line names the isolation CLASS, not just the backend: "process"
+    alone cannot tell a filesystem-confined run from one where the host
+    filesystem is reachable, and that difference is a filesystem boundary
+    rather than a performance knob.
+    """
     caps = probe_capabilities()
     try:
-        from tools.os_sandbox import resolve_backend
+        from tools.os_sandbox import resolve_backend, resolve_isolation_class
 
         chosen = resolve_backend(backend, capabilities=caps)
+        isolation_class = resolve_isolation_class(backend, capabilities=caps)
     except SandboxError as error:
         return f"sandbox=unavailable ({error})"
     aggregate_note = (
@@ -495,10 +551,24 @@ def sandbox_status_line(backend: str = "auto", aggregate_resource_scope: str = "
         if aggregate_resource_scope == "systemd"
         else ""
     )
+    acknowledged_note = (
+        "" if isolation == "auto" else f" (acknowledged {isolation})"
+    )
     if chosen == "bwrap":
-        return f"sandbox=bwrap (OS isolation{aggregate_note}) — {caps.bwrap_detail}"
+        return (
+            f"sandbox=bwrap class=os (OS isolation{aggregate_note}){acknowledged_note} — "
+            f"{caps.bwrap_detail}"
+        )
+    if isolation_class == "fs":
+        return (
+            f"sandbox=process class=fs (filesystem allowlist only; no mount or network "
+            f"namespace{aggregate_note}){acknowledged_note} — bwrap: {caps.bwrap_detail}; "
+            "per-process CPU/memory/file-size ceilings only, "
+            + ("aggregate cgroup v2 quota required" if aggregate_resource_scope == "systemd" else "no runtime-managed aggregate cgroup quota")
+        )
     return (
-        f"sandbox=process (host FS reachable; Linux seccomp blocks socket creation when active) — "
+        f"sandbox=process class=none (NO filesystem isolation; host FS reachable; Linux seccomp "
+        f"blocks socket creation when active{aggregate_note}){acknowledged_note} — "
         f"bwrap: {caps.bwrap_detail}; per-process CPU/memory/file-size ceilings only, "
         + ("aggregate cgroup v2 quota required" if aggregate_resource_scope == "systemd" else "no runtime-managed aggregate cgroup quota")
     )

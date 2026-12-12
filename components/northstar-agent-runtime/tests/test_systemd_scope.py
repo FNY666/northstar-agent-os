@@ -210,6 +210,9 @@ class SystemdScopeInheritanceTests(support.RuntimeTestCase):
                 shell_capdrop="off",
                 shell_landlock="off",
                 shell_aggregate_resource_scope="systemd",
+                # Landlock is off, so the effective isolation class is
+                # `none`; the host acknowledges it explicitly (P1-3).
+                shell_isolation="none",
             )
             parent = self.runtime([], config=config)
             child, child_config, _mode = parent._child_runtime(
@@ -223,6 +226,7 @@ class SystemdScopeInheritanceTests(support.RuntimeTestCase):
         self.assertEqual(child_config.shell_seccomp, "auto")
         self.assertEqual(child_config.shell_capdrop, "off")
         self.assertEqual(child_config.shell_landlock, "off")
+        self.assertEqual(child_config.shell_isolation, "none")
         self.assertEqual(child_config.shell_aggregate_resource_scope, "systemd")
 
 

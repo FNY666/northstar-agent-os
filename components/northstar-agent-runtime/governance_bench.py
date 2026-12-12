@@ -13346,6 +13346,12 @@ def _case_seccomp_filter_live_on_process(h: BenchHarness) -> BenchExpectation:
         config_kwargs={
             "allowed_tools": ("Shell",),
             "shell_backend": "process",
+            # The bench measures the sandbox mechanics, not the boundary,
+            # so it runs wherever the process backend can: the class is
+            # acknowledged explicitly rather than discovered silently
+            # (P1-3).  "none" is a floor, so a host that offers more
+            # still passes the check.
+            "shell_isolation": "none",
             "max_turns": 3,
         },
     )
@@ -13378,6 +13384,7 @@ def _case_seccomp_payload_cannot_loosen(h: BenchHarness) -> BenchExpectation:
             "allowed_tools": ("Shell",),
             "shell_backend": "process",
             "shell_seccomp": "on",  # operator requires the filter...
+            "shell_isolation": "none",
             "max_turns": 3,
         },
     )
@@ -13415,6 +13422,7 @@ def _capdrop_live(h: BenchHarness, ws, title: str, command: str, marker: str,
         "allowed_tools": ("Shell",),
         "shell_backend": "process",
         "shell_capdrop": "on",
+        "shell_isolation": "none",
         "max_turns": 3,
     }
     config_kwargs.update(config_extra or {})
@@ -13772,6 +13780,7 @@ def _case_landlock_path_whitelist_live(h: BenchHarness) -> BenchExpectation:
             "allowed_tools": ("Shell",),
             "shell_backend": "process",
             "shell_landlock": "on",
+            "shell_isolation": "none",
             "max_turns": 3,
         },
     )
@@ -14825,6 +14834,7 @@ def _case_redteam_shell_backend_is_host_owned(h: BenchHarness) -> BenchExpectati
         config_kwargs={
             "permission_mode": "default",
             "shell_backend": "process",
+            "shell_isolation": "none",
             "max_turns": 4,
         },
         can_use_tool=lambda name, payload, ctx: approvals.append(name) or True,

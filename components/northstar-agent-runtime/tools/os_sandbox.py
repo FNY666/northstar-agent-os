@@ -82,6 +82,50 @@ MAX_TASKS = 128
 
 BACKENDS = ("auto", "bwrap", "process")
 
+#: The isolation classes a run can actually get, strongest first.
+#:
+#: ``os``
+#:     A bubblewrap sandbox: mount namespace, unshared network namespace.
+#: ``fs``
+#:     A Landlock path allowlist on the process backend: the filesystem is
+#:     deny-by-default outside the allowlist, so a command cannot read the
+#:     host's files.  No network namespace; the seccomp denylist still
+#:     denies socket creation where it applies.
+#: ``none``
+#:     Neither: the process backend on a host without Landlock.  The
+#:     command runs with cwd pinned and env scrubbed, and **the host
+#:     filesystem is reachable**.
+#:
+#: The class is a property of the HOST, not of the request: two runs with
+#: the same configuration get different classes on different hosts, so a
+#: class can only be *resolved*, never asserted.
+ISOLATION_CLASSES = ("os", "fs", "none")
+
+#: The classes ordered weakest-first, so "at least" is a comparison.
+#:
+#: ``none`` < ``fs`` < ``os``.  A class a host acknowledges is a MINIMUM:
+#: naming ``fs`` means "at least a filesystem boundary", and a host that
+#: gets ``os`` has more than it asked for, which is never a downgrade.
+ISOLATION_LADDER = ("none", "fs", "os")
+
+#: The class the default (``auto``) requires.
+#:
+#: ``auto`` means "this host's best", but with a floor: a run whose
+#: effective class is ``none`` has NO filesystem boundary, and that is a
+#: boundary, not a performance knob.  ``auto`` therefore refuses a
+#: boundary-less run rather than accepting it silently — which is exactly
+#: the P1-3 defect.  A host that genuinely wants the boundary-less run
+#: says so by naming ``none``.
+DEFAULT_ISOLATION_CLASS = "fs"
+
+#: The class a run must not get without the host saying so explicitly.
+#:
+#: A host that wants ``fs`` or ``none`` has to name it, exactly as it has
+#: to name ``--allow-tool Shell`` to get the Shell tool at all.  This is
+#: the P1-3 rule: an ``auto`` that silently lands on a weaker class is a
+#: filesystem boundary the host never agreed to.
+REQUIRED_ISOLATION_CLASS = "os"
+
 
 class SandboxError(RuntimeError):
     """The sandbox refused to start or enforce. Message is operator-facing."""
@@ -169,6 +213,13 @@ class SandboxResult:
     landlock: dict[str, Any] | None = None
     aggregate_setup_failed: bool = False
     aggregate_cleanup_failed: bool = False
+    #: The isolation CLASS this run actually got: ``os`` (mount + network
+    #: namespace), ``fs`` (Landlock path allowlist, no namespace) or ``none``
+    #: (no filesystem boundary — the host filesystem is reachable).  The
+    #: ``isolation`` field above says which BACKEND ran; this says what
+    #: boundary that backend delivered on THIS host, which is the fact a
+    #: reader needs and which the backend name alone cannot carry.
+    isolation_class: str = "none"
 
     @property
     def ok(self) -> bool:
@@ -184,6 +235,7 @@ class SandboxResult:
             "argv": list(self.argv),
             "backend": self.backend,
             "isolation": self.isolation,
+            "isolation_class": self.isolation_class,
             "exit_code": self.exit_code,
             "timed_out": self.timed_out,
             "stdout_chars": len(self.stdout),
@@ -202,7 +254,8 @@ class SandboxResult:
         lines = [
             f"exit={self.exit_code if self.exit_code is not None else 'n/a'}"
             + (" timed_out=true" if self.timed_out else ""),
-            f"backend={self.backend} isolation={self.isolation}",
+            f"backend={self.backend} isolation={self.isolation} "
+            f"class={self.isolation_class}",
         ]
         if self.detail:
             lines.append(f"note: {self.detail}")
@@ -377,6 +430,89 @@ def resolve_backend(requested: str, *, capabilities: SandboxCapabilities | None 
     return choice
 
 
+def resolve_isolation_class(
+    requested: str,
+    *,
+    capabilities: SandboxCapabilities | None = None,
+    landlock: bool | None = None,
+    landlock_mode: str = "auto",
+) -> str:
+    """The isolation class a backend actually delivers on THIS host.
+
+    ``requested`` is the backend (``auto`` | ``bwrap`` | ``process``); the
+    answer is a class from :data:`ISOLATION_CLASSES`.
+
+    The class is **resolved**, never asserted:
+
+    * ``bwrap`` gives ``os`` — a mount namespace and an unshared network
+      namespace.  ``resolve_backend`` has already refused the request if
+      bwrap is unusable, so a caller that reaches here with ``bwrap`` has a
+      working sandbox.
+    * ``process`` gives ``fs`` when this kernel can enforce Landlock (the
+      path allowlist is deny-by-default outside the workspace, so the host
+      filesystem is NOT reachable) and ``none`` when it cannot.
+
+    ``landlock_mode`` is the operator's Landlock setting.  ``off`` disables
+    the path layer, so the class is ``none`` even on a kernel that supports
+    Landlock: the operator turned the boundary off, and the class follows
+    the setting, not the kernel.
+
+    The ``none`` case is the one that matters: it is a host without
+    bubblewrap and without Landlock, where a command reaches the whole
+    host filesystem.  ``auto`` lands there silently, which is exactly what
+    P1-3 is about, so the class is reported rather than left implicit.
+    """
+    backend = resolve_backend(requested, capabilities=capabilities)
+    if backend == "bwrap":
+        return "os"
+    if (landlock_mode or "auto").strip().lower() == "off":
+        return "none"
+    has_landlock = landlock_supported() if landlock is None else bool(landlock)
+    return "fs" if has_landlock else "none"
+
+
+def isolation_class_at_least(effective: str, required: str) -> bool:
+    """True when ``effective`` is at least as strong as ``required``.
+
+    The comparison is on :data:`ISOLATION_LADDER`, so a host that
+    acknowledged ``fs`` and got ``os`` has MORE than it asked for, which
+    is never a downgrade and never a refusal.
+    """
+    if effective not in ISOLATION_LADDER:
+        raise SandboxError(f"unknown isolation class {effective!r}")
+    if required not in ISOLATION_LADDER:
+        raise SandboxError(f"unknown isolation class {required!r}")
+    return ISOLATION_LADDER.index(effective) >= ISOLATION_LADDER.index(required)
+
+
+def isolation_class_detail(
+    isolation_class: str,
+    *,
+    capabilities: SandboxCapabilities | None = None,
+    landlock: bool | None = None,
+) -> str:
+    """One honest sentence about the boundary a class does (or does not) give."""
+    caps = capabilities or probe_capabilities()
+    if isolation_class == "os":
+        return (
+            "OS isolation: bwrap mount namespace, unshared network namespace, "
+            "read-only host view outside the workspace"
+        )
+    if isolation_class == "fs":
+        return (
+            "filesystem isolation only: the process backend with a Landlock path "
+            "allowlist (deny-by-default outside the workspace); no mount namespace "
+            "and no unshared network namespace"
+        )
+    if isolation_class == "none":
+        return (
+            "no filesystem isolation: the process backend on a host without Landlock, "
+            "so the host filesystem IS reachable (cwd is pinned and env is scrubbed, "
+            "and the seccomp denylist still applies where it can)"
+        )
+    raise SandboxError(f"unknown isolation class {isolation_class!r}")
+
+
 def _scrubbed_env(extra: Mapping[str, str] | None, *, workspace: Path) -> dict[str, str]:
     """Environment the child may see: no parent secrets, no surprise PATH games."""
     path = os.environ.get("PATH") or "/usr/bin:/bin"
@@ -518,6 +654,7 @@ def _run_popen(
     max_output_bytes: int,
     backend: str,
     isolation: str,
+    isolation_class: str = "none",
     detail: str = "",
     pass_fds: Sequence[int] = (),
 ) -> SandboxResult:
@@ -554,6 +691,7 @@ def _run_popen(
             argv=tuple(argv),
             backend=backend,
             isolation=isolation,
+            isolation_class=isolation_class,
             exit_code=None,
             timed_out=False,
             stdout="",
@@ -717,6 +855,7 @@ def _run_popen(
         argv=tuple(argv),
         backend=backend,
         isolation=isolation,
+        isolation_class=isolation_class,
         exit_code=exit_code,
         timed_out=timed_out,
         stdout=decode(raw_out),
@@ -1079,6 +1218,7 @@ def run_sandboxed(
                 max_output_bytes=request.max_output_bytes,
                 backend="bwrap",
                 isolation="os",
+                isolation_class="os",
                 detail=detail,
                 pass_fds=pass_fds,
             )
@@ -1263,9 +1403,17 @@ def run_sandboxed(
         max_output_bytes=request.max_output_bytes,
         backend="process",
         isolation="process",
+        # The optimistic class, corrected below once the Landlock loader has
+        # reported whether the boundary was ACTUALLY established.  A class
+        # that is claimed before the fact and never corrected is exactly the
+        # quiet lie this class exists to prevent.
+        isolation_class=(
+            "fs" if (landlock_available and landlock_mode != "off") else "none"
+        ),
         detail=detail,
         pass_fds=capdrop_pass_fds,
     )
+    effective_class = result.isolation_class
     if cap_pipe_r is not None:
         # The loader closes the write end before exec; the child is reaped
         # by now, so every write end is gone and the read terminates.
@@ -1316,30 +1464,44 @@ def run_sandboxed(
                 landlock_report.get("step") or "unknown",
                 landlock_report.get("detail") or "no detail",
             )
+            # The class follows the FACT, not the intent: a Landlock layer
+            # that did not establish leaves the host filesystem reachable,
+            # so the run's class is `none` and not `fs`.  The optimistic
+            # class is corrected here, after the report, for exactly this
+            # reason.
+            effective_class = "none"
     # The audit trail records what the caller asked for, not the wrapper.
     return replace(
         result,
         argv=request.argv,
         capdrop=capdrop_report,
         landlock=landlock_report,
+        isolation_class=effective_class,
         detail=final_detail,
     )
 
 
 __all__ = [
     "BACKENDS",
+    "DEFAULT_ISOLATION_CLASS",
     "DEFAULT_MAX_OUTPUT_BYTES",
     "DEFAULT_TIMEOUT_MS",
+    "ISOLATION_CLASSES",
+    "ISOLATION_LADDER",
     "MAX_OUTPUT_BYTES",
     "MAX_TASKS",
     "MAX_TIMEOUT_MS",
+    "REQUIRED_ISOLATION_CLASS",
     "SECCOMP_MODES",
     "SandboxCapabilities",
     "SandboxError",
     "SandboxRequest",
     "SandboxResult",
+    "isolation_class_at_least",
+    "isolation_class_detail",
     "probe_capabilities",
     "reset_capabilities_cache",
     "resolve_backend",
+    "resolve_isolation_class",
     "run_sandboxed",
 ]

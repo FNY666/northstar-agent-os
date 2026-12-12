@@ -278,6 +278,16 @@ class RuntimeConfig:
     #: grant Shell — the permission gate still denies it under ``default`` until
     #: ``--allow-tool Shell``. ``bwrap`` is refused at construction if unusable.
     shell_backend: str = "auto"
+    #: The isolation class the host is willing to run the Shell tool under
+    #: (``auto`` | ``os`` | ``fs`` | ``none``).  ``auto`` requires the class
+    #: this host can actually deliver and nothing less: a run whose effective
+    #: class is weaker than ``os`` is REFUSED at construction unless the host
+    #: names that class here.  A host that wants ``fs`` (filesystem boundary
+    #: only, no mount or network namespace) or ``none`` (no filesystem
+    #: boundary at all — the host filesystem is reachable) has to say so,
+    #: exactly as it has to say ``--allow-tool Shell`` to get the Shell tool
+    #: at all.  See ``tools.os_sandbox.ISOLATION_CLASSES``.
+    shell_isolation: str = "auto"
     #: Seccomp-BPF denylist for the bwrap sandbox (``auto`` | ``on`` | ``off``).
     #: ``auto`` applies the filter whenever bwrap runs; ``on`` requires bwrap +
     #: filter and refuses the process backend; ``off`` disables it. A per-call
@@ -326,6 +336,41 @@ class RuntimeConfig:
     #: ``error_evidence_incomplete``. When false, capture failures are reported
     #: in the result while the run's business outcome is preserved.
     evidence_required: bool = False
+
+    def _can_execute_commands(self) -> bool:
+        """Can a command run at all in this configuration?
+
+        The isolation-class floor is about commands that RUN: a run that
+        cannot execute anything has no filesystem boundary to promise, and
+        refusing it over a setting that cannot affect it would be refusing
+        a read-only analysis for no reason.
+
+        A command can run when the host granted the Shell tool, or granted
+        ``RunCheck``, or declared host-owned verification commands (which
+        execute in the same sandbox envelope).
+        """
+        from permissions import canonical_tool_name
+
+        granted = {
+            canonical_tool_name(name)
+            for name in (*self.allowed_tools, *self.disallowed_tools)
+        }
+        if "shell" in granted and "shell" not in {
+            canonical_tool_name(name) for name in self.disallowed_tools
+        }:
+            return True
+        if "runcheck" in granted and "runcheck" not in {
+            canonical_tool_name(name) for name in self.disallowed_tools
+        }:
+            return True
+        if self.verification_commands:
+            return True
+        # The permission mode can approve a mutating call on its own:
+        # bypassPermissions approves anything the gate knows.
+        if self.permission_mode == "bypassPermissions":
+            return True
+        # A host callback can approve a mutating call under `default`.
+        return False
 
     def __post_init__(self) -> None:
         def fail(message: str) -> None:
@@ -449,6 +494,13 @@ class RuntimeConfig:
             except SystemdScopeError as error:
                 fail(str(error))
         object.__setattr__(self, "shell_aggregate_resource_scope", aggregate_scope)
+        isolation = (self.shell_isolation or "auto").strip().lower()
+        if isolation not in {"auto", "os", "fs", "none"}:
+            fail(
+                "shell_isolation must be auto, os, fs, or none; got "
+                f"{self.shell_isolation!r}"
+            )
+        object.__setattr__(self, "shell_isolation", isolation)
         if backend == "bwrap":
             # Fail at construction, not mid-tool-call: a run that promised OS
             # isolation and then cannot deliver it is a configuration error.
@@ -458,6 +510,58 @@ class RuntimeConfig:
                 resolve_backend("bwrap", capabilities=probe_capabilities())
             except SandboxError as error:
                 fail(str(error))
+        # The isolation CLASS check.  `auto` has a floor: a run whose
+        # effective class is `none` has NO filesystem boundary, and that is
+        # a boundary rather than a performance knob, so `auto` refuses it
+        # instead of accepting it silently.  A host that genuinely wants
+        # that run names `none` and the refusal becomes an acknowledgement.
+        # A host that names a class gets a REFUSAL when this host cannot
+        # deliver it -- the same shape as `bwrap` on a host without
+        # bubblewrap.
+        from tools.os_sandbox import (
+            DEFAULT_ISOLATION_CLASS,
+            SandboxError,
+            isolation_class_at_least,
+            probe_capabilities,
+            resolve_isolation_class,
+        )
+
+        try:
+            effective = resolve_isolation_class(
+                backend,
+                capabilities=probe_capabilities(),
+                landlock_mode=landlock,
+            )
+        except SandboxError as error:
+            fail(str(error))
+        required = DEFAULT_ISOLATION_CLASS if isolation == "auto" else isolation
+        if not isolation_class_at_least(effective, required):
+            # The floor applies where a command can actually run.  A run
+            # that cannot execute anything has no filesystem boundary to
+            # promise, and refusing it would be refusing a read-only
+            # analysis over a setting that cannot affect it.  The
+            # EXPLICIT class is different: a host that names `os` or `fs`
+            # asked for a boundary, so the check applies whether or not
+            # this run happens to grant the Shell tool.
+            explicit = isolation != "auto"
+            if not explicit and not self._can_execute_commands():
+                # No command can run here: nothing to refuse.
+                effective = effective
+            elif isolation == "auto":
+                fail(
+                    "this host delivers isolation class "
+                    f"{effective!r}, which has no filesystem boundary (the host "
+                    "filesystem is reachable). The default requires at least "
+                    f"{DEFAULT_ISOLATION_CLASS!r}. Install bubblewrap for OS "
+                    "isolation, or name the class this run accepts "
+                    "(--sandbox-isolation none)."
+                )
+            else:
+                fail(
+                    f"shell_isolation={isolation!r} was requested but this host "
+                    f"delivers {effective!r}. Name the class this host actually "
+                    "provides, or fix the host (install bubblewrap for 'os')."
+                )
         try:
             from tools.parallel import clamp_parallel_tools
 
@@ -515,6 +619,7 @@ class RuntimeConfig:
             "halt_on_denial": self.halt_on_denial,
             "parallel_tools": self.parallel_tools,
             "shell_backend": self.shell_backend,
+            "shell_isolation": self.shell_isolation,
             "shell_seccomp": self.shell_seccomp,
             "shell_capdrop": self.shell_capdrop,
             "shell_landlock": self.shell_landlock,
@@ -2265,6 +2370,7 @@ class AgentRuntime:
             "policy_revision": config.policy_revision,
             "protected_prefixes": list(config.tool_limits.protected_prefixes),
             "shell_backend": config.shell_backend,
+            "shell_isolation": config.shell_isolation,
             "shell_seccomp": config.shell_seccomp,
             "shell_capdrop": config.shell_capdrop,
             "shell_landlock": config.shell_landlock,
@@ -2272,16 +2378,32 @@ class AgentRuntime:
             "session_content_mode": "omitted" if config.redact_session_content else "recorded",
         }
         try:
-            from tools.os_sandbox import probe_capabilities, resolve_backend
+            from tools.os_sandbox import (
+                isolation_class_detail,
+                probe_capabilities,
+                resolve_backend,
+                resolve_isolation_class,
+            )
 
             caps = probe_capabilities()
             chosen = resolve_backend(config.shell_backend, capabilities=caps)
+            # The CLASS, not just the backend: "process" alone cannot tell a
+            # filesystem-confined run from one where the host filesystem is
+            # reachable.  This is the fact an auditor reads, so it is
+            # recorded next to the backend rather than left to be inferred.
+            isolation_class = resolve_isolation_class(
+                config.shell_backend, capabilities=caps
+            )
             init_data["sandbox"] = {
                 "backend": chosen,
                 "isolation": "os" if chosen == "bwrap" else "process",
+                "isolation_class": isolation_class,
+                "isolation_acknowledged": config.shell_isolation,
                 "bwrap_usable": caps.bwrap_usable,
-                "detail": caps.bwrap_detail if chosen == "bwrap" else (
-                    "process backend: cwd+env only; host FS reachable without bwrap"
+                "detail": (
+                    isolation_class_detail(isolation_class, capabilities=caps)
+                    if chosen != "bwrap"
+                    else caps.bwrap_detail
                 ),
             }
         except Exception:  # noqa: BLE001 - init must not fail because of a probe
@@ -4481,6 +4603,7 @@ class AgentRuntime:
             "skill_digests": self.config.skill_digests,
             "runtime": self,
             "shell_backend": self.config.shell_backend,
+            "shell_isolation": self.config.shell_isolation,
             "shell_seccomp": self.config.shell_seccomp,
             "shell_capdrop": self.config.shell_capdrop,
             "shell_landlock": self.config.shell_landlock,
@@ -4891,6 +5014,7 @@ class AgentRuntime:
             compaction_keep_messages=self.config.compaction_keep_messages,
             tool_limits=self.limits,
             shell_backend=self.config.shell_backend,
+            shell_isolation=self.config.shell_isolation,
             shell_seccomp=self.config.shell_seccomp,
             shell_capdrop=self.config.shell_capdrop,
             shell_landlock=self.config.shell_landlock,

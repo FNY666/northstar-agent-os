@@ -64,6 +64,11 @@ class CodeCliTests(unittest.TestCase):
             "--seccomp", "off",
             "--capdrop", "off",
             "--landlock", "off",
+            # `--landlock off` means no path layer, so the effective
+            # isolation class is `none`. The host acknowledges that
+            # explicitly rather than the class being discovered
+            # silently (P1-3).
+            "--sandbox-isolation", "none",
             "--no-policy-file",
             "--no-workspace-agents",
             "--no-skills",

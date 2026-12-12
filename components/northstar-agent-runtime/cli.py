@@ -554,6 +554,19 @@ def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
             ),
         )
         execution.add_argument(
+            "--sandbox-isolation",
+            choices=("auto", "os", "fs", "none"),
+            default="auto",
+            help=(
+                "The isolation class this run is willing to accept: auto (refuse to start "
+                "unless this host delivers OS isolation), os (bwrap: mount + network "
+                "namespace), fs (Landlock path allowlist only — no namespace), or none "
+                "(no filesystem boundary; the host filesystem is reachable). Naming a "
+                "class is how a host acknowledges a weaker boundary, exactly as "
+                "--allow-tool Shell acknowledges the Shell tool itself."
+            ),
+        )
+        execution.add_argument(
             "--seccomp",
             choices=("auto", "on", "off"),
             default="auto",
@@ -790,6 +803,7 @@ def _print_dry_run(
         sandbox_note = sandbox_status_line(
             getattr(config, "shell_backend", "auto"),
             getattr(config, "shell_aggregate_resource_scope", "off"),
+            getattr(config, "shell_isolation", "auto"),
         )
     except Exception:  # noqa: BLE001
         sandbox_note = f"sandbox={getattr(config, 'shell_backend', 'auto')}"
@@ -1773,6 +1787,7 @@ def _run(args: argparse.Namespace) -> int:
     if egress_target_scope is not None:
         config_kwargs["egress_target_scope"] = egress_target_scope
     config_kwargs["shell_backend"] = getattr(args, "sandbox", "auto") or "auto"
+    config_kwargs["shell_isolation"] = getattr(args, "sandbox_isolation", "auto") or "auto"
     config_kwargs["shell_seccomp"] = getattr(args, "seccomp", "auto") or "auto"
     config_kwargs["shell_capdrop"] = getattr(args, "capdrop", "on") or "on"
     config_kwargs["shell_landlock"] = getattr(args, "landlock", "auto") or "auto"
