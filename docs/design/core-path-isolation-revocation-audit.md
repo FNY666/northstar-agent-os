@@ -171,18 +171,27 @@ output.
 
 #### What the ruleset actually reports
 
-The final scan over `components/` and `scripts/` reports **44 findings**, and
-the same 44 come out of the baseline commit's tree — the number is a property
-of the ruleset and the committed code, not of any window's uncommitted work:
+The scan over `components/` and `scripts/` reports **42 findings** as of
+this branch's HEAD, and the same 42 come out of the baseline commit's
+tree plus the P1-4 fix below — the number is a property of the ruleset and
+the committed code, not of any window's uncommitted work:
 
 ```
 $ semgrep scan --config .semgrep/northstar-security.yml components/ scripts/
-44 findings
+42 findings
   northstar-delete-outside-workspace  39
   northstar-landlock-disabled          2
-  northstar-shell-true                 2
   northstar-revocation-check-bypassed  1
 ```
+
+**This number was 44 when the report was first written.** The two findings
+that came off are the two `northstar-shell-true` hits, which were **P1-4**
+and which this branch has since fixed (see the finding below). The
+baseline commit's tree reports 44; this branch's tree reports 42, and the
+difference is exactly the fixed finding — not a change to the ruleset, not
+a narrowed exclusion set, and not a rule that stopped firing. The
+plant check still proves all 9 rules fire on every line of their planted
+defect, so the ruleset measures the same thing it measured before.
 
 Every one was read against the source rather than counted:
 
@@ -204,12 +213,12 @@ Every one was read against the source rather than counted:
 * The 1 `revocation-check-bypassed` hit is a module **self-check** in
   `safr_checkpoint.py`, asserting that a denied declaration cannot be
   assessed afterwards.
-* The 2 `shell-true` hits are real and are **finding 4** below.
 
-So the ruleset contributes **two** live findings, and the rest is either
-sound-by-inspection or a deliberate probe. That is the shape a security
-ruleset should have: a rule that fires 39 times on code that is correct is
-a rule that has been read, not a rule that has been tuned away.
+So the ruleset contributes **one** live finding now (P1-4 is fixed), and
+the rest is either sound-by-inspection or a deliberate probe. That is the
+shape a security ruleset should have: a rule that fires 39 times on code
+that is correct is a rule that has been read, not a rule that has been
+tuned away.
 
 ## Findings
 
@@ -412,6 +421,92 @@ injection surface is named at the call site rather than implied. If the
 shell must stay, the rule belongs in the checks: `northstar-shell-true` is
 already the Semgrep rule for it, and it fires on exactly these two sites.
 
+#### P1-4 is FIXED on this branch
+
+The first of the two options was taken, and the second was rejected
+because it keeps the surface: making the shell explicit at the call site
+still leaves a shell to inject into.
+
+**The contract.** A declared command — `StepPlan.commands` and
+`AuditCheck.command` — is an **argv line, not a shell script**. It is split
+with `shlex.split(..., posix=True)` and executed **without a shell**. The
+consequence is not a smaller blast radius but an absent one: the shell
+never sees the string, so the shell's *syntax* is never available to it.
+`;`, `&&`, `||`, `|`, `&`, `$(...)`, backticks and redirections are
+literal argument text, not operators. `true; touch /tmp/pwned` becomes the
+argv `("true;", "touch", "/tmp/pwned")` — three arguments to a program
+named `true;`, which does not exist, and no file is created.
+
+**Before → after, per site.**
+
+| Site | Before | After |
+|---|---|---|
+| `long_horizon.py:583` (executor) | `subprocess.run(command, shell=True, …)` | `subprocess.run(list(split_command(command)), shell=False, …)` |
+| `long_horizon.py:716` (auditor's check) | `subprocess.run(check.command, shell=True, …)` | `subprocess.run(list(split_command(check.command)), shell=False, …)` |
+
+**Where the contract is stated, so a caller sees it:** the module
+docstring's new "Command contract" section; `StepPlan`'s docstring;
+`AuditCheck`'s docstring; `ExecutorBackend`'s docstring; `AuditorBackend`'s
+docstring; and the public `split_command()` function, whose docstring is
+the normative statement of the rule. The module version pin moved
+`long-horizon.v1` → `long-horizon.v2` (the shape of every record is
+unchanged, so the *schema* pin did not move), and the two backend
+identities moved `executor.shell.v1` → `executor.argv.v2` and
+`auditor.commands.v1` → `auditor.argv.v2` — the latter because
+`backend_id` is persisted as the session checkpoint's `provider` label,
+and a label that says "shell" would be a lie after the fix.
+
+**A shell is still available, deliberately and visibly.** A caller that
+wants one names it: `sh -c "<script>"` is the argv
+`("sh", "-c", "<script>")`. The injection surface is then the caller's
+and it is at the call site, not implied by the shape of a string.
+
+**The teeth, and the revert check.** Two tests in
+`components/northstar-agent-runtime/tests/test_long_horizon_shell_free.py`:
+
+* a **guard** that parses the module's source with `ast` and refuses any
+  `shell=True` keyword argument, anywhere in the file (source, not
+  namespace: `subprocess.run`'s `shell` parameter defaults to `False`, so
+  a call that *omitted* the argument would be shell-free at runtime while
+  a call that *passes* `shell=True` is caught only by reading the text);
+* a **behavioural** test that a metacharacter payload does not execute
+  the injected command — asserted about the *file's existence*, not about
+  the step's verdict, because a step that failed loudly would still have
+  executed the injected command. There is one for the executor and one for
+  the auditor's check (a different caller, and the half that decides
+  whether a round becomes trusted state), plus one that sweeps the whole
+  metacharacter class.
+
+Both were run against the **pre-fix module** and both fail there: the
+guard reports the two `shell=True` sites, and the behavioural test watches
+the payload's file get created. That check was run in a scratch tree
+holding `git show HEAD:…/long_horizon.py` and the new test file, and it
+was confirmed that the reverted module was the one imported (12 failed
+assertions, 10 tests). The mutant was not left in.
+
+**The migration, and what it cost.** Three existing test commands used
+shell syntax and could not survive the argv form:
+
+* `printf 'MARKER\n' > marker.txt` and `printf 'fixed\n' > artifact.txt`
+  / `printf 'broken\n' > artifact.txt` became
+  `sh -c 'printf MARKER > marker.txt'` — the redirection is shell syntax,
+  so the command now names the shell explicitly.
+* `exit 3` became `sh -c 'exit 3'` — `exit` is a shell **builtin**, not a
+  program, so the argv form has no `exit` to find.
+
+The second of those is a real behaviour change, and it is worth stating
+plainly: **a shell builtin is no longer directly reachable.** `exit`,
+`cd`, `export`, `set`, `.` and the other builtins are reachable only by
+naming `sh`. The alternative — resolving builtins some other way — would
+have put a shell back into the picture under a name that does not say
+"shell", which is the failure this finding is about. The compensating
+change is that a **missing program is now a failed step, not a crash**:
+under `shell=True` a missing program was exit 127 (a failure); under the
+argv form `subprocess.run` raises `FileNotFoundError`, so the executor
+catches `OSError` and reports the step as failed with evidence, and the
+auditor reports the check as failed — never as a pass. A check that
+could not be run has not passed.
+
 ### P2-5 — `os/` does not exist as a directory; the "os isolation" path is `tools/os_sandbox.py`
 
 The brief asked for a core-path audit of "`os/` isolation". There is no
@@ -443,7 +538,7 @@ has no `CONFIG_SECCOMP_FILTER`").
 ### The semgrep gate is a ratchet, not a red build
 
 `semgrep ci --error` fails the job on findings. The repository's own
-ruleset reports **44 findings** on code that predates it (they are the
+ruleset reports **42 findings** on code that predates it (they are the
 triaged findings above), so a workflow that is red on its first run gets
 muted — which is worse than no workflow. The job therefore runs with
 `--baseline-commit` pinned to the commit the ruleset was introduced on, so
@@ -545,7 +640,7 @@ two, and the sealed ledger records both as `executed`.
 python3 scripts/check-semgrep-rules-can-fire.py
 
 # the scan -- this is the exact command the numbers above come from,
-# and it must report 44 findings and NO errors in the scan's `errors`
+# and it must report 42 findings and NO errors in the scan's `errors`
 # array. (An error there means a rule timed out and reported nothing
 # for that file; see "A rule that times out reports nothing" above.)
 semgrep scan --config .semgrep/northstar-security.yml \
@@ -559,13 +654,22 @@ semgrep scan --config .semgrep/northstar-security.yml \
 # the two P0 probes
 python3 scripts/audit-probes/fence_effect_probe.py
 python3 scripts/audit-probes/revocation_effect_probe.py
+
+# the P1-4 teeth: no shell=True in the module, and a metacharacter
+# payload does not run
+python3 -m unittest discover \
+  -s components/northstar-agent-runtime/tests \
+  -p 'test_long_horizon_shell_free.py'
 ```
 
-The exclusion set matters, and not only for speed: with a smaller set the
-scan reports **42** instead of 44, because the harness file itself carries
-three of its plants in source form and the `docs/` tree carries two
-findings. The number quoted in this report is the one from the command
-above.
+The exclusion set matters, and not only for speed: dropping the harness
+exclusion raises the scan's count from **42** to **45**, because the
+harness file itself carries three of its plants in source form. The
+`docs/` exclusion, by contrast, changes **nothing** here — there is no
+`docs/` directory under `components/` or `scripts/`, so it excludes no
+target. Both facts were measured rather than assumed, after the count
+moved from 44 to 42 when P1-4 was fixed. The number quoted in this
+report is the one from the command above.
 
 The probes live in `scripts/audit-probes/`. They only ever **read** the
 tree and write into a temporary directory, so they can be run against the
