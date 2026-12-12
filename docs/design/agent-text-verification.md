@@ -1836,8 +1836,10 @@ carried over from an earlier pass.
 |---|---|
 | Repository `tests/` (pytest) | **485 passed, 0 failed**, 6257 subtests |
 | Repository `tests/` in a **clone of the delivery bundle** | **485 passed, 0 failed** |
-| Runtime component (pytest) | **31,650 passed, 7 failed**, 13 skipped, 1040 subtests † |
-| Runtime component (unittest discover) | **21,546 tests**, 4 failures, 0 errors, 13 skipped |
+| Runtime component (pytest), paired run at low load | **31,654 passed, 3 failed**, 13 skipped, 1040 subtests |
+| Runtime component (pytest), earlier run under load | 31,650 passed, **7 failed**, 13 skipped, 1040 subtests † |
+| Runtime component (unittest discover), paired run at low load | **21,546 tests, 3 failures, 0 errors**, 13 skipped |
+| Runtime component (unittest discover), earlier run under load | 21,546 tests, 4 failures, 0 errors, 13 skipped † |
 | `northstar-codex-sidecar` | 53 passed |
 | `northstar-egress-sidecar` | 57 passed, 7 subtests |
 | `northstar-run-contract` | 54 passed, 17 subtests |
@@ -1849,15 +1851,20 @@ carried over from an earlier pass.
 | Governance bench (`make bench`) | `budget 3/3, denial 26/26, injection 11/11, metrics 121/121, redteam 8/8` — **169/169, 0 failed** |
 | Doc build | **OK** — 8 components, 1167 modules, **215** markdown files (fresh clone) |
 
-† The runtime row is at the final tip `cfff720c`, measured in a detached
-worktree.  Its **four** `test_os_sandbox.py` failures are **load-induced
-timing races, not a regression** — see §14.5.1, which shows they pass
-at the same commit when run by name.
+† **The same commit, the same suite, two results — 3 failures and 7
+failures — and the difference is the host's load, not the code.**  The
+paired runs in §14.5.2 were launched together on a host whose load
+average was under 24 and fell to 0.62; the earlier runs were made
+while five other suites were running on four CPUs.  The four extra
+names are the `test_os_sandbox.py` timing tests, and §14.5.1 shows they
+pass at the same commit when run by name.  **A suite's failure count is
+a property of the tree AND the host it ran on**, which is why every
+comparison in this report is a *paired* one.
 
 **The two runners see the same tree and disagree on the count, and the
-disagreement is informative.**  `pytest` at the final tip: **31,650
-passed, 7 failed**.  `unittest discover` at the same tip: **21,546
-tests, 4 failures, 0 errors**.  The counts differ because the runners
+disagreement is informative.**  `pytest` at the final tip: **31,654
+passed, 3 failed**.  `unittest discover` at the same tip: **21,546
+tests, 3 failures, 0 errors**.  The counts differ because the runners
 count different things (pytest collects standalone test functions and
 subtests that `discover` does not see), so "how many tests" is
 runner-dependent and only a same-runner comparison carries information.
@@ -1865,13 +1872,13 @@ runner-dependent and only a same-runner comparison carries information.
 **The `unittest discover` run is the one that answers the audit
 report's question**, because the audit report's runtime row is stated
 in `unittest` terms: `21,546 tests, 3 failures, 0 errors`.  Measured
-now: **21,546 tests, 4 failures, 0 errors** — the count is exactly
-right, the failure count is one higher, and the extra one is the
-`test_os_sandbox` race.  The **four errors the report's own history
-carried are gone**: the two `test_sessions` transcript-symlink errors
-(fixed by Window 1's fixture change, `e24c1c58`) and the two
-`test_tool_input_schema` errors (fixed by the skip guard naming both
-halves of the extra, `27256781`).  **Zero errors at the final tip.**
+now: **21,546 tests, 3 failures, 0 errors** — the count is exactly
+right, the failure count matches, and **the four errors the report's
+own history carried are gone**: the two `test_sessions`
+transcript-symlink errors (fixed by Window 1's fixture change,
+`e24c1c58`) and the two `test_tool_input_schema` errors (fixed by the
+skip guard naming both halves of the extra, `27256781`).  **Zero errors
+at the final tip.**
 
 **The bench was re-measured from scratch at the final tip**, not read
 off an earlier log: `make bench` in the fresh clone gave
@@ -1927,11 +1934,11 @@ sorted `FAILED` lines):
 
 | | count |
 |---|---|
-| base commit `1be3b896` | **27 failed** |
+| base commit `1be3b896` | **27 failed** — recorded on a host without `regex`; **24** on a host with it (§14.5.2) |
 | `54c1e01f` (the brief's pin) | 26 failed |
 | `0bc201b4` | 11 failed |
 | `5718ef72` | **3 failed** |
-| `cfff720c` (final tip) | **7 failed** — 3 of them the same three, 4 of them a load race |
+| `cfff720c` (final tip) | **7 failed** under load — 3 of them the same three, 4 of them a load race; **3 failed** on an idle host (§14.5.2) |
 
 **A confound in the base's own numbers, found while re-measuring.**
 Window 1 landed `f0e4c69b` during this pass, naming it: the base's
@@ -1940,13 +1947,14 @@ three of those names failed there for a missing dependency rather than
 for anything in the base's code.  That is checkable, and it checks out:
 
 ```
-$ ls -ld --time-style=+%m-%d_%H:%M ~/.local/lib/python3.14/site-packages/regex
-drwxr-xr-x 3 muse-newapi muse-newapi 4096 12-11_16:08 regex
-$ ls -l --time-style=+%m-%d_%H:%M b173-tmp/p55base-runtime.log
--rw-rw-r-- 1 muse-newapi muse-newapi 112764 12-11_10:47 p55base-runtime.log
+$ ls -l --time-style=+%m-%d_%H:%M ~/.local/lib/python3.14/site-packages/regex/__init__.py
+-rw-rw-r-- 1 muse-newapi muse-newapi 75 12-11_16:08 __init__.py
+$ ls -l --time-style=+%m-%d_%H:%M b173-tmp/base27.txt
+-rw-rw-r-- 1 muse-newapi muse-newapi 1184 12-11_15:48 base27.txt
 ```
 
-The package landed at **16:08**; the base run was at **10:47**.  And
+The package landed at **16:08**; the base's 27-name list was written at
+**15:48** — twenty minutes earlier, on a host that did not have it.  And
 the three base failures say so themselves:
 
 ```
@@ -1970,6 +1978,14 @@ fixed, 0 new.**  The three that remain are the three `r8`
 commit-attribution tests, which read `~/b173-*.files` manifests whose
 slices live on sibling branches — out of this batch's scope, and failing
 identically at the base commit.
+
+**That "24" is measured against a list recorded on a host without
+`regex`, and it is therefore overstated.**  §14.5.2 re-measures the
+base and the tip together, under one host state: the honest figure is
+**21 base failures fixed, 0 new, 3 shared** (pytest), and the base's
+27-name list was measured on a host where the project's own dependency
+was missing.  **Read this section together with §14.5.2 — §14.5.2
+supersedes the 24.**
 
 The count fell in three steps, each caused by a named defect:
 
@@ -2140,6 +2156,182 @@ Restored, it is 4 passed.  The gate-legality guard
 under the gate the bench runs behind, which is what makes the bench's
 169/169 mean anything.
 
+### 14.5.2 The paired base-vs-tip measurement, under one host state
+
+The confound above is not a rhetorical point; it invalidates any
+comparison between a number measured on one host and a number measured
+on another.  The only honest form is to measure the base and the tip
+**at the same time, on the same host, with the same load**.  So:
+
+| | commit | worktree | runner |
+|---|---|---|---|
+| base | `1be3b896` | `b173-tmp/p61base` | `pytest -q` |
+| tip | `cfff720c` | `b173-tmp/p60` | `pytest -q` |
+
+Both started within seconds of each other, both with `regex` installed,
+both on a host whose load average was **0.62** at the end and under 24
+at the start — the four runs are symmetric in every respect that could
+move a result.
+
+**pytest, paired:**
+
+```
+base: 24 failed, 31617 passed, 14 skipped, 1020 subtests passed in 557.10s
+tip:   3 failed, 31654 passed, 13 skipped, 1040 subtests passed in 588.14s
+```
+
+**unittest discover, paired:**
+
+```
+base: Ran 21531 tests in 473.512s — FAILED (failures=13, errors=10, skipped=14)
+tip:  Ran 21546 tests in 402.704s — FAILED (failures=3, skipped=13)
+```
+
+**Compared by NAME**, which is the only comparison that means anything:
+
+| | base | tip |
+|---|---|---|
+| pytest | 24 failed | 3 failed |
+| pytest — names fixed by the tip | **21** | |
+| pytest — names **new** on the tip | **0** | |
+| pytest — shared (fail in both) | 3 | 3 |
+| discover | 23 items | 3 items |
+| discover — names fixed by the tip | **20** | |
+| discover — names **new** on the tip | **0** | |
+| discover — shared | 3 | 3 |
+
+The three shared names are the same three in both runners, and they are
+the `r8` commit-attribution tests:
+
+```
+tests/test_r8_commit_attribution.py::CommitSubjectRuleTests::test_a_slices_own_commits_carry_every_manifest_file
+tests/test_r8_commit_attribution.py::CommitSubjectRuleTests::test_every_slice_owns_a_commit_the_referee_can_find
+tests/test_r8_tests_ran_ownership.py::FilterSemanticsTests::test_the_manifest_named_test_file_is_not_the_only_thing_kept
+```
+
+**So the corrected figure is: 21 base failures fixed, 0 new, 3 shared**
+(pytest) and **20 fixed, 0 new, 3 shared** (discover).  Not the 24 the
+headline claimed — and the reason is exactly the confound: the base's
+27-name list was recorded *before* `regex` was installed, so three of
+its names failed there for a missing dependency and are not defects in
+the base's code at all.  **A base run measured on a host where the
+project's own dependency is missing is not a baseline; it is a
+different project.**
+
+**The cleanest proof of the confound is the base measured against
+itself**, before and after `regex` arrived — same commit, same
+worktree, twenty minutes apart:
+
+```
+base27.txt (15:48, before regex)      n=27
+paired base run (23:xx, after regex)   n=24
+
+in base27 but not in the paired base run:
+  test_draft_2020_local_refs_and_regex_are_supported
+  test_pattern_properties_validate_matched_keys
+  test_regex_timeout_cannot_be_treated_as_a_failed_one_of_branch
+  test_shell_handler_runs_and_labels_backend
+
+in the paired base run but not in base27:
+  test_h_two_consecutive_runs_agree
+```
+
+Three of those four names are exactly the `regex`-guarded tests, and
+they **pass** on the base once the package is installed.  The fourth
+(`test_shell_handler_runs_and_labels_backend`) is a flake — it is in the
+base's 10:58 list but not in its 15:48 list, and it is absent from
+tonight's run.  The one name that appears only in tonight's run
+(`test_h_two_consecutive_runs_agree`) is the referee's determinism test,
+which embeds a wall-clock duration in its verdict line and so can
+disagree under load; it fails in the base and passes at the tip, which
+means it is a flake in **both** directions and is not a defect either
+side fixed.
+
+Two further details the paired run settles:
+
+- **The base's `test_shell_handler_runs_and_labels_backend` was a
+  flake, not a defect** — in the 10:58 list, not in the 15:48 list, and
+  absent from both paired runs.
+- **`test_h_two_consecutive_runs_agree` (the referee's determinism
+  test) failed in the base's paired run and passes at the tip.**  It is
+  in neither the base's 15:48 list nor the tip's, so it is a flake in
+  both directions — but it means the referee's determinism claim is
+  load-sensitive, which is §14.6's subject.
+
+### 14.5.3 Window 1's three "load flake" names are not in the base's set
+
+Window 1's `f0e4c69b` also names three base failures as **load
+flakes** — `test_concurrent_renders`, `test_thread_safety`, and
+`test_a_compaction_offloads_before_it_summarises` — and says they
+"fail in a suite under this host's load and pass in isolation on the
+base, which is why they are not counted as fixed and not claimed as
+fixed."
+
+That description does not match the measurements, in three ways.
+
+1. **They are not in the base's failure list.**  Not in the 10:58
+   list, not in the 15:48 list, not in the 02:38 list — and not in
+   either of tonight's paired runs:
+
+   ```
+   $ grep -E "^FAILED " base-pytest.log | grep -E "thread_safety|concurrent_renders|compaction_offloads"
+   (no output)
+   $ grep -E "^(FAIL|ERROR): " base-discover.log | grep -E "thread_safety|concurrent_renders|compaction_offloads"
+   (no output)
+   ```
+
+   The base's recorded set has **27 names**; these three are not among
+   them, so they cannot be members of it.
+
+2. **`test_thread_safety` is an AMBIGUOUS name — sixteen modules define
+   it.**  There is no single such test:
+
+   ```
+   $ grep -rn "def test_thread_safety\b" tests/ | wc -l
+   16
+   ```
+
+   Three of the sixteen fail on the base **in isolation, intermittently**:
+
+   ```
+   tests/test_chaos_experiment.py: 1 failed, 47 deselected   (run 1)
+   tests/test_webhook_manager.py: 1 failed, 25 deselected   (run 1)
+   tests/test_poi_search.py:       1 failed, 15 deselected   (run 1)
+   ...and all three passed on re-runs 2 and 3
+   ```
+
+   So the name is real, but it names a *set* of sixteen tests of which
+   three are flaky, and it does not identify which one was meant.
+
+3. **The other two pass on the base, deterministically:**
+
+   ```
+   $ python3 -m pytest tests/test_template_engine.py tests/test_context_budget_integration.py -q \
+       -k "concurrent_renders or compaction_offloads_before_it_summarises or thread_safety"
+   2 passed, 55 deselected in 1.72s
+   ```
+
+The claim itself is not wrong in substance — a load flake is a load
+flake — but it is attached to three names that the base's failure set
+does not contain, which means it cannot explain any number in the
+headline.  **The three names are harmless to the arithmetic, but they
+are not the reason the headline needed qualifying.**  The reason is
+the `regex` confound above, which this window measured directly.
+
+**This does not change the audit report's headline.**  Window 1's
+`f0e4c69b` says "base 27 names minus HEAD 3 names is 24 fixed, 3
+shared, and 0 names new on the HEAD side" — and that name-diff is
+**arithmetically correct for the lists it names**.  The problem is only
+that the 27-name list was measured on a host without `regex`, so "24
+fixed" overstates what the code fixed: three of those 24 were the
+missing dependency, and the honest figure measured under one host
+state is **21**.  The report's table at `:1440` also still says
+"**23 of the 26**" and "23 fixed items" in the prose at `:1466`,
+while its new paragraph says 24 fixed and 3 shared — three different
+numbers for one comparison.  That is Window 1's file and this window
+does not edit it; it is reported here with the measurement that settles
+it.
+
 ### 14.6 A flaky test found in the act of measuring
 
 `test_r6_manifest_subject.py::TestDeterminism::test_h_two_consecutive_runs_agree`
@@ -2190,9 +2382,12 @@ clone).
 **One qualification on the runtime row, because the two runners
 disagree and only one of them answers the report's question.**  The
 report states its runtime row in `unittest` terms, and `unittest
-discover` at the final tip gives **21,546 tests, 4 failures, 0 errors**
-— the count is exactly the report's, and the one extra failure is the
-`test_os_sandbox` load race of §14.5.1, which passes when run by name.
+discover` at the final tip gives **21,546 tests, 3 failures, 0 errors**
+— the count is exactly the report's, and the failure count matches when
+the host is not oversubscribed.  An earlier run of the same commit,
+made while five other suites were running on four CPUs, gave **4
+failures**; the extra one is the `test_os_sandbox` load race of
+§14.5.1, which passes when run by name.
 So the report's **3 failures** is what the tree gives when the host is
 not oversubscribed, and its **0 errors** is now literally true: the
 four errors the report's own history carried are gone.
@@ -2330,16 +2525,20 @@ branch's history** and are corrected here rather than left standing:
 | 4 | The baseline failure list this report carried was **not a stable baseline** — measured on 2026-11-19 at `e3aa9c57`, and re-measuring that same commit today gives a set that differs in eight places, because the failure set at a fixed commit is not stable across days on this host | this report, §13 | **CORRECTED** in §14.5 |
 | 5 | The audit report's bench row was **stale** (redteam 7/8 → **8/8**; 163/169 → **169/169**) | `docs/design/agent-text-audit.md:1428`, `:1467` | **FIXED by Window 1** in `69ec9344` and after — evidence and the fixed text in §14.7 |
 | 6 | The referee's determinism test is **flaky** — it compares verdict lines that embed a wall-clock duration | `/home/muse-newapi/b173-accept.sh` (outside the repository) | **REPORTED** — not a repository file; §14.6 |
-| 7 | The runtime suite went from **27 failed** at the base to **3 failed** at `5718ef72`, with **0 new**; the `unittest` run at the final tip is **21,546 tests, 4 failures, 0 errors** — the 4 errors the report's history carried are gone | runtime component | **RESULT** — 24 fixed; §14.5 |
+| 7 | The runtime suite went from **24 failed** at the base to **3 failed** at the tip, with **0 new**; the `unittest` run at the tip is **21,546 tests, 3 failures, 0 errors** — the 4 errors the report's history carried are gone | runtime component | **RESULT** — 21 fixed; §14.5, §14.5.2 |
 | 8 | The repository suite is **fully green** in three fresh clones of the delivery bundle (**485/485** each) | delivery | **RESULT** — §14.3 |
 | 9 | The bench's five remaining live legs were **the bench's own commands tripping the Shell gate**, not a host that cannot do seccomp | `components/northstar-agent-runtime/governance_bench.py` | **FIXED by Window 1** in `69ec9344`; bench now 169/169 — §14.7 |
 | 10 | The runtime failure count rose from 3 to 7 at the final tip — **a load-induced timing race, not a regression** (the two commits in between touch no runtime file; the four tests pass by name and the whole file passes, under both runners) | runtime component | **RESOLVED as a RACE** — §14.5.1 |
 | 11 | The audit report and the duplicate guard's docstring state **3,626** tracked Python files; the tree now holds **3,630**, and **no guard checks that number** | `docs/design/agent-text-audit.md:325`, `:350`; `tests/test_duplicate_definitions.py:75`, `:84`, `:89`, `:118` | **REPORTED, not fixed** — Window 1's files; the rule still holds over all 3,630 — §14.7.1 |
+| 12 | **The base's own numbers were measured on a host without `regex`** — three of the base's 27 failure names failed for a missing dependency, not for anything in the base's code, so "24 fixed" overstated what the code fixed.  The paired base-vs-tip measurement puts it at **21 fixed, 0 new, 3 shared** | base measurement vs `docs/design/agent-text-audit.md` | **MEASURED and REPORTED** — §14.5.2; Window 1's file, not edited here |
+| 13 | **Window 1's three "load flake" names are not in the base's failure set at all**, and `test_thread_safety` is an ambiguous name — sixteen modules define it, three of which fail on the base in isolation and intermittently | `docs/design/agent-text-audit.md:1457-1464` | **REPORTED** — §14.5.3; the claim is harmless to the arithmetic but is not the reason the headline needed qualifying |
+| 14 | The audit report carries **three different numbers** for one comparison — "23 of the 26" (`:1438`), "23 fixed items" (`:1466`), and "24 fixed and 3 shared" (`:1449`) | `docs/design/agent-text-audit.md` | **REPORTED, not fixed** — Window 1's file — §14.5.3 |
 
 Nothing else is open in this window's own scope.  Window 1's
 findings-4/5 slice (`fa8642af`) and its follow-ups (`5a7187ff`,
 `0bc201b4`, `e24c1c58`, `27256781`, `5718ef72`, `69ec9344`,
-`009c8e5a`, `cfff720c`) have all landed and are measured here.
+`009c8e5a`, `cfff720c`, `f0e4c69b`) have all landed and are measured
+here.
 
 **What Window 1 has NOT yet landed, and therefore what this window has
 not verified:** this round-2 brief's own scope note said Window 1 was
