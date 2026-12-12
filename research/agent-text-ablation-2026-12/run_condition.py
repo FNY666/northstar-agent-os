@@ -326,15 +326,6 @@ def _frontmatter(path: Path) -> tuple[str, str]:
     return str(fields.get("name", "")), str(fields.get("description", ""))
 
 
-def _skill_body(name: str) -> str:
-    """The body of a skill, by name, from the snapshot."""
-    for skill_file in sorted(_TEXTSETS.rglob("SKILL.md")):
-        skill_name, _description = _frontmatter(skill_file)
-        if skill_name == name:
-            return _read(skill_file)
-    return ""
-
-
 def run_condition(
     *,
     task_id: str,

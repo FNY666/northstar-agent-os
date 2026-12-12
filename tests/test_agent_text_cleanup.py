@@ -121,6 +121,39 @@ def _dead_imports(source: str) -> list[tuple[str, int]]:
     return dead
 
 
+def _dead_functions(sources: dict[str, str]) -> list[tuple[str, str, int]]:
+    """The module-level functions no module in the package ever calls.
+
+    The reachability check is AST-based, not a substring search: a
+    ``def run()`` must not be called dead just because some other
+    function is named ``run_condition``.  A ``def`` node does not
+    introduce an ``ast.Name``, so every ``ast.Name`` and every
+    ``ast.Attribute`` in the package is a real reference, and a
+    function whose name never appears among them is unreachable.
+
+    A cross-module call (``ablation.score_from_checks(...)``) shows up
+    as an ``ast.Attribute``, and a same-module call shows up as an
+    ``ast.Name``, so both count as reachable.
+    """
+    referenced: set[str] = set()
+    for source in sources.values():
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Name):
+                referenced.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                referenced.add(node.attr)
+    dead: list[tuple[str, str, int]] = []
+    for name, source in sources.items():
+        for node in ast.parse(source).body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if node.name.startswith("__"):
+                continue
+            if node.name not in referenced:
+                dead.append((name, node.name, node.lineno))
+    return dead
+
+
 class SourceDirsResolveTests(unittest.TestCase):
     """A coverage list must name directories that exist."""
 
@@ -191,6 +224,55 @@ class NoDeadImportsTests(unittest.TestCase):
             "json",
             dict(_dead_imports(used_plant)),
             "the checker called a USED import dead",
+        )
+
+
+class NoDeadFunctionsTests(unittest.TestCase):
+    """A function the package ships and nobody calls is dead weight."""
+
+    def test_the_harness_modules_have_no_dead_function(self):
+        """No module-level function in the harness is unreachable."""
+        modules = sorted(HARNESS.glob("*.py"))
+        self.assertGreater(len(modules), 5, "the harness is missing")
+        sources = {
+            module.name: module.read_text(encoding="utf-8") for module in modules
+        }
+        dead = _dead_functions(sources)
+        self.assertEqual(
+            [],
+            dead,
+            "these functions are never called anywhere in the harness "
+            "package:\n  "
+            + "\n  ".join(
+                "%s:%d %s()" % (module, line, name)
+                for module, name, line in dead
+            ),
+        )
+
+    def test_the_checker_notices_a_dead_function(self):
+        """The control: the check above is shown able to fail.
+
+        The same routine is fed a package with a deliberately unreachable
+        function, and one whose function IS called, so the check cannot
+        pass for the wrong reason.
+        """
+        dead_plant = {
+            "a.py": "def used():\n    return 1\n",
+            "b.py": "import a\n\ndef go():\n    return a.used()\n",
+            "c.py": "def never_called():\n    return 2\n",
+        }
+        dead = dict((name, line) for _mod, name, line in _dead_functions(dead_plant))
+        self.assertIn("never_called", dead, "the checker missed a dead function")
+        self.assertNotIn("used", dead, "the checker called a CROSS-MODULE call dead")
+
+        same_module_plant = {
+            "a.py": "def helper():\n    return 1\n\ndef go():\n    return helper()\n",
+        }
+        dead = dict(
+            (name, line) for _mod, name, line in _dead_functions(same_module_plant)
+        )
+        self.assertNotIn(
+            "helper", dead, "the checker called a SAME-MODULE call dead"
         )
 
 
