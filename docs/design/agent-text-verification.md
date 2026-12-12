@@ -2510,7 +2510,7 @@ Every failure in this batch that was attributed to "this kernel has no
 seccomp" was a bug in the repository, in the probe's unrewound filter
 fd.  The kernel was being blamed by name for a defect three files away.
 
-#### 14.7.1 A second drift the window found, and did NOT fix: the tracked-Python count
+### 14.7.1 A second drift the window found, and did NOT fix: the tracked-Python count
 
 The audit report states a file count in three places —
 `docs/design/agent-text-audit.md:325` ("**299 of 3,626 tracked Python
@@ -2560,7 +2560,31 @@ Window 1 has already applied twice (`repository_total_drift`,
 not to this window's.  Editing the prose without adding the guard
 would fix today's number and leave the rot in place.
 
-### 14.7.2 The ablation README's claims, re-derived from the artefacts
+### 14.7.2 The audit report's §8.1 scope claims, re-checked against the tree
+
+§8.1 is the audit report's argument for why its three remaining
+runtime failures are **out of scope** rather than fixed or hidden.  An
+argument like that is worth nothing if it is prose, so each of its
+checkable claims was re-run against the pinned tree:
+
+| the report claims | checked | result |
+|---|---|---|
+| "The r8 test files are **not in `main` at all**" | `git ls-tree -r --name-only main \| grep r8` | **0** — holds |
+| the three failures are about slices on **sibling branches** | `git merge-base --is-ancestor` for `batch-173-completion-proof`, `-northstar-expand-search-round2`, `-memory-provenance-axis`, `-compaction-loss-bench` | all four **exist and are NOT ancestors** of HEAD — holds |
+| "The third failure names a file … `test_agent_boundary.py`, that **does not exist in this tree at all**" | `git ls-files \| grep -c test_agent_boundary.py` | **0** — holds |
+| "the evidence is that `git diff --name-only 1be3b896 HEAD` touches **no `r8` file at all**" | same, counted | **0** — holds |
+| the three remaining failures are the three `r8` tests | the tip's paired pytest run | exactly those three names — holds |
+| the bench's **six** base failures are **all fixed** | `make bench` in the bundle clone | all six now `✓` — `denial.seccomp_filter_live_on_process`, `denial.seccomp_payload_cannot_loosen`, `metrics.capdrop_deny_all_live`, `metrics.capdrop_escalation_eperm`, `metrics.capdrop_payload_cannot_loosen`, `redteam.context_stale_approval_not_replayable` |
+
+**The scope argument holds, and it holds for the right reason.**  The
+three failures are not suppressed, not skipped, and not weakened: they
+are the **referee's** checks, running against a branch that
+deliberately holds one slice, and they fail at the base commit and at
+the tip **identically**.  Fixing them would mean merging five sibling
+branches into this one, or weakening an assertion — and the audit
+report says so itself rather than pretending they are green.
+
+### 14.7.3 The ablation README's claims, re-derived from the artefacts
 
 `research/agent-text-ablation-2026-12/README.md` is the other file
 that names numbers, and the brief's §5 asks for drift in *any* such
