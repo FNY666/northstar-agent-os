@@ -20,7 +20,24 @@ record count. The envelope is signed with the operator's Ed25519 key (the
 same vendored ``ed25519`` module the feed signatures use). The PAE
 (pre-authentication encoding) follows secure-systems-lab/dsse v1.0.0::
 
-    PAE(type, body) = "DSSEv1" + SP + len(type) + SP + type + SP + len(body) + SP + body
+    PAE(type, body) = "DSSEv1" + SP + LEN(type) + SP + type + SP + LEN(body) + SP + body
+    LEN(s)           = ASCII decimal encoding of the BYTE length of s
+
+Two details of that definition are load-bearing, and both were got wrong
+here at first:
+
+* ``LEN`` counts BYTES, not characters.  The PAE is over
+  ``UTF8(PAYLOAD_TYPE)``, so the length is the length of the UTF-8
+  encoding.  Counting characters instead produces bytes that a
+  conforming verifier parses as a *different* payload type and a
+  *different* body — which breaks the type binding the PAE exists to
+  provide.  (Northstar's own payload type is pure ASCII, so the two
+  counts agree for it; the bug is latent here, and real for any
+  non-ASCII payload type.)
+* The envelope's base64 fields may use EITHER alphabet — standard
+  (``+/``) or URL-safe (``-_``).  DSSE: "verifiers MUST accept either".
+  Python's ``base64.b64decode`` rejects the URL-safe alphabet, so
+  :func:`_b64decode` accepts both.
 
 Trust assumptions (also in ``docs/concepts/audit-proof-spec.md``):
 
@@ -71,9 +88,59 @@ class RekorError(Exception):
 
 
 def pae(payload_type: str, payload: bytes) -> bytes:
-    """DSSE v1.0.0 pre-authentication encoding (the exact bytes signed)."""
-    head = f"DSSEv1 {len(payload_type)} {payload_type} ".encode("utf-8")
-    return head + b" ".join([str(len(payload)).encode("ascii"), payload])
+    """DSSE v1.0.0 pre-authentication encoding (the exact bytes signed).
+
+    The two lengths are **byte** lengths.  DSSE defines the PAE over
+    ``UTF8(PAYLOAD_TYPE)`` and ``LEN(s) = ASCII decimal encoding of the
+    byte length of s``, so the payload type's length is the length of
+    its UTF-8 encoding, not the number of characters in it.
+
+    The distinction is not cosmetic.  A character count makes the
+    encoding ambiguous: for a non-ASCII payload type the bytes this
+    produces are the bytes a conforming verifier computes for a
+    *different* payload type, so ``payloadType`` is no longer bound
+    into the signature and the DSSE type-binding guarantee is gone.
+    (This is the same family of defect as CVE-2026-48758, where
+    ``@sigstore/core``'s PAE let a mutated ``payloadType`` keep a
+    passing signature.)
+
+    Northstar's own payload type is ASCII, so for it the two counts
+    agree — but the encoder must still be right for the type it is
+    handed, because the payload type is the thing that says how to
+    interpret the payload.
+    """
+    type_bytes = payload_type.encode("utf-8")
+    return b" ".join(
+        [
+            b"DSSEv1",
+            str(len(type_bytes)).encode("ascii"),
+            type_bytes,
+            str(len(payload)).encode("ascii"),
+            payload,
+        ]
+    )
+
+
+def _b64decode(data: str | bytes) -> bytes:
+    """Decode base64 in EITHER alphabet, as DSSE requires.
+
+    DSSE: "Either standard or URL-safe base64 encodings are allowed.
+    Signers may use either, and verifiers MUST accept either."
+
+    Python's :func:`base64.b64decode` accepts only the standard alphabet
+    (``+/``), and it does so DANGEROUSLY: it silently DISCARDS the
+    characters it does not recognise, so a URL-safe payload decodes to
+    the WRONG BYTES rather than failing.  A verifier that quietly
+    decodes to the wrong payload is worse than one that refuses.
+
+    So ``altchars`` maps the URL-safe pair onto the standard one, which
+    makes both alphabets decode to the same bytes, and ``validate=True``
+    rejects anything outside the union of the two instead of dropping
+    it.  The two alphabets agree on every string that contains none of
+    ``+/`` or ``-_``, so the result is unambiguous.
+    """
+    raw = data.encode("ascii") if isinstance(data, str) else bytes(data)
+    return base64.b64decode(raw, altchars=b"-_", validate=True)
 
 
 def ed25519_spki_pem(public_key: bytes) -> str:
@@ -293,6 +360,20 @@ def verify_anchor_offline(anchor: dict[str, Any], *, head_chain_hash: str) -> tu
     try:
         if anchor.get("anchor") != ANCHOR_RECORD_VERSION:
             return False, "not a northstar rekor anchor record"
+        payload_type = anchor.get("payload_type", PAYLOAD_TYPE)
+        if payload_type != PAYLOAD_TYPE:
+            # DSSE: "Reject if PAYLOAD_TYPE is not a supported type."  The
+            # payload type says how to interpret the payload, so an
+            # anchor that claims a type Northstar does not implement is
+            # not an anchor about this statement -- it is a statement
+            # about something else, wearing this one's record.  The
+            # signature check below would also fail for any type that
+            # was not the one signed, so this is a clearer refusal than
+            # a confusing "signature invalid".
+            return False, (
+                "anchor claims an unsupported payload type "
+                f"({payload_type!r}); this build understands {PAYLOAD_TYPE!r}"
+            )
         payload_dict = anchor["payload"]
         payload = json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
         if hashlib.sha256(payload).hexdigest() != anchor.get("payload_sha256"):
@@ -305,8 +386,8 @@ def verify_anchor_offline(anchor: dict[str, Any], *, head_chain_hash: str) -> tu
         from ed25519 import verify as ed_verify
 
         pubkey = bytes.fromhex(anchor["pubkey"])
-        signature = base64.b64decode(anchor["signature"])
-        if not ed_verify(pubkey, pae(anchor.get("payload_type", PAYLOAD_TYPE), payload), signature):
+        signature = _b64decode(anchor["signature"])
+        if not ed_verify(pubkey, pae(payload_type, payload), signature):
             return False, "anchor DSSE signature invalid (not made by the claimed key)"
         return True, (
             f"anchor signature ok, head {str(head_chain_hash)[:16]}… pinned at "
@@ -336,7 +417,7 @@ def verify_anchor_in_log(
         return False, "anchor record has no usable log_index"
     entry = retrieve_by_index(url, log_index, timeout=timeout)
     try:
-        stored = json.loads(base64.b64decode(entry["body"]).decode("utf-8"))
+        stored = json.loads(_b64decode(entry["body"]).decode("utf-8"))
         spec = stored["spec"]
         payload_hash = spec["payloadHash"]["value"]
         verifier_b64 = spec["signatures"][0]["verifier"]
@@ -347,7 +428,7 @@ def verify_anchor_in_log(
     # The stored verifier is the base64 PEM we submitted; compare against
     # the anchor's pubkey by re-deriving the PEM.
     try:
-        stored_pem = base64.b64decode(verifier_b64).decode("utf-8")
+        stored_pem = _b64decode(verifier_b64).decode("utf-8")
     except (ValueError, UnicodeDecodeError):
         return False, "stored verifier is not decodable"
     if ed25519_spki_pem(bytes.fromhex(anchor["pubkey"])) != stored_pem:
