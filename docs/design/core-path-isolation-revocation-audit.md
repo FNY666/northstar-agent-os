@@ -481,8 +481,26 @@ Both were run against the **pre-fix module** and both fail there: the
 guard reports the two `shell=True` sites, and the behavioural test watches
 the payload's file get created. That check was run in a scratch tree
 holding `git show HEAD:…/long_horizon.py` and the new test file, and it
-was confirmed that the reverted module was the one imported (12 failed
+was confirmed that the reverted module was the one imported (14 failed
 assertions, 10 tests). The mutant was not left in.
+
+The sweep covers the whole metacharacter class and not one payload: the
+separator forms (`;`), the conditional forms (`&&`, `||`), the pipe, the
+background form, the two substitution forms (`$(…)`, backticks), the
+redirection form, and the two **whitespace** separators a shell honours —
+a newline and a tab. The last two were added after the first pass of the
+sweep missed them: under the old `shell=True` a newline separated
+commands, so `true\ntouch <file>` ran the payload. Under the argv
+contract they are inert, because `shlex.split` turns the newline into a
+word separator and the payload's words become *arguments* to `true`.
+
+**The teeth found two things in the module that were not in the plan.**
+A missing program (`FileNotFoundError`) had to become a failed step rather
+than an exception out of the executor — under `shell=True` it was exit 127,
+a failure, and the argv form would otherwise have taken the loop down with
+it. And `exit` is a shell **builtin**, not a program: the argv form has no
+`exit` to find, which is a real behaviour change and is stated as one
+below.
 
 **The migration, and what it cost.** Three existing test commands used
 shell syntax and could not survive the argv form:
