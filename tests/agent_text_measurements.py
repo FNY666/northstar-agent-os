@@ -1787,6 +1787,7 @@ def diff_scope_drift(root: Path = ROOT) -> list[str]:
         "components": "files under `components/`",
         "docs": "the report",
         "research": "ablation harness",
+        "scripts": "the delivery-seal tool",
         "skills": "the `skills/` copy",
         "tests": "the audit's own tests",
     }
