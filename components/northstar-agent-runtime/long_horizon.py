@@ -59,6 +59,12 @@ Honest scope
 * The default Executor backend runs **commands** in a workspace.  It is a
   bounded step runner, not an agent: the *decision* of what to run comes from
   a host-supplied planner callback.
+* Checkpoints written here carry only auditor-verified progress.  They are a
+  separate store from the session transcript checkpoints in ``checkpoints.py``;
+  the reuse is deliberate and narrow: ``checkpoints.digest_transcript``
+  digests the rebuilt context so a fresh start can verify it resumed from
+  the state it thinks it did, and ``audit_head_holder``'s fresh-start pin
+  carries the chain head so a re-mint shows up as a mismatch.
 
 Command contract
 ----------------
@@ -75,13 +81,6 @@ A caller that really wants a shell asks for one explicitly, by naming it:
 ``sh -c "<script>"`` is the argv ``("sh", "-c", "<script>")``.  The injection
 surface is then the caller's, and it is visible at the call site rather than
 implied by the shape of a string.
-
-* Checkpoints written here carry only auditor-verified progress.  They are a
-  separate store from the session transcript checkpoints in ``checkpoints.py``;
-  the reuse is deliberate and narrow: ``checkpoints.digest_transcript``
-  digests the rebuilt context so a fresh start can verify it resumed from
-  the state it thinks it did, and ``audit_head_holder``'s fresh-start pin
-  carries the chain head so a re-mint shows up as a mismatch.
 
 House style: frozen dataclasses, stdlib-only, no wall-clock inside the
 runtime path (caller-supplied round indices), fail-closed, version/schema
