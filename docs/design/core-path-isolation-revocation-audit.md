@@ -544,15 +544,28 @@ two, and the sealed ledger records both as `executed`.
 # the ruleset proves it can fire
 python3 scripts/check-semgrep-rules-can-fire.py
 
-# the scan
+# the scan -- this is the exact command the numbers above come from,
+# and it must report 44 findings and NO errors in the scan's `errors`
+# array. (An error there means a rule timed out and reported nothing
+# for that file; see "A rule that times out reports nothing" above.)
 semgrep scan --config .semgrep/northstar-security.yml \
+  --no-git-ignore --max-target-bytes 2000000 --timeout 30 \
   --exclude '**/tests/**' --exclude '**/build/**' \
+  --exclude '**/benchmarks/**' --exclude '**/examples/**' \
+  --exclude '**/research/**' --exclude '**/docs/**' \
+  --exclude 'scripts/check-semgrep-rules-can-fire.py' \
   components/ scripts/
 
 # the two P0 probes
 python3 scripts/audit-probes/fence_effect_probe.py
 python3 scripts/audit-probes/revocation_effect_probe.py
 ```
+
+The exclusion set matters, and not only for speed: with a smaller set the
+scan reports **42** instead of 44, because the harness file itself carries
+three of its plants in source form and the `docs/` tree carries two
+findings. The number quoted in this report is the one from the command
+above.
 
 The probes live in `scripts/audit-probes/`. They only ever **read** the
 tree and write into a temporary directory, so they can be run against the
