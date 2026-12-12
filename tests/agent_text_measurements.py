@@ -1783,6 +1783,7 @@ def diff_scope_drift(root: Path = ROOT) -> list[str]:
     named = {
         ".claude": "the `.claude` skills",
         ".github": "CI workflow",
+        ".semgrep": "the Semgrep ruleset under `.semgrep/`",
         "CLAUDE.md": "CLAUDE.md",
         "components": "files under `components/`",
         "docs": "the report",

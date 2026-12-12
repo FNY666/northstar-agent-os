@@ -1495,8 +1495,8 @@ the repository rather than a limitation of the host:
 So the whole diff is `CLAUDE.md`, the two skill trees (the `.claude` skills
 and the `skills/` copy), the CI workflow, the report, the audit's own
 tests, the ablation harness under `research/`, the delivery-seal tool
-under `scripts/`, and **nine files under
-`components/`** — the seccomp probe fix, the bench's five live legs,
+under `scripts/`, the Semgrep ruleset under `.semgrep/`, and **nine files
+under `components/`** — the seccomp probe fix, the bench's five live legs,
 the two session-symlink tests' fixture and its new regression test, the
 `json-schema` skip guards with their new regression test, and the Landlock
 loader's fail-fast report with its regression test — all of
