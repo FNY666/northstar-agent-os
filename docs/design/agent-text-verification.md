@@ -1805,19 +1805,38 @@ suite was run **in the clone**:
 | `0c6d04d4` | okay, complete history | matches | 477 tests, **1 failure** (the pre-existing one) |
 | `0bc201b4` | okay, complete history | matches | **478 tests, 478 pass, 0 fail** |
 | `5718ef72` | okay, complete history | matches | 479 tests, **4 failures** ← Window 1's new guard + the report's total not yet updated |
-| `cfff720c` (final) | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
+| `cfff720c` | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
+| `c97e99b6` | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
+| `c7b7e91d` (final) | okay, complete history | matches | **485 tests, 485 pass, 0 fail** |
 
-**The final delivery was verified three times, from three independent
+**The final delivery was verified five times, from five independent
 clones.**  One clone of the bundle at `cfff720c` gave **485 passed,
 6257 subtests** (581.80 s); the bundle regenerated at this window's own
 tip (`7f3e4b65`) and cloned again gave **485 passed, 6257 subtests**
-(774.97 s); and the bundle regenerated at the tip after that
-(`02db9c79`) and cloned a third time gave **485 passed, 6257 subtests**
-(416.82 s).  The clone's tree was compared byte-for-byte against the
-pinned worktree — **no differences** apart from build artifacts
-(`build/`, `*.egg-info`) and generated `__pycache__` / `.pytest_cache` —
-and `git rev-list --objects --all | grep '\.bundle$' | wc -l` = **0**:
-the bundle carries no bundle.
+(774.97 s); the bundle regenerated at the tip after that (`02db9c79`)
+and cloned a third time gave **485 passed, 6257 subtests** (416.82 s);
+the bundle regenerated at `c97e99b6` and cloned a fourth time gave
+**485 passed, 6257 subtests** (78.12 s); and the bundle regenerated at
+the final tip `c7b7e91d` and cloned a fifth time gave **485 passed,
+6257 subtests** (78.75 s).  The clone's tree was compared byte-for-byte
+against the pinned worktree — **no differences** apart from build
+artifacts (`build/`, `*.egg-info`) and generated `__pycache__` /
+`.pytest_cache` — and `git rev-list --objects --all | grep '\.bundle$'
+| wc -l` = **0**: the bundle carries no bundle.
+
+At the final tip the byte-identity check was tightened from a file-list
+comparison to a **blob-hash** comparison of every tracked file:
+
+```
+$ git ls-files -s | sort > /tmp/a.lst     # working tree, 5231 files
+$ git ls-files -s | sort > /tmp/b.lst     # clone of the bundle
+$ diff /tmp/a.lst /tmp/b.lst && echo "ALL 5231 BLOBS IDENTICAL"
+ALL 5231 BLOBS IDENTICAL
+```
+
+A file-list comparison shows the same *paths* exist; only a blob-hash
+comparison shows they hold the same *bytes*, which is what the parent
+actually receives.
 
 **The `54c1e01f` row is reproduced, not remembered.**  A bundle was
 built at that commit specifically (`git update-ref` to a temporary ref,
@@ -1829,8 +1848,9 @@ checks failing for the one root cause and one is the pre-existing
 ### 14.4 Suite state at the final pinned HEAD `cfff720c`
 
 Every row below was measured **this turn**, in a detached worktree at
-`cfff720c` or in a clone of the delivery bundle at `cfff720c` — not
-carried over from an earlier pass.
+`cfff720c` or in a clone of the delivery bundle at `cfff720c` or at
+this window's own final tip `c7b7e91d` — not carried over from an
+earlier pass.
 
 | Suite | Result |
 |---|---|
@@ -2554,6 +2574,19 @@ duplicate guard's coverage control now asserts instead of erroring
 (`tests/test_duplicate_definitions.py:251-258`).
 
 **What is genuinely still pending verification:** any slice Window 1
-lands *after* `cfff720c`.  The branch tip when this window's runs
-finished was `cfff720c`; anything newer is outside the pin this
-report measures and gets its own follow-up.
+lands *after* `cfff720c`.  Window 1's last commit on this branch is
+`f0e4c69b` (19:15), and it is measured here — §14.5.2 and §14.5.3
+settle its claims.  The branch tip when this window's runs finished was
+`c7b7e91d`; anything newer is outside the pin this report measures and
+gets its own follow-up.
+
+**And the note this window owes the brief.**  The round-2 brief said
+Window 1 was implementing §13.10 items 4 and 5 and "has NOT landed any
+new commit yet".  That is no longer true — they landed as `fa8642af`
+on 2026-12-11 at 03:44, before the brief's own pin `54c1e01f`, and
+they are **verified here**, not pending.  What *is* pending is
+Window 1's `f0e4c69b` amendment to its own audit report, which this
+window has measured and reported (§14.5.2, §14.5.3) but, being
+Window 1's file, has not edited: the report's headline says "24 fixed"
+where the paired measurement says **21**, and it carries three
+different numbers for that one comparison (`:1438`, `:1446`, `:1466`).
