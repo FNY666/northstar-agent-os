@@ -1495,13 +1495,16 @@ the repository rather than a limitation of the host:
 So the whole diff is `CLAUDE.md`, the two skill trees (the `.claude` skills
 and the `skills/` copy), the CI workflow, the report, the audit's own
 tests, the ablation harness under `research/`, the delivery-seal tool
-under `scripts/`, the Semgrep ruleset under `.semgrep/`, and **fourteen files
+under `scripts/`, the Semgrep ruleset under `.semgrep/`, and **23 files
 under `components/`** — the seccomp probe fix, the bench's five live legs,
 the two session-symlink tests' fixture and its new regression test, the
 `json-schema` skip guards with their new regression test, the Landlock
 loader's fail-fast report with its regression test, the DSSE
 pre-authentication encoding's byte-length fix with its conformance test,
-and the long-horizon harness's shell removal with its two test files —
+the long-horizon harness's shell removal with its two test files, and the
+audit's isolation-class work — the sandbox's class resolution, the
+runtime's construction-time and call-time refusals, the CLI's
+`--sandbox-isolation` flag, and their tests —
 all of
 which this slice made.  So the runtime suite is no longer purely
 a control, and the report says so rather than leaving the old claim
