@@ -447,6 +447,44 @@ class MeasurementDriftTests(unittest.TestCase):
         problems = measurements.component_scope_count_drift(ROOT)
         self.assertEqual(problems, [])
 
+    def _plant_in_the_scope_claim(self, tree: Path, replacement: str) -> str:
+        """Rewrite the scope claim's count, IN the claim itself.
+
+        A plant that rewrites "the first phrase that looks like a count"
+        is not a plant of the claim: the report names the count in more
+        than one place, and the scope claim is the one the guard reads.
+        So the claim is located first -- by asking the module which text
+        it reads -- and the replacement is made inside that text.
+
+        The replacement is applied to the claim's FLATTENED form and the
+        flattened text is written back, because the claim is compared
+        against a flattened report: a plant that only matches the report's
+        line breaks stops matching the moment the prose is re-wrapped.
+        """
+        report = tree / measurements.REPORT
+        text = report.read_text(encoding="utf-8")
+        section = measurements._section(text, "Test results")
+        claim = measurements._scope_claim(section)
+        self.assertIsNotNone(claim, "the report states no scope claim to plant in")
+        self.assertIn(claim, text, "the scope claim is not a verbatim part of the report")
+        start = text.index(claim)
+        region = text[start : start + len(claim)]
+        planted_region, count = re.subn(
+            r"\*\*\w+ files?\s+under\s+`components/`\*\*",
+            replacement,
+            region,
+        )
+        self.assertEqual(
+            count, 1, "the scope claim does not carry exactly one countable phrase"
+        )
+        self.assertNotEqual(
+            planted_region, region, "the plant did not change the scope claim"
+        )
+        planted = text[:start] + planted_region + text[start + len(claim) :]
+        self.assertNotEqual(planted, text, "the plant did not reach the report")
+        report.write_text(planted, encoding="utf-8")
+        return planted
+
     def test_a_wrong_component_count_is_reported(self):
         """The guard fires when the report's count is wrong.
 
@@ -454,17 +492,7 @@ class MeasurementDriftTests(unittest.TestCase):
         Without this the guard could pass by never looking.
         """
         tree = self._copy_tree()
-        report = tree / measurements.REPORT
-        text = report.read_text(encoding="utf-8")
-        planted = re.sub(
-            r"\*\*\w+ files under\s*\n?`components/`\*\*",
-            "**one file under `components/`**",
-            text,
-        )
-        self.assertNotEqual(
-            planted, text, "the plant did not match the report's own wording"
-        )
-        report.write_text(planted, encoding="utf-8")
+        self._plant_in_the_scope_claim(tree, "**one file under `components/`**")
         problems = measurements.component_scope_count_drift(tree)
         self.assertTrue(problems, "a wrong component count was not reported")
         self.assertIn("components", " ".join(problems))
@@ -476,17 +504,7 @@ class MeasurementDriftTests(unittest.TestCase):
         failed must say so rather than pass quietly.
         """
         tree = self._copy_tree()
-        report = tree / measurements.REPORT
-        text = report.read_text(encoding="utf-8")
-        planted = re.sub(
-            r"\*\*\w+ files under\s*\n?`components/`\*\*",
-            "**the component tree**",
-            text,
-        )
-        self.assertNotEqual(
-            planted, text, "the plant did not match the report's own wording"
-        )
-        report.write_text(planted, encoding="utf-8")
+        self._plant_in_the_scope_claim(tree, "**the component tree**")
         problems = measurements.component_scope_count_drift(tree)
         self.assertTrue(problems, "a countless scope claim was not reported")
 
