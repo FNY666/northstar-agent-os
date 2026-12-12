@@ -165,7 +165,9 @@ class MetacharacterInertnessTests(unittest.TestCase):
         One payload proves one payload.  The class of injections is what
         the contract claims to close, so every operator is checked: the
         separator forms, the conditional forms, the pipe, the background
-        form, the two substitution forms, and the redirection form.
+        form, the two substitution forms, the redirection form, and the
+        two *whitespace* separators a shell also honours -- a newline and
+        a tab.
 
         Each payload below is one that a shell WOULD have executed as a
         second command.  A payload that names a real program in the first
@@ -182,6 +184,9 @@ class MetacharacterInertnessTests(unittest.TestCase):
             "true $(touch {t})",
             "true `touch {t}`",
             "true > {t}",
+            "true\ntouch {t}",
+            "true\r\ntouch {t}",
+            "true\ttouch {t}",
         )
         for template in payloads:
             with self.subTest(payload=template):
