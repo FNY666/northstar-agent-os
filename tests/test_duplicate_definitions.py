@@ -126,10 +126,18 @@ ROOT = Path(__file__).resolve().parents[1]
 #: ``docs`` is included for the same reason: ``cli_golden.py`` is a
 #: verification tool that lives in a plan directory, and a duplicate
 #: definition in it is exactly as dead as one in a component.
+#:
+#: ``tools`` was in this list and is GONE, because there has never been a
+#: ``tools/`` directory at the repository root -- ``git log --all
+#: --diff-filter=A -- 'tools/*.py'`` is empty, and the base tree does
+#: not have it either.  The runtime's own ``tools/`` lives under
+#: ``components/northstar-agent-runtime/``, which ``components`` already
+#: covers.  A name that resolves to nothing is dead weight in a list
+#: whose whole job is to state what the scan covers, and
+#: ``tests/test_agent_text_cleanup.py`` now holds the list to that.
 SOURCE_DIRS = (
     "components",
     "tests",
-    "tools",
     "scripts",
     "examples",
     "research",

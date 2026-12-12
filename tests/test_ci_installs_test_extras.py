@@ -2,10 +2,12 @@
 
 THE DEFECT
 ----------
-`tests/test_tool_input_schema.py` guards five tests with
+`tests/test_tool_input_schema.py` guards five tests, four of them on
+either dependency of the extra and one on `jsonschema` alone:
 
-    @unittest.skipIf(tool_input_schema._jsonschema is None,
-                     "install the json-schema extra")
+    @unittest.skipIf(tool_input_schema._jsonschema is None
+                     or tool_input_schema._safe_regex is None,
+                     "install the json-schema extra (jsonschema AND regex)")
 
 and the runtime declares that extra in `pyproject.toml`:
 
@@ -43,7 +45,8 @@ guards run instead of skipping.
 """
 from __future__ import annotations
 
-import re  # noqa: F401
+import ast
+import re
 import tomllib
 import unittest
 from pathlib import Path
@@ -150,6 +153,126 @@ class CiInstallsTheJsonSchemaExtraTests(unittest.TestCase):
             "json-schema",
             _install_step(workflow),
             "the checker lost the extra in the real workflow",
+        )
+
+
+class TheCountsInTheProseAreDerivedTests(unittest.TestCase):
+    """A count written in prose drifts; a count that is DERIVED does not.
+
+    The workflow's comment says how many tests the extra's absence
+    would skip.  That number was written by hand, and it was wrong:
+    the guard was widened to name BOTH dependencies (``_jsonschema`` and
+    ``_safe_regex``), so the number of tests that skip when the extra
+    is missing changed -- and the prose kept the old one.  A reader
+    would take the prose as the count and be off by one.
+
+    The fix is the same one this branch has used elsewhere: DERIVE the
+    number from the test module and hold the prose to it.  The control
+    below plants a wrong count and requires the checker to notice.
+    """
+
+    #: The number word the prose may use.
+    NUMBER_WORDS = {
+        "one": 1,
+        "two": 2,
+        "three": 3,
+        "four": 4,
+        "five": 5,
+        "six": 6,
+        "seven": 7,
+        "eight": 8,
+        "nine": 9,
+        "ten": 10,
+    }
+
+    def _skipped_without_the_extra(self) -> int:
+        """How many tests SKIP when the extra is not installed.
+
+        Counted from the test module itself, by reading each guard's
+        decorator: a test whose guard names ``_safe_regex`` skips when
+        the extra is missing, and so does one whose guard names
+        ``_jsonschema``.  The count is read from the code, not typed.
+        """
+        module = RUNTIME / "tests" / "test_tool_input_schema.py"
+        tree = ast.parse(module.read_text(encoding="utf-8"))
+        count = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for decorator in node.decorator_list:
+                source = ast.unparse(decorator)
+                if "skipIf" not in source:
+                    continue
+                if "_jsonschema" in source or "_safe_regex" in source:
+                    count += 1
+                break
+        return count
+
+    def _prose_count(self, workflow: str) -> int | None:
+        """The count the workflow's comment states, if it states one.
+
+        The comment wraps, so the number word and the word "tests" can
+        be separated by a newline, by indentation, and by the ``#``
+        marker of the next comment line.  So the markers are stripped
+        and the text is flattened before the count is read.
+        """
+        stripped = "\n".join(
+            line.lstrip().lstrip("#").strip()
+            for line in workflow.splitlines()
+            if line.lstrip().startswith("#")
+        )
+        flattened = re.sub(r"\s+", " ", stripped)
+        match = re.search(
+            r"`?json-schema`? extra carries.*?\b("
+            + "|".join(sorted(self.NUMBER_WORDS))
+            + r")\s+tests?\b",
+            flattened,
+            re.I,
+        )
+        if match is None:
+            return None
+        return self.NUMBER_WORDS.get(match.group(1).lower())
+
+    def test_the_prose_count_matches_the_derived_count(self):
+        """The comment's count equals the number of tests that skip."""
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        derived = self._skipped_without_the_extra()
+        self.assertGreater(derived, 0, "the derivation found no guarded tests")
+        stated = self._prose_count(workflow)
+        self.assertIsNotNone(
+            stated,
+            "the workflow's comment states no count of the tests the extra "
+            "protects; the count must be stated and it must be the "
+            "derived one (%d)" % derived,
+        )
+        self.assertEqual(
+            derived,
+            stated,
+            "the workflow's comment says %d tests skip without the extra; "
+            "the test module says %d.  The comment's number is a claim, "
+            "and a claim that drifts is a claim that lies." % (stated, derived),
+        )
+
+    def test_the_checker_notices_a_wrong_count(self):
+        """The control: the check above is shown able to fail.
+
+        The workflow's count is replaced with a wrong one in a copy,
+        and the checker must then say "no".
+        """
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        planted = workflow.replace("Five\n        # tests in", "Nine\n        # tests in")
+        self.assertNotEqual(
+            workflow, planted, "the plant did not land, so the control proves nothing"
+        )
+        self.assertNotEqual(
+            self._skipped_without_the_extra(),
+            self._prose_count(planted),
+            "the checker accepted a wrong count",
+        )
+        self.assertEqual(
+            self._skipped_without_the_extra(),
+            self._prose_count(workflow),
+            "the checker rejected the real workflow's count",
         )
 
 

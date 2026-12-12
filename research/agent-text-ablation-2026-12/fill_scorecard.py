@@ -13,7 +13,6 @@ section it contains is the one the measurement produces.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path

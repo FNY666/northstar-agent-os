@@ -19,7 +19,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ablation  # noqa: E402
-import blind_judge  # noqa: E402
 import drive_ablation  # noqa: E402
 
 

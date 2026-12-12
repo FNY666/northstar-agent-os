@@ -1796,8 +1796,11 @@ class SuiteCountDriftTests(unittest.TestCase):
             shutil.copy2(ROOT / relative, target)
         # The component suite is a DIRECTORY row.  The check verifies that
         # the directory holds tests, so the tree needs one -- a single
-        # file is enough, and the real component's 1543 files are not
-        # copied just to satisfy a presence check.
+        # file is enough, and the real component's whole tracked tree is
+        # not copied just to satisfy a presence check.  (An earlier
+        # version of this comment carried the component's file COUNT.
+        # A hand-typed count drifts, and a drifted count is a claim that
+        # lies, so the count is gone and the reason stays.)
         component = directory / "components" / "northstar-agent-runtime" / "tests"
         component.mkdir(parents=True, exist_ok=True)
         (component / "test_placeholder.py").write_text(

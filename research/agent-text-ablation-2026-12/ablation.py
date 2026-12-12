@@ -61,13 +61,9 @@ condition copies differ from each other ONLY in the instruction text.
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
-import sys
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "components" / "northstar-agent-runtime"

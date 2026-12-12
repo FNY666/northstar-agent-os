@@ -20,7 +20,6 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import ablation  # noqa: E402
 import scorecard as scorecard_module  # noqa: E402
 import drive_ablation  # noqa: E402
 

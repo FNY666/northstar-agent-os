@@ -1414,7 +1414,7 @@ whose measurement cannot be re-run is an assertion, not a measurement.
 
 | Suite | Result |
 |---|---|
-| `tests/` (repository documentation, 485 tests) | **485 pass, 0 fail** |
+| `tests/` (repository documentation, 490 tests) | **490 pass, 0 fail** |
 | `components/northstar-agent-runtime` | 21546 tests, **3 failures, 0 errors** — 23 fewer than the base commit's 14+12, and **no new failures** |
 | `tests/agent_text_vocabulary.py` | OK — 19 subsystems, 9 boundaries, 16 attack classes |
 | `tests/agent_text_rules.py` | OK |
