@@ -7,6 +7,16 @@ on top as `d4a23ed8`.  It is not a slice and it implements no
 new feature: it ran the suites, checked the report's stated numbers
 against the tree and the recorded runs, and fixed what was wrong.
 
+> **§1 through §13 are the first pass and are HISTORICAL.**  Their
+> numbers (401 repository tests, 163/169 on the bench, 14F+12E in the
+> runtime) are what that pass measured at the commits it names.  They
+> are kept because a verification report that deletes its own history
+> cannot be audited.  **§14 is the current pass** and it supersedes
+> them: the repository suite is **485 tests, 485 pass**, the bench is
+> **169/169**, and the runtime is **21,546 tests, 3 failures, 0
+> errors**.  Where a §1–§13 number differs from §14, **§14 is right
+> and §1–§13 is stale** — and each such case is listed in §14.8.
+
 Every number below was measured, not assumed.  Where a figure is
 attributed to the report, it was read out of the report and then
 independently recomputed.
@@ -2528,7 +2538,9 @@ tests** — and the per-section tables in §9.4, §10.7, §11.6 and §13.9
 carry the numbers of the passes they recorded.  Those are **the
 record of those passes**, and rewriting them would make the report
 claim measurements it never took.  The current numbers are in §14.4
-above, and this section is the report's current state.
+above, and this section is the report's current state.  A pointer at
+the top of the file says so, so a reader who lands on §1 first is not
+left holding the stale figures.
 
 Two claims in this report's earlier sections are **wrong about the
 branch's history** and are corrected here rather than left standing:
@@ -2545,6 +2557,23 @@ branch's history** and are corrected here rather than left standing:
 * The bench's "**identical to the recorded baseline**" is now
   **better** than the baseline (169/169 vs 163/169), for the same
   reason.
+
+**A third one, which is this pass's own: §14.5's "24 base failures
+fixed".**  §14.5.2 measures the base and the tip together and puts it
+at **21**, because the base's 27-name list was recorded on a host
+without the `regex` package.  The "24" is left in §14.5 rather than
+edited out, because it is the figure the audit report's headline is
+built on, and a reader needs to see where the two reports differ and
+by how much.  **§14.5.2 supersedes it.**
+
+**And a fourth, about the shape of the report rather than a number:**
+§14.5's table and §14.4's table give two different failure counts
+for the **same commit** (`cfff720c`) — 7 under load, 3 on an idle
+host.  That is not a contradiction, it is the finding: **a suite's
+failure count is a property of the tree AND the host it ran on**, and
+a report that quotes a failure count without its host state quotes a
+number that cannot be checked.  Both rows are kept, with the
+conditions attached.
 
 ### 14.9 What this pass found, in summary
 
