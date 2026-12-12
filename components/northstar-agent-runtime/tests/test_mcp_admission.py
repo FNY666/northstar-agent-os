@@ -185,7 +185,7 @@ class ScannerTests(unittest.TestCase):
                     "filesystem",
                     {
                         "command": "npx",
-                        "args": ["-y", f"@modelcontextprotocol/server-filesystem@${version}", "/tmp"],
+                        "args": ["-y", f"@modelcontextprotocol/server-filesystem@{version}", "/tmp"],
                     },
                 )
                 hits = [finding for finding in findings if finding.rule == "MCP_VULNERABLE_SERVER_PACKAGE"]
@@ -201,7 +201,7 @@ class ScannerTests(unittest.TestCase):
                     "filesystem",
                     {
                         "command": "npx",
-                        "args": ["-y", f"@modelcontextprotocol/server-filesystem@${version}", "/tmp"],
+                        "args": ["-y", f"@modelcontextprotocol/server-filesystem@{version}", "/tmp"],
                     },
                 )
                 self.assertNotIn(
@@ -214,7 +214,7 @@ class ScannerTests(unittest.TestCase):
             with self.subTest(version=version):
                 package = "@modelcontextprotocol/server-filesystem"
                 if version is not None:
-                    package += f"@${version}"
+                    package += f"@{version}"
                 findings = scan_server(
                     "filesystem",
                     {"command": "npx", "args": ["-y", package, "/tmp"]},
