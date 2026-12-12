@@ -1,0 +1,264 @@
+# Semgrep rules for Northstar's own security invariants.
+#
+# These are the rules the repository already states in prose and enforces in
+# its test suite, written here as patterns so that a change that breaks one is
+# a scanner finding rather than something a reviewer has to remember. A rule
+# here is a defect by construction: the scanner job fails on findings, so
+# every pattern must correspond to a real defect, and every defect the
+# repository cares about must have a pattern.
+#
+# EVERY rule here is checked against a planted defect by
+# `scripts/check-semgrep-rules-can-fire.py`. A rule that cannot fire on its
+# plant passes the scan whether the repository is sound or broken, so it
+# measures nothing -- the plant check is what makes a rule's silence mean
+# something. Change a rule and the plant check runs against it.
+#
+# Each rule carries the invariant it encodes and where the invariant is
+# enforced in prose, so the rule and the prose can be checked against each
+# other.
+
+rules:
+  # The plant harness holds one planted defect per rule, in SOURCE form, so
+  # that a rule can be shown to fire. Scanning it would report every plant
+  # as a finding -- which is the whole point of the file. The exclusion
+  # travels with the rules so that every invocation of this ruleset gets it,
+  # not just the ones that remember to pass --exclude.
+  #
+  # It is excluded by PATH and not by an inline `nosem`, because an inline
+  # suppression on a planted defect would silence the very thing the file
+  # exists to prove.
+  #
+  # (There is no per-rule `paths:` here: Semgrep's per-rule `paths` key does
+  # not accept a top-level exclusion, so the exclusion is applied once, to
+  # the whole ruleset, in the CI invocation and in the local scan command.)
+
+  # ---------------------------------------------------------------------
+  # The sandbox must not be reachable without its enforcement.
+  # ---------------------------------------------------------------------
+  - id: northstar-sandbox-guard-default-off
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A security control whose name reads as "enforce this" is assigned the
+      DISABLING value. The runtime's fail-closed rule is that a control
+      defaults to ON and is turned OFF only by a recorded decision; a
+      control that is off by default is off in production.
+    # The control names and the disabling values are spelled out in the
+    # regex rather than matched with metavariables, because
+    # `metavariable-regex` is silently IGNORED for a metavariable that binds
+    # to a string literal in this Semgrep build: a metavariable-based rule
+    # fires on every assignment in the tree (2,290 findings on a two-file
+    # scan) -- a rule that fires on every line measures nothing.
+    #
+    # A REGEX rather than an AST `pattern-either` for a second reason that
+    # was measured, not guessed: spelled out as 90 AST patterns the rule
+    # TIMED OUT on the repository's largest file (governance_bench.py,
+    # 1.4 MB) -- and a timed-out rule reports NOTHING, so on that file it
+    # was silently measuring nothing while the scan looked green. A regex
+    # is linear in the file's lines; the AST form is proportional to
+    # patterns times AST nodes. The rule is now checkable for this: the
+    # scan's `errors` array must not contain a timeout for it.
+    #
+    # The optional `self.`/`this.` prefix keeps the coverage the AST form
+    # had: Semgrep's pattern `x = "off"` also matches `self.x = "off"`,
+    # and a regex that dropped the prefix would have been a silent
+    # narrowing. The plant harness plants the attribute form too.
+    #
+    # The pattern is a folded block scalar so that the single quotes in the
+    # disabling values need no YAML escaping.
+    pattern-regex: >-
+      (?m)^[ \t]*(?:#[ \t]*)?(?:self\.|this\.)?(?:sandbox_enforced|isolation_enforced|landlock_enforced|seccomp_enforced|policy_enforced|mediation_enforced|broker_enforced|enforce_isolation|mandatory_mediation|require_mediation|shell_seccomp|shell_landlock|shell_capdrop|seccomp|landlock)[ \t]*(?::[^=\n]+)?[ \t]*=[ \t]*(?:"off"|'off'|"none"|'none'|off|none)[ \t]*(?:#.*)?$
+    metadata:
+      invariant: fail-closed defaults
+      enforcement: components/northstar-agent-runtime/ai_sandbox.py
+      finding: guard-off-by-default
+  - id: northstar-os-sandbox-allow-all
+    languages: [python]
+    severity: ERROR
+    message: >-
+      The OS sandbox is constructed with an all-permissive policy. Every
+      effect class must be mediated; a sandbox that permits everything is not
+      an isolation boundary, it is a name.
+    pattern-regex: '(?i)SandboxedOS\([^)]*\b(allow_all|permissive|unrestricted|allow_everything)\s*=\s*True'
+    metadata:
+      invariant: OS isolation mediates every effect class
+      enforcement: components/northstar-agent-runtime/tools/os_sandbox.py
+
+  - id: northstar-landlock-disabled
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Landlock is turned off in the source path that builds the sandbox. The
+      repository's rule is that the path restriction is enforced unless a
+      decision recorded it (see landlock-loader-evaluation.md); disabling it
+      in code is a decision that must be recorded, not a default.
+    # The defect is a MODE being switched off, not a mapping that merely
+    # carries a "landlock" key -- the audit report is a dict with a
+    # "landlock" key whose value is the report, and it is not a defect.
+    # `metavariable-regex` is not used here: it is silently ignored for a
+    # metavariable that binds to a string literal, so the disabling values
+    # are spelled out.
+    pattern-either:
+      - pattern: $F(..., landlock="off", ...)
+      - pattern: $F(..., landlock='off', ...)
+      - pattern: $F(..., landlock="disabled", ...)
+      - pattern: $F(..., landlock="none", ...)
+      - pattern: $F(..., seccomp="off", ...)
+      - pattern: $F(..., seccomp='off', ...)
+      - pattern: $X.landlock = "off"
+      - pattern: $X.landlock = 'off'
+      - pattern: $X.landlock = "disabled"
+      - pattern: $X.landlock = "none"
+      - pattern: $X.seccomp = "off"
+      - pattern: $X.seccomp = 'off'
+      - pattern: '{..., "landlock": "off", ...}'
+      - pattern: "{..., \"landlock\": 'off', ...}"
+      - pattern: '{..., "landlock": "disabled", ...}'
+      - pattern: '{..., "landlock": "none", ...}'
+      - pattern: '{..., "seccomp": "off", ...}'
+      - pattern: "{..., \"seccomp\": 'off', ...}"
+    metadata:
+      invariant: Landlock enforced unless a recorded decision
+      enforcement: components/northstar-agent-runtime/tools/os_sandbox.py
+
+  # ---------------------------------------------------------------------
+  # Revocation: an authority check must not be skippable.
+  # ---------------------------------------------------------------------
+  - id: northstar-revocation-check-bypassed
+    languages: [python]
+    severity: ERROR
+    message: >-
+      An authority or revocation check is called as a bare statement, so its
+      result is discarded. The revocation protocol's whole claim is that a
+      revoked grant is denied at the operation; a check whose result is thrown
+      away is not a check.
+    # The check is named for what it does: an authority, an admission, a
+    # fence, a token check. A rule that matched every bare call would fire on
+    # every line of the tree and measure nothing, and the anchored form is
+    # what keeps it to a call whose result is DISCARDED: a call in an `if`, a
+    # `return` or an assignment is a check that was consulted.
+    pattern-regex: '(?m)^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*[ \t]*\.[ \t]*)?(?:verify_authority|authorize|authorize_effect|check_token|admit|admit_effect|check_fence|fence_token|revoke_grant|check_revocation)[ \t]*\('
+    metadata:
+      invariant: revocation is enforced at the operation
+      enforcement: components/northstar-agent-runtime/policy_engine.py
+
+  - id: northstar-fail-open-on-authorization-error
+    languages: [python]
+    severity: ERROR
+    message: >-
+      An authorization check that catches an exception and proceeds is
+      fail-open. The authority rule is "absent evidence of failure is not
+      evidence of freshness": an unreadable authority denies.
+    # The failure must be an ALLOW. `return True` is the fail-closed
+    # direction in this codebase -- "blocked", "denied", "the check threw,
+    # so refuse" -- so a rule that treats `return True` as fail-open fires
+    # on every correct fail-closed handler (51 sites, nearly all of them the
+    # fail-closed path itself).
+    pattern-regex: '(?ms)except\s+[A-Za-z_][A-Za-z0-9_.]*\s*(as\s+\w+)?\s*:\s*\n\s*\n?\s*(return\s+(_?ALLOW\w*|_?PERMIT\w*|_?GRANTED\w*|allowed\b)|\w+\s*=\s*(_?ALLOW\w*|_?PERMIT\w*|_?GRANTED\w*))'
+    metadata:
+      invariant: fail closed on an unreadable authority
+      enforcement: components/northstar-agent-runtime/ai_policy.py
+
+  # ---------------------------------------------------------------------
+  # Effect admission: an effect must be recorded, or the denial must be.
+  # ---------------------------------------------------------------------
+  - id: northstar-effect-accepted-without-record
+    languages: [python]
+    severity: ERROR
+    message: >-
+      An effect is marked accepted/EXTERNAL_ACCEPTED without a durable
+      record. The revocation protocol's evidence is the durable record; an
+      acceptance that leaves no record cannot be reconciled after a crash.
+    pattern-regex: '(?i)\.status\s*=\s*["''](EXTERNAL_ACCEPTED|ACCEPTED|APPLIED|COMMITTED)["'']'
+    metadata:
+      invariant: every acceptance has a durable record
+      enforcement: components/northstar-agent-runtime/effect_records.py
+
+  - id: northstar-shell-true
+    languages: [python]
+    severity: WARNING
+    message: >-
+      A shell command is assembled with true. The agent runtime executes
+      agent-chosen commands; a shell string is a command injection surface and
+      the OS sandbox's own contract says it never uses one.
+    pattern-either:
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+      - pattern: subprocess.check_output(..., shell=True, ...)
+      - pattern: subprocess.check_call(..., shell=True, ...)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+      - pattern: commands.getoutput(...)
+    metadata:
+      invariant: agent-chosen commands are not run through a shell
+      enforcement: components/northstar-agent-runtime/tools/os_sandbox.py
+
+  # ---------------------------------------------------------------------
+  # Destructive operations: a path outside the workspace.
+  # ---------------------------------------------------------------------
+  - id: northstar-delete-outside-workspace
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A recursive delete, an unlink or a chmod. The host's workspace is the
+      boundary; a path built from an agent-supplied string reaches outside
+      it, so every destructive call needs a guard that confines it to the
+      workspace.
+    pattern-either:
+      - pattern: $X.rmtree(...)
+      - pattern: $X.unlink()
+      - pattern: $X.rmdir(...)
+      - pattern: os.chmod(...)
+      - pattern: os.remove(...)
+      - pattern: shutil.rmtree(...)
+    # A destructive call on a path the code itself constructed -- a temp
+    # file it just wrote, a state directory it created -- is confined and
+    # is not the defect. The guard is the CONFINEMENT, not any `if` at all:
+    # the earlier form exempted every call inside a function with an `if`
+    # somewhere, which exempted the whole tree.
+    pattern-not-inside:
+      - |
+          try:
+              ...
+          finally:
+              ...
+              $X
+      - |
+          with tempfile.$TMP(...) as $F:
+              ...
+              $X
+      - |
+          with open(...) as $F:
+              ...
+              $X
+    metadata:
+      invariant: destructive operations stay inside the workspace
+      enforcement: components/northstar-host/workspace.py
+
+  # ---------------------------------------------------------------------
+  # Secrets: the tree must not carry one.
+  # ---------------------------------------------------------------------
+  - id: northstar-hardcoded-secret
+    languages: [python, javascript, typescript]
+    severity: ERROR
+    message: >-
+      A credential-shaped literal in source. The tree is scanned for these by
+      Trivy as well, but the pattern here catches the ones that are assembled
+      rather than stored.
+    pattern-regex: '(?i)(sk-ant-[a-z0-9_\-]{16,}|sk-[a-z0-9]{24,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[A-Z0-9]{16}|xox[bap]-[a-zA-Z0-9\-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)'
+    # The modules whose job is to RECOGNISE these shapes hold them on
+    # purpose -- they are the detectors, not the holders. Without this the
+    # rule fires on the detector's own fixtures, which is every finding it
+    # produced.
+    paths:
+      exclude:
+        - "**/secret_scanner.py"
+        - "**/secret_scan.py"
+        - "**/credential_detector.py"
+        - "**/stream_guard.py"
+        - "**/credential_redactor.py"
+        - "**/injection_scanner.py"
+    metadata:
+      invariant: no credential in the tree
+      enforcement: .github/workflows/semgrep-trivy.yml

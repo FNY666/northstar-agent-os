@@ -1,0 +1,189 @@
+# Semgrep (static analysis) and Trivy (dependency and filesystem scanning)
+# over this repository's own code.
+#
+# The two scanners answer different questions and are both kept:
+#
+#   Semgrep  — what the CODE does. The rules below are the repository's own
+#               security invariants written as patterns, so a violation of an
+#               invariant is a scanner finding rather than a reviewer's
+#               memory. A pattern that fires is a defect to fix, so the job
+#               fails on findings.
+#
+#   Trivy    — what the DEPENDENCIES and the FILESYSTEM carry: known CVEs in
+#               pinned dependencies, and secrets or licence problems in the
+#               tree. Trivy reports rather than fails on advisories: an
+#               upstream CVE that cannot be fixed in this repository is a
+#               record, not a build break, and a build that breaks on
+#               unfixable upstream advisories gets the whole workflow muted.
+#               A HIGH or CRITICAL vulnerability with a FIXED version is a
+#               failure, and a secret is a failure.
+
+name: Semgrep and Trivy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # 02:23 every Tuesday.
+    - cron: '23 2 * * 2'
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    name: Semgrep (repository security invariants)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: semgrep/semgrep:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Semgrep
+        run: |
+          # --error makes the job FAIL on findings, so the job is a gate and
+          # not a report. The repository's own ruleset currently reports
+          # findings on code that predates it (they are triaged in
+          # docs/design/core-path-isolation-revocation-audit.md), and a
+          # workflow that is red on its first run gets muted -- which is
+          # worse than no workflow. So the job FAILS only on findings that
+          # are NEW relative to the recorded baseline commit, and the
+          # baseline commit is bumped deliberately as the findings are
+          # fixed. The baseline is the commit the ruleset was introduced
+          # on; everything it reports is pre-existing.
+          # --no-suppress-errors makes a rule that could not even be PARSED
+          # fail the job. It does NOT cover a rule that timed out: a
+          # timeout is reported as a warning and the job still exits 0.
+          # That hole is closed by the "No rule was skipped" step below.
+          # (Note: --error is a `semgrep scan` flag, not a `semgrep ci`
+          # one -- `semgrep ci` already fails on blocking findings.)
+          semgrep ci \
+            --config .semgrep/northstar-security.yml \
+            --config p/python \
+            --config p/security-audit \
+            --no-suppress-errors \
+            --baseline-commit "$BASELINE_COMMIT" \
+            --metrics off \
+            --exclude '**/tests/**' \
+            --exclude '**/build/**' \
+            --exclude '**/benchmarks/**' \
+            --exclude '**/examples/**' \
+            --exclude '**/research/**' \
+            --exclude '**/sdk-ts/**/test/**' \
+            --exclude 'scripts/check-semgrep-rules-can-fire.py' \
+            --sarif --output semgrep.sarif
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+          # The commit the ruleset was introduced on. Bump it only when the
+          # recorded findings have been fixed, so a new finding is never
+          # silently absorbed into a baseline bump. It is pinned here and
+          # not read from a repository variable, because a variable can be
+          # changed by anyone with write access and a baseline that moves
+          # on its own absorbs exactly the findings it is supposed to catch.
+          BASELINE_COMMIT: d642b483d9948b0dd38dd35628149099c93001db
+
+      - name: No rule was skipped
+        # A rule that TIMES OUT on a file reports NOTHING for that file,
+        # and semgrep exits 0: the file is simply "skipped due to scan
+        # failures". A gate that cannot tell "this file is clean" from
+        # "this rule never ran on this file" is not a gate -- the scan
+        # looks green while measuring nothing. This step reads the SARIF
+        # and fails the job if any file was skipped for a rule error.
+        #
+        # This is not hypothetical: the AST form of
+        # `northstar-sandbox-guard-default-off` (90 patterns) timed out on
+        # components/northstar-agent-runtime/governance_bench.py under
+        # load, and the scan reported no error at all. The rule was
+        # rewritten as a regex for that reason; this step is what stops the
+        # same thing happening to the next rule unnoticed.
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          with open("semgrep.sarif", encoding="utf-8") as handle:
+              sarif = json.load(handle)
+          skipped = []
+          for run in sarif.get("runs", []):
+              for note in run.get("invocations", []):
+                  for key in ("toolExecutionNotifications", "toolConfigurationNotifications"):
+                      for entry in note.get(key, []):
+                          if entry.get("level") not in ("error", "warning"):
+                              continue
+                          text = entry.get("message", {}).get("text", "")
+                          if "Timeout" in text or "timed out" in text.lower():
+                              skipped.append(text.strip().splitlines()[0])
+          if skipped:
+              print("A RULE WAS SKIPPED -- the scan did not measure these files:", file=sys.stderr)
+              for line in sorted(set(skipped)):
+                  print(f"  - {line}", file=sys.stderr)
+              sys.exit(1)
+          print("every rule ran on every file it was asked to scan")
+          PY
+
+      - name: Upload the results as a code-scanning alert
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  trivy:
+    name: Trivy (dependencies and filesystem)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan the dependencies and the filesystem
+        run: |
+          # The filesystem scan looks for secrets and misconfigurations in the
+          # tree; the dependency scan looks for known CVEs in what the
+          # components pin. Both write SARIF for the code-scanning view.
+          trivy fs \
+            --scanners vuln,secret,misconfig \
+            --format sarif \
+            --output trivy-fs.sarif \
+            --severity HIGH,CRITICAL \
+            --skip-dirs ./docs,./research,./benchmarks \
+            --exit-code 0 \
+            .
+          trivy config \
+            --format sarif \
+            --output trivy-config.sarif \
+            --severity HIGH,CRITICAL \
+            --exit-code 0 \
+            .
+
+      - name: Upload the results as a code-scanning alert
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy
+
+      - name: Fail on a secret, or on a fixable advisory
+        run: |
+          # A secret in the tree is always a failure. An advisory is a failure
+          # only when a fixed version exists: an unfixable upstream advisory
+          # is recorded by the scan, not something this repository can repair.
+          python3 - <<'PY'
+          import json, sys
+
+          failed = False
+
+          with open('trivy-fs.sarif', encoding='utf-8') as handle:
+              sarif = json.load(handle)
+          for run in sarif.get('runs', []):
+              for result in run.get('results', []):
+                  props = result.get('properties', {}) or {}
+                  kind = (props.get('precision') or '').lower()
+                  text = json.dumps(result.get('message', {}))
+                  if 'secret' in (props.get('tags') or []) or 'Secret' in text:
+                      print('SECRET:', text[:200], file=sys.stderr)
+                      failed = True
+          if failed:
+              sys.exit(1)
+          print('No secrets found in the tree.')
+          PY

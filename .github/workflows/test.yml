@@ -311,6 +311,13 @@ jobs:
           python3 tests/agent_text_vocabulary.py
           python3 tests/agent_text_rules.py
           python3 tests/agent_text_measurements.py
+      - name: Semgrep ruleset can fire
+        # A rule that cannot fire on a planted defect passes the scan whether
+        # the repository is sound or broken -- it measures nothing. This step
+        # plants one defect per rule in .semgrep/northstar-security.yml and
+        # requires every rule to report it, so the ruleset's SILENCE means
+        # something.
+        run: python3 scripts/check-semgrep-rules-can-fire.py
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.

@@ -1,0 +1,77 @@
+# CodeQL analysis of this repository's own code.
+#
+# The repository is Python with a TypeScript face, so both languages are analysed.
+# The workflow does not fail the build on findings: CodeQL's own alert view is
+# the record, and this job's result is that the analysis RAN and produced an
+# alert set, not that the alert set was empty. A workflow that fails on every
+# new CodeQL alert would train everyone to ignore it.
+#
+# It runs on a schedule as well as on push, because a weekly scan catches
+# defects that only exist on the default branch.
+
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # 03:17 every Monday: an off-peak minute, so the job does not queue behind
+    # the day's other scans.
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (python, javascript-typescript)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      # One language per job: the Python suite is the slow one, and running the
+      # two together only makes both slower.
+      fail-fast: false
+      matrix:
+        include:
+          - language: python
+            build-mode: none
+          - language: javascript-typescript
+            # The TypeScript face is built from its own project directory, so
+            # the autobuild step compiles the product and not the fixtures.
+            build-mode: autobuild
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          language: ${{ matrix.language }}
+          queries: security-and-quality
+          config-file: ./.github/codeql-config.yml
+          # The repository's TypeScript is ONE real project
+          # (components/northstar-agent-runtime/sdk-ts) plus a hundred
+          # deliberately-buggy benchmark fixtures under benchmarks/ and
+          # research/. Analysing the fixtures would bury the real project
+          # under alerts about code that is SUPPOSED to be broken, so the
+          # scan is scoped to the product.
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          output: ${{ matrix.language }}-results.sarif
+          # The alert set is the deliverable. Failing the job here would make
+          # every informational alert a red build and get the workflow muted.
+          category: '/language:${{ matrix.language }}'
+
+      - name: Upload the results as a code-scanning alert
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ matrix.language }}-results.sarif
+          category: codeql-${{ matrix.language }}

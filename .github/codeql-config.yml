@@ -1,0 +1,31 @@
+# CodeQL path filters.
+#
+# The repository's TypeScript is ONE real product project
+# (components/northstar-agent-runtime/sdk-ts) plus a hundred deliberately
+# buggy benchmark fixtures under benchmarks/code-tasks/v1/ and a large body of
+# vendored research code under research/.
+#
+# Those two directories are NOT the product: the fixtures are code that is
+# SUPPOSED to contain bugs (they are the benchmark's test corpus), and the
+# research tree is third-party source kept for reference. Analysing them
+# would bury the real project under alerts about code whose being broken is
+# the point.
+#
+# Python is scoped to the components, scripts and tests -- the directories
+# that hold the runtime itself.
+
+name: "Northstar AgentOS code paths"
+
+paths:
+  - components
+  - scripts
+  - tests
+
+paths-ignore:
+  - "**/build/**"
+  - "**/node_modules/**"
+  - "**/sdk-ts/test/**"
+  - "**/.poteto-scratch/**"
+
+queries:
+  - uses: security-and-quality
