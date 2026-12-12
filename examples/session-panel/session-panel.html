@@ -98,13 +98,15 @@ var RECORD_TYPES = [
   "session_start", "user_prompt", "assistant", "tool_result", "hook",
   "denial", "defensive_assessment", "compact_boundary", "informational", "postconditions",
   "checkpoint", "subagent", "result", "session_end",
+  "resume_plan", "tool_result_patch", "resume_approval_consumed", "resume_execution",
   "cancellation"
 ];
 var TYPE_COLOR = {
   session_start: "ok", session_end: "ok", user_prompt: "warn", assistant: "ok",
   tool_result: "ok", hook: "warn", denial: "err", compact_boundary: "warn",
   defensive_assessment: "audit", informational: "warn", subagent: "ok", result: "ok", postconditions: "audit",
-  checkpoint: "audit", cancellation: "err"
+  checkpoint: "audit", cancellation: "err",
+  resume_plan: "audit", tool_result_patch: "audit", resume_approval_consumed: "audit", resume_execution: "audit"
 };
 var MAX_PREVIEW = 300;
 var MAX_RAW = 20000;
