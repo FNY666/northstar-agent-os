@@ -5291,6 +5291,12 @@ The hash of the *run graph* a checkpoint is taken under.
 
 #### `digest_transcript(transcript: Sequence[Any])`
 
+#### `DurableBinding`
+
+The journal head a checkpoint was taken at.
+
+- `as_dict()`
+- `from_dict(value: Any)`
 #### `Checkpoint`
 
 A resumable boundary: how far the transcript had got, and what it cost.
@@ -5301,7 +5307,7 @@ A resumable boundary: how far the transcript had got, and what it cost.
 
 A checkpoint that cannot be trusted as a fork point.
 
-#### `build(*, session_id: str, record_index: int, transcript: Sequence[Any], turns: int, tool_calls: int, cost_usd: float, usage: Mapping[str, Any], model: str, provider: str, permission_mode: str, run_id: str | None=None, policy_revision: str | None=None, denials: int=0, composition_history: Sequence[str] | None=None, composition_policy_digest: str | None=None, previous_checkpoint_id: str | None=None, graph_signature_hash: str | None=None)`
+#### `build(*, session_id: str, record_index: int, transcript: Sequence[Any], turns: int, tool_calls: int, cost_usd: float, usage: Mapping[str, Any], model: str, provider: str, permission_mode: str, run_id: str | None=None, policy_revision: str | None=None, denials: int=0, composition_history: Sequence[str] | None=None, composition_policy_digest: str | None=None, previous_checkpoint_id: str | None=None, graph_signature_hash: str | None=None, durable_binding: Mapping[str, Any] | DurableBinding | None=None)`
 
 The record payload appended at a boundary. Read-only: nothing here mutates.
 
@@ -5313,7 +5319,7 @@ Read one checkpoint, or ``None`` when the record is not one.
 
 The newest checkpoint, or the one at ``record_index``.
 
-#### `prepare_resume(checkpoint: Checkpoint, transcript: Sequence[Any], *, expected_session_id: str | None=None, expected_graph_hash: str | None=None, records: Sequence[Mapping[str, Any]] | None=None)`
+#### `prepare_resume(checkpoint: Checkpoint, transcript: Sequence[Any], *, expected_session_id: str | None=None, expected_graph_hash: str | None=None, records: Sequence[Mapping[str, Any]] | None=None, expected_durable_binding: Mapping[str, Any] | DurableBinding | None=None)`
 
 The prefix a resumed run should start from, verified against the digest.
 
@@ -7954,6 +7960,74 @@ Verify one step's materials/products against its layout rules.
 
 Verify a full trajectory against the layout.
 
+### `step_journal`
+
+Source: `components/northstar-agent-runtime/step_journal.py`
+
+The runtime's step-journal boundary.
+
+#### `StepJournalError`
+
+The step journal cannot be opened or updated safely.
+
+#### `ToolStep`
+
+Stable identity for one tool call inside a run.
+
+#### `make_tool_step(*, turn: int, ordinal: int, call_id: str, tool: str)`
+
+Normalize a provider call id into a durable tool-step identity.
+
+#### `JournalBinding`
+
+What a checkpoint needs to point back at one journal head.
+
+- `as_dict()`
+#### `StepJournal`
+
+The loop-facing journal API. Implementations may be in-process or IPC.
+
+- `enabled` (property)
+- `start_run(*, metadata: Mapping[str, Any])`
+- `run_started(*, payload: Mapping[str, Any])`
+- `turn_started(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_waiting(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_finished(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_failed(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `tool_planned(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`
+- `tool_authorized(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`
+- `tool_effect_started(*, step: ToolStep, payload: Mapping[str, Any])`
+- `tool_cancelled(*, step: ToolStep, outcome: str, payload: Mapping[str, Any])`
+- `tool_completed(*, step: ToolStep, attempt: int, result: Mapping[str, Any], result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any])`
+- `tool_failed(*, step: ToolStep, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
+- `checkpoint_created(*, checkpoint_id: str, record_index: int, transcript_digest: str, sequence_before: int, payload: Mapping[str, Any])`
+- `finish_run(*, payload: Mapping[str, Any])`
+- `fail_run(*, payload: Mapping[str, Any])`
+- `cancel_run(*, payload: Mapping[str, Any])`
+- `binding()`
+- `close()`
+#### `NullStepJournal`
+
+The no-durable implementation: every operation is a no-op.
+
+- `start_run(*, metadata: Mapping[str, Any])`
+- `run_started(*, payload: Mapping[str, Any])`
+- `turn_started(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_waiting(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_finished(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_failed(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `tool_planned(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`
+- `tool_authorized(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`
+- `tool_effect_started(*, step: ToolStep, payload: Mapping[str, Any])`
+- `tool_cancelled(*, step: ToolStep, outcome: str, payload: Mapping[str, Any])`
+- `tool_completed(*, step: ToolStep, attempt: int, result: Mapping[str, Any], result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any])`
+- `tool_failed(*, step: ToolStep, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
+- `checkpoint_created(*, checkpoint_id: str, record_index: int, transcript_digest: str, sequence_before: int, payload: Mapping[str, Any])`
+- `finish_run(*, payload: Mapping[str, Any])`
+- `fail_run(*, payload: Mapping[str, Any])`
+- `cancel_run(*, payload: Mapping[str, Any])`
+- `binding()`
+- `close()`
 ### `static_verify`
 
 Source: `components/northstar-agent-runtime/static_verify.py`
@@ -42756,6 +42830,12 @@ The hash of the *run graph* a checkpoint is taken under.
 
 #### `digest_transcript(transcript: Sequence[Any])`
 
+#### `DurableBinding`
+
+The journal head a checkpoint was taken at.
+
+- `as_dict()`
+- `from_dict(value: Any)`
 #### `Checkpoint`
 
 A resumable boundary: how far the transcript had got, and what it cost.
@@ -42766,7 +42846,7 @@ A resumable boundary: how far the transcript had got, and what it cost.
 
 A checkpoint that cannot be trusted as a fork point.
 
-#### `build(*, session_id: str, record_index: int, transcript: Sequence[Any], turns: int, tool_calls: int, cost_usd: float, usage: Mapping[str, Any], model: str, provider: str, permission_mode: str, run_id: str | None=None, policy_revision: str | None=None, denials: int=0, composition_history: Sequence[str] | None=None, composition_policy_digest: str | None=None, previous_checkpoint_id: str | None=None, graph_signature_hash: str | None=None)`
+#### `build(*, session_id: str, record_index: int, transcript: Sequence[Any], turns: int, tool_calls: int, cost_usd: float, usage: Mapping[str, Any], model: str, provider: str, permission_mode: str, run_id: str | None=None, policy_revision: str | None=None, denials: int=0, composition_history: Sequence[str] | None=None, composition_policy_digest: str | None=None, previous_checkpoint_id: str | None=None, graph_signature_hash: str | None=None, durable_binding: Mapping[str, Any] | DurableBinding | None=None)`
 
 The record payload appended at a boundary. Read-only: nothing here mutates.
 
@@ -42778,7 +42858,7 @@ Read one checkpoint, or ``None`` when the record is not one.
 
 The newest checkpoint, or the one at ``record_index``.
 
-#### `prepare_resume(checkpoint: Checkpoint, transcript: Sequence[Any], *, expected_session_id: str | None=None, expected_graph_hash: str | None=None, records: Sequence[Mapping[str, Any]] | None=None)`
+#### `prepare_resume(checkpoint: Checkpoint, transcript: Sequence[Any], *, expected_session_id: str | None=None, expected_graph_hash: str | None=None, records: Sequence[Mapping[str, Any]] | None=None, expected_durable_binding: Mapping[str, Any] | DurableBinding | None=None)`
 
 The prefix a resumed run should start from, verified against the digest.
 

@@ -46,6 +46,7 @@ py-modules = [
     "planner_adapter",
     "repo_read",
     "runner",
+    "runtime_journal",
     "tool_ledger",
     "tool_allowlist",
     "tool_receipt",

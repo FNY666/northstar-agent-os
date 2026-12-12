@@ -137,6 +137,156 @@ def digest_transcript(transcript: Sequence[Any]) -> str:
 
 
 @dataclass(frozen=True)
+class DurableBinding:
+    """The journal head a checkpoint was taken at.
+
+    This is deliberately a small, bounded summary.  The journal remains the
+    authority for the full step history; a checkpoint only needs enough to
+    prove that it points at a concrete event and to reconcile turn/tool
+    counters quickly.
+    """
+
+    run_id: str
+    sequence: int
+    head_digest: str
+    last_turn: int = 0
+    completed_tools: tuple[str, ...] = ()
+    ambiguous_tools: tuple[str, ...] = ()
+    lease_epoch: int = 0
+    resume_epoch: int = 0
+    schema: str = "northstar.runtime-journal-binding.v1"
+
+    _MAX_TOOLS = 256
+    _TOOL_ID_MAX_CHARS = 128
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "run_id": self.run_id,
+            "sequence": self.sequence,
+            "head_digest": self.head_digest,
+            "last_turn": self.last_turn,
+            "completed_tools": list(self.completed_tools),
+            "ambiguous_tools": list(self.ambiguous_tools),
+            "lease_epoch": self.lease_epoch,
+            "resume_epoch": self.resume_epoch,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "DurableBinding":
+        if not isinstance(value, Mapping):
+            raise CheckpointError("checkpoint durable binding must be an object")
+        expected = {
+            "schema",
+            "run_id",
+            "sequence",
+            "head_digest",
+            "last_turn",
+            "completed_tools",
+            "ambiguous_tools",
+            "lease_epoch",
+            "resume_epoch",
+        }
+        if set(value) != expected:
+            missing = sorted(expected - set(value))
+            unknown = sorted(set(value) - expected)
+            detail = []
+            if missing:
+                detail.append("missing " + ", ".join(missing))
+            if unknown:
+                detail.append("unknown " + ", ".join(unknown))
+            raise CheckpointError(
+                "checkpoint durable binding is malformed: " + "; ".join(detail)
+            )
+        if value["schema"] != "northstar.runtime-journal-binding.v1":
+            raise CheckpointError("checkpoint durable binding schema is unsupported")
+        run_id = value["run_id"]
+        if (
+            not isinstance(run_id, str)
+            or not run_id
+            or len(run_id) > 128
+            or any(character.isspace() or character in "/\\" for character in run_id)
+        ):
+            raise CheckpointError("checkpoint durable binding run_id is invalid")
+        sequence = value["sequence"]
+        if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 1:
+            raise CheckpointError("checkpoint durable binding sequence is invalid")
+        head_digest = value["head_digest"]
+        if not _is_sha256_prefixed(head_digest):
+            raise CheckpointError(
+                "checkpoint durable binding head_digest must be sha256:<64 lowercase hex>"
+            )
+        last_turn = value["last_turn"]
+        if not isinstance(last_turn, int) or isinstance(last_turn, bool) or last_turn < 0:
+            raise CheckpointError("checkpoint durable binding last_turn is invalid")
+        lease_epoch = value["lease_epoch"]
+        if not isinstance(lease_epoch, int) or isinstance(lease_epoch, bool) or lease_epoch < 0:
+            raise CheckpointError("checkpoint durable binding lease_epoch is invalid")
+        resume_epoch = value["resume_epoch"]
+        if not isinstance(resume_epoch, int) or isinstance(resume_epoch, bool) or resume_epoch < 0:
+            raise CheckpointError("checkpoint durable binding resume_epoch is invalid")
+        completed = _durable_tool_ids(value["completed_tools"], "completed_tools")
+        ambiguous = _durable_tool_ids(value["ambiguous_tools"], "ambiguous_tools")
+        if set(completed) & set(ambiguous):
+            raise CheckpointError(
+                "checkpoint durable binding cannot mark a tool both completed and ambiguous"
+            )
+        return cls(
+            run_id=run_id,
+            sequence=sequence,
+            head_digest=head_digest,
+            last_turn=last_turn,
+            completed_tools=completed,
+            ambiguous_tools=ambiguous,
+            lease_epoch=lease_epoch,
+            resume_epoch=resume_epoch,
+        )
+
+
+def _is_sha256_prefixed(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 71
+        and value.startswith("sha256:")
+        and all(ch in "0123456789abcdef" for ch in value[7:])
+    )
+
+
+def _durable_tool_ids(value: Any, field: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise CheckpointError(f"checkpoint durable binding {field} must be a list")
+    if len(value) > DurableBinding._MAX_TOOLS:
+        raise CheckpointError(
+            f"checkpoint durable binding {field} has too many entries"
+        )
+    result: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(value):
+        if (
+            not isinstance(item, str)
+            or not item
+            or len(item) > DurableBinding._TOOL_ID_MAX_CHARS
+            or not all(
+                ("a" <= character <= "z")
+                or ("A" <= character <= "Z")
+                or ("0" <= character <= "9")
+                or character in "_-"
+                for character in item
+            )
+        ):
+            raise CheckpointError(
+                f"checkpoint durable binding {field}[{index}] is invalid"
+            )
+        if item in seen:
+            raise CheckpointError(
+                f"checkpoint durable binding {field} contains a duplicate"
+            )
+        seen.add(item)
+        result.append(item)
+    return tuple(result)
+
+
+@dataclass(frozen=True)
 class Checkpoint:
     """A resumable boundary: how far the transcript had got, and what it cost."""
 
@@ -161,6 +311,8 @@ class Checkpoint:
     previous_checkpoint_id: str | None = None
     #: Hash of the run graph the checkpoint was taken under.
     graph_signature_hash: str | None = None
+    #: The journal head this checkpoint was taken at, when durable mode is on.
+    durable: DurableBinding | None = None
 
     def as_dict(self) -> dict[str, Any]:
         payload = {
@@ -185,6 +337,8 @@ class Checkpoint:
             payload["composition_history"] = list(self.composition_history)
         if self.composition_policy_digest is not None:
             payload["composition_policy_digest"] = self.composition_policy_digest
+        if self.durable is not None:
+            payload["durable"] = self.durable.as_dict()
         return payload
 
     @property
@@ -215,6 +369,7 @@ def build(
     composition_policy_digest: str | None = None,
     previous_checkpoint_id: str | None = None,
     graph_signature_hash: str | None = None,
+    durable_binding: Mapping[str, Any] | DurableBinding | None = None,
 ) -> dict[str, Any]:
     """The record payload appended at a boundary. Read-only: nothing here mutates."""
     if composition_history is not None and (
@@ -234,6 +389,10 @@ def build(
         not isinstance(previous_checkpoint_id, str) or not previous_checkpoint_id
     ):
         raise CheckpointError("previous_checkpoint_id must be a non-empty string when present")
+    if durable_binding is not None and not isinstance(durable_binding, DurableBinding):
+        if hasattr(durable_binding, "as_dict"):
+            durable_binding = durable_binding.as_dict()
+        durable_binding = DurableBinding.from_dict(durable_binding)
     payload = Checkpoint(
         session_id=session_id,
         record_index=record_index,
@@ -258,6 +417,7 @@ def build(
         composition_policy_digest=composition_policy_digest,
         previous_checkpoint_id=previous_checkpoint_id,
         graph_signature_hash=graph_signature_hash,
+        durable=durable_binding,
     )
     return {"agent": "main", **payload.as_dict()}
 
@@ -296,6 +456,10 @@ def from_record(record: Mapping[str, Any]) -> Checkpoint | None:
     previous_id = record.get("previous_checkpoint_id")
     if previous_id is not None and (not isinstance(previous_id, str) or not previous_id):
         raise CheckpointError("checkpoint previous_checkpoint_id is malformed")
+    durable_raw = record.get("durable")
+    durable = None
+    if durable_raw is not None:
+        durable = DurableBinding.from_dict(durable_raw)
     return Checkpoint(
         session_id=str(record.get("session_id", "") or ""),
         record_index=int(record.get("index", -1)),
@@ -315,6 +479,7 @@ def from_record(record: Mapping[str, Any]) -> Checkpoint | None:
         composition_policy_digest=policy_digest,
         previous_checkpoint_id=previous_id,
         graph_signature_hash=graph_hash,
+        durable=durable,
     )
 
 
@@ -535,6 +700,7 @@ def prepare_resume(
     expected_session_id: str | None = None,
     expected_graph_hash: str | None = None,
     records: Sequence[Mapping[str, Any]] | None = None,
+    expected_durable_binding: Mapping[str, Any] | DurableBinding | None = None,
 ) -> list[Any]:
     """The prefix a resumed run should start from, verified against the digest.
 
@@ -569,6 +735,35 @@ def prepare_resume(
                 "checkpoint was taken under a different run graph "
                 f"(checkpoint {checkpoint.graph_signature_hash[:12]}, current {expected_graph_hash[:12]}): "
                 "the run this checkpoint describes is not the run being resumed"
+            )
+    if expected_durable_binding is not None:
+        if not isinstance(expected_durable_binding, DurableBinding):
+            if hasattr(expected_durable_binding, "as_dict"):
+                expected_durable_binding = expected_durable_binding.as_dict()
+            expected_durable_binding = DurableBinding.from_dict(
+                expected_durable_binding
+            )
+        if checkpoint.durable is None:
+            raise CheckpointError(
+                "durable resume requires a checkpoint with a durable journal binding; "
+                "this checkpoint predates the journal and cannot be trusted in durable mode"
+            )
+        binding = checkpoint.durable
+        if binding.run_id != expected_durable_binding.run_id:
+            raise CheckpointError(
+                "checkpoint durable binding belongs to a different run"
+            )
+        if binding.sequence > expected_durable_binding.sequence:
+            raise CheckpointError(
+                "checkpoint durable binding is ahead of the journal head; "
+                "the journal is missing events"
+            )
+        if (
+            binding.sequence == expected_durable_binding.sequence
+            and binding.head_digest != expected_durable_binding.head_digest
+        ):
+            raise CheckpointError(
+                "checkpoint durable binding digest does not match the journal head"
             )
     if records is not None:
         siblings = [item for item in (from_record(record) for record in records) if item is not None]
@@ -623,4 +818,6 @@ def durable_state(
     }
     if extra:
         payload.update(dict(extra))
+    if checkpoint.durable is not None:
+        payload["durable"] = checkpoint.durable.as_dict()
     return payload

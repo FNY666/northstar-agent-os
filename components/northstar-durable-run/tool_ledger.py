@@ -75,6 +75,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -225,6 +226,9 @@ class ToolEffectLedger:
         if crash_hook is not None and not callable(crash_hook):
             raise ValueError("crash_hook must be callable")
         self._crash_hook = crash_hook
+        # The two-phase API does not receive the caller's base key back on
+        # completion, so retain it for the life of the attempt.
+        self._effect_keys: dict[tuple[str, int], str] = {}
 
     def _crash(self, site: str) -> None:
         if self._crash_hook is not None:
@@ -262,6 +266,65 @@ class ToolEffectLedger:
             )
             + 1
         )
+
+    @staticmethod
+    def _event_attempt(event: Any) -> int:
+        match = _EVENT_KEY_RE.fullmatch(event.idempotency_key)
+        return int(match.group(2)) if match is not None else 0
+
+    def _last_event(self, tool_call_id: str) -> Any | None:
+        events = self._tool_events(tool_call_id)
+        return max(events, key=lambda event: event.sequence) if events else None
+
+    @staticmethod
+    def _event_payload(store: Any, event: Any) -> dict[str, Any]:
+        """Read an event payload when the store can provide it.
+
+        Standalone ledger tests use a minimal EventContract without a blob;
+        a missing payload is unknown, not fatal.
+        """
+        reader = getattr(store, "read_blob", None)
+        if reader is None:
+            return {}
+        try:
+            value = reader(event)
+        except Exception:  # noqa: BLE001 - best-effort audit payload
+            return {}
+        if isinstance(value, (bytes, bytearray)):
+            try:
+                value = json.loads(bytes(value).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return {}
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _now(now: int | None) -> int:
+        if now is None:
+            return int(time.time())
+        if not isinstance(now, int) or isinstance(now, bool):
+            raise ValueError("now must be an integer")
+        return now
+
+    @staticmethod
+    def _require_attempt(attempt: Any) -> int:
+        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+            raise ValueError("attempt must be a positive integer")
+        return attempt
+
+    def _require_open_attempt(self, tool_call_id: str, attempt: int) -> Any:
+        last = self._last_event(tool_call_id)
+        if last is None or last.event_type != _STARTED:
+            raise ValueError("tool effect has no open started attempt")
+        if self._event_attempt(last) != attempt:
+            raise ValueError("attempt does not match the open started effect")
+        return last
+
+    def _step_id_for(self, tool_call_id: str, attempt: int) -> str:
+        """Recover the step id from the open started event."""
+        last = self._last_event(tool_call_id)
+        if last is not None and self._event_attempt(last) == attempt:
+            return last.step_id
+        raise ValueError("attempt does not match the open started effect")
 
     def _read_sidecar(self) -> dict[str, Any]:
         if not self._ledger_path.exists():
@@ -365,6 +428,218 @@ class ToolEffectLedger:
             payload={"tool_call_id": tool_call_id, "attempt": attempt, **payload},
         )
 
+    def begin_effect(
+        self,
+        *,
+        step_id: str,
+        tool_call_id: str,
+        idempotency_key: str | None = None,
+        now: int | None = None,
+    ) -> int:
+        """Open one effect attempt and write ``tool.started``.
+
+        The handler runs after this call returns.  The returned attempt must
+        be passed back to :meth:`complete_effect` or :meth:`fail_effect`; the
+        ledger never guesses an attempt from a later event count.
+        """
+        _require_tool_call_id(tool_call_id)
+        if not isinstance(step_id, str) or not step_id:
+            raise ValueError("step_id must be a non-empty string")
+        state = self.state_of(tool_call_id)
+        if state == "started":
+            raise ValueError(
+                "tool effect is already started; reconcile the open attempt "
+                "before beginning another"
+            )
+        if state == "completed":
+            raise ValueError("tool effect is already completed")
+        key = (
+            _require_idempotency_key(idempotency_key)
+            if idempotency_key is not None
+            else f"tool:{tool_call_id}"
+        )
+        attempt = self._next_attempt(tool_call_id)
+        occurred_at = self._now(now)
+        self._effect_keys[(tool_call_id, attempt)] = key
+        self._crash(f"before-tool-started:{tool_call_id}")
+        self._append_ledger_event(
+            phase=_STARTED,
+            status="running",
+            step_id=step_id,
+            tool_call_id=tool_call_id,
+            attempt=attempt,
+            now=occurred_at,
+            payload={"idempotency_key": key},
+        )
+        self._crash(f"after-tool-started:{tool_call_id}")
+        return attempt
+
+    def complete_effect(
+        self,
+        *,
+        tool_call_id: str,
+        attempt: int,
+        result: Any,
+        expected_result_digest: str | None = None,
+        now: int | None = None,
+    ) -> str:
+        """Cache a result and close the matching started attempt.
+
+        Ordering is deliberate: verify the digest, persist the result cache,
+        then append ``tool.completed``.  A cache failure therefore leaves the
+        journal at ``tool.started`` (recoverable by transcript adoption)
+        instead of claiming a completed effect whose result cannot be read.
+        """
+        _require_tool_call_id(tool_call_id)
+        self._require_attempt(attempt)
+        self._require_open_attempt(tool_call_id, attempt)
+        actual_digest = _digest(result)
+        if (
+            expected_result_digest is not None
+            and expected_result_digest != actual_digest
+        ):
+            raise ValueError("tool result digest does not match the expected digest")
+        key = self._effect_keys.get(
+            (tool_call_id, attempt), f"tool:{tool_call_id}"
+        )
+        self._cache_result(tool_call_id, key, attempt, result)
+        self._crash(f"before-tool-completed:{tool_call_id}")
+        self._append_ledger_event(
+            phase=_COMPLETED,
+            status="finished",
+            step_id=self._step_id_for(tool_call_id, attempt),
+            tool_call_id=tool_call_id,
+            attempt=attempt,
+            now=self._now(now),
+            payload={
+                "idempotency_key": key,
+                "result_digest": actual_digest,
+                "adopted": False,
+            },
+        )
+        self._crash(f"after-tool-completed:{tool_call_id}")
+        self._effect_keys.pop((tool_call_id, attempt), None)
+        return actual_digest
+
+    def fail_effect(
+        self,
+        *,
+        tool_call_id: str,
+        attempt: int,
+        error_class: str,
+        ambiguous: bool = False,
+        now: int | None = None,
+    ) -> None:
+        """Close a started attempt as failed, without caching a result."""
+        _require_tool_call_id(tool_call_id)
+        self._require_attempt(attempt)
+        if not isinstance(error_class, str) or not error_class:
+            raise ValueError("error_class must be a non-empty string")
+        if not isinstance(ambiguous, bool):
+            raise ValueError("ambiguous must be a boolean")
+        last = self._last_event(tool_call_id)
+        if last is None:
+            raise ValueError("tool effect has no started attempt to fail")
+        if self._event_attempt(last) != attempt:
+            raise ValueError("attempt does not match the open started effect")
+        if last.event_type == _COMPLETED:
+            raise ValueError("tool effect is already completed")
+        if last.event_type not in {_STARTED, _FAILED}:
+            raise ValueError("tool effect has no open started attempt")
+        key = self._effect_keys.get(
+            (tool_call_id, attempt), f"tool:{tool_call_id}"
+        )
+        self._append_ledger_event(
+            phase=_FAILED,
+            status="failed",
+            step_id=last.step_id,
+            tool_call_id=tool_call_id,
+            attempt=attempt,
+            now=self._now(now),
+            payload={
+                "idempotency_key": key,
+                "error_class": error_class,
+                "ambiguous": ambiguous,
+                "outcome": "unknown" if ambiguous else "failed",
+            },
+        )
+        self._effect_keys.pop((tool_call_id, attempt), None)
+
+    def adopt_completed(
+        self,
+        *,
+        step_id: str,
+        tool_call_id: str,
+        idempotency_key: str,
+        attempt: int,
+        now: int,
+        result: Any,
+        expected_result_digest: str,
+    ) -> None:
+        """Adopt a result proved by the transcript, without re-executing.
+
+        The digest is checked before anything is written.  The started attempt
+        must still be the last event; an ambiguous failed attempt is also
+        adoptable because the transcript result resolves the ambiguity.
+        """
+        _require_tool_call_id(tool_call_id)
+        _require_idempotency_key(idempotency_key)
+        self._require_attempt(attempt)
+        if not isinstance(step_id, str) or not step_id:
+            raise ValueError("step_id must be a non-empty string")
+        actual_digest = _digest(result)
+        if expected_result_digest != actual_digest:
+            raise ValueError("adopted result digest does not match the expected digest")
+        last = self._last_event(tool_call_id)
+        if last is None or self._event_attempt(last) != attempt:
+            raise ValueError("attempt does not match the open tool effect")
+        if last.event_type == _COMPLETED:
+            raise ValueError("tool effect is already completed")
+        if last.event_type == _FAILED:
+            payload = self._event_payload(self._store, last)
+            if not payload.get("ambiguous"):
+                raise ValueError("a non-ambiguous failed effect cannot be adopted")
+        elif last.event_type != _STARTED:
+            raise ValueError("tool effect has no started or ambiguous attempt")
+        # Cache first: if the sidecar cannot be written, the journal stays at
+        # started and a later resume can retry adoption.
+        self._write_adopted(
+            step_id=step_id,
+            tool_call_id=tool_call_id,
+            idempotency_key=idempotency_key,
+            attempt=attempt,
+            now=now,
+            result=result,
+            actual_digest=actual_digest,
+        )
+        self._effect_keys.pop((tool_call_id, attempt), None)
+
+    def _write_adopted(
+        self,
+        *,
+        step_id: str,
+        tool_call_id: str,
+        idempotency_key: str,
+        attempt: int,
+        now: int,
+        result: Any,
+        actual_digest: str,
+    ) -> None:
+        self._cache_result(tool_call_id, idempotency_key, attempt, result)
+        self._append_ledger_event(
+            phase=_COMPLETED,
+            status="finished",
+            step_id=step_id,
+            tool_call_id=tool_call_id,
+            attempt=attempt,
+            now=now,
+            payload={
+                "idempotency_key": idempotency_key,
+                "result_digest": actual_digest,
+                "adopted": True,
+            },
+        )
+
     def _adopt_completed(
         self,
         *,
@@ -375,23 +650,20 @@ class ToolEffectLedger:
         now: int,
         result: Any,
     ) -> None:
-        # Compensation query proved the effect already happened: record the
-        # adoption so the event trail converges, cache the adopted result,
-        # and never re-execute the raw effect.
-        self._append_ledger_event(
-            phase=_COMPLETED,
-            status="finished",
+        """Backward-compatible internal spelling of :meth:`adopt_completed`."""
+        # ``run_tool`` historically reconciles a started effect by writing the
+        # adopted completion under the *next* attempt number.  Preserve that
+        # wire format for existing callers; the public adoption API above is
+        # the strict same-attempt path used by resume planning.
+        self._write_adopted(
             step_id=step_id,
             tool_call_id=tool_call_id,
+            idempotency_key=idempotency_key,
             attempt=attempt,
             now=now,
-            payload={
-                "idempotency_key": idempotency_key,
-                "result_digest": _digest(result),
-                "adopted": True,
-            },
+            result=result,
+            actual_digest=_digest(result),
         )
-        self._cache_result(tool_call_id, idempotency_key, attempt, result)
 
     def _execute_attempt(
         self,

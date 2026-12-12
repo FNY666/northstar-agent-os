@@ -194,7 +194,7 @@ v0.9 在这个边界上再加一层可选的 durable-run 桥接：`kernel_run.py
 | v0.7（已完成） | runtime 资源预算：`--kernel-memory-mb`/`--kernel-pids-max`/`--kernel-cpu-quota-us` 传入 cgroup v2 `ResourceLimits`，覆盖 L/I/T 进程树；`--kernel-cgroup-root` 支持委托挂载点；能力不足返回 64 | 真实内核 run 写入 `memory.max`/`pids.max`/`cpu.max`；cgroup 不可写即拒绝；预算不影响 rootfs 与 Landlock |
 | v0.8（已完成） | rootfs 只读加固：系统目录与额外 bind 在 `MS_BIND|MS_REC` 后用 `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` 递归只读；旧内核回退 `MS_REMOUNT|MS_RDONLY` | mountinfo 显示 `/usr`、`/etc` 与额外 bind 为 `ro`，`/workspace` 为 `rw`；写入返回 `EROFS`；74 项内核测试通过 |
 | v0.9（本轮） | kernel run durable journal：`--kernel-durable-dir DIR` + `--run-id` 把 kernel 进程映射为 `run.created`/`run.started`/`run.finished|failed`；`LeaseManager` 租约、后台心跳、逐次 fencing；终态重复提交直接返回记录结果；过期未完成记录 `lost` | 真实 scripted kernel run 写出 3 条事件且租约释放；重复提交不重跑；workspace 内 journal 被拒绝；24 项 runtime 测试、508 项 durable-run 测试 |
-| v1（下一阶段） | 把 runtime 的 turn/tool 步骤接入同一 step journal，并让 `--resume` 从事件/检查点恢复 | 崩溃后 step 级 `lost` 可解释；重复提交有幂等键 |
+| v1（下一阶段） | 把 runtime 的 turn/tool 步骤接入同一 step journal，并让 `--resume` 从事件/检查点恢复；详细设计见 [runtime step journal 与 resume 架构](runtime-step-journal-resume.zh-CN.md) | 崩溃后 step 级 `lost` 可解释；重复提交有幂等键 |
 | v2 | 成为 agent run 的默认进程管理层，补 network/UTS/IPC/cgroup namespace 与持久化 rootfs | 多 run 并发、信号、审计端到端 |
 
 ## 12. 复现

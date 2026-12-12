@@ -148,6 +148,33 @@ holds **iff the receiver deduplicates on the idempotency key**.
 `InMemoryDedupReceiver` is single-process/tests only — a production receiver
 must be durable (database, Redis, a file).
 
+### Runtime step journal
+
+`runtime_journal.py` is the host-side writer the agent runtime injects through
+its `StepJournal` protocol. One `RuntimeJournal` owns `DIR/<run_id>/` and holds
+a `LeaseManager` lease while the run is alive; it writes run/turn/tool events,
+heartbeats the lease, and fence-checks every append. `RuntimeJournal.for_runtime()`
+is the fresh-run entry point used by `northstar-agent-runtime run --durable-dir`.
+
+Tool effects use the ledger's two-phase API rather than `run_tool()`:
+
+```text
+tool_planned (step.planned)
+  → tool_authorized (step.started)
+  → begin_effect (tool.started)
+  → handler
+  → complete_effect (cache, then tool.completed, then step.finished)
+     or fail_effect (tool.failed, then step.failed)
+```
+
+The runtime writes the session tool result before the journal completion, so
+`tool.started` plus a transcript result can be adopted after a crash.
+`complete_effect()` checks the caller's digest, persists the result cache, then
+appends `tool.completed`; `fail_effect()` never caches a result. A journal
+append failure before a handler runs aborts the batch instead of executing an
+unrecorded effect. `RuntimeJournal.binding()` exposes the checkpoint-facing
+head plus bounded `completed_tools`/`ambiguous_tools` summaries.
+
 ### Crash benchmark
 
 `tests/test_crash_benchmark.py` pins a scripted baseline (3 steps × 2 ledger

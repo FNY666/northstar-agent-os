@@ -406,6 +406,22 @@ def build_parser() -> argparse.ArgumentParser:
             "(outside the workspace; requires --kernel and --run-id)"
         ),
     )
+    run.add_argument(
+        "--durable-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "record runtime run/turn events in a durable-run journal under DIR "
+            "(outside the workspace; fresh run requires --run-id; v1a has no resume)"
+        ),
+    )
+    run.add_argument(
+        "--durable-lease-seconds",
+        type=int,
+        default=60,
+        metavar="N",
+        help="durable journal lease TTL in seconds (default: 60; heartbeat is one third)",
+    )
 
     code_resume = sub.add_parser(
         "code-resume",
@@ -1835,6 +1851,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         if getattr(args, "kernel_durable_dir", None) and not getattr(args, "run_id", ""):
             print("configuration error: --kernel-durable-dir requires --run-id", file=sys.stderr)
             return USAGE_ERROR
+    if args.command == "run":
+        durable_dir = getattr(args, "durable_dir", None)
+        if durable_dir and getattr(args, "kernel_durable_dir", None):
+            print(
+                "configuration error: --durable-dir and --kernel-durable-dir are mutually exclusive",
+                file=sys.stderr,
+            )
+            return USAGE_ERROR
+        if durable_dir and getattr(args, "kernel", False):
+            print(
+                "configuration error: --durable-dir is not supported with --kernel in v1a; "
+                "the direct journal is host-side and the kernel bridge arrives in v1d",
+                file=sys.stderr,
+            )
+            return USAGE_ERROR
+        if durable_dir and not getattr(args, "run_id", ""):
+            print("configuration error: --durable-dir requires --run-id for a fresh run", file=sys.stderr)
+            return USAGE_ERROR
+        if durable_dir and (getattr(args, "resume", "") or getattr(args, "resume_from", "")):
+            print(
+                "configuration error: durable resume is not implemented in v1a; "
+                "use --durable-dir only for a fresh run",
+                file=sys.stderr,
+            )
+            return USAGE_ERROR
+        if durable_dir and getattr(args, "no_session_lease", False):
+            print(
+                "configuration error: --durable-dir cannot be combined with --no-session-lease",
+                file=sys.stderr,
+            )
+            return USAGE_ERROR
     if args.command == "run" and getattr(args, "kernel", False):
         from kernel_run import KernelRunError, is_kernel_child, run_under_kernel
 
@@ -2461,6 +2508,35 @@ def _stream_events(args: argparse.Namespace, runtime: Any, store: Any, prompt: s
     return exit_code
 
 
+def _load_runtime_journal() -> tuple[Any, Any]:
+    """Import the durable-run writer without making it a hard dependency.
+
+    Prefer the installed module (both components can live in site-packages),
+    then fall back to the sibling checkout used by the monorepo and tests.
+    """
+    import sys as _sys
+
+    try:
+        from runtime_journal import RuntimeJournal, RuntimeJournalError
+        return RuntimeJournal, RuntimeJournalError
+    except ImportError as installed_error:
+        component = Path(__file__).resolve().parents[1] / "northstar-durable-run"
+        if not component.is_dir():
+            raise RunConfigurationError(
+                "northstar-durable-run is not installed; install that component "
+                "to use --durable-dir"
+            ) from installed_error
+        if str(component) not in _sys.path:
+            _sys.path.insert(0, str(component))
+        try:
+            from runtime_journal import RuntimeJournal, RuntimeJournalError
+        except ImportError as error:
+            raise RunConfigurationError(
+                f"northstar-durable-run could not be loaded: {error}"
+            ) from error
+    return RuntimeJournal, RuntimeJournalError
+
+
 def _run(args: argparse.Namespace) -> int:
     from agents import builtin_registry
     from loop import AgentRuntime, RuntimeConfig, RuntimeConfigurationError
@@ -2571,6 +2647,9 @@ def _run(args: argparse.Namespace) -> int:
         config_kwargs["postconditions"] = postconditions
     if args.run_id:
         config_kwargs["run_id"] = args.run_id
+    if getattr(args, "durable_dir", None):
+        config_kwargs["durable_dir"] = args.durable_dir
+        config_kwargs["durable_lease_seconds"] = int(args.durable_lease_seconds)
     if policy is not None and policy.revision:
         config_kwargs["policy_revision"] = policy.revision
     if definition:
@@ -2630,6 +2709,22 @@ def _run(args: argparse.Namespace) -> int:
     )
 
     provider = _build_provider(args)
+    step_journal = None
+    if config.durable_dir is not None:
+        RuntimeJournal, RuntimeJournalError = _load_runtime_journal()
+
+        try:
+            step_journal = RuntimeJournal.for_runtime(
+                config.durable_dir,
+                run_id=str(config.run_id),
+                session_id=session.store.session_id,
+                workspace=config.workspace or ".",
+                lease_ttl_seconds=config.durable_lease_seconds,
+            )
+        except (RuntimeJournalError, ValueError, OSError) as error:
+            raise RunConfigurationError(
+                f"durable journal could not be configured: {error}"
+            ) from error
     inherited_dataflow = None
     if config.dataflow_policy is not None and prompt_setup.memory_audience:
         from dataflow_policy import SessionDataflow
@@ -2646,6 +2741,7 @@ def _run(args: argparse.Namespace) -> int:
         hooks=hooks.registry,
         budget=session.resume_budget,
         dataflow=inherited_dataflow,
+        step_journal=step_journal,
     )
 
     if args.show_pricing:

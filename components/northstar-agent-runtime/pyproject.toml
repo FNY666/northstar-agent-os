@@ -1470,6 +1470,7 @@ py-modules = [
     "status_page",
     "steganography",
     "step_compliance",
+    "step_journal",
     "stomp_broker",
     "stream_guard",
     "stream_join",

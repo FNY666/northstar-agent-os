@@ -140,6 +140,7 @@ class RuntimeTestCase(unittest.TestCase):
         provider: Any = None,
         tracer: Tracer | None = None,
         budget: Any = None,
+        step_journal: Any = None,
         **config_kwargs: Any,
     ) -> AgentRuntime:
         if provider is None:
@@ -159,6 +160,7 @@ class RuntimeTestCase(unittest.TestCase):
             can_use_tool=can_use_tool,
             tracer=tracer if tracer is not None else self.tracer,
             budget=budget,
+            step_journal=step_journal,
         )
 
     def drive(self, runtime: AgentRuntime, prompt: str = "go") -> RunReport:

@@ -170,6 +170,45 @@ Execute planned local steps with durable event and lease boundaries.
 - `prepare(*, owner_id: str, now: int)`
 - `cancel(*, owner_id: str, now: int)`
 - `execute(plans: list[StepPlan], *, owner_id: str, now: int, finalize: bool=True)`
+### `runtime_journal`
+
+Source: `components/northstar-durable-run/runtime_journal.py`
+
+Direct (host-side) durable journal for the runtime's turn/tool lifecycle.
+
+#### `RuntimeJournalError`
+
+The runtime journal could not be opened or updated safely.
+
+#### `RuntimeJournal`
+
+Write one fresh runtime run's events under ``directory/<run_id>``.
+
+- `for_runtime(directory: str | Path, *, run_id: str, session_id: str, workspace: str | Path, owner_id: str=DEFAULT_OWNER, lease_ttl_seconds: int=60, heartbeat_interval_seconds: int | None=None, clock: Callable[[], int] | None=None)`
+- `binding()`
+  - Return the checkpoint-facing binding for the current journal head.
+- `start_run(*, metadata: Mapping[str, Any] | None=None)`
+  - Claim the lease and append ``run.created`` for a fresh run.
+- `open_fresh(*, metadata: Mapping[str, Any] | None=None, started_payload: Mapping[str, Any] | None=None)`
+  - Create and start a fresh run in one call.
+- `run_started(*, payload: Mapping[str, Any] | None=None)`
+- `turn_started(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_waiting(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_finished(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_failed(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `tool_planned(*, step: Any, input_digest: str, payload: Mapping[str, Any])`
+- `tool_authorized(*, step: Any, input_digest: str, payload: Mapping[str, Any])`
+- `tool_effect_started(*, step: Any, payload: Mapping[str, Any])`
+  - Open the effect attempt after ``step.started`` and before the handler.
+- `tool_cancelled(*, step: Any, outcome: str, payload: Mapping[str, Any])`
+- `tool_completed(*, step: Any, attempt: int, result: Mapping[str, Any], result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any])`
+- `tool_failed(*, step: Any, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
+- `checkpoint_created(*, checkpoint_id: str, record_index: int, transcript_digest: str, sequence_before: int | None=None, payload: Mapping[str, Any])`
+- `finish_run(*, payload: Mapping[str, Any])`
+- `fail_run(*, payload: Mapping[str, Any])`
+- `cancel_run(*, payload: Mapping[str, Any])`
+- `close()`
+  - Stop heartbeating and release this owner's lease, if held.
 ### `verifier`
 
 Source: `components/northstar-durable-run/verifier.py`
@@ -273,6 +312,14 @@ Per-tool-effect started/completed/failed ledger backed by the EventStore.
   - Last ledger state for this tool call: started/completed/failed/None.
 - `replay_result(tool_call_id: str)`
   - Return ``(found, result)`` for a completed tool call's cached result.
+- `begin_effect(*, step_id: str, tool_call_id: str, idempotency_key: str | None=None, now: int | None=None)`
+  - Open one effect attempt and write ``tool.started``.
+- `complete_effect(*, tool_call_id: str, attempt: int, result: Any, expected_result_digest: str | None=None, now: int | None=None)`
+  - Cache a result and close the matching started attempt.
+- `fail_effect(*, tool_call_id: str, attempt: int, error_class: str, ambiguous: bool=False, now: int | None=None)`
+  - Close a started attempt as failed, without caching a result.
+- `adopt_completed(*, step_id: str, tool_call_id: str, idempotency_key: str, attempt: int, now: int, result: Any, expected_result_digest: str)`
+  - Adopt a result proved by the transcript, without re-executing.
 - `run_tool(*, step_id: str, tool_call_id: str, fn: Callable[[str], Any], now: int, idempotency_key: str | None=None, receiver: DedupReceiver | None=None)`
   - Execute one tool effect with ledger reconcile.
 ### `blob_store`

@@ -27,6 +27,7 @@ import os
 import math
 import time
 import copy
+import hashlib
 import json
 import threading
 from pathlib import Path
@@ -109,6 +110,13 @@ from session_lease import (
 )
 from sessions import SessionStore, resolve_session_id
 from sidecar_client import SIDECAR_MAX_TIMEOUT_MS, SIDECAR_MIN_TIMEOUT_MS, SidecarClient
+from step_journal import (
+    STEP_PAYLOAD_SCHEMA,
+    NullStepJournal,
+    StepJournalError,
+    ToolStep,
+    make_tool_step,
+)
 from tools import (
     MAX_TOOL_RESULT_CHARS,
     ToolContext,
@@ -337,6 +345,11 @@ class RuntimeConfig:
     #: ``error_evidence_incomplete``. When false, capture failures are reported
     #: in the result while the run's business outcome is preserved.
     evidence_required: bool = False
+    #: Opt-in durable step journal. The CLI constructs the direct durable-run
+    #: writer and injects it as ``step_journal``; the loop itself never imports
+    #: durable-run. A durable run must be fresh in v1a; resume arrives in v1c.
+    durable_dir: str | None = None
+    durable_lease_seconds: int = 60
 
     def __post_init__(self) -> None:
         def fail(message: str) -> None:
@@ -403,6 +416,21 @@ class RuntimeConfig:
             fail("evidence_required must be a boolean")
         if self.evidence_required and self.evidence_dir is None:
             fail("evidence_required needs evidence_dir")
+        if self.durable_dir is not None:
+            if not isinstance(self.durable_dir, str) or not self.durable_dir.strip():
+                fail("durable_dir must be a non-empty path string or None")
+            if self.run_id is None:
+                fail("durable_dir requires an explicit run_id; durable run identity cannot be generated")
+            if not self.lock_session:
+                fail("durable_dir cannot be combined with lock_session=False")
+            if self.resume_from is not None:
+                fail("durable resume is not implemented in v1a; use a fresh durable run")
+        if (
+            not isinstance(self.durable_lease_seconds, int)
+            or isinstance(self.durable_lease_seconds, bool)
+            or self.durable_lease_seconds <= 0
+        ):
+            fail("durable_lease_seconds must be a positive integer")
         if self.code_phase_machine is not None and any(
             not callable(getattr(self.code_phase_machine, name, None))
             for name in (
@@ -945,6 +973,23 @@ class _RunState:
     #: Optional runtime evidence sink and its final capture report.
     evidence_sink: Any = None
     evidence_report: Any = None
+    #: Durable step journal (NullStepJournal when durable mode is off).
+    step_journal: Any = None
+    journal_binding: dict[str, Any] | None = None
+    journal_started: bool = False
+    journal_turn_open: bool = False
+    journal_turn: int = 0
+    journal_attempt: int = 1
+    #: Tool identities are keyed by the raw provider call id.  Duplicate raw
+    #: or normalized ids are rejected before any handler runs.
+    journal_tool_steps: dict[str, ToolStep] = field(default_factory=dict)
+    journal_tool_order: list[ToolStep] = field(default_factory=list)
+    journal_tool_normalized: set[str] = field(default_factory=set)
+    journal_tool_attempts: dict[str, int] = field(default_factory=dict)
+    journal_tool_resolved: set[str] = field(default_factory=set)
+    #: Completion/failure/cancellation metadata buffered until the tool-result
+    #: message is persisted.  The transcript must be the earlier evidence.
+    journal_tool_results: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1014,10 +1059,19 @@ class AgentRuntime:
         summarizer: Callable[[Sequence[Any]], str] | None = None,
         dataflow: SessionDataflow | None = None,
         gossip_transport: Any = None,
+        step_journal: Any = None,
     ) -> None:
         if provider is None:
             raise RuntimeConfigurationError("a provider is required")
         self.config = config or RuntimeConfig()
+        self.step_journal = step_journal if step_journal is not None else NullStepJournal()
+        if self.config.durable_dir is not None and not getattr(
+            self.step_journal, "enabled", False
+        ):
+            raise RuntimeConfigurationError(
+                "durable_dir requires a StepJournal; the CLI must construct and inject "
+                "the durable-run RuntimeJournal"
+            )
         if self.config.dataflow_policy is not None and not isinstance(self.config.dataflow_policy, DataflowPolicy):
             raise RuntimeConfigurationError("dataflow_policy must be a validated DataflowPolicy")
         if dataflow is not None and self.config.dataflow_policy is not None and dataflow.policy != self.config.dataflow_policy:
@@ -1702,6 +1756,15 @@ class AgentRuntime:
                     )
                 )
                 span.set_attribute("retry.degraded", "compact_once")
+                self._journal_turn_waiting(
+                    state,
+                    turn_index,
+                    attempt=attempt,
+                    reason="context_compaction",
+                    delay_ms=0,
+                    error_class=type(error).__name__,
+                    error_kind=fault.kind,
+                )
                 return True, tuple(notes)
             notes.append(
                 SystemMessage(
@@ -1727,6 +1790,15 @@ class AgentRuntime:
         state.retry_wait_ms += decision.delay_ms
         state.retries += 1
         span.set_attributes({"retry.attempt": attempt, "retry.kind": fault.kind, "retry.delay_ms": decision.delay_ms})
+        self._journal_turn_waiting(
+            state,
+            turn_index,
+            attempt=attempt,
+            reason="provider_retry",
+            delay_ms=decision.delay_ms,
+            error_class=type(error).__name__,
+            error_kind=fault.kind,
+        )
         self._sleep(decision.delay_ms / 1000.0)
         safe_line = sanitize_for_model(decision.line())[0]
         return True, (SystemMessage(subtype="informational", content=safe_line),)
@@ -1922,6 +1994,15 @@ class AgentRuntime:
     def run(self, prompt: str, *, resume: Sequence[Any] | None = None) -> Iterator[Message]:
         """Stream events for one run. Terminates in exactly one ResultMessage."""
         state = _RunState(session_id=self.session_id)
+        state.step_journal = self.step_journal
+        if getattr(self.step_journal, "enabled", False) and resume:
+            # RuntimeConfig rejects durable_dir + resume_from, but an embedder can
+            # still pass a parent transcript directly to run().  v1a has no resume
+            # planner, so refuse before opening a journal that would otherwise be
+            # left active with no way to reconcile the inherited transcript.
+            raise RuntimeConfigurationError(
+                "durable resume is not implemented in v1a; start a fresh durable run"
+            )
         # Evidence is per-run state. Child runtimes receive a separate sink only
         # when the host asks for one; the parent never writes through a child.
         self._evidence_sink = None
@@ -2054,6 +2135,18 @@ class AgentRuntime:
         )
         state.result = None
         finished = False
+        # Open the journal only after every pre-flight validation above.  If a
+        # resume/checkpoint/evidence check raises, no lease or half-started run
+        # is left behind.  _open_journal itself closes the writer on failure.
+        if getattr(self.step_journal, "enabled", False):
+            try:
+                self._open_journal(state)
+            except Exception:
+                try:
+                    run_span.end()
+                except Exception:  # noqa: BLE001 - preserve the journal failure
+                    pass
+                raise
         # Claimed here, before the first record: the whole point is that not one byte of
         # a transcript is appended by a run that does not own the file.
         try:
@@ -2226,10 +2319,28 @@ class AgentRuntime:
             # The waiting budget is per turn (see _retry_step): "no turn may stall for more
             # than the deadline" is a promise an operator can check.
             state.turn_retry_wait_ms = 0
+            self._journal_turn_started(state, turn_index)
             with run_span.child(f"turn[{turn_index}]") as turn_span:
                 turn_span.set_attributes({"turn.index": turn_index, "turn.depth": config.depth, "agent.name": config.agent})
-                generation, breakdown, streamed, stream_withheld = yield from self._generate(state, turn_index, turn_span)
+                try:
+                    generation, breakdown, streamed, stream_withheld = yield from self._generate(state, turn_index, turn_span)
+                except Exception as error:
+                    self._journal_turn_failed(
+                        state,
+                        turn_index,
+                        outcome="failed",
+                        error_class=type(error).__name__,
+                        reason="provider generation raised",
+                    )
+                    raise
                 if generation is None or breakdown is None:
+                    self._journal_turn_failed(
+                        state,
+                        turn_index,
+                        outcome="unknown",
+                        error_class="BudgetReservationDenied" if state.budget_reservation_failed else "GenerationUnavailable",
+                        reason="the provider returned no usable generation",
+                    )
                     yield self._finish(
                         state,
                         "error_max_budget_usd" if state.budget_reservation_failed else "error_during_execution",
@@ -2303,6 +2414,7 @@ class AgentRuntime:
 
                 calls = assistant.tool_uses
                 if not calls:
+                    self._journal_turn_finished(state, turn_index, assistant)
                     if self.cancel_requested:
                         state.errors.append("run cancellation requested after the generation boundary")
                         yield self._finish(state, "error_cancelled")
@@ -2312,13 +2424,18 @@ class AgentRuntime:
                     self._announce_audit_head()
                     continue
 
+                self._prepare_journal_tool_steps(
+                    state, calls, turn_index=turn_index
+                )
                 results, halted = self._run_tool_batch(calls, state, turn_index=turn_index, span=turn_span)
                 if not results:  # pragma: no cover - defensive: tool_use implies a result
                     results.append(ToolResultBlock(tool_use_id=calls[-1].id, content="no result produced", is_error=True))
                 tool_message = UserMessage(content=tuple(results))
                 state.transcript.append(tool_message)
                 self._record_tool_message(tool_message)
+                self._journal_tool_batch_results(state, calls)
                 yield tool_message
+                self._journal_turn_finished(state, turn_index, assistant, tool_results=results)
                 self._checkpoint(state, boundary="after_tools")
                 self._announce_audit_head()
                 if halted is not None:
@@ -2365,6 +2482,22 @@ class AgentRuntime:
             "shell_aggregate_resource_scope": config.shell_aggregate_resource_scope,
             "session_content_mode": "omitted" if config.redact_session_content else "recorded",
         }
+        if state.journal_binding is not None:
+            binding = dict(state.journal_binding)
+            journal_path = getattr(state.step_journal, "directory", None)
+            init_data["durable_binding"] = {
+                "step_journal": True,
+                "run_id": binding.get("run_id", config.run_id),
+                "schema": binding.get("schema"),
+                "lease_epoch": binding.get("lease_epoch", 0),
+                "sequence": binding.get("sequence"),
+                "head_digest": binding.get("head_digest"),
+                "last_turn": binding.get("last_turn", 0),
+                "resume_epoch": binding.get("resume_epoch", 0),
+                **({"journal_path": str(journal_path)} if journal_path is not None else {}),
+            }
+        else:
+            init_data["durable_binding"] = {"step_journal": False}
         try:
             from tools.os_sandbox import probe_capabilities, resolve_backend
 
@@ -2659,6 +2792,9 @@ class AgentRuntime:
                         if not retry:
                             raise
                         attempt += 1
+                        self._journal_turn_started(
+                            state, turn_index, attempt=attempt
+                        )
             except _BudgetReservationDenied:
                 pass
             except ProviderError as error:
@@ -3008,6 +3144,552 @@ class AgentRuntime:
         except LeaseError as error:  # pragma: no cover - releasing a closed descriptor
             self.tracer.event("session.lease.release-failed", level="warn", data={"error": str(error)[:200]})
 
+    def _open_journal(self, state: _RunState) -> None:
+        """Open the injected step journal for a fresh run.
+
+        The journal is opened before the session lease is claimed.  A run whose
+        journal cannot be opened must not write a transcript: the durable
+        history is the authority that the transcript will later be reconciled
+        against.
+        """
+        journal = state.step_journal
+        try:
+            state.journal_binding = journal.start_run(
+                metadata={
+                    "agent": self.config.agent,
+                    "model": self.config.model,
+                    "provider": self.provider_name,
+                    "permission_mode": (
+                        self.permissions.mode.value
+                        if hasattr(self.permissions.mode, "value")
+                        else str(self.permissions.mode)
+                    ),
+                    "policy_revision": self.config.policy_revision,
+                    "workspace": str(self.sandbox.root_real),
+                }
+            )
+            state.journal_binding = journal.run_started(
+                payload={
+                    "agent": self.config.agent,
+                    "model": self.config.model,
+                    "provider": self.provider_name,
+                }
+            )
+            state.journal_started = True
+        except Exception as error:  # noqa: BLE001 - convert to a configuration refusal
+            if state.journal_binding is not None:
+                try:
+                    journal.fail_run(
+                        payload={
+                            "reason": "journal_start_failed",
+                            "error_class": type(error).__name__,
+                        }
+                    )
+                except Exception:  # noqa: BLE001 - preserve the original failure
+                    pass
+            try:
+                journal.close()
+            except Exception:  # noqa: BLE001 - preserve the original failure
+                pass
+            raise RuntimeConfigurationError(
+                f"durable journal could not be opened: {type(error).__name__}: {error}"
+            ) from error
+
+    def _journal_binding(self, state: _RunState) -> dict[str, Any] | None:
+        if not state.journal_started:
+            return None
+        try:
+            state.journal_binding = state.step_journal.binding()
+        except Exception as error:  # noqa: BLE001 - durable state must not drift silently
+            raise RuntimeConfigurationError(
+                f"durable journal head could not be read: {type(error).__name__}: {error}"
+            ) from error
+        return state.journal_binding
+
+    def _journal_turn_started(
+        self, state: _RunState, turn_index: int, *, attempt: int = 1
+    ) -> None:
+        if not state.journal_started:
+            return
+        state.journal_turn = turn_index
+        state.journal_attempt = attempt
+        try:
+            state.step_journal.turn_started(
+                turn=turn_index,
+                attempt=state.journal_attempt,
+                payload={
+                    "schema": STEP_PAYLOAD_SCHEMA,
+                    "agent": self.config.agent,
+                    "transcript_len": len(state.transcript),
+                    "input_digest": digest_transcript(state.transcript),
+                    "provider": self.provider_name,
+                    "model": self.config.model,
+                    "policy_revision": self.config.policy_revision,
+                },
+            )
+            state.journal_turn_open = True
+            self._journal_binding(state)
+        except Exception as error:  # noqa: BLE001 - fail the run rather than drift
+            raise RuntimeConfigurationError(
+                f"durable journal could not record turn {turn_index}: "
+                f"{type(error).__name__}: {error}"
+            ) from error
+
+    def _journal_turn_waiting(
+        self,
+        state: _RunState,
+        turn_index: int,
+        *,
+        attempt: int,
+        reason: str,
+        delay_ms: int,
+        error_class: str = "",
+        error_kind: str = "",
+    ) -> None:
+        if not state.journal_started:
+            return
+        if not state.journal_turn_open or state.journal_turn != turn_index:
+            return
+        try:
+            state.step_journal.turn_waiting(
+                turn=turn_index,
+                attempt=attempt,
+                payload={
+                    "schema": STEP_PAYLOAD_SCHEMA,
+                    "agent": self.config.agent,
+                    "outcome": "waiting",
+                    "reason": reason,
+                    "attempt": attempt,
+                    "next_attempt": attempt + 1,
+                    "delay_ms": max(0, int(delay_ms)),
+                    "error_class": error_class,
+                    "error_kind": error_kind,
+                    "transcript_len": len(state.transcript),
+                    "session_record_index": self.sessions.written,
+                },
+            )
+            self._journal_binding(state)
+        except Exception as error:  # noqa: BLE001 - fail the run rather than drift
+            raise RuntimeConfigurationError(
+                f"durable journal could not record turn {turn_index} waiting: "
+                f"{type(error).__name__}: {error}"
+            ) from error
+
+    def _journal_turn_finished(
+        self,
+        state: _RunState,
+        turn_index: int,
+        assistant: Any,
+        *,
+        tool_results: Sequence[Any] = (),
+    ) -> None:
+        if not state.journal_started or not state.journal_turn_open:
+            return
+        if state.journal_turn != turn_index:
+            return
+        try:
+            state.step_journal.turn_finished(
+                turn=turn_index,
+                attempt=state.journal_attempt,
+                payload={
+                    "schema": STEP_PAYLOAD_SCHEMA,
+                    "agent": self.config.agent,
+                    "outcome": "finished",
+                    "assistant_digest": digest_transcript([assistant]),
+                    "transcript_len": len(state.transcript),
+                    "tool_step_ids": [
+                        step.step_id
+                        for step in state.journal_tool_order
+                        if step.turn == turn_index
+                    ],
+                    "tool_results_digest": digest_transcript(tuple(tool_results)),
+                    "session_record_index": self.sessions.written,
+                    "usage": self.budget.total_usage.as_dict(),
+                    "cost_usd": self.budget.total_cost_usd,
+                },
+            )
+            state.journal_turn_open = False
+            self._journal_binding(state)
+        except Exception as error:  # noqa: BLE001 - fail the run rather than drift
+            raise RuntimeConfigurationError(
+                f"durable journal could not finish turn {turn_index}: "
+                f"{type(error).__name__}: {error}"
+            ) from error
+
+    def _journal_turn_failed(
+        self,
+        state: _RunState,
+        turn_index: int,
+        *,
+        outcome: str,
+        error_class: str,
+        reason: str,
+    ) -> None:
+        if not state.journal_started or not state.journal_turn_open:
+            return
+        if state.journal_turn != turn_index:
+            return
+        try:
+            state.step_journal.turn_failed(
+                turn=turn_index,
+                attempt=state.journal_attempt,
+                payload={
+                    "schema": STEP_PAYLOAD_SCHEMA,
+                    "agent": self.config.agent,
+                    "outcome": outcome,
+                    "error_class": error_class,
+                    "reason": reason,
+                    "transcript_len": len(state.transcript),
+                    "session_record_index": self.sessions.written,
+                },
+            )
+            state.journal_turn_open = False
+            self._journal_binding(state)
+        except Exception as journal_error:  # noqa: BLE001 - preserve the original failure
+            state.errors.append(
+                f"durable journal could not fail turn {turn_index}: "
+                f"{type(journal_error).__name__}: {journal_error}"
+            )
+
+    # -- tool journal -------------------------------------------------------
+    def _prepare_journal_tool_steps(
+        self,
+        state: _RunState,
+        calls: Sequence[ToolUseBlock],
+        *,
+        turn_index: int,
+    ) -> None:
+        """Assign durable identities and write ``step.planned`` in call order."""
+        if not state.journal_started:
+            return
+        for ordinal, call in enumerate(calls):
+            try:
+                step = make_tool_step(
+                    turn=turn_index,
+                    ordinal=ordinal,
+                    call_id=call.id,
+                    tool=call.name,
+                )
+            except StepJournalError as error:
+                raise RuntimeConfigurationError(
+                    f"tool call identity is not durable: {error}"
+                ) from error
+            if step.call_id in state.journal_tool_normalized:
+                raise RuntimeConfigurationError(
+                    f"duplicate normalized tool call id {step.call_id!r} in run"
+                )
+            state.journal_tool_normalized.add(step.call_id)
+            state.journal_tool_steps[call.id] = step
+            state.journal_tool_order.append(step)
+            try:
+                state.step_journal.tool_planned(
+                    step=step,
+                    input_digest=digest_arguments(call.input),
+                    payload={
+                        "agent": self.config.agent,
+                        "tool_kind": getattr(self.tools.get(call.name), "kind", ""),
+                        "transcript_len": len(state.transcript),
+                    },
+                )
+            except Exception as error:  # noqa: BLE001 - fail before any effect
+                raise RuntimeConfigurationError(
+                    f"durable journal could not plan tool call {call.id!r}: "
+                    f"{type(error).__name__}: {error}"
+                ) from error
+
+    def _journal_tool_step(self, state: _RunState, call: ToolUseBlock) -> ToolStep | None:
+        if not state.journal_started:
+            return None
+        step = state.journal_tool_steps.get(call.id)
+        if step is None:
+            raise RuntimeConfigurationError(
+                f"tool call {call.id!r} reached dispatch without a planned journal step"
+            )
+        return step
+
+    def _journal_tool_authorized(
+        self,
+        state: _RunState,
+        call: ToolUseBlock,
+        payload: Mapping[str, Any],
+        *,
+        permission_source: str,
+        rewritten: bool,
+    ) -> None:
+        step = self._journal_tool_step(state, call)
+        if step is None:
+            return
+        try:
+            state.step_journal.tool_authorized(
+                step=step,
+                input_digest=digest_arguments(payload),
+                payload={
+                    "agent": self.config.agent,
+                    "permission_source": permission_source,
+                    "rewritten": bool(rewritten),
+                    "transcript_len": len(state.transcript),
+                },
+            )
+        except Exception as error:  # noqa: BLE001 - fail before any effect
+            raise RuntimeConfigurationError(
+                f"durable journal could not authorize tool call {call.id!r}: "
+                f"{type(error).__name__}: {error}"
+            ) from error
+
+    def _journal_tool_effect_started(
+        self,
+        state: _RunState,
+        call: ToolUseBlock,
+        payload: Mapping[str, Any],
+    ) -> int:
+        step = self._journal_tool_step(state, call)
+        if step is None:
+            return 0
+        try:
+            attempt = state.step_journal.tool_effect_started(
+                step=step,
+                payload={
+                    "input_digest": digest_arguments(payload),
+                    "transcript_len": len(state.transcript),
+                },
+            )
+        except Exception as error:  # noqa: BLE001 - fail before the handler
+            raise RuntimeConfigurationError(
+                f"durable journal could not start tool effect {call.id!r}: "
+                f"{type(error).__name__}: {error}"
+            ) from error
+        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+            raise RuntimeConfigurationError(
+                f"durable journal returned an invalid attempt for {call.id!r}"
+            )
+        state.journal_tool_attempts[step.step_id] = attempt
+        return attempt
+
+    def _journal_tool_refused(
+        self,
+        state: _RunState,
+        call: ToolUseBlock,
+        report: ToolCallReport,
+        *,
+        reason_class: str = "",
+    ) -> None:
+        step = self._journal_tool_step(state, call)
+        if step is None or step.step_id in state.journal_tool_resolved:
+            return
+        outcome = "denied" if bool(report.denied) else "not_executed"
+        state.journal_tool_results.append(
+            {
+                "kind": "cancelled",
+                "step": step,
+                "outcome": outcome,
+                "payload": {
+                    "agent": self.config.agent,
+                    "permission_source": report.permission_source,
+                    "reason_class": reason_class or report.permission_source,
+                    "transcript_len": len(state.transcript),
+                },
+            }
+        )
+        state.journal_tool_resolved.add(step.step_id)
+
+    def _journal_tool_not_executed(
+        self, state: _RunState, call: ToolUseBlock, *, reason_class: str
+    ) -> None:
+        step = self._journal_tool_step(state, call)
+        if step is None or step.step_id in state.journal_tool_resolved:
+            return
+        state.journal_tool_results.append(
+            {
+                "kind": "cancelled",
+                "step": step,
+                "outcome": "not_executed",
+                "payload": {
+                    "agent": self.config.agent,
+                    "permission_source": reason_class,
+                    "reason_class": reason_class,
+                    "transcript_len": len(state.transcript),
+                },
+            }
+        )
+        state.journal_tool_resolved.add(step.step_id)
+
+    @staticmethod
+    def _tool_result_projection(block: ToolResultBlock) -> dict[str, Any]:
+        """The replayable subset of a tool result, with no runtime metadata."""
+        api = block.to_api()
+        return {
+            "tool_use_id": block.tool_use_id,
+            "content": api.get("content", ""),
+            "is_error": bool(block.is_error),
+        }
+
+    @staticmethod
+    def _tool_result_digest(projection: Mapping[str, Any]) -> str:
+        raw = json.dumps(
+            projection,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+    def _journal_tool_completed(
+        self,
+        state: _RunState,
+        call: ToolUseBlock,
+        block: ToolResultBlock,
+        *,
+        duration_ms: int,
+        execution_gate: str,
+        parallel: bool,
+    ) -> None:
+        step = self._journal_tool_step(state, call)
+        if step is None or step.step_id in state.journal_tool_resolved:
+            return
+        attempt = state.journal_tool_attempts.get(step.step_id)
+        if attempt is None:
+            raise RuntimeConfigurationError(
+                f"tool result for {call.id!r} has no started effect attempt"
+            )
+        projection = self._tool_result_projection(block)
+        digest = self._tool_result_digest(projection)
+        state.journal_tool_results.append(
+            {
+                "kind": "completed",
+                "step": step,
+                "attempt": attempt,
+                "result": projection,
+                "result_digest": digest,
+                "result_is_error": bool(block.is_error),
+                "duration_ms": max(0, int(duration_ms)),
+                "payload": {
+                    "agent": self.config.agent,
+                    "execution_gate": execution_gate,
+                    "parallel": bool(parallel),
+                    "transcript_len": len(state.transcript),
+                },
+            }
+        )
+        state.journal_tool_resolved.add(step.step_id)
+
+    def _journal_tool_failed(
+        self,
+        state: _RunState,
+        call: ToolUseBlock,
+        *,
+        error_class: str,
+        ambiguous: bool,
+        execution_gate: str,
+        parallel: bool,
+    ) -> None:
+        step = self._journal_tool_step(state, call)
+        if step is None or step.step_id in state.journal_tool_resolved:
+            return
+        attempt = state.journal_tool_attempts.get(step.step_id)
+        if attempt is None:
+            # The gate blocked before the effect boundary: this is a refusal,
+            # not an unknown effect.
+            self._journal_tool_not_executed(
+                state, call, reason_class=f"blocked:{execution_gate or 'gate'}"
+            )
+            return
+        state.journal_tool_results.append(
+            {
+                "kind": "failed",
+                "step": step,
+                "attempt": attempt,
+                "error_class": error_class or "ToolExecutionError",
+                "ambiguous": bool(ambiguous),
+                "payload": {
+                    "agent": self.config.agent,
+                    "execution_gate": execution_gate,
+                    "parallel": bool(parallel),
+                    "transcript_len": len(state.transcript),
+                },
+            }
+        )
+        state.journal_tool_resolved.add(step.step_id)
+
+    def _journal_tool_batch_results(
+        self, state: _RunState, calls: Sequence[ToolUseBlock]
+    ) -> None:
+        """Flush buffered tool outcomes after the tool-result message is durable."""
+        if not state.journal_started:
+            state.journal_tool_results.clear()
+            return
+        for call in calls:
+            step = state.journal_tool_steps.get(call.id)
+            if step is not None and step.step_id not in state.journal_tool_resolved:
+                self._journal_tool_not_executed(
+                    state, call, reason_class="missing_result"
+                )
+        for item in sorted(
+            state.journal_tool_results,
+            key=lambda entry: entry["step"].ordinal,
+        ):
+            try:
+                if item["kind"] == "cancelled":
+                    state.step_journal.tool_cancelled(
+                        step=item["step"],
+                        outcome=item["outcome"],
+                        payload=item["payload"],
+                    )
+                elif item["kind"] == "failed":
+                    state.step_journal.tool_failed(
+                        step=item["step"],
+                        attempt=item["attempt"],
+                        error_class=item["error_class"],
+                        ambiguous=item["ambiguous"],
+                        payload=item["payload"],
+                    )
+                else:
+                    state.step_journal.tool_completed(
+                        step=item["step"],
+                        attempt=item["attempt"],
+                        result=item["result"],
+                        result_digest=item["result_digest"],
+                        result_is_error=item["result_is_error"],
+                        duration_ms=item["duration_ms"],
+                        payload=item["payload"],
+                    )
+            except Exception as error:  # noqa: BLE001 - fail rather than drift
+                raise RuntimeConfigurationError(
+                    f"durable journal could not record tool outcome for "
+                    f"{item['step'].step_id!r}: {type(error).__name__}: {error}"
+                ) from error
+        state.journal_tool_results.clear()
+
+    def _journal_terminal(self, state: _RunState) -> None:
+        if not state.journal_started:
+            return
+        if state.journal_turn_open:
+            self._journal_turn_failed(
+                state,
+                state.journal_turn,
+                outcome="unknown",
+                error_class="RunClosedWithOpenTurn",
+                reason="the run ended before the turn reached a terminal state",
+            )
+        subtype = state.result.subtype if state.result is not None else "error_during_execution"
+        payload = {
+            "schema": STEP_PAYLOAD_SCHEMA,
+            "agent": self.config.agent,
+            "subtype": subtype,
+            "turns": state.turns,
+            "tool_calls": state.tool_calls,
+            "denials": len(state.denials),
+            "open_steps": [],
+            "ambiguous_tools": [],
+            "cost_usd": self.budget.total_cost_usd,
+            "usage": self.budget.total_usage.as_dict(),
+        }
+        if subtype in {"success", "success_unverified"}:
+            state.step_journal.finish_run(payload=payload)
+        elif subtype == "error_cancelled":
+            state.step_journal.cancel_run(payload=payload)
+        else:
+            state.step_journal.fail_run(payload=payload)
+
     def _checkpoint(self, state: _RunState, *, boundary: str) -> None:
         """Append the resumable boundary record, if checkpoints are enabled.
 
@@ -3019,9 +3701,11 @@ class AgentRuntime:
         every = self.config.checkpoint_turns
         if every <= 0 or state.turns <= 0 or state.turns % every:
             return
+        durable_binding = self._journal_binding(state)
+        record_index = self.sessions.written
         payload = build_checkpoint(
             session_id=state.session_id,
-            record_index=self.sessions.written,
+            record_index=record_index,
             transcript=state.transcript,
             turns=state.turns,
             tool_calls=state.tool_calls,
@@ -3035,9 +3719,43 @@ class AgentRuntime:
             denials=len(state.denials),
             composition_history=self.permissions.composition_history,
             composition_policy_digest=self.permissions.composition_policy_digest,
+            durable_binding=durable_binding,
         )
         payload["boundary"] = boundary
         self.sessions.append("checkpoint", payload)
+        if durable_binding is not None:
+            checkpoint_id = (
+                f"{self.config.run_id}:{record_index}"
+                if self.config.run_id
+                else f"record:{record_index}"
+            )
+            try:
+                state.step_journal.checkpoint_created(
+                    checkpoint_id=checkpoint_id,
+                    record_index=record_index,
+                    transcript_digest=str(payload.get("transcript_digest", "")),
+                    sequence_before=int(durable_binding["sequence"]),
+                    payload={
+                        "schema": STEP_PAYLOAD_SCHEMA,
+                        "boundary": boundary,
+                        "turns": state.turns,
+                        "tool_calls": state.tool_calls,
+                    },
+                )
+                self._journal_binding(state)
+            except Exception as journal_error:  # noqa: BLE001 - checkpoint itself is valid
+                # The session checkpoint is the durable authority for resumability;
+                # checkpoint.created is optional journal evidence.  A failed append
+                # is reported, not allowed to roll back a boundary already on disk.
+                state.errors.append(
+                    "durable journal could not record checkpoint "
+                    f"{checkpoint_id}: {type(journal_error).__name__}: {journal_error}"
+                )
+                self.tracer.event(
+                    "runtime.journal.checkpoint-failed",
+                    level="warn",
+                    data={"checkpoint_id": checkpoint_id, "error": str(journal_error)[:200]},
+                )
         if state.evidence_sink is not None:
             state.evidence_sink.append_event(
                 source="checkpoint",
@@ -3165,16 +3883,25 @@ class AgentRuntime:
         halted: str | None = None
         for call in calls:
             if halted is not None:
+                self._journal_tool_not_executed(
+                    state, call, reason_class=f"halted:{halted}"
+                )
                 results.append(self._halted_block(call, halted))
                 continue
             if self.config.max_tool_calls is not None and state.tool_calls >= self.config.max_tool_calls:
                 block, report = self._ceiling_refusal(call, state, turn_index)
+                self._journal_tool_refused(
+                    state, call, report, reason_class="limit:max_tool_calls"
+                )
                 results.append(block)
                 state.tool_reports.append(report)
                 halted = "error_max_tool_calls"
                 continue
             if self.cancel_requested:
                 block, report = self._cancelled_block(call, state, turn_index)
+                self._journal_tool_refused(
+                    state, call, report, reason_class="cancel:requested"
+                )
                 results.append(block)
                 state.tool_reports.append(report)
                 halted = "error_cancelled"
@@ -3212,6 +3939,9 @@ class AgentRuntime:
         early: list[tuple[ToolResultBlock, ToolCallReport, str | None] | None] = []
         for call, spec in zip(calls, specs):
             if halted is not None:
+                self._journal_tool_not_executed(
+                    state, call, reason_class=f"halted:{halted}"
+                )
                 early.append(
                     (
                         self._halted_block(call, halted),
@@ -3230,12 +3960,18 @@ class AgentRuntime:
                 continue
             if self.config.max_tool_calls is not None and state.tool_calls >= self.config.max_tool_calls:
                 block, report = self._ceiling_refusal(call, state, turn_index)
+                self._journal_tool_refused(
+                    state, call, report, reason_class="limit:max_tool_calls"
+                )
                 early.append((block, report, "error_max_tool_calls"))
                 prepared.append(None)
                 halted = "error_max_tool_calls"
                 continue
             if self.cancel_requested:
                 block, report = self._cancelled_block(call, state, turn_index)
+                self._journal_tool_refused(
+                    state, call, report, reason_class="cancel:requested"
+                )
                 early.append((block, report, "error_cancelled"))
                 prepared.append(None)
                 halted = "error_cancelled"
@@ -3254,10 +3990,23 @@ class AgentRuntime:
                     outcome.decision,
                     outcome.governed_inputs_digest,
                 )
+                self._journal_tool_authorized(
+                    state,
+                    call,
+                    outcome.payload,
+                    permission_source=getattr(outcome.decision, "source", "") or "",
+                    rewritten=outcome.rewritten,
+                )
                 prepared.append((call, outcome.spec, outcome.payload, outcome.decision, outcome.rewritten, outcome.governed_inputs_digest))
                 early.append(None)
                 state.tool_calls += 1
             else:
+                self._journal_tool_refused(
+                    state,
+                    call,
+                    outcome.report,
+                    reason_class=outcome.report.permission_source,
+                )
                 early.append((outcome.block, outcome.report, outcome.fatal))
                 prepared.append(None)
                 state.tool_calls += 1
@@ -3278,70 +4027,118 @@ class AgentRuntime:
 
         handler_results: dict[int, tuple[ToolResult, int, str, str, str, str]] = {}
         indexed = [(index, item) for index, item in enumerate(prepared) if item is not None]
-        if indexed:
-            def _run_one(
-                item: tuple[ToolUseBlock, Any, dict[str, Any], Any, bool, str]
-            ) -> tuple[ToolResult, int, str, str, str, str]:
-                call, spec, payload, decision, _rewritten, governed_digest = item
-                context = ToolContext(
-                    session_id=state.session_id,
-                    agent=self.config.agent,
-                    depth=self.config.depth,
-                    turn_index=turn_index,
-                    call_id=call.id,
-                    sandbox=self.sandbox,
-                    limits=self.limits,
-                    services=self._services(),
-                    shell_sessions=state.shell_sessions,
-                )
-                started = time.monotonic()
-                # Same governed execution as the serial path: the runner is
-                # thread-safe (the gate phase is serialized internally, the
-                # handler runs concurrently).
-                governed = self._governed_runner.run(
-                    intent="agent-tool-call",
-                    action=spec.name,
-                    subject=self.config.agent,
-                    tool=spec.name,
-                    tool_args=payload,
-                    inputs_digest=GovernedActionRunner.pin(
-                        {"call_id": call.id, "tool": spec.name, "args": payload}
-                    ),
-                    decision=decision,
-                    authorized_inputs_digest=governed_digest,
-                    executor=lambda tool, args: self._execute_tool_handler(
-                        spec, args, context, call_id=call.id
-                    ),
-                )
-                duration_ms = int((time.monotonic() - started) * 1000)
-                if governed.executed:
-                    result = _coerce_result(governed.result, spec.name)
-                    err_cls = ""
-                    execution_status = "completed"
-                else:
-                    err_cls = governed.error_class or "GovernedBlocked"
-                    result = ToolResult.error(governed.reason or f"blocked at {governed.gate}")
-                    execution_status = "failed" if governed.error_class else "blocked"
-                return result, duration_ms, err_cls, execution_status, governed.gate, governed.audit_seal_error
+        if not indexed:
+            return handler_results
 
-            index_by_future_item = {index: item for index, item in indexed}
-            with ThreadPoolExecutor(max_workers=min(workers, len(indexed))) as pool:
-                futures = {pool.submit(_run_one, item): index for index, item in indexed}
-                for future in as_completed(futures):
-                    index = futures[future]
-                    try:
-                        handler_results[index] = future.result()
-                    except Exception as error:  # noqa: BLE001 - pool must not kill the run
-                        failed_call = index_by_future_item[index][0]
-                        err_name = type(error).__name__
-                        handler_results[index] = (
-                            ToolResult.error(f"tool {failed_call.name} failed: {err_name}"),
-                            0,
-                            err_name,
-                            "failed",
-                            "runner",
-                            "",
-                        )
+        # Every call needs its own thread so it can reach the governed gate
+        # before any handler is released.  The handler count is already bounded
+        # by the runtime's tool-call ceiling.
+        gate_reached = {index: threading.Event() for index, _item in indexed}
+        release_handlers = threading.Event()
+        abort_handlers = threading.Event()
+
+        def _run_one(
+            index: int,
+            item: tuple[ToolUseBlock, Any, dict[str, Any], Any, bool, str],
+        ) -> tuple[ToolResult, int, str, str, str, str]:
+            call, spec, payload, decision, _rewritten, governed_digest = item
+            context = ToolContext(
+                session_id=state.session_id,
+                agent=self.config.agent,
+                depth=self.config.depth,
+                turn_index=turn_index,
+                call_id=call.id,
+                sandbox=self.sandbox,
+                limits=self.limits,
+                services=self._services(),
+                shell_sessions=state.shell_sessions,
+            )
+            started = time.monotonic()
+
+            def _executor(tool: str, args: dict[str, Any]) -> Any:
+                # The gates passed.  Signal the main thread, which writes
+                # tool.started in ordinal order before releasing any handler.
+                gate_reached[index].set()
+                release_handlers.wait()
+                if abort_handlers.is_set():
+                    raise RuntimeConfigurationError(
+                        "durable journal could not start the parallel tool batch"
+                    )
+                return self._execute_tool_handler(
+                    spec, args, context, call_id=call.id
+                )
+
+            # Same governed execution as the serial path: the runner is
+            # thread-safe (the gate phase is serialized internally, the
+            # handler runs concurrently).
+            governed = self._governed_runner.run(
+                intent="agent-tool-call",
+                action=spec.name,
+                subject=self.config.agent,
+                tool=spec.name,
+                tool_args=payload,
+                inputs_digest=GovernedActionRunner.pin(
+                    {"call_id": call.id, "tool": spec.name, "args": payload}
+                ),
+                decision=decision,
+                authorized_inputs_digest=governed_digest,
+                executor=_executor,
+            )
+            duration_ms = int((time.monotonic() - started) * 1000)
+            if governed.executed:
+                result = _coerce_result(governed.result, spec.name)
+                err_cls = ""
+                execution_status = "completed"
+            else:
+                err_cls = governed.error_class or "GovernedBlocked"
+                result = ToolResult.error(governed.reason or f"blocked at {governed.gate}")
+                execution_status = "failed" if governed.error_class else "blocked"
+            return result, duration_ms, err_cls, execution_status, governed.gate, governed.audit_seal_error
+
+        index_by_item = {index: item for index, item in indexed}
+        with ThreadPoolExecutor(max_workers=len(indexed)) as pool:
+            futures = {}
+            for index, item in indexed:
+                future = pool.submit(_run_one, index, item)
+                futures[index] = future
+                # A gate refusal never enters the executor; mark it reached so
+                # the main thread does not wait for an effect that will not run.
+                future.add_done_callback(
+                    lambda _future, idx=index: gate_reached[idx].set()
+                )
+            try:
+                for event in gate_reached.values():
+                    event.wait()
+                for index, item in indexed:
+                    if futures[index].done():
+                        continue
+                    call = item[0]
+                    self._journal_tool_effect_started(state, call, item[2])
+            except BaseException:
+                # No handler may run after a missing tool.started.  The
+                # journal may already contain started attempts for earlier
+                # calls; the run fails and those attempts stay ambiguous,
+                # which is safer than an unrecorded effect.
+                abort_handlers.set()
+                raise
+            finally:
+                # Never leave a gate-approved handler blocked on journal
+                # failure; the abort flag makes it return without an effect.
+                release_handlers.set()
+            for index, future in futures.items():
+                try:
+                    handler_results[index] = future.result()
+                except Exception as error:  # noqa: BLE001 - pool must not kill the run
+                    failed_call = index_by_item[index][0]
+                    err_name = type(error).__name__
+                    handler_results[index] = (
+                        ToolResult.error(f"tool {failed_call.name} failed: {err_name}"),
+                        0,
+                        err_name,
+                        "failed",
+                        "runner",
+                        "",
+                    )
         return handler_results
 
     def _assemble_parallel_batch(
@@ -3395,6 +4192,31 @@ class AgentRuntime:
                     denied=True,
                     permission_source="deny:hotpath",
                     execution_status="blocked",
+                )
+            if execution_status == "completed":
+                self._journal_tool_completed(
+                    state,
+                    call_i,
+                    block,
+                    duration_ms=duration_ms,
+                    execution_gate=execution_gate,
+                    parallel=True,
+                )
+            elif execution_status == "failed":
+                self._journal_tool_failed(
+                    state,
+                    call_i,
+                    error_class=err_cls or "ToolExecutionError",
+                    ambiguous=False,
+                    execution_gate=execution_gate,
+                    parallel=True,
+                )
+            else:
+                self._journal_tool_refused(
+                    state,
+                    call_i,
+                    report,
+                    reason_class=f"blocked:{execution_gate or 'gate'}",
                 )
             results.append(block)
             state.tool_reports.append(report)
@@ -4478,21 +5300,80 @@ class AgentRuntime:
         spec = self.tools.get(call.name)
         outcome = self._authorize_tool(call, spec, state, turn_index=turn_index, span=span)
         if isinstance(outcome, _Delegate):
-            return self._delegate(
-                outcome.call,
-                outcome.spec,
-                outcome.payload,
-                state,
-                turn_index=turn_index,
-                span=span,
-                rewritten=outcome.rewritten,
-            )
+            attempt = 0
+
+            def _before_child() -> None:
+                nonlocal attempt
+                self._journal_tool_authorized(
+                    state,
+                    outcome.call,
+                    outcome.payload,
+                    permission_source="delegation",
+                    rewritten=outcome.rewritten,
+                )
+                attempt = self._journal_tool_effect_started(
+                    state, outcome.call, outcome.payload
+                )
+
+            started = time.monotonic()
+            try:
+                block, report, fatal = self._delegate(
+                    outcome.call,
+                    outcome.spec,
+                    outcome.payload,
+                    state,
+                    turn_index=turn_index,
+                    span=span,
+                    rewritten=outcome.rewritten,
+                    before_child=_before_child,
+                )
+            except BaseException as error:
+                if attempt:
+                    self._journal_tool_failed(
+                        state,
+                        outcome.call,
+                        error_class=type(error).__name__,
+                        ambiguous=False,
+                        execution_gate="delegation",
+                        parallel=False,
+                    )
+                raise
+            if attempt:
+                self._journal_tool_completed(
+                    state,
+                    outcome.call,
+                    block,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    execution_gate="delegation",
+                    parallel=False,
+                )
+            else:
+                self._journal_tool_refused(
+                    state,
+                    outcome.call,
+                    report,
+                    reason_class=report.permission_source,
+                )
+            return block, report, fatal
         if isinstance(outcome, _Refused):
+            self._journal_tool_refused(
+                state,
+                call,
+                outcome.report,
+                reason_class=outcome.report.permission_source,
+            )
             return outcome.block, outcome.report, outcome.fatal
 
         spec, payload, decision, rewritten = outcome.spec, outcome.payload, outcome.decision, outcome.rewritten
         self._record_authorized_tool_evidence(
             state, call, turn_index, spec, payload, decision, outcome.governed_inputs_digest
+        )
+        self._journal_tool_authorized(
+            state,
+            call,
+            payload,
+            permission_source=getattr(decision, "source", "") or "",
+            rewritten=rewritten,
         )
         context = ToolContext(
             session_id=state.session_id,
@@ -4529,6 +5410,21 @@ class AgentRuntime:
         # gate decision is passed in (no re-evaluation: no double-audit, no
         # double host-approval); the runner's assess gate still verifies the
         # arguments are unchanged since authorize time.
+        journal_error: BaseException | None = None
+
+        def _executor(tool: str, args: dict[str, Any]) -> Any:
+            nonlocal journal_error
+            try:
+                self._journal_tool_effect_started(state, call, payload)
+            except BaseException as error:
+                # The governed runner treats an executor exception as a tool
+                # failure.  A journal failure is not a tool outcome: remember
+                # it and re-raise after the runner returns, so no handler runs
+                # and the run fails instead of drifting past a missing event.
+                journal_error = error
+                raise
+            return self._execute_tool_handler(spec, args, context, call_id=call.id)
+
         governed = self._governed_runner.run(
             intent="agent-tool-call",
             action=spec.name,
@@ -4540,10 +5436,10 @@ class AgentRuntime:
             ),
             decision=decision,
             authorized_inputs_digest=outcome.governed_inputs_digest,
-            executor=lambda tool, args: self._execute_tool_handler(
-                spec, args, context, call_id=call.id
-            ),
+            executor=_executor,
         )
+        if journal_error is not None:
+            raise journal_error
         duration_ms = int((time.monotonic() - started) * 1000)
         if governed.executed:
             error_class = ""
@@ -4586,6 +5482,31 @@ class AgentRuntime:
                     "deny:hotpath" if governed.gate == "deny" else "deny:scope"
                 ),
                 execution_status="blocked",
+            )
+        if governed.executed:
+            self._journal_tool_completed(
+                state,
+                call,
+                block,
+                duration_ms=duration_ms,
+                execution_gate=governed.gate,
+                parallel=False,
+            )
+        elif governed.error_class:
+            self._journal_tool_failed(
+                state,
+                call,
+                error_class=governed.error_class,
+                ambiguous=False,
+                execution_gate=governed.gate,
+                parallel=False,
+            )
+        else:
+            self._journal_tool_refused(
+                state,
+                call,
+                report,
+                reason_class=f"blocked:{governed.gate or 'gate'}",
             )
         return block, report, None
 
@@ -4713,6 +5634,7 @@ class AgentRuntime:
         turn_index: int,
         span: Any,
         rewritten: bool,
+        before_child: Callable[[], None] | None = None,
     ) -> tuple[ToolResultBlock, ToolCallReport, str | None]:
         """Gate and spawn a subagent as a child run.
 
@@ -4745,6 +5667,8 @@ class AgentRuntime:
             )
 
         child, child_config, child_mode = self._child_runtime(admission.definition, admission.provider, state)
+        if before_child is not None:
+            before_child()
         subagent_report, verdict = self._run_child(child, child_config, child_mode, admission, span=span)
         return self._subagent_result(
             call, spec, admission.definition, subagent_report, verdict, state, turn_index=turn_index, rewritten=rewritten
@@ -5599,6 +6523,13 @@ class AgentRuntime:
             attempt("result", persist_result)
             attempt("SessionEnd", fire_session_end)
             attempt("span_attributes", record_span_attributes)
+            attempt("journal_terminal", lambda: self._journal_terminal(state))
+            attempt(
+                "journal_close",
+                lambda: state.step_journal.close()
+                if state.step_journal is not None
+                else None,
+            )
             attempt("span_end", run_span.end)
             attempt("last_report", refresh_report)
         finally:

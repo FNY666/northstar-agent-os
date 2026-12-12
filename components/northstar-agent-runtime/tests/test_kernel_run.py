@@ -285,6 +285,19 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, USAGE_ERROR)
         wrapped.assert_not_called()
 
+    def test_durable_dir_cannot_be_combined_with_kernel(self):
+        with mock.patch("kernel_run.run_under_kernel") as wrapped:
+            code = main(
+                [
+                    "run", "--kernel",
+                    "--durable-dir", str(Path(self.temp.name) / "durable"),
+                    "--run-id", "runtime-durable",
+                    "--workspace", str(self.workspace), "--prompt", "x",
+                ]
+            )
+        self.assertEqual(code, USAGE_ERROR)
+        wrapped.assert_not_called()
+
     def test_kernel_durable_dir_is_forwarded(self):
         durable = Path(self.temp.name) / "durable"
         with mock.patch("kernel_run.run_under_kernel", return_value=0) as wrapped, \

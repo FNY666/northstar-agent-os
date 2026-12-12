@@ -1225,6 +1225,21 @@ recomputes the digest through the same `prepare_resume` gate a runtime checkpoin
 a foreign boundary meets the same gate, and `EventStore.restore()` correspondingly *refuses*
 a runtime document, which the tests assert instead of merely claiming.
 
+**Opt-in step journal (v1b).** `--durable-dir DIR` (with `--run-id`) injects a
+`StepJournal` that records turn and tool lifecycle events next to the session
+transcript; without it the runtime uses `NullStepJournal` and behaves exactly as
+before. A tool call gets a stable id `tool:<turn>:<ordinal>:<call_id>` (illegal or
+overlong provider ids are replaced by a short SHA-256, with the raw value kept only
+as a digest). The runtime writes `step.planned`, then tool `step.started` after
+authorization, then `tool.started` at the governed executor boundary, then
+`tool.completed`/`step.finished` only after the session has the tool result;
+denials write `step.cancelled` with no effect event. Parallel read-only batches
+write every `tool.started` in ordinal order before releasing handlers, and a
+journal failure aborts the batch rather than running an unrecorded effect.
+Provider retries write `step.waiting reason=provider_retry` before the backoff and
+a new attempt's `step.started` after it. This is a fresh-run journal: `--resume`
+integration is v1c.
+
 ## Workspace memory integrity
 
 Workspace memory remains under `.northstar/memory/` and still passes the poisoning
