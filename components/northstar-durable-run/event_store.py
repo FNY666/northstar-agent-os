@@ -105,13 +105,17 @@ def _apply_event(
         # the old epoch's fencing. May appear in any run status.
         return
 
-    if event.event_type.startswith("tool."):
+    if event.event_type.startswith("tool.") or event.event_type == "resume.tool_retry_started":
         # Tool-effect ledger events (see tool_ledger.py and
         # durable_contract._EVENT_STATUS_BY_TYPE). State-neutral: they record
         # the started/completed/failed lifecycle of individual tool effects
         # inside a step without perturbing the run/step lifecycle. The
         # ledger reads the last tool.* event per tool_call_id; the store does
         # not interpret tool ordering.
+        #
+        # resume.tool_retry_started belongs to the same ledger: it closes an
+        # ambiguous attempt and opens its approved successor, so it must not
+        # be mistaken for a run/step lifecycle transition either.
         if event.step_id == "__run__":
             raise ValueError("tool lifecycle events require a real step_id")
         return

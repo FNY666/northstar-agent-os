@@ -15,7 +15,11 @@ sys.path.insert(0, str(COMPONENT_ROOT))
 
 from event_store import EventStore  # noqa: E402
 from runner import LeaseManager  # noqa: E402
-from runtime_journal import RuntimeJournal, RuntimeJournalError  # noqa: E402
+from runtime_journal import (  # noqa: E402
+    RuntimeJournal,
+    RuntimeJournalError,
+    verify_checkpoint_binding,
+)
 
 
 def canonical_digest(event) -> str:
@@ -77,6 +81,49 @@ class RuntimeJournalTests(unittest.TestCase):
         self.assertEqual(events[2].step_id, "turn:1")
         self.assertEqual(store.derive_state("run-1")["status"], "running")
         journal.close()
+
+    def test_verify_checkpoint_binding_is_read_only_and_digest_checked(self) -> None:
+        journal = self.journal()
+        journal.start_run(metadata={})
+        journal.run_started(payload={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        journal.turn_finished(turn=1, attempt=1, payload={})
+        binding = journal.binding()
+        assert binding is not None
+        journal.close()
+
+        verified = verify_checkpoint_binding(
+            self.durable,
+            run_id="run-1",
+            sequence=binding["sequence"],
+            head_digest=binding["head_digest"],
+        )
+        self.assertEqual(verified["sequence"], binding["sequence"])
+        self.assertEqual(verified["head_digest"], binding["head_digest"])
+        self.assertEqual(verified["event_type"], "step.finished")
+
+        with self.assertRaises(RuntimeJournalError):
+            verify_checkpoint_binding(
+                self.durable,
+                run_id="run-1",
+                sequence=binding["sequence"],
+                head_digest="sha256:" + "f" * 64,
+            )
+        with self.assertRaises(RuntimeJournalError):
+            verify_checkpoint_binding(
+                self.durable,
+                run_id="run-1",
+                sequence=99,
+                head_digest=binding["head_digest"],
+            )
+        for unsafe in ("../run-1", "run 1", "", "x" * 129):
+            with self.assertRaises(RuntimeJournalError):
+                verify_checkpoint_binding(
+                    self.durable,
+                    run_id=unsafe,
+                    sequence=binding["sequence"],
+                    head_digest=binding["head_digest"],
+                )
 
     def test_checkpoint_created_records_pre_event_head(self) -> None:
         journal = self.journal()
@@ -236,6 +283,257 @@ class RuntimeJournalTests(unittest.TestCase):
         journal.finish_run(payload={})
         journal.close()
 
+    @staticmethod
+    def effect_key(run_id: str, step_id: str, input_digest: str) -> str:
+        material = f"{run_id}\n{step_id}\n{input_digest}".encode()
+        return "tool:" + hashlib.sha256(material).hexdigest()
+
+    def test_effect_idempotency_key_is_content_bound(self) -> None:
+        digest = "sha256:" + "1" * 64
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest=digest, payload={})
+        journal.tool_authorized(step=item, input_digest=digest, payload={})
+        journal.tool_effect_started(step=item, payload={})
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history("run-1")
+        started = [event for event in events if event.event_type == "tool.started"][-1]
+        payload = journal._event_payload(started)
+        self.assertEqual(
+            payload["idempotency_key"],
+            self.effect_key("run-1", item.step_id, digest),
+        )
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_changed_input_gets_a_different_effect_key(self) -> None:
+        first = "sha256:" + "1" * 64
+        second = "sha256:" + "2" * 64
+        self.assertNotEqual(
+            self.effect_key("run-1", "tool:1:0:c1", first),
+            self.effect_key("run-1", "tool:1:0:c1", second),
+        )
+
+    def test_effect_started_rejects_digest_that_differs_from_authorization(self) -> None:
+        digest = "sha256:" + "1" * 64
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest=digest, payload={})
+        journal.tool_authorized(step=item, input_digest=digest, payload={})
+        with self.assertRaises(RuntimeJournalError):
+            journal.tool_effect_started(
+                step=item,
+                payload={"input_digest": "sha256:" + "2" * 64},
+            )
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_effect_started_records_the_side_effect_contract(self) -> None:
+        digest = "sha256:" + "1" * 64
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(
+            step=item,
+            input_digest=digest,
+            payload={"tool_side_effect": "idempotent"},
+        )
+        journal.tool_authorized(step=item, input_digest=digest, payload={})
+        expected_key = self.effect_key("run-1", item.step_id, digest)
+        journal.tool_effect_started(
+            step=item,
+            payload={
+                "tool_side_effect": "idempotent",
+                "tool_idempotency_key": expected_key,
+            },
+        )
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history(
+            "run-1"
+        )
+        started = [event for event in events if event.event_type == "tool.started"][-1]
+        payload = journal._event_payload(started)
+        self.assertEqual(payload["tool_side_effect"], "idempotent")
+        self.assertEqual(payload["tool_idempotency_key"], expected_key)
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_at_most_once_retry_is_refused_before_the_old_attempt_is_closed(self) -> None:
+        digest = "sha256:" + "1" * 64
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest=digest, payload={})
+        journal.tool_authorized(step=item, input_digest=digest, payload={})
+        attempt = journal.tool_effect_started(
+            step=item, payload={"tool_side_effect": "at_most_once"}
+        )
+        with self.assertRaises(RuntimeJournalError):
+            journal.tool_retry_started(
+                step=item,
+                previous_attempt=attempt,
+                payload={"tool_side_effect": "at_most_once"},
+            )
+        self.assertEqual(journal.tool_ledger.state_of("c1"), "started")
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history(
+            "run-1"
+        )
+        self.assertNotIn(
+            "resume.tool_retry_started", [event.event_type for event in events]
+        )
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_retry_rejects_a_foreign_key_before_closing_the_old_attempt(self) -> None:
+        digest = "sha256:" + "1" * 64
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest=digest, payload={})
+        journal.tool_authorized(step=item, input_digest=digest, payload={})
+        attempt = journal.tool_effect_started(
+            step=item, payload={"tool_side_effect": "idempotent"}
+        )
+        with self.assertRaises(RuntimeJournalError):
+            journal.tool_retry_started(
+                step=item,
+                previous_attempt=attempt,
+                payload={
+                    "tool_side_effect": "idempotent",
+                    "tool_idempotency_key": "tool:" + "c" * 64,
+                },
+            )
+        self.assertEqual(journal.tool_ledger.state_of("c1"), "started")
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history(
+            "run-1"
+        )
+        self.assertNotIn(
+            "resume.tool_retry_started", [event.event_type for event in events]
+        )
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_effect_started_rejects_a_foreign_key_or_unknown_semantic(self) -> None:
+        digest = "sha256:" + "1" * 64
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest=digest, payload={})
+        journal.tool_authorized(step=item, input_digest=digest, payload={})
+        with self.assertRaises(RuntimeJournalError):
+            journal.tool_effect_started(
+                step=item,
+                payload={"tool_idempotency_key": "tool:" + "c" * 64},
+            )
+        with self.assertRaises(RuntimeJournalError):
+            journal.tool_effect_started(
+                step=item, payload={"tool_side_effect": "sometimes"}
+            )
+        self.assertIsNone(journal.tool_ledger.state_of("c1"))
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_idempotent_retry_requires_previous_started_evidence(self) -> None:
+        digest = "sha256:" + "1" * 64
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest=digest, payload={})
+        journal.tool_authorized(step=item, input_digest=digest, payload={})
+        first = journal.tool_effect_started(step=item, payload={})
+        with self.assertRaises(RuntimeJournalError):
+            journal.tool_retry_started(
+                step=item,
+                previous_attempt=first,
+                payload={"tool_side_effect": "idempotent"},
+            )
+        self.assertEqual(journal.tool_ledger.state_of("c1"), "started")
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history(
+            "run-1"
+        )
+        self.assertNotIn(
+            "resume.tool_retry_started", [event.event_type for event in events]
+        )
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_idempotent_retry_reuses_the_content_bound_key(self) -> None:
+        digest = "sha256:" + "1" * 64
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest=digest, payload={})
+        journal.tool_authorized(step=item, input_digest=digest, payload={})
+        first = journal.tool_effect_started(
+            step=item, payload={"tool_side_effect": "idempotent"}
+        )
+        second = journal.tool_retry_started(
+            step=item,
+            previous_attempt=first,
+            payload={"tool_side_effect": "idempotent"},
+        )
+        self.assertEqual(second, first + 1)
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history(
+            "run-1"
+        )
+        started = [
+            journal._event_payload(event)
+            for event in events
+            if event.event_type == "tool.started"
+        ]
+        self.assertEqual(len(started), 2)
+        self.assertEqual(started[0]["idempotency_key"], started[1]["idempotency_key"])
+        retry = next(
+            journal._event_payload(event)
+            for event in events
+            if event.event_type == "resume.tool_retry_started"
+        )
+        self.assertEqual(retry["tool_side_effect"], "idempotent")
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_adopt_reuses_the_recorded_effect_key(self) -> None:
+        digest = "sha256:" + "1" * 64
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest=digest, payload={})
+        journal.tool_authorized(step=item, input_digest=digest, payload={})
+        attempt = journal.tool_effect_started(step=item, payload={})
+        result = {"tool_use_id": "c1", "content": "ok", "is_error": False}
+        result_digest = "sha256:" + hashlib.sha256(
+            json.dumps(
+                result, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        journal.tool_adopted(
+            step=item,
+            attempt=attempt,
+            result=result,
+            result_digest=result_digest,
+            result_is_error=False,
+            duration_ms=0,
+            payload={},
+        )
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history("run-1")
+        completed = [event for event in events if event.event_type == "tool.completed"][-1]
+        payload = journal._event_payload(completed)
+        self.assertEqual(
+            payload["idempotency_key"],
+            self.effect_key("run-1", item.step_id, digest),
+        )
+        journal.finish_run(payload={})
+        journal.close()
+
     def test_ambiguous_tool_failure_is_summarized_and_not_completed(self) -> None:
         journal = self.journal()
         journal.open_fresh(metadata={})
@@ -264,6 +562,155 @@ class RuntimeJournalTests(unittest.TestCase):
         )
         self.assertTrue(payload["ambiguous"])
         self.assertEqual(payload["outcome"], "unknown")
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_tool_step_finished_completes_a_lost_terminal_without_recompleting(self) -> None:
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest="sha256:" + "1" * 64, payload={})
+        journal.tool_authorized(
+            step=item, input_digest="sha256:" + "1" * 64, payload={}
+        )
+        attempt = journal.tool_effect_started(step=item, payload={})
+        result = {"tool_use_id": "c1", "content": "ok", "is_error": False}
+        result_digest = "sha256:" + hashlib.sha256(
+            json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        journal.tool_ledger.complete_effect(
+            tool_call_id="c1",
+            attempt=attempt,
+            result=result,
+            expected_result_digest=result_digest,
+        )
+        journal.tool_step_finished(
+            step=item,
+            attempt=attempt,
+            result_digest=result_digest,
+            result_is_error=False,
+            duration_ms=0,
+            payload={"repaired": "finish"},
+        )
+        journal.tool_step_finished(
+            step=item,
+            attempt=attempt,
+            result_digest=result_digest,
+            result_is_error=False,
+            duration_ms=0,
+            payload={"repaired": "finish"},
+        )
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history("run-1")
+        self.assertEqual([event.event_type for event in events].count("tool.completed"), 1)
+        self.assertEqual([event.event_type for event in events].count("step.finished"), 1)
+        finished = [event for event in events if event.event_type == "step.finished"][0]
+        payload = json.loads(
+            EventStore(self.durable / "run-1" / "events.jsonl").read_blob(finished)
+        )
+        self.assertFalse(payload["replayed"])
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_tool_adopted_closes_an_open_effect_from_a_transcript_result(self) -> None:
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest="sha256:" + "1" * 64, payload={})
+        journal.tool_authorized(
+            step=item, input_digest="sha256:" + "1" * 64, payload={}
+        )
+        attempt = journal.tool_effect_started(step=item, payload={})
+        result = {"tool_use_id": "c1", "content": "adopted", "is_error": False}
+        result_digest = "sha256:" + hashlib.sha256(
+            json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        journal.tool_adopted(
+            step=item,
+            attempt=attempt,
+            result=result,
+            result_digest=result_digest,
+            result_is_error=False,
+            duration_ms=0,
+            payload={"repaired": "adopt"},
+        )
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history("run-1")
+        completed = [event for event in events if event.event_type == "tool.completed"][0]
+        payload = json.loads(
+            EventStore(self.durable / "run-1" / "events.jsonl").read_blob(completed)
+        )
+        self.assertTrue(payload["adopted"])
+        found, replayed = journal.replay_tool_result(tool_call_id="c1")
+        self.assertTrue(found)
+        self.assertEqual(replayed, result)
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_replay_tool_result_reads_the_completed_sidecar(self) -> None:
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest="sha256:" + "1" * 64, payload={})
+        journal.tool_authorized(
+            step=item, input_digest="sha256:" + "1" * 64, payload={}
+        )
+        attempt = journal.tool_effect_started(step=item, payload={})
+        result = {"tool_use_id": "c1", "content": "cached", "is_error": False}
+        result_digest = "sha256:" + hashlib.sha256(
+            json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        journal.tool_completed(
+            step=item,
+            attempt=attempt,
+            result=result,
+            result_digest=result_digest,
+            result_is_error=False,
+            duration_ms=0,
+            payload={},
+        )
+        found, replayed = journal.replay_tool_result(tool_call_id="c1")
+        self.assertTrue(found)
+        self.assertEqual(replayed, result)
+        journal.finish_run(payload={})
+        journal.close()
+
+    def test_tool_step_failed_completes_a_lost_failure_terminal(self) -> None:
+        journal = self.journal()
+        journal.open_fresh(metadata={})
+        journal.turn_started(turn=1, attempt=1, payload={})
+        item = step()
+        journal.tool_planned(step=item, input_digest="sha256:" + "1" * 64, payload={})
+        journal.tool_authorized(
+            step=item, input_digest="sha256:" + "1" * 64, payload={}
+        )
+        attempt = journal.tool_effect_started(step=item, payload={})
+        journal.tool_ledger.fail_effect(
+            tool_call_id="c1",
+            attempt=attempt,
+            error_class="RuntimeError",
+            ambiguous=False,
+        )
+        journal.tool_step_failed(
+            step=item,
+            attempt=attempt,
+            error_class="RuntimeError",
+            ambiguous=False,
+            payload={"repaired": "finish_failed"},
+        )
+        events = EventStore(self.durable / "run-1" / "events.jsonl").read_history("run-1")
+        failed = [
+            event
+            for event in events
+            if event.event_type == "step.failed" and event.step_id == "tool:1:0:c1"
+        ]
+        self.assertEqual(len(failed), 1)
+        payload = json.loads(
+            EventStore(self.durable / "run-1" / "events.jsonl").read_blob(failed[0])
+        )
+        self.assertFalse(payload["ambiguous"])
+        self.assertEqual(payload["error_class"], "RuntimeError")
         journal.finish_run(payload={})
         journal.close()
 
@@ -373,6 +820,80 @@ class RuntimeJournalTests(unittest.TestCase):
         with self.assertRaises(RuntimeJournalError):
             journal.start_run(metadata={})
         journal.close()
+
+    def test_resume_fences_the_previous_owner_and_returns_a_snapshot(self) -> None:
+        first = self.journal()
+        first.open_fresh(metadata={"agent": "main"})
+        first.turn_started(turn=1, attempt=1, payload={})
+        first.turn_finished(turn=1, attempt=1, payload={})
+        first.close()
+
+        second = self.journal()
+        snapshot = second.resume_run(metadata={"agent": "main"})
+        self.assertEqual(snapshot["run_status"], "running")
+        self.assertEqual(snapshot["binding"]["resume_epoch"], 1)
+        events = snapshot["events"]
+        self.assertEqual(
+            [event["event_type"] for event in events],
+            [
+                "run.created",
+                "run.started",
+                "step.started",
+                "step.finished",
+                "run.fenced",
+            ],
+        )
+        fenced = events[-1]
+        self.assertEqual(fenced["step_id"], "__run__")
+        self.assertEqual(fenced["payload"]["reason"], "resume")
+        # A clean close releases the lease file, so there is no prior owner to
+        # name.  The marker still records that this writer took over.
+        self.assertIsNone(fenced["payload"]["previous_owner"])
+        self.assertEqual(fenced["payload"]["previous_lease_epoch"], 0)
+        self.assertEqual(fenced["payload"]["lease_epoch"], 1)
+        self.assertEqual(fenced["payload"]["resume_epoch"], 1)
+        second.close()
+
+        third = self.journal()
+        snapshot = third.resume_run(metadata={})
+        self.assertEqual(snapshot["binding"]["resume_epoch"], 2)
+        self.assertEqual(snapshot["events"][-1]["payload"]["previous_lease_epoch"], 0)
+        third.close()
+
+    def test_resume_fills_a_missing_run_started_before_fencing(self) -> None:
+        first = self.journal()
+        first.start_run(metadata={})
+        first.close()
+
+        second = self.journal()
+        snapshot = second.resume_run(metadata={})
+        self.assertEqual(
+            [event["event_type"] for event in snapshot["events"]],
+            ["run.created", "run.started", "run.fenced"],
+        )
+        second.close()
+
+    def test_resume_refuses_a_terminal_run(self) -> None:
+        first = self.journal()
+        first.open_fresh(metadata={})
+        first.finish_run(payload={})
+        first.close()
+
+        second = self.journal()
+        with self.assertRaises(RuntimeJournalError):
+            second.resume_run(metadata={})
+        second.close()
+
+    def test_resume_refuses_an_active_lease(self) -> None:
+        first = self.journal()
+        first.open_fresh(metadata={})
+        try:
+            second = self.journal()
+            with self.assertRaises(RuntimeJournalError):
+                second.resume_run(metadata={})
+            second.close()
+        finally:
+            first.close()
 
 
 if __name__ == "__main__":

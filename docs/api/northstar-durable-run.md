@@ -141,6 +141,8 @@ A single-owner, expiring local lease with fencing tokens.
 - `cross_process_serialized` (property)
   - Whether mutating lease operations are serialized across processes.
 - `acquire(owner_id: str, *, now: int, ttl_seconds: int)`
+- `peek()`
+  - Return the current lease record without claiming or renewing it.
 - `assert_valid(owner_id: str, *, now: int)`
 - `heartbeat(owner_id: str, *, token: int, now: int, ttl_seconds: int)`
 - `renew(owner_id: str, *, token: int, now: int, ttl_seconds: int)`
@@ -180,15 +182,23 @@ Direct (host-side) durable journal for the runtime's turn/tool lifecycle.
 
 The runtime journal could not be opened or updated safely.
 
+#### `verify_checkpoint_binding(directory: str | Path, *, run_id: str, sequence: int, head_digest: str)`
+
+Verify a checkpoint's durable binding without opening a writer.
+
 #### `RuntimeJournal`
 
 Write one fresh runtime run's events under ``directory/<run_id>``.
 
-- `for_runtime(directory: str | Path, *, run_id: str, session_id: str, workspace: str | Path, owner_id: str=DEFAULT_OWNER, lease_ttl_seconds: int=60, heartbeat_interval_seconds: int | None=None, clock: Callable[[], int] | None=None)`
+- `for_runtime(directory: str | Path, *, run_id: str, session_id: str, workspace: str | Path, parent_run_id: str | None=None, owner_id: str=DEFAULT_OWNER, lease_ttl_seconds: int=60, heartbeat_interval_seconds: int | None=None, clock: Callable[[], int] | None=None)`
 - `binding()`
   - Return the checkpoint-facing binding for the current journal head.
 - `start_run(*, metadata: Mapping[str, Any] | None=None)`
   - Claim the lease and append ``run.created`` for a fresh run.
+- `snapshot()`
+  - Return the current journal head and a payload-included event view.
+- `resume_run(*, metadata: Mapping[str, Any] | None=None, resume_from: str | None=None)`
+  - Claim an existing run, fence the previous lease and return its snapshot.
 - `open_fresh(*, metadata: Mapping[str, Any] | None=None, started_payload: Mapping[str, Any] | None=None)`
   - Create and start a fresh run in one call.
 - `run_started(*, payload: Mapping[str, Any] | None=None)`
@@ -200,8 +210,18 @@ Write one fresh runtime run's events under ``directory/<run_id>``.
 - `tool_authorized(*, step: Any, input_digest: str, payload: Mapping[str, Any])`
 - `tool_effect_started(*, step: Any, payload: Mapping[str, Any])`
   - Open the effect attempt after ``step.started`` and before the handler.
+- `tool_retry_started(*, step: Any, previous_attempt: int, payload: Mapping[str, Any])`
+  - Close an open/ambiguous attempt, then open the next one.
 - `tool_cancelled(*, step: Any, outcome: str, payload: Mapping[str, Any])`
 - `tool_completed(*, step: Any, attempt: int, result: Mapping[str, Any], result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any])`
+- `tool_step_finished(*, step: Any, attempt: int, result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any], outcome: str='finished')`
+  - Complete a tool step without re-running its handler or effect ledger.
+- `tool_step_failed(*, step: Any, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
+  - Write the missing ``step.failed`` for an already-failed tool effect.
+- `tool_adopted(*, step: Any, attempt: int, result: Mapping[str, Any], result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any], input_digest: str | None=None)`
+  - Adopt a transcript-proven result and close the open attempt.
+- `replay_tool_result(*, tool_call_id: str)`
+  - Read a completed result from the effect ledger's replay cache.
 - `tool_failed(*, step: Any, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
 - `checkpoint_created(*, checkpoint_id: str, record_index: int, transcript_digest: str, sequence_before: int | None=None, payload: Mapping[str, Any])`
 - `finish_run(*, payload: Mapping[str, Any])`
@@ -312,7 +332,7 @@ Per-tool-effect started/completed/failed ledger backed by the EventStore.
   - Last ledger state for this tool call: started/completed/failed/None.
 - `replay_result(tool_call_id: str)`
   - Return ``(found, result)`` for a completed tool call's cached result.
-- `begin_effect(*, step_id: str, tool_call_id: str, idempotency_key: str | None=None, now: int | None=None)`
+- `begin_effect(*, step_id: str, tool_call_id: str, idempotency_key: str | None=None, now: int | None=None, metadata: dict[str, Any] | None=None)`
   - Open one effect attempt and write ``tool.started``.
 - `complete_effect(*, tool_call_id: str, attempt: int, result: Any, expected_result_digest: str | None=None, now: int | None=None)`
   - Cache a result and close the matching started attempt.

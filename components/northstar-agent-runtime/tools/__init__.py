@@ -30,6 +30,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
+from tool_effects import (
+    AUTO,
+    normalize_effect_semantics,
+    resolve_effect_semantics,
+)
+
 MAX_READ_BYTES = 256 * 1024
 MAX_GREP_MATCHES = 200
 MAX_LIST_ENTRIES = 500
@@ -196,6 +202,31 @@ class ToolContext:
     sandbox: "ToolSandbox | None" = None
     limits: ToolLimits = field(default_factory=ToolLimits)
     services: Mapping[str, Any] = field(default_factory=dict)
+    #: What repeating this call would mean (``read_only``/``idempotent``/
+    #: ``at_most_once``).  Handlers that cross an external boundary use this
+    #: to decide whether they may act on a retry.
+    effect_semantics: str = ""
+    #: Stable, content-bound key for deduplicating a repeated effect.  An
+    #: ``idempotent`` handler must send this to the receiver (as an
+    #: idempotency header or an equivalent field) and the receiver must
+    #: return the first result for a repeated key.
+    idempotency_key: str = ""
+    #: The durable attempt number, set immediately before the handler runs.
+    #: Zero means no journal is configured or the effect never started.
+    attempt: int = 0
+
+    def bind_attempt(self, attempt: int) -> None:
+        """Record the durable effect attempt immediately before the handler.
+
+        ``ToolContext`` is frozen so a handler cannot rewrite the identity the
+        gate approved.  The runtime is the one writer that must update this
+        field after the journal opens the effect; the narrow ``object`` write
+        keeps that exception visible instead of making the whole context
+        mutable.
+        """
+        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
+            raise ValueError("attempt must be a non-negative integer")
+        object.__setattr__(self, "attempt", attempt)
 
     def resolve(self, raw: Any, *, for_write: bool = False, must_exist: bool = False) -> Path:
         try:
@@ -387,6 +418,11 @@ class ToolSpec:
     is_mutating: bool | None = None
     #: Delegation-only tools are never executed directly by the loop.
     is_delegation: bool = False
+    #: ``read_only``, ``idempotent``, ``at_most_once``, or ``auto``.  ``auto``
+    #: resolves to ``read_only`` for a non-mutating ``read`` tool and to
+    #: ``at_most_once`` for everything else.  A mutating tool that declares
+    #: ``idempotent`` promises to consume ``ToolContext.idempotency_key``.
+    side_effect_semantics: str = AUTO
     #: Tools the model may always call regardless of workspace availability.
     needs_workspace: bool = True
     _schema_snapshot: dict[str, Any] = field(init=False, repr=False, compare=False)
@@ -402,11 +438,21 @@ class ToolSpec:
         object.__setattr__(self, "_schema_snapshot", copy.deepcopy(schema))
         if self.is_mutating is None:
             object.__setattr__(self, "is_mutating", self.kind in {"edit", "exec", "network", "other"})
+        object.__setattr__(
+            self,
+            "side_effect_semantics",
+            normalize_effect_semantics(self.side_effect_semantics),
+        )
         _validate_handler_signature(self.name, self.handler)
 
     @property
     def read_only(self) -> bool:
         return not bool(self.is_mutating)
+
+    @property
+    def effect_semantics(self) -> str:
+        """The effective semantics after resolving ``auto``."""
+        return resolve_effect_semantics(self)
 
     def to_api(self) -> dict[str, Any]:
         return {
@@ -426,6 +472,8 @@ class ToolSpec:
             "kind": self.kind,
             "is_mutating": bool(self.is_mutating),
             "is_delegation": self.is_delegation,
+            "side_effect_semantics": self.side_effect_semantics,
+            "effect_semantics": self.effect_semantics,
         }
 
 
@@ -1124,6 +1172,7 @@ class ToolRegistry:
         input_schema: dict[str, Any] | None = None,
         kind: ToolKind = "read",
         is_mutating: bool | None = None,
+        side_effect_semantics: str = AUTO,
     ) -> Callable[[Callable[[dict[str, Any], ToolContext], Any]], ToolSpec]:
         def decorate(function: Callable[[dict[str, Any], ToolContext], Any]) -> ToolSpec:
             spec = ToolSpec(
@@ -1133,6 +1182,7 @@ class ToolRegistry:
                 handler=function,
                 kind=kind,
                 is_mutating=is_mutating,
+                side_effect_semantics=side_effect_semantics,
             )
             self.register(spec)
             return spec

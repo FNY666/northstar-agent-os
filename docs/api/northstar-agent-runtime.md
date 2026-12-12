@@ -7997,8 +7997,13 @@ The loop-facing journal API. Implementations may be in-process or IPC.
 - `tool_planned(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`
 - `tool_authorized(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`
 - `tool_effect_started(*, step: ToolStep, payload: Mapping[str, Any])`
+- `tool_retry_started(*, step: ToolStep, previous_attempt: int, payload: Mapping[str, Any])`
 - `tool_cancelled(*, step: ToolStep, outcome: str, payload: Mapping[str, Any])`
 - `tool_completed(*, step: ToolStep, attempt: int, result: Mapping[str, Any], result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any])`
+- `tool_step_finished(*, step: ToolStep, attempt: int, result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any], outcome: str='finished')`
+- `tool_step_failed(*, step: ToolStep, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
+- `tool_adopted(*, step: ToolStep, attempt: int, result: Mapping[str, Any], result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any], input_digest: str | None=None)`
+- `replay_tool_result(*, tool_call_id: str)`
 - `tool_failed(*, step: ToolStep, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
 - `checkpoint_created(*, checkpoint_id: str, record_index: int, transcript_digest: str, sequence_before: int, payload: Mapping[str, Any])`
 - `finish_run(*, payload: Mapping[str, Any])`
@@ -8019,8 +8024,13 @@ The no-durable implementation: every operation is a no-op.
 - `tool_planned(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`
 - `tool_authorized(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`
 - `tool_effect_started(*, step: ToolStep, payload: Mapping[str, Any])`
+- `tool_retry_started(*, step: ToolStep, previous_attempt: int, payload: Mapping[str, Any])`
 - `tool_cancelled(*, step: ToolStep, outcome: str, payload: Mapping[str, Any])`
 - `tool_completed(*, step: ToolStep, attempt: int, result: Mapping[str, Any], result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any])`
+- `tool_step_finished(*, step: ToolStep, attempt: int, result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any], outcome: str='finished')`
+- `tool_step_failed(*, step: ToolStep, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
+- `tool_adopted(*, step: ToolStep, attempt: int, result: Mapping[str, Any], result_digest: str, result_is_error: bool, duration_ms: int, payload: Mapping[str, Any], input_digest: str | None=None)`
+- `replay_tool_result(*, tool_call_id: str)`
 - `tool_failed(*, step: ToolStep, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
 - `checkpoint_created(*, checkpoint_id: str, record_index: int, transcript_digest: str, sequence_before: int, payload: Mapping[str, Any])`
 - `finish_run(*, payload: Mapping[str, Any])`
@@ -8028,6 +8038,108 @@ The no-durable implementation: every operation is a no-op.
 - `cancel_run(*, payload: Mapping[str, Any])`
 - `binding()`
 - `close()`
+### `resume_planner`
+
+Source: `components/northstar-agent-runtime/resume_planner.py`
+
+Plan a durable runtime resume from transcript and journal evidence.
+
+#### `ResumeConflictError`
+
+The journal and transcript cannot be reconciled without guessing.
+
+#### `JournalEvent`
+
+The small, durable part of one journal event the planner needs.
+
+- `from_mapping(value: Mapping[str, Any])`
+#### `ToolCall`
+
+#### `ResumeDecision`
+
+- `as_dict()`
+#### `ResumePlan`
+
+- `safe_to_resume` (property)
+  - True only when every call is already resolved by matching evidence.
+- `can_resume` (property)
+  - True when every decision is reconcilable without guessing.
+- `requires_execution` (property)
+- `as_dict()`
+#### `tool_result_projection(block: ToolResultBlock)`
+
+The provider-visible result projection used by the runtime journal.
+
+#### `tool_result_digest(block: ToolResultBlock)`
+
+#### `tool_calls(transcript: Sequence[Any])`
+
+Return the tool calls in assistant order, with durable step identities.
+
+#### `tool_results(transcript: Sequence[Any])`
+
+Return transcript results by call id, plus duplicate/malformed conflicts.
+
+#### `build_resume_plan(*, run_id: str, transcript: Sequence[Any], events: Sequence[Mapping[str, Any] | JournalEvent], tool_specs: Mapping[str, Any] | Any=None, retry_ambiguous: bool=False, retry_tools: Sequence[str]=(), approvals: Mapping[str, ResumeApproval] | None=None, resume_epoch: int=0, fenced: bool=False)`
+
+Classify every transcript tool call against the journal.
+
+### `resume_approval`
+
+Source: `components/northstar-agent-runtime/resume_approval.py`
+
+Signed, single-use approvals for explicit durable-resume execution.
+
+#### `ResumeApprovalError`
+
+The resume approval is missing, malformed, expired, or already used.
+
+#### `ResumeApproval`
+
+One operator approval, already verified and safe to attach to a decision.
+
+- `unsigned()`
+- `as_dict()`
+  - Audit projection: never include the signature or token bytes.
+- `matches(*, run_id: str, step_id: str, call_id: str, tool_name: str)`
+#### `approval_digest(approval: ResumeApproval)`
+
+Content digest of the unsigned approval, used only for audit records.
+
+#### `sign_resume_approval(approval: ResumeApproval, secret: str | bytes | bytearray, *, now: int | None=None)`
+
+Return ``nrv1.<payload>.<signature>`` for one approval.
+
+#### `verify_resume_approval(token: str, secret: str | bytes | bytearray, *, now: int | None=None, expected_run_id: str | None=None, expected_step_id: str | None=None, expected_call_id: str | None=None, expected_tool_name: str | None=None)`
+
+Verify signature, schema, expiry and optional call identity.
+
+### `tool_effects`
+
+Source: `components/northstar-agent-runtime/tool_effects.py`
+
+What a tool call does when it is repeated, and the key that makes it safe.
+
+#### `EffectSemanticsError`
+
+A tool declared an effect semantic the runtime does not understand.
+
+#### `normalize_effect_semantics(value: Any)`
+
+Validate a declared semantic; ``None`` means the fail-closed default.
+
+#### `resolve_effect_semantics(spec: Any)`
+
+Resolve a tool's effective semantics, defaulting to ``at_most_once``.
+
+#### `retry_is_allowed(spec: Any)`
+
+True only when repeating the handler cannot duplicate an effect.
+
+#### `effect_idempotency_key(*, run_id: str, step_id: str, input_digest: str)`
+
+The stable key a handler must use to deduplicate a repeated effect.
+
 ### `static_verify`
 
 Source: `components/northstar-agent-runtime/static_verify.py`
@@ -11581,6 +11693,8 @@ Writer/reader for one session's JSONL transcript.
   - Write one record. Returns the record even when no store is configured.
 - `merge_hlc(stamp: object)`
   - Merge another writer's HLC stamp into this writer's clock.
+- `append_tool_result_patch(*, tool_use_id: str, content: Any, is_error: bool, synthetic_record_index: int, synthetic_digest: str, result_digest: str, agent: str='main')`
+  - Replace one synthetic tool_result in memory without adding a second.
 - `record_assistant(message: AssistantMessage, *, agent: str='main')`
 - `record_user(message: UserMessage, *, agent: str='main')`
 - `record_system(message: SystemMessage, *, agent: str='main')`
@@ -13638,6 +13752,8 @@ Raised for a malformed tool payload; reported to the model as an error.
 
 Environment and run-local tool state handed to every handler.
 
+- `bind_attempt(attempt: int)`
+  - Record the durable effect attempt immediately before the handler.
 - `resolve(raw: Any, *, for_write: bool=False, must_exist: bool=False)`
 - `relative(path: Path)`
   - Workspace-relative display path; never leaks a resolved absolute path into output.
@@ -13662,6 +13778,8 @@ What a handler returns. ``is_error`` is the only failure signal the loop reads.
 One callable capability.
 
 - `read_only` (property)
+- `effect_semantics` (property)
+  - The effective semantics after resolving ``auto``.
 - `to_api()`
 - `schema_snapshot()`
   - Return an isolated copy of the immutable-at-registration gate schema.
@@ -13682,7 +13800,7 @@ Workspace containment and memory audience checks for every file tool.
 Name-keyed tool set with deterministic ordering.
 
 - `register(spec: ToolSpec, *, replace_existing: bool=False)`
-- `tool(name: str, *, description: str='', input_schema: dict[str, Any] | None=None, kind: ToolKind='read', is_mutating: bool | None=None)`
+- `tool(name: str, *, description: str='', input_schema: dict[str, Any] | None=None, kind: ToolKind='read', is_mutating: bool | None=None, side_effect_semantics: str=AUTO)`
 - `unregister(name: str)`
 - `get(name: str)`
 - `require(name: str)`
@@ -88767,6 +88885,8 @@ Writer/reader for one session's JSONL transcript.
   - Write one record. Returns the record even when no store is configured.
 - `merge_hlc(stamp: object)`
   - Merge another writer's HLC stamp into this writer's clock.
+- `append_tool_result_patch(*, tool_use_id: str, content: Any, is_error: bool, synthetic_record_index: int, synthetic_digest: str, result_digest: str, agent: str='main')`
+  - Replace one synthetic tool_result in memory without adding a second.
 - `record_assistant(message: AssistantMessage, *, agent: str='main')`
 - `record_user(message: UserMessage, *, agent: str='main')`
 - `record_system(message: SystemMessage, *, agent: str='main')`
@@ -96394,6 +96514,8 @@ Raised for a malformed tool payload; reported to the model as an error.
 
 Environment and run-local tool state handed to every handler.
 
+- `bind_attempt(attempt: int)`
+  - Record the durable effect attempt immediately before the handler.
 - `resolve(raw: Any, *, for_write: bool=False, must_exist: bool=False)`
 - `relative(path: Path)`
   - Workspace-relative display path; never leaks a resolved absolute path into output.
@@ -96418,6 +96540,8 @@ What a handler returns. ``is_error`` is the only failure signal the loop reads.
 One callable capability.
 
 - `read_only` (property)
+- `effect_semantics` (property)
+  - The effective semantics after resolving ``auto``.
 - `to_api()`
 - `schema_snapshot()`
   - Return an isolated copy of the immutable-at-registration gate schema.
@@ -96438,7 +96562,7 @@ Workspace containment and memory audience checks for every file tool.
 Name-keyed tool set with deterministic ordering.
 
 - `register(spec: ToolSpec, *, replace_existing: bool=False)`
-- `tool(name: str, *, description: str='', input_schema: dict[str, Any] | None=None, kind: ToolKind='read', is_mutating: bool | None=None)`
+- `tool(name: str, *, description: str='', input_schema: dict[str, Any] | None=None, kind: ToolKind='read', is_mutating: bool | None=None, side_effect_semantics: str=AUTO)`
 - `unregister(name: str)`
 - `get(name: str)`
 - `require(name: str)`

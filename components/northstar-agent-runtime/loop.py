@@ -50,6 +50,7 @@ from checkpoints import (
     digest_transcript,
     _post_checkpoint_tool_call_count,
     prepare_resume,
+    select as select_checkpoint,
 )
 from dataflow_policy import DataflowPolicy, SessionDataflow
 from egress_scope import canonical_egress_host, validate_egress_target_scope
@@ -116,6 +117,26 @@ from step_journal import (
     StepJournalError,
     ToolStep,
     make_tool_step,
+)
+from resume_planner import (
+    ResumeConflictError,
+    ResumeDecision,
+    build_resume_plan,
+    tool_calls,
+    tool_result_digest,
+    tool_result_projection,
+    tool_results,
+)
+from resume_approval import (
+    ResumeApproval,
+    ResumeApprovalError,
+    approval_digest,
+    verify_resume_approval,
+)
+from tool_effects import (
+    AT_MOST_ONCE,
+    effect_idempotency_key,
+    resolve_effect_semantics,
 )
 from tools import (
     MAX_TOOL_RESULT_CHARS,
@@ -350,6 +371,24 @@ class RuntimeConfig:
     #: durable-run. A durable run must be fresh in v1a; resume arrives in v1c.
     durable_dir: str | None = None
     durable_lease_seconds: int = 60
+    #: Continue the same durable run from an existing transcript.  The journal
+    #: must already exist; the runtime claims its lease, writes ``run.fenced``
+    #: and only proceeds when the transcript and journal agree at a turn
+    #: boundary.  ``resume_from`` is the separate fork path.
+    durable_resume: bool = False
+    resume_retry_ambiguous: bool = False
+    resume_retry_tools: tuple[str, ...] = ()
+    #: Host-issued HMAC key for explicit resume execution approvals.  The
+    #: runtime never signs a token; it verifies tokens supplied below.
+    resume_approval_secret: str | bytes | None = None
+    #: Signed ``northstar.resume-approval.v1`` tokens.  A mutating authorize or
+    #: an ambiguous retry is refused unless one token matches its run, step,
+    #: call, tool, exact post-hook input digest and unexpired approval window.
+    resume_approval_tokens: tuple[str, ...] = ()
+    #: Fork metadata copied into the child journal's ``run.created`` event.
+    #: The parent journal is never opened for writing; these fields are the
+    #: checkpoint's durable binding, not the parent journal's current head.
+    durable_parent: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         def fail(message: str) -> None:
@@ -423,8 +462,77 @@ class RuntimeConfig:
                 fail("durable_dir requires an explicit run_id; durable run identity cannot be generated")
             if not self.lock_session:
                 fail("durable_dir cannot be combined with lock_session=False")
-            if self.resume_from is not None:
-                fail("durable resume is not implemented in v1a; use a fresh durable run")
+            if self.durable_resume and self.resume_from is not None:
+                fail("durable_resume continues one run; resume_from is the fork path")
+        elif self.durable_resume:
+            fail("durable_resume requires durable_dir")
+        if self.durable_resume and not self.lock_session:
+            fail("durable_resume requires a session lease")
+        if not isinstance(self.durable_resume, bool):
+            fail("durable_resume must be a boolean")
+        if not isinstance(self.resume_retry_ambiguous, bool):
+            fail("resume_retry_ambiguous must be a boolean")
+        if not isinstance(self.resume_retry_tools, tuple) or any(
+            not isinstance(name, str) or not name.strip()
+            for name in self.resume_retry_tools
+        ):
+            fail("resume_retry_tools must be a tuple of non-empty tool names")
+        if self.resume_retry_ambiguous and not (
+            self.durable_resume or self.resume_from is not None
+        ):
+            fail("resume_retry_ambiguous requires durable_resume or resume_from")
+        if not isinstance(self.resume_approval_tokens, tuple) or any(
+            not isinstance(token, str) or not token.strip()
+            for token in self.resume_approval_tokens
+        ):
+            fail("resume_approval_tokens must be a tuple of non-empty strings")
+        if self.resume_approval_tokens and self.resume_approval_secret is None:
+            fail("resume_approval_tokens require resume_approval_secret")
+        if self.resume_approval_tokens and not self.durable_resume:
+            fail("resume_approval_tokens require durable_resume")
+        if self.resume_approval_secret is not None:
+            secret = self.resume_approval_secret
+            if isinstance(secret, str):
+                secret_bytes = secret.encode("utf-8")
+            elif isinstance(secret, (bytes, bytearray)):
+                secret_bytes = bytes(secret)
+            else:
+                fail("resume_approval_secret must be text or bytes")
+                secret_bytes = b""
+            if len(secret_bytes) < 16:
+                fail("resume_approval_secret must be at least 16 bytes")
+        if self.durable_parent is not None:
+            if self.durable_dir is None:
+                fail("durable_parent requires durable_dir")
+            if self.resume_from is None:
+                fail("durable_parent requires resume_from")
+            if not isinstance(self.durable_parent, dict):
+                fail("durable_parent must be a mapping or None")
+            allowed = {
+                "parent_run_id",
+                "parent_checkpoint_id",
+                "parent_sequence",
+                "parent_head_digest",
+                "resume_from_session",
+            }
+            unknown = set(self.durable_parent) - allowed
+            if unknown:
+                fail(f"durable_parent has unknown fields: {', '.join(sorted(unknown))}")
+            checkpoint_id = self.durable_parent.get("parent_checkpoint_id")
+            parent_run_id = self.durable_parent.get("parent_run_id")
+            sequence = self.durable_parent.get("parent_sequence")
+            digest = self.durable_parent.get("parent_head_digest")
+            source = self.durable_parent.get("resume_from_session")
+            if not isinstance(parent_run_id, str) or not parent_run_id.strip():
+                fail("durable_parent.parent_run_id must be a non-empty string")
+            if not isinstance(checkpoint_id, int) or isinstance(checkpoint_id, bool) or checkpoint_id < 0:
+                fail("durable_parent.parent_checkpoint_id must be a non-negative integer")
+            if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 1:
+                fail("durable_parent.parent_sequence must be a positive integer")
+            if not isinstance(digest, str) or not digest.startswith("sha256:") or len(digest) != 71:
+                fail("durable_parent.parent_head_digest must be a sha256 digest")
+            if not isinstance(source, str) or not source.strip():
+                fail("durable_parent.resume_from_session must be a non-empty string")
         if (
             not isinstance(self.durable_lease_seconds, int)
             or isinstance(self.durable_lease_seconds, bool)
@@ -952,6 +1060,13 @@ class _RunState:
     #: classification (``clean`` / ``interrupted_turn``) and the synthetic
     #: results it produced. None until a run resumes.
     resume_unwind: Any = None
+    #: Explicit resume execution decisions and their verified approvals.
+    resume_plan: Any = None
+    resume_execution: tuple[ResumeDecision, ...] = ()
+    resume_approvals: dict[str, ResumeApproval] = field(default_factory=dict)
+    resume_approval_used: set[str] = field(default_factory=set)
+    resume_pending_turn: int | None = None
+    resume_pending_turn_attempt: int | None = None
     session_end_fired: bool = False
     #: True when the run ended before it ever owned the session file. Nothing may be
     #: written to a transcript this run does not hold, and no SessionEnd may fire for a
@@ -1995,13 +2110,17 @@ class AgentRuntime:
         """Stream events for one run. Terminates in exactly one ResultMessage."""
         state = _RunState(session_id=self.session_id)
         state.step_journal = self.step_journal
-        if getattr(self.step_journal, "enabled", False) and resume:
-            # RuntimeConfig rejects durable_dir + resume_from, but an embedder can
-            # still pass a parent transcript directly to run().  v1a has no resume
-            # planner, so refuse before opening a journal that would otherwise be
-            # left active with no way to reconcile the inherited transcript.
+        if (
+            getattr(self.step_journal, "enabled", False)
+            and resume
+            and not self.config.durable_resume
+            and self.config.resume_from is None
+        ):
+            # A fork (resume_from) opens a fresh child journal and is handled
+            # below.  An append resume needs durable_resume so the journal is
+            # fenced and reconciled before any new transcript bytes are written.
             raise RuntimeConfigurationError(
-                "durable resume is not implemented in v1a; start a fresh durable run"
+                "durable resume requires durable_resume=True and an existing journal"
             )
         # Evidence is per-run state. Child runtimes receive a separate sink only
         # when the host asks for one; the parent never writes through a child.
@@ -2135,20 +2254,9 @@ class AgentRuntime:
         )
         state.result = None
         finished = False
-        # Open the journal only after every pre-flight validation above.  If a
-        # resume/checkpoint/evidence check raises, no lease or half-started run
-        # is left behind.  _open_journal itself closes the writer on failure.
-        if getattr(self.step_journal, "enabled", False):
-            try:
-                self._open_journal(state)
-            except Exception:
-                try:
-                    run_span.end()
-                except Exception:  # noqa: BLE001 - preserve the journal failure
-                    pass
-                raise
         # Claimed here, before the first record: the whole point is that not one byte of
         # a transcript is appended by a run that does not own the file.
+        journal_open_failed = False
         try:
             busy = self._claim_session()
         except Exception as claim_error:
@@ -2201,6 +2309,19 @@ class AgentRuntime:
                 state.events.append(result)
                 yield result
                 return
+            # The journal is opened only after the session lease is owned: a
+            # resume must not fence a journal while another writer still owns
+            # the transcript.  A failed open leaves refused_session set, so
+            # _close_run releases the lease without recording a result.
+            try:
+                if self.config.durable_resume:
+                    self._open_resume_journal(state)
+                elif getattr(self.step_journal, "enabled", False):
+                    self._open_journal(state)
+            except Exception:
+                state.refused_session = True
+                journal_open_failed = True
+                raise
             for event in self._events(prompt, state, run_span):
                 state.events.append(event)
                 if isinstance(event, ResultMessage):
@@ -2218,6 +2339,12 @@ class AgentRuntime:
                 state.events.append(state.result)
             raise
         except Exception as error:  # noqa: BLE001 - every expected failure is an event
+            # A journal that cannot be opened or a resume that fails safe
+            # reconciliation is a refusal, not a model-visible run failure.
+            # Propagate it after the finally block has released the session
+            # lease; the CLI maps ResumeConflictError to its own exit code.
+            if journal_open_failed:
+                raise
             from defensive_agent import sanitize_for_model
 
             safe_error = sanitize_for_model(str(error))[0]
@@ -2268,6 +2395,14 @@ class AgentRuntime:
 
         if (yield from self._open_session(state, prompt)):
             return
+
+        if state.resume_execution:
+            halted = yield from self._execute_resume_pending(
+                state, run_span=run_span
+            )
+            if halted is not None:
+                yield self._finish(state, halted)
+                return
 
         # A resumed run continues the parent's numbering, so max_turns bounds the
         # whole lineage rather than restarting at every resume.
@@ -3147,26 +3282,29 @@ class AgentRuntime:
     def _open_journal(self, state: _RunState) -> None:
         """Open the injected step journal for a fresh run.
 
-        The journal is opened before the session lease is claimed.  A run whose
-        journal cannot be opened must not write a transcript: the durable
+        The caller opens this only after the session lease is owned.  A run
+        whose journal cannot be opened must not write a transcript: the durable
         history is the authority that the transcript will later be reconciled
         against.
         """
         journal = state.step_journal
         try:
+            metadata: dict[str, Any] = {
+                "agent": self.config.agent,
+                "model": self.config.model,
+                "provider": self.provider_name,
+                "permission_mode": (
+                    self.permissions.mode.value
+                    if hasattr(self.permissions.mode, "value")
+                    else str(self.permissions.mode)
+                ),
+                "policy_revision": self.config.policy_revision,
+                "workspace": str(self.sandbox.root_real),
+            }
+            if self.config.durable_parent is not None:
+                metadata.update(self.config.durable_parent)
             state.journal_binding = journal.start_run(
-                metadata={
-                    "agent": self.config.agent,
-                    "model": self.config.model,
-                    "provider": self.provider_name,
-                    "permission_mode": (
-                        self.permissions.mode.value
-                        if hasattr(self.permissions.mode, "value")
-                        else str(self.permissions.mode)
-                    ),
-                    "policy_revision": self.config.policy_revision,
-                    "workspace": str(self.sandbox.root_real),
-                }
+                metadata=metadata
             )
             state.journal_binding = journal.run_started(
                 payload={
@@ -3194,6 +3332,1062 @@ class AgentRuntime:
             raise RuntimeConfigurationError(
                 f"durable journal could not be opened: {type(error).__name__}: {error}"
             ) from error
+
+    @staticmethod
+    def _require_journal_point(
+        snapshot: Mapping[str, Any],
+        *,
+        sequence: int,
+        head_digest: str,
+        label: str,
+    ) -> None:
+        """Require a binding to name an event still present at that sequence."""
+        head = snapshot.get("binding") or {}
+        head_sequence = int(head.get("sequence") or 0)
+        if sequence > head_sequence:
+            raise ResumeConflictError(f"{label} is ahead of the journal head")
+        if sequence == head_sequence:
+            if head_digest != head.get("head_digest"):
+                raise ResumeConflictError(
+                    f"{label} digest does not match the journal head"
+                )
+            return
+        for event in snapshot.get("events") or ():
+            if int(event.get("sequence") or 0) != sequence:
+                continue
+            if event.get("canonical_digest") != head_digest:
+                raise ResumeConflictError(
+                    f"{label} digest does not match the journal event at sequence {sequence}"
+                )
+            return
+        raise ResumeConflictError(
+            f"{label} names a journal sequence that is no longer present"
+        )
+
+    def _load_resume_approvals(
+        self,
+        records: Sequence[Mapping[str, Any]],
+    ) -> dict[str, ResumeApproval]:
+        """Verify every configured approval before the plan is built.
+
+        A bad token is a refusal, not "no approval supplied": silently
+        dropping it would turn an operator's typo or an attacker's forged
+        token into a plan that looks safe because it has no approvals.
+        """
+        tokens = self.config.resume_approval_tokens
+        if not tokens:
+            return {}
+        secret = self.config.resume_approval_secret
+        if secret is None:  # pragma: no cover - RuntimeConfig rejects this
+            raise ResumeConflictError(
+                "resume approval tokens require resume_approval_secret"
+            )
+        consumed: set[str] = set()
+        for record in records:
+            if record.get("type") != "resume_approval_consumed":
+                continue
+            approval_id = record.get("approval_id")
+            if isinstance(approval_id, str):
+                consumed.add(approval_id)
+        approvals: dict[str, ResumeApproval] = {}
+        seen_calls: set[tuple[str, str]] = set()
+        seen_ids: set[str] = set()
+        for token in tokens:
+            try:
+                approval = verify_resume_approval(
+                    token,
+                    secret,
+                    expected_run_id=str(self.config.run_id),
+                )
+            except ResumeApprovalError as error:
+                raise ResumeConflictError(
+                    f"resume approval rejected: {error}"
+                ) from error
+            if approval.approval_id in consumed:
+                raise ResumeConflictError(
+                    f"resume approval {approval.approval_id!r} was already consumed"
+                )
+            if approval.approval_id in seen_ids:
+                raise ResumeConflictError(
+                    f"resume approval {approval.approval_id!r} is duplicated"
+                )
+            key = (approval.step_id, approval.call_id)
+            if key in seen_calls:
+                raise ResumeConflictError(
+                    f"resume approval for {approval.call_id!r} is duplicated"
+                )
+            seen_ids.add(approval.approval_id)
+            seen_calls.add(key)
+            approvals[approval.step_id] = approval
+            approvals[approval.call_id] = approval
+        return approvals
+
+    def _validate_resume_approvals(
+        self,
+        plan: Any,
+        approvals: Mapping[str, ResumeApproval],
+    ) -> None:
+        """Every supplied token must name one explicit execution decision."""
+        decisions = {decision.step_id: decision for decision in plan.decisions}
+        for key, approval in approvals.items():
+            if key != approval.step_id:
+                continue
+            decision = decisions.get(approval.step_id)
+            if decision is None:
+                raise ResumeConflictError(
+                    f"resume approval {approval.approval_id!r} names no transcript step"
+                )
+            if decision.kind not in {"authorize", "retry"}:
+                raise ResumeConflictError(
+                    f"resume approval {approval.approval_id!r} is not used by an "
+                    "authorize/retry decision"
+                )
+            if (
+                decision.call_id != approval.call_id
+                or decision.tool != approval.tool_name
+            ):
+                raise ResumeConflictError(
+                    f"resume approval {approval.approval_id!r} does not match its decision"
+                )
+            if decision.approval_id != approval.approval_id:
+                raise ResumeConflictError(
+                    f"resume approval {approval.approval_id!r} is not attached to its decision"
+                )
+
+    def _open_resume_journal(self, state: _RunState) -> None:
+        """Fence an existing journal and require a safe, evidence-backed boundary.
+
+        v1c applies the handler-free repair subset: ``skip``, ``finish``,
+        ``adopt`` and ``replay``.  A trailing assistant turn with no
+        ``step.finished`` may instead carry explicit ``authorize``/``retry``
+        decisions; those are executed later by ``_execute_resume_pending``
+        after signed approvals and post-hook digests have been checked.  All
+        other unresolved calls remain conflicts, so this path never guesses
+        that an effect is safe to repeat.
+        """
+        journal = state.step_journal
+        try:
+            records, _dropped = self.sessions.read()
+        except Exception as error:  # noqa: BLE001 - session integrity is a refusal
+            raise ResumeConflictError(
+                f"durable resume could not read the session: {type(error).__name__}: {error}"
+            ) from error
+
+        session_binding: dict[str, Any] | None = None
+        for record in reversed(records):
+            if record.get("type") != "session_start":
+                continue
+            data = record.get("data")
+            candidate = data.get("durable_binding") if isinstance(data, Mapping) else None
+            if isinstance(candidate, Mapping):
+                session_binding = dict(candidate)
+                break
+        if not session_binding or not session_binding.get("step_journal"):
+            raise ResumeConflictError(
+                "durable resume requires a session_start with a step-journal binding"
+            )
+        if session_binding.get("run_id") != self.config.run_id:
+            raise ResumeConflictError(
+                "session durable binding names a different run"
+            )
+        session_sequence = session_binding.get("sequence")
+        session_digest = session_binding.get("head_digest")
+        if (
+            not isinstance(session_sequence, int)
+            or isinstance(session_sequence, bool)
+            or session_sequence < 1
+            or not isinstance(session_digest, str)
+        ):
+            raise ResumeConflictError(
+                "session durable binding lacks a journal sequence/head digest"
+            )
+
+        try:
+            snapshot = journal.resume_run(
+                metadata={
+                    "agent": self.config.agent,
+                    "model": self.config.model,
+                    "provider": self.provider_name,
+                }
+            )
+        except Exception as error:  # noqa: BLE001 - no lease means no transcript writes
+            try:
+                journal.close()
+            except Exception:  # noqa: BLE001 - preserve the refusal
+                pass
+            raise ResumeConflictError(
+                f"durable resume could not fence the journal: {type(error).__name__}: {error}"
+            ) from error
+
+        try:
+            self._require_journal_point(
+                snapshot,
+                sequence=session_sequence,
+                head_digest=session_digest,
+                label="session durable binding",
+            )
+            checkpoint = select_checkpoint(records)
+            if checkpoint is not None:
+                if (
+                    checkpoint.session_id
+                    and checkpoint.session_id != state.session_id
+                ):
+                    raise ResumeConflictError(
+                        "checkpoint belongs to a different session"
+                    )
+                if checkpoint.transcript_len > len(state.transcript):
+                    raise ResumeConflictError(
+                        "checkpoint claims more transcript messages than the session holds"
+                    )
+                prefix = state.transcript[: checkpoint.transcript_len]
+                if digest_transcript(prefix) != checkpoint.transcript_digest:
+                    raise ResumeConflictError(
+                        "checkpoint transcript digest does not match the session prefix"
+                    )
+                if checkpoint.durable is not None:
+                    binding = checkpoint.durable
+                    if binding.run_id != self.config.run_id:
+                        raise ResumeConflictError(
+                            "checkpoint durable binding names a different run"
+                        )
+                    self._require_journal_point(
+                        snapshot,
+                        sequence=binding.sequence,
+                        head_digest=binding.head_digest,
+                        label="checkpoint durable binding",
+                    )
+
+            approvals = self._load_resume_approvals(records)
+            plan = build_resume_plan(
+                run_id=str(self.config.run_id),
+                transcript=state.transcript,
+                events=snapshot.get("events") or (),
+                tool_specs=self.tools,
+                retry_ambiguous=self.config.resume_retry_ambiguous,
+                retry_tools=self.config.resume_retry_tools,
+                approvals=approvals,
+                resume_epoch=int(
+                    (snapshot.get("binding") or {}).get("resume_epoch") or 0
+                ),
+                fenced=True,
+            )
+            plan = replace(
+                plan,
+                journal_only=checkpoint is None or checkpoint.durable is None,
+            )
+            if not plan.can_resume:
+                detail = "; ".join(plan.conflicts) or ", ".join(
+                    f"{decision.call_id}:{decision.kind}:{decision.reason}"
+                    for decision in plan.decisions
+                )
+                raise ResumeConflictError(
+                    "durable resume requires a reconcilable boundary: "
+                    + detail
+                )
+            if plan.pending_turn is None:
+                if plan.completed_turns != plan.transcript_turns:
+                    raise ResumeConflictError(
+                        "journal turn boundary does not match the transcript's assistant history"
+                    )
+            elif (
+                plan.completed_turns + 1 != plan.transcript_turns
+                or not plan.requires_execution
+            ):
+                raise ResumeConflictError(
+                    "explicit resume execution requires one unfinished trailing "
+                    "assistant turn with authorize/retry decisions"
+                )
+            self._validate_resume_approvals(plan, approvals)
+
+            self.sessions.append("resume_plan", plan.as_dict())
+            state.journal_started = True
+            self._apply_resume_repairs(
+                state,
+                plan=plan,
+                snapshot=snapshot,
+                records=records,
+            )
+            state.journal_binding = dict(journal.binding() or snapshot["binding"])
+            state.resume_plan = plan
+            state.resume_approvals = dict(approvals)
+            state.resume_execution = tuple(
+                decision
+                for decision in plan.decisions
+                if decision.kind in {"authorize", "retry"}
+            )
+            state.resume_pending_turn = plan.pending_turn
+            state.resume_pending_turn_attempt = plan.pending_turn_attempt
+            state.journal_turn = plan.completed_turns
+            state.turns = max(state.turns, plan.completed_turns)
+            state.tool_calls = max(state.tool_calls, plan.tool_calls)
+            state.resumed_from = {
+                **(state.resumed_from or {}),
+                "durable_run_id": str(self.config.run_id),
+                "resume_epoch": plan.resume_epoch,
+                "journal_sequence": int(state.journal_binding["sequence"]),
+                "journal_only": plan.journal_only,
+                "safe_tools": len(plan.decisions),
+                "repaired_tools": sum(
+                    1 for decision in plan.decisions if decision.kind != "skip"
+                ),
+            }
+        except ResumeConflictError as error:
+            try:
+                journal.fail_run(
+                    payload={
+                        "reason": "resume_conflict",
+                        "error_class": type(error).__name__,
+                        "detail": str(error)[:500],
+                    }
+                )
+            except Exception:  # noqa: BLE001 - preserve the conflict
+                pass
+            journal.close()
+            raise
+        except Exception as error:  # noqa: BLE001 - journal/session I/O is a refusal
+            try:
+                journal.fail_run(
+                    payload={
+                        "reason": "resume_conflict",
+                        "error_class": type(error).__name__,
+                        "detail": str(error)[:500],
+                    }
+                )
+            except Exception:  # noqa: BLE001 - preserve the refusal
+                pass
+            journal.close()
+            raise ResumeConflictError(
+                f"durable resume reconciliation failed: {type(error).__name__}: {error}"
+            ) from error
+
+    @staticmethod
+    def _resume_events_for_step(
+        snapshot: Mapping[str, Any], step_id: str
+    ) -> list[Mapping[str, Any]]:
+        return [
+            event
+            for event in snapshot.get("events") or ()
+            if event.get("step_id") == step_id
+        ]
+
+    @staticmethod
+    def _resume_last_event(
+        events: Sequence[Mapping[str, Any]], event_type: str
+    ) -> Mapping[str, Any] | None:
+        found = [event for event in events if event.get("event_type") == event_type]
+        return found[-1] if found else None
+
+    @staticmethod
+    def _repair_attempt(value: Any, *, label: str) -> int:
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ResumeConflictError(f"{label} has no valid attempt")
+        return value
+
+    def _restore_resume_tool_steps(
+        self,
+        state: _RunState,
+        calls: Sequence[ToolUseBlock],
+        *,
+        turn_index: int,
+    ) -> None:
+        """Rebuild durable step identities without writing duplicate plans.
+
+        The original turn already wrote ``step.planned``.  Re-emitting it would
+        collide with the old idempotency key; the resume path only needs the
+        deterministic ``ToolStep`` objects so the original authorization and
+        effect can be reopened.
+        """
+        if not state.journal_started:
+            return
+        for ordinal, call in enumerate(calls):
+            if call.id in state.journal_tool_steps:
+                continue
+            try:
+                step = make_tool_step(
+                    turn=turn_index,
+                    ordinal=ordinal,
+                    call_id=call.id,
+                    tool=call.name,
+                )
+            except StepJournalError as error:
+                raise RuntimeConfigurationError(
+                    f"resume tool identity is not durable: {error}"
+                ) from error
+            if step.call_id in state.journal_tool_normalized:
+                raise RuntimeConfigurationError(
+                    f"duplicate normalized resume tool call id {step.call_id!r}"
+                )
+            state.journal_tool_normalized.add(step.call_id)
+            state.journal_tool_steps[call.id] = step
+            state.journal_tool_order.append(step)
+
+    def _find_transcript_result(
+        self, state: _RunState, call_id: str
+    ) -> ToolResultBlock | None:
+        for message in state.transcript:
+            if not isinstance(message, UserMessage):
+                continue
+            for block in message.content:
+                if isinstance(block, ToolResultBlock) and block.tool_use_id == call_id:
+                    return block
+        return None
+
+    def _resume_result_layout(
+        self,
+        state: _RunState,
+        calls: Sequence[ToolUseBlock],
+        decisions: Mapping[str, ResumeDecision],
+    ) -> None:
+        """Validate the result container before any effect.
+
+        A pending turn carries exactly one unwind message of synthetic results;
+        those are patched in place.  A missing or duplicated container, a real
+        result for a call the planner wants to execute, or synthetic results in
+        several messages are all refused *before* a handler runs.  This
+        preflight is what keeps a failed patch from becoming an
+        executed-but-unrecorded effect.
+        """
+        locations: dict[str, tuple[int, UserMessage, ToolResultBlock] | None] = {}
+        for call in calls:
+            found: tuple[int, UserMessage, ToolResultBlock] | None = None
+            for message_index, message in enumerate(state.transcript):
+                if not isinstance(message, UserMessage):
+                    continue
+                for block in message.content:
+                    if (
+                        isinstance(block, ToolResultBlock)
+                        and block.tool_use_id == call.id
+                    ):
+                        if found is not None:
+                            raise ResumeConflictError(
+                                f"pending call {call.id!r} has more than one result block"
+                            )
+                        found = (message_index, message, block)
+            locations[call.id] = found
+
+        decision_ids = set(decisions)
+        for call_id in decision_ids:
+            location = locations[call_id]
+            if location is not None and not location[2].synthetic:
+                raise ResumeConflictError(
+                    f"pending call {call_id!r} already has a real result"
+                )
+        synthetic_decisions = [
+            call_id
+            for call_id in decision_ids
+            if locations[call_id] is not None and locations[call_id][2].synthetic
+        ]
+        missing_decisions = [
+            call_id for call_id in decision_ids if locations[call_id] is None
+        ]
+        if synthetic_decisions and missing_decisions:
+            raise ResumeConflictError(
+                "pending turn mixes synthetic and missing results; refusing an "
+                "ambiguous result layout"
+            )
+        if missing_decisions:
+            raise ResumeConflictError(
+                "pending turn has calls without a synthetic result container; "
+                "the unwind record is missing"
+            )
+
+        if any(location is None for location in locations.values()):
+            raise ResumeConflictError(
+                "pending turn has a call without a result or execution decision"
+            )
+        if not self.config.record_tool_output_in_session:
+            raise ResumeConflictError(
+                "resume execution cannot patch synthetic results when tool output "
+                "recording is disabled"
+            )
+        message_indexes = {
+            locations[call_id][0]  # type: ignore[index]
+            for call_id in synthetic_decisions
+        }
+        if len(message_indexes) > 1:
+            raise ResumeConflictError(
+                "pending turn's synthetic results span multiple messages"
+            )
+        records, _ = self.sessions.read()
+        for call_id in synthetic_decisions:
+            matches = [
+                (record, raw)
+                for record in records
+                if record.get("type") == "tool_result"
+                for raw in record.get("content") or ()
+                if isinstance(raw, Mapping)
+                and raw.get("tool_use_id") == call_id
+                and raw.get("synthetic")
+            ]
+            if len(matches) != 1:
+                raise ResumeConflictError(
+                    f"pending call {call_id!r} needs exactly one persisted synthetic "
+                    "result record"
+                )
+            record, raw = matches[0]
+            record_index = record.get("index")
+            if not isinstance(record_index, int) or isinstance(record_index, bool):
+                raise ResumeConflictError(
+                    f"synthetic result record for {call_id!r} has no integer index"
+                )
+            existing = locations[call_id][2]  # type: ignore[index]
+            recorded = ToolResultBlock(
+                tool_use_id=call_id,
+                content=raw.get("content", ""),
+                is_error=bool(raw.get("is_error", False)),
+                synthetic=True,
+            )
+            if tool_result_digest(recorded) != tool_result_digest(existing):
+                raise ResumeConflictError(
+                    f"persisted synthetic result for {call_id!r} does not match "
+                    "the transcript"
+                )
+
+    def _patch_resume_results(
+        self,
+        state: _RunState,
+        blocks: Mapping[str, ToolResultBlock],
+    ) -> UserMessage:
+        """Replace unwind's synthetic results with the real execution results.
+
+        Appending a second ``tool_result`` for the same ``tool_use_id`` would
+        make the next resume ambiguous.  Each replacement is therefore a
+        ``tool_result_patch`` that names the exact synthetic record and digest,
+        plus an in-memory replacement of that same block.  The record is located
+        per call rather than assumed to be the one just written, because a
+        resumed session may already carry the unwind's record from an earlier
+        shutdown.
+        """
+        location: tuple[int, UserMessage] | None = None
+        for message_index, message in enumerate(state.transcript):
+            if not isinstance(message, UserMessage):
+                continue
+            if any(
+                isinstance(block, ToolResultBlock)
+                and block.synthetic
+                and block.tool_use_id in blocks
+                for block in message.content
+            ):
+                location = (message_index, message)
+                break
+        if location is None:
+            raise ResumeConflictError(
+                "resume execution has no synthetic result message to patch"
+            )
+        message_index, message = location
+        records, _ = self.sessions.read()
+        content = list(message.content)
+        replaced: list[ToolResultBlock] = []
+        for block_index, existing in enumerate(content):
+            if not isinstance(existing, ToolResultBlock):
+                continue
+            replacement = blocks.get(existing.tool_use_id)
+            if replacement is None:
+                continue
+            if not existing.synthetic:
+                raise ResumeConflictError(
+                    f"resume execution for {existing.tool_use_id!r} found a real result"
+                )
+            synthetic_record = self._find_synthetic_record(
+                records, existing.tool_use_id
+            )
+            if synthetic_record is None:
+                raise ResumeConflictError(
+                    f"resume execution for {existing.tool_use_id!r} has no "
+                    "synthetic record to patch"
+                )
+            record, raw = synthetic_record
+            record_index = record.get("index")
+            if not isinstance(record_index, int) or isinstance(record_index, bool):
+                raise ResumeConflictError(
+                    "synthetic result record has no integer index"
+                )
+            recorded = ToolResultBlock(
+                tool_use_id=existing.tool_use_id,
+                content=raw.get("content", ""),
+                is_error=bool(raw.get("is_error", False)),
+                synthetic=True,
+            )
+            if tool_result_digest(recorded) != tool_result_digest(existing):
+                raise ResumeConflictError(
+                    f"persisted synthetic result for {existing.tool_use_id!r} "
+                    "does not match the transcript"
+                )
+            self.sessions.append_tool_result_patch(
+                tool_use_id=existing.tool_use_id,
+                content=replacement.content,
+                is_error=bool(replacement.is_error),
+                synthetic_record_index=record_index,
+                synthetic_digest=tool_result_digest(existing),
+                result_digest=tool_result_digest(replacement),
+                agent=self.config.agent,
+            )
+            content[block_index] = replacement
+            replaced.append(replacement)
+        if len(replaced) != len(blocks):
+            raise ResumeConflictError(
+                "resume execution did not find every synthetic result block"
+            )
+        updated = replace(message, content=tuple(content))
+        state.transcript[message_index] = updated
+        return updated
+
+    def _execute_resume_pending(
+        self,
+        state: _RunState,
+        *,
+        run_span: Any,
+    ) -> Generator[Message, None, str | None]:
+        """Execute only the explicit authorize/retry calls of the trailing turn.
+
+        This is a continuation of the assistant turn that was generated before
+        the crash, not a new generation.  It finishes that turn's journal
+        record and only then lets ``_events`` generate the next assistant
+        message.
+        """
+        turn_index = state.resume_pending_turn
+        if turn_index is None:
+            raise ResumeConflictError("resume execution has no pending turn")
+        assistants = [
+            message
+            for message in state.transcript
+            if isinstance(message, AssistantMessage)
+        ]
+        if len(assistants) != turn_index:
+            raise ResumeConflictError(
+                "pending turn does not match the trailing assistant message"
+            )
+        assistant = assistants[-1]
+        calls = list(assistant.tool_uses)
+        if not calls:
+            raise ResumeConflictError("pending turn has no tool calls")
+        decisions = {decision.call_id: decision for decision in state.resume_execution}
+        self._resume_result_layout(state, calls, decisions)
+        self._restore_resume_tool_steps(state, calls, turn_index=turn_index)
+        # A pending turn may contain a mix of already-resolved calls and one
+        # explicit execution decision.  The resolved calls already have real
+        # transcript results; marking their steps resolved prevents the batch
+        # flush below from mislabelling them as "missing_result" and writing a
+        # spurious step.cancelled event.
+        for call in calls:
+            if call.id in decisions:
+                continue
+            step = state.journal_tool_steps.get(call.id)
+            if step is not None:
+                state.journal_tool_resolved.add(step.step_id)
+        state.journal_turn = turn_index
+        state.journal_attempt = state.resume_pending_turn_attempt or 1
+        state.journal_turn_open = True
+        self.sessions.append(
+            "resume_execution",
+            {
+                "phase": "start",
+                "turn": turn_index,
+                "attempt": state.journal_attempt,
+                "decisions": [decision.as_dict() for decision in decisions.values()],
+                "approvals": [
+                    approval.as_dict()
+                    for approval in {
+                        decision.approval_id: state.resume_approvals.get(
+                            decision.step_id
+                        )
+                        for decision in decisions.values()
+                        if decision.approval_id is not None
+                    }.values()
+                    if approval is not None
+                ],
+            },
+        )
+        executed: dict[str, ToolResultBlock] = {}
+        halted: str | None = None
+        try:
+            with run_span.child(f"turn[{turn_index}]") as turn_span:
+                for call in calls:
+                    decision = decisions.get(call.id)
+                    if decision is None:
+                        continue
+                    if halted is not None:
+                        raise ResumeConflictError(
+                            f"resume execution halted before {call.id!r}"
+                        )
+                    block, report, fatal = self._dispatch(
+                        call,
+                        state,
+                        turn_index=turn_index,
+                        span=turn_span,
+                        resume_decision=decision,
+                    )
+                    executed[call.id] = block
+                    state.tool_reports.append(report)
+                    state.tool_calls += 1
+                    if fatal is not None:
+                        halted = fatal
+            results: list[ToolResultBlock] = []
+            for call in calls:
+                block = executed.get(call.id)
+                if block is None:
+                    block = self._find_transcript_result(state, call.id)
+                    if block is None:
+                        raise ResumeConflictError(
+                            f"pending call {call.id!r} has no result to preserve"
+                        )
+                    # A skipped call may legitimately carry a synthetic
+                    # cancelled/failed result.  Only a call we just executed
+                    # must end with a real result; preserving an existing
+                    # synthetic marker is how the journal already described
+                    # that refusal.
+                    if block.synthetic and call.id in decisions:
+                        raise ResumeConflictError(
+                            f"pending call {call.id!r} has no real result to preserve"
+                        )
+                results.append(block)
+            patched = self._patch_resume_results(state, executed)
+            self._journal_tool_batch_results(state, calls)
+            state.turns = max(state.turns, turn_index)
+            self._journal_turn_finished(
+                state, turn_index, assistant, tool_results=results
+            )
+            self.sessions.append(
+                "resume_execution",
+                {
+                    "phase": "finished",
+                    "turn": turn_index,
+                    "executed": list(executed),
+                    "result_digests": {
+                        call_id: tool_result_digest(block)
+                        for call_id, block in executed.items()
+                    },
+                    "halted": halted,
+                },
+            )
+            self._checkpoint(state, boundary="after_resume_execution")
+            yield patched
+            return halted
+        except Exception as error:
+            self.sessions.append(
+                "resume_execution",
+                {
+                    "phase": "failed",
+                    "turn": turn_index,
+                    "error_class": type(error).__name__,
+                    "detail": str(error)[:500],
+                },
+            )
+            raise
+
+    def _apply_resume_repairs(
+        self,
+        state: _RunState,
+        *,
+        plan: Any,
+        snapshot: Mapping[str, Any],
+        records: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Apply handler-free repairs in assistant call order.
+
+        No branch in this method calls ``_dispatch`` or a tool handler.  The
+        journal is written only after the transcript/session side of a repair
+        is durable, so a crash between the two leaves a replayable journal.
+        """
+        calls = {call.step.step_id: call for call in tool_calls(state.transcript)}
+        results, conflicts = tool_results(state.transcript)
+        if conflicts:
+            raise ResumeConflictError("; ".join(conflicts))
+        for decision in plan.decisions:
+            call = calls.get(decision.step_id)
+            if call is None or call.call_id != decision.call_id:
+                raise ResumeConflictError(
+                    f"resume decision {decision.step_id!r} has no matching tool call"
+                )
+            events = self._resume_events_for_step(snapshot, decision.step_id)
+            if decision.kind == "skip":
+                continue
+            if decision.kind == "finish":
+                self._repair_finish_tool(
+                    state,
+                    call=call,
+                    decision=decision,
+                    events=events,
+                )
+            elif decision.kind == "adopt":
+                block = results.get(call.call_id)
+                if block is None or block.synthetic:
+                    raise ResumeConflictError(
+                        f"adopt decision for {call.call_id!r} has no real transcript result"
+                    )
+                self._repair_adopt_tool(
+                    state,
+                    call=call,
+                    decision=decision,
+                    block=block,
+                )
+            elif decision.kind == "replay":
+                self._repair_replay_tool(
+                    state,
+                    call=call,
+                    decision=decision,
+                    records=records,
+                    events=events,
+                )
+            elif decision.kind in {"authorize", "retry"}:
+                # These require a handler and therefore belong to the
+                # explicit execution phase after all handler-free repairs.
+                continue
+            else:
+                raise ResumeConflictError(
+                    f"resume decision {decision.kind!r} for {call.call_id!r} "
+                    "requires a handler or explicit authorization"
+                )
+
+    def _repair_finish_tool(
+        self,
+        state: _RunState,
+        *,
+        call: Any,
+        decision: Any,
+        events: Sequence[Mapping[str, Any]],
+    ) -> None:
+        completed = self._resume_last_event(events, "tool.completed")
+        if completed is not None:
+            payload = completed.get("payload") or {}
+            attempt = self._repair_attempt(
+                payload.get("attempt"), label="tool.completed"
+            )
+            digest = payload.get("result_digest")
+            if not isinstance(digest, str):
+                raise ResumeConflictError(
+                    f"tool.completed for {call.call_id!r} has no result digest"
+                )
+            if decision.result_digest is not None and decision.result_digest != digest:
+                raise ResumeConflictError(
+                    f"finish decision for {call.call_id!r} has a different digest"
+                )
+            result_is_error = payload.get("result_is_error", False)
+            if not isinstance(result_is_error, bool):
+                raise ResumeConflictError(
+                    f"tool.completed for {call.call_id!r} has no boolean result flag"
+                )
+            duration_ms = payload.get("duration_ms", 0)
+            if not isinstance(duration_ms, int) or isinstance(duration_ms, bool):
+                duration_ms = 0
+            state.step_journal.tool_step_finished(
+                step=call.step,
+                attempt=attempt,
+                result_digest=digest,
+                result_is_error=result_is_error,
+                duration_ms=duration_ms,
+                payload={
+                    "agent": self.config.agent,
+                    "transcript_len": len(state.transcript),
+                    "repaired": "finish",
+                },
+            )
+            return
+
+        failed = self._resume_last_event(events, "tool.failed")
+        if failed is None:
+            raise ResumeConflictError(
+                f"finish decision for {call.call_id!r} has no terminal tool event"
+            )
+        payload = failed.get("payload") or {}
+        attempt = self._repair_attempt(payload.get("attempt"), label="tool.failed")
+        error_class = payload.get("error_class")
+        if not isinstance(error_class, str) or not error_class:
+            raise ResumeConflictError(
+                f"tool.failed for {call.call_id!r} has no error class"
+            )
+        ambiguous = payload.get("ambiguous", False)
+        if not isinstance(ambiguous, bool):
+            raise ResumeConflictError(
+                f"tool.failed for {call.call_id!r} has no boolean ambiguity flag"
+            )
+        state.step_journal.tool_step_failed(
+            step=call.step,
+            attempt=attempt,
+            error_class=error_class,
+            ambiguous=ambiguous,
+            payload={
+                "agent": self.config.agent,
+                "transcript_len": len(state.transcript),
+                "repaired": "finish_failed",
+            },
+        )
+
+    def _repair_adopt_tool(
+        self,
+        state: _RunState,
+        *,
+        call: Any,
+        decision: Any,
+        block: ToolResultBlock,
+    ) -> None:
+        attempt = self._repair_attempt(decision.attempt, label="adopt decision")
+        projection = tool_result_projection(block)
+        digest = tool_result_digest(block)
+        if decision.result_digest is not None and decision.result_digest != digest:
+            raise ResumeConflictError(
+                f"adopt decision for {call.call_id!r} has a different transcript digest"
+            )
+        state.step_journal.tool_adopted(
+            step=call.step,
+            attempt=attempt,
+            result=projection,
+            result_digest=digest,
+            result_is_error=bool(block.is_error),
+            duration_ms=0,
+            payload={
+                "agent": self.config.agent,
+                "transcript_len": len(state.transcript),
+                "repaired": "adopt",
+            },
+        )
+
+    @staticmethod
+    def _find_synthetic_record(
+        records: Sequence[Mapping[str, Any]], call_id: str
+    ) -> tuple[Mapping[str, Any], Mapping[str, Any]] | None:
+        for record in records:
+            if record.get("type") != "tool_result":
+                continue
+            for raw in record.get("content") or ():
+                if not isinstance(raw, Mapping):
+                    continue
+                if raw.get("tool_use_id") != call_id or not raw.get("synthetic"):
+                    continue
+                return record, raw
+        return None
+
+    def _restore_replayed_result(
+        self,
+        state: _RunState,
+        *,
+        records: Sequence[Mapping[str, Any]],
+        call_id: str,
+        block: ToolResultBlock,
+    ) -> None:
+        location: tuple[int, int, UserMessage, ToolResultBlock] | None = None
+        for message_index, message in enumerate(state.transcript):
+            if not isinstance(message, UserMessage):
+                continue
+            for block_index, existing in enumerate(message.content):
+                if not isinstance(existing, ToolResultBlock):
+                    continue
+                if existing.tool_use_id != call_id:
+                    continue
+                if not existing.synthetic:
+                    raise ResumeConflictError(
+                        f"replay decision for {call_id!r} found a real transcript result"
+                    )
+                location = (message_index, block_index, message, existing)
+        synthetic_record = self._find_synthetic_record(records, call_id)
+        if synthetic_record is not None:
+            record, raw = synthetic_record
+            record_index = record.get("index")
+            if not isinstance(record_index, int) or isinstance(record_index, bool):
+                raise ResumeConflictError(
+                    f"synthetic result record for {call_id!r} has no index"
+                )
+            synthetic_block = ToolResultBlock(
+                tool_use_id=call_id,
+                content=raw.get("content", ""),
+                is_error=bool(raw.get("is_error", False)),
+                synthetic=True,
+            )
+            self.sessions.append_tool_result_patch(
+                tool_use_id=call_id,
+                content=block.content,
+                is_error=bool(block.is_error),
+                synthetic_record_index=record_index,
+                synthetic_digest=tool_result_digest(synthetic_block),
+                result_digest=tool_result_digest(block),
+                agent=self.config.agent,
+            )
+        else:
+            self.sessions.append(
+                "tool_result",
+                {
+                    "agent": self.config.agent,
+                    "role": "user",
+                    "content": [block.to_api()],
+                    "is_meta": bool(location[2].is_meta) if location else False,
+                    "replayed": True,
+                },
+            )
+        if location is None:
+            state.transcript.append(
+                UserMessage(
+                    content=(block,),
+                    is_meta=True,
+                    meta_reason="durable replay",
+                )
+            )
+            return
+        message_index, block_index, message, _existing = location
+        content = list(message.content)
+        content[block_index] = block
+        state.transcript[message_index] = replace(message, content=tuple(content))
+
+    def _repair_replay_tool(
+        self,
+        state: _RunState,
+        *,
+        call: Any,
+        decision: Any,
+        records: Sequence[Mapping[str, Any]],
+        events: Sequence[Mapping[str, Any]],
+    ) -> None:
+        found, raw = state.step_journal.replay_tool_result(tool_call_id=call.call_id)
+        if not found or not isinstance(raw, Mapping):
+            raise ResumeConflictError(
+                f"journal completed {call.call_id!r} but has no replayable result"
+            )
+        projection = dict(raw)
+        if projection.get("tool_use_id") != call.call_id:
+            raise ResumeConflictError(
+                f"replayed result for {call.call_id!r} names a different call"
+            )
+        is_error = projection.get("is_error")
+        if not isinstance(is_error, bool):
+            raise ResumeConflictError(
+                f"replayed result for {call.call_id!r} has no boolean error flag"
+            )
+        block = ToolResultBlock(
+            tool_use_id=call.call_id,
+            content=projection.get("content", ""),
+            is_error=is_error,
+        )
+        digest = tool_result_digest(block)
+        if decision.result_digest is not None and decision.result_digest != digest:
+            raise ResumeConflictError(
+                f"replay decision for {call.call_id!r} has a different result digest"
+            )
+        self._restore_replayed_result(
+            state,
+            records=records,
+            call_id=call.call_id,
+            block=block,
+        )
+        finished = self._resume_last_event(events, "step.finished")
+        if finished is None:
+            state.step_journal.tool_step_finished(
+                step=call.step,
+                attempt=self._repair_attempt(decision.attempt, label="replay decision"),
+                result_digest=digest,
+                result_is_error=is_error,
+                duration_ms=0,
+                payload={
+                    "agent": self.config.agent,
+                    "transcript_len": len(state.transcript),
+                    "repaired": "replay",
+                },
+                outcome="replayed",
+            )
+        else:
+            payload = finished.get("payload") or {}
+            if payload.get("result_digest") != digest:
+                raise ResumeConflictError(
+                    f"replay decision for {call.call_id!r} conflicts with step.finished"
+                )
 
     def _journal_binding(self, state: _RunState) -> dict[str, Any] | None:
         if not state.journal_started:
@@ -3387,7 +4581,7 @@ class AgentRuntime:
                     input_digest=digest_arguments(call.input),
                     payload={
                         "agent": self.config.agent,
-                        "tool_kind": getattr(self.tools.get(call.name), "kind", ""),
+                        **self._tool_contract_payload(call.name),
                         "transcript_len": len(state.transcript),
                     },
                 )
@@ -3396,6 +4590,119 @@ class AgentRuntime:
                     f"durable journal could not plan tool call {call.id!r}: "
                     f"{type(error).__name__}: {error}"
                 ) from error
+
+    def _enforce_resume_approval(
+        self,
+        state: _RunState,
+        *,
+        decision: ResumeDecision,
+        call: ToolUseBlock,
+        spec: Any,
+        payload: Mapping[str, Any],
+    ) -> None:
+        """Re-verify a resume approval after hooks, before any effect.
+
+        The planner saw the pre-hook transcript digest.  Hooks may rewrite the
+        payload, so the only digest that can be allowed to reach a handler is
+        the one computed here from the exact payload the handler will receive.
+        A mismatch is a security refusal, not a tool result.
+        """
+        semantics = resolve_effect_semantics(spec)
+        if (
+            decision.effect_semantics is not None
+            and decision.effect_semantics != semantics
+        ):
+            raise ResumeConflictError(
+                f"resume decision for {call.id!r} was planned under different "
+                "effect semantics"
+            )
+        if decision.kind == "retry" and semantics == AT_MOST_ONCE:
+            # The planner already refuses this; keep the execution boundary
+            # fail-closed even if a caller constructs a decision by hand.
+            raise ResumeConflictError(
+                f"resume retry for {call.id!r} is refused: the tool is "
+                "at-most-once and its previous effect is ambiguous"
+            )
+        approval = state.resume_approvals.get(decision.step_id)
+        mutating = bool(getattr(spec, "is_mutating", True))
+        if approval is None:
+            if mutating:
+                raise ResumeConflictError(
+                    f"resume {decision.kind} for {call.id!r} needs a signed approval"
+                )
+            return
+        if approval.approval_id in state.resume_approval_used:
+            raise ResumeConflictError(
+                f"resume approval {approval.approval_id!r} was already consumed"
+            )
+        if decision.approval_id != approval.approval_id:
+            raise ResumeConflictError(
+                f"resume decision for {call.id!r} does not match its approval"
+            )
+        if not approval.matches(
+            run_id=str(self.config.run_id),
+            step_id=decision.step_id,
+            call_id=call.id,
+            tool_name=call.name,
+        ):
+            raise ResumeConflictError(
+                f"resume approval {approval.approval_id!r} does not match {call.id!r}"
+            )
+        actual_digest = digest_arguments(payload)
+        if approval.input_digest != actual_digest:
+            raise ResumeConflictError(
+                f"resume approval input digest does not match post-hook input for {call.id!r}"
+            )
+        now = int(time.time())
+        if now >= approval.expires_at:
+            raise ResumeConflictError(
+                f"resume approval {approval.approval_id!r} expired before execution"
+            )
+        if (
+            decision.kind == "retry"
+            and mutating
+            and not approval.allow_ambiguous_retry
+        ):
+            raise ResumeConflictError(
+                f"resume approval {approval.approval_id!r} does not allow "
+                "ambiguous mutating retry"
+            )
+        state.resume_approval_used.add(approval.approval_id)
+        # Consumption precedes every journal/effect write.  A crash after this
+        # record makes the token unusable, which is the safe direction: the
+        # operator must issue a fresh approval rather than silently repeat an
+        # ambiguous effect.
+        self.sessions.append(
+            "resume_approval_consumed",
+            {
+                "approval_id": approval.approval_id,
+                "approval_digest": approval_digest(approval),
+                "approver_id": approval.approver_id,
+                "run_id": approval.run_id,
+                "step_id": approval.step_id,
+                "call_id": approval.call_id,
+                "tool": approval.tool_name,
+                "input_digest": actual_digest,
+                "expires_at": approval.expires_at,
+                "consumed_at": now,
+                "allow_ambiguous_retry": approval.allow_ambiguous_retry,
+            },
+        )
+
+    def _resume_approval_payload(
+        self, state: _RunState, decision: ResumeDecision | None
+    ) -> dict[str, Any]:
+        if decision is None:
+            return {}
+        approval = state.resume_approvals.get(decision.step_id)
+        if approval is None:
+            return {}
+        return {
+            "resume_approval_id": approval.approval_id,
+            "resume_approver_id": approval.approver_id,
+            "resume_approval_digest": approval_digest(approval),
+            "resume_approval_expires_at": approval.expires_at,
+        }
 
     def _journal_tool_step(self, state: _RunState, call: ToolUseBlock) -> ToolStep | None:
         if not state.journal_started:
@@ -3407,6 +4714,27 @@ class AgentRuntime:
             )
         return step
 
+    def _tool_idempotency_key(
+        self,
+        state: _RunState,
+        call: ToolUseBlock,
+        payload: Mapping[str, Any],
+    ) -> str:
+        """The stable key handed to an ``idempotent`` handler.
+
+        Without a durable step there is no run-scoped identity to bind; the
+        context stays empty rather than inventing a key that a later resume
+        could not reproduce.  Durable runs always have a planned step here.
+        """
+        step = state.journal_tool_steps.get(call.id)
+        if step is None:
+            return ""
+        return effect_idempotency_key(
+            run_id=str(self.config.run_id),
+            step_id=step.step_id,
+            input_digest=digest_arguments(payload),
+        )
+
     def _journal_tool_authorized(
         self,
         state: _RunState,
@@ -3415,9 +4743,15 @@ class AgentRuntime:
         *,
         permission_source: str,
         rewritten: bool,
+        resume_decision: ResumeDecision | None = None,
     ) -> None:
         step = self._journal_tool_step(state, call)
         if step is None:
+            return
+        if resume_decision is not None and resume_decision.journal_step_started:
+            # The original authorization event already exists; a duplicate
+            # would collide with its idempotency key.  The approval binding is
+            # recorded on the tool.started/retry event instead.
             return
         try:
             state.step_journal.tool_authorized(
@@ -3425,9 +4759,12 @@ class AgentRuntime:
                 input_digest=digest_arguments(payload),
                 payload={
                     "agent": self.config.agent,
+                    **self._tool_contract_payload(call.name),
                     "permission_source": permission_source,
                     "rewritten": bool(rewritten),
                     "transcript_len": len(state.transcript),
+                    **self._resume_approval_payload(state, resume_decision),
+                    "resume_execution": resume_decision.kind if resume_decision else "",
                 },
             )
         except Exception as error:  # noqa: BLE001 - fail before any effect
@@ -3441,18 +4778,44 @@ class AgentRuntime:
         state: _RunState,
         call: ToolUseBlock,
         payload: Mapping[str, Any],
+        *,
+        resume_decision: ResumeDecision | None = None,
     ) -> int:
         step = self._journal_tool_step(state, call)
         if step is None:
             return 0
         try:
-            attempt = state.step_journal.tool_effect_started(
-                step=step,
-                payload={
-                    "input_digest": digest_arguments(payload),
-                    "transcript_len": len(state.transcript),
-                },
-            )
+            input_digest = digest_arguments(payload)
+            effect_payload = {
+                "input_digest": input_digest,
+                **self._tool_contract_payload(call.name),
+                "tool_idempotency_key": effect_idempotency_key(
+                    run_id=str(self.config.run_id),
+                    step_id=step.step_id,
+                    input_digest=input_digest,
+                ),
+                "transcript_len": len(state.transcript),
+                **self._resume_approval_payload(state, resume_decision),
+                "resume_execution": (
+                    resume_decision.kind if resume_decision else ""
+                ),
+            }
+            if resume_decision is not None and resume_decision.kind == "retry":
+                previous = resume_decision.attempt
+                if not isinstance(previous, int) or previous < 1:
+                    raise RuntimeConfigurationError(
+                        f"retry decision for {call.id!r} has no previous attempt"
+                    )
+                attempt = state.step_journal.tool_retry_started(
+                    step=step,
+                    previous_attempt=previous,
+                    payload=effect_payload,
+                )
+            else:
+                attempt = state.step_journal.tool_effect_started(
+                    step=step,
+                    payload=effect_payload,
+                )
         except Exception as error:  # noqa: BLE001 - fail before the handler
             raise RuntimeConfigurationError(
                 f"durable journal could not start tool effect {call.id!r}: "
@@ -3464,6 +4827,28 @@ class AgentRuntime:
             )
         state.journal_tool_attempts[step.step_id] = attempt
         return attempt
+
+    def _tool_contract_payload(self, name: str) -> dict[str, Any]:
+        """The per-call tool contract recorded before any effect.
+
+        A resumed run must not reinterpret an old journal entry under a new
+        tool implementation.  These fields make the contract explicit on the
+        planned, authorized, and effect events; the planner treats any
+        mismatch as a conflict and accepts missing fields only for journals
+        written before this check existed.
+        """
+        spec = self.tools.get(name)
+        schema = (
+            spec.schema_snapshot()
+            if spec is not None and hasattr(spec, "schema_snapshot")
+            else getattr(spec, "input_schema", {})
+        )
+        return {
+            "tool_kind": getattr(spec, "kind", ""),
+            "tool_is_mutating": bool(getattr(spec, "is_mutating", True)),
+            "tool_side_effect": resolve_effect_semantics(spec),
+            "tool_schema_digest": digest_arguments(schema),
+        }
 
     def _journal_tool_refused(
         self,
@@ -4036,6 +5421,7 @@ class AgentRuntime:
         gate_reached = {index: threading.Event() for index, _item in indexed}
         release_handlers = threading.Event()
         abort_handlers = threading.Event()
+        contexts: dict[int, ToolContext] = {}
 
         def _run_one(
             index: int,
@@ -4048,11 +5434,14 @@ class AgentRuntime:
                 depth=self.config.depth,
                 turn_index=turn_index,
                 call_id=call.id,
+                effect_semantics=resolve_effect_semantics(spec),
+                idempotency_key=self._tool_idempotency_key(state, call, payload),
                 sandbox=self.sandbox,
                 limits=self.limits,
                 services=self._services(),
                 shell_sessions=state.shell_sessions,
             )
+            contexts[index] = context
             started = time.monotonic()
 
             def _executor(tool: str, args: dict[str, Any]) -> Any:
@@ -4113,7 +5502,12 @@ class AgentRuntime:
                     if futures[index].done():
                         continue
                     call = item[0]
-                    self._journal_tool_effect_started(state, call, item[2])
+                    attempt = self._journal_tool_effect_started(
+                        state, call, item[2]
+                    )
+                    context = contexts.get(index)
+                    if context is not None:
+                        context.bind_attempt(attempt)
             except BaseException:
                 # No handler may run after a missing tool.started.  The
                 # journal may already contain started attempts for earlier
@@ -5290,6 +6684,7 @@ class AgentRuntime:
         *,
         turn_index: int,
         span: Any,
+        resume_decision: ResumeDecision | None = None,
     ) -> tuple[ToolResultBlock, ToolCallReport, str | None]:
         """Run one call through hooks, then the gate, then the handler.
 
@@ -5299,6 +6694,16 @@ class AgentRuntime:
         """
         spec = self.tools.get(call.name)
         outcome = self._authorize_tool(call, spec, state, turn_index=turn_index, span=span)
+        if resume_decision is not None and isinstance(
+            outcome, (_Authorized, _Delegate)
+        ):
+            self._enforce_resume_approval(
+                state,
+                decision=resume_decision,
+                call=outcome.call if isinstance(outcome, _Delegate) else call,
+                spec=outcome.spec,
+                payload=outcome.payload,
+            )
         if isinstance(outcome, _Delegate):
             attempt = 0
 
@@ -5310,9 +6715,13 @@ class AgentRuntime:
                     outcome.payload,
                     permission_source="delegation",
                     rewritten=outcome.rewritten,
+                    resume_decision=resume_decision,
                 )
                 attempt = self._journal_tool_effect_started(
-                    state, outcome.call, outcome.payload
+                    state,
+                    outcome.call,
+                    outcome.payload,
+                    resume_decision=resume_decision,
                 )
 
             started = time.monotonic()
@@ -5374,6 +6783,7 @@ class AgentRuntime:
             payload,
             permission_source=getattr(decision, "source", "") or "",
             rewritten=rewritten,
+            resume_decision=resume_decision,
         )
         context = ToolContext(
             session_id=state.session_id,
@@ -5381,6 +6791,8 @@ class AgentRuntime:
             depth=self.config.depth,
             turn_index=turn_index,
             call_id=call.id,
+            effect_semantics=resolve_effect_semantics(spec),
+            idempotency_key=self._tool_idempotency_key(state, call, payload),
             sandbox=self.sandbox,
             limits=self.limits,
             services=self._services(),
@@ -5415,7 +6827,10 @@ class AgentRuntime:
         def _executor(tool: str, args: dict[str, Any]) -> Any:
             nonlocal journal_error
             try:
-                self._journal_tool_effect_started(state, call, payload)
+                attempt = self._journal_tool_effect_started(
+                    state, call, payload, resume_decision=resume_decision
+                )
+                context.bind_attempt(attempt)
             except BaseException as error:
                 # The governed runner treats an executor exception as a tool
                 # failure.  A journal failure is not a tool outcome: remember
@@ -5574,23 +6989,50 @@ class AgentRuntime:
             phases.complete_execution(effect_id, status="completed")
         return result
 
-    def _record_synthetic_results(self, state: _RunState) -> None:
+    def _record_synthetic_results(
+        self, state: _RunState
+    ) -> Mapping[str, Any] | None:
         """Write the unwind's synthetic results into this run's transcript.
 
         They are ordinary ``tool_result`` records marked ``synthetic`` - the
         same shape a real result has, so a reader does not need a second
         vocabulary - but the marker is what tells them apart. Nothing here
-        counts as a tool call: the calls never ran.
+        counts as a tool call: the calls never ran.  A session that already
+        carries an unwind record is not written a second time; the next resume
+        would otherwise see two synthetic results for one call.
         """
         from shutdown_unwind import synthetic_result_blocks
 
         blocks = synthetic_result_blocks(state.transcript)
         if not blocks:
-            return
-        message = UserMessage(content=blocks, is_meta=True, meta_reason="shutdown unwind")
-        self._record_tool_message(message)
+            return None
+        records, _ = self.sessions.read()
+        persisted: set[str] = set()
+        for record in records:
+            if record.get("type") != "tool_result":
+                continue
+            for raw in record.get("content") or ():
+                if (
+                    isinstance(raw, Mapping)
+                    and raw.get("synthetic")
+                    and isinstance(raw.get("tool_use_id"), str)
+                ):
+                    persisted.add(raw["tool_use_id"])
+        missing = tuple(
+            block for block in blocks if block.tool_use_id not in persisted
+        )
+        if not missing:
+            # A previous shutdown already wrote this unwind.  Re-writing it
+            # would give the next resume two synthetic results for one call.
+            return None
+        message = UserMessage(
+            content=missing, is_meta=True, meta_reason="shutdown unwind"
+        )
+        return self._record_tool_message(message)
 
-    def _record_tool_message(self, message: UserMessage) -> None:
+    def _record_tool_message(
+        self, message: UserMessage
+    ) -> Mapping[str, Any] | None:
         """Write the tool_result turn, optionally without output bodies.
 
         ``record_tool_output_in_session=False`` is for hosts that want the audit
@@ -5618,7 +7060,7 @@ class AgentRuntime:
             if block.synthetic:
                 record["synthetic"] = True
             blocks.append(record)
-        self.sessions.append(
+        return self.sessions.append(
             "tool_result",
             {"agent": self.config.agent, "role": "user", "content": blocks, "is_meta": message.is_meta},
         )

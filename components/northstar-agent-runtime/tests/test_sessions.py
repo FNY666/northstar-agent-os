@@ -17,9 +17,16 @@ import support  # noqa: F401
 from support import RuntimeTestCase, text_turn, tool_turn
 
 import sessions
-from providers.base import AssistantMessage, ResultMessage, SystemMessage, UserMessage
+from providers.base import (
+    AssistantMessage,
+    ResultMessage,
+    SystemMessage,
+    ToolResultBlock,
+    UserMessage,
+)
 from sessions import (
     RECORD_TYPES,
+    ResumeRefusedError,
     SessionIntegrityError,
     SessionStore,
     _open_regular_nofollow,
@@ -113,9 +120,14 @@ class SessionIdTests(unittest.TestCase):
         # turn boundary), each with its own record type rather than hiding inside
         # "informational".  15 since the B173 tombstone slice: "cancellation"
         # (cancellation_tombstone.py) joins, so a cancellation is a record beside
-        # the transcript rather than prose inside it.  Add a type here only with a
-        # test for it.
-        self.assertEqual(len(RECORD_TYPES), 15)
+        # the transcript rather than prose inside it.  16 since v1c: "resume_plan"
+        # records the durable reconciliation decision before new transcript bytes;
+        # 17 with "tool_result_patch", which replaces a synthetic replay result
+        # without appending a second result for the same tool_use_id; 19 with
+        # "resume_approval_consumed" and "resume_execution", which bind an
+        # explicit resume decision to the operator approval that allowed it.
+        # Add a type here only with a test for it.
+        self.assertEqual(len(RECORD_TYPES), 19)
 
 
 class WriteTests(RuntimeTestCase):
@@ -411,6 +423,93 @@ class RecoveryTests(RuntimeTestCase):
         self.assertEqual([type(item).__name__ for item in transcript], ["SystemMessage"])
         self.assertEqual(transcript[0].subtype, "compact_boundary")
         self.assertEqual(transcript[0].data["cut"], 1)
+
+    def test_tool_result_patch_replaces_a_synthetic_result_in_memory(self):
+        synthetic = ToolResultBlock(
+            tool_use_id="c1",
+            content="[interrupted]",
+            is_error=True,
+            synthetic=True,
+        )
+        real = ToolResultBlock(tool_use_id="c1", content="real result")
+        records = [
+            {"index": 0, "type": "session_start", "agent": "main"},
+            {
+                "index": 1,
+                "type": "assistant",
+                "agent": "main",
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "c1", "name": "Read", "input": {}}
+                ],
+            },
+            {
+                "index": 2,
+                "type": "tool_result",
+                "agent": "main",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "c1",
+                        "content": synthetic.content,
+                        "is_error": True,
+                        "synthetic": True,
+                    }
+                ],
+            },
+            {
+                "index": 3,
+                "type": "tool_result_patch",
+                "agent": "main",
+                "tool_use_id": "c1",
+                "content": real.content,
+                "is_error": False,
+                "synthetic_record_index": 2,
+                "synthetic_digest": sessions._tool_result_digest(synthetic),
+                "result_digest": sessions._tool_result_digest(real),
+            },
+        ]
+
+        transcript = transcript_from_records(records)
+
+        self.assertEqual(len(transcript), 2)
+        result = transcript[1].tool_results[0]
+        self.assertFalse(result.synthetic)
+        self.assertEqual(result.content, "real result")
+
+    def test_tool_result_patch_refuses_a_mismatched_synthetic_digest(self):
+        records = [
+            {"index": 0, "type": "session_start", "agent": "main"},
+            {
+                "index": 1,
+                "type": "tool_result",
+                "agent": "main",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "c1",
+                        "content": "[interrupted]",
+                        "is_error": True,
+                        "synthetic": True,
+                    }
+                ],
+            },
+            {
+                "index": 2,
+                "type": "tool_result_patch",
+                "agent": "main",
+                "tool_use_id": "c1",
+                "content": "real result",
+                "is_error": False,
+                "synthetic_record_index": 1,
+                "synthetic_digest": "sha256:" + "0" * 64,
+                "result_digest": "sha256:" + "0" * 64,
+            },
+        ]
+        with self.assertRaisesRegex(ResumeRefusedError, "synthetic digest"):
+            transcript_from_records(records)
 
     def test_replay_folds_compaction_and_excludes_child_messages_for_checkpoint_resume(self):
         from checkpoints import build, from_record, prepare_resume

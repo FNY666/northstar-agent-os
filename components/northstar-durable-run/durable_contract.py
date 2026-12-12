@@ -69,6 +69,10 @@ _EVENT_STATUS_BY_TYPE = {
     "tool.started": "running",
     "tool.completed": "finished",
     "tool.failed": "failed",
+    # Explicit resume retry: closes the previous ambiguous attempt and opens
+    # the next one under a signed approval.  State-neutral like the tool
+    # ledger events; the ledger remains the ordering authority.
+    "resume.tool_retry_started": "running",
 }
 
 _ALLOWED_TRANSITIONS = frozenset({

@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import errno
 import copy
+import hashlib
 import json
 import os
 import re
 import stat
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
@@ -30,6 +31,7 @@ from providers.base import (
     AssistantMessage,
     ResultMessage,
     SystemMessage,
+    ToolResultBlock,
     Usage,
     UserMessage,
     coerce_blocks,
@@ -51,6 +53,16 @@ RECORD_TYPES: tuple[str, ...] = (
     # A resumable turn boundary (checkpoints.py): transcript length + digest plus
     # the consumed counters, so a resume cannot restart the ceilings.
     "checkpoint",
+    # The durable reconciliation decision written before a resumed run writes
+    # new transcript bytes (resume_planner.py).
+    "resume_plan",
+    # A journal replay that replaces one synthetic tool_result in memory without
+    # appending a second result for the same tool_use_id (resume replay).
+    "tool_result_patch",
+    # Explicit durable-resume execution: the operator approval and the tool
+    # attempt it authorized.  The token itself is never persisted.
+    "resume_approval_consumed",
+    "resume_execution",
     "subagent",
     "result",
     "session_end",
@@ -109,6 +121,28 @@ def _redact_session_payload(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_redact_session_payload(child) for child in value]
     return value
+
+
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _tool_result_projection(block: ToolResultBlock) -> dict[str, Any]:
+    api = block.to_api()
+    return {
+        "tool_use_id": block.tool_use_id,
+        "content": api.get("content", ""),
+        "is_error": bool(block.is_error),
+    }
+
+
+def _tool_result_digest(block: ToolResultBlock) -> str:
+    raw = json.dumps(
+        _tool_result_projection(block),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
 class SessionIntegrityError(ValueError):
@@ -497,6 +531,52 @@ class SessionStore:
         self._written += 1
         return record
 
+    def append_tool_result_patch(
+        self,
+        *,
+        tool_use_id: str,
+        content: Any,
+        is_error: bool,
+        synthetic_record_index: int,
+        synthetic_digest: str,
+        result_digest: str,
+        agent: str = "main",
+    ) -> dict[str, Any] | None:
+        """Replace one synthetic tool_result in memory without adding a second.
+
+        A replayed result must not be appended beside the unwind's synthetic
+        block: two ``tool_result`` records for one ``tool_use_id`` would make
+        the next resume ambiguous.  The patch names the exact synthetic record
+        and its digest; ``transcript_from_records`` refuses to apply it to
+        anything else.
+        """
+        if not isinstance(tool_use_id, str) or not tool_use_id:
+            raise ValueError("tool_use_id must be a non-empty string")
+        if (
+            not isinstance(synthetic_record_index, int)
+            or isinstance(synthetic_record_index, bool)
+            or synthetic_record_index < 0
+        ):
+            raise ValueError("synthetic_record_index must be a non-negative integer")
+        if not isinstance(synthetic_digest, str) or not _DIGEST_RE.fullmatch(synthetic_digest):
+            raise ValueError("synthetic_digest must be a lowercase sha256 digest")
+        if not isinstance(result_digest, str) or not _DIGEST_RE.fullmatch(result_digest):
+            raise ValueError("result_digest must be a lowercase sha256 digest")
+        if not isinstance(is_error, bool):
+            raise ValueError("is_error must be a boolean")
+        return self.append(
+            "tool_result_patch",
+            {
+                "agent": agent,
+                "tool_use_id": tool_use_id,
+                "content": content,
+                "is_error": is_error,
+                "synthetic_record_index": synthetic_record_index,
+                "synthetic_digest": synthetic_digest,
+                "result_digest": result_digest,
+            },
+        )
+
     def record_assistant(self, message: AssistantMessage, *, agent: str = "main") -> dict[str, Any] | None:
         return self.append(
             "assistant",
@@ -831,6 +911,65 @@ def session_spend(records: Sequence[dict[str, Any]]) -> tuple[float, Usage]:
     return round(total_cost, 10), total_usage
 
 
+def _apply_tool_result_patch(
+    transcript: list[Any],
+    record: dict[str, Any],
+    synthetic_results: dict[tuple[int, str], tuple[int, int, ToolResultBlock]],
+) -> None:
+    """Apply one journal replay patch to a synthetic result, fail-closed."""
+    tool_use_id = record.get("tool_use_id")
+    if not isinstance(tool_use_id, str) or not tool_use_id:
+        raise ResumeRefusedError("tool_result_patch has no tool_use_id")
+    record_index = record.get("synthetic_record_index")
+    if not isinstance(record_index, int) or isinstance(record_index, bool) or record_index < 0:
+        raise ResumeRefusedError(
+            f"tool_result_patch for {tool_use_id!r} has no synthetic record index"
+        )
+    synthetic_digest = record.get("synthetic_digest")
+    result_digest = record.get("result_digest")
+    if (
+        not isinstance(synthetic_digest, str)
+        or not _DIGEST_RE.fullmatch(synthetic_digest)
+        or not isinstance(result_digest, str)
+        or not _DIGEST_RE.fullmatch(result_digest)
+    ):
+        raise ResumeRefusedError(
+            f"tool_result_patch for {tool_use_id!r} has an invalid digest"
+        )
+    location = synthetic_results.pop((record_index, tool_use_id), None)
+    if location is None:
+        raise ResumeRefusedError(
+            f"tool_result_patch for {tool_use_id!r} names no synthetic result"
+        )
+    message_index, block_index, synthetic = location
+    if synthetic.tool_use_id != tool_use_id:
+        raise ResumeRefusedError(
+            f"tool_result_patch for {tool_use_id!r} names a different synthetic result"
+        )
+    if _tool_result_digest(synthetic) != synthetic_digest:
+        raise ResumeRefusedError(
+            f"tool_result_patch for {tool_use_id!r} does not match the synthetic digest"
+        )
+    is_error = record.get("is_error")
+    if not isinstance(is_error, bool):
+        raise ResumeRefusedError(
+            f"tool_result_patch for {tool_use_id!r} has no boolean is_error"
+        )
+    replacement = ToolResultBlock(
+        tool_use_id=tool_use_id,
+        content=record.get("content", ""),
+        is_error=is_error,
+    )
+    if _tool_result_digest(replacement) != result_digest:
+        raise ResumeRefusedError(
+            f"tool_result_patch for {tool_use_id!r} does not match the replayed digest"
+        )
+    message = transcript[message_index]
+    content = list(message.content)
+    content[block_index] = replacement
+    transcript[message_index] = replace(message, content=tuple(content))
+
+
 def transcript_from_records(records: Sequence[dict[str, Any]]) -> list[Any]:
     """Rebuild the root agent's current provider transcript from append-only records.
 
@@ -844,7 +983,8 @@ def transcript_from_records(records: Sequence[dict[str, Any]]) -> list[Any]:
          if record.get("type") == "session_start" and isinstance(record.get("agent"), str)),
         None,
     )
-    for record in records:
+    synthetic_results: dict[tuple[int, str], tuple[int, int, ToolResultBlock]] = {}
+    for position, record in enumerate(records):
         kind = record.get("type")
         agent = record.get("agent")
         if root_agent is not None and isinstance(agent, str) and agent != root_agent:
@@ -862,11 +1002,27 @@ def transcript_from_records(records: Sequence[dict[str, Any]]) -> list[Any]:
                     )
                 )
             else:
-                transcript.append(UserMessage(content=tuple(content), is_meta=bool(record.get("is_meta"))))
+                message = UserMessage(
+                    content=tuple(content),
+                    is_meta=bool(record.get("is_meta")),
+                )
+                record_index = record.get("index", position)
+                if isinstance(record_index, int) and not isinstance(record_index, bool):
+                    for block_index, block in enumerate(message.content):
+                        if isinstance(block, ToolResultBlock) and block.synthetic:
+                            synthetic_results[(record_index, block.tool_use_id)] = (
+                                len(transcript),
+                                block_index,
+                                block,
+                            )
+                transcript.append(message)
+        elif kind == "tool_result_patch":
+            _apply_tool_result_patch(transcript, record, synthetic_results)
         elif kind == "compact_boundary":
             # The durable log is append-only. The in-memory/provider transcript
             # replaced this prefix, so replay must fold the same state transition.
             transcript.clear()
+            synthetic_results.clear()
             transcript.append(
                 SystemMessage(
                     subtype="compact_boundary",

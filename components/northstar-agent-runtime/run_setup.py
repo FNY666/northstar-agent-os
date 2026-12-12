@@ -12,13 +12,16 @@ installed plugins) goes through the same steps, in this order:
    resume that carries the parent's spend (``validate_session_flags``, ``resolve_session``).
 
 Every step either returns what the next one needs or raises ``RunConfigurationError``
-(a ``ValueError``), which the CLI reports as ``configuration error: ...`` with exit code 64.
+(a ``ValueError``), which the CLI reports as ``configuration error: ...`` with exit code 64;
+durable recovery conflicts raise ``ResumeConflictError`` instead, which the CLI maps to
+exit code 10 without rewriting the transcript.
 Nothing here prints a configuration error, starts a provider, or connects to a server.
 """
 from __future__ import annotations
 
 import argparse
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -548,6 +551,49 @@ class SessionSetup:
     config_updates: dict[str, Any]
 
 
+def _latest_durable_binding(records: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    for record in reversed(records):
+        if record.get("type") != "session_start":
+            continue
+        data = record.get("data")
+        binding = data.get("durable_binding") if isinstance(data, dict) else None
+        if isinstance(binding, dict):
+            return dict(binding)
+    return None
+
+
+def _assert_parent_quiescent(args: argparse.Namespace, checkpoint: Any) -> None:
+    """Refuse a durable fork while the parent transcript or journal is live."""
+    from resume_planner import ResumeConflictError
+    from session_lease import inspect_lease, lease_path_for
+    from sessions import SessionStore
+
+    parent = SessionStore(args.session_dir, session_id=args.resume_from)
+    status = inspect_lease(lease_path_for(parent.directory, args.resume_from), probe=True)
+    if status.locked:
+        raise ResumeConflictError(
+            f"cannot fork {args.resume_from!r}: the parent session lease is still held"
+        )
+    if checkpoint.durable is None:
+        return
+    lease_path = Path(args.durable_dir) / checkpoint.durable.run_id / "lease.json"
+    if not lease_path.exists():
+        return
+    try:
+        import json
+
+        value = json.loads(lease_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ResumeConflictError(
+            f"cannot inspect the parent journal lease: {type(error).__name__}: {error}"
+        ) from error
+    expires_at = value.get("expires_at") if isinstance(value, dict) else None
+    if isinstance(expires_at, int) and not isinstance(expires_at, bool) and expires_at > int(time.time()):
+        raise ResumeConflictError(
+            f"cannot fork {args.resume_from!r}: the parent journal lease is still live"
+        )
+
+
 def resolve_session(args: argparse.Namespace, ceilings: Ceilings) -> SessionSetup:
     """The session store, and for --resume-from the parent's checkpoint and spend.
 
@@ -578,6 +624,29 @@ def resolve_session(args: argparse.Namespace, ceilings: Ceilings) -> SessionSetu
         # A fork gets its own id and its own file; the parent stays byte-for-byte
         # what it was. --resume keeps the older append-in-place behaviour.
         config_kwargs["parent_session"] = args.resume_from
+        if getattr(args, "durable_dir", None):
+            from resume_planner import ResumeConflictError
+
+            if checkpoint.durable is None:
+                raise ResumeConflictError(
+                    "durable fork requires a checkpoint with a durable journal binding"
+                )
+            if not getattr(args, "run_id", ""):
+                raise RunConfigurationError(
+                    "--durable-dir with --resume-from requires a new --run-id"
+                )
+            if args.run_id == checkpoint.durable.run_id:
+                raise ResumeConflictError(
+                    "durable fork requires a new --run-id; the parent run_id cannot be reused"
+                )
+            _assert_parent_quiescent(args, checkpoint)
+            config_kwargs["durable_parent"] = {
+                "parent_run_id": checkpoint.durable.run_id,
+                "parent_checkpoint_id": int(checkpoint.record_index),
+                "parent_sequence": int(checkpoint.durable.sequence),
+                "parent_head_digest": checkpoint.durable.head_digest,
+                "resume_from_session": args.resume_from,
+            }
         # Start from the tightened ceiling, never from the flag: a policy file or plugin
         # that lowered max_turns must keep binding the lineage after a resume.
         config_kwargs["max_turns"] = max(ceilings.max_turns, checkpoint.turns)
@@ -600,6 +669,26 @@ def resolve_session(args: argparse.Namespace, ceilings: Ceilings) -> SessionSetu
                 total_cost_usd=spent,
                 total_usage=usage,
             )
+            if getattr(args, "durable_dir", None):
+                from resume_planner import ResumeConflictError
+
+                binding = _latest_durable_binding(records)
+                if not binding or not binding.get("step_journal"):
+                    raise ResumeConflictError(
+                        "durable resume requires a session_start with a step-journal binding"
+                    )
+                bound_run_id = binding.get("run_id")
+                if not isinstance(bound_run_id, str) or not bound_run_id:
+                    raise ResumeConflictError(
+                        "session durable binding does not name a run"
+                    )
+                requested = getattr(args, "run_id", "")
+                if requested and requested != bound_run_id:
+                    raise ResumeConflictError(
+                        "the requested --run-id does not match the session durable binding"
+                    )
+                config_kwargs["run_id"] = bound_run_id
+                config_kwargs["durable_resume"] = True
     if args.checkpoint_turns:
         config_kwargs["checkpoint_turns"] = args.checkpoint_turns
     if args.no_session_lease:

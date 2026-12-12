@@ -24,6 +24,8 @@ exit code, so the shell can tell the outcomes apart:
 7      error_session_busy (another live run holds the session transcript)
 8      error_evidence_incomplete (required evidence could not be captured)
 9      error_cancelled (the host requested cancellation and the run stopped)
+10     error_resume_conflict (durable journal/transcript reconciliation refused)
+11     error_durable_unavailable (reserved for journal I/O failures)
 64     usage or configuration error (nothing was run)
 =====  ==============================================
 
@@ -87,6 +89,9 @@ from run_setup import (  # noqa: F401 - MUTATING_TOOLS and checkpoint_usage stay
 from run_setup import tool_lists as _tool_lists  # re-exported: tests import it from here
 
 USAGE_ERROR = 64
+#: Durable recovery outcomes use stable codes outside the legacy 0-9 range.
+RESUME_CONFLICT = 10
+DURABLE_UNAVAILABLE = 11
 
 
 #: Product-facing program name. The legacy console script
@@ -412,7 +417,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help=(
             "record runtime run/turn events in a durable-run journal under DIR "
-            "(outside the workspace; fresh run requires --run-id; v1a has no resume)"
+            "(outside the workspace; a fresh run or --resume-from requires --run-id; "
+            "--resume derives the run id from the session durable binding)"
         ),
     )
     run.add_argument(
@@ -896,6 +902,48 @@ def _add_output_arguments(parser: argparse.ArgumentParser) -> None:
             ),
         )
         output.add_argument("--redact-tool-output", action="store_true", help="record tool results in the session without output bodies")
+        output.add_argument(
+            "--resume-retry-ambiguous",
+            action="store_true",
+            help=(
+                "with durable --resume/--resume-from: mark an ambiguous tool "
+                "effect retry-eligible in the resume plan; v1c still refuses retry "
+                "decisions and exits 10"
+            ),
+        )
+        output.add_argument(
+            "--resume-retry-tool",
+            action="append",
+            default=[],
+            metavar="NAME",
+            help=(
+                "with durable --resume/--resume-from: mark the named tool "
+                "retry-eligible in the resume plan; repeatable and implies "
+                "--resume-retry-ambiguous. Mutating retries still need a signed "
+                "--resume-approval-token-file entry"
+            ),
+        )
+        output.add_argument(
+            "--resume-approval-secret-file",
+            default="",
+            metavar="PATH",
+            help=(
+                "with durable --resume: read the HMAC secret for resume approval "
+                "tokens from PATH (at least 16 bytes; never pass the secret on "
+                "the command line)"
+            ),
+        )
+        output.add_argument(
+            "--resume-approval-token-file",
+            action="append",
+            default=[],
+            metavar="PATH",
+            help=(
+                "with durable --resume: read one signed "
+                "northstar.resume-approval.v1 token per non-empty line from PATH; "
+                "repeatable"
+            ),
+        )
         output.add_argument(
             "--redact-session-content",
             action="store_true",
@@ -1866,16 +1914,56 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return USAGE_ERROR
-        if durable_dir and not getattr(args, "run_id", ""):
-            print("configuration error: --durable-dir requires --run-id for a fresh run", file=sys.stderr)
-            return USAGE_ERROR
-        if durable_dir and (getattr(args, "resume", "") or getattr(args, "resume_from", "")):
+        resume_mode = getattr(args, "resume", "") or getattr(args, "resume_from", "")
+        if durable_dir and not getattr(args, "run_id", "") and not resume_mode:
             print(
-                "configuration error: durable resume is not implemented in v1a; "
-                "use --durable-dir only for a fresh run",
+                "configuration error: --durable-dir requires --run-id for a fresh run",
                 file=sys.stderr,
             )
             return USAGE_ERROR
+        if durable_dir and getattr(args, "resume_from", "") and not getattr(args, "run_id", ""):
+            print(
+                "configuration error: --durable-dir with --resume-from requires a new --run-id",
+                file=sys.stderr,
+            )
+            return USAGE_ERROR
+        approval_secret_file = getattr(args, "resume_approval_secret_file", "")
+        approval_token_files = tuple(
+            getattr(args, "resume_approval_token_file", ()) or ()
+        )
+        if approval_secret_file or approval_token_files:
+            if not getattr(args, "resume", "") or not durable_dir:
+                print(
+                    "configuration error: --resume-approval-secret-file and "
+                    "--resume-approval-token-file require durable --resume with "
+                    "--durable-dir; --resume-from starts a fresh child run and "
+                    "has no pending approval to consume",
+                    file=sys.stderr,
+                )
+                return USAGE_ERROR
+            if approval_token_files and not approval_secret_file:
+                print(
+                    "configuration error: --resume-approval-token-file requires "
+                    "--resume-approval-secret-file",
+                    file=sys.stderr,
+                )
+                return USAGE_ERROR
+        if getattr(args, "resume_retry_tool", None):
+            args.resume_retry_ambiguous = True
+        if getattr(args, "resume_retry_ambiguous", False) or getattr(args, "resume_retry_tool", None):
+            if not resume_mode:
+                print(
+                    "configuration error: --resume-retry-ambiguous/--resume-retry-tool "
+                    "only mean something with --resume or --resume-from",
+                    file=sys.stderr,
+                )
+                return USAGE_ERROR
+            if not durable_dir:
+                print(
+                    "configuration error: resume retry flags require --durable-dir",
+                    file=sys.stderr,
+                )
+                return USAGE_ERROR
         if durable_dir and getattr(args, "no_session_lease", False):
             print(
                 "configuration error: --durable-dir cannot be combined with --no-session-lease",
@@ -2043,8 +2131,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return USAGE_ERROR
 
+    from resume_planner import ResumeConflictError
+
     try:
         return _run(args)
+    except ResumeConflictError as error:
+        print(f"resume conflict: {error}", file=sys.stderr)
+        return RESUME_CONFLICT
     except ValueError as error:
         # A store that refuses a resume gets its own line: the command was
         # well-formed, and the *stored history* is what cannot be trusted. It
@@ -2650,6 +2743,41 @@ def _run(args: argparse.Namespace) -> int:
     if getattr(args, "durable_dir", None):
         config_kwargs["durable_dir"] = args.durable_dir
         config_kwargs["durable_lease_seconds"] = int(args.durable_lease_seconds)
+        config_kwargs["durable_resume"] = bool(args.resume)
+        config_kwargs["resume_retry_ambiguous"] = bool(
+            getattr(args, "resume_retry_ambiguous", False)
+        )
+        config_kwargs["resume_retry_tools"] = tuple(
+            getattr(args, "resume_retry_tool", ()) or ()
+        )
+        approval_secret_file = getattr(args, "resume_approval_secret_file", "")
+        if approval_secret_file:
+            try:
+                secret = Path(approval_secret_file).read_text(encoding="utf-8").strip()
+            except OSError as error:
+                raise RunConfigurationError(
+                    f"cannot read resume approval secret file {approval_secret_file!r}: "
+                    f"{error}"
+                ) from error
+            if len(secret.encode("utf-8")) < 16:
+                raise RunConfigurationError(
+                    "resume approval secret file must contain at least 16 bytes"
+                )
+            config_kwargs["resume_approval_secret"] = secret
+        tokens: list[str] = []
+        for token_file in getattr(args, "resume_approval_token_file", ()) or ():
+            try:
+                text = Path(token_file).read_text(encoding="utf-8")
+            except OSError as error:
+                raise RunConfigurationError(
+                    f"cannot read resume approval token file {token_file!r}: {error}"
+                ) from error
+            for line in text.splitlines():
+                token = line.strip()
+                if token:
+                    tokens.append(token)
+        if tokens:
+            config_kwargs["resume_approval_tokens"] = tuple(tokens)
     if policy is not None and policy.revision:
         config_kwargs["policy_revision"] = policy.revision
     if definition:
@@ -2712,6 +2840,22 @@ def _run(args: argparse.Namespace) -> int:
     step_journal = None
     if config.durable_dir is not None:
         RuntimeJournal, RuntimeJournalError = _load_runtime_journal()
+        if config.durable_parent is not None:
+            from resume_planner import ResumeConflictError
+            from runtime_journal import verify_checkpoint_binding
+
+            try:
+                verify_checkpoint_binding(
+                    config.durable_dir,
+                    run_id=config.durable_parent["parent_run_id"],
+                    sequence=config.durable_parent["parent_sequence"],
+                    head_digest=config.durable_parent["parent_head_digest"],
+                )
+            except Exception as error:  # noqa: BLE001 - a fork must not guess
+                raise ResumeConflictError(
+                    f"parent journal does not match the checkpoint binding: "
+                    f"{type(error).__name__}: {error}"
+                ) from error
 
         try:
             step_journal = RuntimeJournal.for_runtime(
@@ -2719,6 +2863,11 @@ def _run(args: argparse.Namespace) -> int:
                 run_id=str(config.run_id),
                 session_id=session.store.session_id,
                 workspace=config.workspace or ".",
+                parent_run_id=(
+                    config.durable_parent.get("parent_run_id")
+                    if config.durable_parent is not None
+                    else None
+                ),
                 lease_ttl_seconds=config.durable_lease_seconds,
             )
         except (RuntimeJournalError, ValueError, OSError) as error:

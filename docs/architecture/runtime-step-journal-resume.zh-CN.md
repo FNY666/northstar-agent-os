@@ -1,6 +1,6 @@
 # Runtime step journal 与 `--resume` 恢复架构（v1 设计稿）
 
-> 状态：2026-12-11 设计稿；v1a 与 v1b 已实现，v1c/v1d 尚未实现。基线是 v0.9 的 run 级 durable journal（提交 `1c922746`）。本文定义 v1 的组件边界、事件模型、崩溃窗口、恢复算法和测试矩阵，并在第 16 节记录实施状态。
+> 状态：2026-12-12 更新；v1a、v1b 与 v1c 已实现（含显式 authorize/retry 执行），v1d 尚未实现。基线是 v0.9 的 run 级 durable journal（提交 `1c922746`）。本文定义 v1 的组件边界、事件模型、崩溃窗口、恢复算法和测试矩阵，并在第 16 节记录实施状态。
 
 ## 1. v1 要解决的问题
 
@@ -793,7 +793,7 @@ v1 分成四段，每段都可以独立合并、独立回滚。没有前一段�
 | --- | --- | --- | --- |
 | v1a | 事件模型、身份、直接 journal、turn 事件、checkpoint 绑定 | `step_journal.py`、`runtime_journal.py`、`loop.py`、`checkpoints.py`、`cli.py` | 普通 run 写出 run/turn 事件；checkpoint 能引用 journal head；无 durable 时行为不变 |
 | v1b | 工具 step、ToolEffectLedger 适配、并行确定性、崩溃 unknown | `runtime_journal.py`、`loop.py`、`tool_ledger.py`（小扩展） | 每个工具事件可重放；并行事件顺序确定；崩溃窗口测试通过 |
-| v1c | `ResumePlan`、同 session resume、fork、CLI 参数、退出码 | 新 `resume_planner.py`、`checkpoints.py`、`loop.py`、`cli.py` | 默认 fail-closed；显式重试可用；已完成工具零重跑；fork 不改父历史 |
+| v1c | `ResumePlan`、同 session resume、fork、CLI 参数、退出码、handler-free 修复、输入/contract 连续性、内容绑定幂等键 | 新 `resume_planner.py`、`checkpoints.py`、`loop.py`、`cli.py` | 默认 fail-closed；`skip` 零重跑，`finish`/`adopt`/`replay` 只做无 handler 修复；参数、工具名、schema/kind/mutability 或授权/效果 digest 不一致时拒绝；`authorize`/`retry` 仍拒绝；fork 不改父历史；显式重试参数已接入，执行留待下一恢复切片 |
 | v1d | kernel socket bridge、子 agent 层级、v0.9 API 兼容 | `step_bridge.py`、`kernel_run.py`、`kernel_journal.py`、`loop.py` | 真实 kernel run 写出 step 事件；guest 不能写 journal；子 run 可恢复 |
 
 依赖关系：v1a 是所有后续阶段的前提；v1b 依赖 v1a；v1c 依赖 v1b；v1d 可以在 v1b 后并行开发，但合并前需要 v1c 的恢复测试作为回归。
@@ -862,3 +862,59 @@ v1a 仍不写 `tool.*` 事件、不实现 `ResumePlan`/`run.fenced`、不实现 
 runtime 的工具顺序为：assistant 持久化后按 ordinal 写 `step.planned`；授权后写工具 `step.started`；进入 governed runner 的 executor 时写 `tool.started`；session 写入 tool result 后按 ordinal 写 `tool.completed/failed` 和 `step.finished/failed`；拒绝或未执行写 `step.cancelled`，不产生 `tool.started`。handler 抛异常写 `tool.failed` + `step.failed`；`ToolResult.error` 仍是 completed，payload 带 `result_is_error=true`。并行只读批次使用 gate/release 屏障，主线程在所有 handler 启动前按 ordinal 写全部 `tool.started`，完成事件也按 ordinal 缓冲写入；journal 写入失败时设置 abort 标志，任何 handler 都不会产生副作用，run 以配置错误结束。委派工具在子 run 启动前写授权/效果事件。provider retry 在退避前写 `step.waiting reason=provider_retry`，重试成功后写新的 attempt 的 `step.started`。
 
 v1b 仍不实现 `ResumePlan`/`run.fenced`、跨进程恢复、kernel socket bridge 或模糊工具自动重试；这些分别属于 v1c/v1d。当前没有创建提交，也没有推送。
+
+2026-12-12 已落地 v1c：新增 `components/northstar-agent-runtime/resume_planner.py`，把 transcript 中的工具调用与 journal 快照逐项分类为 `skip`、`adopt`、`replay`、`finish`、`authorize`、`retry`、`fail` 或 `conflict`，并记录 `completed_turns`、`transcript_turns`、`tool_calls`、`resume_epoch` 和 `fenced`。`ResumePlan.safe_to_resume` 仍只在没有冲突且全部决策为 `skip` 时为真；新增的 `can_resume` 在没有冲突且全部决策属于 `skip`/`finish`/`adopt`/`replay` 时为真。runtime 使用 `can_resume`，但仍要求 `completed_turns == transcript_turns`。planner 还拒绝 journal-only 工具 step、孤立 tool_result、未完成 turn、turn `transcript_len` 超出 transcript、completed/failed 并存和 attempt 不一致。
+
+本切片把 runtime 从“只允许 skip”扩展到 handler-free 修复，任何修复分支都不调用 `_dispatch` 或工具 handler：
+
+- `finish`：journal 已有 `tool.completed` 或 `tool.failed`，但缺少对应 `step.finished`/`step.failed`。runtime 先校验 terminal event 的 attempt 和 result digest，再补写终态；`tool.completed` 的 `result_is_error` 仍表示“工具返回了错误结果”，不是 handler 异常。
+- `adopt`：journal 有 open `tool.started`，transcript 有真实 result（排除 synthetic）。runtime 通过 `ToolEffectLedger.adopt_completed()` 写 `tool.completed adopted=true`，再用 transcript 的规范化 digest 补 `step.finished adopted=true`。
+- `replay`：journal completed、transcript 缺失或只有 synthetic result。runtime 从 ledger sidecar/blob 读取结果；没有 result 时追加真实 `tool_result`，已有 synthetic 时写 `tool_result_patch` 在内存中替换，不追加第二条同 `tool_use_id` 的结果。工具 `step.finished` 缺失时补写 `outcome=replayed`，已有则校验 digest 后保留。
+
+`sessions.py` 的 `RECORD_TYPES` 增加 `tool_result_patch`（共 17 种）。patch 记录 `synthetic_record_index`、`synthetic_digest` 和 `result_digest`；`transcript_from_records()` 只在记录索引、`tool_use_id`、synthetic digest 和重放 digest 全部匹配时替换对应 block，否则抛 `ResumeRefusedError`，不会覆盖真实 result，也不会制造第二条同 `tool_use_id` 的结果。
+
+`authorize` 和 `retry` 仍是冲突：前者需要重新授权并执行 handler，后者需要调用者显式接受副作用风险，二者都不属于本切片的无副作用修复。`--resume-retry-ambiguous` 和 `--resume-retry-tool` 仍只参与 planner 分类，不执行重试。
+
+同 session 的 `--resume` 现在走 durable 路径：CLI 从最新 `session_start.data.durable_binding` 推导 run id，允许省略重复的 `--run-id`；`RuntimeConfig.durable_resume` 打开已有 journal。`run()` 的顺序固定为先 session lease、后 journal lease，`RuntimeJournal.resume_run()` 在租约过期或已释放时取得新 fencing token，补写缺失的 `run.started`，并追加 state-neutral 的 `run.fenced`，payload 记录 `previous_owner`、`previous_lease_epoch`、`lease_epoch`、`resume_epoch` 和 `resume_from`。终态 run 和活跃租约都在写 transcript 前拒绝。
+
+恢复对账先校验 `session_start` 的 binding，再校验最新 checkpoint 的 `durable` binding：sequence 必须仍存在于 journal 快照中，canonical digest 必须与该事件一致；checkpoint 可以落后于 journal head，但不能指向已丢失或被改写的事件。对账通过后写一条 `resume_plan` session 记录，按 assistant 调用顺序应用 `skip`/`finish`/`adopt`/`replay` 修复，再恢复 turn 计数和工具计数，并继续写新的 `turn:<n>` 事件；journal 中的未完成 turn、journal-only 工具 step 和孤立 result 都会被拒绝。修复顺序保证先落 transcript/session，再写 journal；如果两步之间崩溃，下一次恢复仍可从 journal 重放。冲突时写 `run.failed reason=resume_conflict`，不写 result 或 session_end，CLI 返回 10。
+
+`--resume-from` 的 durable fork 使用新 run id 和独立子 journal：`RuntimeJournal.for_runtime(parent_run_id=...)` 把父 run 写入 `run.created`，payload 另带 `parent_checkpoint_id`、`parent_sequence`、`parent_head_digest` 和 `resume_from_session`；父 journal 只读，子 run 不复制父 run 的尾部事件。fork 前校验父 session lease、父 journal lease 和 checkpoint binding 对应的父 journal 事件；父历史不一致时拒绝。新增 `verify_checkpoint_binding()` 只读校验函数，不创建目录、不取得租约、不追加事件。
+
+CLI 新增 `--resume-retry-ambiguous` 和可重复的 `--resume-retry-tool`（后者隐含前者），并移除 v1a 对 `--durable-dir` 与 `--resume`/`--resume-from` 的全局拒绝；fresh run 或 durable fork 仍要求显式新 `--run-id`，same-session resume 从 binding 推导。退出码新增 `error_resume_conflict=10`，保留 `error_durable_unavailable=11` 给后续 journal I/O 细分。`--durable-dir` 仍与 `--kernel` 互斥，kernel bridge 属于 v1d。
+
+v1c 的测试覆盖：planner 25 项；runtime step journal 集成 27 项，包含 clean turn resume、已完成工具零重跑、finish/adopt/replay 三种修复、synthetic patch、checkpoint 摘要不匹配拒绝、悬空 `tool.started` 默认拒绝且 handler 零调用、终态 run 拒绝、活跃 journal lease 拒绝、fork 父绑定与父历史不变；sessions 覆盖 `tool_result_patch` 替换与 digest 不匹配拒绝；CLI 覆盖无 binding 时退出 10、same-session resume 推导 run id 并出现 `run.fenced`、fork 写出父绑定；durable-run 的 runtime journal 23 项，覆盖新原语与只读 checkpoint binding 校验。最终全量数字为 runtime 29,906 passed / 25 skipped / 1,585 subtests，durable-run 531 passed / 37 skipped / 285 subtests；完整记录见 `docs/current-status.md` 的 v1c 修复切片。
+
+2026-12-12 追加 v1c 连续性加固切片：恢复分类不再只看事件类型、attempt 和 result digest，而是在任何 `skip`/`finish`/`adopt`/`replay` 之前先校验 transcript 与 journal 是否描述同一个调用。`ToolCall.input_digest` 由 canonical `digest_arguments()` 生成；`step.planned.input_digest` 必须与它一致。journal payload 的 `tool` 名称必须与 transcript 当前工具名一致；存在 `tool_kind`、`tool_is_mutating`、`tool_schema_digest` 时，必须与当前 `ToolSpec` 的 kind、mutability 和 canonical schema digest 一致。缺失字段按旧 journal 兼容，新 journal 由 `_prepare_journal_tool_steps()` 在 `step.planned` 写入，并在 `step.started` 和 `tool.started` 重复记录；`tool.started` 还记录 post-hook `input_digest`，使授权证据、效果证据和工具契约三者可以互相核对。`step.started.input_digest` 与 `tool.started.input_digest` 同时存在时必须一致；权限 hook 合法改写参数时允许 `step.planned` 与 `step.started` 不同，但授权证据与效果证据不能互相矛盾。任何不匹配都产生 `conflict`，runtime 写 `run.failed reason=resume_conflict`，handler 零调用。
+
+`RuntimeJournal` 的副作用幂等键改为内容绑定：`tool:` + `sha256(run_id + "\n" + step_id + "\n" + post-hook input_digest)`。`tool_effect_started()` 和 `tool_adopted()` 共用这把键；同一 step、同一参数重试稳定复用，参数变化得到不同键，不能静默复用旧操作。`_resolve_effect_input_digest()` 在显式 digest、已记录 `tool.started` digest、`step.started` digest 之间做一致性校验，旧 journal 缺少 digest 时拒绝生成未绑定键。ledger 事件自身的 `tool:<call_id>:attempt-<n>:<phase>` 键保持不变，兼容既有 replay 与测试。
+
+新增测试：planner 31 项，覆盖参数变化、工具名变化、schema/kind/mutability 变化和授权/效果 digest 不一致；runtime step journal 28 项，增加输入漂移端到端拒绝且 handler 零调用；durable runtime journal 27 项，覆盖内容绑定键、不同输入不同键、授权 digest 不一致拒绝和 adopt 复用 recorded key。`authorize`/`retry` 仍 fail-closed，`--resume-retry-*` 仍只参与 planner 分类；本切片不执行任何工具 handler。跨宿主租约、工具 schema 热更新治理和审批 token 重放仍属于后续 v1d/v1e 范围。当前未创建提交，也未推送。
+
+2026-12-12 追加 v1c 显式执行切片：`authorize` 与 `retry` 不再默认 fail-closed，但只有在“单个尾部未完成 assistant turn”内才允许执行。`ResumePlan` 新增 `pending_turn`、`pending_turn_attempt` 和 `requires_execution`；`can_resume` 接受 `skip`/`finish`/`adopt`/`replay`/`authorize`/`retry`。planner 只把满足 `turn:N` 有 `step.started`、无 `step.finished`，且 `N == transcript assistant turns`、`completed_turns + 1 == transcript_turns` 的尾部 turn 记为 pending；更早的未完成 turn、pending turn 之外的 `authorize`/`retry`、pending turn 没有工具调用都是冲突。`ResumeDecision` 新增 `approval_id`、`approver_id`、`approval_expires_at`、`allow_ambiguous_retry` 和 `journal_step_started`，用于把审批证据与已有授权事件区分开。
+
+新增 `components/northstar-agent-runtime/resume_approval.py`：`northstar.resume-approval.v1` 审批对象绑定 `approval_id`、`approver_id`、`run_id`、`step_id`、`call_id`、`tool_name`、canonical `input_digest`、`expires_at` 和 `allow_ambiguous_retry`。token 格式为 `nrv1.<base64url(payload)>.<base64url(HMAC-SHA256)>`，签名使用宿主提供的至少 16 字节 secret；验证顺序是格式/签名、schema、过期、剩余有效期、run/step/call/tool 身份，任何失败都抛 `ResumeApprovalError`，由 runtime 转成 `ResumeConflictError`，绝不降级为“没有审批”。secret 最短 16 字节，token 最大 16 KiB，审批有效期最长 7 天；token 本身不写入 session 或 journal，消费记录只保存 `approval_id`、`approval_digest`、审批人、post-hook `input_digest`、过期时间和消费时间。
+
+runtime 的顺序是：`_load_resume_approvals()` 在构建 plan 前验证每个 token 的签名、运行身份、过期和重放；planner 根据工具 mutability、retry allowlist、`--resume-retry-ambiguous` 和审批的 `allow_ambiguous_retry` 生成决策；`_validate_resume_approvals()` 要求每个 token 恰好被一个 `authorize`/`retry` 决策使用，且 step/call/tool 完全匹配；`_execute_resume_pending()` 先由 `_resume_result_layout()` 预检每个待执行调用的 synthetic 结果容器（唯一 transcript 块、唯一持久化记录、不跨消息、未重复写 unwind），再恢复 pending turn 的工具 step，写 `resume_execution` start，只 dispatch 该 turn 的显式决策；`_enforce_resume_approval()` 在权限 hook 之后、任何 handler/journal effect 之前，用实际 post-hook payload 的 `digest_arguments(payload)` 再次校验，并先写 `resume_approval_consumed` 再启动效果。只读 `authorize` 可以不带 token；变更型 `authorize`、任何 ambiguous `retry`、以及变更型 `retry` 都需要 token，变更型 retry 还要求 `allow_ambiguous_retry=true`。
+
+执行完成后，runtime 用真实结果逐块替换 shutdown unwind 留下的 synthetic `tool_result`（按每条调用自己的 synthetic 记录写 `tool_result_patch`，不追加第二条同 `tool_use_id` 的结果；已持久化的 unwind 记录不会重复写入），flush 工具结果，补写 `turn.finished`，然后才进入新的 generation。若执行失败，写 `resume_execution phase=failed`，不会伪造成功。`sessions.py` 的 `RECORD_TYPES` 增至 19 种，新增 `resume_approval_consumed` 和 `resume_execution`。
+
+retry 的 journal 语义单独处理：新增 `StepJournal.tool_retry_started()` 和 `RuntimeJournal.tool_retry_started()`。它先把旧 attempt 以 `ambiguous=True` 关闭（只影响 effect ledger），保持 step 仍为 open，再 begin 新 attempt，追加 state-neutral 的 `resume.tool_retry_started`；事件 payload 记录 `previous_attempt`、新 `attempt`、post-hook `input_digest` 和审批字段。旧 attempt 不写 `step.failed`，否则 step 会变成终态，后续 `step.finished` 会触发 `failed -> finished` 非法转换。`event_store._apply_event()` 和 `durable_contract._EVENT_STATUS_BY_TYPE` 都把该事件视为与 `tool.*` 同级的 ledger 事件。
+
+CLI 不把 secret 或 token 作为命令行值：`--resume-approval-secret-file PATH` 读取 HMAC key，可重复的 `--resume-approval-token-file PATH` 每个非空行读取一个 token。二者都要求 durable `--resume`，不接受 `--resume-from`（fork 是新子 run，没有待消费的审批）；只有 token 文件没有 secret 文件是 usage error，secret 文件不可读或少于 16 字节是 configuration error，且发生在打开 session 之前。
+
+测试覆盖：planner 38 项，新增只读 retry 需显式 flag、变更型 retry 需签名审批、审批 `allow_ambiguous_retry` 绑定、审批工具不匹配、变更型 authorize 需审批、pending turn 字段；新增 `tests/test_resume_approval.py` 8 项（15 subtests），覆盖签名/验证、篡改、错误 secret、过期、run/step/call/tool 身份、有效期上限、畸形 token 和非法审批字段；runtime step journal 39 项，新增审批 token 配置校验、只读 authorize 执行并 patch synthetic、变更型 authorize 无审批拒绝、签名审批消费与 journal 绑定、只读 retry、变更型 retry、过期 token、消费后重放、post-hook 改写拒绝，以及 pending turn 中已完成兄弟调用不被误写 `step.cancelled`。runtime 全量、durable-run 全量和 docbuild 结果见 `docs/current-status.md` 的显式执行切片记录。
+
+v1c 效果语义加固切片（2026-12-12）：durable retry 的底层语义是 at-least-once，而不是 exactly-once。v1c 显式执行切片允许在签名审批下重试变更型工具，但如果该工具的效果本身不可重复（发消息、转账、追加日志），一次 ambiguous `tool.started` 之后的自动重试可能把同一个外部效果执行两次。审批只能证明“操作者同意承担风险”，不能证明“外部系统会去重”。因此本切片把“重复一次调用意味着什么”提升为工具契约，而不是继续用 `is_mutating` 一个布尔值推断。
+
+新增 `tool_effects.py`，定义封闭词汇 `read_only`、`idempotent`、`at_most_once` 和声明值 `auto`。`resolve_effect_semantics()` 的默认规则与并行调度器一致：只有非变更的 `kind=read` 工具在 `auto` 下解析为 `read_only`；变更工具、委派工具、非 `read` 的 `exec`/`edit`/`network`/`other` 工具、以及缺失 spec 的未知工具一律解析为 `at_most_once`。`ToolSpec` 新增 `side_effect_semantics` 字段（默认 `auto`），在构造时校验；`ToolSpec.effect_semantics` 返回解析后的值，`as_dict()` 同时报告声明值和有效值。`ToolContext` 新增 `effect_semantics`、`idempotency_key` 和 `attempt`，并保留 `bind_attempt()` 作为 runtime 在 journal 开启效果后写入 attempt 的窄接口；`ToolContext` 仍是 frozen dataclass。
+
+`idempotent` 不是提示，而是 handler 必须履行的一项契约：runtime 通过 `ToolContext.idempotency_key` 下发 `tool:` + `sha256(run_id + "\n" + step_id + "\n" + post-hook input_digest)`，handler 必须把它作为幂等头或等价字段传给外部接收方，接收方必须对同一个键返回第一次的结果。该公式与 `northstar-durable-run` 的 `RuntimeJournal._effect_key()` 完全一致；`runtime_journal` 在 `tool_effect_started()`/`tool_retry_started()` 中校验调用方提供的 `tool_idempotency_key` 必须等于 journal 自己计算的内容绑定键，未知 `tool_side_effect` 值直接拒绝。这样 runtime 交给 handler 的键、ledger 记录的键和审计看到的键是同一个值，跨组件不会各算各的。
+
+planner 的 retry 规则改为正向证据：`at_most_once` 工具在 ambiguous 失败或未终态效果上一律 `fail`，即使有签名审批、`--resume-retry-ambiguous` 和 retry allowlist 也不放行；`idempotent` 工具只有在 journal 的 `tool_side_effect` 明确记录为 `idempotent` 时才允许进入原有的“retry flag + retry allowlist + 签名审批 + `allow_ambiguous_retry`”路径；只有当前 registry 声明为 `idempotent`、但 journal 没有记录（旧 journal 或工具被重新声明）时，planner 拒绝并提示 “journal does not record idempotent effect semantics”。`read_only` 工具不要求 journal 正向证据，因为当前契约已经保证重复观察无副作用。`ResumeDecision` 新增 `effect_semantics`，执行决策在 `resume_plan`/`resume_execution` 中可见。
+
+runtime 在三个位置 fail-closed：`_tool_contract_payload()` 把有效语义写入 `step.planned`、`step.started` 和 `tool.started`；`_enforce_resume_approval()` 在消费审批之前再次检查 `decision.effect_semantics` 与当前 spec 一致，并拒绝 `at_most_once` 的 retry；`_journal_tool_effect_started()` 把 `tool_idempotency_key` 写入效果事件。串行和并行批处理都在 handler 启动前把 attempt 绑定到 `ToolContext`，并下发给 handler；没有 durable step 的普通 run 不伪造键，保持空值而不是生成一个 resume 无法复现的值。`RuntimeJournal.tool_retry_started()` 在 durable 层再次拒绝 `at_most_once`，且该检查发生在关闭旧 attempt 之前，避免“先写坏账本再拒绝”。
+
+测试覆盖：新增 `tests/test_tool_effects.py` 13 项，覆盖默认语义、非 `read` 的 kind 仍为 at-most-once、委派、显式 idempotent、非法声明、registry decorator、幂等键稳定性/敏感性/空身份拒绝，以及与 durable `RuntimeJournal._effect_key()` 的交叉一致性。planner 42 项，新增 at-most-once 即使有审批也拒绝、idempotent 但 journal 无正向证据拒绝、journal 语义与当前契约不一致报 conflict、authorize 决策记录有效语义。runtime step journal 新增 at-most-once retry 在 handler 前拒绝且不消费审批、idempotent retry 复用同一个内容绑定键并让 handler 看到 attempt=2/effect_semantics=idempotent。durable-run runtime journal 33 项，新增 `tool.started` 记录语义与键、at-most-once retry 在关闭旧 attempt 前拒绝、idempotent retry 两次 `tool.started` 使用同一键、外部键或未知语义拒绝、非法 retry 键不关闭旧 attempt、idempotent retry 必须有旧 `tool.started` 的正向证据。
+
+限制：本切片没有新增 CLI 的“把某个 MCP 工具声明为 idempotent”开关，也没有改变 MCP 传输。MCP 工具仍是 `at_most_once`；只有当 MCP 传输能够携带并让接收方履行 `ToolContext.idempotency_key` 时，才应声明为 `idempotent`。`Write` 的 `mode=append` 仍是 at-most-once；`mode=write` 也没有在本切片中声明为 idempotent，因为 handler 尚未消费幂等键。下一步可以把幂等键接入具体的 HTTP/MCP 接收方，或在 kernel bridge 切片中把 guest 的工具效果继续限制在宿主 journal 的 at-most-once 边界内。

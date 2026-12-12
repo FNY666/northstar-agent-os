@@ -158,6 +158,14 @@ class StepJournal(Protocol):
         self, *, step: ToolStep, payload: Mapping[str, Any]
     ) -> int: ...
 
+    def tool_retry_started(
+        self,
+        *,
+        step: ToolStep,
+        previous_attempt: int,
+        payload: Mapping[str, Any],
+    ) -> int: ...
+
     def tool_cancelled(
         self, *, step: ToolStep, outcome: str, payload: Mapping[str, Any]
     ) -> None: ...
@@ -173,6 +181,43 @@ class StepJournal(Protocol):
         duration_ms: int,
         payload: Mapping[str, Any],
     ) -> None: ...
+
+    def tool_step_finished(
+        self,
+        *,
+        step: ToolStep,
+        attempt: int,
+        result_digest: str,
+        result_is_error: bool,
+        duration_ms: int,
+        payload: Mapping[str, Any],
+        outcome: str = "finished",
+    ) -> None: ...
+
+    def tool_step_failed(
+        self,
+        *,
+        step: ToolStep,
+        attempt: int,
+        error_class: str,
+        ambiguous: bool,
+        payload: Mapping[str, Any],
+    ) -> None: ...
+
+    def tool_adopted(
+        self,
+        *,
+        step: ToolStep,
+        attempt: int,
+        result: Mapping[str, Any],
+        result_digest: str,
+        result_is_error: bool,
+        duration_ms: int,
+        payload: Mapping[str, Any],
+        input_digest: str | None = None,
+    ) -> None: ...
+
+    def replay_tool_result(self, *, tool_call_id: str) -> tuple[bool, Any]: ...
 
     def tool_failed(
         self,
@@ -243,6 +288,15 @@ class NullStepJournal:
     ) -> int:
         return 1
 
+    def tool_retry_started(
+        self,
+        *,
+        step: ToolStep,
+        previous_attempt: int,
+        payload: Mapping[str, Any],
+    ) -> int:
+        return max(1, previous_attempt + 1)
+
     def tool_cancelled(
         self, *, step: ToolStep, outcome: str, payload: Mapping[str, Any]
     ) -> None:
@@ -260,6 +314,47 @@ class NullStepJournal:
         payload: Mapping[str, Any],
     ) -> None:
         return None
+
+    def tool_step_finished(
+        self,
+        *,
+        step: ToolStep,
+        attempt: int,
+        result_digest: str,
+        result_is_error: bool,
+        duration_ms: int,
+        payload: Mapping[str, Any],
+        outcome: str = "finished",
+    ) -> None:
+        return None
+
+    def tool_step_failed(
+        self,
+        *,
+        step: ToolStep,
+        attempt: int,
+        error_class: str,
+        ambiguous: bool,
+        payload: Mapping[str, Any],
+    ) -> None:
+        return None
+
+    def tool_adopted(
+        self,
+        *,
+        step: ToolStep,
+        attempt: int,
+        result: Mapping[str, Any],
+        result_digest: str,
+        result_is_error: bool,
+        duration_ms: int,
+        payload: Mapping[str, Any],
+        input_digest: str | None = None,
+    ) -> None:
+        return None
+
+    def replay_tool_result(self, *, tool_call_id: str) -> tuple[bool, Any]:
+        return False, None
 
     def tool_failed(
         self,

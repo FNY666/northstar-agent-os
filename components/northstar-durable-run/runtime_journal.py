@@ -58,6 +58,57 @@ def _require_positive_int(value: Any, field: str) -> int:
     return value
 
 
+def verify_checkpoint_binding(
+    directory: str | Path,
+    *,
+    run_id: str,
+    sequence: int,
+    head_digest: str,
+) -> dict[str, Any]:
+    """Verify a checkpoint's durable binding without opening a writer.
+
+    A fork may only copy a checkpoint whose journal event still exists at the
+    recorded sequence and still hashes to the recorded head digest.  The parent
+    journal is opened read-only; no lease, directory creation, or event append
+    happens here.
+    """
+    if (
+        not isinstance(run_id, str)
+        or not run_id
+        or len(run_id) > 128
+        or any(character.isspace() or character in "/\\" for character in run_id)
+    ):
+        raise RuntimeJournalError("run_id is not a safe path component")
+    sequence = _require_positive_int(sequence, "sequence")
+    if (
+        not isinstance(head_digest, str)
+        or not head_digest.startswith("sha256:")
+        or len(head_digest) != 71
+    ):
+        raise RuntimeJournalError("head_digest must be a sha256 digest")
+    path = Path(directory).absolute() / run_id / "events.jsonl"
+    if not path.is_file():
+        raise RuntimeJournalError("parent journal does not exist")
+    history = EventStore(path).read_history(run_id)
+    for event in history:
+        if event.sequence != sequence:
+            continue
+        actual = _digest(event.to_dict())
+        if actual != head_digest:
+            raise RuntimeJournalError(
+                "checkpoint durable binding digest does not match the parent journal"
+            )
+        return {
+            "run_id": run_id,
+            "sequence": event.sequence,
+            "head_digest": actual,
+            "event_type": event.event_type,
+        }
+    raise RuntimeJournalError(
+        "checkpoint durable binding sequence is missing from the parent journal"
+    )
+
+
 class RuntimeJournal:
     """Write one fresh runtime run's events under ``directory/<run_id>``."""
 
@@ -148,6 +199,7 @@ class RuntimeJournal:
         self._thread: threading.Thread | None = None
         self._closed = False
         self._last_finished_turn = 0
+        self._resume_epoch = 0
 
     @classmethod
     def for_runtime(
@@ -157,6 +209,7 @@ class RuntimeJournal:
         run_id: str,
         session_id: str,
         workspace: str | Path,
+        parent_run_id: str | None = None,
         owner_id: str = DEFAULT_OWNER,
         lease_ttl_seconds: int = 60,
         heartbeat_interval_seconds: int | None = None,
@@ -171,7 +224,7 @@ class RuntimeJournal:
                 "task_id": run_id,
                 "thread_id": session_id,
                 "run_id": run_id,
-                "parent_run_id": None,
+                "parent_run_id": parent_run_id,
                 "status": "running",
                 "deadline_at": now + 86400,
                 "scope_snapshot": ["runtime:main"],
@@ -232,7 +285,7 @@ class RuntimeJournal:
                 "completed_tools": completed_tools,
                 "ambiguous_tools": ambiguous_tools,
                 "lease_epoch": int(self._token or 0),
-                "resume_epoch": 0,
+                "resume_epoch": self._resume_epoch,
             }
 
     def _tool_summary(self) -> tuple[list[str], list[str]]:
@@ -289,6 +342,7 @@ class RuntimeJournal:
             except ValueError as error:
                 raise RuntimeJournalError(f"cannot claim runtime lease: {error}") from error
             self._token = int(lease["fencing_token"])
+            self._resume_epoch = 0
             self._start_heartbeat()
             payload = {
                 **dict(metadata),
@@ -314,6 +368,119 @@ class RuntimeJournal:
             binding = self.binding()
             assert binding is not None
             return binding
+
+    def _event_record(self, event: Any) -> dict[str, Any]:
+        """A plain, payload-included view for the resume planner."""
+        return {
+            "sequence": event.sequence,
+            "event_type": event.event_type,
+            "step_id": event.step_id,
+            "status": event.status,
+            "idempotency_key": event.idempotency_key,
+            "occurred_at": event.occurred_at,
+            "payload_digest": event.payload_digest,
+            "canonical_digest": _digest(event.to_dict()),
+            "payload": self._event_payload(event),
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return the current journal head and a payload-included event view."""
+        with self._lock:
+            history = self._history()
+            state = self.store.derive_state(self.run.run_id) if history else None
+            return {
+                "run_id": self.run.run_id,
+                "session_id": self.session_id,
+                "run_status": state["status"] if state is not None else None,
+                "events": tuple(self._event_record(event) for event in history),
+                "binding": self.binding(),
+            }
+
+    def resume_run(
+        self,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+        resume_from: str | None = None,
+    ) -> dict[str, Any]:
+        """Claim an existing run, fence the previous lease and return its snapshot.
+
+        A resume is a writer change, not a new run.  The prior owner is read
+        before the new lease is claimed so the ``run.fenced`` marker names the
+        epoch that was superseded.  Terminal histories are refused; callers
+        must use a fork instead of appending after ``run.finished``/``failed``.
+        """
+        if metadata is None:
+            metadata = {}
+        if not isinstance(metadata, Mapping):
+            raise RuntimeJournalError("metadata must be a mapping")
+        with self._lock:
+            if self._closed:
+                raise RuntimeJournalError("journal is closed")
+            history = self._history()
+            if not history:
+                raise RuntimeJournalError("durable resume needs an existing run")
+            if history[0].event_type != "run.created":
+                raise RuntimeJournalError(
+                    "durable resume history must begin with run.created"
+                )
+            state = self.store.derive_state(self.run.run_id)
+            if state["status"] in {"finished", "failed", "cancelled"}:
+                raise RuntimeJournalError(
+                    "durable resume cannot append to a terminal run"
+                )
+            prior = self.lease.peek()
+            previous_owner = prior["owner_id"] if prior is not None else None
+            previous_epoch = int(prior["fencing_token"]) if prior is not None else 0
+            try:
+                lease = self.lease.acquire(
+                    self.owner_id,
+                    now=self._now(),
+                    ttl_seconds=self.lease_ttl_seconds,
+                )
+            except ValueError as error:
+                raise RuntimeJournalError(
+                    f"cannot claim runtime lease: {error}"
+                ) from error
+            self._token = int(lease["fencing_token"])
+            self._start_heartbeat()
+            try:
+                if not any(event.event_type == "run.started" for event in history):
+                    self._append(
+                        "run.started",
+                        "running",
+                        "started",
+                        "__run__",
+                        "runtime:%s:run:started" % self.run.run_id,
+                        self._run_payload({}),
+                    )
+                self._resume_epoch = (
+                    sum(1 for event in history if event.event_type == "run.fenced") + 1
+                )
+                payload = {
+                    **dict(metadata),
+                    "schema": RUNTIME_JOURNAL_SCHEMA,
+                    "run_id": self.run.run_id,
+                    "session_id": self.session_id,
+                    "reason": "resume",
+                    "previous_owner": previous_owner,
+                    "previous_lease_epoch": previous_epoch,
+                    "lease_epoch": self._token,
+                    "resume_epoch": self._resume_epoch,
+                    "resume_from": resume_from,
+                }
+                self._append(
+                    "run.fenced",
+                    "running",
+                    "fenced",
+                    "__run__",
+                    "runtime:%s:run:fenced:%d"
+                    % (self.run.run_id, self._resume_epoch),
+                    payload,
+                )
+            except Exception:
+                self.close()
+                raise
+            return self.snapshot()
 
     def open_fresh(
         self,
@@ -468,11 +635,147 @@ class RuntimeJournal:
                 raise RuntimeJournalError(
                     "tool.started requires the tool step's step.started event"
                 )
+            input_digest = self._resolve_effect_input_digest(step, payload)
+            self._require_effect_contract(step, input_digest, payload)
+            metadata = {
+                "tool": step.tool,
+                "input_digest": input_digest,
+                **{
+                    field: payload[field]
+                    for field in (
+                        "tool_kind",
+                        "tool_is_mutating",
+                        "tool_side_effect",
+                        "tool_idempotency_key",
+                        "tool_schema_digest",
+                        "resume_approval_id",
+                        "resume_approver_id",
+                        "resume_approval_digest",
+                        "resume_approval_expires_at",
+                    )
+                    if field in payload
+                },
+            }
             attempt = self.tool_ledger.begin_effect(
                 step_id=step.step_id,
                 tool_call_id=step.call_id,
-                idempotency_key=f"tool:{step.call_id}",
+                idempotency_key=self._effect_key(step, input_digest),
                 now=self._now(),
+                metadata=metadata,
+            )
+            return attempt
+
+    def tool_retry_started(
+        self,
+        *,
+        step: Any,
+        previous_attempt: int,
+        payload: Mapping[str, Any],
+    ) -> int:
+        """Close an open/ambiguous attempt, then open the next one.
+
+        This is the only journal path that may begin an effect while an
+        earlier attempt exists.  The earlier attempt is closed as
+        ``ambiguous=True`` because a crash proves only that the handler was
+        released, not that it did not commit.  The caller must have a signed
+        resume approval for a mutating tool; read-only retries still pass
+        through this method so the attempt chain stays visible.
+        """
+        self._require_tool_step(step)
+        self._require_turn(step.turn, previous_attempt)
+        with self._lock:
+            self._require_run_started()
+            if payload.get("tool_side_effect") == "at_most_once":
+                # The caller must reconcile the external receiver; a retry
+                # would be a second application of an unknown effect.
+                raise RuntimeJournalError(
+                    "an at-most-once tool effect cannot be retried"
+                )
+            if not self._has_tool_event(step, "step.started"):
+                raise RuntimeJournalError(
+                    "tool retry requires the tool step's step.started event"
+                )
+            # Validate the caller's effect contract before touching the old
+            # attempt.  A malformed key must leave the ledger exactly as it
+            # was, not close an attempt on behalf of a request we reject.
+            input_digest = self._resolve_effect_input_digest(step, payload)
+            self._require_effect_contract(step, input_digest, payload)
+            if payload.get("tool_side_effect") == "idempotent":
+                recorded = self._latest_tool_payload(step, "tool.started").get(
+                    "tool_side_effect"
+                )
+                if recorded != "idempotent":
+                    # A declaration on this request is not evidence that the
+                    # interrupted attempt was safe to repeat.  The previous
+                    # tool.started must have positively recorded the same
+                    # contract; old journals without the field are refused.
+                    raise RuntimeJournalError(
+                        "an idempotent retry requires the previous "
+                        "tool.started to record idempotent effect semantics"
+                    )
+            state = self.tool_ledger.state_of(step.call_id)
+            if state == "completed":
+                raise RuntimeJournalError("a completed tool effect cannot be retried")
+            if state == "started":
+                self.tool_ledger.fail_effect(
+                    tool_call_id=step.call_id,
+                    attempt=previous_attempt,
+                    error_class="ResumeRetry",
+                    ambiguous=True,
+                    now=self._now(),
+                )
+                # The old *attempt* is ambiguous, but the *step* stays open:
+                # the approved retry executes inside the same step and will
+                # close it with step.finished.  Writing step.failed here would
+                # make the step terminal and the later completion invalid.
+            elif state == "failed":
+                failed = self._latest_tool_payload(step, "tool.failed")
+                if not failed.get("ambiguous"):
+                    raise RuntimeJournalError(
+                        "a non-ambiguous tool failure cannot be retried"
+                    )
+            else:
+                raise RuntimeJournalError(
+                    "tool retry requires an open or ambiguous failed effect"
+                )
+            attempt = self.tool_ledger.begin_effect(
+                step_id=step.step_id,
+                tool_call_id=step.call_id,
+                idempotency_key=self._effect_key(step, input_digest),
+                now=self._now(),
+                metadata={
+                    "tool": step.tool,
+                    "input_digest": input_digest,
+                    **{
+                        field: payload[field]
+                        for field in (
+                            "tool_kind",
+                            "tool_is_mutating",
+                            "tool_side_effect",
+                            "tool_idempotency_key",
+                            "tool_schema_digest",
+                            "resume_approval_id",
+                            "resume_approver_id",
+                            "resume_approval_digest",
+                            "resume_approval_expires_at",
+                        )
+                        if field in payload
+                    },
+                },
+            )
+            self._append(
+                "resume.tool_retry_started",
+                "running",
+                "retrying",
+                step.step_id,
+                self._tool_key(step, "resume-retry", attempt),
+                self._tool_payload(
+                    step,
+                    attempt=attempt,
+                    previous_attempt=previous_attempt,
+                    input_digest=input_digest,
+                    payload=payload,
+                ),
             )
             return attempt
 
@@ -539,6 +842,185 @@ class RuntimeJournal:
                     payload=payload,
                 ),
             )
+
+    def _last_tool_event(self, step: Any, event_type: str) -> tuple[Any, dict[str, Any]] | None:
+        """Return the last payload-included event of one type for a tool step."""
+        found: tuple[Any, dict[str, Any]] | None = None
+        for event in self._history():
+            if event.step_id == step.step_id and event.event_type == event_type:
+                found = (event, self._event_payload(event))
+        return found
+
+    def tool_step_finished(
+        self,
+        *,
+        step: Any,
+        attempt: int,
+        result_digest: str,
+        result_is_error: bool,
+        duration_ms: int,
+        payload: Mapping[str, Any],
+        outcome: str = "finished",
+    ) -> None:
+        """Complete a tool step without re-running its handler or effect ledger.
+
+        This is the ``finish``/``replay`` repair: the effect ledger already has
+        ``tool.completed``, but the step terminal event was lost in the crash
+        window.  It never writes a second ``tool.completed`` and never caches a
+        result; the existing completed event remains the source of truth.
+        """
+        self._require_tool_step(step)
+        self._require_turn(step.turn, attempt)
+        self._require_digest(result_digest, "result_digest")
+        if outcome not in {"finished", "replayed"}:
+            raise RuntimeJournalError(
+                "tool step finish outcome must be finished or replayed"
+            )
+        if not isinstance(result_is_error, bool):
+            raise RuntimeJournalError("result_is_error must be a boolean")
+        if not isinstance(duration_ms, int) or isinstance(duration_ms, bool) or duration_ms < 0:
+            raise RuntimeJournalError("duration_ms must be a non-negative integer")
+        with self._lock:
+            self._require_run_started()
+            completed = self._last_tool_event(step, "tool.completed")
+            if completed is None:
+                raise RuntimeJournalError(
+                    "tool step cannot finish without a tool.completed event"
+                )
+            _, completed_payload = completed
+            if completed_payload.get("attempt") != attempt:
+                raise RuntimeJournalError(
+                    "tool step finish attempt does not match tool.completed"
+                )
+            if completed_payload.get("result_digest") != result_digest:
+                raise RuntimeJournalError(
+                    "tool step finish digest does not match tool.completed"
+                )
+            self._append(
+                "step.finished",
+                "finished",
+                outcome,
+                step.step_id,
+                self._tool_key(step, "finished", attempt),
+                self._tool_payload(
+                    step,
+                    attempt=attempt,
+                    result_digest=result_digest,
+                    result_is_error=result_is_error,
+                    duration_ms=duration_ms,
+                    replayed=outcome == "replayed",
+                    payload=payload,
+                ),
+            )
+
+    def tool_step_failed(
+        self,
+        *,
+        step: Any,
+        attempt: int,
+        error_class: str,
+        ambiguous: bool,
+        payload: Mapping[str, Any],
+    ) -> None:
+        """Write the missing ``step.failed`` for an already-failed tool effect."""
+        self._require_tool_step(step)
+        self._require_turn(step.turn, attempt)
+        if not isinstance(error_class, str) or not error_class:
+            raise RuntimeJournalError("error_class must be a non-empty string")
+        if not isinstance(ambiguous, bool):
+            raise RuntimeJournalError("ambiguous must be a boolean")
+        with self._lock:
+            self._require_run_started()
+            failed = self._last_tool_event(step, "tool.failed")
+            if failed is None:
+                raise RuntimeJournalError(
+                    "tool step cannot fail without a tool.failed event"
+                )
+            _, failed_payload = failed
+            if failed_payload.get("attempt") != attempt:
+                raise RuntimeJournalError(
+                    "tool step failure attempt does not match tool.failed"
+                )
+            if bool(failed_payload.get("ambiguous")) != ambiguous:
+                raise RuntimeJournalError(
+                    "tool step failure ambiguity does not match tool.failed"
+                )
+            if failed_payload.get("error_class") != error_class:
+                raise RuntimeJournalError(
+                    "tool step failure class does not match tool.failed"
+                )
+            self._append(
+                "step.failed",
+                "failed",
+                "unknown" if ambiguous else "failed",
+                step.step_id,
+                self._tool_key(step, "failed", attempt),
+                self._tool_payload(
+                    step,
+                    attempt=attempt,
+                    error_class=error_class,
+                    ambiguous=ambiguous,
+                    payload=payload,
+                ),
+            )
+
+    def tool_adopted(
+        self,
+        *,
+        step: Any,
+        attempt: int,
+        result: Mapping[str, Any],
+        result_digest: str,
+        result_is_error: bool,
+        duration_ms: int,
+        payload: Mapping[str, Any],
+        input_digest: str | None = None,
+    ) -> None:
+        """Adopt a transcript-proven result and close the open attempt."""
+        self._require_tool_step(step)
+        self._require_turn(step.turn, attempt)
+        self._require_digest(result_digest, "result_digest")
+        if not isinstance(result, Mapping):
+            raise RuntimeJournalError("result must be a mapping")
+        if not isinstance(result_is_error, bool):
+            raise RuntimeJournalError("result_is_error must be a boolean")
+        if not isinstance(duration_ms, int) or isinstance(duration_ms, bool) or duration_ms < 0:
+            raise RuntimeJournalError("duration_ms must be a non-negative integer")
+        with self._lock:
+            self._require_run_started()
+            resolved_digest = self._resolve_effect_input_digest(
+                step, payload, supplied=input_digest
+            )
+            self.tool_ledger.adopt_completed(
+                step_id=step.step_id,
+                tool_call_id=step.call_id,
+                idempotency_key=self._effect_key(step, resolved_digest),
+                attempt=attempt,
+                now=self._now(),
+                result=dict(result),
+                expected_result_digest=result_digest,
+            )
+            self._append(
+                "step.finished",
+                "finished",
+                "finished",
+                step.step_id,
+                self._tool_key(step, "finished", attempt),
+                self._tool_payload(
+                    step,
+                    attempt=attempt,
+                    result_digest=result_digest,
+                    result_is_error=result_is_error,
+                    duration_ms=duration_ms,
+                    adopted=True,
+                    payload=payload,
+                ),
+            )
+
+    def replay_tool_result(self, *, tool_call_id: str) -> tuple[bool, Any]:
+        """Read a completed result from the effect ledger's replay cache."""
+        with self._lock:
+            return self.tool_ledger.replay_result(tool_call_id)
 
     def tool_failed(
         self,
@@ -796,6 +1278,124 @@ class RuntimeJournal:
             event.step_id == step.step_id and event.event_type == event_type
             for event in self._history()
         )
+
+    def _latest_tool_payload(self, step: Any, event_type: str) -> dict[str, Any]:
+        for event in reversed(self._history()):
+            if event.step_id == step.step_id and event.event_type == event_type:
+                return self._event_payload(event)
+        return {}
+
+    def _resolve_effect_input_digest(
+        self,
+        step: Any,
+        payload: Mapping[str, Any],
+        *,
+        supplied: str | None = None,
+    ) -> str:
+        """Resolve and cross-check the digest that identifies one effect.
+
+        The planned digest is pre-hook input; the authorized and effect
+        digests are post-hook input.  A permission hook may legitimately
+        rewrite arguments between planning and authorization, so the effect
+        key must bind to the authorized/effect digest, never silently fall
+        back to the pre-hook one.  When more than one post-hook record exists
+        they must agree, otherwise the journal is internally inconsistent.
+        """
+        raw_supplied = supplied if supplied is not None else payload.get("input_digest")
+        supplied_digest = (
+            self._require_digest(raw_supplied, "input_digest")
+            if raw_supplied is not None
+            else None
+        )
+        authorized_raw = self._latest_tool_payload(step, "step.started").get(
+            "input_digest"
+        )
+        authorized_digest = (
+            self._require_digest(authorized_raw, "step.started input_digest")
+            if authorized_raw is not None
+            else None
+        )
+        recorded_raw = self._latest_tool_payload(step, "tool.started").get(
+            "input_digest"
+        )
+        recorded_digest = (
+            self._require_digest(recorded_raw, "tool.started input_digest")
+            if recorded_raw is not None
+            else None
+        )
+        if (
+            authorized_digest is not None
+            and recorded_digest is not None
+            and authorized_digest != recorded_digest
+        ):
+            raise RuntimeJournalError(
+                "authorized and recorded effect input digests disagree"
+            )
+        if (
+            supplied_digest is not None
+            and recorded_digest is not None
+            and supplied_digest != recorded_digest
+        ):
+            raise RuntimeJournalError(
+                "supplied input digest does not match the recorded effect"
+            )
+        if (
+            supplied_digest is not None
+            and authorized_digest is not None
+            and supplied_digest != authorized_digest
+        ):
+            raise RuntimeJournalError(
+                "supplied input digest does not match the authorization"
+            )
+        resolved = supplied_digest or recorded_digest or authorized_digest
+        if resolved is None:
+            raise RuntimeJournalError(
+                "tool effect has no recorded input digest; refusing an unbound idempotency key"
+            )
+        return resolved
+
+    def _effect_key(self, step: Any, input_digest: str) -> str:
+        """Derive a stable, content-bound idempotency key.
+
+        The key is owned by the runtime, not the model: it binds the run, the
+        durable step identity, and the post-hook input digest.  Re-issuing the
+        same step with the same payload reuses the key; changing the payload
+        produces a different key and cannot silently deduplicate against the
+        old operation.  The ledger's own event keys remain
+        ``tool:<call_id>:attempt-<n>:<phase>`` for backward-compatible replay.
+        """
+        material = (
+            f"{self.run.run_id}\n{step.step_id}\n{input_digest}".encode("utf-8")
+        )
+        return "tool:" + hashlib.sha256(material).hexdigest()
+
+    def _require_effect_contract(
+        self,
+        step: Any,
+        input_digest: str,
+        payload: Mapping[str, Any],
+    ) -> None:
+        """Reject a payload whose effect contract contradicts the journal.
+
+        The ledger owns the effect key; a caller-supplied key is audit data
+        that must equal it.  A disagreement means the runtime and the journal
+        would deduplicate different operations under one step.
+        """
+        declared = payload.get("tool_side_effect")
+        if declared is not None and declared not in {
+            "read_only",
+            "idempotent",
+            "at_most_once",
+        }:
+            raise RuntimeJournalError(
+                "tool_side_effect is not a recognized effect semantic"
+            )
+        key = payload.get("tool_idempotency_key")
+        if key is not None and key != self._effect_key(step, input_digest):
+            raise RuntimeJournalError(
+                "tool_idempotency_key does not match the journal's "
+                "content-bound effect key"
+            )
 
     @staticmethod
     def _require_tool_step(step: Any) -> None:

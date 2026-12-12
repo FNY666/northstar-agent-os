@@ -62,6 +62,287 @@ class ParserTests(unittest.TestCase):
         self.assertIn("scripted", out)
         self.assertIn("agent", out, "the product path must be visible on the bare help surface")
 
+    def test_resume_approval_file_flags_parse_as_repeatable_paths(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "run",
+                "--prompt",
+                "x",
+                "--durable-dir",
+                "/tmp/durable",
+                "--resume",
+                "sess",
+                "--resume-approval-secret-file",
+                "/tmp/secret",
+                "--resume-approval-token-file",
+                "/tmp/tokens-a",
+                "--resume-approval-token-file",
+                "/tmp/tokens-b",
+            ]
+        )
+        self.assertEqual(args.resume_approval_secret_file, "/tmp/secret")
+        self.assertEqual(
+            args.resume_approval_token_file,
+            ["/tmp/tokens-a", "/tmp/tokens-b"],
+        )
+
+    def test_missing_resume_approval_secret_file_is_a_configuration_error(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            code, _out, err = run_cli(
+                "run",
+                "--workspace",
+                str(workspace),
+                "--prompt",
+                "x",
+                "--provider",
+                "scripted",
+                "--session-dir",
+                str(root / "sessions"),
+                "--durable-dir",
+                str(root / "durable"),
+                "--resume",
+                "sess",
+                "--resume-approval-secret-file",
+                str(root / "missing-secret"),
+            )
+            self.assertEqual(code, USAGE_ERROR)
+            self.assertIn("cannot read resume approval secret file", err)
+
+    def test_resume_approval_tokens_require_a_secret_file(self) -> None:
+        code, _out, err = run_cli(
+            "run",
+            "--prompt",
+            "x",
+            "--durable-dir",
+            "/tmp/durable",
+            "--resume",
+            "sess",
+            "--resume-approval-token-file",
+            "/tmp/tokens",
+        )
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("requires --resume-approval-secret-file", err)
+
+    def test_durable_resume_without_a_binding_exits_10(self) -> None:
+        from sessions import SessionStore
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            sessions = SessionStore(root / "sessions", session_id="sess-v1c-cli")
+            sessions.append(
+                "session_start",
+                {
+                    "agent": "main",
+                    "subtype": "init",
+                    "content": "",
+                    "data": {"durable_binding": {"step_journal": False}},
+                },
+            )
+            code, _out, err = run_cli(
+                "run",
+                "--resume",
+                "sess-v1c-cli",
+                "--session-dir",
+                str(root / "sessions"),
+                "--durable-dir",
+                str(root / "durable"),
+                "--workspace",
+                str(workspace),
+                "--scripted-text",
+                "unused",
+                "--prompt",
+                "go",
+            )
+        self.assertEqual(code, 10, err)
+        self.assertIn("resume conflict", err)
+        self.assertIn("step-journal binding", err)
+
+    def test_cli_durable_resume_derives_run_id_and_fences(self) -> None:
+        from providers.base import AssistantMessage, TextBlock, Usage, UserMessage
+        from sessions import SessionStore
+        from support import load_durable
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            session_dir = root / "sessions"
+            durable_root = root / "durable"
+            session_id = "sess-v1c-cli-resume"
+            run_id = "run-v1c-cli-resume"
+            RuntimeJournal = load_durable("runtime_journal").RuntimeJournal
+            journal = RuntimeJournal.for_runtime(
+                durable_root,
+                run_id=run_id,
+                session_id=session_id,
+                workspace=workspace,
+                lease_ttl_seconds=30,
+            )
+            journal.start_run(metadata={"agent": "main"})
+            journal.run_started(payload={"agent": "main"})
+            journal.turn_started(turn=1, attempt=1, payload={"agent": "main"})
+            journal.turn_finished(turn=1, attempt=1, payload={"agent": "main"})
+            snapshot = journal.snapshot()
+            journal.close()
+
+            sessions = SessionStore(session_dir, session_id=session_id)
+            sessions.append(
+                "session_start",
+                {
+                    "agent": "main",
+                    "subtype": "init",
+                    "content": "",
+                    "data": {
+                        "durable_binding": {
+                            **snapshot["binding"],
+                            "step_journal": True,
+                            "journal_path": str(durable_root / run_id),
+                        }
+                    },
+                },
+            )
+            sessions.record_user(UserMessage(content=(TextBlock(text="prior"),)))
+            sessions.record_assistant(
+                AssistantMessage(
+                    content=(TextBlock(text="done"),),
+                    model="claude-sonnet-4-5",
+                    usage=Usage(),
+                    stop_reason="end_turn",
+                )
+            )
+            code, out, err = run_cli(
+                "run",
+                "--resume",
+                session_id,
+                "--session-dir",
+                str(session_dir),
+                "--durable-dir",
+                str(durable_root),
+                "--workspace",
+                str(workspace),
+                "--scripted-text",
+                "next",
+                "--prompt",
+                "go",
+                "--quiet",
+            )
+            events = load_durable("event_store").EventStore(
+                durable_root / run_id / "events.jsonl"
+            ).read_history(run_id)
+        self.assertEqual(code, 0, err)
+        self.assertIn("success", out)
+        self.assertIn("run.fenced", [event.event_type for event in events])
+
+    def test_cli_durable_fork_records_parent_binding(self) -> None:
+        from checkpoints import build as build_checkpoint
+        from providers.base import AssistantMessage, TextBlock, Usage, UserMessage
+        from sessions import SessionStore
+        from support import load_durable
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            session_dir = root / "sessions"
+            durable_root = root / "durable"
+            parent_session = "sess-v1c-cli-fork-parent"
+            parent_run = "run-v1c-cli-fork-parent"
+            child_run = "run-v1c-cli-fork-child"
+            RuntimeJournal = load_durable("runtime_journal").RuntimeJournal
+            journal = RuntimeJournal.for_runtime(
+                durable_root,
+                run_id=parent_run,
+                session_id=parent_session,
+                workspace=workspace,
+                lease_ttl_seconds=30,
+            )
+            journal.start_run(metadata={"agent": "main"})
+            journal.run_started(payload={"agent": "main"})
+            journal.turn_started(turn=1, attempt=1, payload={"agent": "main"})
+            journal.turn_finished(turn=1, attempt=1, payload={"agent": "main"})
+            snapshot = journal.snapshot()
+            journal.close()
+
+            sessions = SessionStore(session_dir, session_id=parent_session)
+            sessions.append(
+                "session_start",
+                {
+                    "agent": "main",
+                    "subtype": "init",
+                    "content": "",
+                    "data": {
+                        "durable_binding": {
+                            **snapshot["binding"],
+                            "step_journal": True,
+                            "journal_path": str(durable_root / parent_run),
+                        }
+                    },
+                },
+            )
+            sessions.record_user(UserMessage(content=(TextBlock(text="prior"),)))
+            sessions.record_assistant(
+                AssistantMessage(
+                    content=(TextBlock(text="done"),),
+                    model="claude-sonnet-4-5",
+                    usage=Usage(),
+                    stop_reason="end_turn",
+                )
+            )
+            records, _ = sessions.read()
+            checkpoint = build_checkpoint(
+                session_id=parent_session,
+                record_index=len(records),
+                transcript=sessions.transcript(parent_session, require_integrity=True),
+                turns=1,
+                tool_calls=0,
+                cost_usd=0.0,
+                usage={},
+                model="claude-sonnet-4-5",
+                provider="scripted",
+                permission_mode="default",
+                run_id=parent_run,
+                durable_binding=snapshot["binding"],
+            )
+            sessions.append("checkpoint", checkpoint)
+
+            code, out, err = run_cli(
+                "run",
+                "--resume-from",
+                parent_session,
+                "--session-dir",
+                str(session_dir),
+                "--durable-dir",
+                str(durable_root),
+                "--run-id",
+                child_run,
+                "--workspace",
+                str(workspace),
+                "--scripted-text",
+                "forked",
+                "--prompt",
+                "go",
+                "--quiet",
+            )
+            events = load_durable("event_store").EventStore(
+                durable_root / child_run / "events.jsonl"
+            ).read_history(child_run)
+            created = json.loads(
+                load_durable("event_store").EventStore(
+                    durable_root / child_run / "events.jsonl"
+                ).read_blob(events[0])
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("success", out)
+        self.assertEqual(created["parent_run_id"], parent_run)
+        self.assertEqual(created["parent_sequence"], snapshot["binding"]["sequence"])
+        self.assertEqual(created["parent_head_digest"], snapshot["binding"]["head_digest"])
+        self.assertEqual(created["resume_from_session"], parent_session)
+
     def test_tools_and_agents_subcommands_describe_the_surface(self):
         code, out, _ = run_cli("tools")
         self.assertEqual(code, 0)

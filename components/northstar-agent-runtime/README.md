@@ -1217,15 +1217,18 @@ replaying the same boundary is a no-op (`idempotency_key = "<session>:<record_in
 while a different boundary under that key conflicts.
 
 Two limits, stated rather than hidden. The **transcript record format is not unified**:
-`RECORD_TYPES` stays at thirteen types, because a checkpoint digest certifies a byte range
-of the transcript and changing those bytes would change what every existing checkpoint
-attests to. And a durable event cannot authorise a resume by itself: an event's
+runtime-specific record types can grow independently of durable-run's event schema
+(`RECORD_TYPES` now has nineteen entries, including `resume_plan`,
+`tool_result_patch`, `resume_approval_consumed`, and `resume_execution`), and
+appending one changes the byte range a later checkpoint
+digests without rewriting any earlier checkpoint. And a durable event cannot authorise a
+resume by itself: an event's
 `payload_digest` covers its own payload, not the transcript, so `checkpoint_from_event()`
 recomputes the digest through the same `prepare_resume` gate a runtime checkpoint passes —
 a foreign boundary meets the same gate, and `EventStore.restore()` correspondingly *refuses*
 a runtime document, which the tests assert instead of merely claiming.
 
-**Opt-in step journal (v1b).** `--durable-dir DIR` (with `--run-id`) injects a
+**Opt-in step journal (v1c).** `--durable-dir DIR` injects a
 `StepJournal` that records turn and tool lifecycle events next to the session
 transcript; without it the runtime uses `NullStepJournal` and behaves exactly as
 before. A tool call gets a stable id `tool:<turn>:<ordinal>:<call_id>` (illegal or
@@ -1237,8 +1240,108 @@ denials write `step.cancelled` with no effect event. Parallel read-only batches
 write every `tool.started` in ordinal order before releasing handlers, and a
 journal failure aborts the batch rather than running an unrecorded effect.
 Provider retries write `step.waiting reason=provider_retry` before the backoff and
-a new attempt's `step.started` after it. This is a fresh-run journal: `--resume`
-integration is v1c.
+a new attempt's `step.started` after it.
+
+A fresh run or a durable `--resume-from` requires an explicit `--run-id`; a
+same-session `--resume` derives it from the latest `session_start` durable binding,
+claims the session lease before the journal lease, appends `run.fenced`, and writes
+a `resume_plan` session record. The plan is fail-closed. `skip` accepts matching
+evidence, `finish` writes only a missing `step.finished`/`step.failed` from an
+existing terminal tool event, `adopt` closes an open `tool.started` from a real
+transcript result, and `replay` restores a completed result from the effect ledger.
+Replay appends a real `tool_result` when none exists, or writes a
+`tool_result_patch` that replaces one synthetic result in memory without appending a
+second result for the same `tool_use_id`; the patch binds the synthetic record index
+and both digests and refuses a mismatch.
+
+`authorize` and `retry` are the explicit execution slice. They are accepted only for
+the single trailing assistant turn whose journal `turn:<n>` has `step.started` but no
+`step.finished`; every earlier turn must be complete. A read-only `authorize` may run
+without a token, but a mutating `authorize`, any ambiguous retry, and every mutating
+retry require a host-signed `northstar.resume-approval.v1` token. A retry additionally
+needs `--resume-retry-ambiguous`, the tool must be named by `--resume-retry-tool`, and
+a mutating retry's token must set `allow_ambiguous_retry`. The token binds the run,
+tool step, call id, tool name, exact canonical `input_digest`, approver id, and
+expiry. It is HMAC-SHA256 signed (`nrv1.<payload>.<signature>`), verified before the
+plan is built, and verified again after permission hooks against the exact post-hook
+payload the handler will receive. Both signing and verification reject a remaining
+lifetime above seven days. A rewritten payload, wrong run/step/call/tool,
+expired token, missing secret, or reused token is a refusal, never a silent fallback
+to "no approval supplied".
+
+Before execution the runtime validates the result container: every executed call
+needs exactly one transcript synthetic block and exactly one persisted synthetic
+record, and a mixed or duplicated layout is refused before any handler runs. It
+then restores the pending turn's tool steps, writes a `resume_execution` start
+record, dispatches only that turn's authorized/retried calls, replaces each
+synthetic `tool_result` with the real result through `tool_result_patch`, flushes
+the journal, and writes `turn.finished`. An unwind record already persisted by an
+earlier shutdown is reused rather than written twice. Only then does
+it generate the next assistant turn. The approval is consumed by appending
+`resume_approval_consumed` before any journal or effect write; the token itself is
+never persisted. A crash after consumption requires a fresh token, which is the safe
+direction. For a retry, `resume.tool_retry_started` closes the old attempt as
+ambiguous, keeps the step open, and begins the next attempt under the same content
+bound ledger key; the later `step.finished` closes the step normally.
+
+**Effect semantics and idempotency keys.** Durable retry is at-least-once, not
+exactly-once, so a signed approval cannot make an unrepeatable effect safe. Every
+tool therefore carries an effective effect semantic: `read_only`, `idempotent`, or
+`at_most_once`. The default declaration `auto` resolves to `read_only` only for a
+non-mutating `kind=read` tool; mutating tools, delegates, non-`read` kinds, and
+unknown tools without a spec resolve to `at_most_once`. A tool declares its contract
+with `@registry.tool(..., side_effect_semantics="idempotent")`. The declaration is a
+promise the handler must keep: it receives `ToolContext.idempotency_key` and must
+forward it to the external receiver, which must return the first result for a
+repeated key. The key is `tool:` + `sha256(run_id + "\n" + step_id + "\n" +
+post-hook input_digest)`, identical to `RuntimeJournal._effect_key()`; the journal
+rejects a supplied key that does not match its own computation and rejects unknown
+semantics. A plain run without a durable step leaves the key empty rather than
+inventing one resume could not reproduce.
+
+The planner only retries with positive evidence. `at_most_once` calls fail even
+with a valid token, `--resume-retry-ambiguous`, and a retry allowlist entry.
+`idempotent` calls retry only when the journal recorded `tool_side_effect=idempotent`
+for that call; a tool re-declared idempotent without that journal evidence is
+refused. `read_only` calls need no positive journal evidence. The runtime checks the
+decision's semantic against the current spec before consuming an approval, and
+`RuntimeJournal.tool_retry_started()` checks again before closing the old attempt.
+MCP tools and `Write` remain `at_most_once`: their handlers do not yet forward the
+idempotency key, and `Write mode=append` is not repeatable.
+
+The CLI never accepts the secret or token as a command-line value: it reads the
+HMAC key from `--resume-approval-secret-file PATH` and one token per non-empty line
+from each repeatable `--resume-approval-token-file PATH`. Both flags require
+durable `--resume` (not `--resume-from`, which starts a fresh child run); a
+token file without a secret file is a usage error, and an unreadable or
+too-short secret file is a configuration error before any session is opened.
+
+`ResumePlan.can_resume` is true only when there are no conflicts and every decision
+is one of `skip`, `finish`, `adopt`, `replay`, `authorize`, or `retry`; an execution
+decision outside the pending trailing turn is a conflict. An open `tool.started`
+without a transcript result and without an explicit retry, a terminal run, an active
+lease, or a checkpoint/session binding whose sequence or canonical digest no longer
+matches the journal returns exit code 10 without running a tool.
+
+Before any of those decisions is accepted, the planner checks that the transcript
+and journal still describe the same call: the `step.planned.input_digest` must match
+the transcript's canonical argument digest, the journal tool name must match, and
+the recorded `tool_kind`, `tool_is_mutating`, and `tool_schema_digest` must match the
+current `ToolSpec` when present. Authorization and effect digests must agree with
+each other; a permission hook may rewrite arguments between planning and
+authorization, but the post-hook records may not contradict each other. Missing
+contract fields are accepted only for journals written before this check. Every
+effect also gets a runtime-owned, content-bound ledger key derived from
+`run_id + step_id + post-hook input digest`: retrying the same step with the same
+arguments reuses the key, while changed arguments cannot silently deduplicate
+against the old operation. The ledger's own event keys remain
+`tool:<call_id>:attempt-<n>:<phase>` for replay compatibility.
+
+A durable `--resume-from` creates a new child run and journal, copies the
+checkpoint's durable sequence/digest into `run.created` as `parent_checkpoint_id`,
+`parent_sequence`, `parent_head_digest`, and `resume_from_session`, and verifies
+the parent journal read-only before spending a request. The parent journal and
+transcript are never modified.
 
 ## Workspace memory integrity
 
@@ -1560,7 +1663,7 @@ The rules that make this governance rather than a linter:
 - **A repository may add a check and can never remove one**: `[[verify]]` and
   `--verify` merge additively, and evaluation only reads.
 
-The verdict is its own audit record (`type: "postconditions"`, 12th `RECORD_TYPES`
+The verdict is its own audit record (`type: "postconditions"`, its own `RECORD_TYPES`
 entry, rendered by `examples/session-panel`), so an archive proves what was checked
 and what held - independently of anything the assistant said.
 

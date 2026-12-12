@@ -305,6 +305,16 @@ class LeaseManager:
             self._write(lease)
             return lease
 
+    def peek(self) -> dict[str, Any] | None:
+        """Return the current lease record without claiming or renewing it.
+
+        A missing file means no lease has ever been written.  A malformed file
+        raises ``ValueError``: callers must not turn an unreadable lease into
+        "no owner" and then claim it.
+        """
+        with self._file_lock:
+            return self._read()
+
     def assert_valid(self, owner_id: str, *, now: int) -> dict[str, Any]:
         _require_id(owner_id, "owner_id")
         if not isinstance(now, int) or isinstance(now, bool):

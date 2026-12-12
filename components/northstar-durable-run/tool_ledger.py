@@ -435,6 +435,7 @@ class ToolEffectLedger:
         tool_call_id: str,
         idempotency_key: str | None = None,
         now: int | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> int:
         """Open one effect attempt and write ``tool.started``.
 
@@ -445,6 +446,8 @@ class ToolEffectLedger:
         _require_tool_call_id(tool_call_id)
         if not isinstance(step_id, str) or not step_id:
             raise ValueError("step_id must be a non-empty string")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("metadata must be a mapping or None")
         state = self.state_of(tool_call_id)
         if state == "started":
             raise ValueError(
@@ -469,7 +472,7 @@ class ToolEffectLedger:
             tool_call_id=tool_call_id,
             attempt=attempt,
             now=occurred_at,
-            payload={"idempotency_key": key},
+            payload={**(metadata or {}), "idempotency_key": key},
         )
         self._crash(f"after-tool-started:{tool_call_id}")
         return attempt
