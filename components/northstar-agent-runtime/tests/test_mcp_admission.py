@@ -178,6 +178,83 @@ class ScannerTests(unittest.TestCase):
                     {f.rule for f in findings},
                 )
 
+    def test_mcp_server_filesystem_readonly_bypass_exact_affected_pins(self):
+        for version in ("2.0.0", "2.4.0", "2.4.1", "2.4.2"):
+            with self.subTest(version=version):
+                findings = scan_server(
+                    "filesystem",
+                    {
+                        "command": "npx",
+                        "args": ["-y", f"@modelcontextprotocol/server-filesystem@${version}", "/tmp"],
+                    },
+                )
+                hits = [finding for finding in findings if finding.rule == "MCP_VULNERABLE_SERVER_PACKAGE"]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].severity, "critical")
+                self.assertIn("GHSA-xchx-7969-4mm4", hits[0].message)
+                self.assertIn("--read-only-dir", hits[0].message)
+                self.assertIn("@2.4.3", hits[0].recommendation)
+
+        for version in ("2.4.3", "2.4.4", "2.5.0"):
+            with self.subTest(version=version):
+                findings = scan_server(
+                    "filesystem",
+                    {
+                        "command": "npx",
+                        "args": ["-y", f"@modelcontextprotocol/server-filesystem@${version}", "/tmp"],
+                    },
+                )
+                self.assertNotIn(
+                    "MCP_VULNERABLE_SERVER_PACKAGE",
+                    {finding.rule for finding in findings},
+                )
+
+        # This rule deliberately evaluates only exact npm pins, never a selector.
+        for version in (None, "latest", "^2.4.2", "2.4.2-beta.1"):
+            with self.subTest(version=version):
+                package = "@modelcontextprotocol/server-filesystem"
+                if version is not None:
+                    package += f"@${version}"
+                findings = scan_server(
+                    "filesystem",
+                    {"command": "npx", "args": ["-y", package, "/tmp"]},
+                )
+                self.assertNotIn(
+                    "MCP_VULNERABLE_SERVER_PACKAGE",
+                    {finding.rule for finding in findings},
+                )
+
+    def test_mcp_server_filesystem_critical_finding_blocks_through_the_audited_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            write_config(
+                workspace,
+                ".mcp.json",
+                {
+                    "filesystem": {
+                        "command": "npx",
+                        "args": [
+                            "-y",
+                            "@modelcontextprotocol/server-filesystem@2.4.2",
+                            str(workspace),
+                        ],
+                    }
+                },
+            )
+            report = scan_workspace(workspace)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.worst_for("filesystem"), "critical")
+
+            policy = AdmissionPolicy()
+            changes = auto_tighten(policy, workspace, report)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(changes[0].after, AdmissionLevel.blocked)
+            self.assertEqual(changes[0].entry.decision, "applied")
+            self.assertEqual(policy.level_for("filesystem"), AdmissionLevel.blocked)
+            self.assertTrue(
+                verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0]
+            )
+
     def test_mcp_server_git_critical_advisories_match_exact_affected_pypi_pins(self):
         advisories = (
             "GHSA-3r4g-w7c3-fqrx",
