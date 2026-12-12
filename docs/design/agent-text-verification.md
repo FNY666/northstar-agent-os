@@ -1904,6 +1904,23 @@ pass at the same commit when run by name.  **A suite's failure count is
 a property of the tree AND the host it ran on**, which is why every
 comparison in this report is a *paired* one.
 
+**The delivery artefact this window hands over.**  The bundle is at
+`/home/muse-newapi/b173-evidence/b173-agent-text-core.bundle`, built
+from `batch-173-moltbook-absorb` at `fe203e7a`:
+
+```
+$ git bundle verify /home/muse-newapi/b173-evidence/b173-agent-text-core.bundle
+/home/muse-newapi/b173-evidence/b173-agent-text-core.bundle is okay
+The bundle contains this ref:
+fe203e7a07f4c9debb04d11b674f0b2d070228e3 refs/heads/batch-173-moltbook-absorb
+The bundle records a complete history.
+```
+
+The four paired measurement logs are beside it, in the same directory:
+`base-pytest.log`, `base-discover.log`, `tip-pytest.log`,
+`tip-discover.log`.  **Nothing was pushed** — the bundle is the
+deliverable, for the parent to push.
+
 **The brief's three named suites, and where they actually live.**
 The brief asks for "provider, CLI, app-server" suites.  Two of those
 names map onto real suites in this repo; the third does not, and
