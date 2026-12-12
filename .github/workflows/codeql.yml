@@ -59,6 +59,10 @@ jobs:
           build-mode: ${{ matrix.build-mode }}
 
       - name: Autobuild
+        # Only for the languages that are BUILT. The python entry uses
+        # build-mode: none (python needs no build step), and running
+        # autobuild there is a configuration error, not a no-op.
+        if: matrix.build-mode != 'none'
         uses: github/codeql-action/autobuild@v3
 
       - name: Perform CodeQL analysis
