@@ -54,6 +54,36 @@ REQUIREMENTS FILE".  That was also measured, on a copy, with a fresh pip
 cache -- the first attempt appeared to pass because pip had the artefact
 cached from an earlier run.
 
+THE PART THAT NEARLY MADE THE WHOLE FIX A NO-OP
+------------------------------------------------
+Both of those mechanisms only EXIST from pip 25.3 (2025-10-24).  On an
+older pip:
+
+  * the ENVIRONMENT VARIABLE is IGNORED SILENTLY -- the install succeeds
+    with the build backend resolved from the index and the log says
+    nothing at all;
+  * the CLI FLAG is REFUSED -- "no such option: --build-constraint",
+    exit 2.
+
+Measured, with the constraint naming an impossible `setuptools==1.0`:
+
+    pip 25.0.1   env var: ignored (exit 0)      flag: refused (exit 2)
+    pip 25.1.1   env var: ignored (exit 0)      flag: refused (exit 2)
+    pip 25.2     env var: ignored (exit 0)      flag: refused (exit 2)
+    pip 25.3     env var: honoured (exit 1)     flag: honoured (exit 1)
+    pip 26.3.1   env var: honoured (exit 1)     flag: honoured (exit 1)
+
+CI runs Python 3.12, and CPython 3.12's `ensurepip` bundles pip 25.0.1
+(`_PIP_VERSION = "25.0.1"` in `Lib/ensurepip/__init__.py`).  So a job
+that set only the environment variable would have had a build constraint
+that was a NO-OP on every CI run -- the exact defect this gate exists to
+close, reproduced by the fix.
+
+So the flag is required, the environment variable is kept beside it as
+the belt to the flag's braces, and the locked pip has to be installed
+BEFORE the first build -- because the pip that honours the flag has to
+exist before the flag is used.  All three are checked below.
+
 WHAT THIS CHECK DOES
 --------------------
 1. Every build requirement any component declares must be covered by the
@@ -64,10 +94,15 @@ WHAT THIS CHECK DOES
    affect.
 4. Every CI step that installs a component must have
    `PIP_BUILD_CONSTRAINT` set to the lock -- at the step or at the job
-   level -- and every CI step that installs pip must install it from the
-   lock with `--require-hashes`.
+   level -- AND must carry the `--build-constraint` flag naming the lock.
+5. Every CI step that installs pip must install it from the lock with
+   `--require-hashes`.
+6. Every job that builds a component must install pip from the lock
+   BEFORE it builds: the pip that honours the flag has to exist first.
 
-Rule 4 is the one that matters most: a lock nothing applies is a note.
+Rule 4 is the one that matters most: a lock nothing applies is a note,
+and a constraint an old pip ignores is a note written in a mechanism that
+looks load-bearing.
 
 WHAT THIS CHECK DOES NOT DO
 ---------------------------
@@ -341,6 +376,36 @@ def workflow_problems(workflow: dict) -> list[str]:
                     "which does not name the build-constraints lock. The "
                     "constraint is not the lock." % (name, job_name, constraint)
                 )
+            # The environment variable alone is NOT enough, and this is
+            # the rule that would have caught the defect it was written
+            # for.  `PIP_BUILD_CONSTRAINT` only exists from pip 25.3, and
+            # an older pip IGNORES IT SILENTLY: the install succeeds with
+            # the build backend resolved from the index and the log says
+            # nothing.  Measured: pip 25.0.1 and 25.2 built a component
+            # successfully with a constraint naming an impossible
+            # setuptools; pip 25.3 refused the same constraint.  The
+            # runner's Python 3.12 ships pip 25.0.1.
+            #
+            # The CLI flag `--build-constraint` is what cannot be ignored:
+            # an old pip REFUSES it ("no such option", exit 2).  So the
+            # flag is required, and the environment variable is kept as
+            # the belt to the flag's braces.
+            if "--build-constraint" not in body:
+                problems.append(
+                    "the step %r in job %r installs a component without "
+                    "the --build-constraint flag. PIP_BUILD_CONSTRAINT "
+                    "only exists from pip 25.3, and an older pip ignores it "
+                    "SILENTLY -- the install succeeds with the build "
+                    "backend resolved from the index and the log says "
+                    "nothing. The flag makes an old pip refuse instead."
+                    % (name, job_name)
+                )
+            elif "build-constraints.lock" not in body:
+                problems.append(
+                    "the step %r in job %r passes --build-constraint "
+                    "without naming the build-constraints lock. The "
+                    "constraint is not the lock." % (name, job_name)
+                )
         if _installs_pip(body):
             if "build-constraints.lock" not in body:
                 problems.append(
@@ -357,7 +422,79 @@ def workflow_problems(workflow: dict) -> list[str]:
                     "the tool that verifies every other lock."
                     % (name, job_name)
                 )
+    problems.extend(_ordering_problems(workflow))
     return problems
+
+
+def _ordering_problems(workflow: dict) -> list[str]:
+    """Every job that builds a component without the locked pip installed first.
+
+    `--build-constraint` only exists from pip 25.3, and the runner's
+    Python 3.12 ships pip 25.0.1.  The flag makes the wrong pip FAIL
+    rather than quietly do nothing -- which is the right failure, but it
+    is still a failure, and a failure that stops the build is not a
+    locked build.
+
+    So the pip that honours the flag has to be installed first, and it
+    has to be installed FROM the hashed lock.  A job that builds a
+    component and never installs the locked pip is relying on whatever
+    pip the runner happened to ship, and the runner's pip is an open
+    range resolved from the index.
+    """
+    problems: list[str] = []
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        steps = job.get("steps") or []
+        builds_at = None
+        locked_pip_at = None
+        for index, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            body = step.get("run") or ""
+            if not isinstance(body, str):
+                continue
+            if builds_at is None and _installs_a_component(body):
+                builds_at = index
+            if locked_pip_at is None and _installs_locked_pip(body):
+                locked_pip_at = index
+        if builds_at is None:
+            continue
+        if locked_pip_at is None:
+            problems.append(
+                "the job %r builds a component but never installs pip from "
+                "the build-constraints lock. --build-constraint only exists "
+                "from pip 25.3 and the runner's Python 3.12 ships pip "
+                "25.0.1, so the flag makes the build FAIL rather than lock "
+                "it. The locked pip has to be installed first."
+                % job_name
+            )
+        elif locked_pip_at > builds_at:
+            problems.append(
+                "the job %r installs pip from the build-constraints lock at "
+                "step %d but builds a component at step %d. The build runs "
+                "with whatever pip the runner shipped, and that pip is an "
+                "open range resolved from the index."
+                % (job_name, locked_pip_at + 1, builds_at + 1)
+            )
+    return problems
+
+
+def _installs_locked_pip(body: str) -> bool:
+    """Whether a step's body installs pip FROM the build-constraints lock.
+
+    The `--build-constraint <path>` argument names the lock, but the lock
+    is not what is being installed -- so the argument is removed before
+    the line is classified.  A component install that merely CONSTRAINS
+    the build with the lock does not install pip.
+    """
+    for line in body.splitlines():
+        if "pip install" not in line and "--upgrade pip" not in line:
+            continue
+        subject = re.sub(r"--build-constraint[= ]+\S+", "", line)
+        if "build-constraints.lock" in subject:
+            return True
+    return False
 
 
 def _installs_a_component(body: str) -> bool:
@@ -372,11 +509,17 @@ def _installs_a_component(body: str) -> bool:
     for line in body.splitlines():
         if "pip install" not in line:
             continue
-        if "requirements.lock" in line or "build-constraints.lock" in line:
+        # The `--build-constraint <path>` argument names the lock, but
+        # the lock is not what is being INSTALLED -- the component is.
+        # So the argument is removed before the line is classified;
+        # otherwise every constrained install would look like a lock
+        # install and no component install would ever be seen.
+        subject = re.sub(r"--build-constraint[= ]+\S+", "", line)
+        if "requirements.lock" in subject or "build-constraints.lock" in subject:
             continue
-        if re.search(r"(^|\s)(\.|\.\./northstar-[a-z-]+)(\s|$|['\"]|;|&)", line):
+        if re.search(r"(^|\s)(\.|\.\./northstar-[a-z-]+)(\s|$|['\"]|;|&)", subject):
             return True
-        if re.search(r"pip\s+install[^\n]*'\.\[[a-z]+\]'", line):
+        if re.search(r"pip\s+install[^\n]*'\.\[[a-z]+\]'", subject):
             return True
     return False
 
@@ -386,11 +529,15 @@ def _installs_pip(body: str) -> bool:
     for line in body.splitlines():
         if "pip install" not in line and "--upgrade pip" not in line:
             continue
-        if "build-constraints.lock" in line:
+        # The `--build-constraint <path>` argument names the lock, but
+        # the lock is not what is being installed, so it is removed
+        # before the line is classified.
+        subject = re.sub(r"--build-constraint[= ]+\S+", "", line)
+        if "build-constraints.lock" in subject:
             continue
-        if re.search(r"pip\s+install[^\n]*--upgrade\s+pip\b", line):
+        if re.search(r"pip\s+install[^\n]*--upgrade\s+pip\b", subject):
             return True
-        if re.search(r"pip\s+install[^\n]*\bpip\b", line):
+        if re.search(r"pip\s+install[^\n]*\bpip\b", subject):
             return True
     return False
 
@@ -469,13 +616,45 @@ _CONSTRAINT_ENV = {
     "PIP_BUILD_CONSTRAINT": "${{ github.workspace }}/build-constraints.lock"
 }
 
+#: The flag a component install must carry, so an old pip refuses rather
+#: than silently ignoring the constraint.
+_CONSTRAINT_FLAG = '--build-constraint "$GITHUB_WORKSPACE/build-constraints.lock"'
+
+#: The step that installs pip from the locked lock, and the step that
+#: builds a component after it.
+_LOCKED_PIP_STEP = (
+    "Install the locked build tools",
+    "python -m pip install --quiet --require-hashes "
+    '-r "$GITHUB_WORKSPACE/build-constraints.lock"\n',
+)
+
+def _build_job(steps: list[dict], env: dict | None = None) -> dict:
+    """A job that installs the locked pip first, then the given steps.
+
+    The locked-pip step is prepended so that each case isolates ONE
+    rule.  Without it the ordering rule fires on every case that builds
+    a component, and the expected counts become a sum of several rules
+    -- so a rule that stopped firing would move the count by an amount
+    nobody could attribute.
+
+    The job-level constraint is set by default, because that is how the
+    `test` job applies it.  A case that is ABOUT the constraint passes
+    ``env={}`` to remove it.
+    """
+    job = {"steps": [_step(*_LOCKED_PIP_STEP)] + steps}
+    if env is not None:
+        job["env"] = env
+    return {"jobs": {"test": job}}
+
+
 _WORKFLOW_SELF_TEST_CASES = [
     (
-        "a step that installs a component with the constraint is clean",
-        _workflow([
+        "a step that installs a component with the constraint and the flag "
+        "is clean",
+        _build_job([
             _step(
                 "Packaging smoke",
-                "python -m pip install --quiet .\n",
+                "python -m pip install --quiet %s .\n" % _CONSTRAINT_FLAG,
                 dict(_CONSTRAINT_ENV),
             )
         ]),
@@ -483,18 +662,43 @@ _WORKFLOW_SELF_TEST_CASES = [
     ),
     (
         "a step that installs a component without the constraint is a problem",
-        _workflow([
+        _build_job([
             _step("Packaging smoke", "python -m pip install --quiet .\n")
+        ], env={}),
+        2,
+    ),
+    (
+        "a step that installs a component without the FLAG is a problem",
+        # The environment variable alone is not enough: an old pip ignores
+        # it silently, and the runner ships pip 25.0.1.
+        _build_job([
+            _step(
+                "Packaging smoke",
+                "python -m pip install --quiet .\n",
+                dict(_CONSTRAINT_ENV),
+            )
         ]),
         1,
     ),
     (
         "a step whose constraint names something else is a problem",
-        _workflow([
+        _build_job([
             _step(
                 "Packaging smoke",
-                "python -m pip install --quiet .\n",
+                "python -m pip install --quiet %s .\n" % _CONSTRAINT_FLAG,
                 {"PIP_BUILD_CONSTRAINT": "somewhere/else.txt"},
+            )
+        ]),
+        1,
+    ),
+    (
+        "a step whose flag names something else is a problem",
+        _build_job([
+            _step(
+                "Packaging smoke",
+                'python -m pip install --quiet --build-constraint '
+                '"somewhere/else.txt" .\n',
+                dict(_CONSTRAINT_ENV),
             )
         ]),
         1,
@@ -503,7 +707,13 @@ _WORKFLOW_SELF_TEST_CASES = [
         "a job-level constraint covers the step",
         {"jobs": {"test": {
             "env": dict(_CONSTRAINT_ENV),
-            "steps": [_step("Packaging smoke", "python -m pip install --quiet .\n")],
+            "steps": [
+                _step(*_LOCKED_PIP_STEP),
+                _step(
+                    "Packaging smoke",
+                    "python -m pip install --quiet %s .\n" % _CONSTRAINT_FLAG,
+                ),
+            ],
         }}},
         0,
     ),
@@ -547,6 +757,48 @@ _WORKFLOW_SELF_TEST_CASES = [
         _workflow([
             _step("Install", "python -m pip install --upgrade pip\n")
         ]),
+        1,
+    ),
+    (
+        "a job that builds a component without the locked pip is a problem",
+        # The flag makes an old pip REFUSE, so the job fails rather than
+        # builds unlocked -- but a failure is not a locked build.  The
+        # locked pip has to be installed first.
+        _workflow([
+            _step(
+                "Packaging smoke",
+                "python -m pip install --quiet %s .\n" % _CONSTRAINT_FLAG,
+                dict(_CONSTRAINT_ENV),
+            )
+        ]),
+        1,
+    ),
+    (
+        "a job that installs the locked pip before it builds is clean",
+        {"jobs": {"test": {
+            "env": dict(_CONSTRAINT_ENV),
+            "steps": [
+                _step(*_LOCKED_PIP_STEP),
+                _step(
+                    "Packaging smoke",
+                    "python -m pip install --quiet %s .\n" % _CONSTRAINT_FLAG,
+                ),
+            ],
+        }}},
+        0,
+    ),
+    (
+        "a job that installs the locked pip AFTER it builds is a problem",
+        {"jobs": {"test": {
+            "env": dict(_CONSTRAINT_ENV),
+            "steps": [
+                _step(
+                    "Packaging smoke",
+                    "python -m pip install --quiet %s .\n" % _CONSTRAINT_FLAG,
+                ),
+                _step(*_LOCKED_PIP_STEP),
+            ],
+        }}},
         1,
     ),
 ]
