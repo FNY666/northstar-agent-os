@@ -130,36 +130,125 @@ class ImportTests(WorkspaceCase):
         self.assertIn(".mcp.json", str(caught.exception))
 
     def test_read_document_reports_its_three_channels(self):
-        path = self.declare(document({"a": {"command": "x"}, "b": {"command": "y", "url": "https://h/mcp"},
-                                       "c": {"command": "z", "disabled": True}}))
+        os.environ["NS_TEST_TOKEN"] = SECRET
+        path = self.declare(document({
+            "a": {"command": "x"},
+            "b": {"type": "http", "url": "https://h/mcp?token=${NS_TEST_TOKEN}",
+                  "headers": {"Authorization": "Bearer ${NS_TEST_TOKEN}"}},
+            "c": {"command": "z", "disabled": True},
+            "d": {"type": "sse", "url": "https://h/sse"},
+        }))
         servers, refused, notes = read_document(path, workspace=self.ws)
-        self.assertEqual([server.name for server in servers], ["a"])
+        self.assertEqual([server.name for server in servers], ["a", "b"])
+        self.assertTrue(servers[1].is_http)
+        self.assertEqual(servers[1].headers_mapping["Authorization"], f"Bearer {SECRET}")
         self.assertEqual(len(refused), 1)
-        self.assertIn("no HTTP/SSE transport", refused[0])
+        self.assertIn("HTTP+SSE transport is deprecated", refused[0])
         self.assertEqual(len(notes), 1)
         self.assertIn("not started", notes[0])
 
 
 class TransportTests(WorkspaceCase):
-    def test_an_http_server_is_skipped_loudly_not_half_imported(self):
-        self.declare(document({"remote": {"type": "http", "url": "https://h/mcp", "headers": {"A": "b"}}}))
+    def test_a_modern_http_server_is_imported_with_its_headers(self):
+        os.environ["NS_HTTP_TOKEN"] = SECRET
+        self.declare(document({
+            "remote": {
+                "type": "http",
+                "url": "https://h/mcp?api_key=${NS_HTTP_TOKEN}",
+                "headers": {"Authorization": "Bearer ${NS_HTTP_TOKEN}", "X-Client": "northstar"},
+            }
+        }))
         report = self.report()
-        self.assertEqual(report.servers, ())
+        self.assertEqual(len(report.servers), 1)
+        server = report.servers[0]
+        self.assertTrue(server.is_http)
+        self.assertEqual(server.url, f"https://h/mcp?api_key={SECRET}")
+        self.assertEqual(server.headers_mapping["Authorization"], f"Bearer {SECRET}")
+        payload = json.dumps(report.as_dict(), sort_keys=True)
+        self.assertIn("X-Client", payload)
+        self.assertNotIn(SECRET, payload)
+        self.assertIn("?[redacted]", payload)
+        self.assertNotIn("api_key=", payload)
+
+    def test_a_bare_url_and_transport_aliases_are_modern_http(self):
+        self.declare(document({
+            "bare": {"url": "http://127.0.0.1:4321/mcp"},
+            "aliased": {"type": "streamable-http", "url": "https://h/mcp"},
+        }))
+        report = self.report()
+        self.assertEqual([server.name for server in report.servers], ["aliased", "bare"])
+        self.assertTrue(all(server.is_http for server in report.servers))
+        self.assertEqual(report.refused, ())
+
+    def test_sse_is_refused_but_a_stdio_server_next_to_it_still_imports(self):
+        self.declare(document({
+            "legacy": {"type": "sse", "url": "https://h/sse"},
+            "local": {"command": "x"},
+        }))
+        report = self.report()
+        self.assertEqual([server.name for server in report.servers], ["local"])
+        self.assertEqual(len(report.refused), 1)
+        self.assertIn("HTTP+SSE transport is deprecated", report.refused[0])
         self.assertFalse(report.ok)
-        self.assertIn("stdio", report.refused[0])
 
-    def test_sse_and_headers_alone_are_transport_claims(self):
-        self.declare(document({"legacy": {"command": "x", "type": "sse"}, "other": {"command": "y", "headers": {}}}))
-        report = self.report()
-        self.assertEqual(len(report.refused), 2)
+    def test_http_and_stdio_fields_cannot_be_mixed(self):
+        cases = (
+            {"type": "http", "url": "https://h/mcp", "command": "x"},
+            {"type": "stdio", "command": "x", "url": "https://h/mcp"},
+            {"command": "x", "url": "https://h/mcp"},
+            {"type": "http", "url": "https://h/mcp", "env": {"A": "b"}},
+            {"type": "http", "url": "https://h/mcp", "cwd": "."},
+        )
+        for index, settings in enumerate(cases):
+            with self.subTest(case=index):
+                self.declare(document({"demo": settings}))
+                with self.assertRaises(McpConfigError):
+                    self.report()
 
-    def test_authorization_headers_are_read_as_a_remote_transport_claim(self):
-        # The dialects only allow `headers` on remote servers. A file that sets one is asking
-        # for an authenticated HTTP server, and we have neither the transport nor the auth.
-        self.declare(document({"odd": {"command": "x", "headers": {"Authorization": "Bearer t"}}}))
-        report = self.report()
-        self.assertEqual(report.servers, ())
-        self.assertIn("client-side auth", report.refused[0])
+    def test_http_urls_refuse_plaintext_remote_userinfo_fragments_and_bad_ports(self):
+        cases = (
+            "http://example.com/mcp",
+            "https://user:pass@example.com/mcp",
+            "https://example.com/mcp#fragment",
+            "ftp://example.com/mcp",
+            "https://example.com:70000/mcp",
+        )
+        for index, url in enumerate(cases):
+            with self.subTest(case=index):
+                self.declare(document({"demo": {"type": "http", "url": url}}))
+                with self.assertRaises(McpConfigError):
+                    self.report()
+
+    def test_headers_are_bounded_expanded_and_never_echoed(self):
+        os.environ["NS_HTTP_TOKEN"] = SECRET
+        self.declare(document({"demo": {
+            "type": "http", "url": "https://h/mcp",
+            "headers": {"Authorization": "Bearer ${NS_HTTP_TOKEN}"},
+        }}))
+        server = self.only_server()
+        self.assertEqual(server.headers_mapping["Authorization"], f"Bearer {SECRET}")
+        self.assertNotIn(SECRET, server.safe_url)
+
+        for bad in (
+            {"Authorization": "Bearer ${NS_ABSENT}"},
+            {"Authorization": "Bearer ${input:token}"},
+            {"Content-Type": "text/plain"},
+            {"Bad Name": "x"},
+            {"X-Test": "line\nbreak"},
+        ):
+            with self.subTest(headers=bad):
+                self.declare(document({"demo": {"type": "http", "url": "https://h/mcp", "headers": bad}}))
+                with self.assertRaises(McpConfigError):
+                    self.report()
+
+    def test_oauth_and_tool_selection_are_refused_not_ignored(self):
+        for key, value in (("oauth", {"clientId": "x"}), ("tools", ["*"]), ("envFile", ".env")):
+            with self.subTest(key=key):
+                self.declare(document({"demo": {"type": "http", "url": "https://h/mcp", key: value}}))
+                report = self.report()
+                self.assertEqual(report.servers, ())
+                self.assertEqual(len(report.refused), 1)
+                self.assertIn(key, report.refused[0])
 
 
 class ApprovalTests(WorkspaceCase):
@@ -351,11 +440,29 @@ class CliImportTests(WorkspaceCase):
         self.assertEqual(code, USAGE_ERROR)
         self.assertIn("nope.json", err)
 
-    def test_an_unsupported_transport_warns_and_the_run_continues(self):
-        self.declare(document({"remote": {"url": "https://h/mcp"}, "demo": {"command": "python3", "args": [str(FIXTURE)]}}))
+    def test_a_modern_http_import_requires_the_network_opt_in(self):
+        self.declare(document({"remote": {"type": "http", "url": "https://h/mcp"}}))
+        code, _, err = run_cli(*self.base("--mcp-config", "auto", "--dry-run"))
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("--mcp-network allowed", err)
+
+        code, out, err = run_cli(
+            *self.base(
+                "--mcp-config", "auto", "--mcp-network", "allowed", "--dry-run"
+            )
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("http:remote=https://h/mcp", out)
+        self.assertIn("config 1 server(s) from .mcp.json: remote", out)
+
+    def test_a_legacy_sse_declaration_warns_and_stdio_continues(self):
+        self.declare(document({
+            "legacy": {"type": "sse", "url": "https://h/sse"},
+            "demo": {"command": "python3", "args": [str(FIXTURE)]},
+        }))
         code, out, err = run_cli(*self.base("--mcp-config", "auto", "--dry-run"))
         self.assertEqual(code, 0, err)
-        self.assertIn("no HTTP/SSE transport", err)
+        self.assertIn("HTTP+SSE transport is deprecated", err)
         self.assertIn("mcp_servers=demo=python3", out)
         self.assertIn("1 refused", out)
 
@@ -416,13 +523,24 @@ class CliImportTests(WorkspaceCase):
     def test_mcp_list_reports_without_starting_anything(self):
         marker = self.ws / "spawned.json"
         os.environ["MCP_SPAWN_REPORT"] = str(marker)
-        self.declare(document({"demo": {"command": "python3", "args": [str(FIXTURE)]},
-                              "remote": {"url": "https://h/mcp"}}))
+        os.environ["NS_TEST_TOKEN"] = SECRET
+        self.declare(document({
+            "demo": {"command": "python3", "args": [str(FIXTURE)]},
+            "remote": {
+                "type": "http",
+                "url": "https://h/mcp?token=${NS_TEST_TOKEN}",
+                "headers": {"Authorization": "Bearer ${NS_TEST_TOKEN}"},
+            },
+            "legacy": {"type": "sse", "url": "https://h/sse"},
+        }))
         code, out, _ = run_cli("mcp", "list", "--workspace", str(self.ws))
-        self.assertEqual(code, 1, "a refusal must be visible to CI as an exit code")
+        self.assertEqual(code, 1, "the SSE refusal must be visible to CI as an exit code")
         self.assertIn("== MCP declarations ==", out)
         self.assertIn("demo: python3", out)
-        self.assertIn("no HTTP/SSE transport", out)
+        self.assertIn("remote: https://h/mcp?[redacted]", out)
+        self.assertIn("transport=http headers=Authorization", out)
+        self.assertIn("HTTP+SSE transport is deprecated", out)
+        self.assertNotIn(SECRET, out)
         self.assertIn("declarations are inert", out)
         self.assertFalse(marker.exists())
 
@@ -431,8 +549,9 @@ class CliImportTests(WorkspaceCase):
         code, out, _ = run_cli("mcp", "list", "--workspace", str(self.ws), "--json")
         self.assertEqual(code, 0)
         payload = json.loads(out)
-        self.assertEqual(payload["version"], "northstar.mcp-import.v1")
+        self.assertEqual(payload["version"], "northstar.mcp-import.v2")
         self.assertEqual([server["name"] for server in payload["servers"]], ["demo"])
+        self.assertEqual(payload["servers"][0]["transport"], "stdio")
         self.assertTrue(payload["ok"])
 
     def test_mcp_list_can_read_one_named_file(self):
