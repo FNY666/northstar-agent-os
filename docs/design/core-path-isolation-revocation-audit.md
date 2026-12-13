@@ -790,6 +790,23 @@ four are now pinned to an immutable reference, the checks that keep them
 pinned are a **CI step** rather than a tool somebody remembers to run, and
 the audit record carries the teeth.
 
+**A second pass found more, and they were worse.** The pin gate settles
+where a CI step points; it says nothing about what the step *asks* for. The
+second pass read each workflow against the upstream action's own source at
+the pinned SHA, and found nine more defects that a pinned workflow can carry
+without anyone noticing: the CodeQL workflow passed `language:` to an action
+that declares `languages:` (ignored), passed a *file name* where the action
+wants a *directory*, and pointed the upload at a file that the action never
+writes; the SARIF uploads had no `security-events: write`, so the scan
+measured and the result was dropped; the Semgrep job's secret made
+`semgrep ci` exit 2 before it scanned anything; the Trivy job ran a binary
+the runner image does not carry; and the Scorecard job's `run:` step made
+the Scorecard API refuse the published results — silently, because the
+refusal is only a warning. All nine are fixed, and a second CI gate now
+settles the class. The record is in
+[`ci-supply-chain-audit.md`](ci-supply-chain-audit.md), under CI-16 through
+CI-24.
+
 ## Reproducing this
 
 ```bash

@@ -11,8 +11,8 @@ Nothing was pushed. The work is delivered as a git bundle.
 **Slice 5 (2026-12-13, second pass).** The first pass found the pins. The
 second pass read each workflow's *contents* against the upstream action's
 own source, and found **nine** more defects that the pin gate could not see
-because they are not about pins: CI-16 through CI-24. Eight of the nine are
-fixed. A second gate,
+because they are not about pins: CI-16 through CI-24. All nine are fixed.
+A second gate,
 `scripts/check-ci-workflow-contracts.py`, now settles the class in CI, with
 a self-test and a mutation record. CI-9's recorded `SECURITY.md` claim was
 **false** and is corrected below.
@@ -676,7 +676,7 @@ one at a time — not synthetic inputs:
 | `github-token` removed from `run_fuzzers` (CI-18's other half) | **1 problem, exit 1** |
 | `results_file` reverted to `file` on `scorecard-action` (CI-22) | **2 problems, exit 1** |
 | a `run:` step restored to the scorecard job (CI-21) | **1 problem, exit 1** |
-| `codeql.yml` reverted to its pre-fix state wholesale (CI-17, CI-24) | **5 problems, exit 1** |
+| `codeql.yml` reverted to its pre-fix state wholesale (CI-17, CI-24) | **4 problems, exit 1** |
 
 The unmutated tree is clean, so a green run is a measurement and not a
 vacuous one.
@@ -788,8 +788,13 @@ $ python3 -m pytest -q tests/test_egress_ci.py tests/test_ci_job_timeouts.py \
     tests/test_bench_packaging.py tests/test_release.py \
     tests/test_ci_installs_test_extras.py tests/test_duplicate_definitions.py \
     tests/test_agent_text_cleanup.py
-81 passed, 185 subtests passed
+85 passed, 185 subtests passed
 ```
+
+The count is the one this tree produces at the commit this audit was
+delivered in. `tests/test_duplicate_definitions.py` is another window's
+file and its case count moves with that window's work, so the number above
+is a measurement of a tree, not a property of this slice.
 
 ## What was NOT changed, and why
 
