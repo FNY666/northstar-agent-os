@@ -358,20 +358,25 @@ this slice was in flight.
 | check | state | why |
 |---|---|---|
 | `tests/agent_text_rules.py` | red | `29b5f630`'s subject is `Add ClusterFuzzLite continuous fuzzing for run-contract parsers (60s code-change)`, which does not name the batch slice |
-| `tests/agent_text_measurements.py` | red | `29b5f630` added two top-level directories (`.clusterfuzzlite/`, `fuzz/`) that the audit report's scope claim does not name, and the report's suite count predates its test file |
+| `tests/agent_text_measurements.py` | red, three separate findings | `29b5f630` added two top-level directories (`.clusterfuzzlite/`, `fuzz/`) that the audit report's scope claim does not name; the report's suite count predates its test file; and the scope claim says 23 files under `components/` where the diff now touches 25, because `a6e3f0f4` added `test_family_classification.py` and changed `test_pledge.py` and `tools/sandbox.py` |
 | `tests/test_duplicate_definitions.py` | red (2 cases) | `29b5f630` added `fuzz/fuzz_run_contract.py`, which is outside the scan's source directories, so a duplicate definition in it would be invisible |
 
 The state before that commit is green: at `6a24ed2d` the text checks
 report `OK` and the duplicate-definitions suite reports `18 passed`. This
-slice's own commits add no new failure to any of the three.
+slice's own commits add no new failure to any of the three — and the
+scope-count drift is worth stating exactly, because it is the kind of
+number a reader would otherwise attribute to the wrong commit: **this
+slice touched zero files under `components/`.** All 25 are the batch's
+earlier runtime work plus the two commits named above, and the count moved
+from 23 to 25 on `a6e3f0f4`, not on anything this audit did.
 
-That is stated here rather than fixed here. It is another window's commit,
-it is not the CI supply chain, and rewriting another window's history is
-exactly the kind of shared-tree damage the batch rules forbid. Whoever owns
-that commit has to amend its subject, extend the scope claim, and bring
-`fuzz/` inside the duplicate-definition scan's source directories; until
-then those checks are red for a reason that is recorded rather than
-hidden.
+That is stated here rather than fixed here. It is another window's report
+and another window's commits, and rewriting them is exactly the kind of
+shared-tree damage the batch rules forbid. Whoever owns that commit has to
+amend its subject, extend the scope claim, bring `fuzz/` inside the
+duplicate-definition scan's source directories, and re-pin the scope
+count; until then those checks are red for a reason that is recorded
+rather than hidden.
 
 The one thing this slice *did* do about that commit is CI-15: the pin gate
 now covers its workflow, and its two ClusterFuzzLite actions were pinned.
