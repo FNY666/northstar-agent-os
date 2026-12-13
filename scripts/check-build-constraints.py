@@ -176,8 +176,21 @@ ADVISORIES: dict[str, list[tuple[str, str]]] = {
     "pip": [],
 }
 
-#: The workflow that installs the components.
-WORKFLOW = REPO / ".github" / "workflows" / "test.yml"
+#: The workflows that install or build this repository's components.
+#:
+#: EVERY workflow, not just the test one.  A gate that reads one
+#: workflow leaves the others unchecked, and the unchecked one was
+#: `release.yml` -- the workflow that builds the wheels that are
+#: PUBLISHED.  The list is derived from the directory, so a workflow
+#: added later is covered without editing this file.
+WORKFLOW_DIR = REPO / ".github" / "workflows"
+
+
+def _workflow_paths() -> list[Path]:
+    """Every workflow file, sorted, so a report is stable."""
+    if not WORKFLOW_DIR.is_dir():
+        return []
+    return sorted(WORKFLOW_DIR.glob("*.yml")) + sorted(WORKFLOW_DIR.glob("*.yaml"))
 
 
 # --------------------------------------------------------------------------
@@ -307,7 +320,90 @@ def lock_problems(lock_text: str) -> list[str]:
                 "the same version can be re-uploaded under a different "
                 "hash, and the lock would accept it." % (key, version)
             )
+    problems.extend(declaration_problems())
     return problems
+
+
+def declaration_problems(declared: dict | None = None) -> list[str]:
+    """Every DECLARED build range that admits a version an advisory affects.
+
+    The advisory rule above reads the LOCK.  It says nothing about the
+    DECLARATION, and the declaration is what a build resolves against
+    when the constraint is not applied -- which is every build outside
+    this repository's CI, and every build inside it if the constraint is
+    ever dropped.
+
+    So the declaration is checked on its own terms: the range must not
+    admit any version the recorded advisories affect.  For a `>=` floor
+    that means the floor itself must be at or above the newest fix.
+
+    This is the rule that catches RE-WIDENING.  Without it, changing
+    `setuptools>=84.1.0` back to `setuptools>=61` leaves every other
+    rule satisfied -- the lock still pins a safe version, the lock still
+    satisfies the range, the lock still carries hashes -- so the gate
+    reads green on a widened declaration.  A widening is the one edit
+    that makes the lock stop mattering, so it is the edit that has to
+    fail.
+    """
+    problems: list[str] = []
+    if declared is None:
+        declared = _declared_build_requires()
+    for key, declarations in sorted(declared.items()):
+        advisories = ADVISORIES.get(key, [])
+        if not advisories:
+            continue
+        for spec, component in declarations:
+            floor = _declared_floor(spec)
+            if floor is None:
+                problems.append(
+                    "%s declares the build requirement %r, whose lower "
+                    "bound this check could not read, so no advisory could "
+                    "be checked against it. (declared by: %s)"
+                    % (component, spec, component)
+                )
+                continue
+            for advisory, fixed in advisories:
+                if floor < Version(fixed):
+                    problems.append(
+                        "%s declares the build requirement %r, whose lower "
+                        "bound %s is below %s, the version that fixes %s. The "
+                        "declaration admits a build backend with a known "
+                        "defect, and the constraint that excludes it is a "
+                        "CI setting rather than the component's own "
+                        "contract."
+                        % (component, spec, floor, fixed, advisory)
+                    )
+    return problems
+
+
+def _declared_floor(spec: str) -> Version | None:
+    """The lowest version a declared requirement admits.
+
+    For `>=X` that is X.  For `==X` it is X.  For a range with no lower
+    bound -- `*`, or `>X` -- there is no floor, and `None` says so: the
+    range admits everything below the first advisory's fix, so the
+    declaration cannot be shown to exclude it.
+    """
+    if Requirement is None or Version is None:
+        return None
+    try:
+        requirement = Requirement(spec)
+    except Exception:
+        return None
+    for specifier in requirement.specifier:
+        if specifier.operator in (">=", "==", "~="):
+            try:
+                return Version(specifier.version)
+            except Exception:
+                return None
+        if specifier.operator == ">":
+            try:
+                return Version(specifier.version) + 1
+            except Exception:
+                return None
+        if specifier.operator == "<":
+            return None
+    return None
 
 
 def advisory_problems(lock_text: str) -> list[str]:
@@ -340,6 +436,32 @@ def advisory_problems(lock_text: str) -> list[str]:
     return problems
 
 
+def _logical_lines(body: str) -> list[str]:
+    """The body as logical lines, with shell continuations joined.
+
+    A shell command wrapped with a trailing backslash is ONE command
+    spread over several physical lines.  Classifying physical lines
+    separately means a classifier sees `python -m pip wheel` on one line
+    and `components/$component` on the next, and matches neither the
+    command nor its target.  That is how the release workflow's wheel
+    build stayed invisible to the gate: the flag and the component were
+    on different lines, and the line with the component had no "pip" on
+    it at all.
+    """
+    lines: list[str] = []
+    buffer = ""
+    for raw in body.splitlines():
+        stripped = raw.rstrip()
+        if stripped.endswith("\\"):
+            buffer += stripped[:-1] + " "
+            continue
+        lines.append(buffer + stripped)
+        buffer = ""
+    if buffer:
+        lines.append(buffer)
+    return lines
+
+
 def _steps_of(workflow: dict):
     """Every step in a workflow, as ``(job name, step name, step, job)``."""
     for job_name, job in (workflow.get("jobs") or {}).items():
@@ -351,8 +473,13 @@ def _steps_of(workflow: dict):
             yield job_name, step.get("name") or step.get("uses") or "?", step, job
 
 
-def workflow_problems(workflow: dict) -> list[str]:
-    """Every CI step that installs a component without the lock applied."""
+def workflow_problems(workflow: dict, workflow_name: str = "?") -> list[str]:
+    """Every CI step that installs a component without the lock applied.
+
+    `workflow_name` is the FILE the workflow came from, so a problem
+    says which file has the gap.  Without it a report names a step but
+    not the workflow it lives in, and the reader has to go and find it.
+    """
     problems: list[str] = []
     for job_name, name, step, job in _steps_of(workflow):
         body = step.get("run") or ""
@@ -364,17 +491,18 @@ def workflow_problems(workflow: dict) -> list[str]:
             constraint = str(env.get("PIP_BUILD_CONSTRAINT", ""))
             if not constraint:
                 problems.append(
-                    "the step %r in job %r installs a component without "
-                    "setting PIP_BUILD_CONSTRAINT. pip installs the build "
+                    "the step %r in job %r of workflow %r installs a component "
+                    "without setting PIP_BUILD_CONSTRAINT. pip installs the build "
                     "backend from the index, resolving an open range, so "
                     "the build environment is not the one this repository "
-                    "pinned." % (name, job_name)
+                    "pinned." % (name, job_name, workflow_name)
                 )
             elif "build-constraints.lock" not in constraint:
                 problems.append(
-                    "the step %r in job %r sets PIP_BUILD_CONSTRAINT to %r, "
-                    "which does not name the build-constraints lock. The "
-                    "constraint is not the lock." % (name, job_name, constraint)
+                    "the step %r in job %r of workflow %r sets PIP_BUILD_CONSTRAINT "
+                    "to %r, which does not name the build-constraints lock. "
+                    "The constraint is not the lock."
+                    % (name, job_name, workflow_name, constraint)
                 )
             # The environment variable alone is NOT enough, and this is
             # the rule that would have caught the defect it was written
@@ -392,35 +520,37 @@ def workflow_problems(workflow: dict) -> list[str]:
             # the belt to the flag's braces.
             if "--build-constraint" not in body:
                 problems.append(
-                    "the step %r in job %r installs a component without "
-                    "the --build-constraint flag. PIP_BUILD_CONSTRAINT "
+                    "the step %r in job %r of workflow %r installs a component "
+                    "without the --build-constraint flag. PIP_BUILD_CONSTRAINT "
                     "only exists from pip 25.3, and an older pip ignores it "
                     "SILENTLY -- the install succeeds with the build "
                     "backend resolved from the index and the log says "
                     "nothing. The flag makes an old pip refuse instead."
-                    % (name, job_name)
+                    % (name, job_name, workflow_name)
                 )
             elif "build-constraints.lock" not in body:
                 problems.append(
-                    "the step %r in job %r passes --build-constraint "
+                    "the step %r in job %r of workflow %r passes --build-constraint "
                     "without naming the build-constraints lock. The "
-                    "constraint is not the lock." % (name, job_name)
+                    "constraint is not the lock."
+                    % (name, job_name, workflow_name)
                 )
         if _installs_pip(body):
             if "build-constraints.lock" not in body:
                 problems.append(
-                    "the step %r in job %r installs pip without naming the "
-                    "build-constraints lock. pip is the tool that verifies "
-                    "every other lock, and it was itself an open range "
-                    "resolved from the index." % (name, job_name)
+                    "the step %r in job %r of workflow %r installs pip without naming "
+                    "the build-constraints lock. pip is the tool that "
+                    "verifies every other lock, and it was itself an open "
+                    "range resolved from the index."
+                    % (name, job_name, workflow_name)
                 )
             elif "--require-hashes" not in body:
                 problems.append(
-                    "the step %r in job %r installs pip from the "
+                    "the step %r in job %r of workflow %r installs pip from the "
                     "build-constraints lock without --require-hashes, so the "
                     "artefact's hash is not checked on the way in. pip is "
                     "the tool that verifies every other lock."
-                    % (name, job_name)
+                    % (name, job_name, workflow_name)
                 )
     problems.extend(_ordering_problems(workflow))
     return problems
@@ -488,7 +618,7 @@ def _installs_locked_pip(body: str) -> bool:
     the line is classified.  A component install that merely CONSTRAINS
     the build with the lock does not install pip.
     """
-    for line in body.splitlines():
+    for line in _logical_lines(body):
         if "pip install" not in line and "--upgrade pip" not in line:
             continue
         subject = re.sub(r"--build-constraint[= ]+\S+", "", line)
@@ -505,9 +635,16 @@ def _installs_a_component(body: str) -> bool:
     `pip install --require-hashes -r requirements.lock` is a DEPENDENCY
     install, not a component install -- but it builds nothing, so it is
     excluded either way.
+
+    `pip wheel` counts too.  The release workflow BUILDS the published
+    wheels with `pip wheel`, which runs the same isolated build
+    environment as `pip install` and resolves the same open range of
+    build backends.  A classifier that only knew the word "install"
+    would see nothing in the workflow that produces the artefacts
+    people download.
     """
-    for line in body.splitlines():
-        if "pip install" not in line:
+    for line in _logical_lines(body):
+        if "pip install" not in line and "pip wheel" not in line:
             continue
         # The `--build-constraint <path>` argument names the lock, but
         # the lock is not what is being INSTALLED -- the component is.
@@ -521,12 +658,32 @@ def _installs_a_component(body: str) -> bool:
             return True
         if re.search(r"pip\s+install[^\n]*'\.\[[a-z]+\]'", subject):
             return True
+        # `pip wheel` of a component directory: the release workflow
+        # builds the six published wheels this way.  The component name
+        # there is a SHELL VARIABLE (`components/$component`), so the
+        # literal path is not in the command at all -- the names are in
+        # the `for` list above it.  Both halves have to be looked for:
+        # a `pip wheel` that reaches into `components/` and a `for`
+        # list that names this repository's components.
+        if "pip wheel" in line and re.search(r"components/", subject):
+            # Either the component is named literally
+            # (`components/northstar-run-contract`) or it is a shell
+            # variable (`components/$component`) whose names live in the
+            # `for` list above the command.  Both are a build of this
+            # repository's components; only the second one has no
+            # literal component name in the command at all.
+            if re.search(r"components/northstar-[a-z-]+", subject):
+                return True
+            if re.search(r"components/\$", subject):
+                for name in re.findall(r"northstar-[a-z-]+", body):
+                    if name.startswith("northstar-"):
+                        return True
     return False
 
 
 def _installs_pip(body: str) -> bool:
     """Whether a step's body installs pip itself."""
-    for line in body.splitlines():
+    for line in _logical_lines(body):
         if "pip install" not in line and "--upgrade pip" not in line:
             continue
         # The `--build-constraint <path>` argument names the lock, but
@@ -592,10 +749,65 @@ _LOCK_SELF_TEST_CASES = [
         "a lock that pins a vulnerable setuptools is a problem",
         # The advisory half reports one problem per advisory that the pin
         # falls under: 70.0.0 is below 78.1.1, 83.0.0 and 84.1.0, so five
-        # advisories.  A count that moved with the advisory table is a
-        # count that needs re-deriving, so it is stated exactly here.
+        # advisories.  And the lock pin no longer SATISFIES the declared
+        # range, so the lock half reports one more.  A count that moved
+        # with the advisory table is a count that needs re-deriving, so it
+        # is stated exactly here.
         "setuptools==70.0.0 \\\n    --hash=sha256:aa\n",
-        5,
+        6,
+    ),
+]
+
+#: The DECLARATION cases, each stated as a declared range and the number
+#: of problems it must produce.
+#:
+#: These read the components' real `pyproject.toml` files for the
+#: COMPONENT NAME, so the problem message names a component that exists,
+#: but the RANGE under test is the one written here.  That is what lets
+#: a case say "a declaration of `setuptools>=61` is a problem" without
+#: the tree having to be mutated to prove it.
+_DECLARATION_SELF_TEST_CASES = [
+    (
+        "a declaration at the advisory-safe floor is clean",
+        "setuptools>=84.1.0",
+        0,
+    ),
+    (
+        "a declaration below the newest advisory's fix is a problem",
+        # The floor 61 is below nine of the eleven fixes -- it is ABOVE
+        # the two 0.7 fixes, so those two are excluded -- so nine
+        # problems: one per advisory the floor admits.
+        "setuptools>=61",
+        9,
+    ),
+    (
+        "a declaration below exactly one advisory's fix is a problem",
+        # 84.0.0 is below only the 84.1.0 fix, so one problem.  A count
+        # that is not a multiple of eleven means the rule is reading the
+        # floor and not the whole table.
+        "setuptools>=84.0.0",
+        1,
+    ),
+    (
+        "an exact declaration at the safe version is clean",
+        "setuptools==84.2.1",
+        0,
+    ),
+    (
+        "an exact declaration below the fix is a problem",
+        "setuptools==83.0.0",
+        1,
+    ),
+    (
+        "a declaration with no floor admits every vulnerable version",
+        "setuptools",
+        1,
+    ),
+    (
+        "a declaration with only an upper bound admits every vulnerable "
+        "version",
+        "setuptools<85",
+        1,
     ),
 ]
 
@@ -637,9 +849,13 @@ def _build_job(steps: list[dict], env: dict | None = None) -> dict:
     -- so a rule that stopped firing would move the count by an amount
     nobody could attribute.
 
-    The job-level constraint is set by default, because that is how the
-    `test` job applies it.  A case that is ABOUT the constraint passes
-    ``env={}`` to remove it.
+    The job-level constraint is NOT set by default: a case that wants
+    it passes ``env=dict(_CONSTRAINT_ENV)``, and a case that is ABOUT
+    the missing constraint passes ``env={}``.  The default (no ``env``
+    at all) is the same as ``env={}`` to the gate, so a case that says
+    nothing about the constraint has none -- and its expected count
+    then includes the missing-constraint problem, which is counted
+    rather than assumed.
     """
     job = {"steps": [_step(*_LOCKED_PIP_STEP)] + steps}
     if env is not None:
@@ -788,6 +1004,69 @@ _WORKFLOW_SELF_TEST_CASES = [
         0,
     ),
     (
+        "a job that builds a WHEEL without the constraint is a problem",
+        # The release workflow builds the six PUBLISHED wheels with
+        # `pip wheel`.  That runs the same isolated build environment as
+        # `pip install` and resolves the same open range of backends, so
+        # a classifier that only knew the word "install" would see
+        # nothing in the workflow that produces the artefacts people
+        # download.
+        _build_job([
+            _step(
+                "Build wheels",
+                'python -m pip wheel --no-deps --wheel-dir dist \\\n'
+                '  "components/northstar-run-contract"\n',
+            )
+        ], env={}),
+        2,
+    ),
+    (
+        "a job that builds a WHEEL with the constraint and the flag is clean",
+        _build_job([
+            _step(
+                "Build wheels",
+                'python -m pip wheel --no-deps --wheel-dir dist \\\n'
+                '  %s "components/northstar-run-contract"\n'
+                % _CONSTRAINT_FLAG,
+                dict(_CONSTRAINT_ENV),
+            )
+        ]),
+        0,
+    ),
+    (
+        "a WHEEL build whose component is a shell variable is still a build",
+        # The release workflow names the component in a `for` list and
+        # passes `components/$component`.  The literal path is nowhere
+        # in the wheel command, so matching only a literal
+        # `components/northstar-...` would miss the published build.
+        _build_job([
+            _step(
+                "Build wheels",
+                'for component in northstar-run-contract northstar-host; do\n'
+                '  python -m pip wheel --no-deps --wheel-dir dist \\\n'
+                '    "components/$component"\n'
+                'done\n',
+            )
+        ], env={}),
+        2,
+    ),
+    (
+        "a command split over a shell continuation is one command",
+        # The flag and the component are on different PHYSICAL lines.
+        # A classifier that read physical lines would see the wheel
+        # command without the flag and the component path without the
+        # command, and match neither.
+        _build_job([
+            _step(
+                "Build wheels",
+                'python -m pip wheel --no-deps --wheel-dir dist \\\n'
+                '  "components/northstar-host"\n',
+                dict(_CONSTRAINT_ENV),
+            )
+        ]),
+        1,
+    ),
+    (
         "a job that installs the locked pip AFTER it builds is a problem",
         {"jobs": {"test": {
             "env": dict(_CONSTRAINT_ENV),
@@ -840,6 +1119,21 @@ def self_test() -> int:
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
             )
+    # The declaration cases name a component that exists in this tree, so
+    # the problem message names something real, but the RANGE under test
+    # is the one written in the case.  That is what lets a case prove
+    # that a re-widened declaration is caught, without the tree being
+    # mutated to prove it.
+    a_real_component = "northstar-run-contract"
+    for name, spec, expected in _DECLARATION_SELF_TEST_CASES:
+        found = declaration_problems(
+            {"setuptools": [(spec, a_real_component)]}
+        )
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
     for name, workflow_text, expected in _WORKFLOW_SELF_TEST_CASES:
         found = workflow_problems(workflow_text)
         if len(found) != expected:
@@ -854,14 +1148,14 @@ def self_test() -> int:
             "\n%d of %d self-test case(s) failed."
             % (
                 len(failures),
-                len(_LOCK_SELF_TEST_CASES) + len(_WORKFLOW_SELF_TEST_CASES),
+                len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES) + len(_WORKFLOW_SELF_TEST_CASES),
             ),
             file=sys.stderr,
         )
         return 1
     print(
         "build-constraint self-test: %d case(s) passed"
-        % (len(_LOCK_SELF_TEST_CASES) + len(_WORKFLOW_SELF_TEST_CASES))
+        % (len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES) + len(_WORKFLOW_SELF_TEST_CASES))
     )
     return 0
 
@@ -888,9 +1182,16 @@ def main(argv: list[str] | None = None) -> int:
         lock_text = LOCK.read_text(encoding="utf-8")
         problems.extend(lock_problems(lock_text))
         problems.extend(advisory_problems(lock_text))
-    if WORKFLOW.exists():
-        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-        problems.extend(workflow_problems(workflow))
+    workflow_paths = _workflow_paths()
+    if not workflow_paths:
+        problems.append(
+            "no workflow file could be found, so no CI step could be "
+            "checked. A check that reads nothing measures nothing."
+        )
+    for path in workflow_paths:
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for problem in workflow_problems(workflow, path.name):
+            problems.append(problem)
     if problems:
         for problem in problems:
             print("BUILD CONSTRAINT: %s" % problem, file=sys.stderr)

@@ -562,10 +562,12 @@ jobs:
       - name: CI build environments are locked
         # `pip install <component>` builds in an ISOLATED environment whose
         # own requirements pip installs FROM THE INDEX.  Every component
-        # declares `setuptools>=61`, so that open range reaches the index
+        # declares `setuptools>=84.1.0`, so that range reaches the index
         # on every CI run.  This gate settles that the build environment
         # is pinned to the hashed lock AND that every CI step which builds
-        # a component applies it.
+        # a component applies it -- and that every component's OWN
+        # declaration excludes a backend with a known advisory, because a
+        # constraint in CI is not a contract the package carries.
         run: python3 scripts/check-build-constraints.py
       - name: CI build constraint gate can fail
         # The gate above is only informative if it is shown able to FAIL.

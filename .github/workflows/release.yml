@@ -33,6 +33,14 @@ jobs:
       # grant is on the JOB, so a step added to this file later starts from
       # read-only unless it says otherwise.
       contents: write
+    env:
+      # The build backend constraint, applied to the isolated build
+      # environment of every wheel built below.  The CLI flag
+      # `--build-constraint` is the belt to this variable's braces: the
+      # variable only exists from pip 25.3 and the runner's Python 3.12
+      # ships pip 25.0.1, which ignores it SILENTLY, while the flag
+      # makes the wrong pip REFUSE.  Both name the same hashed lock.
+      PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/build-constraints.lock
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -44,6 +52,26 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
+      - name: Install the locked build tools
+        # This job builds the SIX WHEELS THAT ARE PUBLISHED, and pip builds
+        # in an isolated environment whose own requirements -- the build
+        # backend -- pip installs FROM THE INDEX, resolving an open range.
+        # Every component declares `setuptools>=84.1.0`, so the backend
+        # reached the index on every run of this job, and the version that
+        # arrived was whatever the index offered that day.  The wheels in
+        # `dist/` are the ones users install, so this is the build that
+        # matters most.
+        #
+        # So pip itself is installed from the hashed build-constraints lock
+        # FIRST, and the constraint is then applied by the CLI flag
+        # `--build-constraint` -- which an old pip REFUSES ("no such
+        # option", exit 2) instead of ignoring.  The environment variable
+        # `PIP_BUILD_CONSTRAINT` only exists from pip 25.3, and the
+        # runner's Python 3.12 ships pip 25.0.1, which ignores it
+        # SILENTLY.  The flag makes the wrong pip fail loudly, and the
+        # lock makes the pip that honours it the pinned one.
+        run: |
+          python -m pip install --quiet --require-hashes -r "$GITHUB_WORKSPACE/build-constraints.lock"
       - name: Readiness gate
         # The "release only when it is ready" bar: refuse pre-release versions,
         # refuse a tag that does not match the aligned version, and refuse a
@@ -78,12 +106,16 @@ jobs:
       - name: Documentation verify
         run: python3 tests/docbuild.py verify
       - name: Build wheels
+        # `--build-constraint` names the lock, and the wheel is built with
+        # the backend the lock pins.  Without it the backend is resolved
+        # from the index, and these are the wheels that get published.
         run: |
           set -euo pipefail
           mkdir -p dist
           for component in northstar-run-contract northstar-run-evidence northstar-host northstar-durable-run \
                             northstar-agent-interop northstar-agent-runtime; do
-            python -m pip wheel --no-deps --wheel-dir dist "components/$component"
+            python -m pip wheel --no-deps --wheel-dir dist \
+              --build-constraint "$GITHUB_WORKSPACE/build-constraints.lock" "components/$component"
           done
           ls -1 dist
       - name: Create or verify the GitHub Release
