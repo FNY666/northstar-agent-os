@@ -105,6 +105,19 @@ The traps a reader of the type alone would not guess, all of them inherited from
 - **`mcp.servers` cannot combine with `agent`**, and `--mcp-config` takes a path (or `off`/`auto`),
   never an inline object: a run may use the servers the workspace declares or name its own, and an
   inline declaration would let a caller smuggle a server definition past review.
+- **`mcp.trustServers` and `mcp.trustTools` are explicit trust decisions, not hints.** They
+  compile to repeated `--mcp-trust-server NAME` and `--mcp-trust-tool SERVER/TOOL` flags.
+  `trustServers` covers every tool on a server; `trustTools` is the narrow form and only
+  covers the named tool. Only trusted tools' `readOnlyHint`/`idempotentHint` annotations
+  can affect durable retry semantics, and even then `--allow-tool` and the permission gate
+  still apply. Leaving both undefined keeps every MCP tool at-most-once.
+- **`mcp.idempotencyKeyCarrier` is an explicit wire choice.** `"meta"` (the default) uses
+  `params._meta["io.northstar/idempotency-key"]`; `"param"` uses the SEP-3182 draft's
+  top-level `params.idempotencyKey`, which is not a stable MCP standard and may be rejected
+  by strict servers. It is never inferred, and the receiver must still deduplicate.
+- **`mcp.idempotencyKeyHeader` is a separate opt-in**, compiling to
+  `--mcp-idempotency-key-header`. It adds the non-standard `Idempotency-Key` HTTP header
+  only for HTTP servers whose receiver explicitly deduplicates that header.
 - **`resumeRecord` needs `resumeFrom`**, and `contextFile` excludes `noProjectContext`.
 - **`retry: { enabled: false }` is the only spelling of `--no-retry`**; `true` means "leave the
   policy alone", not "retry everything".

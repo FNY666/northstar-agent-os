@@ -67,6 +67,14 @@ export type McpOptions = {
   config?: string;
   /** `NAME=COMMAND...` strings, exactly as `--mcp-server` takes them. */
   servers?: string[];
+  /** Server names whose tool annotations this run may act on. */
+  trustServers?: string[];
+  /** `SERVER/TOOL` pairs whose annotations this run may act on. */
+  trustTools?: string[];
+  /** Where a trusted idempotent tool's effect key is carried. */
+  idempotencyKeyCarrier?: "meta" | "param";
+  /** Also send the effect key as an explicit Idempotency-Key HTTP header. */
+  idempotencyKeyHeader?: boolean;
   timeoutMs?: number;
   protocol?: McpProtocol;
   elicit?: boolean;
@@ -214,6 +222,10 @@ const RETRY_FLAGS: Record<keyof RetryOptions, string> = {
 const MCP_FLAGS: Record<keyof McpOptions, string> = {
   config: "--mcp-config",
   servers: "--mcp-server",
+  trustServers: "--mcp-trust-server",
+  trustTools: "--mcp-trust-tool",
+  idempotencyKeyCarrier: "--mcp-idempotency-key-carrier",
+  idempotencyKeyHeader: "--mcp-idempotency-key-header",
   timeoutMs: "--mcp-timeout-ms",
   protocol: "--mcp-protocol",
   elicit: "--mcp-elicit",
@@ -515,6 +527,31 @@ function appendMcp(mcp: McpOptions, options: RunOptions, argv: string[]): void {
       if (!server.includes("=")) fail(`${MCP_FLAGS.servers} expects NAME=COMMAND... (got ${JSON.stringify(server)})`);
     }
     pushList(servers, MCP_FLAGS.servers, argv);
+  }
+  if (mcp.trustServers !== undefined) {
+    pushList(checkStringList(mcp.trustServers, MCP_FLAGS.trustServers), MCP_FLAGS.trustServers, argv);
+  }
+  if (mcp.trustTools !== undefined) {
+    const tools = checkStringList(mcp.trustTools, MCP_FLAGS.trustTools);
+    for (const tool of tools) {
+      if (!/^[a-z][a-z0-9_-]*\/[A-Za-z0-9_-]+$/.test(tool)) {
+        fail(`${MCP_FLAGS.trustTools} expects SERVER/TOOL (got ${JSON.stringify(tool)})`);
+      }
+    }
+    pushList(tools, MCP_FLAGS.trustTools, argv);
+  }
+  if (mcp.idempotencyKeyCarrier !== undefined) {
+    const value = checkString(mcp.idempotencyKeyCarrier, MCP_FLAGS.idempotencyKeyCarrier);
+    if (!["meta", "param"].includes(value)) {
+      fail(`${MCP_FLAGS.idempotencyKeyCarrier} must be one of meta, param`);
+    }
+    push(value, MCP_FLAGS.idempotencyKeyCarrier, argv);
+  }
+  if (mcp.idempotencyKeyHeader !== undefined) {
+    if (typeof mcp.idempotencyKeyHeader !== "boolean") {
+      fail(`${MCP_FLAGS.idempotencyKeyHeader} expects a boolean`);
+    }
+    if (mcp.idempotencyKeyHeader) argv.push(MCP_FLAGS.idempotencyKeyHeader);
   }
   if (mcp.timeoutMs !== undefined) push(checkNumber(mcp.timeoutMs, MCP_FLAGS.timeoutMs, { min: 100, integer: true }), MCP_FLAGS.timeoutMs, argv);
   if (mcp.protocol !== undefined) {

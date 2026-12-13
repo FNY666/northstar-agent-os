@@ -63,7 +63,7 @@ from providers.base import ResultMessage
 from session_view import add_arguments as add_session_arguments
 from audit_cli import add_audit_arguments
 from plugin_load import add_plugin_arguments
-from mcp_config import add_mcp_arguments
+from mcp_config import add_mcp_arguments, redact_http_url
 from mcp_admission import add_admission_arguments
 from skill_check import add_skills_arguments
 from run_setup import (  # noqa: F401 - MUTATING_TOOLS and checkpoint_usage stay importable from cli
@@ -779,6 +779,151 @@ def _add_mcp_arguments(parser: argparse.ArgumentParser) -> None:
             ),
         )
         mcp.add_argument("--mcp-server", dest="mcp_servers", action="append", default=[], metavar="NAME=COMMAND...", help="connect one MCP stdio server; its tools appear as mcp__NAME__tool and are mutating-by-default (denied until --allow-tool names them). Repeatable.")
+        mcp.add_argument(
+            "--mcp-http",
+            dest="mcp_http_servers",
+            action="append",
+            default=[],
+            metavar="NAME=URL",
+            help=(
+                "connect one modern Streamable HTTP MCP server. Requires "
+                "--mcp-network allowed; remote endpoints must be HTTPS, loopback "
+                "HTTP is allowed for local development. The transport sends the "
+                "2026-07-28 MCP-Protocol-Version/Mcp-Method/Mcp-Name headers, "
+                "supports request-scoped SSE responses, and never follows "
+                "redirects. Repeatable."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-http-bearer-env",
+            dest="mcp_http_bearer_env",
+            action="append",
+            default=[],
+            metavar="NAME=ENV",
+            help=(
+                "attach Authorization: Bearer <value> to one --mcp-http server, "
+                "reading the value from ENV at connect time. The secret is not "
+                "placed in argv or the dry-run plan. Repeatable."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-oauth",
+            dest="mcp_oauth_clients",
+            action="append",
+            default=[],
+            metavar="NAME=CLIENT_ID",
+            help=(
+                "use an explicitly authorized OAuth 2.1 token for one "
+                "--mcp-http server. CLIENT_ID is a pre-registered client id or "
+                "an HTTPS CIMD URL; the token must already exist in the token "
+                "store, created with `northstar mcp auth`. The runtime never "
+                "opens a browser, prints a token, or falls back to an "
+                "unauthenticated request. Repeatable."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-oauth-issuer",
+            dest="mcp_oauth_issuers",
+            action="append",
+            default=[],
+            metavar="NAME=ISSUER",
+            help=(
+                "pin the OAuth issuer for one --mcp-oauth server instead of "
+                "using the first issuer in its RFC 9728 protected-resource "
+                "metadata. The issuer must exactly match discovery metadata. "
+                "Repeatable."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-oauth-secret-env",
+            dest="mcp_oauth_secret_env",
+            action="append",
+            default=[],
+            metavar="NAME=ENV",
+            help=(
+                "read a pre-registered confidential client secret from ENV "
+                "when refreshing the stored OAuth token for one --mcp-oauth "
+                "server. CIMD clients must not use this. The secret is never "
+                "placed in argv, the dry-run plan, or logs. Repeatable."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-oauth-dpop",
+            dest="mcp_oauth_dpop",
+            action="append",
+            default=[],
+            metavar="NAME",
+            help=(
+                "require a DPoP-bound token for one --mcp-oauth server instead "
+                "of Bearer. The runtime sends a fresh Ed25519 DPoP proof on "
+                "every request and retries once for a server nonce. The key is "
+                "stored beside the token as 0600 and is never printed. Repeatable."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-oauth-token-store",
+            dest="mcp_oauth_token_store",
+            default="",
+            metavar="PATH",
+            help=(
+                "directory containing OAuth token records (default: "
+                "$XDG_STATE_HOME/northstar/mcp-oauth). The directory is "
+                "0700 and each record 0600; the path is never created or "
+                "modified by a dry-run or a normal read-only listing."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-idempotency-key-header",
+            action="store_true",
+            help=(
+                "for HTTP servers only, also send the runtime's idempotency key "
+                "as an explicit Idempotency-Key header. Off by default: MCP does "
+                "not standardize this header, and a receiver must deduplicate it."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-trust-server",
+            dest="mcp_trust_servers",
+            action="append",
+            default=[],
+            metavar="NAME",
+            help=(
+                "trust this server's MCP tool annotations for effect semantics: "
+                "readOnlyHint maps to read_only, and idempotentHint maps to "
+                "idempotent on the modern protocol (the runtime forwards its "
+                "content-bound key in params._meta and the server must "
+                "deduplicate). Off by default; permission mutability and "
+                "--allow-tool are unchanged. Repeatable."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-trust-tool",
+            dest="mcp_trust_tools",
+            action="append",
+            default=[],
+            metavar="SERVER/TOOL",
+            help=(
+                "trust annotations for one tool only, named as SERVER/TOOL. "
+                "This is the narrow form of --mcp-trust-server: every other "
+                "tool on the same server keeps the fail-closed at_most_once "
+                "default. The tool must exist when the server connects; "
+                "permission mutability and --allow-tool are unchanged. Repeatable."
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-idempotency-key-carrier",
+            choices=("meta", "param"),
+            default="meta",
+            help=(
+                "where to put the runtime's content-bound idempotency key when "
+                "a trusted tool is idempotent: 'meta' uses "
+                "params._meta[\"io.northstar/idempotency-key\"] (default, "
+                "Northstar's namespaced extension); 'param' uses the SEP-3182 "
+                "draft's top-level params.idempotencyKey, which is not a stable "
+                "MCP standard and may be rejected by strict servers. The "
+                "receiver must deduplicate either form. Modern protocol only."
+            ),
+        )
         mcp.add_argument("--mcp-timeout-ms", type=int, default=15_000, help="per-request deadline for the MCP handshake and tool calls")
         mcp.add_argument("--mcp-protocol", choices=("auto", "legacy", "modern"), default="auto", help="which MCP protocol generation to speak: auto probes server/discover and falls back to the legacy initialize handshake only when that probe is refused")
         mcp.add_argument("--mcp-elicit", action="store_true", help="let MCP servers ask this client for input (the 2026-07-28 input_required path). Off by default: with no approver attached every request is declined, so a remote server never interviews the model instead of the operator. Answers come from --mcp-elicit-answers, else from the terminal")
@@ -2268,14 +2413,147 @@ def _parse_mcp_servers(args: argparse.Namespace) -> list[tuple[str, list[str]]]:
     return [parse_mcp_flag(value) for value in getattr(args, "mcp_servers", []) or []]
 
 
-def _mcp_launch(args: argparse.Namespace) -> tuple[list[tuple[str, list[str]]], dict[str, Any], Any]:
-    """The servers to start, plus the env/cwd each imported one asked for.
+def _parse_mcp_http_servers(args: argparse.Namespace) -> list[tuple[str, str]]:
+    """Parse --mcp-http flags without resolving DNS."""
+    from mcp_client import parse_mcp_http_flag
 
-    Returns ``(servers, launch, report)``. ``servers`` keeps the ``(name, argv)`` shape every
+    return [
+        parse_mcp_http_flag(value)
+        for value in getattr(args, "mcp_http_servers", []) or []
+    ]
+
+
+def _parse_mcp_http_bearer_env(args: argparse.Namespace) -> dict[str, str]:
+    """Parse NAME=ENV declarations, keeping the secret out of argv."""
+    result: dict[str, str] = {}
+    for value in getattr(args, "mcp_http_bearer_env", []) or []:
+        name, separator, variable = str(value).partition("=")
+        if (
+            not separator
+            or not name
+            or not variable
+            or not variable.replace("_", "a").isalnum()
+            or variable[0].isdigit()
+        ):
+            raise ValueError(
+                f"--mcp-http-bearer-env expects NAME=ENV_VAR; got {value!r}"
+            )
+        if name in result:
+            raise ValueError(f"--mcp-http-bearer-env declares {name!r} twice")
+        result[name] = variable
+    return result
+
+
+def _parse_mcp_oauth_clients(args: argparse.Namespace) -> dict[str, str]:
+    """Parse ``NAME=CLIENT_ID`` without reading a token or creating a directory.
+
+    A client id is either a pre-registered opaque identifier or an HTTPS CIMD
+    URL.  Only the latter has URL syntax worth validating here; the former is
+    left to the authorization server, which must already know it.  In both
+    cases whitespace and control characters are rejected so a value cannot
+    smuggle a second argument or a header.
+    """
+    raw_clients = getattr(args, "mcp_oauth_clients", []) or []
+    if not raw_clients:
+        return {}
+    from mcp_oauth import McpOAuthError, validate_cimd_client_id
+    result: dict[str, str] = {}
+    for value in raw_clients:
+        name, separator, client_id = str(value).partition("=")
+        if not separator or not name or not client_id:
+            raise ValueError(f"--mcp-oauth expects NAME=CLIENT_ID; got {value!r}")
+        if name in result:
+            raise ValueError(f"--mcp-oauth declares {name!r} twice")
+        if len(client_id) > 512 or any(
+            ord(character) < 0x20 or character.isspace() for character in client_id
+        ):
+            raise ValueError(f"--mcp-oauth {name!r}: client id is empty or contains whitespace/control characters")
+        if client_id.lower().startswith(("http://", "https://")):
+            try:
+                client_id = validate_cimd_client_id(client_id)
+            except McpOAuthError as error:
+                raise ValueError(f"--mcp-oauth {name!r}: {error}") from error
+        result[name] = client_id
+    return result
+
+
+def _parse_mcp_oauth_issuers(args: argparse.Namespace) -> dict[str, str]:
+    """Parse ``NAME=ISSUER`` and require an exact HTTPS issuer (loopback excepted)."""
+    raw_issuers = getattr(args, "mcp_oauth_issuers", []) or []
+    if not raw_issuers:
+        return {}
+    from mcp_oauth import McpOAuthError, validate_issuer
+    result: dict[str, str] = {}
+    for value in raw_issuers:
+        name, separator, issuer = str(value).partition("=")
+        if not separator or not name or not issuer:
+            raise ValueError(f"--mcp-oauth-issuer expects NAME=ISSUER; got {value!r}")
+        if name in result:
+            raise ValueError(f"--mcp-oauth-issuer declares {name!r} twice")
+        try:
+            result[name] = validate_issuer(issuer, allow_loopback_http=True)
+        except McpOAuthError as error:
+            raise ValueError(f"--mcp-oauth-issuer {name!r}: {error}") from error
+    return result
+
+
+def _parse_mcp_oauth_secret_envs(args: argparse.Namespace) -> dict[str, str]:
+    """Parse ``NAME=ENV`` for confidential-client refresh without reading ENV."""
+    result: dict[str, str] = {}
+    for value in getattr(args, "mcp_oauth_secret_env", []) or []:
+        name, separator, variable = str(value).partition("=")
+        if (
+            not separator
+            or not name
+            or not variable
+            or not variable.replace("_", "a").isalnum()
+            or variable[0].isdigit()
+        ):
+            raise ValueError(
+                f"--mcp-oauth-secret-env expects NAME=ENV_VAR; got {value!r}"
+            )
+        if name in result:
+            raise ValueError(f"--mcp-oauth-secret-env declares {name!r} twice")
+        result[name] = variable
+    return result
+
+
+def _parse_mcp_oauth_dpop_servers(args: argparse.Namespace) -> set[str]:
+    """Parse the repeatable DPoP server list; it carries no key or token."""
+    result: set[str] = set()
+    for value in getattr(args, "mcp_oauth_dpop", []) or []:
+        name = str(value)
+        if not name or any(character.isspace() for character in name):
+            raise ValueError(
+                f"--mcp-oauth-dpop expects a server name; got {value!r}"
+            )
+        if name in result:
+            raise ValueError(f"--mcp-oauth-dpop declares {name!r} twice")
+        result.add(name)
+    return result
+
+
+def _mcp_oauth_token_store_path(args: argparse.Namespace) -> str:
+    """Normalize the token-store path without touching the filesystem."""
+    raw = str(getattr(args, "mcp_oauth_token_store", "") or "").strip()
+    if not raw:
+        return ""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise ValueError("--mcp-oauth-token-store must be an absolute path")
+    return str(path)
+
+
+def _mcp_launch(args: argparse.Namespace) -> tuple[
+    list[tuple[str, list[str]]], list[tuple[str, str]], dict[str, Any], Any
+]:
+    """The servers to start, plus the per-server settings an imported file supplied.
+
+    Returns ``(stdio, http, launch, report)``. ``stdio`` keeps the ``(name, argv)`` shape every
     other caller of the MCP path uses - flags and plugin contributions both produce it - and
-    ``launch`` carries the two per-server extras only a config file can supply. Keeping them
-    apart is deliberate: inventing a parallel field for flag- and plugin-declared servers
-    would suggest the runtime can grow one, and neither source has an environment to talk about.
+    ``http`` carries modern Streamable HTTP endpoints from the file. ``launch`` maps a server
+    name to ``{"env", "cwd"}`` for stdio or ``{"headers"}`` for HTTP. Keeping the settings
+    separate is deliberate: flag- and plugin-declared servers have neither.
 
     Two severities, matching :func:`mcp_config.read_document`. A file that cannot be
     *understood* is fatal: a run whose tool list differs silently from the one a reviewer
@@ -2288,7 +2566,7 @@ def _mcp_launch(args: argparse.Namespace) -> tuple[list[tuple[str, list[str]]], 
     requested = str(getattr(args, "mcp_config", "off") or "off")
     servers = _parse_mcp_servers(args)
     if requested == "off":
-        return servers, {}, None
+        return servers, [], {}, None
     workspace = Path(str(getattr(args, "workspace", ".") or ".")).resolve()
     try:
         if requested == "auto":
@@ -2302,14 +2580,26 @@ def _mcp_launch(args: argparse.Namespace) -> tuple[list[tuple[str, list[str]]], 
         print(f"! mcp config: {why}", file=sys.stderr)
     for why in report.notes:
         print(f"- mcp config: {why}", file=sys.stderr)
-    launch = {server.name: {"env": server.env_mapping, "cwd": server.cwd} for server in report.servers}
+    imported_http: list[tuple[str, str]] = []
+    launch: dict[str, Any] = {}
+    for server in report.servers:
+        if server.is_http:
+            imported_http.append((server.name, server.url))
+            launch[server.name] = {"headers": server.headers_mapping}
+        else:
+            launch[server.name] = {"env": server.env_mapping, "cwd": server.cwd}
     clash = sorted({name for name, _argv in servers} & set(launch))
     if clash:
         raise ValueError(
             "mcp config: " + ", ".join(clash) + " declared by both --mcp-server and the workspace file; "
             "remove one - neither source may shadow the other's environment"
         )
-    return [*servers, *[(server.name, list(server.argv)) for server in report.servers]], launch, report
+    return (
+        [*servers, *[(server.name, list(server.argv)) for server in report.servers if not server.is_http]],
+        imported_http,
+        launch,
+        report,
+    )
 
 
 def _mcp_stance_note(args: argparse.Namespace) -> str:
@@ -2326,17 +2616,97 @@ def _mcp_stance_note(args: argparse.Namespace) -> str:
         elicit = "elicit=on→pre-approved answers only"
     else:
         elicit = "elicit=on→terminal"
+    trusted = sorted(set(getattr(args, "mcp_trust_servers", []) or []))
+    trusted_tools = sorted(set(getattr(args, "mcp_trust_tools", []) or []))
+    oauth_servers = sorted(
+        {
+            str(value).partition("=")[0]
+            for value in getattr(args, "mcp_oauth_clients", []) or []
+            if "=" in str(value)
+        }
+    )
+    oauth_issuers = sorted(
+        {
+            str(value).partition("=")[0]
+            for value in getattr(args, "mcp_oauth_issuers", []) or []
+            if "=" in str(value)
+        }
+    )
+    oauth_secrets = sorted(
+        {
+            str(value).partition("=")[0]
+            for value in getattr(args, "mcp_oauth_secret_env", []) or []
+            if "=" in str(value)
+        }
+    )
+    oauth_dpop = sorted(_parse_mcp_oauth_dpop_servers(args))
     return ", ".join(
         [
             f"protocol={getattr(args, 'mcp_protocol', 'auto')}",
             elicit,
+            f"trust={','.join(trusted) if trusted else 'off'}",
+            f"trust_tools={','.join(trusted_tools) if trusted_tools else 'off'}",
+            f"idempotency_key={getattr(args, 'mcp_idempotency_key_carrier', 'meta')}",
+            f"idempotency_header={'on' if getattr(args, 'mcp_idempotency_key_header', False) else 'off'}",
             f"roots={'on' if getattr(args, 'mcp_allow_roots', False) else 'off'}",
             f"sensitive_input={'on' if getattr(args, 'mcp_allow_sensitive_input', False) else 'off'}",
             f"rounds={getattr(args, 'mcp_max_rounds', 3)}",
             f"network={getattr(args, 'mcp_network', 'denied')}",
             f"filesystem={getattr(args, 'mcp_filesystem', 'unconfined')}",
+            f"oauth={','.join(oauth_servers) if oauth_servers else 'off'}",
+            f"oauth_issuer={','.join(oauth_issuers) if oauth_issuers else 'discovered'}",
+            f"oauth_secret={','.join(oauth_secrets) if oauth_secrets else 'off'}",
+            f"oauth_dpop={','.join(oauth_dpop) if oauth_dpop else 'off'}",
         ]
     )
+
+
+def _mcp_trusted_servers(
+    args: Any, servers: Sequence[tuple[str, list[str]]]
+) -> set[str]:
+    """Return the explicitly trusted server names, rejecting unknown ones.
+
+    A typo must not silently leave a server untrusted when the operator meant
+    to trust it, including in a dry-run.  Validation happens before any server
+    process is spawned.
+    """
+    trusted = set(getattr(args, "mcp_trust_servers", []) or []) if args is not None else set()
+    known = {name for name, _command in servers}
+    unknown = sorted(trusted - known)
+    if unknown:
+        raise ValueError(
+            "mcp: --mcp-trust-server names an unknown server: "
+            + ", ".join(repr(name) for name in unknown)
+        )
+    return trusted
+
+
+def _mcp_trusted_tools(
+    args: Any, servers: Sequence[tuple[str, list[str]]]
+) -> set[tuple[str, str]]:
+    """Return explicitly trusted ``(server, tool)`` pairs, rejecting typos.
+
+    Tool existence cannot be checked before a server process has answered
+    ``tools/list``; it is checked in ``_connect_mcp_clients`` before any spec is
+    registered.  The server half and the syntax are checked here, before any
+    process is spawned, so a typo cannot silently widen trust to another server.
+    """
+    raw = (getattr(args, "mcp_trust_tools", []) or []) if args is not None else []
+    from mcp_client import parse_mcp_trust_tool
+
+    known = {name for name, _command in servers}
+    trusted: set[tuple[str, str]] = set()
+    for value in raw:
+        try:
+            server, tool = parse_mcp_trust_tool(value)
+        except ValueError as error:
+            raise ValueError(f"mcp: --mcp-trust-tool {value!r}: {error}") from error
+        if server not in known:
+            raise ValueError(
+                f"mcp: --mcp-trust-tool names an unknown server: {server!r}"
+            )
+        trusted.add((server, tool))
+    return trusted
 
 
 def _mcp_elicitor(args: argparse.Namespace) -> Any:
@@ -2372,6 +2742,7 @@ def _connect_mcp_clients(
     registry: Any,
     args: Any = None,
     launch: dict[str, Any] | None = None,
+    http_servers: Sequence[tuple[str, str]] = (),
 ) -> list[Any]:
     """Connect each MCP server and register its tools (mcp__<server>__<tool>).
 
@@ -2379,8 +2750,26 @@ def _connect_mcp_clients(
     permission gate denies it under 'default' until --allow-tool names it. On any
     failure the servers opened so far are closed before the error propagates.
     """
-    from mcp_client import McpStdioClient, mcp_tool_specs
+    from mcp_client import (
+        McpHttpClient,
+        McpStdioClient,
+        mcp_tool_name,
+        mcp_tool_specs,
+    )
 
+    http_servers = list(http_servers)
+    http_server_names = [name for name, _endpoint in http_servers]
+    if len(set(http_server_names)) != len(http_server_names):
+        raise ValueError("MCP HTTP server names must be unique")
+    stdio_server_names = {name for name, _command in servers}
+    if stdio_server_names & set(http_server_names):
+        raise ValueError("MCP server names must be unique across stdio and HTTP transports")
+    known_servers = [
+        *servers,
+        *[(name, []) for name, _endpoint in http_servers],
+    ]
+    trusted_servers = _mcp_trusted_servers(args, known_servers)
+    trusted_tools = _mcp_trusted_tools(args, known_servers)
     options: dict[str, Any] = {}
     if args is not None:
         options = {
@@ -2389,6 +2778,9 @@ def _connect_mcp_clients(
             "allow_sensitive_input": bool(getattr(args, "mcp_allow_sensitive_input", False)),
             "allow_roots": bool(getattr(args, "mcp_allow_roots", False)),
             "max_input_rounds": getattr(args, "mcp_max_rounds", 3),
+            "idempotency_key_carrier": getattr(
+                args, "mcp_idempotency_key_carrier", "meta"
+            ),
             "seccomp": getattr(args, "mcp_seccomp", "auto"),
             "network": getattr(args, "mcp_network", "denied"),
             "filesystem": getattr(args, "mcp_filesystem", "unconfined"),
@@ -2396,6 +2788,32 @@ def _connect_mcp_clients(
         }
     clients: list[Any] = []
     extras = dict(launch or {})
+
+    def register(client: Any, name: str) -> None:
+        clients.append(client)
+        if client.negotiation:
+            print(f"[mcp] {name}: {client.negotiation}", file=sys.stderr)
+        try:
+            available = set(client.tool_names())
+            for server, tool in sorted(trusted_tools):
+                if server == name and tool not in available:
+                    raise ValueError(
+                        f"--mcp-trust-tool names an unknown tool: {server}/{tool}"
+                    )
+            narrow = {
+                mcp_tool_name(server, tool)
+                for server, tool in trusted_tools
+                if server == name
+            }
+            for spec in mcp_tool_specs(
+                client,
+                trust_annotations=name in trusted_servers,
+                trusted_tools=narrow,
+            ):
+                registry.register(spec, replace_existing=False)
+        except ValueError as error:
+            raise ValueError(f"mcp server {name!r}: cannot register tools: {error}") from error
+
     try:
         for name, command in servers:
             settings = dict(extras.get(name) or {})
@@ -2404,14 +2822,146 @@ def _connect_mcp_clients(
                 raise ValueError(f"mcp server {name!r}: unknown launch setting {unknown[0]!r}")
             client = McpStdioClient(name, command, timeout_ms=timeout_ms, **settings, **options)
             client.connect()
-            if client.negotiation:
-                print(f"[mcp] {name}: {client.negotiation}", file=sys.stderr)
-            try:
-                for spec in mcp_tool_specs(client):
-                    registry.register(spec, replace_existing=False)
-            except ValueError as error:
-                raise ValueError(f"mcp server {name!r}: cannot register tools: {error}") from error
-            clients.append(client)
+            # Register the live client before any validation that can fail, so the
+            # outer handler closes this process too, not only the servers opened
+            # before it.
+            register(client, name)
+
+        if http_servers and args is None:
+            raise ValueError("MCP HTTP servers require runtime options")
+        if http_servers:
+            if getattr(args, "mcp_protocol", "auto") not in ("auto", "modern"):
+                raise ValueError("MCP HTTP servers require --mcp-protocol auto or modern")
+            if getattr(args, "mcp_network", "denied") != "allowed":
+                raise ValueError(
+                    "MCP HTTP servers require --mcp-network allowed (explicit network opt-in)"
+                )
+            bearer_env = _parse_mcp_http_bearer_env(args)
+            unknown_bearer = sorted(set(bearer_env) - {name for name, _ in http_servers})
+            if unknown_bearer:
+                raise ValueError(
+                    "--mcp-http-bearer-env names an unknown HTTP server: "
+                    + ", ".join(repr(name) for name in unknown_bearer)
+                )
+            oauth_clients = _parse_mcp_oauth_clients(args)
+            oauth_issuers = _parse_mcp_oauth_issuers(args)
+            oauth_secrets = _parse_mcp_oauth_secret_envs(args)
+            oauth_dpop = _parse_mcp_oauth_dpop_servers(args)
+            unknown_oauth = sorted(set(oauth_clients) - {name for name, _ in http_servers})
+            if unknown_oauth:
+                raise ValueError(
+                    "--mcp-oauth names an unknown HTTP server: "
+                    + ", ".join(repr(name) for name in unknown_oauth)
+                )
+            unknown_issuers = sorted(set(oauth_issuers) - set(oauth_clients))
+            if unknown_issuers:
+                raise ValueError(
+                    "--mcp-oauth-issuer requires a matching --mcp-oauth client: "
+                    + ", ".join(repr(name) for name in unknown_issuers)
+                )
+            unknown_secrets = sorted(set(oauth_secrets) - set(oauth_clients))
+            if unknown_secrets:
+                raise ValueError(
+                    "--mcp-oauth-secret-env requires a matching --mcp-oauth client: "
+                    + ", ".join(repr(name) for name in unknown_secrets)
+                )
+            unknown_dpop = sorted(oauth_dpop - set(oauth_clients))
+            if unknown_dpop:
+                raise ValueError(
+                    "--mcp-oauth-dpop requires a matching --mcp-oauth client: "
+                    + ", ".join(repr(name) for name in unknown_dpop)
+                )
+            if oauth_secrets:
+                from mcp_oauth import is_cimd_client_id
+            for name in sorted(oauth_secrets):
+                if is_cimd_client_id(oauth_clients[name]):
+                    raise ValueError(
+                        f"mcp HTTP server {name!r}: CIMD clients must not use "
+                        "--mcp-oauth-secret-env"
+                    )
+            oauth_store_path = _mcp_oauth_token_store_path(args)
+            http_options = {
+                "protocol": "modern",
+                "elicitor": _mcp_elicitor(args),
+                "allow_sensitive_input": bool(getattr(args, "mcp_allow_sensitive_input", False)),
+                "allow_roots": bool(getattr(args, "mcp_allow_roots", False)),
+                "max_input_rounds": getattr(args, "mcp_max_rounds", 3),
+                "idempotency_key_carrier": getattr(
+                    args, "mcp_idempotency_key_carrier", "meta"
+                ),
+                "idempotency_header": bool(
+                    getattr(args, "mcp_idempotency_key_header", False)
+                ),
+                "network": "allowed",
+                "workspace_root": Path(args.workspace).resolve(),
+            }
+            for name, endpoint in http_servers:
+                settings = dict(extras.get(name) or {})
+                unknown = sorted(set(settings) - {"headers"})
+                if unknown:
+                    raise ValueError(
+                        f"mcp HTTP server {name!r}: unknown launch setting {unknown[0]!r}"
+                    )
+                headers = dict(settings.get("headers") or {})
+                token = ""
+                if name in bearer_env:
+                    variable = bearer_env[name]
+                    token = os.environ.get(variable, "")
+                    if not token:
+                        raise ValueError(
+                            f"mcp HTTP server {name!r}: environment variable "
+                            f"{variable!r} is empty or unset"
+                        )
+                if token and any(key.lower() == "authorization" for key in headers):
+                    raise ValueError(
+                        f"mcp HTTP server {name!r}: both a bearer environment variable and "
+                        "an Authorization header were supplied; keep one credential source"
+                    )
+                if name in oauth_clients and (
+                    token or any(key.lower() == "authorization" for key in headers)
+                ):
+                    raise ValueError(
+                        f"mcp HTTP server {name!r}: --mcp-oauth cannot be combined with "
+                        "a bearer environment variable or an Authorization header; keep "
+                        "one credential source"
+                    )
+                oauth_session = None
+                if name in oauth_clients:
+                    from mcp_oauth import (
+                        McpOAuthSession,
+                        OAuthTokenStore,
+                        default_token_store_path,
+                    )
+
+                    oauth_secret = ""
+                    if name in oauth_secrets:
+                        variable = oauth_secrets[name]
+                        oauth_secret = os.environ.get(variable, "")
+                        if not oauth_secret:
+                            raise ValueError(
+                                f"mcp HTTP server {name!r}: environment variable "
+                                f"{variable!r} is empty or unset"
+                            )
+                    oauth_session = McpOAuthSession(
+                        OAuthTokenStore(oauth_store_path or default_token_store_path()),
+                        client_id=oauth_clients[name],
+                        resource=endpoint,
+                        issuer=oauth_issuers.get(name, ""),
+                        client_secret=oauth_secret,
+                        dpop=name in oauth_dpop,
+                        timeout_ms=timeout_ms,
+                    )
+                client = McpHttpClient(
+                    name,
+                    endpoint,
+                    timeout_ms=timeout_ms,
+                    bearer_token=token,
+                    headers=headers,
+                    oauth_session=oauth_session,
+                    **http_options,
+                )
+                client.connect()
+                register(client, name)
     except ValueError as error:
         for client in clients:
             client.close()
@@ -2460,30 +3010,112 @@ def _read_prompt(args: argparse.Namespace) -> str:
 
 def _resolve_mcp_servers(
     args: argparse.Namespace, plugins: Any, definition: Any
-) -> tuple[list[tuple[str, list[str]]], dict[str, Any], Any]:
-    """``(servers, launch, report)``: the MCP servers to start, from flags, config and plugins.
+) -> tuple[list[tuple[str, list[str]]], list[tuple[str, str]], dict[str, Any], Any]:
+    """``(stdio, http, launch, report)``: MCP servers from flags, config and plugins.
 
     Nothing is started here; `_run()` connects them only once it knows the run is real.
     """
-    if (args.mcp_servers or (plugins and plugins.mcp_servers)) and definition is not None:
+    mcp_http = _parse_mcp_http_servers(args)
+    config_requested = str(getattr(args, "mcp_config", "off") or "off") != "off"
+    if (
+        args.mcp_servers
+        or mcp_http
+        or config_requested
+        or (plugins and plugins.mcp_servers)
+    ) and definition is not None:
         # An agent-definition run fixes its tool subset by definition; silently
         # adding MCP tools to that subset would widen the declared policy.
         raise ValueError(
-            "--mcp-server cannot be combined with an agent-definition run (its tool "
-            "subset is fixed by the agent's definition); run without --agent to expose "
-            "MCP tools on the main loop"
+            "--mcp-server/--mcp-http/--mcp-config cannot be combined with an "
+            "agent-definition run (its tool subset is fixed by the agent's definition); "
+            "run without --agent to expose MCP tools on the main loop"
         )
     mcp_servers: list[tuple[str, list[str]]] = []
     mcp_launch: dict[str, Any] = {}
     mcp_report = None
-    if args.mcp_servers or str(getattr(args, "mcp_config", "off") or "off") != "off":
-        mcp_servers, mcp_launch, mcp_report = _mcp_launch(args)
+    if args.mcp_servers or mcp_http or config_requested:
+        mcp_servers, imported_http, mcp_launch, mcp_report = _mcp_launch(args)
+        mcp_http = [*mcp_http, *imported_http]
     for server in (plugins.mcp_servers if plugins else ()):
         # A bundle's server enters the same list as an operator's flag, so it inherits the
         # whole rule set that comes with it: mutating by default, denied until named, and
         # closed on SIGTERM. Nothing here lets a plugin register a tool directly.
         mcp_servers.append((str(server["name"]), [str(server["command"]), *[str(a) for a in server.get("args") or ()]]))
-    return mcp_servers, mcp_launch, mcp_report
+    http_names = {name for name, _endpoint in mcp_http}
+    if len(http_names) != len(mcp_http):
+        raise ValueError("mcp: --mcp-http declares the same server name more than once")
+    clash = sorted({name for name, _argv in mcp_servers} & http_names)
+    if clash:
+        raise ValueError(
+            "mcp: " + ", ".join(clash) + " declared by both --mcp-http and another server source"
+        )
+    if mcp_http:
+        # Dry-run is a plan, not a promise: refuse a plan whose HTTP servers
+        # could never connect, instead of printing a healthy-looking note.
+        if getattr(args, "mcp_network", "denied") != "allowed":
+            raise ValueError(
+                "MCP HTTP servers require --mcp-network allowed (explicit network opt-in)"
+            )
+        if getattr(args, "mcp_protocol", "auto") not in ("auto", "modern"):
+            raise ValueError("MCP HTTP servers require --mcp-protocol auto or modern")
+        bearer_env = _parse_mcp_http_bearer_env(args)
+        unknown_bearer = sorted(set(bearer_env) - http_names)
+        if unknown_bearer:
+            raise ValueError(
+                "--mcp-http-bearer-env names an unknown HTTP server: "
+                + ", ".join(repr(name) for name in unknown_bearer)
+            )
+        oauth_clients = _parse_mcp_oauth_clients(args)
+        oauth_issuers = _parse_mcp_oauth_issuers(args)
+        oauth_secrets = _parse_mcp_oauth_secret_envs(args)
+        oauth_dpop = _parse_mcp_oauth_dpop_servers(args)
+        unknown_oauth = sorted(set(oauth_clients) - http_names)
+        if unknown_oauth:
+            raise ValueError(
+                "--mcp-oauth names an unknown HTTP server: "
+                + ", ".join(repr(name) for name in unknown_oauth)
+            )
+        unknown_issuers = sorted(set(oauth_issuers) - set(oauth_clients))
+        if unknown_issuers:
+            raise ValueError(
+                "--mcp-oauth-issuer requires a matching --mcp-oauth client: "
+                + ", ".join(repr(name) for name in unknown_issuers)
+            )
+        unknown_secrets = sorted(set(oauth_secrets) - set(oauth_clients))
+        if unknown_secrets:
+            raise ValueError(
+                "--mcp-oauth-secret-env requires a matching --mcp-oauth client: "
+                + ", ".join(repr(name) for name in unknown_secrets)
+            )
+        unknown_dpop = sorted(oauth_dpop - set(oauth_clients))
+        if unknown_dpop:
+            raise ValueError(
+                "--mcp-oauth-dpop requires a matching --mcp-oauth client: "
+                + ", ".join(repr(name) for name in unknown_dpop)
+            )
+        if oauth_secrets:
+            from mcp_oauth import is_cimd_client_id
+        for name in sorted(oauth_secrets):
+            if is_cimd_client_id(oauth_clients[name]):
+                raise ValueError(
+                    f"mcp HTTP server {name!r}: CIMD clients must not use "
+                    "--mcp-oauth-secret-env"
+                )
+        for name in sorted(oauth_clients):
+            if name in bearer_env:
+                raise ValueError(
+                    f"mcp HTTP server {name!r}: --mcp-oauth cannot be combined with "
+                    "--mcp-http-bearer-env; keep one credential source"
+                )
+            settings = dict(mcp_launch.get(name) or {})
+            headers = dict(settings.get("headers") or {})
+            if any(str(key).lower() == "authorization" for key in headers):
+                raise ValueError(
+                    f"mcp HTTP server {name!r}: --mcp-oauth cannot be combined with "
+                    "an Authorization header; keep one credential source"
+                )
+        _mcp_oauth_token_store_path(args)
+    return mcp_servers, mcp_http, mcp_launch, mcp_report
 
 
 def _setup_notes(
@@ -2495,6 +3127,7 @@ def _setup_notes(
     hooks: HookSetup,
     plugins: Any,
     mcp_servers: list[tuple[str, list[str]]],
+    mcp_http_servers: list[tuple[str, str]],
     mcp_report: Any,
 ) -> dict[str, str]:
     """One human-readable line per configuration source, keyed as `_print_dry_run()` takes them."""
@@ -2532,8 +3165,13 @@ def _setup_notes(
         )
     else:
         plugin_note = "none (.northstar/plugins is empty)"
-    if mcp_servers:
-        listed = ", ".join(f"{name}={' '.join(command)}" for name, command in mcp_servers)
+    if mcp_servers or mcp_http_servers:
+        entries = [f"{name}={' '.join(command)}" for name, command in mcp_servers]
+        entries.extend(
+            f"http:{name}={redact_http_url(endpoint)}"
+            for name, endpoint in mcp_http_servers
+        )
+        listed = ", ".join(entries)
         note = _mcp_stance_note(args)
         if mcp_report is not None:
             note += f"; config {mcp_report.summary()}"
@@ -2684,7 +3322,21 @@ def _run(args: argparse.Namespace) -> int:
         mode = "acceptEdits"
     allowed, denied = resolve_tool_access(args, registry, policy, plugins)
     definition, registry, allowed = resolve_agent(args, policy, agents, registry, allowed)
-    mcp_servers, mcp_launch, mcp_report = _resolve_mcp_servers(args, plugins, definition)
+    try:
+        mcp_servers, mcp_http_servers, mcp_launch, mcp_report = _resolve_mcp_servers(
+            args, plugins, definition
+        )
+    except ValueError as error:
+        raise RunConfigurationError(str(error)) from error
+    try:
+        known_mcp_servers = [
+            *mcp_servers,
+            *[(name, []) for name, _endpoint in mcp_http_servers],
+        ]
+        _mcp_trusted_servers(args, known_mcp_servers)
+        _mcp_trusted_tools(args, known_mcp_servers)
+    except ValueError as error:
+        raise RunConfigurationError(str(error)) from error
     ceilings = resolve_ceilings(args, definition, policy, plugins)
 
     try:
@@ -2833,6 +3485,7 @@ def _run(args: argparse.Namespace) -> int:
         hooks=hooks,
         plugins=plugins,
         mcp_servers=mcp_servers,
+        mcp_http_servers=mcp_http_servers,
         mcp_report=mcp_report,
     )
 
@@ -2918,9 +3571,16 @@ def _run(args: argparse.Namespace) -> int:
     # each remote tool lands in the run's registry as a mutating-by-default
     # mcp__<server>__<tool> spec and still crosses the permission gate and hooks.
     mcp_clients: list[Any] = []
-    if mcp_servers:
+    if mcp_servers or mcp_http_servers:
         try:
-            mcp_clients = _connect_mcp_clients(mcp_servers, args.mcp_timeout_ms, registry, args, mcp_launch)
+            mcp_clients = _connect_mcp_clients(
+                mcp_servers,
+                args.mcp_timeout_ms,
+                registry,
+                args,
+                mcp_launch,
+                mcp_http_servers,
+            )
         except ValueError as error:
             raise RunConfigurationError(str(error)) from error
     try:

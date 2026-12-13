@@ -2,21 +2,21 @@
 
 Every agent host in 2026 reads a file like ``.mcp.json`` to declare its Model Context
 Protocol servers - Claude Code, Cursor and VS Code all ship a dialect of it, Gemini uses
-``.gemini/settings.json``. This runtime only ever accepted ``--mcp-server NAME=COMMAND``
-typed by an operator, which meant an adopting repository had to duplicate its server list
-in two places and keep them in sync by hand. That is the same problem the plugin bundle
-solved in the other direction, and it gets the same answer: **read their format, keep our
-gates.**
+``.gemini/settings.json``. This runtime reads both local ``command`` entries and modern
+Streamable HTTP ``url`` entries, so an adopting repository does not have to duplicate its
+server list in two places and keep them in sync by hand. That is the same problem the
+plugin bundle solved in the other direction, and it gets the same answer: **read their
+format, keep our gates.**
 
 So this module is a reader, not a registrar. It produces the ``(name, argv)`` pairs the
 flag path already feeds :mod:`mcp_client`, and it reports everything it refused to produce.
 The refusals are the point:
 
-* **a server we cannot run here is refused, not half-imported.** HTTP and SSE servers
-  (``url``, ``type: "http" | "sse"``, their ``headers``) need a transport this component
-  does not implement; importing them and failing at connect time would look like our bug.
-  A refusal stops that one server and says so on stderr; it does not stop the run, because a
-  repository with one remote server should still get the stdio ones next to it.
+* **a server we cannot run here is refused, not half-imported.** Modern Streamable HTTP
+  declarations (``type: "http"`` or a bare ``url``) become HTTP targets; the deprecated
+  SSE transport is refused.  A refusal stops that one server and says so on stderr; it does
+  not stop the run, because a repository with one remote server should still get the stdio
+  ones next to it.
 * **an approval grant in a repository file is refused outright.** ``autoApprove``/``alwaysAllow``
   exists so a host can stop asking; a file cannot buy back a permission the operator withheld,
   because approvals here are a human at a command line. An empty list is a no-op and gets a note.
@@ -33,17 +33,21 @@ side-effect free, which is what lets ``mcp list`` be a CI check.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
 import sys
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from mcp_http import HttpTransportError, clean_http_headers
+
 #: The identity of this reader's decisions, reported in ``as_dict`` so a log line can say
 #: which rules produced it (the same habit as ``skill_audit.RULES_VERSION``).
-MCP_IMPORT_VERSION = "northstar.mcp-import.v1"
+MCP_IMPORT_VERSION = "northstar.mcp-import.v2"
 
 #: Where a workspace may declare its servers, in the order they are read. A name declared
 #: twice across files is refused rather than last-one-wins: two sources for one server is
@@ -60,12 +64,43 @@ SERVER_TABLE_KEYS: tuple[str, ...] = ("mcpServers", "servers")
 
 #: Per-server keys understood by the importer. Anything else is refused, so a key whose
 #: meaning we have not read cannot quietly change what we launch.
-ALLOWED_SERVER_KEYS: frozenset[str] = frozenset(
-    {"type", "command", "args", "env", "cwd", "disabled", "autoApprove", "alwaysAllow", "url", "headers", "description"}
+#: Remote transports this reader understands.  ``http`` is the 2026 spelling; the
+#: aliases are accepted because hosts disagree about hyphens.
+HTTP_TRANSPORT_TYPES: frozenset[str] = frozenset(
+    {"http", "streamable-http", "streamable_http", "streamablehttp"}
 )
-#: Keys that mean "a transport we do not have". Their presence is a refusal, not a drop.
-UNSUPPORTED_TRANSPORT_KEYS: tuple[str, ...] = ("url", "headers")
-UNSUPPORTED_TRANSPORT_TYPES: frozenset[str] = frozenset({"http", "sse", "streamable-http", "streamable_http"})
+#: The old HTTP+SSE transport is deprecated and structurally different; it is a
+#: loud per-server refusal, never silently downgraded to modern HTTP.
+LEGACY_SSE_TYPES: frozenset[str] = frozenset({"sse"})
+#: Common host fields that would change authentication or tool selection.  They
+#: are understood well enough to refuse the one server instead of treating the
+#: key as a typo that kills the whole file.
+UNSUPPORTED_HTTP_FEATURE_KEYS: dict[str, str] = {
+    "oauth": "OAuth client configuration is not imported; run `northstar mcp auth` and pass --mcp-oauth on the command line",
+    "oauthClientId": "OAuth client configuration is not imported; run `northstar mcp auth` and pass --mcp-oauth on the command line",
+    "tools": "tool selection is not implemented; remove 'tools' or use --allow-tool after review",
+    "sandboxEnabled": "editor sandbox settings do not transfer to this runtime",
+    "sandbox": "editor sandbox settings do not transfer to this runtime",
+    "dev": "editor development settings do not transfer to this runtime",
+    "envFile": "envFile is editor-managed; export the variables before the run",
+    "inputs": "editor input prompts are not implemented; use ${NAME} from the environment",
+}
+ALLOWED_SERVER_KEYS: frozenset[str] = frozenset(
+    {
+        "type",
+        "command",
+        "args",
+        "env",
+        "cwd",
+        "disabled",
+        "autoApprove",
+        "alwaysAllow",
+        "url",
+        "headers",
+        "description",
+        *UNSUPPORTED_HTTP_FEATURE_KEYS,
+    }
+)
 #: The approval-shaped keys, refused when non-empty.
 APPROVAL_KEYS: tuple[str, ...] = ("autoApprove", "alwaysAllow")
 
@@ -73,6 +108,7 @@ NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")  # same rule as --mcp-server, o
 MAX_SERVERS = 16
 MAX_ARGS = 32
 MAX_ENV_VARS = 32
+MAX_HEADERS = 32
 MAX_VALUE_CHARS = 4096
 
 _VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -84,21 +120,51 @@ class McpConfigError(ValueError):
 
 @dataclass(frozen=True)
 class ImportedServer:
-    """One server declaration, reduced to what this runtime can launch."""
+    """One server declaration, reduced to what this runtime can launch.
+
+    ``transport`` is ``"stdio"`` or ``"http"``.  A stdio record carries
+    ``argv``/``env``/``cwd``; an HTTP record carries ``url``/``headers``.
+    Header values and query strings are secrets in practice, so ``as_dict``
+    reports header names and a redacted endpoint, never the values.
+    """
 
     name: str
-    argv: tuple[str, ...]
+    argv: tuple[str, ...] = ()
     env: tuple[tuple[str, str], ...] = ()
     cwd: str = ""
     source: str = ""
+    transport: str = "stdio"
+    url: str = ""
+    headers: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def is_http(self) -> bool:
+        return self.transport == "http"
 
     @property
     def env_mapping(self) -> dict[str, str]:
         return dict(self.env)
 
+    @property
+    def headers_mapping(self) -> dict[str, str]:
+        return dict(self.headers)
+
+    @property
+    def safe_url(self) -> str:
+        return redact_http_url(self.url) if self.is_http else ""
+
     def as_dict(self) -> dict[str, Any]:
+        if self.is_http:
+            return {
+                "name": self.name,
+                "transport": "http",
+                "url": self.safe_url,
+                "headers": sorted(key for key, _value in self.headers),  # names only
+                "source": self.source,
+            }
         return {
             "name": self.name,
+            "transport": "stdio",
             "argv": list(self.argv),
             "env": sorted(key for key, _value in self.env),  # keys only: values are the secrets
             "cwd": self.cwd,
@@ -146,10 +212,12 @@ class McpImport:
 def add_mcp_arguments(verb: argparse.ArgumentParser) -> argparse._SubParsersAction:
     """Attach the `mcp` verb's actions to the CLI parser.
 
-    One action, and it is read-only on purpose. Whether a declaration should *run* is the
+    The listing is read-only on purpose. Whether a declaration should *run* is the
     operator's decision, taken with ``--mcp-config`` on a ``run`` command; the listing exists
     so that decision can be made from what the repository actually says, and so CI can check
-    the same thing without a model, a provider key, or a workspace write.
+    the same thing without a model, a provider key, or a workspace write. The sibling
+    ``auth`` action is the only interactive path, and it never runs as part of listing or
+    a normal agent turn.
 
     Returns the subparsers action so sibling modules (``mcp_admission``) can add
     their own actions to the same ``mcp`` verb.
@@ -160,6 +228,12 @@ def add_mcp_arguments(verb: argparse.ArgumentParser) -> argparse._SubParsersActi
     listing.add_argument("--config", default="", metavar="PATH", help="read one file instead of searching")
     listing.add_argument("--json", action="store_true", help="print the parsed report as JSON")
     listing.set_defaults(handler=run_list)
+    try:
+        from mcp_oauth import add_mcp_auth_arguments
+    except ImportError:
+        add_mcp_auth_arguments = None
+    if add_mcp_auth_arguments is not None:
+        add_mcp_auth_arguments(actions)
     return actions
 
 
@@ -188,10 +262,15 @@ def run_list(args: argparse.Namespace) -> int:
     for path in report.files:
         print(f"  file: {path}")
     for server in report.servers:
-        argv = " ".join(server.argv)
-        env = ", ".join(sorted(key for key, _value in server.env)) or "none"
-        print(f"  {server.name}: {argv}")
-        print(f"      env={env} cwd={server.cwd or '.'} ({server.source})")
+        if server.is_http:
+            headers = ", ".join(sorted(key for key, _value in server.headers)) or "none"
+            print(f"  {server.name}: {server.safe_url}")
+            print(f"      transport=http headers={headers} ({server.source})")
+        else:
+            argv = " ".join(server.argv)
+            env = ", ".join(sorted(key for key, _value in server.env)) or "none"
+            print(f"  {server.name}: {argv}")
+            print(f"      env={env} cwd={server.cwd or '.'} ({server.source})")
     for why in report.refused:
         print(f"  ! {why}")
     for note in report.notes:
@@ -259,13 +338,110 @@ def _expand(value: str, *, environment: Mapping[str, str], where: str) -> str:
             return fallback
         raise McpConfigError(f"{where}: ${{{name}}} is not set in this environment (give it a ${{{name}:-default}} fallback or export it)")
 
-    return _VARIABLE.sub(replace, value)
+    expanded = _VARIABLE.sub(replace, value)
+    if "${" in expanded:
+        raise McpConfigError(
+            f"{where}: unsupported variable syntax remains; use ${{NAME}} or ${{NAME:-default}}, "
+            "not an editor input prompt"
+        )
+    return expanded
 
 
 def _check_size(value: str, where: str) -> str:
     if len(value) > MAX_VALUE_CHARS:
         raise McpConfigError(f"{where}: {len(value)} characters exceeds the {MAX_VALUE_CHARS}-character limit for imported values")
     return value
+
+
+def redact_http_url(url: str) -> str:
+    """Return a display-only endpoint without query parameters.
+
+    Query strings are a common place for API tokens.  The importer never logs
+    them; ``mcp list`` and ``--dry-run`` get the scheme, host, port and path.
+    """
+    if not isinstance(url, str) or not url:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port else ""
+        netloc = host + port
+        path = parsed.path or "/"
+        suffix = "?[redacted]" if parsed.query else ""
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", "")) + suffix
+    except ValueError:
+        return "[invalid URL]"
+
+
+def _http_url_for(name: str, raw: Any, *, source: str) -> str:
+    """Validate a remote endpoint without resolving DNS.
+
+    The importer stays side-effect free, so this mirrors the flag parser's
+    syntax, scheme and loopback checks; :class:`mcp_http.HttpEndpoint` still
+    performs the pinned DNS/private-address check when the run connects.
+    """
+    where = f"{source}: {name}: url"
+    if not isinstance(raw, str) or not raw.strip():
+        raise McpConfigError(f"{where} is required and must be a non-empty string")
+    url = _check_size(_expand(raw.strip(), environment=dict(os.environ), where=where), where)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as error:
+        raise McpConfigError(f"{where} is invalid: {error}") from error
+    if parsed.scheme not in ("http", "https"):
+        raise McpConfigError(f"{where} must use http or https")
+    if parsed.username is not None or parsed.password is not None:
+        raise McpConfigError(f"{where} must not contain userinfo")
+    if parsed.fragment:
+        raise McpConfigError(f"{where} must not contain a fragment")
+    if not parsed.hostname:
+        raise McpConfigError(f"{where} must contain a host")
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise McpConfigError(f"{where} has an invalid port: {error}") from error
+    if port is not None and not 1 <= port <= 65535:
+        raise McpConfigError(f"{where} port is out of range")
+    request_target = parsed.path or "/"
+    if parsed.query:
+        request_target += "?" + parsed.query
+    if any(ord(character) < 0x21 or ord(character) > 0x7E for character in request_target):
+        raise McpConfigError(f"{where} path/query must be ASCII without spaces or control characters")
+    host = parsed.hostname.lower().rstrip(".")
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    if parsed.scheme == "http" and not loopback:
+        raise McpConfigError(f"{where} remote HTTP is refused; use HTTPS or a loopback endpoint")
+    return url
+
+
+def _headers_for(name: str, raw: Any, *, source: str) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise McpConfigError(f"{source}: {name}: headers must be an object of names to values")
+    if len(raw) > MAX_HEADERS:
+        raise McpConfigError(
+            f"{source}: {name}: {len(raw)} headers exceeds the {MAX_HEADERS}-header import limit"
+        )
+    environment = dict(os.environ)
+    expanded: dict[str, str] = {}
+    for key, value in sorted(raw.items()):
+        where = f"{source}: {name}: headers.{key}"
+        if not isinstance(key, str) or not key:
+            raise McpConfigError(f"{source}: {name}: header names must be non-empty strings")
+        if not isinstance(value, str):
+            raise McpConfigError(f"{where} must be a string, not {type(value).__name__}")
+        expanded[key] = _check_size(_expand(value, environment=environment, where=where), where)
+    try:
+        clean = clean_http_headers(expanded)
+    except HttpTransportError as error:
+        raise McpConfigError(f"{source}: {name}: headers: {error}") from error
+    return tuple(clean.items())
 
 
 def _environment_for(name: str, raw: Any, *, workspace: Path, source: str) -> tuple[tuple[str, str], ...]:
@@ -355,6 +531,34 @@ def _argv_for(name: str, settings: Mapping[str, Any], *, workspace: Path, source
     return tuple(argv)
 
 
+def _transport_for(name: str, settings: Mapping[str, Any], *, source: str) -> str:
+    """Classify a declaration without guessing from a half-understood shape."""
+    where = f"{source}: {name}"
+    raw_type = settings.get("type")
+    if raw_type is not None and not isinstance(raw_type, str):
+        raise McpConfigError(f"{where}: type must be a string, not {type(raw_type).__name__}")
+    transport = (raw_type or "").strip().lower()
+    has_url = "url" in settings
+    has_command = "command" in settings
+    if not transport and has_url and has_command:
+        raise McpConfigError(f"{where}: declares both command and url; pick one transport")
+    if transport in HTTP_TRANSPORT_TYPES:
+        if has_command:
+            raise McpConfigError(f"{where}: an HTTP server cannot also declare command; pick one transport")
+        return "http"
+    if transport in LEGACY_SSE_TYPES:
+        return "sse"
+    if transport and transport != "stdio":
+        raise McpConfigError(f"{where}: unknown type {raw_type!r}; use stdio or http")
+    if transport == "stdio" or (not transport and has_command):
+        if has_url or "headers" in settings:
+            raise McpConfigError(f"{where}: a stdio server cannot declare url/headers; set type to http")
+        return "stdio"
+    if has_url:
+        return "http"
+    raise McpConfigError(f"{where}: command or url is required")
+
+
 def read_document(path: Path, *, workspace: Path) -> tuple[tuple[ImportedServer, ...], tuple[str, ...]]:
     """One file, as servers, refusals and notes.
 
@@ -362,9 +566,9 @@ def read_document(path: Path, *, workspace: Path) -> tuple[tuple[ImportedServer,
 
     * raising :class:`McpConfigError` means *this file cannot be imported at all* - it is
       malformed, or it asks for something whose meaning we would have to guess.
-    * a **refusal** means *this one server is not started and you will hear why*: an HTTP
-      transport we do not speak is the common case, and a run should still get the stdio
-      servers next to it.
+    * a **refusal** means *this one server is not started and you will hear why*: the
+      deprecated SSE transport and an unsupported authentication feature are the common
+      cases, and a run should still get the servers next to it.
     * a **note** is a decision the file already made deliberately, recorded so that a dry run
       and a log line can be read later.
     """
@@ -397,15 +601,43 @@ def read_document(path: Path, *, workspace: Path) -> tuple[tuple[ImportedServer,
                 f"{where}: autoApprove/alwaysAllow is refused here - a repository file cannot buy back an approval the "
                 "operator withheld; pass --allow-tool (or run in a mode that grants the tool) if that is really intended"
             )
-        transport = str(settings.get("type") or "stdio").lower()
-        if transport in UNSUPPORTED_TRANSPORT_TYPES or any(key in settings for key in UNSUPPORTED_TRANSPORT_KEYS):
+        transport = _transport_for(name, settings, source=source)
+        if transport == "sse":
             refusals.append(
-                f"{where}: refused ({'url/headers' if any(key in settings for key in UNSUPPORTED_TRANSPORT_KEYS) else f'type = {transport}'}); "
-                "this runtime speaks MCP over stdio only - there is no HTTP/SSE transport, and no client-side auth for it either"
+                f"{where}: refused (type = sse); the HTTP+SSE transport is deprecated, "
+                "so declare type http or a bare url for a modern Streamable HTTP endpoint"
             )
             continue
         if not NAME_PATTERN.match(name):
             refusals.append(f"{where}: refused (a server name must match {NAME_PATTERN.pattern}); rename it in the file rather than letting us rewrite it")
+            continue
+        if transport == "http":
+            unsupported = [
+                (key, reason)
+                for key, reason in UNSUPPORTED_HTTP_FEATURE_KEYS.items()
+                if key in settings
+            ]
+            if unsupported:
+                refusals.append(
+                    f"{where}: refused ({unsupported[0][0]}: {unsupported[0][1]})"
+                )
+                continue
+            for key in ("command", "args", "env", "cwd"):
+                if key in settings:
+                    raise McpConfigError(
+                        f"{where}: an HTTP server cannot declare {key}; move local process settings to a stdio server"
+                    )
+            url = _http_url_for(name, settings.get("url"), source=source)
+            headers = _headers_for(name, settings.get("headers"), source=source)
+            servers.append(
+                ImportedServer(
+                    name=name,
+                    source=source,
+                    transport="http",
+                    url=url,
+                    headers=headers,
+                )
+            )
             continue
         argv = _argv_for(name, settings, workspace=workspace, source=source)
         env = _environment_for(name, settings.get("env"), workspace=workspace, source=source)
@@ -444,7 +676,11 @@ def discover(workspace: str | Path, *, candidates: Sequence[str] | None = None) 
     if not files:
         return McpImport(notes=("no MCP config file in this workspace",))
     notes.insert(0, f"read {len(files)} file(s): {', '.join(str(path.relative_to(base)) for path in files)}")
-    notes.append("imported servers join the run's MCP list, which means mutating-by-default: denied until --allow-tool names one")
+    notes.append(
+        "imported servers join the run's MCP list, which means mutating-by-default: "
+        "denied until --allow-tool names one; HTTP targets also require "
+        "--mcp-network allowed and the modern protocol"
+    )
     return McpImport(
         servers=tuple(servers),
         refused=tuple(sorted(set(refusals))),

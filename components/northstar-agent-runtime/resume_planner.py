@@ -18,8 +18,7 @@ from permissions import digest_arguments
 from providers.base import AssistantMessage, ToolResultBlock, ToolUseBlock, UserMessage
 from resume_approval import ResumeApproval
 from step_journal import ToolStep, make_tool_step
-from tool_effects import AT_MOST_ONCE, IDEMPOTENT, resolve_effect_semantics
-from tools.parallel import is_parallel_safe_spec
+from tool_effects import AT_MOST_ONCE, IDEMPOTENT, READ_ONLY, resolve_effect_semantics
 
 
 class ResumeConflictError(ValueError):
@@ -289,7 +288,9 @@ def _result_digest(event: JournalEvent | None) -> str | None:
 
 
 def _is_read_only(spec: Any) -> bool:
-    return is_parallel_safe_spec(spec)
+    # Effect semantics, not permission mutability: a trusted MCP readOnlyHint
+    # tool stays mutating for --allow-tool but is safe to retry as a read.
+    return resolve_effect_semantics(spec) == READ_ONLY
 
 
 def _lookup_spec(tool_specs: Mapping[str, Any] | Any, name: str) -> Any:

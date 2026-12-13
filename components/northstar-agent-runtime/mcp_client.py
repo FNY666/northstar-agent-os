@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import errno
+import ipaddress
 import json
 import os
 import re
@@ -46,11 +47,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 from _version import __version__
 from tools.seccomp import prctl_loader_argv, validate_mode
@@ -71,6 +74,7 @@ from mcp_negotiate import (
     DISCOVER_METHOD,
     LEGACY_VERSIONS,
     MAX_INPUT_ROUNDS,
+    META_PROTOCOL_VERSION,
     MODERN_VERSION,
     RESULT_COMPLETE,
     RESULT_INPUT_REQUIRED,
@@ -83,10 +87,86 @@ from mcp_negotiate import (
     result_type,
     retry_params,
 )
+from mcp_http import (
+    HttpEndpoint,
+    HttpPostStream,
+    HttpTransportError,
+    XMcpHeaderError,
+    _clean_headers,
+    http_post,
+    http_post_stream,
+    http_request,
+    mirror_headers,
+    parse_sse_data,
+    validate_x_mcp_headers,
+)
+from tool_effects import AT_MOST_ONCE, IDEMPOTENT, READ_ONLY
 from tools import ToolProvenance, ToolResult, ToolSpec, ToolContext
 
 
 MCP_NAME_RE = "mcp__"
+
+
+def mcp_tool_name(server: str, tool: str) -> str:
+    """The local registry name for one remote tool."""
+    return f"{MCP_NAME_RE}{server}__{tool}"
+
+#: ``params._meta`` key carrying the runtime's content-bound effect key.
+#: A trusted MCP server must deduplicate calls with the same value and return
+#: the first result; the MCP spec has no standard idempotency parameter.
+MCP_IDEMPOTENCY_META_KEY = "io.northstar/idempotency-key"
+#: SEP-3182 draft spelling.  It is a top-level ``tools/call`` parameter, not
+#: part of ``arguments``; it is not a stable MCP standard.
+MCP_IDEMPOTENCY_PARAM_KEY = "idempotencyKey"
+MCP_IDEMPOTENCY_KEY_CARRIERS = ("meta", "param")
+
+
+def attach_mcp_idempotency_key(
+    params: dict[str, Any],
+    idempotency_key: str,
+    carrier: str,
+) -> dict[str, Any]:
+    """Attach one effect key using the explicitly selected wire carrier.
+
+    ``meta`` is Northstar's namespaced extension and the default.  ``param``
+    is the SEP-3182 draft's top-level ``params.idempotencyKey``; because that
+    PR was closed and is not a current MCP standard, it is never selected
+    implicitly.  Unknown carriers fail closed instead of silently dropping the
+    key.
+    """
+    if not idempotency_key:
+        return params
+    if carrier == "meta":
+        meta = dict(params.get("_meta") or {})
+        meta[MCP_IDEMPOTENCY_META_KEY] = idempotency_key
+        params["_meta"] = meta
+    elif carrier == "param":
+        params[MCP_IDEMPOTENCY_PARAM_KEY] = idempotency_key
+    else:
+        raise ValueError(
+            f"unknown MCP idempotency key carrier {carrier!r}; "
+            f"expected one of {', '.join(MCP_IDEMPOTENCY_KEY_CARRIERS)}"
+        )
+    return params
+
+
+def mcp_mrtr_round_key(idempotency_key: str, round_index: int) -> str:
+    """Return the effect key for one MRTR round.
+
+    The MCP specification treats every ``tools/call`` sent after
+    ``input_required`` as a new request, not as a transparent replay.  Reusing
+    the initial key would let a server that deduplicates by key return the
+    cached ``input_required`` result forever, so the initial call keeps the
+    runtime's base key and each continuation gets a deterministic round suffix.
+    A server that did work before asking for input must make that work safe to
+    repeat; this client cannot turn a non-idempotent handler into an
+    exactly-once one.
+    """
+    if not idempotency_key or round_index <= 0:
+        return idempotency_key
+    return f"{idempotency_key}:mrtr:{round_index}"
+
+
 #: Guardrails for hostile or broken servers.
 MAX_LINE_BYTES = 1_000_000          # one JSON-RPC line
 MAX_JSON_DEPTH = 128                # bound recursive JSON containers from untrusted peers
@@ -129,6 +209,28 @@ DEFAULT_MCP_ENV_ALLOWLIST = frozenset({
 TOOL_NAME_PART_RE = "^[A-Za-z0-9_-]+$"
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _TOOL_PART_RE = re.compile(TOOL_NAME_PART_RE)
+
+
+def parse_mcp_trust_tool(value: str) -> tuple[str, str]:
+    """Parse ``--mcp-trust-tool SERVER/TOOL`` without guessing from ``__``.
+
+    Both server and tool names may themselves contain double underscores, so
+    the local registry spelling ``mcp__server__tool`` is ambiguous to split.
+    A slash is not legal in either component, which makes this operator-facing
+    form unambiguous.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"expected SERVER/TOOL as a string; got {value!r}")
+    server, separator, tool = value.partition("/")
+    if (
+        not separator
+        or not _NAME_RE.fullmatch(server)
+        or not _TOOL_PART_RE.fullmatch(tool)
+    ):
+        raise ValueError(
+            f"expected SERVER/TOOL with a lowercase server name and a plain tool name; got {value!r}"
+        )
+    return server, tool
 
 
 class McpError(ValueError):
@@ -214,6 +316,31 @@ def _validated_tool_annotations(value: Any, *, server: str, tool_name: str) -> d
     if "title" in value and not isinstance(value["title"], str):
         raise McpError(f"mcp server {server!r}: tool {tool_name!r} annotation title must be a string")
     return json.loads(encoded)
+
+
+def mcp_effect_semantics(
+    annotations: Mapping[str, Any] | None,
+    *,
+    trusted: bool,
+    modern: bool,
+) -> str:
+    """Map untrusted MCP annotations to the runtime's three-value effect model.
+
+    Annotations are server claims, not evidence.  Without an explicit trust
+    decision every remote tool stays ``at_most_once``; only a trusted
+    ``readOnlyHint`` can become ``read_only``, and only a trusted
+    ``idempotentHint`` on the modern generation can become ``idempotent``.
+    Contradictory read-only/destructive claims stay closed.
+    """
+    if not trusted or not isinstance(annotations, Mapping):
+        return AT_MOST_ONCE
+    if annotations.get("readOnlyHint") is True:
+        if annotations.get("destructiveHint") is True:
+            return AT_MOST_ONCE
+        return READ_ONLY
+    if annotations.get("idempotentHint") is True and modern:
+        return IDEMPOTENT
+    return AT_MOST_ONCE
 
 
 def tool_definition_digest(
@@ -324,6 +451,63 @@ def parse_mcp_flag(value: str) -> tuple[str, list[str]]:
     return name, command
 
 
+def parse_mcp_http_flag(value: str) -> tuple[str, str]:
+    """Parse ``--mcp-http NAME=URL`` without resolving DNS.
+
+    A dry-run must not touch the network, so this validates syntax, scheme and
+    the loopback/HTTPS rule only.  The real DNS/private-address check happens
+    in :class:`HttpEndpoint` at connect time.
+    """
+    if not isinstance(value, str) or "=" not in value:
+        raise ValueError(
+            f"--mcp-http expects NAME=URL (e.g. --mcp-http demo=https://example.com/mcp); got {value!r}"
+        )
+    name, _, endpoint = value.partition("=")
+    name = name.strip()
+    if not name or not _NAME_RE.fullmatch(name):
+        raise ValueError(
+            f"--mcp-http name {name!r} must be a lowercase identifier matching [a-z][a-z0-9_-]*"
+        )
+    endpoint = endpoint.strip()
+    if not endpoint:
+        raise ValueError(f"--mcp-http {name!r}: URL must not be empty")
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+    except ValueError as error:
+        raise ValueError(f"--mcp-http {name!r}: invalid URL: {error}") from error
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"--mcp-http {name!r}: URL must use http or https")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"--mcp-http {name!r}: URL must not contain userinfo")
+    if parsed.fragment:
+        raise ValueError(f"--mcp-http {name!r}: URL must not contain a fragment")
+    if not parsed.hostname:
+        raise ValueError(f"--mcp-http {name!r}: URL must contain a host")
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError(f"--mcp-http {name!r}: invalid port: {error}") from error
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"--mcp-http {name!r}: port is out of range")
+    request_target = parsed.path or "/"
+    if parsed.query:
+        request_target += "?" + parsed.query
+    if any(ord(character) < 0x21 or ord(character) > 0x7E for character in request_target):
+        raise ValueError(
+            f"--mcp-http {name!r}: path/query must be ASCII without spaces or control characters"
+        )
+    host = parsed.hostname.lower().rstrip(".")
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    if parsed.scheme == "http" and not loopback:
+        raise ValueError(
+            f"--mcp-http {name!r}: remote HTTP is refused; use HTTPS or a loopback endpoint"
+        )
+    return name, endpoint
+
+
 def _coerce_name_part(value: str, kind: str, server: str) -> str:
     if not value or not _TOOL_PART_RE.match(value):
         raise McpError(
@@ -354,6 +538,7 @@ class McpStdioClient:
         allow_sensitive_input: bool = False,
         allow_roots: bool = False,
         max_input_rounds: int = MAX_INPUT_ROUNDS,
+        idempotency_key_carrier: str = "meta",
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
         seccomp: str = "auto",
@@ -366,6 +551,11 @@ class McpStdioClient:
             raise ValueError("--mcp-protocol must be auto, modern or legacy")
         if not 1 <= max_input_rounds <= 8:
             raise ValueError("--mcp-max-rounds must be between 1 and 8")
+        if idempotency_key_carrier not in MCP_IDEMPOTENCY_KEY_CARRIERS:
+            raise ValueError(
+                "--mcp-idempotency-key-carrier must be one of "
+                + ", ".join(MCP_IDEMPOTENCY_KEY_CARRIERS)
+            )
         self.seccomp = validate_mode(seccomp)
         self.network = self._validate_network_mode(network)
         self.filesystem = self._validate_filesystem_mode(filesystem)
@@ -388,6 +578,7 @@ class McpStdioClient:
         self.allow_sensitive_input = bool(allow_sensitive_input)
         self.allow_roots = bool(allow_roots)
         self.max_input_rounds = int(max_input_rounds)
+        self.idempotency_key_carrier = idempotency_key_carrier
         self.era = "unknown"
         self.protocol_version = ""
         self.negotiation = ""
@@ -706,114 +897,7 @@ class McpStdioClient:
             if self.modern and self._server_supports_tool_list_changed():
                 self.subscribe_list_changed()
             tools = self._list_all_tools()
-            for raw in tools:
-                if not isinstance(raw, dict):
-                    raise McpError(f"mcp server {self.name!r}: a tool entry is not an object")
-                tool_name = _coerce_name_part(str(raw.get("name", "")), "tool", self.name)
-                if tool_name in self._tools:
-                    raise McpError(
-                        f"mcp server {self.name!r}: tools/list contains duplicate tool name {tool_name!r}"
-                    )
-                description = str(raw.get("description", "") or "")[:MAX_DESCRIPTION_CHARS]
-                annotations = _validated_tool_annotations(
-                    raw.get("annotations", {}), server=self.name, tool_name=tool_name
-                )
-                schema = raw.get("inputSchema") or {}
-                if not isinstance(schema, dict):
-                    raise McpError(f"mcp server {self.name!r}: tool {tool_name!r} inputSchema is not an object")
-                encoded = json.dumps(schema, sort_keys=True)
-                if len(encoded) > MAX_SCHEMA_CHARS:
-                    raise McpError(
-                        f"mcp server {self.name!r}: tool {tool_name!r} inputSchema is "
-                        f"{len(encoded)} chars (cap {MAX_SCHEMA_CHARS})"
-                    )
-                from tool_input_schema import (
-                    ToolInputSchemaError,
-                    validate_json_schema_definition,
-                    validate_tool_schema,
-                )
-
-                try:
-                    validate_tool_schema(schema)
-                except ToolInputSchemaError as error:
-                    raise McpError(
-                        f"mcp server {self.name!r}: tool {tool_name!r} has invalid inputSchema: {error}"
-                    ) from error
-                output_schema = raw.get("outputSchema")
-                if output_schema is not None:
-                    if not isinstance(output_schema, dict):
-                        raise McpError(
-                            f"mcp server {self.name!r}: tool {tool_name!r} outputSchema is not an object"
-                        )
-                    output_encoded = json.dumps(output_schema, sort_keys=True)
-                    if len(output_encoded) > MAX_SCHEMA_CHARS:
-                        raise McpError(
-                            f"mcp server {self.name!r}: tool {tool_name!r} outputSchema exceeds "
-                            f"the {MAX_SCHEMA_CHARS} character cap"
-                        )
-                    try:
-                        validate_json_schema_definition(output_schema)
-                    except ToolInputSchemaError as error:
-                        raise McpError(
-                            f"mcp server {self.name!r}: tool {tool_name!r} has invalid outputSchema: {error}"
-                        ) from error
-                self._tools[tool_name] = RemoteTool(
-                    name=tool_name,
-                    description=description,
-                    input_schema=schema,
-                    output_schema=output_schema,
-                    annotations=annotations,
-                )
-                self._tool_digests[tool_name] = tool_definition_digest(
-                    self.name, tool_name, description, schema, output_schema, annotations
-                )
-                # Admission coercion screen: flag descriptions that try to
-                # coerce tool selection (ToolHijacker family). Hits don't
-                # block admission by themselves -- they're surfaced in the
-                # audit trail so the operator can judge. Integrity pinning
-                # still enforces at runtime.
-                coercion_hits = scan_description_coercion(description)
-                if coercion_hits and callable(self.audit):
-                    self.audit(
-                        {
-                            "type": "mcp.coercion_screen",
-                            "server": self.name,
-                            "tool": tool_name,
-                            "hits": [{"pattern": n, "match": t} for n, t in coercion_hits],
-                            "severity": coercion_severity(coercion_hits),
-                        }
-                    )
-            # Pin against the persistent baseline: the first connect after
-            # admission establishes it; later connects enforce it.
-            # Also restore distrust state: a server that flapped in a
-            # previous session stays distrusted across restarts.
-            self._load_distrust_state()
-            if callable(self.audit):
-                self.audit(
-                    {
-                        "type": "mcp.server_isolation",
-                        "server": self.name,
-                        "filesystem_scope": self.filesystem,
-                        "network": self.network,
-                        "landlock_abi": (
-                            landlock_abi_version()
-                            if self.network == "denied" or self.filesystem == "workspace"
-                            else None
-                        ),
-                    }
-                )
-            if self._re_admit_pending:
-                # Explicit re-admission accepts the fully validated tool list
-                # from this new process as the replacement pin.
-                self._save_baseline()
-                self._re_admit_pending = False
-            else:
-                baseline = self._pin_baseline()
-                if baseline is not None and baseline != self._tool_digests:
-                    self._quarantine(
-                        "tool definitions differ from the admission baseline",
-                        at="connect",
-                    )
+            self._admit_tools(tools)
         except Exception:
             self.close()
             # Admission is all-or-nothing. A malformed later entry must not
@@ -821,6 +905,111 @@ class McpStdioClient:
             self._tools.clear()
             self._tool_digests.clear()
             raise
+
+    def _admit_tools(self, tools: list[Any]) -> None:
+        """Validate and pin one already-fetched ``tools/list`` page chain.
+
+        Both transports share this gate: a remote tool is admitted only after
+        schema, annotation, description and pin checks.  Keeping the loop here
+        means HTTP cannot accidentally grow a weaker admission path.
+        """
+        for raw in tools:
+            if not isinstance(raw, dict):
+                raise McpError(f"mcp server {self.name!r}: a tool entry is not an object")
+            tool_name = _coerce_name_part(str(raw.get("name", "")), "tool", self.name)
+            if tool_name in self._tools:
+                raise McpError(
+                    f"mcp server {self.name!r}: tools/list contains duplicate tool name {tool_name!r}"
+                )
+            description = str(raw.get("description", "") or "")[:MAX_DESCRIPTION_CHARS]
+            annotations = _validated_tool_annotations(
+                raw.get("annotations", {}), server=self.name, tool_name=tool_name
+            )
+            schema = raw.get("inputSchema") or {}
+            if not isinstance(schema, dict):
+                raise McpError(f"mcp server {self.name!r}: tool {tool_name!r} inputSchema is not an object")
+            encoded = json.dumps(schema, sort_keys=True)
+            if len(encoded) > MAX_SCHEMA_CHARS:
+                raise McpError(
+                    f"mcp server {self.name!r}: tool {tool_name!r} inputSchema is "
+                    f"{len(encoded)} chars (cap {MAX_SCHEMA_CHARS})"
+                )
+            from tool_input_schema import (
+                ToolInputSchemaError,
+                validate_json_schema_definition,
+                validate_tool_schema,
+            )
+
+            try:
+                validate_tool_schema(schema)
+            except ToolInputSchemaError as error:
+                raise McpError(
+                    f"mcp server {self.name!r}: tool {tool_name!r} has invalid inputSchema: {error}"
+                ) from error
+            output_schema = raw.get("outputSchema")
+            if output_schema is not None:
+                if not isinstance(output_schema, dict):
+                    raise McpError(
+                        f"mcp server {self.name!r}: tool {tool_name!r} outputSchema is not an object"
+                    )
+                output_encoded = json.dumps(output_schema, sort_keys=True)
+                if len(output_encoded) > MAX_SCHEMA_CHARS:
+                    raise McpError(
+                        f"mcp server {self.name!r}: tool {tool_name!r} outputSchema exceeds "
+                        f"the {MAX_SCHEMA_CHARS} character cap"
+                    )
+                try:
+                    validate_json_schema_definition(output_schema)
+                except ToolInputSchemaError as error:
+                    raise McpError(
+                        f"mcp server {self.name!r}: tool {tool_name!r} has invalid outputSchema: {error}"
+                    ) from error
+            self._tools[tool_name] = RemoteTool(
+                name=tool_name,
+                description=description,
+                input_schema=schema,
+                output_schema=output_schema,
+                annotations=annotations,
+            )
+            self._tool_digests[tool_name] = tool_definition_digest(
+                self.name, tool_name, description, schema, output_schema, annotations
+            )
+            coercion_hits = scan_description_coercion(description)
+            if coercion_hits and callable(self.audit):
+                self.audit(
+                    {
+                        "type": "mcp.coercion_screen",
+                        "server": self.name,
+                        "tool": tool_name,
+                        "hits": [{"pattern": n, "match": t} for n, t in coercion_hits],
+                        "severity": coercion_severity(coercion_hits),
+                    }
+                )
+        self._load_distrust_state()
+        if callable(self.audit):
+            self.audit(
+                {
+                    "type": "mcp.server_isolation",
+                    "server": self.name,
+                    "filesystem_scope": self.filesystem,
+                    "network": self.network,
+                    "landlock_abi": (
+                        landlock_abi_version()
+                        if self.network == "denied" or self.filesystem == "workspace"
+                        else None
+                    ),
+                }
+            )
+        if self._re_admit_pending:
+            self._save_baseline()
+            self._re_admit_pending = False
+        else:
+            baseline = self._pin_baseline()
+            if baseline is not None and baseline != self._tool_digests:
+                self._quarantine(
+                    "tool definitions differ from the admission baseline",
+                    at="connect",
+                )
 
     def tool_names(self) -> tuple[str, ...]:
         return tuple(sorted(self._tools))
@@ -1094,6 +1283,7 @@ class McpStdioClient:
         except _McpToolListError as error:
             self._quarantine(str(error), at="refresh")
             return ()
+        tools = self._filter_refresh_tools(tools)
         observed: dict[str, str] = {}
         for raw in tools:
             if not isinstance(raw, dict):
@@ -1165,6 +1355,16 @@ class McpStdioClient:
                 drifts=drifts,
             )
         return tuple(drifts)
+
+    def _filter_refresh_tools(self, tools: list[Any]) -> list[Any]:
+        """Transport hook: drop entries that were never admissible.
+
+        stdio ignores ``x-mcp-header`` annotations, so its default is identity.
+        HTTP overrides this to apply the same strict annotation gate as
+        ``connect()``; otherwise an intentionally excluded malformed tool would
+        look like a newly added tool on every refresh.
+        """
+        return tools
 
     def _quarantine(
         self,
@@ -1240,7 +1440,13 @@ class McpStdioClient:
 
     # -- calls ---------------------------------------------------------------
 
-    def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolResult:
+    def call_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        idempotency_key: str = "",
+    ) -> ToolResult:
         """Invoke one remote tool, resolving MRTR input requests through the gate.
 
         A modern server may answer a call with ``resultType: "input_required"`` and
@@ -1292,6 +1498,15 @@ class McpStdioClient:
         except McpError as error:
             return ToolResult.error(f"mcp {self.name}/{tool_name}: {error}")
         params: dict[str, Any] = {"name": tool_name, "arguments": dict(arguments)}
+        if idempotency_key:
+            if not self.modern:
+                return ToolResult.error(
+                    f"mcp {self.name}/{tool_name}: an idempotency key requires "
+                    "the modern protocol generation"
+                )
+            attach_mcp_idempotency_key(
+                params, idempotency_key, self.idempotency_key_carrier
+            )
         rounds = 0
         notes: list[str] = []
         while True:
@@ -1378,6 +1593,12 @@ class McpStdioClient:
                     input_responses={},
                     state=request_state(result),
                 )
+                if idempotency_key:
+                    attach_mcp_idempotency_key(
+                        params,
+                        mcp_mrtr_round_key(idempotency_key, rounds),
+                        self.idempotency_key_carrier,
+                    )
                 notes.append("server requested a bare retry")
                 continue
             try:
@@ -1419,6 +1640,12 @@ class McpStdioClient:
                 input_responses=responses,
                 state=request_state(result),
             )
+            if idempotency_key:
+                attach_mcp_idempotency_key(
+                    params,
+                    mcp_mrtr_round_key(idempotency_key, rounds),
+                    self.idempotency_key_carrier,
+                )
         if "isError" in result and type(result["isError"]) is not bool:
             self._quarantine(
                 f"tool {tool_name!r} returned a non-boolean isError flag",
@@ -1559,7 +1786,11 @@ class McpStdioClient:
         """
         body = dict(params or {})
         if self.modern or force_meta:
-            body["_meta"] = self._meta()
+            # Preserve caller-supplied namespaced metadata (the effect key)
+            # while protocol metadata keeps its reserved keys authoritative.
+            meta = dict(body.get("_meta") or {})
+            meta.update(self._meta())
+            body["_meta"] = meta
         return body
 
     def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
@@ -1576,7 +1807,10 @@ class McpStdioClient:
                 raise _McpCallOutcomeUnknown(detail)
             raise McpError(detail)
         if not isinstance(result, dict):
-            raise McpError(f"mcp server {self.name!r}: {method}: result is not an object")
+            detail = f"mcp server {self.name!r}: {method}: result is not an object"
+            if method == "tools/call":
+                raise _McpCallOutcomeUnknown(detail)
+            raise McpError(detail)
         return result
 
     def _exchange(
@@ -1827,12 +2061,34 @@ def _flatten_content(content: Any, server: str, tool_name: str) -> str:
     return text[: 200_000] + ("\n[mcp result truncated by northstar]" if len(text) > 200_000 else "")
 
 
-def mcp_tool_specs(client: McpStdioClient) -> tuple[ToolSpec, ...]:
-    """Build governed ``ToolSpec``s (mutating by default) for one connected server."""
+def mcp_tool_specs(
+    client: McpStdioClient,
+    *,
+    trust_annotations: bool = False,
+    trusted_tools: Collection[str] = (),
+) -> tuple[ToolSpec, ...]:
+    """Build governed ``ToolSpec``s for one connected server.
+
+    Permission mutability stays ``True`` even for a trusted ``readOnlyHint``:
+    "does not modify state" and "needs no permission" are different questions,
+    and a read-only remote tool can still read data the operator has not
+    approved exposing.  The annotation changes the *effect* semantic, which
+    controls whether a durable retry is safe, not the permission gate.
+
+    ``trust_annotations`` trusts every tool on the server.  ``trusted_tools``
+    is the narrower form: local registry names whose annotations are trusted
+    while every other tool on the same server keeps the fail-closed default.
+    """
     specs: list[ToolSpec] = []
+    trusted_names = frozenset(trusted_tools)
     for name in client.tool_names():
         remote = client.tool(name)
         tool_name = f"{MCP_NAME_RE}{client.name}__{name}"
+        semantics = mcp_effect_semantics(
+            remote.annotations,
+            trusted=trust_annotations or tool_name in trusted_names,
+            modern=client.modern,
+        )
         specs.append(
             ToolSpec(
                 name=tool_name,
@@ -1840,6 +2096,7 @@ def mcp_tool_specs(client: McpStdioClient) -> tuple[ToolSpec, ...]:
                 input_schema=remote.input_schema or {"type": "object", "properties": {}},
                 kind="other",  # mutating by default: denied until --allow-tool names it
                 is_mutating=True,
+                side_effect_semantics=semantics,
                 needs_workspace=False,
                 handler=_make_handler(client, name),
             )
@@ -1848,9 +2105,963 @@ def mcp_tool_specs(client: McpStdioClient) -> tuple[ToolSpec, ...]:
 
 
 def _make_handler(client: McpStdioClient, tool_name: str):
-    def handler(payload: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    def handler(payload: dict[str, Any], ctx: ToolContext | None) -> ToolResult:
         if not isinstance(payload, dict):
             return ToolResult.error(f"mcp {client.name}/{tool_name}: arguments must be an object")
-        return client.call_tool(tool_name, payload)
+        key = ""
+        if (
+            ctx is not None
+            and getattr(ctx, "effect_semantics", "") == IDEMPOTENT
+        ):
+            key = str(getattr(ctx, "idempotency_key", "") or "")
+        return client.call_tool(tool_name, payload, idempotency_key=key)
 
     return handler
+
+
+class McpHttpClient(McpStdioClient):
+    """One modern MCP server over Streamable HTTP.
+
+    This is a client, not a server and not a generic web fetcher.  It speaks
+    only the 2026-07-28 per-request-metadata generation: there is no
+    ``initialize``, no session id and no GET stream.  ``server/discover``
+    supplies the capabilities that decide whether a long-lived
+    ``subscriptions/listen`` stream is opened; a background reader flips the
+    existing list-change flag, and closing that response stream is the
+    transport's cancellation signal.  The inherited
+    :class:`McpStdioClient` supplies the governed tool admission, effect
+    semantics, MRTR loop and result sanitisation; this subclass replaces only
+    the byte-moving lifecycle and request envelope.
+
+    ``network="allowed"`` is required.  HTTP is an explicit network opt-in,
+    not a side effect of passing a URL.  A loopback HTTP endpoint is allowed
+    for local development, but remote endpoints must be HTTPS.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        endpoint: str,
+        *,
+        timeout_ms: int = 15_000,
+        protocol: str = "modern",
+        elicitor: Any | None = None,
+        audit: Any | None = None,
+        workspace_root: str = "",
+        allow_sensitive_input: bool = False,
+        allow_roots: bool = False,
+        max_input_rounds: int = MAX_INPUT_ROUNDS,
+        idempotency_key_carrier: str = "meta",
+        idempotency_header: bool = False,
+        network: str = "denied",
+        headers: Mapping[str, str] | None = None,
+        bearer_token: str = "",
+        oauth_session: Any | None = None,
+        allow_loopback_http: bool = True,
+    ) -> None:
+        if protocol != "modern":
+            raise ValueError("MCP HTTP transport speaks only the modern protocol generation")
+        if network != "allowed":
+            raise ValueError("MCP HTTP transport requires network='allowed' (--mcp-network allowed)")
+        if not isinstance(name, str) or not name:
+            raise ValueError("MCP HTTP server name must be a non-empty string")
+        super().__init__(
+            name,
+            ["<http>"],
+            timeout_ms=timeout_ms,
+            protocol="modern",
+            elicitor=elicitor,
+            audit=audit,
+            workspace_root=workspace_root,
+            allow_sensitive_input=allow_sensitive_input,
+            allow_roots=allow_roots,
+            max_input_rounds=max_input_rounds,
+            idempotency_key_carrier=idempotency_key_carrier,
+            env={},
+            seccomp="off",
+            network=network,
+            filesystem="unconfined",
+        )
+        self.endpoint_url = endpoint
+        self._endpoint = HttpEndpoint.parse(
+            endpoint, allow_loopback_http=allow_loopback_http
+        )
+        supplied_headers = dict(headers or {})
+        if bearer_token:
+            if any(character in bearer_token for character in ("\r", "\n", "\x00")):
+                raise ValueError("MCP HTTP bearer token contains a control character")
+            supplied_headers["Authorization"] = f"Bearer {bearer_token}"
+        if oauth_session is not None and (
+            bearer_token
+            or any(str(key).lower() == "authorization" for key in supplied_headers)
+        ):
+            raise ValueError(
+                "MCP HTTP oauth_session cannot be combined with a bearer token "
+                "or an Authorization header; keep one credential source"
+            )
+        self._http_headers = _clean_headers(supplied_headers)
+        self._oauth_session = oauth_session
+        self.idempotency_header = bool(idempotency_header)
+        self.header_rejections: list[dict[str, str]] = []
+        self._connected = False
+        self._subscription_stream: HttpPostStream | None = None
+        self._subscription_thread: threading.Thread | None = None
+        self._subscription_stop = threading.Event()
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @property
+    def modern(self) -> bool:
+        return True
+
+    def connect(self) -> None:
+        """Admit the remote tool list, rejecting only tools with bad header schemas."""
+        if self._connected:
+            raise McpError(f"mcp server {self.name!r} is already connected")
+        self._stop_subscription()
+        self._subscription_stop.clear()
+        self._tools.clear()
+        self._tool_digests.clear()
+        self.header_rejections.clear()
+        self._closed = False
+        self._connected = True
+        self.era = "modern"
+        self.protocol_version = MODERN_VERSION
+        self.negotiation = (
+            "modern Streamable HTTP: server/discover, one POST per message, "
+            "no session"
+        )
+        try:
+            discovered = self._request(DISCOVER_METHOD, None)
+            self.discovery = discover_summary(discovered)
+            supported = discovered.get("supportedVersions")
+            if not isinstance(supported, list) or MODERN_VERSION not in supported:
+                raise McpError(
+                    f"mcp server {self.name!r}: server/discover does not offer "
+                    f"{MODERN_VERSION}"
+                )
+            capabilities = discovered.get("capabilities")
+            self._server_capabilities = (
+                dict(capabilities) if isinstance(capabilities, Mapping) else {}
+            )
+            # The modern HTTP transport has no initialize handshake, so
+            # server/discover is the only safe place to learn whether a
+            # long-lived change stream is warranted.
+            if self._server_supports_tool_list_changed():
+                self.subscribe_list_changed()
+            listed = self._list_all_tools()
+            admitted: list[Any] = []
+            for raw in listed:
+                if not isinstance(raw, dict):
+                    # Let the common admission gate reject the whole malformed
+                    # page rather than silently dropping an unknown entry.
+                    admitted.append(raw)
+                    continue
+                tool_name = str(raw.get("name", ""))
+                schema = raw.get("inputSchema") or {}
+                try:
+                    validate_x_mcp_headers(schema)
+                except (XMcpHeaderError, TypeError, RecursionError) as error:
+                    reason = str(error)
+                    self.header_rejections.append(
+                        {"tool": tool_name, "reason": reason}
+                    )
+                    if callable(self.audit):
+                        self.audit(
+                            {
+                                "type": "mcp.header_schema_rejected",
+                                "server": self.name,
+                                "tool": tool_name,
+                                "reason": reason,
+                            }
+                        )
+                    continue
+                admitted.append(raw)
+            self._admit_tools(admitted)
+        except Exception:
+            self.close()
+            self._tools.clear()
+            self._tool_digests.clear()
+            raise
+
+    def close(self) -> None:
+        """Close the subscription stream and drop the HTTP client state."""
+        self._stop_subscription()
+        self._connected = False
+
+    def _request_headers(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        *,
+        url: str = "",
+    ) -> dict[str, str]:
+        meta = params.get("_meta")
+        protocol_version = (
+            meta.get(META_PROTOCOL_VERSION) if isinstance(meta, Mapping) else None
+        )
+        if not isinstance(protocol_version, str) or not protocol_version:
+            protocol_version = self.protocol_version
+        if protocol_version != self.protocol_version:
+            raise McpError(
+                f"mcp server {self.name!r}: protocol header/body version mismatch"
+            )
+        idempotency_key = ""
+        if isinstance(meta, Mapping):
+            value = meta.get(MCP_IDEMPOTENCY_META_KEY)
+            if isinstance(value, str):
+                idempotency_key = value
+        value = params.get(MCP_IDEMPOTENCY_PARAM_KEY)
+        if isinstance(value, str) and value:
+            if idempotency_key and idempotency_key != value:
+                raise McpError(
+                    f"mcp server {self.name!r}: conflicting idempotency key carriers"
+                )
+            idempotency_key = value
+        tool_schema = None
+        if method == "tools/call":
+            tool_name = params.get("name")
+            remote = self._tools.get(tool_name) if isinstance(tool_name, str) else None
+            if remote is not None:
+                tool_schema = remote.input_schema
+        headers = mirror_headers(
+            method,
+            params,
+            protocol_version=protocol_version,
+            tool_schema=tool_schema,
+            extra_headers=self._http_headers,
+            idempotency_key=idempotency_key,
+            idempotency_header=self.idempotency_header,
+        )
+        if self._oauth_session is not None:
+            try:
+                authorization = getattr(self._oauth_session, "authorization_headers", None)
+                if callable(authorization):
+                    # Every modern MCP message on this transport is an HTTP
+                    # POST; ``method`` here is the JSON-RPC method, not htm.
+                    auth_headers = authorization("POST", url or self.endpoint_url)
+                    if not isinstance(auth_headers, Mapping):
+                        raise McpError(
+                            f"mcp server {self.name!r}: OAuth session returned invalid headers"
+                        )
+                    allowed = {"Authorization", "DPoP"}
+                    for key, value in auth_headers.items():
+                        if key not in allowed:
+                            raise McpError(
+                                f"mcp server {self.name!r}: OAuth session returned "
+                                f"unsupported header {key!r}"
+                            )
+                        if not isinstance(value, str) or not value:
+                            raise McpError(
+                                f"mcp server {self.name!r}: OAuth session returned "
+                                f"an empty {key} header"
+                            )
+                        if any(character in value for character in ("\r", "\n", "\x00")):
+                            raise McpError(
+                                f"mcp server {self.name!r}: OAuth {key} header contains "
+                                "a control character"
+                            )
+                    headers.update(auth_headers)
+                    authorization_value = headers.get("Authorization", "")
+                    if "DPoP" in headers:
+                        if not authorization_value.startswith("DPoP "):
+                            raise McpError(
+                                f"mcp server {self.name!r}: DPoP proof header "
+                                "requires Authorization: DPoP <token>"
+                            )
+                    elif authorization_value.startswith("DPoP "):
+                        raise McpError(
+                            f"mcp server {self.name!r}: Authorization: DPoP "
+                            "requires a DPoP proof header"
+                        )
+                else:
+                    access_token = self._oauth_session.access_token()
+                    if not isinstance(access_token, str) or not access_token:
+                        raise McpError(
+                            f"mcp server {self.name!r}: OAuth session returned an empty access token"
+                        )
+                    if any(character in access_token for character in ("\r", "\n", "\x00")):
+                        raise McpError(
+                            f"mcp server {self.name!r}: OAuth access token contains a control character"
+                        )
+                    headers["Authorization"] = f"Bearer {access_token}"
+            except McpError:
+                raise
+            except Exception as error:
+                # Keep the actionable "run northstar mcp auth" message, but add
+                # the server name and never echo a token or token-store path.
+                if type(error).__name__ == "OAuthAuthorizationRequired":
+                    raise McpError(
+                        f"mcp server {self.name!r}: {error}; run `northstar mcp auth` "
+                        "for this server before starting the run"
+                    ) from error
+                raise McpError(
+                    f"mcp server {self.name!r}: cannot load OAuth access token: {error}"
+                ) from error
+        return headers
+
+    def _filter_refresh_tools(self, tools: list[Any]) -> list[Any]:
+        """Keep refresh aligned with the HTTP-only ``x-mcp-header`` gate."""
+        admitted: list[Any] = []
+        for raw in tools:
+            if not isinstance(raw, dict):
+                admitted.append(raw)
+                continue
+            tool_name = str(raw.get("name", ""))
+            try:
+                validate_x_mcp_headers(raw.get("inputSchema") or {})
+            except (XMcpHeaderError, TypeError, RecursionError) as error:
+                reason = str(error)
+                if not any(
+                    item.get("tool") == tool_name and item.get("reason") == reason
+                    for item in self.header_rejections
+                ):
+                    self.header_rejections.append(
+                        {"tool": tool_name, "reason": reason}
+                    )
+                    if callable(self.audit):
+                        self.audit(
+                            {
+                                "type": "mcp.header_schema_rejected",
+                                "server": self.name,
+                                "tool": tool_name,
+                                "reason": reason,
+                            }
+                        )
+                continue
+            admitted.append(raw)
+        return admitted
+
+    # -- long-lived change notifications -------------------------------------
+
+    def _subscription_ack(self, raw: str, subscription_id: int) -> bool:
+        """Validate the first frame of a ``subscriptions/listen`` stream.
+
+        The acknowledgment is the ordering barrier required by the spec: a
+        server MUST NOT send a change notification before it.  Returning
+        ``False`` means the server declined ``toolsListChanged`` and the
+        subscription is closed gracefully; a malformed or wrong-id frame is a
+        protocol failure, not a reason to guess what the server meant.
+        """
+        message = _strict_json_loads(raw, server=self.name)
+        if not isinstance(message, dict):
+            raise McpError(
+                f"mcp server {self.name!r}: subscriptions/listen acknowledgment "
+                "is not an object"
+            )
+        if message.get("jsonrpc") != "2.0":
+            raise McpError(
+                f"mcp server {self.name!r}: subscriptions/listen acknowledgment "
+                "is missing jsonrpc 2.0"
+            )
+        if message.get("method") != "notifications/subscriptions/acknowledged":
+            if message.get("id") == subscription_id and "error" in message:
+                error = message.get("error")
+                detail = error.get("message") if isinstance(error, Mapping) else "unknown error"
+                raise McpError(
+                    f"mcp server {self.name!r}: subscriptions/listen: {str(detail)[:400]}"
+                )
+            raise McpError(
+                f"mcp server {self.name!r}: subscriptions/listen did not acknowledge "
+                "before the first notification"
+            )
+        params = message.get("params")
+        meta = params.get("_meta") if isinstance(params, Mapping) else None
+        acknowledged_id = meta.get(_SUBSCRIPTION_ID_META) if isinstance(meta, Mapping) else None
+        if type(acknowledged_id) is not int or acknowledged_id != subscription_id:
+            raise McpError(
+                f"mcp server {self.name!r}: subscriptions/listen acknowledgment "
+                "carries the wrong subscription id"
+            )
+        notifications = params.get("notifications") if isinstance(params, Mapping) else None
+        if not isinstance(notifications, Mapping):
+            raise McpError(
+                f"mcp server {self.name!r}: subscriptions/listen acknowledgment "
+                "has no notifications filter"
+            )
+        return notifications.get("toolsListChanged") is True
+
+    def _subscription_open_failure(self, stream: HttpPostStream) -> McpError:
+        """Turn a bounded non-SSE subscription response into a useful error."""
+        try:
+            raw_messages = self._response_messages(
+                "subscriptions/listen", stream.status, stream.content_type, stream.body
+            )
+        except (HttpTransportError, McpError) as error:
+            return McpError(
+                f"mcp server {self.name!r}: subscriptions/listen returned "
+                f"HTTP {stream.status}: {error}"
+            )
+        for raw in raw_messages:
+            try:
+                parsed = _strict_json_loads(raw, server=self.name)
+            except McpError:
+                continue
+            if isinstance(parsed, Mapping) and isinstance(parsed.get("error"), Mapping):
+                detail = parsed["error"].get("message", "unknown error")
+                return McpError(
+                    f"mcp server {self.name!r}: subscriptions/listen: {str(detail)[:400]}"
+                )
+        return McpError(
+            f"mcp server {self.name!r}: subscriptions/listen returned "
+            f"HTTP {stream.status} without an SSE stream"
+        )
+
+    def _open_subscription_stream(
+        self,
+        message: dict[str, Any],
+        params: Mapping[str, Any],
+    ) -> HttpPostStream:
+        """Open subscriptions/listen, retrying one DPoP nonce challenge."""
+        for attempt in range(2):
+            headers = self._request_headers(
+                "subscriptions/listen", params, url=self.endpoint_url
+            )
+            stream = http_post_stream(
+                self._endpoint,
+                message,
+                headers,
+                timeout_ms=self.timeout_ms,
+            )
+            if stream.status != 401 or "DPoP" not in headers:
+                return stream
+            from mcp_oauth import is_dpop_nonce_challenge
+
+            if not is_dpop_nonce_challenge(
+                stream.headers.get("www-authenticate", "")
+            ):
+                return stream
+            nonce = stream.headers.get("dpop-nonce", "")
+            if attempt or not nonce:
+                return stream
+            setter = getattr(self._oauth_session, "set_dpop_nonce", None)
+            if not callable(setter):
+                stream.close()
+                raise McpError(
+                    f"mcp server {self.name!r}: OAuth session cannot handle "
+                    "a DPoP nonce challenge"
+                )
+            try:
+                setter(nonce)
+            except Exception as error:
+                stream.close()
+                raise McpError(
+                    f"mcp server {self.name!r}: DPoP nonce retry failed: {error}"
+                ) from error
+            stream.close()
+        raise McpError(
+            f"mcp server {self.name!r}: DPoP subscription nonce retry failed"
+        )
+
+    def subscribe_list_changed(self) -> None:
+        """Open the modern long-lived tools-list change stream.
+
+        The HTTP request is intentionally kept open after the acknowledgment;
+        a daemon reader thread only flips ``_pending_list_changed`` and records
+        an audit/quarantine event on failure.  Closing the response stream is
+        the transport-level cancellation required by the 2026-07-28 revision.
+        """
+        if not self.connected:
+            raise McpError(f"mcp server {self.name!r} is not running")
+        if self._list_changed_subscribed:
+            return
+        if not self._server_supports_tool_list_changed():
+            return
+        self._request_id += 1
+        subscription_id = self._request_id
+        request_params = self._params(
+            {"notifications": {"toolsListChanged": True}}
+        )
+        message = {
+            "jsonrpc": "2.0",
+            "id": subscription_id,
+            "method": "subscriptions/listen",
+            "params": request_params,
+        }
+        try:
+            stream = self._open_subscription_stream(message, request_params)
+        except (HttpTransportError, XMcpHeaderError) as error:
+            raise McpError(f"mcp server {self.name!r}: {error}") from error
+        if not stream.is_stream:
+            try:
+                raise self._subscription_open_failure(stream)
+            finally:
+                stream.close()
+        self._subscription_stream = stream
+        try:
+            first = stream.read_event(timeout=self.timeout_ms / 1000)
+            if first is None:
+                raise McpError(
+                    f"mcp server {self.name!r}: subscriptions/listen closed before acknowledgment"
+                )
+            accepted = self._subscription_ack(first, subscription_id)
+        except Exception:
+            if self._subscription_stream is stream:
+                self._subscription_stream = None
+            stream.close()
+            raise
+        if not accepted:
+            if self._subscription_stream is stream:
+                self._subscription_stream = None
+            stream.close()
+            if callable(self.audit):
+                self.audit(
+                    {
+                        "type": "mcp.subscription_declined",
+                        "server": self.name,
+                        "subscription_id": subscription_id,
+                        "requested": "toolsListChanged",
+                    }
+                )
+            return
+        if not self._connected or self._subscription_stop.is_set():
+            self._subscription_stream = None
+            stream.close()
+            return
+        self._subscription_id = subscription_id
+        self._list_changed_subscribed = True
+        thread = threading.Thread(
+            target=self._subscription_loop,
+            args=(stream, subscription_id),
+            name=f"mcp-http-subscription-{self.name}",
+            daemon=True,
+        )
+        self._subscription_thread = thread
+        thread.start()
+
+    def _subscription_loop(self, stream: HttpPostStream, subscription_id: int) -> None:
+        try:
+            while not self._subscription_stop.is_set():
+                raw = stream.read_event()
+                if raw is None:
+                    if not self._subscription_stop.is_set():
+                        self._subscription_failed(
+                            "subscriptions/listen stream ended without a completion result"
+                        )
+                    return
+                if not self._subscription_event(raw, subscription_id):
+                    return
+        except HttpTransportError as error:
+            if not self._subscription_stop.is_set():
+                self._subscription_failed(str(error))
+        except McpError as error:
+            if not self._subscription_stop.is_set():
+                self._subscription_failed(str(error))
+        finally:
+            stream.close()
+            if self._subscription_stream is stream:
+                self._subscription_stream = None
+                self._subscription_thread = None
+
+    def _subscription_event(self, raw: str, subscription_id: int) -> bool:
+        """Handle one frame; return false when this subscription is finished."""
+        message = _strict_json_loads(raw, server=self.name)
+        if not isinstance(message, dict):
+            raise McpError(
+                f"mcp server {self.name!r}: subscription frame is not an object"
+            )
+        if message.get("jsonrpc") != "2.0":
+            raise McpError(
+                f"mcp server {self.name!r}: subscription frame is missing jsonrpc 2.0"
+            )
+        method = message.get("method")
+        if method == "notifications/subscriptions/acknowledged":
+            # A duplicate acknowledgment is a protocol anomaly; keep it as
+            # bounded evidence rather than allowing it to re-arm the stream.
+            self._subscription_ack(raw, subscription_id)
+            self._record_untrusted_notification(raw)
+            return True
+        if method == "notifications/tools/list_changed":
+            if not self._is_list_changed_notification_for_client(message):
+                raise McpError(
+                    f"mcp server {self.name!r}: tools/list_changed carries the "
+                    "wrong subscription id"
+                )
+            self._pending_list_changed = True
+            return True
+        if method == "notifications/cancelled":
+            if self._observe_subscription_cancellation(message):
+                return False
+            raise McpError(
+                f"mcp server {self.name!r}: subscription cancellation has the "
+                "wrong request id"
+            )
+        if message.get("id") == subscription_id:
+            error = message.get("error")
+            if isinstance(error, Mapping):
+                detail = error.get("message", "unknown error")
+                raise McpError(
+                    f"mcp server {self.name!r}: subscriptions/listen: {str(detail)[:400]}"
+                )
+            result = message.get("result")
+            result_meta = result.get("_meta") if isinstance(result, Mapping) else None
+            closed_id = (
+                result_meta.get(_SUBSCRIPTION_ID_META)
+                if isinstance(result_meta, Mapping)
+                else None
+            )
+            if (
+                not isinstance(result, Mapping)
+                or result.get("resultType") != RESULT_COMPLETE
+                or type(closed_id) is not int
+                or closed_id != subscription_id
+            ):
+                raise McpError(
+                    f"mcp server {self.name!r}: subscriptions/listen ended without "
+                    "a valid completion result"
+                )
+            self._subscription_id = None
+            self._list_changed_subscribed = False
+            # A graceful close still means the tool surface may have moved;
+            # make the next call re-list instead of trusting a stale pin.
+            self._pending_list_changed = True
+            if callable(self.audit):
+                self.audit(
+                    {
+                        "type": "mcp.subscription_closed",
+                        "server": self.name,
+                        "subscription_id": subscription_id,
+                        "graceful": True,
+                    }
+                )
+            return False
+        raise McpError(
+            f"mcp server {self.name!r}: unrequested message on subscriptions/listen stream"
+        )
+
+    def _subscription_failed(self, reason: str) -> None:
+        self._subscription_id = None
+        self._list_changed_subscribed = False
+        self._quarantine(
+            reason[:400],
+            at="subscription",
+            event_type="mcp.subscription_lost",
+        )
+
+    def _stop_subscription(self) -> None:
+        self._subscription_stop.set()
+        stream = self._subscription_stream
+        thread = self._subscription_thread
+        self._subscription_stream = None
+        self._subscription_thread = None
+        self._subscription_id = None
+        self._list_changed_subscribed = False
+        if stream is not None:
+            stream.close()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _response_messages(
+        self,
+        method: str,
+        status: int,
+        content_type: str,
+        body: bytes,
+    ) -> list[str]:
+        if status == 200:
+            if content_type == "application/json":
+                try:
+                    text = body.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    raise McpError(
+                        f"mcp server {self.name!r} sent non-UTF-8 JSON"
+                    ) from error
+                return [text]
+            if content_type == "text/event-stream":
+                try:
+                    return parse_sse_data(body)
+                except HttpTransportError as error:
+                    raise HttpTransportError(str(error), dispatched=True) from error
+            raise McpError(
+                f"mcp server {self.name!r} returned unsupported Content-Type {content_type!r}"
+            )
+        if status == 401:
+            raise HttpTransportError(
+                f"mcp server {self.name!r} returned HTTP 401: authorization required; "
+                "run `northstar mcp auth` for this server (the runtime does not open a "
+                "browser or retry a tool call automatically)",
+                dispatched=method == "tools/call",
+            )
+        if status == 403:
+            raise HttpTransportError(
+                f"mcp server {self.name!r} returned HTTP 403: the access token is valid "
+                "but lacks the required scope; re-authorize with the scope requested by "
+                "the server's WWW-Authenticate challenge",
+                dispatched=method == "tools/call",
+            )
+        if status in (400, 404, 405, 409, 422, 500, 502, 503, 504):
+            # A modern server may put a JSON-RPC error in a 4xx/5xx body.  A
+            # body without a JSON-RPC error is a transport failure, not a
+            # successful result.  A 5xx after a tools/call is ambiguous.
+            try:
+                text = body.decode("utf-8")
+                parsed = _strict_json_loads(text, server=self.name)
+            except (UnicodeDecodeError, McpError, ValueError):
+                parsed = None
+            if (
+                isinstance(parsed, dict)
+                and parsed.get("jsonrpc") == "2.0"
+                and "error" in parsed
+            ):
+                return [text]
+            raise HttpTransportError(
+                f"mcp server {self.name!r} returned HTTP {status} without a JSON-RPC error",
+                dispatched=method == "tools/call",
+            )
+        raise HttpTransportError(
+            f"mcp server {self.name!r} returned HTTP {status}",
+            dispatched=method == "tools/call",
+        )
+
+    def _post_message(
+        self,
+        message: dict[str, Any],
+        headers: Mapping[str, str],
+        *,
+        method: str,
+        params: Mapping[str, Any],
+    ) -> tuple[int, str, bytes, dict[str, str]]:
+        """POST one JSON-RPC message, retrying once for a DPoP nonce.
+
+        The nonce retry is safe: a 401 ``use_dpop_nonce`` response means the
+        server rejected the request before dispatching it.  A second 401 is
+        returned to the caller, which reports it without falling back to
+        Bearer.  Non-DPoP requests keep the existing ``http_post`` path.
+        """
+        if "DPoP" not in headers:
+            status, content_type, body = http_post(
+                self._endpoint,
+                message,
+                headers,
+                timeout_ms=self.timeout_ms,
+            )
+            return status, content_type, body, {}
+        managed_names = {"mcp-protocol-version", "mcp-method", "mcp-name"}
+        managed_headers = {
+            key: value
+            for key, value in headers.items()
+            if key.lower() in managed_names
+        }
+        ordinary_headers = {
+            key: value
+            for key, value in headers.items()
+            if key.lower() not in managed_names
+        }
+        try:
+            body = json.dumps(
+                message,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as error:
+            raise HttpTransportError(
+                f"MCP HTTP request is not valid JSON: {error}"
+            ) from error
+        status, content_type, response_body, response_headers = http_request(
+            self._endpoint,
+            method="POST",
+            body=body,
+            content_type="application/json",
+            accept="application/json, text/event-stream",
+            headers=ordinary_headers,
+            mcp_headers=managed_headers,
+            timeout_ms=self.timeout_ms,
+        )
+        if status == 401:
+            from mcp_oauth import is_dpop_nonce_challenge
+
+            challenge = response_headers.get("www-authenticate", "")
+            if is_dpop_nonce_challenge(challenge):
+                nonce = response_headers.get("dpop-nonce", "")
+                if not nonce:
+                    raise HttpTransportError(
+                        f"mcp server {self.name!r}: DPoP nonce challenge has no "
+                        "DPoP-Nonce header",
+                        dispatched=False,
+                    )
+                setter = getattr(self._oauth_session, "set_dpop_nonce", None)
+                if not callable(setter):
+                    raise HttpTransportError(
+                        f"mcp server {self.name!r}: OAuth session cannot handle "
+                        "a DPoP nonce challenge",
+                        dispatched=False,
+                    )
+                try:
+                    setter(nonce)
+                    retry_headers = self._request_headers(
+                        method, params, url=self.endpoint_url
+                    )
+                except Exception as error:
+                    raise HttpTransportError(
+                        f"mcp server {self.name!r}: DPoP nonce retry failed: {error}",
+                        dispatched=False,
+                    ) from error
+                if "DPoP" not in retry_headers:
+                    raise HttpTransportError(
+                        f"mcp server {self.name!r}: DPoP nonce retry lost the "
+                        "DPoP proof header",
+                        dispatched=False,
+                    )
+                try:
+                    retry_body = json.dumps(
+                        message,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                except (TypeError, ValueError, RecursionError) as error:
+                    raise HttpTransportError(
+                        f"MCP HTTP request is not valid JSON: {error}"
+                    ) from error
+                status, content_type, response_body, response_headers = http_request(
+                    self._endpoint,
+                    method="POST",
+                    body=retry_body,
+                    content_type="application/json",
+                    accept="application/json, text/event-stream",
+                    headers={
+                        key: value
+                        for key, value in retry_headers.items()
+                        if key.lower() not in managed_names
+                    },
+                    mcp_headers={
+                        key: value
+                        for key, value in retry_headers.items()
+                        if key.lower() in managed_names
+                    },
+                    timeout_ms=self.timeout_ms,
+                )
+        return status, content_type, response_body, response_headers
+
+    def _exchange(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        force_meta: bool = False,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+        if not self.connected:
+            raise McpError(f"mcp server {self.name!r} is not running")
+        self._request_id += 1
+        request_id = self._request_id
+        self._last_request_id = request_id
+        request_params = self._params(params, force_meta=force_meta)
+        message = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": request_params,
+        }
+        try:
+            headers = self._request_headers(
+                method, request_params, url=self.endpoint_url
+            )
+        except (HttpTransportError, XMcpHeaderError) as error:
+            raise McpError(f"mcp server {self.name!r}: {error}") from error
+        try:
+            status, content_type, body, _response_headers = self._post_message(
+                message,
+                headers,
+                method=method,
+                params=request_params,
+            )
+        except HttpTransportError as error:
+            if method == "tools/call" and error.dispatched:
+                raise _McpCallOutcomeUnknown(str(error)) from error
+            raise McpError(f"mcp server {self.name!r}: {error}") from error
+        try:
+            raw_messages = self._response_messages(method, status, content_type, body)
+        except HttpTransportError as error:
+            if method == "tools/call" and error.dispatched:
+                raise _McpCallOutcomeUnknown(str(error)) from error
+            raise McpError(f"mcp server {self.name!r}: {error}") from error
+        except McpError as error:
+            if method == "tools/call":
+                raise _McpCallOutcomeUnknown(str(error)) from error
+            raise
+        try:
+            if not raw_messages:
+                raise McpError(f"mcp server {self.name!r} returned no JSON-RPC response")
+            for raw in raw_messages:
+                parsed = _strict_json_loads(raw, server=self.name)
+                if isinstance(parsed, Mapping):
+                    self._observe_subscription_cancellation(parsed)
+                response_id = parsed.get("id") if isinstance(parsed, dict) else None
+                if type(response_id) is not int or response_id != request_id:
+                    if isinstance(parsed, dict) and parsed.get("method") == "notifications/tools/list_changed":
+                        if self._is_list_changed_notification_for_client(parsed):
+                            self._pending_list_changed = True
+                        else:
+                            self._record_untrusted_notification(raw)
+                    continue
+                if parsed.get("jsonrpc") != "2.0":
+                    raise McpError(f"mcp server {self.name!r} sent a response without jsonrpc 2.0")
+                has_result = "result" in parsed
+                has_error = "error" in parsed
+                if has_result == has_error:
+                    raise McpError(
+                        f"mcp server {self.name!r} response must contain exactly one of result or error"
+                    )
+                if has_error:
+                    error = parsed.get("error")
+                    if (
+                        not isinstance(error, dict)
+                        or type(error.get("code")) is not int
+                        or not isinstance(error.get("message"), str)
+                    ):
+                        raise McpError(
+                            f"mcp server {self.name!r} sent a malformed JSON-RPC error object"
+                        )
+                    return None, dict(error), False
+                result = parsed.get("result")
+                return (result if isinstance(result, dict) else None), None, False
+            raise McpError(f"mcp server {self.name!r} returned no matching JSON-RPC response")
+        except _McpCallOutcomeUnknown:
+            raise
+        except McpError as error:
+            if method == "tools/call":
+                raise _McpCallOutcomeUnknown(str(error)) from error
+            raise
+
+    def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        if not self.connected:
+            raise McpError(f"mcp server {self.name!r} is not running")
+        request_params = self._params(params)
+        try:
+            headers = self._request_headers(
+                method, request_params, url=self.endpoint_url
+            )
+        except (HttpTransportError, XMcpHeaderError) as error:
+            raise McpError(f"mcp server {self.name!r}: {error}") from error
+        try:
+            status, _content_type, _body, _response_headers = self._post_message(
+                {"jsonrpc": "2.0", "method": method, "params": request_params},
+                headers,
+                method=method,
+                params=request_params,
+            )
+        except HttpTransportError as error:
+            raise McpError(f"mcp server {self.name!r}: {error}") from error
+        if status != 202:
+            raise McpError(
+                f"mcp server {self.name!r}: notification returned HTTP {status}, expected 202"
+            )
+
+    def _cancel_in_flight(self, reason: str) -> None:
+        """HTTP cancellation is the response-stream close; one-shot requests are done."""
+        return
+
+    def _drain_notifications(self, max_lines: int = 32) -> bool:
+        # The background subscriptions/listen reader owns the long-lived
+        # stream and flips _pending_list_changed; there is no GET stream to
+        # drain here.
+        return True
+
+    def _send(self, message: dict[str, Any]) -> None:
+        raise McpError(f"mcp server {self.name!r}: HTTP transport has no persistent send channel")
+
+    def _read_line(self, deadline: float) -> str | None:
+        raise McpError(f"mcp server {self.name!r}: HTTP transport has no persistent read channel")

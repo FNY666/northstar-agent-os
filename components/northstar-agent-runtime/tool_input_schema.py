@@ -135,6 +135,10 @@ _ANNOTATIONS = {
     "$schema", "$id", "$comment", "title", "description", "default",
     "examples", "deprecated", "readOnly", "writeOnly", "format",
     "contentEncoding", "contentMediaType", "contentSchema",
+    # MCP 2026-07-28 Streamable HTTP extension: a primitive property may
+    # designate an Mcp-Param-* header.  It is descriptive metadata for the
+    # HTTP transport and does not change JSON Schema validation.
+    "x-mcp-header",
 }
 _KEYWORDS = _ANNOTATIONS | {
     "type", "properties", "required", "additionalProperties", "items",

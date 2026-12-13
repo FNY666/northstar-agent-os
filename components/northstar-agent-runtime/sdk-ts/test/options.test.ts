@@ -197,6 +197,10 @@ test("MCP: servers, protocol, elicitation gating, and the config declaration", (
     prompt: "p",
     mcp: {
       servers: ["fs=/bin/false /tmp", "notes=/bin/notes"],
+      trustServers: ["fs", "notes"],
+      trustTools: ["fs/read_file", "notes/search"],
+      idempotencyKeyCarrier: "param",
+      idempotencyKeyHeader: true,
       config: "/tmp/.mcp.json",
       protocol: "modern",
       timeoutMs: 1500,
@@ -209,6 +213,12 @@ test("MCP: servers, protocol, elicitation gating, and the config declaration", (
   });
   assert.equal(argv.filter((a) => a === "--mcp-server").length, 2);
   assert.equal(flagValue(argv, "--mcp-server"), "fs=/bin/false /tmp");
+  assert.equal(argv.filter((a) => a === "--mcp-trust-server").length, 2);
+  assert.equal(flagValue(argv, "--mcp-trust-server"), "fs");
+  assert.equal(argv.filter((a) => a === "--mcp-trust-tool").length, 2);
+  assert.equal(flagValue(argv, "--mcp-trust-tool"), "fs/read_file");
+  assert.equal(flagValue(argv, "--mcp-idempotency-key-carrier"), "param");
+  assert.ok(argv.includes("--mcp-idempotency-key-header"));
   assert.equal(flagValue(argv, "--mcp-protocol"), "modern");
   assert.equal(flagValue(argv, "--mcp-timeout-ms"), "1500");
   assert.ok(argv.includes("--mcp-allow-sensitive-input"));
@@ -222,6 +232,14 @@ test("MCP: servers, protocol, elicitation gating, and the config declaration", (
   assert.throws(() => argvOf({ prompt: "p", mcp: { maxRounds: 0 } }), /expects a value >= 1/);
   assert.throws(() => argvOf({ prompt: "p", mcp: { maxRounds: 9 } }), /expects a value <= 8/);
   assert.throws(() => argvOf({ prompt: "p", mcp: { servers: ["fs /bin/false"] } }), /expects NAME=COMMAND/);
+  assert.throws(() => argvOf({ prompt: "p", mcp: { trustTools: ["fs/read_file/extra"] } }), /expects SERVER\/TOOL/);
+  assert.throws(
+    () => argvOf({
+      prompt: "p",
+      mcp: { idempotencyKeyCarrier: "bogus" as unknown as "meta" },
+    }),
+    /must be one of meta, param/,
+  );
   assert.throws(() => argvOf({ prompt: "p", mcp: { protocol: "2024-01-01" } }), /must be one of auto, legacy, modern/);
   assert.throws(() => argvOf({ prompt: "p", mcp: { config: "yes" } }), /expects "off", "auto", or a path/);
   assert.throws(() => argvOf({ prompt: "p", mcp: { bogus: 1 } }), /northstar mcp options: unknown option\(s\) bogus/);

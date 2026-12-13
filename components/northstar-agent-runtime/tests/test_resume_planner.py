@@ -20,6 +20,7 @@ def _spec(
     kind: str = "read",
     mutating: bool = False,
     idempotent: bool = False,
+    side_effect: str | None = None,
 ) -> ToolSpec:
     return ToolSpec(
         name=name,
@@ -28,7 +29,11 @@ def _spec(
         handler=lambda _payload, _context: None,
         kind=kind,
         is_mutating=mutating,
-        side_effect_semantics="idempotent" if idempotent else "auto",
+        side_effect_semantics=(
+            side_effect if side_effect is not None
+            else "idempotent" if idempotent
+            else "auto"
+        ),
     )
 
 
@@ -289,6 +294,22 @@ class ResumePlannerTests(unittest.TestCase):
         self.assertEqual(plan.decisions[0].kind, "retry")
         self.assertEqual(plan.pending_turn, 1)
         self.assertEqual(plan.pending_turn_attempt, 1)
+
+    def test_trusted_mcp_read_only_retries_despite_mutating_permission(self) -> None:
+        plan = self._plan(
+            _transcript(),
+            _events() + _pending_turn(),
+            tool_specs={
+                "Read": _spec(
+                    "Read", kind="other", mutating=True, side_effect="read_only"
+                )
+            },
+            retry_ambiguous=True,
+        )
+        self.assertTrue(plan.can_resume)
+        self.assertEqual(plan.decisions[0].kind, "retry")
+        self.assertEqual(plan.decisions[0].effect_semantics, "read_only")
+        self.assertIsNone(plan.decisions[0].approval_id)
 
     def test_open_effect_mutating_is_denied_without_explicit_permission(self) -> None:
         plan = self._plan(

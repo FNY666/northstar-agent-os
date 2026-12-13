@@ -15,8 +15,20 @@ import unittest
 from pathlib import Path
 
 import mcp_client
-from cli import USAGE_ERROR, main
-from mcp_client import McpError, McpStdioClient, mcp_tool_specs, parse_mcp_flag
+from cli import USAGE_ERROR, _connect_mcp_clients, main
+from mcp_client import (
+    MCP_IDEMPOTENCY_META_KEY,
+    McpError,
+    McpStdioClient,
+    RemoteTool,
+    mcp_effect_semantics,
+    mcp_tool_name,
+    mcp_tool_specs,
+    parse_mcp_trust_tool,
+    parse_mcp_flag,
+)
+from tool_effects import AT_MOST_ONCE, IDEMPOTENT, READ_ONLY
+from tools import ToolContext
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp_echo_server.py"
 MRTR_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp_mrtr_server.py"
@@ -596,6 +608,339 @@ class ClientTests(unittest.TestCase):
         self.assertTrue(marker.exists(), f"descendant {child_pid} did not receive group SIGTERM")
 
 
+class TrustedAnnotationTests(unittest.TestCase):
+    """Annotations are hints; only an explicit trust decision makes them actionable."""
+
+    def _client(
+        self,
+        annotations: dict[str, object],
+        *,
+        modern: bool = True,
+        carrier: str = "meta",
+    ) -> McpStdioClient:
+        client = McpStdioClient(
+            "demo",
+            ["true"],
+            env={},
+            idempotency_key_carrier=carrier,
+        )
+        client.era = "modern" if modern else "legacy"
+        client._tools["echo"] = RemoteTool(
+            name="echo",
+            description="Echoes text.",
+            input_schema={"type": "object", "properties": {}},
+            annotations=dict(annotations),
+        )
+        client._drain_notifications = lambda: True  # type: ignore[method-assign]
+        return client
+
+    def test_untrusted_annotations_never_change_effect_semantics(self):
+        for annotations in (
+            None,
+            {},
+            {"readOnlyHint": True},
+            {"idempotentHint": True},
+            {"readOnlyHint": False, "idempotentHint": True},
+        ):
+            with self.subTest(annotations=annotations):
+                self.assertEqual(
+                    mcp_effect_semantics(annotations, trusted=False, modern=True),
+                    AT_MOST_ONCE,
+                )
+
+    def test_trusted_read_only_is_actionable_on_both_generations(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                self.assertEqual(
+                    mcp_effect_semantics(
+                        {"readOnlyHint": True}, trusted=True, modern=modern
+                    ),
+                    READ_ONLY,
+                )
+
+    def test_contradictory_destructive_and_read_only_annotations_stay_closed(self):
+        self.assertEqual(
+            mcp_effect_semantics(
+                {"readOnlyHint": True, "destructiveHint": True},
+                trusted=True,
+                modern=True,
+            ),
+            AT_MOST_ONCE,
+        )
+
+    def test_trusted_idempotent_requires_the_modern_generation(self):
+        self.assertEqual(
+            mcp_effect_semantics(
+                {"idempotentHint": True}, trusted=True, modern=True
+            ),
+            IDEMPOTENT,
+        )
+        self.assertEqual(
+            mcp_effect_semantics(
+                {"idempotentHint": True}, trusted=True, modern=False
+            ),
+            AT_MOST_ONCE,
+        )
+        self.assertEqual(
+            mcp_effect_semantics(
+                {"readOnlyHint": False, "idempotentHint": True},
+                trusted=True,
+                modern=True,
+            ),
+            IDEMPOTENT,
+        )
+        self.assertEqual(
+            mcp_effect_semantics({}, trusted=True, modern=True),
+            AT_MOST_ONCE,
+        )
+        self.assertEqual(
+            mcp_effect_semantics(["not", "a", "mapping"], trusted=True, modern=True),  # type: ignore[arg-type]
+            AT_MOST_ONCE,
+        )
+
+    def test_trusted_read_only_stays_mutating_for_the_permission_gate(self):
+        client = self._client({"readOnlyHint": True})
+        spec = next(
+            item for item in mcp_tool_specs(client, trust_annotations=True)
+            if item.name.endswith("__echo")
+        )
+        self.assertEqual(spec.side_effect_semantics, READ_ONLY)
+        self.assertTrue(spec.is_mutating)
+        self.assertEqual(spec.kind, "other")
+
+    def test_tool_level_trust_does_not_trust_its_siblings(self):
+        client = self._client({"readOnlyHint": True})
+        client._tools["other"] = RemoteTool(
+            name="other",
+            description="Another tool on the same server.",
+            input_schema={"type": "object", "properties": {}},
+            annotations={"readOnlyHint": True},
+        )
+        specs = {
+            spec.name: spec
+            for spec in mcp_tool_specs(
+                client,
+                trusted_tools={mcp_tool_name("demo", "echo")},
+            )
+        }
+        self.assertEqual(specs[mcp_tool_name("demo", "echo")].side_effect_semantics, READ_ONLY)
+        self.assertEqual(specs[mcp_tool_name("demo", "other")].side_effect_semantics, AT_MOST_ONCE)
+
+    def test_trust_tool_parser_rejects_ambiguous_or_malformed_names(self):
+        self.assertEqual(parse_mcp_trust_tool("demo/read_file"), ("demo", "read_file"))
+        for value in ("demo", "Demo/read", "demo/", "/read", "demo/read/extra", "demo/read file"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_mcp_trust_tool(value)
+        with self.assertRaises(ValueError):
+            parse_mcp_trust_tool(None)  # type: ignore[arg-type]
+
+    def test_untrusted_spec_keeps_the_fail_closed_default(self):
+        client = self._client({"readOnlyHint": True, "idempotentHint": True})
+        spec = mcp_tool_specs(client)[0]
+        self.assertEqual(spec.side_effect_semantics, AT_MOST_ONCE)
+        self.assertEqual(spec.effect_semantics, AT_MOST_ONCE)
+
+    def test_trusted_idempotent_spec_requires_modern(self):
+        modern = self._client({"idempotentHint": True}, modern=True)
+        legacy = self._client({"idempotentHint": True}, modern=False)
+        self.assertEqual(
+            mcp_tool_specs(modern, trust_annotations=True)[0].side_effect_semantics,
+            IDEMPOTENT,
+        )
+        self.assertEqual(
+            mcp_tool_specs(legacy, trust_annotations=True)[0].side_effect_semantics,
+            AT_MOST_ONCE,
+        )
+
+    def test_idempotent_handler_forwards_the_runtime_key(self):
+        client = self._client({"idempotentHint": True})
+        captured: dict[str, object] = {}
+
+        def request(method: str, params: dict[str, object]) -> dict[str, object]:
+            captured["method"] = method
+            captured["params"] = params
+            return {"content": [{"type": "text", "text": "ok"}]}
+
+        client._request = request  # type: ignore[method-assign]
+        spec = mcp_tool_specs(client, trust_annotations=True)[0]
+        result = spec.handler(
+            {"text": "x"},
+            ToolContext(effect_semantics=IDEMPOTENT, idempotency_key="tool:abc"),
+        )
+        self.assertFalse(result.is_error)
+        self.assertEqual(captured["method"], "tools/call")
+        params = captured["params"]
+        self.assertEqual(params["_meta"][MCP_IDEMPOTENCY_META_KEY], "tool:abc")
+
+    def test_param_carrier_puts_the_runtime_key_at_the_top_level(self):
+        client = self._client({"idempotentHint": True}, carrier="param")
+        captured: dict[str, object] = {}
+
+        def request(_method: str, params: dict[str, object]) -> dict[str, object]:
+            captured["params"] = params
+            return {"content": [{"type": "text", "text": "ok"}]}
+
+        client._request = request  # type: ignore[method-assign]
+        spec = mcp_tool_specs(client, trust_annotations=True)[0]
+        result = spec.handler(
+            {"text": "x"},
+            ToolContext(effect_semantics=IDEMPOTENT, idempotency_key="tool:abc"),
+        )
+        self.assertFalse(result.is_error)
+        params = captured["params"]
+        self.assertEqual(params["idempotencyKey"], "tool:abc")
+        self.assertNotIn(MCP_IDEMPOTENCY_META_KEY, params.get("_meta", {}))
+
+    def test_unknown_idempotency_key_carrier_is_rejected_before_use(self):
+        with self.assertRaises(ValueError):
+            McpStdioClient(
+                "demo",
+                ["true"],
+                env={},
+                idempotency_key_carrier="bogus",
+            )
+
+    def test_read_only_handler_does_not_send_an_idempotency_key(self):
+        client = self._client({"readOnlyHint": True})
+        captured: dict[str, object] = {}
+
+        def request(_method: str, params: dict[str, object]) -> dict[str, object]:
+            captured["params"] = params
+            return {"content": [{"type": "text", "text": "ok"}]}
+
+        client._request = request  # type: ignore[method-assign]
+        spec = mcp_tool_specs(client, trust_annotations=True)[0]
+        result = spec.handler(
+            {"text": "x"},
+            ToolContext(effect_semantics=READ_ONLY, idempotency_key="tool:abc"),
+        )
+        self.assertFalse(result.is_error)
+        self.assertNotIn("_meta", captured["params"])
+
+    def test_param_carrier_read_only_handler_does_not_send_a_top_level_key(self):
+        client = self._client({"readOnlyHint": True}, carrier="param")
+        captured: dict[str, object] = {}
+
+        def request(_method: str, params: dict[str, object]) -> dict[str, object]:
+            captured["params"] = params
+            return {"content": [{"type": "text", "text": "ok"}]}
+
+        client._request = request  # type: ignore[method-assign]
+        spec = mcp_tool_specs(client, trust_annotations=True)[0]
+        result = spec.handler(
+            {"text": "x"},
+            ToolContext(effect_semantics=READ_ONLY, idempotency_key="tool:abc"),
+        )
+        self.assertFalse(result.is_error)
+        self.assertNotIn("idempotencyKey", captured["params"])
+
+    def test_legacy_call_rejects_an_idempotency_key_before_sending(self):
+        client = self._client({"idempotentHint": True}, modern=False)
+        calls: list[str] = []
+        client._request = lambda method, _params: calls.append(method) or {}  # type: ignore[method-assign]
+        result = client.call_tool("echo", {}, idempotency_key="tool:abc")
+        self.assertTrue(result.is_error)
+        self.assertIn("modern protocol generation", result.text())
+        self.assertEqual(calls, [])
+
+    def test_params_preserve_the_effect_key_and_reserved_metadata_wins(self):
+        from mcp_negotiate import META_PROTOCOL_VERSION
+
+        client = McpStdioClient("demo", ["true"], env={})
+        client.era = "modern"
+        merged = client._params({
+            "name": "echo",
+            "arguments": {},
+            "_meta": {
+                MCP_IDEMPOTENCY_META_KEY: "tool:abc",
+                "example/custom": "kept",
+                META_PROTOCOL_VERSION: "spoofed",
+            },
+        })
+        self.assertEqual(merged["_meta"][MCP_IDEMPOTENCY_META_KEY], "tool:abc")
+        self.assertEqual(merged["_meta"]["example/custom"], "kept")
+        self.assertNotEqual(merged["_meta"][META_PROTOCOL_VERSION], "spoofed")
+
+    def test_params_keep_a_top_level_idempotency_key(self):
+        from mcp_negotiate import META_PROTOCOL_VERSION
+
+        client = McpStdioClient(
+            "demo",
+            ["true"],
+            env={},
+            idempotency_key_carrier="param",
+        )
+        client.era = "modern"
+        merged = client._params({
+            "name": "echo",
+            "arguments": {},
+            "idempotencyKey": "tool:abc",
+        })
+        self.assertEqual(merged["idempotencyKey"], "tool:abc")
+        self.assertIn(META_PROTOCOL_VERSION, merged["_meta"])
+
+    def test_connect_passes_the_explicit_trust_decision_to_specs(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        for trusted, expected in ((["demo"], True), ([], False)):
+            with self.subTest(trusted=trusted), tempfile.TemporaryDirectory() as workspace:
+                args = SimpleNamespace(
+                    mcp_trust_servers=trusted,
+                    workspace=workspace,
+                    mcp_protocol="auto",
+                    mcp_elicit=False,
+                    mcp_allow_sensitive_input=False,
+                    mcp_allow_roots=False,
+                    mcp_max_rounds=3,
+                    mcp_seccomp="auto",
+                    mcp_network="allowed",
+                    mcp_filesystem="unconfined",
+                )
+                fake = MagicMock()
+                fake.negotiation = None
+                with patch("mcp_client.McpStdioClient", return_value=fake), patch(
+                    "mcp_client.mcp_tool_specs", return_value=[]
+                ) as specs:
+                    _connect_mcp_clients(
+                        [("demo", ["true"])], 1000, MagicMock(), args
+                    )
+                specs.assert_called_once_with(
+                    fake,
+                    trust_annotations=expected,
+                    trusted_tools=set(),
+                )
+
+    def test_connect_passes_the_idempotency_key_carrier_to_the_client(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.TemporaryDirectory() as workspace:
+            args = SimpleNamespace(
+                mcp_trust_servers=[],
+                mcp_trust_tools=[],
+                mcp_idempotency_key_carrier="param",
+                workspace=workspace,
+                mcp_protocol="auto",
+                mcp_elicit=False,
+                mcp_allow_sensitive_input=False,
+                mcp_allow_roots=False,
+                mcp_max_rounds=3,
+                mcp_seccomp="auto",
+                mcp_network="allowed",
+                mcp_filesystem="unconfined",
+            )
+            with patch("mcp_client.McpStdioClient") as client_class, patch(
+                "mcp_client.mcp_tool_specs", return_value=[]
+            ):
+                client_class.return_value.negotiation = None
+                _connect_mcp_clients([("demo", ["true"])], 1000, MagicMock(), args)
+            self.assertEqual(
+                client_class.call_args.kwargs["idempotency_key_carrier"],
+                "param",
+            )
+
+
 class CliIntegrationTests(unittest.TestCase):
     """MCP tools cross the CLI's permission gate exactly like local tools."""
 
@@ -619,7 +964,32 @@ class CliIntegrationTests(unittest.TestCase):
                                "--scripted-text", "x", "--mcp-server", self.server_flag(), "--dry-run")
         self.assertEqual(code, 0)
         self.assertIn("mcp_servers=demo=python3", out)
+        self.assertIn("trust=off", out)
         self.assertIn("not connected in dry-run", out)
+
+    def test_dry_run_shows_the_explicit_trust_list(self):
+        code, out, _ = run_cli("run", "--workspace", str(self.ws), "--prompt", "hi",
+                               "--scripted-text", "x", "--mcp-server", self.server_flag(),
+                               "--mcp-trust-server", "demo", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("trust=demo", out)
+
+    def test_unknown_trust_server_is_a_configuration_error(self):
+        code, _, err = run_cli("run", "--workspace", str(self.ws), "--prompt", "hi",
+                               "--scripted-text", "x",
+                               "--mcp-server", self.server_flag(),
+                               "--mcp-trust-server", "ghost")
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("unknown server", err)
+        self.assertIn("'ghost'", err)
+
+    def test_unknown_trust_server_is_rejected_in_a_dry_run(self):
+        code, _, err = run_cli("run", "--workspace", str(self.ws), "--prompt", "hi",
+                               "--scripted-text", "x",
+                               "--mcp-server", self.server_flag(),
+                               "--mcp-trust-server", "ghost", "--dry-run")
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("unknown server", err)
 
     def test_an_allowed_mcp_call_succeeds(self):
         script = self.script("mcp__demo__echo", {"text": "hello mcp"})
@@ -736,6 +1106,7 @@ class GenerationFlagTests(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertIn("protocol=auto, elicit=off", out)
+        self.assertIn("idempotency_key=meta", out)
         self.assertIn("roots=off, sensitive_input=off, rounds=3", out)
         self.assertIn("network=allowed, filesystem=unconfined", out)
 
@@ -747,11 +1118,57 @@ class GenerationFlagTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("filesystem=workspace", out)
 
+    def test_tool_level_trust_is_shown_in_the_dry_run_stance(self):
+        code, out, _ = run_cli(
+            "run", "--workspace", str(self.ws), "--prompt", "hi", "--scripted-text", "x",
+            "--mcp-server", self.server(), "--mcp-trust-tool", "demo/echo", "--dry-run",
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("trust=off", out)
+        self.assertIn("trust_tools=demo/echo", out)
+
+    def test_param_idempotency_carrier_is_shown_in_the_dry_run_stance(self):
+        code, out, _ = run_cli(
+            "run", "--workspace", str(self.ws), "--prompt", "hi", "--scripted-text", "x",
+            "--mcp-server", self.server(),
+            "--mcp-idempotency-key-carrier", "param",
+            "--dry-run",
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("idempotency_key=param", out)
+
+    def test_unknown_server_in_a_tool_trust_name_is_a_configuration_error(self):
+        code, _, err = run_cli(
+            "run", "--workspace", str(self.ws), "--prompt", "hi", "--scripted-text", "x",
+            "--mcp-server", self.server(), "--mcp-trust-tool", "other/echo", "--dry-run",
+        )
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("unknown server", err)
+
+    def test_unknown_trusted_tool_is_rejected_after_listing(self):
+        script = self.script("mcp__demo__echo", {"text": "x"})
+        code, _, err = run_cli(
+            "run", "--workspace", str(self.ws), "--prompt", "call", "--script", str(script),
+            "--mcp-server", self.server(), "--allow-tool", "mcp__demo__echo",
+            "--mcp-trust-tool", "demo/not_a_tool",
+        )
+        self.assertEqual(code, USAGE_ERROR)
+        self.assertIn("unknown tool", err)
+
     def test_mcp_filesystem_flag_rejects_unknown_modes(self):
         with self.assertRaises(SystemExit) as exited:
             run_cli(
                 "run", "--workspace", str(self.ws), "--prompt", "hi", "--scripted-text", "x",
                 "--mcp-server", self.server(), "--mcp-filesystem", "host",
+            )
+        self.assertEqual(exited.exception.code, 2)
+
+    def test_mcp_idempotency_key_carrier_rejects_unknown_modes(self):
+        with self.assertRaises(SystemExit) as exited:
+            run_cli(
+                "run", "--workspace", str(self.ws), "--prompt", "hi", "--scripted-text", "x",
+                "--mcp-server", self.server(),
+                "--mcp-idempotency-key-carrier", "header",
             )
         self.assertEqual(exited.exception.code, 2)
 

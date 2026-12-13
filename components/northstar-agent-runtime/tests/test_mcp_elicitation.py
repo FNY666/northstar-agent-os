@@ -368,6 +368,75 @@ class MrtrRoundTripTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_mrtr_continuations_use_distinct_effect_keys(self):
+        from mcp_client import MCP_IDEMPOTENCY_META_KEY, mcp_mrtr_round_key
+
+        self.assertEqual(mcp_mrtr_round_key("tool:abc", 0), "tool:abc")
+        self.assertEqual(mcp_mrtr_round_key("tool:abc", 1), "tool:abc:mrtr:1")
+        self.assertEqual(mcp_mrtr_round_key("", 3), "")
+
+        client = self.connect(elicitor=make_answers_elicitor({"approved": True}))
+        try:
+            result = client.call_tool("needs_input", {}, idempotency_key="tool:abc")
+            self.assertFalse(result.is_error, result.text())
+            calls = [entry for entry in self.wire(client) if entry["method"] == "tools/call"]
+            self.assertEqual(
+                calls[0]["params"]["_meta"][MCP_IDEMPOTENCY_META_KEY],
+                "tool:abc",
+            )
+            self.assertEqual(
+                calls[1]["params"]["_meta"][MCP_IDEMPOTENCY_META_KEY],
+                "tool:abc:mrtr:1",
+                "a continuation is a new request, not a replay of the first round",
+            )
+        finally:
+            client.close()
+
+    def test_a_bare_retry_also_gets_a_round_scoped_effect_key(self):
+        from mcp_client import MCP_IDEMPOTENCY_META_KEY
+
+        client = self.connect(mode="bare-state", max_input_rounds=1)
+        try:
+            result = client.call_tool("needs_input", {}, idempotency_key="tool:abc")
+            self.assertTrue(result.is_error)
+            self.assertIn("stopped after 1 round(s)", result.text())
+            calls = [entry for entry in self.wire(client) if entry["method"] == "tools/call"]
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(
+                calls[0]["params"]["_meta"][MCP_IDEMPOTENCY_META_KEY],
+                "tool:abc",
+            )
+            self.assertEqual(
+                calls[1]["params"]["_meta"][MCP_IDEMPOTENCY_META_KEY],
+                "tool:abc:mrtr:1",
+            )
+        finally:
+            client.close()
+
+    def test_param_carrier_keeps_round_scoped_keys_at_the_top_level(self):
+        from mcp_client import MCP_IDEMPOTENCY_META_KEY
+
+        client = self.connect(
+            elicitor=make_answers_elicitor({"approved": True}),
+            idempotency_key_carrier="param",
+        )
+        try:
+            result = client.call_tool("needs_input", {}, idempotency_key="tool:abc")
+            self.assertFalse(result.is_error, result.text())
+            calls = [entry for entry in self.wire(client) if entry["method"] == "tools/call"]
+            self.assertEqual(calls[0]["params"]["idempotencyKey"], "tool:abc")
+            self.assertEqual(calls[1]["params"]["idempotencyKey"], "tool:abc:mrtr:1")
+            self.assertNotIn(
+                MCP_IDEMPOTENCY_META_KEY,
+                calls[0]["params"].get("_meta", {}),
+            )
+            self.assertNotIn(
+                MCP_IDEMPOTENCY_META_KEY,
+                calls[1]["params"].get("_meta", {}),
+            )
+        finally:
+            client.close()
+
     def test_sampling_and_password_requests_are_refused_even_with_an_approver(self):
         client = self.connect(elicitor=make_answers_elicitor({"approved": True, "password": "hunter2"}))
         try:
