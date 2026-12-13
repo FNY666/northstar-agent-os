@@ -1,0 +1,27 @@
+# Keep the pinned actions current.
+#
+# Every third-party action in the workflows is pinned to a full commit
+# SHA, because a tag is a MOVING name: `actions/checkout@v4` resolves at
+# run time to whatever commit the tag points at then.  A pin is the
+# guarantee, but a pin with no updater is a freeze -- the repository
+# would keep running the pinned release forever, missing every upstream
+# security fix.
+#
+# This file is the other half of the pin.  Dependabot understands
+# SHA-pinned actions: it reads the version comment beside the SHA and
+# opens a pull request that advances BOTH the SHA and the comment.
+#
+# The `github-actions` ecosystem is the only one enabled, because it is
+# the only dependency the workflows have: the Python components are
+# installed from this repository's own directories, and the runtime's
+# own dependencies live in its `requirements*.txt` files.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # The workflows are the repository's supply-chain boundary, so an
+    # action bump is reviewed like any other change -- and never applied
+    # automatically.
+    open-pull-requests-limit: 5

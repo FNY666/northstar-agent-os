@@ -38,10 +38,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     container:
-      image: semgrep/semgrep:latest
+      # The image is pinned to its manifest-list digest, not to a tag.
+      # `:latest` is a MOVING name: the bytes under it change whenever
+      # upstream publishes, so a tag is not a pin and the scan that runs
+      # today is not the scan that runs next month.  The digest is the
+      # multi-architecture index, so the runner still resolves the right
+      # image for its own architecture.
+      image: semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The token is written into .git/config by default, and removed
+          # again in the post-job step.  Nothing in this workflow pushes,
+          # commits or tags, so the credentials are never needed -- and a
+          # token left in a working tree is a token a later step can read.
+          persist-credentials: false
       - name: Run Semgrep
         run: |
           # --error makes the job FAIL on findings, so the job is a gate and
@@ -124,7 +135,7 @@ jobs:
 
       - name: Upload the results as a code-scanning alert
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
         with:
           sarif_file: semgrep.sarif
           category: semgrep
@@ -134,8 +145,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The token is written into .git/config by default, and removed
+          # again in the post-job step.  Nothing in this workflow pushes,
+          # commits or tags, so the credentials are never needed -- and a
+          # token left in a working tree is a token a later step can read.
+          persist-credentials: false
       - name: Scan the dependencies and the filesystem
         run: |
           # The filesystem scan looks for secrets and misconfigurations in the
@@ -158,7 +174,7 @@ jobs:
 
       - name: Upload the results as a code-scanning alert
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
         with:
           sarif_file: trivy-fs.sarif
           category: trivy

@@ -16,8 +16,14 @@ jobs:
       run:
         working-directory: components/northstar-egress-sidecar
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The token is written into .git/config by default, and removed
+          # again in the post-job step.  Nothing in this workflow pushes,
+          # commits or tags, so the credentials are never needed -- and a
+          # token left in a working tree is a token a later step can read.
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Compile egress sidecar
@@ -35,8 +41,14 @@ jobs:
     # runner.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The token is written into .git/config by default, and removed
+          # again in the post-job step.  Nothing in this workflow pushes,
+          # commits or tags, so the credentials are never needed -- and a
+          # token left in a working tree is a token a later step can read.
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Compile
@@ -174,8 +186,14 @@ jobs:
       run:
         working-directory: components/northstar-agent-runtime
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The token is written into .git/config by default, and removed
+          # again in the post-job step.  Nothing in this workflow pushes,
+          # commits or tags, so the credentials are never needed -- and a
+          # token left in a working tree is a token a later step can read.
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Install
@@ -217,7 +235,7 @@ jobs:
       - name: Setup Node (TypeScript face)
         # The face is source-only and its suite spawns this component's CLI, so node is a test
         # runner here, not a build tool: no `npm install`, no lockfile, no registry contact.
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: TypeScript face tests
@@ -279,12 +297,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The token is written into .git/config by default, and removed
+          # again in the post-job step.  Nothing in this workflow pushes,
+          # commits or tags, so the credentials are never needed -- and a
+          # token left in a working tree is a token a later step can read.
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Setup Node for offline TypeScript fixtures
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
       - name: Structure tests
@@ -318,6 +342,16 @@ jobs:
         # requires every rule to report it, so the ruleset's SILENCE means
         # something.
         run: python3 scripts/check-semgrep-rules-can-fire.py
+      - name: CI actions are pinned
+        # Every third-party action the workflows use must be pinned to a
+        # full commit SHA, and every container image to its manifest
+        # digest.  A tag is a MOVING name: `actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0` resolves
+        # at run time to whatever commit the tag points at then, so the
+        # code that runs is not the code anybody reviewed.  This step is
+        # the gate that keeps the pins from rotting back into tags, and
+        # it is a step in the pipeline rather than a tool somebody
+        # remembers to run.
+        run: python3 scripts/check-ci-action-pins.py
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.

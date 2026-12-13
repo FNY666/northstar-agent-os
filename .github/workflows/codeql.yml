@@ -42,10 +42,15 @@ jobs:
             # the autobuild step compiles the product and not the fixtures.
             build-mode: autobuild
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The token is written into .git/config by default, and removed
+          # again in the post-job step.  Nothing in this workflow pushes,
+          # commits or tags, so the credentials are never needed -- and a
+          # token left in a working tree is a token a later step can read.
+          persist-credentials: false
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
         with:
           language: ${{ matrix.language }}
           queries: security-and-quality
@@ -63,10 +68,10 @@ jobs:
         # build-mode: none (python needs no build step), and running
         # autobuild there is a configuration error, not a no-op.
         if: matrix.build-mode != 'none'
-        uses: github/codeql-action/autobuild@v3
+        uses: github/codeql-action/autobuild@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
 
       - name: Perform CodeQL analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
         with:
           output: ${{ matrix.language }}-results.sarif
           # The alert set is the deliverable. Failing the job here would make
@@ -75,7 +80,7 @@ jobs:
 
       - name: Upload the results as a code-scanning alert
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
         with:
           sarif_file: ${{ matrix.language }}-results.sarif
           category: codeql-${{ matrix.language }}

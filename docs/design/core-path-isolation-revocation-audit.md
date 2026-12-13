@@ -770,6 +770,26 @@ was reachable and the label could not say so. The isolation class is now a
 first-class property that is resolved from the host, reported everywhere, and
 refused unless the host names it.
 
+## The CI supply chain
+
+The findings above are about the runtime. The **CI** had the same class of
+defect, and it is recorded separately, in
+[`ci-supply-chain-audit.md`](ci-supply-chain-audit.md).
+
+The sharpest of them: `ossf/scorecard-action@v2` named a ref that does not
+exist in that repository — no `v2` tag, no `v2` branch — so the Scorecard
+workflow **could not start**. The runner resolves the exact ref and fails
+when it is absent; nothing is downloaded and no action code runs. A workflow
+that has never run is a workflow whose breakage nobody has seen, and this one
+had never been on `main`.
+
+The rest is the ordinary supply-chain posture: every third-party action was
+pinned to a mutable tag, the Semgrep container was pinned to `:latest`, and
+every checkout left the job token in `.git/config` for the whole job. All
+four are now pinned to an immutable reference, the checks that keep them
+pinned are a **CI step** rather than a tool somebody remembers to run, and
+the audit record carries the teeth.
+
 ## Reproducing this
 
 ```bash

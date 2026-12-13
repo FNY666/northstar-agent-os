@@ -25,8 +25,14 @@ class EgressCITests(unittest.TestCase):
         self.assertIn('python -m py_compile *.py tests/test_*.py', job)
         self.assertIn("python -m unittest discover -s tests -p 'test_*.py' -v", job)
         self.assertNotRegex(job, r'continue-on-error|\|\|\s*(?:true|:)|--skip|--exclude')
-        self.assertIn('uses: actions/checkout@v4', job)
-        self.assertIn('uses: actions/setup-python@v5', job)
+        # The actions are pinned to a commit SHA, not to a tag: a tag is a
+        # moving name, so `actions/checkout@v4` names whatever commit the
+        # tag points at on the day the job starts.  The assertion is on the
+        # ACTION and the SHAPE of the ref, not on one particular SHA --
+        # pinning the workflow to a release must not mean freezing it
+        # here too, or the two move apart.
+        self.assertRegex(job, r'uses: actions/checkout@[0-9a-f]{40}')
+        self.assertRegex(job, r'uses: actions/setup-python@[0-9a-f]{40}')
 
 
 if __name__ == '__main__':
