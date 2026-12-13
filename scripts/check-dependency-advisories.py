@@ -102,8 +102,14 @@ Run: python3 scripts/check-dependency-advisories.py
 """
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+    tomllib = None  # type: ignore[assignment]
 
 try:
     from packaging.requirements import Requirement
@@ -207,6 +213,36 @@ BUILD_ADVISORIES: dict[str, list[tuple[str, str]]] = {
 }
 
 
+#: The THIRD surface: what each COMPONENT declares as its own runtime
+#: dependency.
+#:
+#: Every component ships a wheel, and a wheel's metadata carries its
+#: `Requires-Dist` list.  So a component that declares an index
+#: dependency makes every installer of that wheel resolve that package
+#: from the index -- unpinned, unhashed, and, unless the advisory table
+#: happens to name it, unchecked.
+#:
+#: The advisory gate read ONE component's manifest: the runtime's.  The
+#: other five components' `project.dependencies` were read by NO gate
+#: at all, so a component could gain an index dependency and nothing
+#: would say so.  Today every one of those dependencies is a sibling
+#: component -- there is no published version to pin -- but that was
+#: luck, not a rule.
+COMPONENT_DIR = REPO / "components"
+
+#: The components that ship a wheel.  The list is derived from the
+#: directory, so a component added later is covered without editing
+#: this file.
+def _component_names() -> list[str]:
+    """Every component directory that has a `pyproject.toml`."""
+    if not COMPONENT_DIR.is_dir():
+        return []
+    return sorted(
+        path.parent.name
+        for path in COMPONENT_DIR.glob("*/pyproject.toml")
+    )
+
+
 #: The dependencies that are NOT packages from an index.
 #:
 #: These are this repository's OWN sibling components, installed by local
@@ -219,7 +255,38 @@ INTERNAL_PACKAGES = {
     "northstar-host",
     "northstar-run-evidence",
     "northstar-durable-run",
+    "northstar-agent-interop",
 }
+
+
+def _internal_packages() -> set[str]:
+    """The packages that are this repository's own.
+
+    DERIVED from the tree, not hand-written: a component added later
+    would not be in a hand-written list, and a sibling that the list
+    does not name is a sibling the gate treats as an index package --
+    which is a false positive that trains people to ignore the gate.
+
+    The hand-written set is the FALLBACK, for a tree whose manifests
+    cannot be read: without a fallback, an unreadable tree would make
+    every sibling look like an index package, and the gate would report
+    the repository's own components as unchecked dependencies.
+    """
+    derived: set[str] = set()
+    for component in _component_names():
+        pyproject = COMPONENT_DIR / component / "pyproject.toml"
+        if tomllib is None:
+            break
+        try:
+            config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        name = (config.get("project", {}) or {}).get("name")
+        if name:
+            derived.add(_normalise(name))
+    if derived:
+        return derived
+    return {_normalise(name) for name in INTERNAL_PACKAGES}
 
 
 def _declared_requirements() -> list[tuple[str, str, str]]:
@@ -242,9 +309,7 @@ def _declared_requirements() -> list[tuple[str, str, str]]:
             if not line:
                 continue
             found.append((_package_name(line), line, path.name))
-    if PYPROJECT.exists():
-        import tomllib
-
+    if PYPROJECT.exists() and tomllib is not None:
         config = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
         extras = config.get("project", {}).get("optional-dependencies", {})
         for extra_name, specs in sorted(extras.items()):
@@ -372,6 +437,111 @@ def _build_surface_problems_for(
     return found
 
 
+def _component_declared_requirements() -> list[tuple[str, str, str]]:
+    """Every dependency every component declares, as ``(package, specifier, source)``.
+
+    A component's `project.dependencies` and `optional-dependencies`
+    are what its wheel's metadata says, so they are what an installer
+    of the wheel resolves.  The `source` names the component and the
+    key, so a report says which manifest carries the dependency.
+    """
+    if tomllib is None:
+        return []
+
+    found: list[tuple[str, str, str]] = []
+    for component in _component_names():
+        pyproject = COMPONENT_DIR / component / "pyproject.toml"
+        try:
+            config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        project = config.get("project", {}) or {}
+        for spec in project.get("dependencies") or []:
+            found.append((
+                _package_name(spec),
+                spec,
+                "%s [dependencies]" % component,
+            ))
+        extras = project.get("optional-dependencies") or {}
+        for extra_name, specs in sorted(extras.items()):
+            for spec in specs:
+                found.append((
+                    _package_name(spec),
+                    spec,
+                    "%s [%s]" % (component, extra_name),
+                ))
+    return found
+
+
+def _component_surface_problems_for(
+    declared: list[tuple[str, str, str]] | None = None,
+) -> list[str]:
+    """The component-surface problems for one crafted manifest."""
+    if declared is None:
+        declared = _component_declared_requirements()
+    found: list[str] = []
+    internal = _internal_packages()
+    for package, spec, source in declared:
+        key = _normalise(package)
+        if key in internal:
+            continue
+        advisories = ADVISORIES.get(package)
+        if advisories is None:
+            found.append(
+                "%s declares %r, which is neither a sibling component nor "
+                "a package in the advisory table. A wheel's metadata "
+                "carries this dependency to every installer of the wheel, "
+                "so it is resolved from the index -- unpinned, unhashed, "
+                "and unchecked." % (source, package)
+            )
+            continue
+        if not advisories:
+            continue
+        floor = _lower_bound(spec)
+        if floor is None:
+            found.append(
+                "%s declares %r with no lower bound, so it admits every "
+                "version of %s -- including the ones the advisories "
+                "affect." % (source, spec, package)
+            )
+            continue
+        for advisory, fixed in advisories:
+            if floor < Version(fixed):
+                found.append(
+                    "%s declares %r, whose floor is %s. %s affects every "
+                    "version of %s below %s, which is the version that "
+                    "fixes it." % (source, spec, floor, advisory, package,
+                                   Version(fixed))
+                )
+    return found
+
+
+def _component_surface_problems() -> list[str]:
+    """Every problem in the components' own dependency declarations.
+
+    Three rules, and the third is the one this slice is about:
+
+    1. a dependency that is a SIBLING COMPONENT is fine -- there is no
+       published version of it to pin, and the code that runs is the
+       code in this tree.
+    2. a dependency that is an INDEX PACKAGE must be covered by the
+       advisory table, and its floor must exclude the recorded
+       advisories.
+    3. a dependency that is neither -- an index package that no table
+       names -- is a package nobody checked, and it is the metadata of
+       a PUBLISHED wheel.
+
+    The rules live in ONE place: a rule written twice is a rule that
+    can drift, and the copy that drifts is the copy nobody reads.
+    """
+    return _component_surface_problems_for()
+
+
+def _normalise(name: str) -> str:
+    """A package name in the form pip indexes it by."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def _build_declared_requirements() -> list[tuple[str, str, str]]:
     """Every requirement `build-constraints.in` declares.
 
@@ -434,46 +604,14 @@ def _build_locked_problems() -> list[str]:
 def _build_surface_problems() -> list[str]:
     """Every problem in the build-constraint surface.
 
-    The same three rules the runtime surface gets, applied to the
-    surface CI installs from the index: the declared floor must exclude
-    the vulnerable versions, the pin must exclude them, and a package
-    that is not in the table is a package nobody checked.
+    The rules live in ONE place: a rule written twice is a rule that
+    can drift, and the copy that drifts is the copy nobody reads.
     """
-    found: list[str] = []
-    for package, spec, source in _build_declared_requirements():
-        advisories = BUILD_ADVISORIES.get(package)
-        if advisories is None:
-            found.append(
-                "%s declares %r, which is not in the advisory table. The "
-                "table is the record of what was checked; a dependency that "
-                "is not in it is a dependency nobody checked -- and this "
-                "one is installed from the index by every CI job."
-                % (source, package)
-            )
-            continue
-        if not advisories:
-            continue
-        floor = _lower_bound(spec)
-        if floor is None:
-            found.append(
-                "%s declares %r with no lower bound, so it admits every "
-                "version of %s -- including the ones the advisories below "
-                "affect." % (source, spec, package)
-            )
-            continue
-        for advisory, fixed in advisories:
-            fixed_version = Version(fixed)
-            if floor < fixed_version:
-                found.append(
-                    "%s declares %r, whose floor is %s. %s affects every "
-                    "version of %s below %s, which is the version that "
-                    "fixes it. A floor below the fix admits a vulnerable "
-                    "version, and the installer is free to resolve to it."
-                    % (source, spec, floor, advisory, package, fixed_version)
-                )
-    found.extend(_build_locked_problems())
-    return found
-
+    return _build_surface_problems_for(
+        _build_declared_requirements(),
+        _locked_versions(BUILD_LOCK),
+        BUILD_ADVISORIES,
+    )
 
 def _locked_problems() -> list[str]:
     """Every lock pin that names a version the advisories affect."""
@@ -519,7 +657,7 @@ def problems() -> list[str]:
     for package, spec, source in _declared_requirements():
         advisories = ADVISORIES.get(package)
         if advisories is None:
-            if package in INTERNAL_PACKAGES:
+            if _normalise(package) in _internal_packages():
                 continue
             found.append(
                 "%s declares %r, which is not in the advisory table. The "
@@ -550,6 +688,7 @@ def problems() -> list[str]:
                 )
     found.extend(_locked_problems())
     found.extend(_build_surface_problems())
+    found.extend(_component_surface_problems())
     return found
 
 
@@ -681,7 +820,7 @@ def _problems_for(spec: str) -> list[str]:
     package = _package_name(spec)
     advisories = ADVISORIES.get(package)
     if advisories is None:
-        if package in INTERNAL_PACKAGES:
+        if _normalise(package) in _internal_packages():
             return []
         return [
             "%s declares %r, which is not in the advisory table. The table "
@@ -726,6 +865,7 @@ def _coverage_problems() -> list[str]:
     A gate that does not read the surface reports zero problems, and
     the case expects problems.
     """
+    import shutil
     import tempfile
 
     found: list[str] = []
@@ -783,7 +923,125 @@ def _coverage_problems() -> list[str]:
             "pyyaml's four fix versions. The gate does not read the input "
             "CI installs from the index."
         )
+
+    # And the THIRD surface: a COMPONENT's own manifest.  The crafted
+    # cases call the rule function directly, so they cannot see the
+    # CALLER stop calling it -- which is how the five components'
+    # `project.dependencies` stayed unchecked.
+    #
+    # The assertion is on the EXACT problems, not merely on "some
+    # problem".  A coverage case that accepts any report passes for the
+    # wrong reason the moment the gate reports something else: measured,
+    # a mutation that made the internal set empty left this case GREEN,
+    # because the gate then reported the repository's own siblings as
+    # unchecked index packages -- a problem, but not the one this case
+    # is about.  So the case pins the count AND the content.
+    saved = COMPONENT_DIR
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            # The crafted tree is a COPY of the real one, not a
+            # replacement: the internal set is DERIVED from the tree,
+            # so a tree that holds only the fake component would
+            # report the repository's own siblings as unchecked index
+            # packages -- a false positive that would make the case
+            # pass for the wrong reason.
+            shutil.copytree(COMPONENT_DIR, base / "components")
+            # A component that declares an INDEX package no advisory
+            # table names.
+            component = base / "components" / "northstar-fake-component"
+            component.mkdir(parents=True)
+            (component / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "northstar-fake-component"\n'
+                'version = "0.0.0"\n'
+                'dependencies = ["requests>=2.0"]\n',
+                encoding="utf-8",
+            )
+            # A SIBLING of it, in the same crafted tree, whose
+            # DISTRIBUTION name is written in a form the comparison
+            # has to NORMALISE.  pip treats `northstar_fake_sibling`
+            # and `northstar-fake-sibling` as the same distribution,
+            # so a comparison that normalises one side and not the
+            # other calls a sibling an index package -- a false
+            # positive that would make this case pass for the wrong
+            # reason.
+            sibling = base / "components" / "northstar_fake_sibling"
+            sibling.mkdir(parents=True)
+            (sibling / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "northstar_fake_sibling"\n'
+                'version = "0.0.0"\n'
+                'dependencies = ["northstar-fake-sibling"]\n',
+                encoding="utf-8",
+            )
+            globals()["COMPONENT_DIR"] = base / "components"
+            reported = problems()
+    finally:
+        globals()["COMPONENT_DIR"] = saved
+
+    expected = (
+        "northstar-fake-component [dependencies] declares 'requests'"
+    )
+    matching = [problem for problem in reported if expected in problem]
+    if not matching:
+        found.append(
+            "the gate's own entry point reported no problem for a "
+            "component that declares requests>=2.0, an index package no "
+            "advisory table names. The gate does not read the components' "
+            "own manifests, so a wheel's metadata can carry an unchecked "
+            "dependency to every installer of that wheel. (reported: %r)"
+            % (reported,)
+        )
+    if len(reported) != 1:
+        found.append(
+            "the gate's own entry point reported %d problems for a "
+            "crafted tree that carries exactly one defect, so it "
+            "reported something else as well -- most likely a sibling "
+            "component it did not recognise as its own. The internal "
+            "package set must be derived from the tree, and both sides "
+            "of the comparison must normalise the name. (reported: %r)"
+            % (len(reported), reported)
+        )
     return found
+
+
+#: The self-test cases for the COMPONENT surface: a crafted manifest and
+#: the number of problems it must produce.
+#:
+#: The manifest is passed in, so a case can exercise the rules against a
+#: component that does not exist -- which is how the CI-32 shape is
+#: proven: a component gaining an index dependency.
+_COMPONENT_SELF_TEST_CASES = [
+    (
+        "a sibling component dependency is not a problem",
+        # There is no published version of a sibling to pin: the code
+        # that runs is the code in this tree.
+        [("northstar-run-contract", "northstar-run-contract", "northstar-host [dependencies]")],
+        0,
+    ),
+    (
+        "an index package nobody checked is a problem",
+        # The CI-32 shape.
+        [("requests", "requests>=2.0", "northstar-host [dependencies]")],
+        1,
+    ),
+    (
+        "an index package the table covers and the floor excludes is not a problem",
+        [("jsonschema", "jsonschema>=4.26,<5", "northstar-host [dependencies]")],
+        0,
+    ),
+    (
+        "an index package whose floor admits a known advisory is a problem",
+        [("pytest", "pytest>=8,<10", "northstar-host [dependencies]")],
+        1,
+    ),
+    (
+        "an index package with no floor is a problem",
+        [("opentelemetry-api", "opentelemetry-api", "northstar-host [dependencies]")],
+        1,
+    ),
+]
 
 
 #: The self-test cases for the BUILD-CONSTRAINT surface:
@@ -896,6 +1154,13 @@ def self_test() -> int:
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
             )
+    for name, declared, expected in _COMPONENT_SELF_TEST_CASES:
+        found = _component_surface_problems_for(declared)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
     for problem in _coverage_problems():
         failures.append("the gate's own coverage: %s" % problem)
     if failures:
@@ -904,14 +1169,14 @@ def self_test() -> int:
         print(
             "\n%d of %d self-test case(s) failed."
             % (len(failures), len(_SELF_TEST_CASES) + len(_LOCK_SELF_TEST_CASES)
-               + len(_BUILD_SELF_TEST_CASES)),
+               + len(_BUILD_SELF_TEST_CASES) + len(_COMPONENT_SELF_TEST_CASES)),
             file=sys.stderr,
         )
         return 1
     print(
         "dependency-advisory self-test: %d case(s) passed"
         % (len(_SELF_TEST_CASES) + len(_LOCK_SELF_TEST_CASES)
-           + len(_BUILD_SELF_TEST_CASES))
+           + len(_BUILD_SELF_TEST_CASES) + len(_COMPONENT_SELF_TEST_CASES))
     )
     return 0
 

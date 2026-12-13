@@ -53,6 +53,19 @@ is **fixed**: both surfaces are read, both tables carry the real
 advisories, and a table-coverage rule refuses a package the lock pins and
 the table does not name.
 
+**Slice 12 (2026-12-14, ninth pass) — the components' own manifests.**
+CI-31 closed the advisory gate's blind spot over the *index* installs.
+The gate had a second blind spot over the *components*: it read the
+runtime's `pyproject.toml` and nothing else, so the other five
+components' `project.dependencies` were read by **no gate at all**. A
+component could gain an index dependency -- carried in the wheel's
+`Requires-Dist` metadata to every installer of that wheel -- and nothing
+would say so. Today every one of those dependencies is a sibling
+component, so there was nothing to flag: that was luck, not a rule. CI-32
+is **fixed**: every component's declarations are read, the set of sibling
+packages is derived from the tree instead of hand-written, and a package
+that is neither a sibling nor in an advisory table is a problem.
+
 **Slice 8 (2026-12-14, fifth pass) — the declaration itself.** Slice 7
 locked the build environment in CI, and left every component's own
 `[build-system] requires = ["setuptools>=61"]` exactly as it was — so
@@ -144,6 +157,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-29 | The `release` job -- the only job with `contents: write`, the one that creates the GitHub Release -- declared **no `timeout-minutes`**, so it inherited GitHub's 360-minute default; and the timeout guard read **only `test.yml`**, so it reported green over it | **P2** | **fixed** — the release job declares `timeout-minutes: 15` (measured workload: ~15 s of wheel building plus an 8 s doc verify), and the guard now reads **every** workflow in `.github/workflows/`, names the file and the job in every report, and cross-checks itself against a real YAML parser in each one |
 | CI-30 | The drift gate read **one** of the repository's two hashed locks, so `build-constraints.in` could drift away from `build-constraints.lock` with every rule reading green; and the workflow's own install of the gate's parser was an **unhashed pin from the index** (`packaging==26.4`) that was neither the version the lock pins (26.0) nor hash-verified | **P2** | **fixed** — the drift gate now reads **both** lock pairs and names the pair in every message, the parser is installed **from the hashed lock with `--require-hashes`**, and a new rule refuses any CI step that installs from the index without a hashed lock |
 | CI-31 | The advisory gate read **one** surface -- the runtime's requirement files -- so the packages CI installs **from the index** (`pyyaml`, `packaging`) were in **no** advisory table at all; and the build gate's table listed `pip` with an **empty** list, which reads as "looked up, nothing affects it" and is false (OSV reports 13 advisories for pip) | **P2** | **fixed** -- the advisory gate now reads the build-constraint surface (input, lock and table), the two tables carry the real advisories, and a **table-coverage** rule refuses a package the lock pins and the table does not name |
+| CI-32 | The advisory gate read **one** component's manifest -- the runtime's -- so the **other five** components' `project.dependencies` were read by **no gate at all**; a component could gain an index dependency and nothing would say so. Today every one of those dependencies is a sibling component, so there was nothing to flag -- but that was luck, not a rule | **P2** | **fixed** -- the advisory gate now reads **every** component's `project.dependencies` and `optional-dependencies`, the set of sibling packages is **derived from the tree** rather than hand-written, and a package that is neither a sibling nor in an advisory table is a problem |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -423,6 +437,138 @@ outside the table, by the standing decision recorded in the advisory
 gate's docstring: a table naming all of them is a table nobody keeps
 current, and a table nobody keeps current looks like coverage where there
 is none.
+
+## CI-32 — The advisory gate read one component's manifest, and the other five were read by no gate at all
+
+**The finding.** CI-31 closed the advisory gate's blind spot over the
+packages CI installs *from the index*. It had a second, quieter blind
+spot over the **components**: it read `project.dependencies` from
+**one** manifest -- `components/northstar-agent-runtime/pyproject.toml`
+-- and from nothing else in the repository.
+
+Every component in `components/` ships a wheel, and a wheel's metadata
+carries its `Requires-Dist` list. So a component that declares an index
+dependency makes **every installer of that wheel** resolve that package
+from the index -- unpinned, unhashed, and, unless the advisory table
+happens to name it, unchecked. Six components ship wheels; one was read.
+
+Measured, the surface that was invisible:
+
+| component | declares | read by a gate? |
+|---|---|---|
+| `northstar-agent-runtime` | 5 extras, 6 packages + 3 internal | **yes** -- by the runtime surface |
+| `northstar-agent-interop` | `northstar-run-contract`, `northstar-host` | **no** |
+| `northstar-host` | `northstar-run-contract` | **no** |
+| `northstar-durable-run` | `northstar-run-contract`, `northstar-host`, `northstar-run-evidence` | **no** |
+| `northstar-run-contract` | none | **no** |
+| `northstar-run-evidence` | none | **no** |
+
+Every one of those declarations is a **sibling component**. There is no
+published version of a sibling to pin -- the code that runs is the code
+in this tree -- so today there was nothing to flag. That is exactly the
+point: the absence of a finding was a **property of the tree at this
+moment**, not a property of any rule. One `dependencies = ["requests"]`
+added to `northstar-host/pyproject.toml` would have reached every
+installer of the `northstar-host` wheel unchecked, and no gate in this
+repository would have said so.
+
+**Two facts that made the fix harder than it looked.**
+
+*F1 -- "internal" was a hand-written list.* The first version of the rule
+knew the siblings from a literal set in the gate. A component added
+later would not be in that set, and the gate would report the
+repository's own component as an unchecked index dependency -- a false
+positive, which is worse than no rule, because a gate that cries wolf
+is a gate people learn to ignore. The set is now **derived from the
+tree**: every component's `project.name` is read and normalised. The
+hand-written set survives only as the **fallback** for a tree whose
+manifests cannot be read, where the alternative would be reporting the
+repository's own components as unchecked.
+
+*F2 -- names must be normalised on both sides.* pip treats
+`northstar_run_contract` and `northstar-run-contract` as the same
+distribution. A comparison that normalises one side and not the other
+calls a sibling an index package. Both sides are normalised
+(`re.sub(r"[-_.]+", "-", name).lower()`), and the self-test's crafted
+tree carries a sibling whose directory name, distribution name and
+declared dependency are written in three different forms, so the
+normalisation is exercised rather than assumed.
+
+**The fixes.**
+
+1. `scripts/check-dependency-advisories.py` reads a **third surface**:
+   every component's `project.dependencies` and
+   `project.optional-dependencies`. A declared package that is neither
+   a sibling component nor a package in an advisory table is a problem
+   -- and the message says why it matters: *"a wheel's metadata carries
+   this dependency to every installer of the wheel."*
+2. A package that **is** in the table gets the same treatment as on the
+   other surfaces: its floor must exclude every version the recorded
+   advisories affect, and a declaration with **no** floor is a problem
+   too, because a range with no floor is a range that admits everything.
+3. The internal set is derived from the tree, and the derivation falls
+   back to the hand-written list only when the tree cannot be read.
+
+**A rule written twice is a rule that can drift.** The component and
+build surfaces each grew a rule body, and then a rule body each. The
+copy that drifts is the copy nobody reads, so both surfaces now have
+ONE implementation, with the no-argument variant delegating to the
+`_for` variant that takes the crafted input.
+
+**Teeth.**
+
+*Failing-before* -- on a copy of the tree, with `requests>=2.0` planted
+into `northstar-host/pyproject.toml`:
+
+| planted defect | pre-slice gate | post-slice gate |
+|---|---|---|
+| a component declares an unchecked index package | **exit 0** | **exit 1** -- "northstar-host [dependencies] declares 'requests', which is neither a sibling component nor a package in the advisory table" |
+
+*Properties measured on the crafted tree*:
+
+| planted case | post-slice gate |
+|---|---|
+| a **new** sibling component depends on a sibling | **exit 0** -- not a problem; the internal set is derived, so a new component is internal without anyone editing the gate |
+| the **new** component depends on an unchecked index package | **exit 1** |
+| the new component's floor admits a known advisory (`pytest>=8,<10`) | **exit 1** -- names the advisory and the fix version |
+| a sibling named with **underscores** (`northstar_run_contract`) | **exit 0** -- still a sibling; the comparison normalises both sides |
+
+*Mutation teeth on the advisory gate*:
+
+| # | Mutation | Self-test |
+|---|---|---|
+| C1 | the component surface is never checked | **fails** |
+| C2 | the components' manifests are never read | **fails** |
+| C3 | the component list is empty (no component is read) | **fails** |
+| C4 | a sibling is no longer treated as internal | **fails** |
+| C5 | an index package nobody checked is not a problem | **fails** |
+| C6 | the component floor rule never fires | **fails** |
+| C7 | the internal set falls back to the hand-written list | **fails** |
+| C8 | a sibling's name is normalised differently on each side | **fails** |
+
+**The coverage case asserted the wrong thing, and said so.** The first
+version of the component coverage case asked only "did the gate report
+*some* problem?". A mutation that emptied the derived internal set left
+that case **green**, because the gate then reported the repository's own
+siblings as unchecked index packages -- a problem, but not the one the
+case was about. A coverage case that accepts any report passes for the
+wrong reason the moment the gate reports something else. The case now
+pins the **count and the content** of the report, and it carries a copy
+of the real component tree (not a replacement), because a derived set
+over a tree that holds only the fake component would flag the real
+siblings -- the same wrong reason, from the other direction.
+
+**Counts.** The advisory gate's self-test grew from 24 to **29** cases.
+All five gates and all five self-tests pass; the targeted CI and release
+tests pass (46 tests, 42 subtests).
+
+**Open.** The *transitive* pins remain outside the table, by the same
+standing decision as CI-31. And a sibling component has **no published
+version to pin**: `northstar-host/pyproject.toml` says so in its own
+comment -- *"Install the dependency from this repository first until
+northstar-run-contract is published; then a bare `pip install .` resolves
+it."* The rule above is what keeps that sentence true, by refusing a
+dependency that is neither a sibling nor a checked index package.
 
 ## CI-1 — The Scorecard job could not start
 
@@ -2160,7 +2306,7 @@ diffing the two failing sets — **identical**.
 | CI-9 the `SECURITY.md` claim | **corrected** | the recorded finding said the repository has "no `SECURITY.md` policy for the CI surface". `SECURITY.md` **does exist and is tracked**. The claim was false; the row now says so |
 | The Scorecard **floor of 6.0** | untested | the workflow has never executed on GitHub, so the floor has never been measured against a real score. The floor is a claim the pipeline will test on its first run; if the first run fails, the floor is what gets reconsidered, not the gate |
 | The CodeQL and Semgrep/Trivy workflows | untested | added by this audit line, never executed on GitHub. Their configuration is the part of a CI change that can only be validated by a run |
-| **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing |
+| **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is **recorded, not enforced** for `sdk-ts` (CI never runs `npm ci`, and there is no `package-lock.json` to check). For the six components that *do* ship wheels, the equivalent evidence is now enforced: CI-32 reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate rather than by this paragraph |
 | **Build-constraint refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --allow-unsafe --output-file build-constraints.lock build-constraints.in` from the repository root, with pip-tools 7.7.0 and pip 26.3.1. `--allow-unsafe` is required: pip-compile refuses to pin `pip` and `setuptools` without it, and those are the two packages the lock exists for |
 | **Lockfile refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --output-file requirements.lock requirements-lock.in` from `components/northstar-agent-runtime/`, with pip-tools 7.7.0 and pip 26.3.1. A dependency updater that re-resolves on its own would move the lock without review, which is the freeze CI-6 fixed on the action side. The drift gate fails if the lock and the requirements disagree; it does not re-resolve, because a verdict that depends on what the index offers today is not a verdict about this tree |
 
