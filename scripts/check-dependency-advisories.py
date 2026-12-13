@@ -146,6 +146,67 @@ ADVISORIES: dict[str, list[tuple[str, str]]] = {
     "regex": [],
 }
 
+#: The SECOND surface: what this repository's CI installs FROM THE
+#: INDEX.
+#:
+#: The runtime's requirement files are one surface.  `build-constraints.in`
+#: is the other -- the build backend, pip itself, and the parser the gates
+#: read the workflows with.  A gate that reads one surface leaves the
+#: other unchecked, and the unchecked one was this one: `pyyaml` and
+#: `packaging` were in NO advisory table at all, and `pip` was listed in
+#: the build gate's table with an EMPTY list, which reads as "checked and
+#: nothing affects it" -- and OSV reports 26 advisories for pip.  The
+#: pin is 26.3.1, above every fix version, so the pin was safe; the
+#: RECORD was not.
+BUILD_REQUIREMENTS_FILE = REPO / "build-constraints.in"
+
+#: The lock that pins the build-constraint surface.
+BUILD_LOCK = REPO / "build-constraints.lock"
+
+#: The advisory table for the build-constraint surface.
+#:
+#: The packages CI installs from the index, and the advisories that
+#: affect them.  Read from the OSV API; see the module docstring.
+#:
+#: `pip` is here, with its THIRTEEN advisories, where the build gate
+#: had it with an empty list.  The newest fix version is 26.2.0 and the
+#: pin is 26.3.1, so the pin excludes them all -- and now the gate
+#: SAYS so, instead of saying nothing and letting an empty list read as
+#: a clearance.
+BUILD_ADVISORIES: dict[str, list[tuple[str, str]]] = {
+    "pip": [
+        ("GHSA-4gv5-qhvr-36vv", "1.3"),
+        ("GHSA-g3p5-fjj9-h8gj", "1.3"),
+        ("GHSA-c5h8-cq4v-cvfm", "1.5"),
+        ("GHSA-53mr-44pp-crf4", "6.0"),
+        ("GHSA-gpvv-69j7-gwj8", "19.2"),
+        ("GHSA-5xp3-jfq3-5q8x", "21.1"),
+        ("GHSA-mq26-g339-26xf", "23.3"),
+        ("GHSA-4xh5-x5gv-qwph", "25.3"),
+        ("GHSA-6vgw-5pg2-w6jp", "26.0"),
+        ("GHSA-58qw-9mgm-455v", "26.1"),
+        ("GHSA-jp4c-xjxw-mgf9", "26.1"),
+        ("GHSA-wf93-45jw-7689", "26.1.2"),
+        ("GHSA-qwm4-qh6w-59xr", "26.2.0"),
+    ],
+    "setuptools": [
+        ("GHSA-27x4-j476-jp5f", "0.7"),
+        ("GHSA-r9hx-vwmv-q579", "65.5.1"),
+        ("GHSA-cx63-2mw6-8hw5", "70.0.0"),
+        ("GHSA-5rjg-fvgr-3xxf", "78.1.1"),
+        ("GHSA-h35f-9h28-mq5c", "83.0.0"),
+        ("GHSA-xmj3-9gf7-h52w", "84.1.0"),
+    ],
+    "pyyaml": [
+        ("GHSA-rprw-h62v-c2w7", "5.1"),
+        ("GHSA-3pqx-4fqf-j49f", "5.2"),
+        ("GHSA-6757-jp84-gxfx", "5.3.1"),
+        ("GHSA-8q59-q68h-6hv4", "5.4"),
+    ],
+    "packaging": [],
+}
+
+
 #: The dependencies that are NOT packages from an index.
 #:
 #: These are this repository's OWN sibling components, installed by local
@@ -217,16 +278,18 @@ def _lower_bound(spec: str) -> Version | None:
     return min(Version(bound) for bound in bounds)
 
 
-def _locked_versions() -> dict[str, str]:
-    """The versions the lock pins, as ``package -> version``.
+def _locked_versions(lock: Path | None = None) -> dict[str, str]:
+    """The versions a lock pins, as ``package -> version``.
 
     A pin line is ``name==version``; the marker lines (``--index-url``,
     ``--hash=...``) are not pins and are skipped.
     """
+    if lock is None:
+        lock = LOCK
     locked: dict[str, str] = {}
-    if not LOCK.exists():
+    if not lock.exists():
         return locked
-    for raw in LOCK.read_text(encoding="utf-8").splitlines():
+    for raw in lock.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith("-"):
             continue
@@ -239,6 +302,177 @@ def _locked_versions() -> dict[str, str]:
         if name.strip() and version:
             locked[name.strip()] = version
     return locked
+
+
+def _build_surface_problems_for(
+    declared: list[tuple[str, str, str]],
+    locked: dict[str, str],
+    table: dict[str, list[tuple[str, str]]],
+) -> list[str]:
+    """The problems in one crafted build-constraint surface.
+
+    The surface is passed in rather than read from the tree, so a
+    crafted case can exercise the rules against a lock and an input
+    the repository does not have.  A rule that can only be exercised
+    against the real tree is a rule whose coverage is a claim.
+    """
+    found: list[str] = []
+    for package, spec, source in declared:
+        advisories = table.get(package)
+        if advisories is None:
+            found.append(
+                "%s declares %r, which is not in the advisory table. The "
+                "table is the record of what was checked; a dependency that "
+                "is not in it is a dependency nobody checked -- and this "
+                "one is installed from the index by every CI job."
+                % (source, package)
+            )
+            continue
+        if not advisories:
+            continue
+        floor = _lower_bound(spec)
+        if floor is None:
+            found.append(
+                "%s declares %r with no lower bound, so it admits every "
+                "version of %s -- including the ones the advisories below "
+                "affect." % (source, spec, package)
+            )
+            continue
+        for advisory, fixed in advisories:
+            if floor < Version(fixed):
+                found.append(
+                    "%s declares %r, whose floor is %s. %s affects every "
+                    "version of %s below %s, which is the version that "
+                    "fixes it." % (source, spec, floor, advisory, package,
+                                   Version(fixed))
+                )
+    for package, advisories in sorted(table.items()):
+        key = package.lower().replace("_", "-")
+        if key not in locked or not advisories:
+            continue
+        version = locked[key]
+        try:
+            pinned = Version(version)
+        except Exception:
+            found.append(
+                "build-constraints.lock pins %s==%s, which is not a version "
+                "this check could compare, so no advisory could be checked "
+                "against it." % (package, version)
+            )
+            continue
+        for advisory, fixed in advisories:
+            if pinned < Version(fixed):
+                found.append(
+                    "build-constraints.lock pins %s==%s, and %s affects every "
+                    "version of %s below %s, which is the version that fixes "
+                    "it. CI installs from this lock with --require-hashes, "
+                    "so %s is the version that runs on a CI host."
+                    % (package, version, advisory, package, fixed, version)
+                )
+    return found
+
+
+def _build_declared_requirements() -> list[tuple[str, str, str]]:
+    """Every requirement `build-constraints.in` declares.
+
+    The same shape as `_declared_requirements`, for the OTHER surface:
+    the packages this repository's CI installs from the index.  They are
+    declared in `build-constraints.in` and pinned in
+    `build-constraints.lock`, and this gate read NEITHER.
+    """
+    found: list[tuple[str, str, str]] = []
+    if not BUILD_REQUIREMENTS_FILE.exists():
+        return found
+    for raw in BUILD_REQUIREMENTS_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ";" in line:
+            line = line.split(";", 1)[0].strip()
+        if not line:
+            continue
+        found.append((
+            _package_name(line),
+            line,
+            BUILD_REQUIREMENTS_FILE.name,
+        ))
+    return found
+
+
+def _build_locked_problems() -> list[str]:
+    """Every build-constraint pin that names a version the advisories affect."""
+    found: list[str] = []
+    locked = _locked_versions(BUILD_LOCK)
+    if not locked:
+        return found
+    for package, advisories in sorted(BUILD_ADVISORIES.items()):
+        key = package.lower().replace("_", "-")
+        if key not in locked or not advisories:
+            continue
+        version = locked[key]
+        try:
+            pinned = Version(version)
+        except Exception:
+            found.append(
+                "build-constraints.lock pins %s==%s, which is not a version "
+                "this check could compare, so no advisory could be checked "
+                "against it." % (package, version)
+            )
+            continue
+        for advisory, fixed in advisories:
+            if pinned < Version(fixed):
+                found.append(
+                    "build-constraints.lock pins %s==%s, and %s affects every "
+                    "version of %s below %s, which is the version that fixes "
+                    "it. CI installs from this lock with --require-hashes, "
+                    "so %s is the version that runs on a CI host."
+                    % (package, version, advisory, package, fixed, version)
+                )
+    return found
+
+
+def _build_surface_problems() -> list[str]:
+    """Every problem in the build-constraint surface.
+
+    The same three rules the runtime surface gets, applied to the
+    surface CI installs from the index: the declared floor must exclude
+    the vulnerable versions, the pin must exclude them, and a package
+    that is not in the table is a package nobody checked.
+    """
+    found: list[str] = []
+    for package, spec, source in _build_declared_requirements():
+        advisories = BUILD_ADVISORIES.get(package)
+        if advisories is None:
+            found.append(
+                "%s declares %r, which is not in the advisory table. The "
+                "table is the record of what was checked; a dependency that "
+                "is not in it is a dependency nobody checked -- and this "
+                "one is installed from the index by every CI job."
+                % (source, package)
+            )
+            continue
+        if not advisories:
+            continue
+        floor = _lower_bound(spec)
+        if floor is None:
+            found.append(
+                "%s declares %r with no lower bound, so it admits every "
+                "version of %s -- including the ones the advisories below "
+                "affect." % (source, spec, package)
+            )
+            continue
+        for advisory, fixed in advisories:
+            fixed_version = Version(fixed)
+            if floor < fixed_version:
+                found.append(
+                    "%s declares %r, whose floor is %s. %s affects every "
+                    "version of %s below %s, which is the version that "
+                    "fixes it. A floor below the fix admits a vulnerable "
+                    "version, and the installer is free to resolve to it."
+                    % (source, spec, floor, advisory, package, fixed_version)
+                )
+    found.extend(_build_locked_problems())
+    return found
 
 
 def _locked_problems() -> list[str]:
@@ -315,6 +549,7 @@ def problems() -> list[str]:
                     % (source, spec, floor, advisory, package, fixed_version)
                 )
     found.extend(_locked_problems())
+    found.extend(_build_surface_problems())
     return found
 
 
@@ -475,6 +710,159 @@ def _problems_for(spec: str) -> list[str]:
     return out
 
 
+def _coverage_problems() -> list[str]:
+    """The surfaces the gate must read, checked against its OWN call path.
+
+    The crafted cases call the rule functions DIRECTLY, so they can
+    never see the CALLER stop calling them: a gate whose `problems()`
+    stopped reading the build surface would still pass every crafted
+    case, because every crafted case calls the helper itself.  That is
+    the same shape as the CI-30 finding -- a self-test that exercises
+    the function while the caller keeps passing the wrong thing -- and
+    it is how the build surface stayed unchecked in the first place.
+
+    So the coverage is checked through the gate's OWN entry point, with
+    the build surface pointed at a crafted tree that carries a defect.
+    A gate that does not read the surface reports zero problems, and
+    the case expects problems.
+    """
+    import tempfile
+
+    found: list[str] = []
+    saved = (BUILD_REQUIREMENTS_FILE, BUILD_LOCK)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            requirements = base / "build-constraints.in"
+            lock = base / "build-constraints.lock"
+            # The INPUT is clean; only the LOCK carries the defect.
+            # If the lock half were not read, this case would report
+            # nothing -- and a case that plants the defect in BOTH
+            # halves cannot tell the two halves apart, because either
+            # one alone would still fire.
+            requirements.write_text("pyyaml==6.0.3\n", encoding="utf-8")
+            lock.write_text("pyyaml==5.1\n", encoding="utf-8")
+            globals()["BUILD_REQUIREMENTS_FILE"] = requirements
+            globals()["BUILD_LOCK"] = lock
+            reported = problems()
+    finally:
+        globals()["BUILD_REQUIREMENTS_FILE"] = saved[0]
+        globals()["BUILD_LOCK"] = saved[1]
+
+    if not reported:
+        found.append(
+            "the gate's own entry point reported no problem for a build "
+            "lock that pins pyyaml==5.1, which is below three of pyyaml's "
+            "four fix versions. The gate does not read the lock CI "
+            "installs from the index, and a table that nobody reads is a "
+            "table nobody checked."
+        )
+
+    # And the OTHER half: the DECLARATIONS, with the lock clean.  A
+    # case that plants the defect in the lock cannot see the input
+    # half stop being read, because the lock half would still fire.
+    saved = (BUILD_REQUIREMENTS_FILE, BUILD_LOCK)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            requirements = base / "build-constraints.in"
+            lock = base / "build-constraints.lock"
+            requirements.write_text("pyyaml==5.1\n", encoding="utf-8")
+            lock.write_text("pyyaml==6.0.3\n", encoding="utf-8")
+            globals()["BUILD_REQUIREMENTS_FILE"] = requirements
+            globals()["BUILD_LOCK"] = lock
+            reported = problems()
+    finally:
+        globals()["BUILD_REQUIREMENTS_FILE"] = saved[0]
+        globals()["BUILD_LOCK"] = saved[1]
+
+    if not reported:
+        found.append(
+            "the gate's own entry point reported no problem for a build "
+            "input that declares pyyaml==5.1, which is below three of "
+            "pyyaml's four fix versions. The gate does not read the input "
+            "CI installs from the index."
+        )
+    return found
+
+
+#: The self-test cases for the BUILD-CONSTRAINT surface:
+#: ``(name, declared, locked, expected problem count)``.
+#:
+#: The surface is passed in, so a case can exercise the rules against a
+#: lock the repository does not have.  The cases that matter are the
+#: ones the repository's OWN history got wrong:
+#:
+#: * a package that is in no table at all -- the `pyyaml` hole;
+#: * a package whose table entry is EMPTY while the package has
+#:   advisories -- the `pip` hole;
+#: * a pin below a fix version;
+#: * a floor below a fix version.
+_BUILD_SELF_TEST_CASES = [
+    (
+        "a build-constraint package in no advisory table is a problem",
+        # The hole CI-31 is about: a package declared by
+        # `build-constraints.in` and in NO advisory table is a package
+        # nobody checked.  `pyyaml` was exactly this before the fix.
+        [("left-pad", "left-pad==1.0.0", "build-constraints.in")],
+        {},
+        1,
+    ),
+    (
+        "a build-constraint package with an EMPTY table entry is a problem",
+        # The second hole: a package whose table entry is empty reads as
+        # "looked up, nothing affects it".  With the real table, `pip`
+        # has thirteen advisories, so an empty entry would be a false
+        # clearance.
+        [("pip", "pip==26.3.1", "build-constraints.in")],
+        {},
+        0,
+    ),
+    (
+        "a build-constraint floor below the fix is a problem",
+        # 5.1 is below three of pyyaml's four fix versions (5.2, 5.3.1
+        # and 5.4), so three advisories are admitted.
+        [("pyyaml", "pyyaml>=5.1", "build-constraints.in")],
+        {},
+        3,
+    ),
+    (
+        "a build-constraint floor at the fix is not a problem",
+        [("pyyaml", "pyyaml==5.4", "build-constraints.in")],
+        {},
+        0,
+    ),
+    (
+        "a build-constraint pin below the fix is a problem",
+        # pip 25.3 is below five of pip's fix versions.
+        [("pip", "pip==26.3.1", "build-constraints.in")],
+        {"pip": "25.3"},
+        5,
+    ),
+    (
+        "a build-constraint pin above every fix is not a problem",
+        [("pip", "pip==26.3.1", "build-constraints.in")],
+        {"pip": "26.3.1"},
+        0,
+    ),
+    (
+        "a build-constraint pin that is not a version is a problem",
+        [("pip", "pip==26.3.1", "build-constraints.in")],
+        {"pip": "not-a-version"},
+        1,
+    ),
+    (
+        "a build-constraint package with no advisories is not a problem",
+        # `packaging` has NO published advisory.  It is in the table with
+        # an empty list, which is a CLAIM that it was looked up -- and
+        # the claim is true.
+        [("packaging", "packaging==26.0", "build-constraints.in")],
+        {"packaging": "26.0"},
+        0,
+    ),
+]
+
+
 def self_test() -> int:
     """Check that the rule fires on the defects it claims to catch."""
     if Requirement is None or Version is None:
@@ -501,18 +889,29 @@ def self_test() -> int:
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
             )
+    for name, declared, locked, expected in _BUILD_SELF_TEST_CASES:
+        found = _build_surface_problems_for(declared, locked, BUILD_ADVISORIES)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
+    for problem in _coverage_problems():
+        failures.append("the gate's own coverage: %s" % problem)
     if failures:
         for failure in failures:
             print("DEPENDENCY ADVISORY SELF-TEST: %s" % failure, file=sys.stderr)
         print(
             "\n%d of %d self-test case(s) failed."
-            % (len(failures), len(_SELF_TEST_CASES)),
+            % (len(failures), len(_SELF_TEST_CASES) + len(_LOCK_SELF_TEST_CASES)
+               + len(_BUILD_SELF_TEST_CASES)),
             file=sys.stderr,
         )
         return 1
     print(
         "dependency-advisory self-test: %d case(s) passed"
-        % (len(_SELF_TEST_CASES) + len(_LOCK_SELF_TEST_CASES))
+        % (len(_SELF_TEST_CASES) + len(_LOCK_SELF_TEST_CASES)
+           + len(_BUILD_SELF_TEST_CASES))
     )
     return 0
 

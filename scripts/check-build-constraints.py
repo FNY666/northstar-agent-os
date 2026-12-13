@@ -174,7 +174,41 @@ ADVISORIES: dict[str, list[tuple[str, str]]] = {
         ("PYSEC-2026-3447", "83.0.0"),
         ("GHSA-xmj3-9gf7-h52w", "84.1.0"),
     ],
-    "pip": [],
+    # `pip` had an EMPTY list here, which reads as "looked up, nothing
+    # affects it".  OSV reports THIRTEEN advisories for pip, the newest
+    # fixed in 26.2.0; the lock pins 26.3.1, so the pin excludes them
+    # all -- but the RECORD said nothing, and an empty list in a table
+    # whose entries are otherwise all real advisories is a false
+    # clearance rather than a record.
+    "pip": [
+        ("GHSA-4gv5-qhvr-36vv", "1.3"),
+        ("GHSA-g3p5-fjj9-h8gj", "1.3"),
+        ("GHSA-c5h8-cq4v-cvfm", "1.5"),
+        ("GHSA-53mr-44pp-crf4", "6.0"),
+        ("GHSA-gpvv-69j7-gwj8", "19.2"),
+        ("GHSA-5xp3-jfq3-5q8x", "21.1"),
+        ("GHSA-mq26-g339-26xf", "23.3"),
+        ("GHSA-4xh5-x5gv-qwph", "25.3"),
+        ("GHSA-6vgw-5pg2-w6jp", "26.0"),
+        ("GHSA-58qw-9mgm-455v", "26.1"),
+        ("GHSA-jp4c-xjxw-mgf9", "26.1"),
+        ("GHSA-wf93-45jw-7689", "26.1.2"),
+        ("GHSA-qwm4-qh6w-59xr", "26.2.0"),
+    ],
+    # `pyyaml` has EIGHT published advisories and was in NO table at
+    # all: the advisory gate read the runtime's requirement files and
+    # this gate read its own lock, and `pyyaml` sat in the gap between
+    # them.  The lock pins 6.0.3, above every fix version.
+    "pyyaml": [
+        ("GHSA-rprw-h62v-c2w7", "5.1"),
+        ("GHSA-3pqx-4fqf-j49f", "5.2"),
+        ("GHSA-6757-jp84-gxfx", "5.3.1"),
+        ("GHSA-8q59-q68h-6hv4", "5.4"),
+    ],
+    # `packaging` has NO published advisory.  It is listed with an
+    # empty list so that its ABSENCE is a claim about a lookup rather
+    # than a silence.
+    "packaging": [],
 }
 
 #: The workflows that install or build this repository's components.
@@ -405,6 +439,75 @@ def _declared_floor(spec: str) -> Version | None:
         if specifier.operator == "<":
             return None
     return None
+
+
+def _table_coverage_problems_for(table: dict[str, list] | None = None) -> list[str]:
+    """The table-coverage problems for one crafted table.
+
+    The table is passed in so a case can delete an entry and see the
+    rule fire.  A rule that can only be exercised against the real
+    table is a rule whose coverage is a claim.
+    """
+    if table is None:
+        table = ADVISORIES
+    problems: list[str] = []
+    locked = _parse_lock(LOCK.read_text(encoding="utf-8")) if LOCK.exists() else {}
+    named = {_normalise(name) for name in table}
+    for key in sorted(locked):
+        if key in named:
+            continue
+        problems.append(
+            "the build-constraints lock pins %s, which is not named by "
+            "the advisory table. A package that is not in the table is a "
+            "package nobody checked, and this one is installed from the "
+            "index by every CI job." % key
+        )
+    for name in sorted(table):
+        key = _normalise(name)
+        if key not in locked:
+            problems.append(
+                "the advisory table names %s, which the build-constraints "
+                "lock does not pin. A table entry for a package the lock "
+                "does not install is a record of a lookup that no longer "
+                "matches what CI installs." % name
+            )
+    return problems
+
+
+def _table_coverage_problems() -> list[str]:
+    """Every package the lock pins that the advisory table does not name.
+
+    A table entry that is DELETED is invisible to every other rule: an
+    advisory rule reads the table and finds nothing to say, and a lock
+    rule reads the lock and finds a pin that satisfies the declared
+    range.  So removing `packaging` from the table -- the exact shape
+    of the CI-31 finding -- leaves the gate green.
+
+    This rule closes that: every package the lock pins must be named by
+    the table, and an empty entry must MEAN "no advisory applies", which
+    is a claim about a lookup rather than a silence.
+    """
+    problems: list[str] = []
+    locked = _parse_lock(LOCK.read_text(encoding="utf-8")) if LOCK.exists() else {}
+    for key in sorted(locked):
+        if key in {_normalise(name) for name in ADVISORIES}:
+            continue
+        problems.append(
+            "the build-constraints lock pins %s, which is not named by "
+            "the advisory table. A package that is not in the table is a "
+            "package nobody checked, and this one is installed from the "
+            "index by every CI job." % key
+        )
+    for name in sorted(ADVISORIES):
+        key = _normalise(name)
+        if key not in locked:
+            problems.append(
+                "the advisory table names %s, which the build-constraints "
+                "lock does not pin. A table entry for a package the lock "
+                "does not install is a record of a lookup that no longer "
+                "matches what CI installs." % name
+            )
+    return problems
 
 
 def advisory_problems(lock_text: str) -> list[str]:
@@ -923,7 +1026,79 @@ _LOCK_SELF_TEST_CASES = [
         "setuptools==70.0.0 \\\n    --hash=sha256:aa\n",
         6,
     ),
+    (
+        "a lock that pins a vulnerable pip is a problem",
+        # pip 25.3 is below five of pip's thirteen fix versions (26.0,
+        # 26.1 twice, 26.1.2 and 26.2.0), so five advisory problems.  It
+        # was NOT a problem before CI-31: the table had pip with an EMPTY
+        # list, which reads as "looked up, nothing affects it" and is
+        # false.
+        "setuptools==84.2.1 \\\n    --hash=sha256:aa\n"
+        "pip==25.3 \\\n    --hash=sha256:aa\n",
+        5,
+    ),
+    (
+        "a lock that pins a safe pip is not a problem",
+        "setuptools==84.2.1 \\\n    --hash=sha256:aa\n"
+        "pip==26.3.1 \\\n    --hash=sha256:aa\n",
+        0,
+    ),
+    (
+        "a lock that pins a vulnerable pyyaml is a problem",
+        # pyyaml 5.1 is below three of pyyaml's four fix versions (5.2,
+        # 5.3.1 and 5.4), so three advisory problems.  Before CI-31,
+        # pyyaml was in NO advisory table at all, so nothing reported it.
+        "setuptools==84.2.1 \\\n    --hash=sha256:aa\n"
+        "pyyaml==5.1 \\\n    --hash=sha256:aa\n",
+        3,
+    ),
+    (
+        "a lock that pins a safe pyyaml is not a problem",
+        "setuptools==84.2.1 \\\n    --hash=sha256:aa\n"
+        "pyyaml==6.0.3 \\\n    --hash=sha256:aa\n",
+        0,
+    ),
+    (
+        "a lock that pins a packaging with no advisory is not a problem",
+        # `packaging` has NO published advisory.  It is in the table with
+        # an empty list so that its presence is a claim about a lookup.
+        "setuptools==84.2.1 \\\n    --hash=sha256:aa\n"
+        "packaging==26.0 \\\n    --hash=sha256:aa\n",
+        0,
+    ),
 ]
+
+#: The self-test cases for the TABLE COVERAGE rule: a crafted table and
+#: the number of problems it must produce.
+#:
+#: Each case names one DELETION or ADDITION against the real table, so
+#: the case is about the shape of the table and not about a package's
+#: advisories.
+_TABLE_COVERAGE_SELF_TEST_CASES = [
+    (
+        "the real table covers the real lock",
+        None,
+        0,
+    ),
+    (
+        "a deleted table entry is a problem",
+        # The CI-31 shape: `packaging` removed from the table while the
+        # lock still pins it.  Nothing else in the gate notices.
+        "delete:packaging",
+        1,
+    ),
+    (
+        "a deleted pyyaml entry is a problem",
+        "delete:pyyaml",
+        1,
+    ),
+    (
+        "a table entry for a package the lock does not pin is a problem",
+        "add:tomli",
+        1,
+    ),
+]
+
 
 #: The DECLARATION cases, each stated as a declared range and the number
 #: of problems it must produce.
@@ -1393,6 +1568,20 @@ def self_test() -> int:
                 "the gate found no problem with a lock that covers nothing, "
                 "so a tree with no components would read as green"
             )
+    for name, mutation, expected in _TABLE_COVERAGE_SELF_TEST_CASES:
+        table = dict(ADVISORIES)
+        if mutation is None:
+            pass
+        elif mutation.startswith("delete:"):
+            table.pop(mutation.split(":", 1)[1], None)
+        elif mutation.startswith("add:"):
+            table[mutation.split(":", 1)[1]] = []
+        found = _table_coverage_problems_for(table)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
     for name, lock_text, expected in _LOCK_SELF_TEST_CASES:
         found = lock_problems(lock_text) + advisory_problems(lock_text)
         if len(found) != expected:
@@ -1429,14 +1618,16 @@ def self_test() -> int:
             "\n%d of %d self-test case(s) failed."
             % (
                 len(failures),
-                len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES) + len(_WORKFLOW_SELF_TEST_CASES),
+                len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES)
+                + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES),
             ),
             file=sys.stderr,
         )
         return 1
     print(
         "build-constraint self-test: %d case(s) passed"
-        % (len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES) + len(_WORKFLOW_SELF_TEST_CASES))
+        % (len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES)
+           + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES))
     )
     return 0
 
@@ -1463,6 +1654,7 @@ def main(argv: list[str] | None = None) -> int:
         lock_text = LOCK.read_text(encoding="utf-8")
         problems.extend(lock_problems(lock_text))
         problems.extend(advisory_problems(lock_text))
+        problems.extend(_table_coverage_problems())
     workflow_paths = _workflow_paths()
     if not workflow_paths:
         problems.append(

@@ -43,6 +43,16 @@ names them, the parser comes from the hashed lock with
 `--require-hashes`, and a new rule refuses any CI step that installs
 from the index without a hashed lock.
 
+**Slice 11 (2026-12-14, eighth pass) — the other surface.** CI-30 closed
+the drift gate's blind spot. The **advisory** gate had the same one: it
+read the runtime's requirement files, and the packages CI installs *from
+the index* sat outside it. `pyyaml` and `packaging` were in no advisory
+table at all, and the build gate's table listed `pip` with an empty list
+-- a false clearance, because pip has thirteen published advisories. CI-31
+is **fixed**: both surfaces are read, both tables carry the real
+advisories, and a table-coverage rule refuses a package the lock pins and
+the table does not name.
+
 **Slice 8 (2026-12-14, fifth pass) — the declaration itself.** Slice 7
 locked the build environment in CI, and left every component's own
 `[build-system] requires = ["setuptools>=61"]` exactly as it was — so
@@ -133,6 +143,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-28 | The build backend was still an open range **in the component's own manifest**: every `pyproject.toml` declared `setuptools>=61`, so the exclusion of the nine advisories lived in a CI setting rather than in the package's contract — and the **release workflow**, which builds the six published wheels, had no constraint and no locked pip at all | **P1** | **fixed** — every declaration is narrowed to `setuptools>=84.1.0` (the fix for the newest advisory, so the range admits none), the release workflow installs the locked pip and passes `--build-constraint` to `pip wheel`, and the gate now reads **every** workflow in `.github/workflows/` and checks each component's **own declaration** against the advisory table |
 | CI-29 | The `release` job -- the only job with `contents: write`, the one that creates the GitHub Release -- declared **no `timeout-minutes`**, so it inherited GitHub's 360-minute default; and the timeout guard read **only `test.yml`**, so it reported green over it | **P2** | **fixed** — the release job declares `timeout-minutes: 15` (measured workload: ~15 s of wheel building plus an 8 s doc verify), and the guard now reads **every** workflow in `.github/workflows/`, names the file and the job in every report, and cross-checks itself against a real YAML parser in each one |
 | CI-30 | The drift gate read **one** of the repository's two hashed locks, so `build-constraints.in` could drift away from `build-constraints.lock` with every rule reading green; and the workflow's own install of the gate's parser was an **unhashed pin from the index** (`packaging==26.4`) that was neither the version the lock pins (26.0) nor hash-verified | **P2** | **fixed** — the drift gate now reads **both** lock pairs and names the pair in every message, the parser is installed **from the hashed lock with `--require-hashes`**, and a new rule refuses any CI step that installs from the index without a hashed lock |
+| CI-31 | The advisory gate read **one** surface -- the runtime's requirement files -- so the packages CI installs **from the index** (`pyyaml`, `packaging`) were in **no** advisory table at all; and the build gate's table listed `pip` with an **empty** list, which reads as "looked up, nothing affects it" and is false (OSV reports 13 advisories for pip) | **P2** | **fixed** -- the advisory gate now reads the build-constraint surface (input, lock and table), the two tables carry the real advisories, and a **table-coverage** rule refuses a package the lock pins and the table does not name |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -291,6 +302,127 @@ slice (F4), and the rule that keeps it fixed is in
 `scripts/check-build-constraints.py`. Nothing else in this slice is left
 open.
 
+
+## CI-31 — The advisory gate read one surface, and an empty table entry read as a clearance
+
+**The findings.** Two, both in the same shape as CI-29 and CI-30: a gate
+scoped to what its author had edited, and a record that said nothing where
+it was read as saying something.
+
+**F1 — two of the four packages CI installs from the index were in NO
+advisory table.** `scripts/check-dependency-advisories.py` has a rule:
+
+> *"a dependency that is not in the table is a dependency nobody
+> checked"*
+
+and it applied that rule to the runtime's three requirement files. The
+packages CI installs **from the index** -- declared in
+`build-constraints.in` and pinned in `build-constraints.lock` -- were
+never read by it at all. Measured across both tables:
+
+| surface | declared | in a table | not in a table |
+|---|---|---|---|
+| the runtime's requirement files | 6 packages + 3 internal | 6 | 0 |
+| `build-constraints.in` | `setuptools`, `pip`, `pyyaml`, `packaging` | 2 | **`pyyaml`, `packaging`** |
+
+`pyyaml` has **eight** published advisories (four GHSA + four PYSEC
+aliases). The pin is 6.0.3, above every fix version, so the pin was
+*safe* -- but "safe by luck" is not "checked", and the table is what
+turns luck into a record.
+
+**F2 — the build gate's table listed `pip` with an EMPTY list.** An empty
+list in a table whose other entries are all real advisories reads as
+"looked up, nothing affects it". OSV reports **thirteen** advisories for
+pip, the newest fixed in 26.2.0. The pin is 26.3.1, above every fix
+version, so again the pin was safe and the *record* was not.
+
+**A third, smaller finding.** The runtime's own advisory table carried
+`pyyaml` and `packaging` entries -- packages the runtime does **not**
+declare. They were harmless (the table is keyed by package, and the
+runtime never declares them) but they were the wrong table: a table
+entry for a package the surface does not declare is a record of a lookup
+that does not match what CI installs. Removed, and the two tables now
+partition the surfaces exactly:
+
+```
+runtime ADVISORIES  : anthropic, jsonschema, opentelemetry-api,
+                       opentelemetry-sdk, pytest, regex
+build ADVISORIES    : setuptools, pip, pyyaml, packaging
+```
+
+**The fixes.**
+
+1. `scripts/check-dependency-advisories.py` reads the **second surface**:
+   `build-constraints.in` (the declarations), `build-constraints.lock`
+   (the pins) and its own `BUILD_ADVISORIES` table (the record). The
+   same three rules apply -- the floor must exclude the vulnerable
+   versions, the pin must exclude them, and a package in no table is a
+   problem.
+2. `scripts/check-build-constraints.py`'s table now carries pip's
+   **thirteen** advisories and pyyaml's **four** (GHSA ids), and
+   `packaging` with an empty list -- which is a claim about a lookup
+   rather than a silence.
+3. **A table-coverage rule.** A table entry that is *deleted* is
+   invisible to every other rule: the advisory rule reads the table and
+   finds nothing to say, and the lock rule finds a pin that satisfies
+   the declared range. Measured: removing `packaging` from the build
+   table left the gate **green** (42/42) -- the exact shape of the
+   CI-31 finding. The rule now requires every package the lock pins to
+   be named by the table, and every table entry to be pinned by the
+   lock.
+
+**Teeth.**
+
+*Failing-before* -- on a copy of the tree:
+
+| planted defect | pre-slice gate | post-slice gate |
+|---|---|---|
+| the build lock pins `pyyaml==5.1` (below three fix versions) | **exit 0** | **exit 1** -- six problems, three on the floor and three on the pin, each naming the advisory |
+| a package (`tomli`) declared and pinned, in **no** table | **exit 0** | **exit 1** -- "not in the advisory table" |
+
+*Mutation teeth on the advisory gate*:
+
+| # | Mutation | Self-test |
+|---|---|---|
+| A1 | the build surface is never checked | **fails** |
+| A2 | the build **lock** is never checked | **fails** |
+| A3 | the build **declarations** are never read | **fails** |
+| A4 | the build table has **no pip advisories** (the original hole) | **fails** |
+| A5 | the build table has **no pyyaml advisories** (the original hole) | **fails** |
+| A7 | a package in no table is not a problem | **fails** |
+| A8 | the build pin rule never fires | **fails** |
+
+*Mutation teeth on the build gate*:
+
+| # | Mutation | Self-test |
+|---|---|---|
+| B1 | the build advisory rule never fires | **fails** |
+| B2 | the table has `pip` with an **empty** list (the original hole) | **fails** |
+| B3 | the table has **no pyyaml** entry (the original hole) | **fails** |
+| B4 | the table has **no packaging** entry | **fails** (before the coverage rule: **passed**) |
+
+**The coverage case, and why it is two cases.** The first version of the
+advisory self-test called the rule functions *directly*, so a gate whose
+`problems()` stopped reading the build surface still passed every crafted
+case -- the same shape as the CI-30 finding, where a self-test that
+exercises the FUNCTION cannot see the CALLER stop calling it. The gate's
+coverage is therefore checked through its **own entry point**, against a
+crafted tree.
+
+And it is **two** cases, not one: one plants the defect in the build
+*lock* only, and one in the build *input* only. A case that plants it in
+both halves cannot tell the halves apart, because either one alone would
+still fire -- measured, and the case was split.
+
+**Counts.** The advisory gate's self-test grew from 16 to **24** cases;
+the build-constraints gate's from 37 to **46**. All five gates and all
+five self-tests pass.
+
+**Open.** Nothing in this slice. The runtime's *transitive* pins remain
+outside the table, by the standing decision recorded in the advisory
+gate's docstring: a table naming all of them is a table nobody keeps
+current, and a table nobody keeps current looks like coverage where there
+is none.
 
 ## CI-1 — The Scorecard job could not start
 
@@ -1916,9 +2048,9 @@ of the figure above rather than folded into it.
 |---|---|---|
 | `scripts/check-ci-action-pins.py` | every action ref is a commit SHA, every container image a digest, every checkout drops its credentials | 12 |
 | `scripts/check-ci-workflow-contracts.py` | every declared input is one the action declares, every SARIF upload grants `security-events: write`, the Scorecard job satisfies the Scorecard API's verifier | 22 |
-| `scripts/check-dependency-advisories.py` | every declared dependency's floor **and every lock pin** excludes the versions the recorded advisories affect | 16 |
+| `scripts/check-dependency-advisories.py` | every declared dependency's floor **and every lock pin**, on **both surfaces** -- the runtime's requirement files and the packages CI installs from the index -- excludes the versions the recorded advisories affect | 24 |
 | `scripts/check-lockfile-drift.py` | **every** lock still describes the requirements it was compiled from, every pin carries a hash, and the gate reads the pairs it claims to read | 12 |
-| `scripts/check-build-constraints.py` | every component's build environment is locked to a hashed version, every CI step that installs one applies the lock **through the flag an old pip refuses**, the locked pip is installed before the first build, every component's **own declaration** excludes a backend with a known advisory, **no CI step installs from the index without a hashed lock**, and **every lock path resolves inside the job's own working directory** | 37 |
+| `scripts/check-build-constraints.py` | every component's build environment is locked to a hashed version, every CI step that installs one applies the lock **through the flag an old pip refuses**, the locked pip is installed before the first build, every component's **own declaration** excludes a backend with a known advisory, **no CI step installs from the index without a hashed lock**, **every lock path resolves inside the job's own working directory**, and the **advisory table covers every package the lock pins** | 46 |
 
 ### Verified in a fresh clone
 
