@@ -279,3 +279,23 @@ verified from this host — that the YAML parses, that every ref resolves
 upstream, that the gate fires on every defect class it claims to catch, and
 that the repository's own checks still pass. The first run on GitHub is
 still a measurement this audit has not made.
+
+### The repository checks, and one failure that is not this slice's
+
+The audit line's own gate, the pin check, and the doc build all pass at
+this commit. The repository's text checks (`tests/agent_text_rules.py`,
+`tests/agent_text_measurements.py`) do **not** pass at this commit, and the
+reason is a commit this audit did not author: `29b5f630`, which added
+ClusterFuzzLite continuous fuzzing to the shared branch while this slice was
+in flight. Its subject does not name the batch slice, and it added two
+top-level directories (`.clusterfuzzlite/`, `fuzz/`) that the audit
+report's scope claim does not name.
+
+That is stated here rather than fixed here. It is another window's commit,
+it is not the CI supply chain, and rewriting another window's history is
+exactly the kind of shared-tree damage the batch rules forbid. The state
+before that commit is green — at `6a24ed2d` both checks report `OK`, and
+this slice's own commit adds no new failure to either. Whoever owns that
+commit has to amend its subject and extend the scope claim; until then the
+branch's text checks are red for a reason that is recorded rather than
+hidden.
