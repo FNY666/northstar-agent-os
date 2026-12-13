@@ -1402,10 +1402,24 @@ $ for f in .github/workflows/*.yml; do actionlint -shellcheck= -pyflakes= "$f"; 
 
 # the repository's own workflow-reading suites
 $ python3 -m pytest -q tests/test_ci_installs_test_extras.py \
-    tests/test_egress_ci.py tests/test_ci_job_timeouts.py \
-    tests/test_ci_compile_coverage.py tests/test_install_smoke_coverage.py \
-    tests/test_bench_packaging.py tests/test_release.py
-58 passed, 35 subtests passed
+    tests/test_component_packaging_closure.py tests/test_egress_ci.py \
+    tests/test_ci_job_timeouts.py tests/test_ci_compile_coverage.py \
+    tests/test_install_smoke_coverage.py tests/test_bench_packaging.py \
+    tests/test_release.py
+75 passed, 62 subtests passed
+
+# the CI-27 gate, in a fresh clone of the delivery bundle
+$ python3 scripts/check-build-constraints.py
+every component's build environment is locked to a hashed version, and
+every CI step that installs one applies the lock
+$ python3 scripts/check-build-constraints.py --self-test
+build-constraint self-test: 19 case(s) passed
+
+# the constraint BINDS: the same install with a poisoned constraint
+$ pip install --quiet . --build-constraint poison.lock
+  ERROR: ResolutionImpossible
+  ERROR: Failed to build 'file:///...northstar-run-contract' when installing build dependencies
+exit 1
 ```
 
 The count is the one this tree produces at the commit this audit was
@@ -1427,12 +1441,12 @@ of the figure above rather than folded into it.
 
 Everything above was re-run in a **fresh clone of the delivery bundle**
 (`git clone ~/w7tmp/b173-audit-ci.bundle`), not in the working tree that
-produced the work. At that clone's HEAD (`9e07a15a`): all four gates
-green with their self-tests (12 / 22 / 16 / 6 cases), the workflow-reading
-suites **58 passed / 35 subtests**, `documentation build OK (fresh + links
-resolve)`, all six workflows parse, and the lock installs with
-`--require-hashes` (exit 0) with the runtime's suites green against it
-(47 passed / 19 subtests).
+produced the work. At that clone's HEAD (`b6cafbd4`): all **five** gates
+green with their self-tests (12 / 22 / 16 / 6 / 19 cases), the
+workflow-reading suites **75 passed / 62 subtests**,
+`documentation build OK (fresh + links resolve)`, all six workflows parse,
+and both install sequences replay clean from the runner's pip 25.0.1
+through the locked pip 26.3.1.
 
 **Three pre-existing failures are in other windows' files, and they are
 the same failures before and after this slice's commit** (verified by
@@ -1447,10 +1461,15 @@ failing sets):
 | `tests/test_duplicate_definitions.py::…::test_the_control_is_quiet_inside_a_real_repository` | the same |
 | `tests/test_agent_text_measurements.py::…` (3 cases) | another window's `docs/design/agent-text-audit.md`, whose scope claim counts 23 files under `components/` where the diff touches 31 |
 
-This slice's commit **adds two** files under `components/` (the lock and
-its input), so the count in that other window's report moves from 29 to
-31 — the report's owner must re-derive it. The failing SET is unchanged:
-the same five cases fail before and after.
+**Slice 6's** commit **added two** files under `components/` (the runtime's
+lock and its input), so the count in that other window's report moved from
+29 to 31 — the report's owner must re-derive it. **Slice 7 added no file
+under `components/` at all**: `build-constraints.in` and
+`build-constraints.lock` are at the repository **root**, because the build
+environment is not the runtime's. The failing SET is unchanged: the same
+eight cases fail before and after, verified by running the whole
+`tests/` directory at the slice-7 base (`de8c4b66`) and at this HEAD and
+diffing the two failing sets — **identical**.
 
 ## What was NOT changed, and why
 
