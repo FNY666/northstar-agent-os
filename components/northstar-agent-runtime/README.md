@@ -637,8 +637,9 @@ console.log(report.subtype, report.exitCode, report.totalCostUsd, report.permiss
 
 ## MCP servers (experimental)
 
-A minimal Model Context Protocol **stdio client** connects external tool
-servers without adding a dependency or a policy bypass:
+A minimal Model Context Protocol **stdio client** and a modern **Streamable
+HTTP client** connect external tool servers without adding a dependency or a
+policy bypass:
 
 ```sh
 python3 -m cli run --workspace . --prompt "summarise the files" \
@@ -646,36 +647,211 @@ python3 -m cli run --workspace . --prompt "summarise the files" \
   --allow-tool mcp__filesystem__list_directory
 ```
 
+For a remote modern server, pass its endpoint explicitly and opt into
+networking. The HTTP transport speaks only the `2026-07-28` per-request
+generation: one JSON-RPC message per POST, no `initialize`, no
+`Mcp-Session-Id`, no GET stream, and no `Last-Event-ID`. Every POST carries
+`Accept: application/json, text/event-stream`, `MCP-Protocol-Version`,
+`Mcp-Method`, and `Mcp-Name` for `tools/call`/`resources/read`/`prompts/get`.
+JSON and request-scoped SSE responses are both accepted. At connect time the
+client calls `server/discover`, which modern servers MUST implement, to select
+the protocol version and read capabilities; if the result advertises
+`tools.listChanged`, it opens a long-lived `subscriptions/listen` POST whose
+response is an SSE stream. The first frame must be
+`notifications/subscriptions/acknowledged`; a later
+`notifications/tools/list_changed` sets the existing re-list flag, so the next
+tool call verifies the pinned definitions before executing.
+
+A graceful `subscriptions/listen` completion result marks the surface as
+needing a re-list; an abrupt stream end, malformed frame, wrong subscription
+id or unrequested notification quarantines the server. Closing the response
+stream is the cancellation signal, so no `notifications/cancelled` POST is
+sent. The stream has no `Last-Event-ID` resumption and is not automatically
+reconnected: a new subscription requires a new `subscriptions/listen` request
+after re-admission.
+
+```sh
+python3 -m cli run --workspace . --prompt "read the status" \
+  --mcp-http "status=https://mcp.example.com/mcp" \
+  --mcp-http-bearer-env "status=MCP_STATUS_TOKEN" \
+  --mcp-network allowed --allow-tool mcp__status__get_status
+```
+
+`--mcp-http-bearer-env NAME=ENV_VAR` reads the token from the environment, so
+the secret never appears in `argv` or a process listing. Remote endpoints must
+be HTTPS; plain HTTP is accepted only for literal loopback development
+endpoints. The client resolves the host once, pins the socket to the checked
+IP, refuses private/reserved/link-local addresses and DNS answers that mix
+public and private addresses, and does not follow redirects. It bounds the
+response body at 1 MiB and SSE at 256 events. A hostname that resolves to
+loopback is not treated as a development endpoint unless the hostname itself
+is a loopback literal or `localhost`.
+
+### Explicit OAuth 2.1 / CIMD
+
+OAuth is a separate, explicit authorization step, not an automatic upgrade of
+an HTTP URL. `python3 -m cli mcp auth` performs the only interactive flow. It
+probes `server/discover` without credentials, follows the server's
+`WWW-Authenticate: Bearer resource_metadata=...` challenge to RFC 9728
+protected-resource metadata, then follows that metadata to an RFC 8414 or OIDC
+authorization server. It requires authorization-code + PKCE S256, sends the
+RFC 8707 `resource` on both the authorization and token requests, validates
+`state` and any `iss` value, and stores the result in a 0700 directory with
+0600 records.
+
+```sh
+python3 -m cli mcp auth \
+  --server "status=https://mcp.example.com/mcp" \
+  --client-id "https://northstar.example/client.json" \
+  --redirect-uri "http://127.0.0.1:8765/callback" \
+  --scope "mcp.read"
+
+python3 -m cli run --workspace . --prompt "read the status" \
+  --mcp-http "status=https://mcp.example.com/mcp" \
+  --mcp-oauth "status=https://northstar.example/client.json" \
+  --mcp-oauth-issuer "status=https://auth.example.com" \
+  --mcp-network allowed --allow-tool mcp__status__get_status
+```
+
+The client id is either a pre-registered public client id or an HTTPS CIMD URL.
+For CIMD, the authorization server must advertise
+`client_id_metadata_document_supported: true`; the document at that exact URL
+must contain a matching `client_id`, a `client_name`, the exact redirect URI,
+and `token_endpoint_auth_method: "none"`, and must not contain a client secret
+or a JWKS. This slice does not publish or host the document for you, does not
+implement Dynamic Client Registration (deprecated by MCP 2026-07-28), and does
+not implement `private_key_jwt`. Loopback HTTP is a development exception;
+production discovery, authorization and token endpoints must be HTTPS.
+
+For a pre-registered confidential client, `mcp auth --client-secret-env ENV`
+reads the secret only for the initial code exchange. A later run that may need
+to refresh the stored token also needs `--mcp-oauth-secret-env NAME=ENV`; both
+options read from the environment, never from `argv`, and the dry-run shows
+only `oauth_secret=NAME`. CIMD clients must not use either secret option, and
+the runtime rejects that combination. The runtime still never starts a browser
+or retries an unauthenticated request.
+
+DPoP sender-constrained tokens are opt-in. `mcp auth --dpop` requires the
+authorization server to advertise `EdDSA` in
+`dpop_signing_alg_values_supported`, generates or loads a persistent Ed25519
+key, and sends a fresh `DPoP` proof on the token request. The runtime uses
+`--mcp-oauth-dpop NAME` for the matching server:
+
+```sh
+python3 -m cli mcp auth \
+  --server "status=https://mcp.example.com/mcp" \
+  --client-id "client-123" \
+  --redirect-uri "http://127.0.0.1:8765/callback" \
+  --dpop
+
+python3 -m cli run --workspace . --prompt "read the status" \
+  --mcp-http "status=https://mcp.example.com/mcp" \
+  --mcp-oauth "status=client-123" \
+  --mcp-oauth-dpop status \
+  --mcp-network allowed --allow-tool mcp__status__get_status
+```
+
+The key is stored beside the token as a separate 0600 record and never enters
+argv, the dry-run, logs or the token record; the token record carries only its
+RFC 7638 `jkt` thumbprint. Every MCP request, including the long-lived
+`subscriptions/listen` request, gets a new proof with `htm`, `htu`, `jti`,
+`iat` and `ath`; a `401 use_dpop_nonce` challenge is retried exactly once with
+the server's `DPoP-Nonce`. An invalid proof, a second nonce challenge, or a
+Bearer token response to a DPoP request fails closed; there is no silent
+Bearer fallback. This slice supports EdDSA only. An authorization
+server that advertises only ES256/RS256 is refused before the browser opens;
+add a vetted cryptography backend before claiming those algorithms.
+
+The default token store is `$XDG_STATE_HOME/northstar/mcp-oauth` (or
+`~/.local/state/northstar/mcp-oauth`); `--mcp-oauth-token-store` and
+`mcp auth --token-store` select another absolute path. Records are bound to
+issuer, client id and resource. A normal run only reads or refreshes a stored
+token: if none exists, it fails with a message to run `mcp auth`; it never
+opens a browser, prints a token, or retries an unauthenticated request. A 401
+asks for authorization; a 403 reports insufficient scope. Dry-run prints
+`oauth=NAME` (not the client id) and does not read the token store. The
+configuration importer still refuses `oauth`/`oauthClientId` fields, because a
+repository file must not silently choose an authorization flow; use the
+explicit CLI flags above.
+
+Tool parameters annotated with `x-mcp-header` are mirrored as
+`Mcp-Param-{name}` using the specification's Base64 sentinel when a value is
+not header-safe. A tool with an invalid annotation is excluded from that
+server's `tools/list` result; the other tools on the server remain usable.
+Annotations are accepted only along a chain of `properties` keys and only on
+string, integer or boolean parameters; composition, arrays, `$ref`, `$defs`,
+`additionalProperties` and other locations are rejected. Integers outside the
+JavaScript safe range and non-finite values are refused before dispatch.
+
+`--mcp-idempotency-key-header` is an explicit opt-in that also sends the
+effect key as the non-standard `Idempotency-Key` HTTP header. The default is
+off; MCP does not define this header, and a receiver that does not implement
+deduplication gains nothing from receiving it. A `tools/call` that gets an
+HTTP 5xx without a JSON-RPC error, or whose response body cannot be read, is
+treated as an unknown external outcome, not as a safe failure to retry. The
+same conservative classification applies to a 200 response that is not valid
+JSON-RPC, has an unsupported content type, carries no matching response id, or
+returns a non-object result: the server may already have executed the call.
+Generated `Mcp-*`/`Mcp-Param-*`/`Idempotency-Key` headers are transport-owned
+and cannot be supplied through `--mcp-http` extra headers.
+
 - **A repository that already declares servers can be read instead of retyped.**
   `--mcp-config auto` imports the `mcpServers` (or VS Code's `servers`) table from
   `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json` and `.gemini/settings.json` — the
   dialects the other 2026 hosts ship — and `--mcp-config PATH` reads exactly one file.
   It is **off by default and stays off unless the operator asks**: a file inside a
   repository cannot start a process by itself, which is the same reason a plugin's MCP
-  server needs nothing more than the operator's flag to run. An imported server arrives as
-  `(name, argv)` plus optional `env`/`cwd`, which is what `--mcp-server` produces, so it
-  inherits every rule above — mutating by default, denied until `--allow-tool` names it,
-  closed on SIGTERM. `python3 -m cli mcp list --workspace .` prints the same report without
+  server needs nothing more than the operator's flag to run. A stdio server arrives as
+  `(name, argv)` plus optional `env`/`cwd`, which is what `--mcp-server` produces; a
+  modern Streamable HTTP server arrives as `(name, url)` plus optional `headers`, which is
+  what `--mcp-http` produces. Both inherit every rule above — mutating by default, denied
+  until `--allow-tool` names it, closed on shutdown. HTTP targets additionally require
+  `--mcp-network allowed` and `--mcp-protocol auto|modern`. `python3 -m cli mcp list --workspace .` prints the same report without
   starting anything and **exits 1 if any declaration was refused**, so CI can fail a pull
   request that adds a server nobody reviewed. `sdk.run()` has no MCP option and never will
   (its contract is that it does not read the repository), so an embedder that wants the same
   import calls `mcp_config.discover()` and registers `mcp_tool_specs(client)` itself — the
-  importer is a plain function, which is why nothing here is locked behind the flag.
+  importer is a plain function, which is why nothing here is locked behind the flag. An
+  embedder may pass `trust_annotations=True` only for a server it has reviewed to the same
+  standard as `--mcp-trust-server`, or `trusted_tools={...}` for individual local tool
+  names; the default is to trust neither.
+
+  A remote declaration follows the 2026 host dialect:
+
+  ```json
+  {
+    "mcpServers": {
+      "status": {
+        "type": "http",
+        "url": "https://mcp.example.com/mcp",
+        "headers": {"Authorization": "Bearer ${MCP_STATUS_TOKEN}"}
+      }
+    }
+  }
+  ```
+
+  Importing that file is inert; the run still needs `--mcp-config auto
+  --mcp-network allowed` and an explicit `--allow-tool mcp__status__...`. A bare
+  `url` without `type` is treated as modern HTTP. `type: "sse"` is refused as
+  deprecated rather than downgraded.
 - **What the importer refuses, and how loudly.** Three severities, because a config file can
   be wrong in three ways. It *raises* (exit 64, nothing runs) on anything whose meaning
   would have to be guessed: malformed JSON, both `mcpServers` and `servers` in one file, a
   key this importer does not read, an `autoApprove`/`alwaysAllow` list with entries in it (a
   file cannot buy back an approval an operator withheld), an unresolved `${VAR}`, and a
   `cwd` that resolves outside the workspace. It *warns on stderr and continues* for one
-  server this runtime cannot start or this reviewer has not read: `url`/`headers`/
-  `type: "http" | "sse"` (no HTTP transport here) and a name that would have to be rewritten
-  to be legal — `"GitHub"` is refused with instructions rather than renamed, because a tool
-  name nobody read is a tool name nobody reviewed. A repository with one remote server still
-  gets its stdio ones. And it *notes* what the file decided deliberately:
-  `disabled: true` is reported as "not started", not as an alarm. `env` values are **added**
-  to the child's environment, never a filter over it — trimming what a process may see is
-  the host OS's job — and `${VAR}` is expanded from the operator's environment, so a secret
-  lives in the environment and a digest of the run records only the variable *names*.
+  server this importer does not carry: the deprecated `type: "sse"` transport, an `oauth` /
+  `oauthClientId` flow, a `tools` selection, editor-only `sandbox`/`envFile`/`inputs`, and a
+  name that would have to be rewritten to be legal — `"GitHub"` is refused with instructions
+  rather than renamed, because a tool name nobody read is a tool name nobody reviewed. A
+  repository with one refused server still gets its other stdio/HTTP servers. And it *notes*
+  what the file decided deliberately: `disabled: true` is reported as "not started", not as
+  an alarm. `env` values are **added** to the child's environment, never a filter over it —
+  trimming what a process may see is the host OS's job — and `${VAR}` is expanded from the
+  operator's environment, so a secret lives in the environment and a digest of the run
+  records only the variable *names*. HTTP header values are expanded the same way, checked
+  by the transport's reserved-header rules, and reported by name only; `mcp list` and
+  `--dry-run` redact query strings in URLs.
 - Each server is a child process speaking JSON-RPC 2.0 over stdio, under a
   per-request deadline (`--mcp-timeout-ms`, default 15 s); a server that stops
   answering is TERM→KILLed as a process group.
@@ -712,6 +888,67 @@ python3 -m cli run --workspace . --prompt "summarise the files" \
   operator names it with `--allow-tool` (or a policy file denies it, which
   stays terminal). MCP is a tool *transport*; permission decisions remain in
   the three-layer gate and every call still fires the hooks.
+- **Tool annotations are hints, not a contract, unless the operator explicitly
+  trusts that server.** The MCP specification says a client must treat
+  annotations from an untrusted server as untrusted, and their defaults are
+  pessimistic (`readOnlyHint=false`, `destructiveHint=true`,
+  `idempotentHint=false`, `openWorldHint=true`). `--mcp-trust-server NAME`
+  (repeatable) trusts every tool on that server; `--mcp-trust-tool SERVER/TOOL`
+  is the narrower form and trusts only the named tool. Without either flag
+  every MCP tool keeps `at_most_once`. A trusted `readOnlyHint: true` maps to
+  `read_only` on either protocol generation, unless the same server also
+  explicitly declares
+  `destructiveHint: true`; that contradiction stays `at_most_once`. A trusted
+  `idempotentHint: true` maps to `idempotent`
+  only on the modern generation, where the runtime can attach its content-bound
+  key. The default carrier is Northstar's namespaced extension,
+  `params._meta["io.northstar/idempotency-key"]`.
+  `--mcp-idempotency-key-carrier param` explicitly selects the SEP-3182 draft's
+  top-level `params.idempotencyKey`; that PR is not a current MCP standard, so
+  the mode is never selected implicitly and strict servers may reject the
+  unknown top-level parameter. A legacy server receives neither form, so it
+  stays `at_most_once` rather than claiming a contract the transport cannot
+  carry. The receiver **must** atomically
+  deduplicate calls with the same key and return the first result, and retain
+  that record for its deduplication window. The initial call carries the
+  runtime's base key; each `input_required` continuation is a new request and
+  carries `base:mrtr:N` instead, so a deduplicating server cannot return the
+  cached `input_required` result forever. A server that performs work before
+  asking for input must still make that work safe to repeat; the client cannot
+  create exactly-once delivery on its behalf. This changes only effect semantics:
+  the `ToolSpec` remains `kind="other"` and `is_mutating=True`, so
+  `--allow-tool` and the permission gate still apply. A trusted read-only tool
+  can still read data the operator has not approved exposing. `call_tool()`
+  refuses an idempotency key on a legacy client before sending anything.
+  `--mcp-trust-tool` rejects an unknown server before spawning anything and an
+  unknown tool after `tools/list`, so a typo never silently widens trust.
+  `--mcp-idempotency-key-carrier` is validated before spawning, and
+  `run --dry-run` prints the selected value as `idempotency_key=meta|param`.
+- **The receiver contract has a runnable reference, not just a promise.**
+  `mcp_idempotency.py` is a server-side SQLite ledger for MCP authors and the
+  end-to-end fixture; it is deliberately not imported by the client and is not
+  a production exactly-once service. `reserve()` runs `BEGIN IMMEDIATE` before
+  dispatch and returns `new`, `replay`, `in_flight`, `conflict`, or
+  `outcome_unknown`. The key is scoped by an authenticated `scope` plus the
+  tool name; the arguments are canonicalised recursively, and the same key
+  with a different payload is rejected rather than replayed. A completed call
+  returns its first JSON result; each reservation carries a unique `claim_id`,
+  so a stale worker cannot complete or abandon a newer reservation for the
+  same key. A handler that may have caused an external effect after an
+  ambiguous failure calls `mark_outcome_unknown()` instead of releasing the
+  claim; after downstream reconciliation, `resolve_outcome_unknown()` turns
+  that record into a normal replayable result. Records expire after a bounded
+  TTL (24 h by default), and
+  `purge_expired()` removes terminal records; an `in_progress` row is retained
+  even past its TTL, because deleting it could race a slow handler.
+  `complete()` is idempotent for the same result, and a restarted worker can
+  convert an orphaned `in_flight` claim to `outcome_unknown` without executing
+  it again. The ledger uses one SQLite
+  file with `synchronous=FULL`, a 0600 mode, and a short write transaction; a
+  multi-instance deployment must replace it with a shared database with
+  equivalent atomic claim semantics. `tests/fixtures/mcp_idempotent_server.py`
+  drives both carriers through a real modern stdio server, proving that the
+  key reaches dispatch and that a replay does not append a second effect.
 - **Arguments are checked against the declared input schema before approval.** The
   runtime validates object shape, required fields, JSON types, enums and supported
   bounds, with a 1 MiB serialized-size estimate, 50,000-node and 32-level depth
@@ -767,8 +1004,9 @@ python3 -m cli run --workspace . --prompt "summarise the files" \
   output screen, so callers that bypass the main loop still get hostile
   instruction/credential payloads blocked or sanitized before they see them.
 - `run --dry-run` lists the configured servers **and the stance**
-  (`protocol=auto, elicit=off→input_required is declined, roots=off,
-  sensitive_input=off, rounds=3, network=denied, filesystem=unconfined`)
+  (`protocol=auto, elicit=off→input_required is declined, trust=off, roots=off,
+  sensitive_input=off, rounds=3, network=denied, filesystem=unconfined,
+  oauth=off, idempotency_header=off`)
   without spawning them, and appends what an import
   contributed (`config 1 server(s) from .mcp.json: demo`). MCP servers cannot be declared
   in `.northstar/config.toml` — that file's tables cap what a run may do, and a server list
@@ -777,11 +1015,17 @@ python3 -m cli run --workspace . --prompt "summarise the files" \
   nothing MCP-shaped to verify and says so by staying silent. Combining
   `--mcp-server` with `--agent` is a configuration error: an agent-definition
   run fixes its tool subset by definition, and silently adding MCP tools would
-  widen declared policy.
-- Limits: no `prompts`/`resources` UI surfaces, no reconnection, no HTTP
-  transport (the modern Streamable-HTTP generation differs only in framing —
-  the era rules and MRTR in `mcp_negotiate.py` are transport-agnostic), and no
-  task-extension support. `tools/list` answers are capped per server and per
+  widen declared policy. `trust=` names the servers whose annotations this
+  run will honor, or `off`; an unknown name is a configuration error before any
+  server is spawned.
+- Limits: no `prompts`/`resources` UI surfaces, no reconnection, no deprecated
+  2024-11-05 HTTP+SSE transport, no task-extension support, and OAuth/DPoP are
+  explicit-only (the config importer still refuses OAuth fields). DPoP supports
+  EdDSA only; ES256/RS256, DCR, `private_key_jwt` and OS keychain integration
+  are not implemented. The modern
+  request-scoped SSE response used by `tools/call` and the
+  long-lived `subscriptions/listen` tools-list stream are supported; the stdio
+  subscription path is unchanged. `tools/list` answers are capped per server and per
   schema size, and a tool whose definition would exceed those caps is refused
   at connect time rather than truncated.
 
@@ -1306,8 +1550,11 @@ for that call; a tool re-declared idempotent without that journal evidence is
 refused. `read_only` calls need no positive journal evidence. The runtime checks the
 decision's semantic against the current spec before consuming an approval, and
 `RuntimeJournal.tool_retry_started()` checks again before closing the old attempt.
-MCP tools and `Write` remain `at_most_once`: their handlers do not yet forward the
-idempotency key, and `Write mode=append` is not repeatable.
+An MCP tool becomes `idempotent` only when the operator explicitly trusts the
+server's `idempotentHint`; its handler then forwards the runtime key through
+the selected carrier, and every MRTR continuation gets a new `:mrtr:N` key.
+Untrusted MCP tools and `Write` remain `at_most_once`; `Write mode=append` is
+not repeatable.
 
 The CLI never accepts the secret or token as a command-line value: it reads the
 HMAC key from `--resume-approval-secret-file PATH` and one token per non-empty line
@@ -1898,8 +2145,11 @@ size (`result_chars`), so truncation is visible instead of inferred.
 | `plugin_manifest.py`| the `northstar.plugin.v1` bundle format: closed schema, tighten-only ceilings, content digest, host profiles, foreign-host export |
 | `plugin_load.py`    | installing and pinning bundles (`.northstar/plugins`, `plugins.lock`), the `cli plugin` verb, and the four contributions a run receives |
 | `frontmatter.py`    | strict minimal frontmatter reader shared by agents and skills        |
-| `mcp_client.py`     | minimal MCP stdio client: era probe, tool listing, bounded calls, MRTR retry loop, process-group cleanup |
-| `mcp_config.py`     | import the MCP servers a workspace declares in its own config file (`.mcp.json` and the host dialects), and say what was refused |
+| `mcp_client.py`     | MCP stdio and modern Streamable HTTP clients: era probe, tool listing, bounded calls, MRTR retry loop, `server/discover`, long-lived `subscriptions/listen`, process-group cleanup |
+| `mcp_http.py`       | modern Streamable HTTP wire primitives: DNS pinning/SSRF checks, one-POST and streaming SSE transport, `x-mcp-header` mirroring and header encoding |
+| `mcp_oauth.py`      | explicit OAuth 2.1/CIMD and EdDSA DPoP: RFC 9728/RFC 8414 discovery, PKCE S256, RFC 8707 resource, loopback callback, 0600 token/key stores, per-request proofs and non-interactive refresh |
+| `mcp_idempotency.py`| server-side reference ledger for MCP dispatch: atomic reserve, replay, conflict, in-flight, outcome-unknown, TTL; not imported by the client |
+| `mcp_config.py`     | import stdio or modern HTTP MCP servers a workspace declares (`.mcp.json` and the host dialects), redact secrets, and say what was refused |
 | `mcp_negotiate.py`  | MCP generation rules as pure functions: `server/discover` era detection, version selection, per-request `_meta`, MRTR round planning |
 | `mcp_elicitation.py`| remote input requests decoded, bounded and routed to the approval gate: what may be answered, what is always declined, and what the audit records |
 | `audit_export.py`   | transcript replay as the canonical NDJSON audit feed (`audit.ndjson/1`)      |
@@ -1949,7 +2199,7 @@ cgroup v2 scope, and the durable journal).
 The real run is skipped, never faked, when the host cannot create rootless
 user/mount/PID namespaces.
 
-The TypeScript face adds 57 more, run without a build step or a package install:
+The TypeScript face adds 62 more, run without a build step or a package install:
 
 ```sh
 cd sdk-ts && node --test "test/*.test.ts"   # or: make -C ../../.. ts-test
@@ -1988,22 +2238,32 @@ caught by the unit-level compaction tests rather than the loop-level one.
   to start where they are unavailable. It is a filesystem/process boundary,
   not network isolation, and it does not replace the Shell tool's own
   Landlock/seccomp policy.
-- **MCP is a minimal stdio client.** Tool discovery, calls and the
-  `input_required` round trip are implemented for both generations
-  (`2026-07-28` per-request metadata, plus the `2025-11-25`/`2024-11-05`
-  handshake as fallback). Both are verified against offline fixture servers that
-  follow the spec text; **no vendor MCP server has been exercised here**, so
-  "conformant" means "matches the published grammar", not "tested against the
-  ecosystem". Sampling is never answered, roots only under a flag, and there is
-  no reconnect, no HTTP transport and no task extension.
+- **MCP has two transports, with different generations.** The stdio client
+  supports the modern per-request-metadata generation and the
+  `2025-11-25`/`2024-11-05` handshake fallback. The HTTP client is
+  modern-only (`2026-07-28`), because the old HTTP+SSE session transport is
+  deprecated and structurally different. Both are verified against offline
+  fixture servers that follow the spec text; **no vendor MCP server has been
+  exercised here**, so "conformant" means "matches the published grammar",
+  not "tested against the ecosystem". Sampling is never answered, roots only
+  under a flag, and there is no reconnect or task extension. OAuth 2.1/CIMD and
+  EdDSA DPoP are available only through the explicit `mcp auth` +
+  `--mcp-oauth`/`--mcp-oauth-dpop` path; a
+  config-file OAuth field is still refused. The HTTP client does support the long-lived
+  `subscriptions/listen` tools-list stream; it is not resumable and is closed
+  on client shutdown.
 - **The config importer is a reader, not a supervisor.** `.mcp.json` and its dialect
   neighbours are read once, at launch: a server added mid-run is not picked up, and the
   file that governs a run is the one under the `--workspace` given that time. Foreign
-  approvals are refused rather than approximated; a remote (HTTP/SSE) declaration is
-  skipped with a warning rather than downgraded into a stdio guess; and the `env` a file
-  names is *added* to the child's allowlisted environment (never the full host
-  environment), because this component does not sandbox
-  processes - a declared variable is a convenience, never an isolation boundary.
+  approvals are refused rather than approximated; a modern HTTP declaration is imported as
+  an HTTP target, while the deprecated SSE transport is skipped with a warning rather than
+  downgraded into a stdio guess. Config-file OAuth/CIMD, editor input prompts, editor sandbox fields and
+  tool-selection fields are refused, not silently ignored; use the explicit
+  `mcp auth` + `--mcp-oauth` path for OAuth. The `env` a file names is *added*
+  to the child's allowlisted environment (never the full host environment), because this
+  component does not sandbox processes - a declared variable is a convenience, never an
+  isolation boundary. HTTP headers are expanded from the operator's environment and are
+  never printed by `mcp list` or `--dry-run`.
   MCP server processes additionally run under the same seccomp-BPF denylist as
   the Shell process backend on Linux (`--mcp-seccomp auto|on|off`, default
   `auto`): escape primitives fail with EPERM while file access is untouched,

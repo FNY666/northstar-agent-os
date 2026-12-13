@@ -7660,11 +7660,31 @@ Source: `components/northstar-agent-runtime/mcp_client.py`
 
 Minimal Model Context Protocol (MCP) stdio client for the governed runtime.
 
+#### `mcp_tool_name(server: str, tool: str)`
+
+The local registry name for one remote tool.
+
+#### `attach_mcp_idempotency_key(params: dict[str, Any], idempotency_key: str, carrier: str)`
+
+Attach one effect key using the explicitly selected wire carrier.
+
+#### `mcp_mrtr_round_key(idempotency_key: str, round_index: int)`
+
+Return the effect key for one MRTR round.
+
+#### `parse_mcp_trust_tool(value: str)`
+
+Parse ``--mcp-trust-tool SERVER/TOOL`` without guessing from ``__``.
+
 #### `McpError`
 
 MCP transport, protocol, or configuration error. Operator-facing.
 
 #### `RemoteTool`
+
+#### `mcp_effect_semantics(annotations: Mapping[str, Any] | None, *, trusted: bool, modern: bool)`
+
+Map untrusted MCP annotations to the runtime's three-value effect model.
 
 #### `tool_definition_digest(server: str, name: str, description: str, input_schema: Mapping[str, Any], output_schema: Mapping[str, Any] | None=None, annotations: Mapping[str, Any] | None=None)`
 
@@ -7686,6 +7706,10 @@ One tool definition that drifted from the admission baseline.
 
 Parse ``--mcp-server NAME=COMMAND ARG...`` (command split with shlex).
 
+#### `parse_mcp_http_flag(value: str)`
+
+Parse ``--mcp-http NAME=URL`` without resolving DNS.
+
 #### `McpStdioClient`
 
 One MCP server over stdio: modern (per-request metadata) or legacy (handshake).
@@ -7704,16 +7728,28 @@ One MCP server over stdio: modern (per-request metadata) or legacy (handshake).
   - True when an uncertain tool-call outcome or repeated quarantines require explicit re-admission.
 - `re_admit()`
   - Explicit operator re-admission after quarantine/distrust.
-- `call_tool(tool_name: str, arguments: dict[str, Any])`
+- `call_tool(tool_name: str, arguments: dict[str, Any], *, idempotency_key: str='')`
   - Invoke one remote tool, resolving MRTR input requests through the gate.
 - `close()`
   - TERM the process group, then KILL after a grace period. Idempotent.
 - `subscribe_list_changed()`
   - Open a modern subscriptions/listen request or honor legacy capability.
-#### `mcp_tool_specs(client: McpStdioClient)`
+#### `mcp_tool_specs(client: McpStdioClient, *, trust_annotations: bool=False, trusted_tools: Collection[str]=())`
 
-Build governed ``ToolSpec``s (mutating by default) for one connected server.
+Build governed ``ToolSpec``s for one connected server.
 
+#### `McpHttpClient`
+
+One modern MCP server over Streamable HTTP.
+
+- `connected` (property)
+- `modern` (property)
+- `connect()`
+  - Admit the remote tool list, rejecting only tools with bad header schemas.
+- `close()`
+  - Close the subscription stream and drop the HTTP client state.
+- `subscribe_list_changed()`
+  - Open the modern long-lived tools-list change stream.
 ### `mcp_config`
 
 Source: `components/northstar-agent-runtime/mcp_config.py`
@@ -7728,7 +7764,10 @@ A config file cannot be imported. Message is operator-facing, names the file.
 
 One server declaration, reduced to what this runtime can launch.
 
+- `is_http` (property)
 - `env_mapping` (property)
+- `headers_mapping` (property)
+- `safe_url` (property)
 - `as_dict()`
 #### `McpImport`
 
@@ -7744,6 +7783,10 @@ Attach the `mcp` verb's actions to the CLI parser.
 #### `run_list(args: argparse.Namespace)`
 
 Report what the workspace declares, and exit 1 if any of it had to be refused.
+
+#### `redact_http_url(url: str)`
+
+Return a display-only endpoint without query parameters.
 
 #### `read_document(path: Path, *, workspace: Path)`
 
@@ -8267,6 +8310,116 @@ Ask a human on a terminal. ``read_line`` is injectable so the gate is testable o
 
 The record shape written into the session transcript.
 
+### `mcp_http`
+
+Source: `components/northstar-agent-runtime/mcp_http.py`
+
+Modern MCP Streamable HTTP transport primitives.
+
+#### `HttpTransportError`
+
+The HTTP transport failed before or after dispatch.
+
+#### `XMcpHeaderError`
+
+A tool's ``x-mcp-header`` annotations are invalid.
+
+#### `HttpEndpoint`
+
+A validated, DNS-pinned MCP endpoint.
+
+- `parse(url: str, *, allow_loopback_http: bool=True, resolver: Any=socket.getaddrinfo)`
+#### `clean_http_headers(headers: Mapping[str, str] | None)`
+
+Admit caller-supplied headers under the transport's caps.
+
+#### `http_post(endpoint: HttpEndpoint, payload: Mapping[str, Any], headers: Mapping[str, str], *, timeout_ms: int, ssl_context: ssl.SSLContext | None=None)`
+
+POST one JSON-RPC message and return ``(status, content_type, body)``.
+
+#### `http_request(endpoint: HttpEndpoint, *, method: str, body: bytes=b'', content_type: str='', accept: str='application/json', headers: Mapping[str, str] | None=None, mcp_headers: Mapping[str, str] | None=None, timeout_ms: int=15000, ssl_context: ssl.SSLContext | None=None)`
+
+One bounded HTTP request with pinned DNS and no redirect following.
+
+#### `http_get(endpoint: HttpEndpoint, *, headers: Mapping[str, str] | None=None, timeout_ms: int=15000, ssl_context: ssl.SSLContext | None=None)`
+
+GET a discovery document with the transport's SSRF and size bounds.
+
+#### `http_post_form(endpoint: HttpEndpoint, form: Sequence[tuple[str, str]], *, headers: Mapping[str, str] | None=None, timeout_ms: int=15000, ssl_context: ssl.SSLContext | None=None)`
+
+POST an application/x-www-form-urlencoded OAuth request.
+
+#### `HttpPostStream`
+
+A bounded reader for one HTTP response, including a long-lived SSE body.
+
+- `is_stream` (property)
+- `read_event(timeout: float | None=None)`
+  - Return the next SSE ``data`` payload, ``None`` on clean EOF.
+- `close()`
+#### `http_post_stream(endpoint: HttpEndpoint, payload: Mapping[str, Any], headers: Mapping[str, str], *, timeout_ms: int, ssl_context: ssl.SSLContext | None=None)`
+
+POST one message and leave an SSE body open for incremental reads.
+
+#### `parse_sse_data(body: bytes)`
+
+Extract bounded ``data`` payloads from a completed SSE response.
+
+#### `encode_mcp_header_value(value: str)`
+
+Encode a header value using the spec's Base64 sentinel when needed.
+
+#### `validate_x_mcp_headers(schema: Mapping[str, Any])`
+
+Return ``property path -> header name`` or reject the tool definition.
+
+#### `extract_x_mcp_header_values(schema: Mapping[str, Any], arguments: Mapping[str, Any])`
+
+Build ``Mcp-Param-*`` values from one call's arguments.
+
+#### `mirror_headers(method: str, params: Mapping[str, Any], *, protocol_version: str, tool_schema: Mapping[str, Any] | None=None, extra_headers: Mapping[str, str] | None=None, idempotency_key: str='', idempotency_header: bool=False)`
+
+Build the modern HTTP headers for one JSON-RPC request.
+
+### `mcp_idempotency`
+
+Source: `components/northstar-agent-runtime/mcp_idempotency.py`
+
+Server-side reference idempotency ledger for MCP ``tools/call``.
+
+#### `IdempotencyError`
+
+Invalid input, a corrupt ledger row, or an illegal state transition.
+
+#### `canonical_arguments_json(arguments: Mapping[str, Any])`
+
+Return deterministic compact JSON for one ``arguments`` object.
+
+#### `canonical_arguments_digest(arguments: Mapping[str, Any])`
+
+SHA-256 of :func:`canonical_arguments_json`.
+
+#### `IdempotencyClaim`
+
+The outcome of one atomic reservation attempt.
+
+- `should_execute` (property)
+#### `IdempotencyLedger`
+
+A small SQLite-backed reference ledger for MCP tool dispatch.
+
+- `reserve(*, scope: str, tool: str, key: str, arguments: Mapping[str, Any], now: int | None=None)`
+  - Atomically claim, replay, or reject one ``(scope, tool, key)``.
+- `complete(claim: IdempotencyClaim, result: Any, *, now: int | None=None)`
+  - Store the first result, idempotently for the same claim.
+- `abandon(claim: IdempotencyClaim)`
+  - Release an in-progress claim after a deterministic pre-effect failure.
+- `mark_outcome_unknown(claim: IdempotencyClaim, *, now: int | None=None)`
+  - Retain a claim whose external effect may have happened.
+- `resolve_outcome_unknown(claim: IdempotencyClaim, result: Any, *, now: int | None=None)`
+  - Store the result established by downstream reconciliation.
+- `purge_expired(*, now: int | None=None)`
+  - Delete expired **terminal** records and return the number removed.
 ### `mcp_negotiate`
 
 Source: `components/northstar-agent-runtime/mcp_negotiate.py`
@@ -8313,6 +8466,140 @@ The ``tools/call`` parameters for an MRTR retry.
 #### `discover_summary(result: Mapping[str, Any] | None)`
 
 What ``server/discover`` told us, for the operator-facing ``--json`` init record.
+
+### `mcp_oauth`
+
+Source: `components/northstar-agent-runtime/mcp_oauth.py`
+
+Explicit OAuth 2.1 / CIMD authorization for modern MCP HTTP.
+
+#### `McpOAuthError`
+
+Authorization or OAuth protocol failure.
+
+#### `OAuthAuthorizationRequired`
+
+The server needs a token and the caller must run the explicit auth flow.
+
+#### `OAuthCallbackError`
+
+The loopback authorization callback was rejected or timed out.
+
+#### `DpopKey`
+
+An Ed25519 DPoP key pair; the private seed is never rendered by repr.
+
+- `generate()`
+- `from_seed(seed: bytes)`
+- `alg` (property)
+- `jwk()`
+- `thumbprint()`
+- `as_record(*, issuer: str, client_id: str)`
+- `from_record(record: Mapping[str, Any])`
+#### `dpop_proof(key: DpopKey, *, htm: str, htu: str, access_token: str='', nonce: str='', now: float | None=None, jti: str | None=None)`
+
+Create a fresh RFC 9449 DPoP proof JWT for one request.
+
+#### `is_dpop_nonce_challenge(header: str)`
+
+Whether a WWW-Authenticate header asks for a DPoP nonce retry.
+
+#### `validate_cimd_client_id(client_id: str)`
+
+Validate the HTTPS Client Identifier URL from the CIMD draft.
+
+#### `is_cimd_client_id(client_id: str)`
+
+Whether *client_id* is an HTTPS URL, not merely a case-sensitive prefix.
+
+#### `validate_issuer(issuer: str, *, allow_loopback_http: bool=True)`
+
+#### `validate_redirect_uri(redirect_uri: str)`
+
+#### `validate_canonical_resource(resource: str, *, allow_loopback_http: bool=True)`
+
+#### `OAuthChallenge`
+
+#### `parse_www_authenticate(header: str, *, schemes: Sequence[str]=('Bearer',))`
+
+Parse Bearer (or explicitly allowed DPoP) challenge parameters.
+
+#### `ProtectedResourceMetadata`
+
+#### `AuthorizationServerMetadata`
+
+#### `OAuthDiscovery`
+
+#### `protected_resource_metadata_urls(resource_url: str)`
+
+#### `authorization_server_metadata_urls(issuer: str)`
+
+#### `discover_oauth(resource_url: str, *, challenge: OAuthChallenge | None=None, issuer: str='', timeout_ms: int=DEFAULT_OAUTH_TIMEOUT_MS, allow_loopback_http: bool=True)`
+
+Discover RFC 9728 metadata and the selected authorization server.
+
+#### `probe_oauth_challenge(endpoint_url: str, *, timeout_ms: int=DEFAULT_OAUTH_TIMEOUT_MS, allow_loopback_http: bool=True)`
+
+Send a harmless modern ``server/discover`` probe without credentials.
+
+#### `fetch_cimd_document(client_id: str, *, redirect_uri: str, timeout_ms: int=DEFAULT_OAUTH_TIMEOUT_MS)`
+
+#### `OAuthToken`
+
+- `is_expired(*, now: float | None=None, leeway: float=60.0)`
+- `as_record()`
+- `from_record(record: Mapping[str, Any])`
+#### `default_token_store_path()`
+
+#### `OAuthTokenStore`
+
+0600, atomically replaced token records keyed by issuer/client/resource.
+
+- `path_for(issuer: str, client_id: str, resource: str)`
+- `load_dpop_key(*, issuer: str, client_id: str)`
+- `load_or_create_dpop_key(*, issuer: str, client_id: str)`
+  - Load or create the one Ed25519 key bound to this issuer/client pair.
+- `lock()`
+- `load(*, client_id: str, resource: str, issuer: str='')`
+- `save(token: OAuthToken)`
+#### `exchange_authorization_code(*, token_endpoint: str, code: str, redirect_uri: str, client_id: str, code_verifier: str, resource: str, issuer: str, client_secret: str='', dpop_key: DpopKey | None=None, timeout_ms: int=DEFAULT_OAUTH_TIMEOUT_MS, allow_loopback_http: bool=True)`
+
+#### `refresh_access_token(*, token: OAuthToken, client_secret: str='', dpop_key: DpopKey | None=None, timeout_ms: int=DEFAULT_OAUTH_TIMEOUT_MS, allow_loopback_http: bool=True)`
+
+#### `LoopbackCallbackServer`
+
+One-shot loopback redirect receiver for the authorization code flow.
+
+- `start()`
+- `wait()`
+- `close()`
+#### `AuthorizationTransaction`
+
+#### `OAuthClient`
+
+Explicit authorization-code + PKCE client for one MCP resource.
+
+- `begin_authorization()`
+- `complete_authorization(transaction: AuthorizationTransaction)`
+- `authorize(*, opener: Callable[[str], Any] | None=None, announce: Callable[[str], None] | None=None, open_browser: bool=True)`
+#### `build_authorization_url(authorization_endpoint: str, *, client_id: str, redirect_uri: str, scopes: Sequence[str], state: str, code_challenge: str, resource: str, dpop_jkt: str='')`
+
+#### `McpOAuthSession`
+
+Non-interactive token access for one MCP HTTP server.
+
+- `access_token()`
+- `set_dpop_nonce(nonce: str)`
+  - Remember a resource-server nonce for the next DPoP proof.
+- `authorization_headers(method: str, url: str)`
+  - Return the credential headers for one HTTP request.
+#### `add_mcp_auth_arguments(actions: argparse._SubParsersAction)`
+
+Add the explicit ``northstar mcp auth`` action to the mcp verb.
+
+#### `run_auth(args: argparse.Namespace)`
+
+CLI handler for ``northstar mcp auth``.
 
 ### `decision_model`
 
@@ -69455,11 +69742,31 @@ Source: `components/northstar-agent-runtime/mcp_client.py`
 
 Minimal Model Context Protocol (MCP) stdio client for the governed runtime.
 
+#### `mcp_tool_name(server: str, tool: str)`
+
+The local registry name for one remote tool.
+
+#### `attach_mcp_idempotency_key(params: dict[str, Any], idempotency_key: str, carrier: str)`
+
+Attach one effect key using the explicitly selected wire carrier.
+
+#### `mcp_mrtr_round_key(idempotency_key: str, round_index: int)`
+
+Return the effect key for one MRTR round.
+
+#### `parse_mcp_trust_tool(value: str)`
+
+Parse ``--mcp-trust-tool SERVER/TOOL`` without guessing from ``__``.
+
 #### `McpError`
 
 MCP transport, protocol, or configuration error. Operator-facing.
 
 #### `RemoteTool`
+
+#### `mcp_effect_semantics(annotations: Mapping[str, Any] | None, *, trusted: bool, modern: bool)`
+
+Map untrusted MCP annotations to the runtime's three-value effect model.
 
 #### `tool_definition_digest(server: str, name: str, description: str, input_schema: Mapping[str, Any], output_schema: Mapping[str, Any] | None=None, annotations: Mapping[str, Any] | None=None)`
 
@@ -69481,6 +69788,10 @@ One tool definition that drifted from the admission baseline.
 
 Parse ``--mcp-server NAME=COMMAND ARG...`` (command split with shlex).
 
+#### `parse_mcp_http_flag(value: str)`
+
+Parse ``--mcp-http NAME=URL`` without resolving DNS.
+
 #### `McpStdioClient`
 
 One MCP server over stdio: modern (per-request metadata) or legacy (handshake).
@@ -69499,16 +69810,28 @@ One MCP server over stdio: modern (per-request metadata) or legacy (handshake).
   - True when an uncertain tool-call outcome or repeated quarantines require explicit re-admission.
 - `re_admit()`
   - Explicit operator re-admission after quarantine/distrust.
-- `call_tool(tool_name: str, arguments: dict[str, Any])`
+- `call_tool(tool_name: str, arguments: dict[str, Any], *, idempotency_key: str='')`
   - Invoke one remote tool, resolving MRTR input requests through the gate.
 - `close()`
   - TERM the process group, then KILL after a grace period. Idempotent.
 - `subscribe_list_changed()`
   - Open a modern subscriptions/listen request or honor legacy capability.
-#### `mcp_tool_specs(client: McpStdioClient)`
+#### `mcp_tool_specs(client: McpStdioClient, *, trust_annotations: bool=False, trusted_tools: Collection[str]=())`
 
-Build governed ``ToolSpec``s (mutating by default) for one connected server.
+Build governed ``ToolSpec``s for one connected server.
 
+#### `McpHttpClient`
+
+One modern MCP server over Streamable HTTP.
+
+- `connected` (property)
+- `modern` (property)
+- `connect()`
+  - Admit the remote tool list, rejecting only tools with bad header schemas.
+- `close()`
+  - Close the subscription stream and drop the HTTP client state.
+- `subscribe_list_changed()`
+  - Open the modern long-lived tools-list change stream.
 ### `mcp_combo`
 
 Source: `components/northstar-agent-runtime/mcp_combo.py`
@@ -69540,7 +69863,10 @@ A config file cannot be imported. Message is operator-facing, names the file.
 
 One server declaration, reduced to what this runtime can launch.
 
+- `is_http` (property)
 - `env_mapping` (property)
+- `headers_mapping` (property)
+- `safe_url` (property)
 - `as_dict()`
 #### `McpImport`
 
@@ -69556,6 +69882,10 @@ Attach the `mcp` verb's actions to the CLI parser.
 #### `run_list(args: argparse.Namespace)`
 
 Report what the workspace declares, and exit 1 if any of it had to be refused.
+
+#### `redact_http_url(url: str)`
+
+Return a display-only endpoint without query parameters.
 
 #### `read_document(path: Path, *, workspace: Path)`
 
