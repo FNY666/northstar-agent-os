@@ -1,0 +1,27 @@
+# The build environments' constraints.
+#
+# `pip install <component>` runs the build in an ISOLATED build
+# environment, and pip installs that environment's own requirements --
+# the build backend -- FROM THE INDEX, resolving an open range.  Every
+# component in this repository declares:
+#
+#     [build-system]
+#     requires = ["setuptools>=61"]
+#
+# so `setuptools>=61` reaches the index on every CI run that installs a
+# component, and the version that arrives is whatever the index offers
+# that day.  `setuptools>=61` admits eleven published advisories (the
+# table is in `scripts/check-build-constraints.py`).
+#
+# `PIP_CONSTRAINT` does NOT reach pip's isolated build environment --
+# pip 26.2 removed that.  `--build-constraint` and
+# `PIP_BUILD_CONSTRAINT` do, and they honour the hashes: a build
+# constraint whose hash does not match the artefact fails the install.
+#
+# The TOOLING packages the CI gates need are here too: they are
+# installed from the index by name, with no version, in the steps that
+# run the gates.
+setuptools==84.2.1
+pip==26.3.1
+pyyaml==6.0.3
+packaging==26.0

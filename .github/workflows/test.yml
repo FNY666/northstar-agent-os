@@ -40,6 +40,22 @@ jobs:
     # measured workload is about 3 minutes; 30 leaves room for a slower
     # runner.
     timeout-minutes: 30
+    env:
+      # Every `pip install` in this job BUILDS a component, and pip builds
+      # in an isolated environment whose own requirements -- the build
+      # backend -- pip installs FROM THE INDEX, resolving an open range.
+      # Every component declares `setuptools>=61`, so `setuptools` reaches
+      # the index on every run of this job and the version that arrives is
+      # whatever the index offers that day.
+      #
+      # `PIP_CONSTRAINT` does NOT reach pip's isolated build environment --
+      # pip 26.2 removed that.  `PIP_BUILD_CONSTRAINT` does, and it
+      # honours the hashes: a build constraint whose hash does not match
+      # the artefact fails the install.  So the build environment is
+      # pinned to the same hashed lock the gates read.
+      #
+      # `scripts/check-build-constraints.py` is what keeps this applied.
+      PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/build-constraints.lock
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -247,7 +263,12 @@ jobs:
         # `scripts/check-lockfile-drift.py` is what keeps the lock and
         # the requirements in agreement; it is a CI step.
         run: |
-          python -m pip install --upgrade pip
+          # pip is installed from the build-constraints lock, with every
+          # artefact's hash checked, instead of `pip install --upgrade
+          # pip` -- which resolved pip itself from the index as an open
+          # range, so the tool that verifies every other lock was the one
+          # thing not verified.
+          python -m pip install --require-hashes -r ../../build-constraints.lock
           pip install --require-hashes -r requirements.lock
       - name: Compile
         run: |
@@ -295,6 +316,16 @@ jobs:
       - name: Packaging smoke
         # `pip install .` must yield a working console script and importable
         # modules from any directory (lazy SDK imports keep this offline-safe).
+        #
+        # This step BUILDS the wheel, and pip builds in an isolated
+        # environment whose own requirements -- the build backend -- pip
+        # installs FROM THE INDEX, resolving an open range.  So the
+        # constraint is set HERE rather than at the job level: the job's
+        # own `pip install --require-hashes -r requirements.lock` step must
+        # not be constrained by it, and the constraint belongs to the step
+        # that builds.
+        env:
+          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/build-constraints.lock
         run: |
           REPO="$(git rev-parse --show-toplevel)"
           python -m pip install --quiet --no-deps .
@@ -320,6 +351,11 @@ jobs:
       - name: Installed full benchmark smoke
         # The optional bench includes durable/host/contract tracks. Resolve their
         # wheels from this checkout until the coordinated release is published.
+        #
+        # This step builds FOUR wheels, so it needs the build constraint for
+        # the same reason the packaging smoke step above does.
+        env:
+          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/build-constraints.lock
         run: |
           python -m pip install --quiet --no-deps ../northstar-run-contract ../northstar-host ../northstar-durable-run
           python -m pip install --quiet --no-deps '.[bench]'
@@ -356,14 +392,13 @@ jobs:
         # `packaging.version`, because a string comparison says `1.9.0` is
         # GREATER than `1.45.2`, which is false.
         #
-        # The versions are PINNED, like every other input to a gate: an
-        # unpinned dependency is a moving name, and a parser that changes
-        # how it reads a file changes what the gate says about that file.
-        # The pins are the versions the gates were developed and
-        # self-tested against -- not the newest releases, because a gate
-        # tested against one parser and run against another is a gate
-        # whose verdict is a function of the day.
-        run: python -m pip install --quiet 'pyyaml==6.0.3' 'packaging==26.0'
+        # The versions come from `build-constraints.lock`, which is
+        # HASHED, so the parser the gate reads the workflows with is
+        # verified on the way in.  The lock also carries `pip` and
+        # `setuptools`, which is why it is the lock and not a
+        # requirements file of its own: it is the lock for everything
+        # this repository's CI installs from the index.
+        run: python -m pip install --quiet --require-hashes -r ../../build-constraints.lock
       - name: Setup Node for offline TypeScript fixtures
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -477,6 +512,19 @@ jobs:
         # Its self-test drives every rule with a crafted (lock, input)
         # pair and the number of problems that pair must produce.
         run: python3 scripts/check-lockfile-drift.py --self-test
+      - name: CI build environments are locked
+        # `pip install <component>` builds in an ISOLATED environment whose
+        # own requirements pip installs FROM THE INDEX.  Every component
+        # declares `setuptools>=61`, so that open range reaches the index
+        # on every CI run.  This gate settles that the build environment
+        # is pinned to the hashed lock AND that every CI step which builds
+        # a component applies it.
+        run: python3 scripts/check-build-constraints.py
+      - name: CI build constraint gate can fail
+        # The gate above is only informative if it is shown able to FAIL.
+        # Its self-test drives every rule with a crafted lock or workflow
+        # and the number of problems that input must produce.
+        run: python3 scripts/check-build-constraints.py --self-test
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.

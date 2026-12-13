@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""Check that the BUILD environments are locked and that CI applies the lock.
+
+THE DEFECT
+----------
+`pip install <component>` runs the build in an ISOLATED build environment,
+and pip installs that environment's own requirements -- the build backend
+-- FROM THE INDEX, resolving an open range.  Every component in this
+repository declares:
+
+    [build-system]
+    requires = ["setuptools>=61"]
+
+so `setuptools>=61` reaches the index on **every** CI run that installs a
+component, and the version that arrives is whatever the index offers that
+day.
+
+This is a separate surface from the runtime's `requirements.lock`, and the
+runtime's lock does not cover it: the lock covers the packages the
+RUNTIME imports, and `setuptools` is not one of them -- `setuptools` lives
+in the BUILD environment.  A lock that named only runtime packages would
+leave the build environment open while looking closed.
+
+`setuptools>=61` admits eleven published advisories, read from the OSV
+API:
+
+    POST https://api.osv.dev/v1/query
+    {"package": {"name": "setuptools", "ecosystem": "PyPI"}}
+
+    GHSA-27x4-j476-jp5f / PYSEC-2013-22  fixed in 0.7
+    GHSA-r9hx-vwmv-q579 / PYSEC-2022-43012 fixed in 65.5.1
+    GHSA-cx63-2mw6-8hw5 / PYSEC-2026-1918  fixed in 70.0.0
+    GHSA-5rjg-fvgr-3xxf / PYSEC-2025-49     fixed in 78.1.1
+    GHSA-h35f-9h28-mq5c / PYSEC-2026-3447  fixed in 83.0.0
+    GHSA-xmj3-9gf7-h52w                     fixed in 84.1.0
+
+A floor of 61 is below every one of them.
+
+THE MECHANISM, MEASURED
+-----------------------
+`PIP_CONSTRAINT` does NOT reach pip's isolated build environment.  pip
+26.2 removed it (pip's own NEWS: "Constraints files, including
+`PIP_CONSTRAINT`, no longer affect isolated build environments.  Use
+`--build-constraint` or the `PIP_BUILD_CONSTRAINT` environment variable
+to constrain build dependencies instead.").  This was MEASURED, not read:
+with `PIP_CONSTRAINT` set to an impossible version, the build environment
+still installed `setuptools 84.2.1`; with `PIP_BUILD_CONSTRAINT` set to
+the same file, the build failed with `ResolutionImpossible`.
+
+`--build-constraint` and `PIP_BUILD_CONSTRAINT` both work, and both honour
+the hashes: a build constraint whose hash does not match the artefact
+fails the install with "THESE PACKAGES DO NOT MATCH THE HASHES FROM THE
+REQUIREMENTS FILE".  That was also measured, on a copy, with a fresh pip
+cache -- the first attempt appeared to pass because pip had the artefact
+cached from an earlier run.
+
+WHAT THIS CHECK DOES
+--------------------
+1. Every build requirement any component declares must be covered by the
+   build-constraints lock: the locked version must satisfy the declared
+   range, and every declared package must be pinned in the lock.
+2. Every pin in the lock must carry at least one `--hash=sha256:` line.
+3. Every locked version must exclude the versions the recorded advisories
+   affect.
+4. Every CI step that installs a component must have
+   `PIP_BUILD_CONSTRAINT` set to the lock -- at the step or at the job
+   level -- and every CI step that installs pip must install it from the
+   lock with `--require-hashes`.
+
+Rule 4 is the one that matters most: a lock nothing applies is a note.
+
+WHAT THIS CHECK DOES NOT DO
+---------------------------
+It does not check the components' RUNTIME dependencies.  That is
+`scripts/check-dependency-advisories.py` and `scripts/check-lockfile-drift.py`,
+which settle the runtime's own surface.
+
+It does not lock the components' sibling dependencies.  Those are this
+repository's own packages, installed by local path from the checkout;
+there is no published version of them to pin.
+
+Run: python3 scripts/check-build-constraints.py
+"""
+from __future__ import annotations
+
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - the gate's own dependency
+    yaml = None
+
+try:
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+except ImportError:  # pragma: no cover - the gate's own dependency
+    Requirement = None
+    Version = None
+
+REPO = Path(__file__).resolve().parent.parent
+
+#: The components that ship a wheel, and so have a build environment.
+COMPONENTS = (
+    "northstar-agent-runtime",
+    "northstar-agent-interop",
+    "northstar-host",
+    "northstar-run-contract",
+    "northstar-run-evidence",
+    "northstar-durable-run",
+)
+
+#: The build-constraints lock, and the input it is compiled from.
+#:
+#: They are at the REPOSITORY ROOT, not in the runtime's directory, because
+#: the build environment is not the runtime's: the lock covers every
+#: component that ships a wheel.
+LOCK = REPO / "build-constraints.lock"
+LOCK_INPUT = REPO / "build-constraints.in"
+
+#: The advisories that affect a build dependency, and the version that
+#: fixes each one.  Read from the OSV API; see the module docstring.
+#:
+#: `package -> [(advisory id, fixed version)]`
+ADVISORIES: dict[str, list[tuple[str, str]]] = {
+    "setuptools": [
+        ("GHSA-27x4-j476-jp5f", "0.7"),
+        ("PYSEC-2013-22", "0.7"),
+        ("GHSA-r9hx-vwmv-q579", "65.5.1"),
+        ("PYSEC-2022-43012", "65.5.1"),
+        ("GHSA-cx63-2mw6-8hw5", "70.0.0"),
+        ("PYSEC-2026-1918", "70.0.0"),
+        ("GHSA-5rjg-fvgr-3xxf", "78.1.1"),
+        ("PYSEC-2025-49", "78.1.1"),
+        ("GHSA-h35f-9h28-mq5c", "83.0.0"),
+        ("PYSEC-2026-3447", "83.0.0"),
+        ("GHSA-xmj3-9gf7-h52w", "84.1.0"),
+    ],
+    "pip": [],
+}
+
+#: The workflow that installs the components.
+WORKFLOW = REPO / ".github" / "workflows" / "test.yml"
+
+
+# --------------------------------------------------------------------------
+# Reading the lock.
+# --------------------------------------------------------------------------
+
+
+def _normalise(name: str) -> str:
+    """A package name in the form pip writes it."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _parse_lock(text: str) -> dict[str, tuple[str, int]]:
+    """The pins in a lock file, as ``name -> (version, hash count)``.
+
+    A pin line is ``name==version``; the marker lines (``--index-url``,
+    ``--hash=...``) are not pins and are skipped.
+    """
+    locked: dict[str, tuple[str, int]] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("-"):
+            if current is not None and "--hash=sha256:" in line:
+                version, count = locked[current]
+                locked[current] = (version, count + 1)
+            continue
+        if "==" not in line:
+            continue
+        name, _, version = line.partition("==")
+        version = version.split()[0].strip()
+        if not name.strip() or not version:
+            continue
+        current = _normalise(name.strip())
+        locked[current] = (version, 0)
+    return locked
+
+
+def _declared_build_requires() -> dict[str, list[tuple[str, str]]]:
+    """Every component's declared build requirements.
+
+    As ``package -> [(specifier, component)]``, so a package that six
+    components all declare is reported once, with the components named.
+    """
+    found: dict[str, list[tuple[str, str]]] = {}
+    for component in COMPONENTS:
+        pyproject = REPO / "components" / component / "pyproject.toml"
+        if not pyproject.exists():
+            continue
+        config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        requires = config.get("build-system", {}).get("requires", [])
+        for spec in requires:
+            key = _normalise(_package_name(spec))
+            found.setdefault(key, []).append((spec, component))
+    return found
+
+
+def _package_name(spec: str) -> str:
+    """The package a requirement names."""
+    if Requirement is None:
+        return spec.split(">=")[0].split("<")[0].split("==")[0].strip()
+    return Requirement(spec).name
+
+
+def _satisfies(spec: str, version: str) -> bool:
+    """Whether ``version`` satisfies the requirement ``spec``."""
+    if Requirement is None:
+        return True
+    try:
+        requirement = Requirement(spec)
+        return requirement.specifier.contains(Version(version), prereleases=True)
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------
+# The rules.
+# --------------------------------------------------------------------------
+
+
+def lock_problems(lock_text: str) -> list[str]:
+    """Every way the lock does not cover the declared build requirements."""
+    problems: list[str] = []
+    locked = _parse_lock(lock_text)
+    if not locked:
+        return [
+            "the build-constraints lock pins nothing, so the build "
+            "environment resolves its backend from the index on every run"
+        ]
+    declared = _declared_build_requires()
+    if not declared:
+        # A gate that finds no component to check has checked nothing, and
+        # a check that checks nothing passes.  This is the state a copy of
+        # the tree without the components' sources would produce, and it
+        # must fail loudly rather than report green.
+        return [
+            "no component's build requirements could be read, so there was "
+            "nothing to check the lock against. A gate that checks nothing "
+            "passes, and a pass that means nothing is not a pass."
+        ]
+    for key, declarations in sorted(declared.items()):
+        spec, component = declarations[0]
+        components = ", ".join(sorted({name for _, name in declarations}))
+        if key not in locked:
+            problems.append(
+                "%s declares the build requirement %r, but no version of %s "
+                "is pinned in the build-constraints lock. The build "
+                "environment therefore resolves it from the index on every "
+                "run. (declared by: %s)" % (components, spec, key, components)
+            )
+            continue
+        version, hash_count = locked[key]
+        if not _satisfies(spec, version):
+            problems.append(
+                "%s declares the build requirement %r, but the lock pins "
+                "%s==%s, which does NOT satisfy it. The lock and the "
+                "declaration disagree, and the build environment is "
+                "installed from the lock." % (components, spec, key, version)
+            )
+            continue
+        if hash_count == 0:
+            problems.append(
+                "the build-constraints lock pins %s==%s with no --hash "
+                "line. A pin without a hash is a version, not an artefact: "
+                "the same version can be re-uploaded under a different "
+                "hash, and the lock would accept it." % (key, version)
+            )
+    return problems
+
+
+def advisory_problems(lock_text: str) -> list[str]:
+    """Every lock pin that names a version the advisories affect."""
+    problems: list[str] = []
+    locked = _parse_lock(lock_text)
+    for package, advisories in sorted(ADVISORIES.items()):
+        key = _normalise(package)
+        if key not in locked or not advisories:
+            continue
+        version = locked[key][0]
+        try:
+            pinned = Version(version)
+        except Exception:
+            problems.append(
+                "the build-constraints lock pins %s==%s, which is not a "
+                "version this check could compare, so no advisory could be "
+                "checked against it." % (package, version)
+            )
+            continue
+        for advisory, fixed in advisories:
+            if pinned < Version(fixed):
+                problems.append(
+                    "the build-constraints lock pins %s==%s, and %s affects "
+                    "every version of %s below %s, which is the version "
+                    "that fixes it. The build environment is installed from "
+                    "this lock, so %s is the version the build runs on."
+                    % (package, version, advisory, package, fixed, version)
+                )
+    return problems
+
+
+def _steps_of(workflow: dict):
+    """Every step in a workflow, as ``(job name, step name, step, job)``."""
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            yield job_name, step.get("name") or step.get("uses") or "?", step, job
+
+
+def workflow_problems(workflow: dict) -> list[str]:
+    """Every CI step that installs a component without the lock applied."""
+    problems: list[str] = []
+    for job_name, name, step, job in _steps_of(workflow):
+        body = step.get("run") or ""
+        if not isinstance(body, str):
+            continue
+        env = dict(job.get("env") or {})
+        env.update(step.get("env") or {})
+        if _installs_a_component(body):
+            constraint = str(env.get("PIP_BUILD_CONSTRAINT", ""))
+            if not constraint:
+                problems.append(
+                    "the step %r in job %r installs a component without "
+                    "setting PIP_BUILD_CONSTRAINT. pip installs the build "
+                    "backend from the index, resolving an open range, so "
+                    "the build environment is not the one this repository "
+                    "pinned." % (name, job_name)
+                )
+            elif "build-constraints.lock" not in constraint:
+                problems.append(
+                    "the step %r in job %r sets PIP_BUILD_CONSTRAINT to %r, "
+                    "which does not name the build-constraints lock. The "
+                    "constraint is not the lock." % (name, job_name, constraint)
+                )
+        if _installs_pip(body):
+            if "build-constraints.lock" not in body:
+                problems.append(
+                    "the step %r in job %r installs pip without naming the "
+                    "build-constraints lock. pip is the tool that verifies "
+                    "every other lock, and it was itself an open range "
+                    "resolved from the index." % (name, job_name)
+                )
+            elif "--require-hashes" not in body:
+                problems.append(
+                    "the step %r in job %r installs pip from the "
+                    "build-constraints lock without --require-hashes, so the "
+                    "artefact's hash is not checked on the way in. pip is "
+                    "the tool that verifies every other lock."
+                    % (name, job_name)
+                )
+    return problems
+
+
+def _installs_a_component(body: str) -> bool:
+    """Whether a step's body installs one of this repository's components.
+
+    A component install is `pip install` of a path in this repository, or
+    of the component's own directory.  The runtime's own
+    `pip install --require-hashes -r requirements.lock` is a DEPENDENCY
+    install, not a component install -- but it builds nothing, so it is
+    excluded either way.
+    """
+    for line in body.splitlines():
+        if "pip install" not in line:
+            continue
+        if "requirements.lock" in line or "build-constraints.lock" in line:
+            continue
+        if re.search(r"(^|\s)(\.|\.\./northstar-[a-z-]+)(\s|$|['\"]|;|&)", line):
+            return True
+        if re.search(r"pip\s+install[^\n]*'\.\[[a-z]+\]'", line):
+            return True
+    return False
+
+
+def _installs_pip(body: str) -> bool:
+    """Whether a step's body installs pip itself."""
+    for line in body.splitlines():
+        if "pip install" not in line and "--upgrade pip" not in line:
+            continue
+        if "build-constraints.lock" in line:
+            continue
+        if re.search(r"pip\s+install[^\n]*--upgrade\s+pip\b", line):
+            return True
+        if re.search(r"pip\s+install[^\n]*\bpip\b", line):
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------
+# The self-test.
+#
+# Each case is a crafted input and the number of problems it must
+# produce.  A rule that stops firing, or a rule that starts firing on
+# clean input, is caught here rather than by a real defect reaching the
+# pipeline.
+# --------------------------------------------------------------------------
+
+_CLEAN_LOCK = """\
+setuptools==84.2.1 \\
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2 \\
+    --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc
+pip==26.3.1 \\
+    --hash=sha256:5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb \\
+    --hash=sha256:ee241985dd691cdaad474d27452e5014a546fb24b174c8b6419f8b77792c6a79
+"""
+
+_LOCK_SELF_TEST_CASES = [
+    (
+        "a lock that covers the declared build requirements is clean",
+        _CLEAN_LOCK,
+        0,
+    ),
+    (
+        "a lock that pins nothing is a problem",
+        "",
+        1,
+    ),
+    (
+        "a lock that does not pin setuptools is a problem",
+        "pip==26.3.1 \\\n    --hash=sha256:aa\n",
+        1,
+    ),
+    (
+        "a lock that pins a setuptools the declaration excludes is a problem",
+        # 60.0.0 is below `setuptools>=61` AND below every advisory's fix,
+        # so both halves fire: one lock problem and nine advisory problems.
+        "setuptools==60.0.0 \\\n    --hash=sha256:aa\n",
+        10,
+    ),
+    (
+        "a lock that pins setuptools without a hash is a problem",
+        "setuptools==84.2.1\n",
+        1,
+    ),
+    (
+        "a lock that pins a vulnerable setuptools is a problem",
+        # The advisory half reports one problem per advisory that the pin
+        # falls under: 70.0.0 is below 78.1.1, 83.0.0 and 84.1.0, so five
+        # advisories.  A count that moved with the advisory table is a
+        # count that needs re-deriving, so it is stated exactly here.
+        "setuptools==70.0.0 \\\n    --hash=sha256:aa\n",
+        5,
+    ),
+]
+
+
+def _workflow(cases: list[dict]) -> dict:
+    """A workflow with the given steps."""
+    return {"jobs": {"test": {"steps": cases}}}
+
+
+def _step(name: str, body: str, env: dict | None = None) -> dict:
+    step = {"name": name, "run": body}
+    if env:
+        step["env"] = env
+    return step
+
+
+_CONSTRAINT_ENV = {
+    "PIP_BUILD_CONSTRAINT": "${{ github.workspace }}/build-constraints.lock"
+}
+
+_WORKFLOW_SELF_TEST_CASES = [
+    (
+        "a step that installs a component with the constraint is clean",
+        _workflow([
+            _step(
+                "Packaging smoke",
+                "python -m pip install --quiet .\n",
+                dict(_CONSTRAINT_ENV),
+            )
+        ]),
+        0,
+    ),
+    (
+        "a step that installs a component without the constraint is a problem",
+        _workflow([
+            _step("Packaging smoke", "python -m pip install --quiet .\n")
+        ]),
+        1,
+    ),
+    (
+        "a step whose constraint names something else is a problem",
+        _workflow([
+            _step(
+                "Packaging smoke",
+                "python -m pip install --quiet .\n",
+                {"PIP_BUILD_CONSTRAINT": "somewhere/else.txt"},
+            )
+        ]),
+        1,
+    ),
+    (
+        "a job-level constraint covers the step",
+        {"jobs": {"test": {
+            "env": dict(_CONSTRAINT_ENV),
+            "steps": [_step("Packaging smoke", "python -m pip install --quiet .\n")],
+        }}},
+        0,
+    ),
+    (
+        "a step that installs a dependency lock is not a component install",
+        # The step installs the runtime's DEPENDENCIES, so it builds
+        # nothing -- but it does install pip from the index, which is a
+        # problem in its own right.
+        _workflow([
+            _step(
+                "Install",
+                "python -m pip install --upgrade pip\n"
+                "pip install --require-hashes -r requirements.lock\n",
+            )
+        ]),
+        1,
+    ),
+    (
+        "a step that upgrades pip from the lock with hashes is clean",
+        _workflow([
+            _step(
+                "Install",
+                "python -m pip install --require-hashes -r build-constraints.lock\n",
+            )
+        ]),
+        0,
+    ),
+    (
+        "a step that upgrades pip from the lock without hashes is a problem",
+        _workflow([
+            _step(
+                "Install",
+                "python -m pip install --upgrade pip\n"
+                "python -m pip install -r build-constraints.lock\n",
+            )
+        ]),
+        1,
+    ),
+    (
+        "a step that upgrades pip from the index is a problem",
+        _workflow([
+            _step("Install", "python -m pip install --upgrade pip\n")
+        ]),
+        1,
+    ),
+]
+
+
+def self_test() -> int:
+    """Check that the rules fire on the defects they claim to catch."""
+    if Requirement is None or Version is None:
+        print(
+            "BUILD-CONSTRAINT SELF-TEST: the 'packaging' package is not "
+            "installed, so no case could be compared and none of the rules "
+            "could be exercised. A self-test that cannot compare its cases "
+            "measures nothing.",
+            file=sys.stderr,
+        )
+        return 1
+    failures: list[str] = []
+    # The vacuity case: a tree with no components' sources must NOT make
+    # the gate pass.  This was found by running the gate in a scratch tree
+    # that held only the gate and the lock, and it passed there -- a check
+    # that checks nothing is green.
+    if not _declared_build_requires():
+        failures.append(
+            "the components' sources could not be read, so the self-test "
+            "could not exercise the rules at all"
+        )
+    else:
+        # The vacuity case: a lock that covers nothing must be a problem,
+        # so a tree with no components cannot read as green.
+        if not lock_problems(""):
+            failures.append(
+                "the gate found no problem with a lock that covers nothing, "
+                "so a tree with no components would read as green"
+            )
+    for name, lock_text, expected in _LOCK_SELF_TEST_CASES:
+        found = lock_problems(lock_text) + advisory_problems(lock_text)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
+    for name, workflow_text, expected in _WORKFLOW_SELF_TEST_CASES:
+        found = workflow_problems(workflow_text)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
+    if failures:
+        for failure in failures:
+            print("BUILD-CONSTRAINT SELF-TEST: %s" % failure, file=sys.stderr)
+        print(
+            "\n%d of %d self-test case(s) failed."
+            % (
+                len(failures),
+                len(_LOCK_SELF_TEST_CASES) + len(_WORKFLOW_SELF_TEST_CASES),
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        "build-constraint self-test: %d case(s) passed"
+        % (len(_LOCK_SELF_TEST_CASES) + len(_WORKFLOW_SELF_TEST_CASES))
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--self-test" in argv:
+        return self_test()
+    if yaml is None:
+        print(
+            "BUILD CONSTRAINT: the 'pyyaml' package is not installed, so the "
+            "workflow could not be parsed and no CI step could be checked. "
+            "A check that cannot read its input measures nothing.",
+            file=sys.stderr,
+        )
+        return 1
+    problems: list[str] = []
+    if not LOCK.exists():
+        problems.append(
+            "the build-constraints lock does not exist, so the build "
+            "environment resolves its backend from the index on every run"
+        )
+    else:
+        lock_text = LOCK.read_text(encoding="utf-8")
+        problems.extend(lock_problems(lock_text))
+        problems.extend(advisory_problems(lock_text))
+    if WORKFLOW.exists():
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        problems.extend(workflow_problems(workflow))
+    if problems:
+        for problem in problems:
+            print("BUILD CONSTRAINT: %s" % problem, file=sys.stderr)
+        print(
+            "\n%d build-constraint problem(s). A build environment that "
+            "resolves its backend from the index is not a locked build "
+            "environment." % len(problems),
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        "every component's build environment is locked to a hashed version, "
+        "and every CI step that installs one applies the lock"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

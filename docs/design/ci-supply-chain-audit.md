@@ -24,14 +24,26 @@ is fixed; a third gate,
 `scripts/check-dependency-advisories.py`, settles the class in CI. The
 absence of a lockfile (CI-26) was recorded as a finding.
 
+**Slice 7 (2026-12-14, fourth pass) — the build environments.** Slice 6
+locked what the runtime *imports*. It did not lock what the runtime is
+*built with*: `pip install <component>` builds in an ISOLATED environment
+whose own requirements — the build backend — pip installs **from the
+index**, resolving an open range. Every component declares
+`setuptools>=61`, so that open range reached the index on every CI run
+that installed a component, and `setuptools>=61` admits **eleven**
+published advisories. CI-27 is **fixed**: `build-constraints.lock` pins
+the build backend (and pip, and the gates' own parser) to hashed
+versions, and every CI step that builds a component applies it.
+
 ### The ledger, re-derived
 
-The triage table has **26 numbered findings** (CI-1 … CI-26), plus three
+The triage table has **27 numbered findings** (CI-1 … CI-27), plus three
 CI-9 sub-rows in the "Remaining, honestly" table. Counted from the table
-itself: **20 fixed**, **4 clean** (CI-10 … CI-13 — the audit looked, found
+itself: **21 fixed**, **4 clean** (CI-10 … CI-13 — the audit looked, found
 no defect, and recorded that), **2 finding-only** (CI-9's signed releases
 and branch protection, CI-14's fork-PR token). Before slice 6 the counts
-were 19 / 4 / 3; CI-26 moved from finding-only to fixed.
+were 19 / 4 / 3; CI-26 moved from finding-only to fixed in slice 6, and
+CI-27 moved from finding-only to fixed in slice 7.
 
 **Slice 6 (2026-12-13, third pass) — the lockfile.** CI-26 is **fixed**.
 The runtime's dependencies are compiled into
@@ -73,6 +85,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-24 | `codeql.yml` asked for the alias `javascript-typescript`, but the SARIF file is named after the **canonical** id `javascript`, so the upload pointed at a file that does not exist | **P1** | **fixed** |
 | CI-25 | `opentelemetry-api>=1.20` and `opentelemetry-sdk>=1.20` admit two published advisories; `pytest>=8,<10` admits a third | **P1** | **fixed** — the floors are raised to the versions that fix them |
 | CI-26 | The repository had **no lockfile**, so every Python install resolved to whatever the index offered at that moment | P2 | **fixed** — the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` |
+| CI-27 | Every component's **build environment** resolved its backend from the index: `setuptools>=61` is an open range, and it admits eleven published advisories | **P1** | **fixed** — `build-constraints.lock` pins the backend (and pip) to hashed versions, and every CI step that builds a component applies it through `PIP_BUILD_CONSTRAINT` |
 
 ## CI-1 — The Scorecard job could not start
 
@@ -747,6 +760,241 @@ and the Node/TypeScript face (`sdk-ts`) has **no `package-lock.json`**.
 Only the runtime was locked here, because only the runtime's CI job was
 installing open ranges; the rest of the tree is a separate slice.
 
+## CI-27 — The build environment was an open range too
+
+**The finding.** Slice 6 locked what the runtime *imports*. It did not
+lock what the runtime is *built with*.
+
+`pip install <component>` runs the build in an **isolated build
+environment**, and pip installs that environment's own requirements — the
+build backend — **from the index**, resolving an open range. Every
+component in this repository declares:
+
+```toml
+[build-system]
+requires = ["setuptools>=61"]
+```
+
+so `setuptools>=61` reaches the index on **every** CI run that installs a
+component, and the version that arrives is whatever the index offers that
+day. `setuptools>=61` admits **eleven** published advisories, read from
+the OSV API:
+
+```
+POST https://api.osv.dev/v1/query
+{"package": {"name": "setuptools", "ecosystem": "PyPI"}}
+
+GHSA-27x4-j476-jp5f / PYSEC-2013-22   fixed in 0.7
+GHSA-r9hx-vwmv-q579 / PYSEC-2022-43012 fixed in 65.5.1
+GHSA-cx63-2mw6-8hw5 / PYSEC-2026-1918  fixed in 70.0.0
+GHSA-5rjg-fvgr-3xxf / PYSEC-2025-49     fixed in 78.1.1
+GHSA-h35f-9h28-mq5c / PYSEC-2026-3447  fixed in 83.0.0
+GHSA-xmj3-9gf7-h52w                     fixed in 84.1.0
+```
+
+This is a **separate surface** from the runtime's `requirements.lock`, and
+the runtime's lock does not cover it: the lock covers the packages the
+runtime **imports**, and `setuptools` is not one of them — `setuptools`
+lives in the **build** environment. A lock that named only runtime
+packages would leave the build environment open while looking closed.
+`setuptools` appears **nowhere** in `requirements.lock`,
+`requirements-lock.in` or the three `requirements*.txt` files.
+
+### The per-component verdict
+
+Evidence first: which components actually install anything open-ranged in
+CI, and which never install at all. **No lock was added to a component
+that does not need one** — a dead lock is a lock nothing checks.
+
+| component | ships a wheel | third-party runtime deps | declared build deps | what CI installs | verdict |
+|---|---|---|---|---|---|
+| `northstar-agent-runtime` | yes | `anthropic`, `opentelemetry-*` (locked by CI-26) | `setuptools>=61` | the locked dependency set + the wheel | **locked** — CI-26 (runtime deps) + CI-27 (build env) |
+| `northstar-agent-interop` | yes | **none** (only sibling packages) | `setuptools>=61` | the wheel; siblings by local path | **locked** — CI-27 covers the build env; its only deps are this repo's own packages |
+| `northstar-host` | yes | **none** (only `northstar-run-contract`) | `setuptools>=61` | the wheel + the sibling by local path | **locked** — CI-27 |
+| `northstar-run-contract` | yes | **none** | `setuptools>=61` | the wheel | **locked** — CI-27 |
+| `northstar-run-evidence` | yes | **none** | `setuptools>=61` | the wheel | **locked** — CI-27 |
+| `northstar-durable-run` | yes | **none** (only three siblings) | `setuptools>=61` | the wheel + three siblings by local path | **locked** — CI-27 |
+| `northstar-egress-sidecar` | **no** — no `pyproject.toml` | — | — | **nothing**: `python -m py_compile` and `unittest` only, no install step | **no lock needed** — it never installs anything, so there is no open range to close. Recorded rather than given a dead lock |
+| `northstar-codex-sidecar` | **no** — no `pyproject.toml` | — | — | **nothing**: `py_compile`, `unittest` and `sh -n` only | **no lock needed** — same |
+| `sdk-ts` (the TypeScript face) | — | `dependencies: {}`, `devDependencies: {}` | — | **nothing**: `node --test` on source-only `.ts`; the workflow says so explicitly — "no `npm install`, no lockfile, no registry contact" | **no lock needed** — it has no dependencies to lock, and the CI step does not install any. A `package-lock.json` here would lock nothing and be a lie of a lock |
+
+So: **six** components install in CI and all six are locked; **three**
+never install and are recorded with the evidence instead.
+
+### The fix
+
+`build-constraints.lock` at the repository root, compiled from
+`build-constraints.in` with `pip-compile --strip-extras --generate-hashes
+--allow-unsafe`. Four packages, **79** hash lines:
+
+| package | version | why it is here |
+|---|---|---|
+| `setuptools` | 84.2.1 | the build backend every component declares (`>=61`) |
+| `pip` | 26.3.1 | the tool that verifies every other lock, and itself an open range (`pip install --upgrade pip`) |
+| `pyyaml` | 6.0.3 | the parser the CI gates read the workflows with |
+| `packaging` | 26.0 | the version comparison the gates use |
+
+`--allow-unsafe` is required: pip-compile refuses to pin `pip` and
+`setuptools` without it, and those are precisely the two packages this
+lock exists for.
+
+### The mechanism, measured
+
+`PIP_CONSTRAINT` does **not** reach pip's isolated build environment.
+pip 26.2 removed it — pip's own NEWS: *"Constraints files, including
+`PIP_CONSTRAINT`, no longer affect isolated build environments. Use
+`--build-constraint` or the `PIP_BUILD_CONSTRAINT` environment variable
+to constrain build dependencies instead."*
+
+That was **measured**, not read:
+
+```
+$ echo "setuptools==1.0" > constraint.txt
+$ PIP_CONSTRAINT=constraint.txt pip install -v .
+  Collecting setuptools>=61
+  Successfully installed setuptools-84.2.1        <- the constraint was IGNORED
+
+$ echo "setuptools==1.0" > constraint.txt
+$ pip install --build-constraint constraint.txt -v .
+  ERROR: Cannot install setuptools>=61 because these package versions
+  have conflicting dependencies.
+  ERROR: ResolutionImpossible                      <- the constraint was HONOURED
+```
+
+And the hashes are honoured in the build environment too, which is what
+makes the lock a lock rather than a note:
+
+```
+$ printf 'setuptools==84.2.1 \
+    --hash=sha256:0000...0000
+' > bc.txt
+$ PIP_BUILD_CONSTRAINT=bc.txt pip install .
+  ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.
+  ERROR: Failed to build 'file:///...northstar-run-contract' when installing build dependencies
+```
+
+One measurement caveat, recorded because it nearly produced a false
+pass: the **first** hash test appeared to succeed because pip had the
+artefact cached from an earlier run. Every hash test was then re-run with
+a **fresh cache directory** and a **fresh venv**, which is what produced
+the verdicts above. A hash check that passes because the artefact was
+already in the cache is not a hash check.
+
+### How CI applies it
+
+* the **`test`** job sets `PIP_BUILD_CONSTRAINT` at the **job** level —
+  every step in it that installs a component builds one;
+* the **`agent-runtime`** job sets it at the **step** level on the two
+  steps that build wheels, because the job's own dependency install must
+  not be constrained by it (the constraint belongs to the step that
+  builds);
+* the **pip upgrade** and the **gates' parser install** now come from
+  the lock with `--require-hashes`.
+
+`PIP_BUILD_CONSTRAINT` is set per job and per step rather than at the
+workflow level because the **Scorecard API's verifier rejects a
+top-level `env:`** ("workflow contains global env vars or defaults") —
+the rule this repository's own `scripts/check-ci-workflow-contracts.py`
+enforces.
+
+### The gate
+
+`scripts/check-build-constraints.py` is the executable form of CI-27:
+
+```yaml
+- name: CI build environments are locked
+  run: python3 scripts/check-build-constraints.py
+- name: CI build constraint gate can fail
+  run: python3 scripts/check-build-constraints.py --self-test
+```
+
+It checks four things:
+
+1. every build requirement any component declares is covered by the lock,
+   and the locked version satisfies the declared range;
+2. every pin in the lock carries at least one `--hash=sha256:` line;
+3. every locked version excludes the versions the recorded advisories
+   affect;
+4. **every CI step that installs a component has `PIP_BUILD_CONSTRAINT`
+   set to the lock** — at the step or at the job level — and every step
+   that installs pip installs it from the lock with `--require-hashes`.
+
+Rule 4 is the one that matters most: a lock nothing applies is a note.
+
+### Failing-before evidence
+
+The gate run against the tree at the slice-7 base commit (`de8c4b66`),
+with the gate copied in and the workflow as it was:
+
+```
+$ python3 scripts/check-build-constraints.py
+BUILD CONSTRAINT: the step 'Packaging smoke' in job 'test' installs a component
+without setting PIP_BUILD_CONSTRAINT. ...
+BUILD CONSTRAINT: the step 'Install' in job 'agent-runtime' installs pip without
+naming the build-constraints lock. ...
+
+11 build-constraint problem(s). A build environment that resolves its backend
+from the index is not a locked build environment.
+exit 1
+```
+
+Eight of the eleven were component installs without the constraint, two
+were the pip upgrade and the gates' parser install, and one was the
+runtime's own packaging smoke step.
+
+### Teeth — five mutations, each one fires
+
+Run on a **copy** under `~/w7tmp/`, so the shared tree was never mutated.
+The copy holds the gate, the lock, the workflow and the six components'
+`pyproject.toml` files, so the gate finds the same declarations it finds
+in the real tree.
+
+| Mutation | The gate said | Result |
+|---|---|---|
+| **T0** the unmutated copy (the control) | "every component's build environment is locked…" | **exit 0** |
+| **T1** the `test` job's `PIP_BUILD_CONSTRAINT` removed | 8 steps install a component without the constraint | **8 problems, exit 1** |
+| **T2** the runtime packaging smoke's step-level constraint removed | that step installs a component without the constraint | **1 problem, exit 1** |
+| **T3** pip upgraded from the index again | "installs pip without naming the build-constraints lock" | **1 problem, exit 1** |
+| **T4** the lock pins `setuptools==70.0.0` | one problem per advisory below 78.1.1 / 83.0.0 / 84.1.0 | **5 problems, exit 1** |
+| **T5** the lock stops pinning `setuptools` | "no version of setuptools is pinned in the build-constraints lock" | **1 problem, exit 1** |
+
+**A vacuity the teeth found.** The first run of the gate **in the scratch
+copy** reported **green** — because the copy held only the gate and the
+lock, so the gate found **no component** whose build requirements it could
+read, and a check that checks nothing passes. The gate now says so
+loudly: *"no component's build requirements could be read, so there was
+nothing to check the lock against. A gate that checks nothing passes, and
+a pass that means nothing is not a pass."* The scratch copy was completed
+with the six `pyproject.toml` files before the five teeth above were
+measured, and the control (T0) was run on the completed copy to prove
+the gate can read green there.
+
+### That the fix works
+
+The **whole `test` job install sequence**, run in a fresh venv with
+`PIP_BUILD_CONSTRAINT` set to the lock: the contract, the evidence, the
+host (with its sibling), the durable-run component (with three
+siblings), the interop component (with two siblings) — **every install
+exit 0**, and every module of every component imports from a directory
+outside the source tree.
+
+The **runtime job's install sequence**, run the way the workflow runs it:
+`pip install --require-hashes -r ../../build-constraints.lock` (exit 0,
+4 packages) then `pip install --require-hashes -r requirements.lock` (exit
+0, 30 packages), then the packaging smoke with the constraint (exit 0)
+and the console script reporting `northstar 0.1.0.dev0` from `/tmp`.
+
+### What this slice did not do
+
+It did not lock the components' **sibling** dependencies. Those are this
+repository's own packages, installed by local path from the checkout;
+there is no published version of them to pin, and their code is the code
+in this tree.
+
+It did not add a lock to the two sidecars or to `sdk-ts`, because the
+evidence above says they install nothing. A `package-lock.json` for a
+package with no dependencies would lock nothing and be a lie of a lock.
+
 ## The gate
 
 `scripts/check-ci-action-pins.py` is the executable form of CI-2, CI-3 and
@@ -1036,6 +1284,19 @@ every pinned version carries a hash
 $ python3 scripts/check-lockfile-drift.py --self-test
 lockfile-drift self-test: 6 case(s) passed
 
+# the build environments are locked
+$ python3 scripts/check-build-constraints.py
+every component's build environment is locked to a hashed version, and
+every CI step that installs one applies the lock
+
+# the build constraint gate can fail
+$ python3 scripts/check-build-constraints.py --self-test
+build-constraint self-test: 14 case(s) passed
+
+# the build-constraint lock installs with every hash VERIFIED
+$ pip install --require-hashes -r build-constraints.lock
+exit 0, 4 packages installed
+
 # the lock installs with every hash VERIFIED, and the runtime's own
 # suites pass against the locked set
 $ pip install --require-hashes -r requirements.lock
@@ -1059,6 +1320,16 @@ The count is the one this tree produces at the commit this audit was
 delivered in. `tests/test_duplicate_definitions.py` is another window's
 file and its case count moves with that window's work, so it is left out
 of the figure above rather than folded into it.
+
+### The gates, in one table
+
+| gate | settles | self-test cases |
+|---|---|---|
+| `scripts/check-ci-action-pins.py` | every action ref is a commit SHA, every container image a digest, every checkout drops its credentials | 12 |
+| `scripts/check-ci-workflow-contracts.py` | every declared input is one the action declares, every SARIF upload grants `security-events: write`, the Scorecard job satisfies the Scorecard API's verifier | 22 |
+| `scripts/check-dependency-advisories.py` | every declared dependency's floor **and every lock pin** excludes the versions the recorded advisories affect | 16 |
+| `scripts/check-lockfile-drift.py` | the lock still describes the requirements it was compiled from, and every pin carries a hash | 6 |
+| `scripts/check-build-constraints.py` | every component's build environment is locked to a hashed version, and every CI step that installs one applies the lock | 14 |
 
 ### Verified in a fresh clone
 
@@ -1108,7 +1379,18 @@ the same five cases fail before and after.
   pins are in `requirements*.txt` and were not touched by that slice.
   **Slice 6 changed what CI INSTALLS**, not what the ranges say: the
   runtime's ranges are unchanged from slice 5, and the lock resolves them
-  to exact versions. The other components' installs are untouched.
+  to exact versions.
+* **Slice 7 did not change any component's declared dependency ranges
+  either.** `setuptools>=61` is still what every component declares —
+  that range is the COMPONENT's contract with its build, and narrowing
+  it in six `pyproject.toml` files would be a semantic change to six
+  packages. What changed is that the version installed into the build
+  environment is now pinned, hashed and applied by CI. The same is true
+  of `pip`: `pip install --upgrade pip` was replaced by an install from
+  the lock, not by a narrower range somewhere else.
+* **No component was given a lock it does not need.** The two sidecars
+  and the TypeScript face have no lock, because the evidence above says
+  they install nothing.
 * **The `SEMGREP_APP_TOKEN` secret was REMOVED, not reshaped** (CI-19). It
   was passed to the Semgrep step as an environment variable, and the shape
   was correct — the *presence* was the defect. `semgrep ci` with `--config`
@@ -1131,7 +1413,8 @@ the same five cases fail before and after.
 | CI-9 the `SECURITY.md` claim | **corrected** | the recorded finding said the repository has "no `SECURITY.md` policy for the CI surface". `SECURITY.md` **does exist and is tracked**. The claim was false; the row now says so |
 | The Scorecard **floor of 6.0** | untested | the workflow has never executed on GitHub, so the floor has never been measured against a real score. The floor is a claim the pipeline will test on its first run; if the first run fails, the floor is what gets reconsidered, not the gate |
 | The CodeQL and Semgrep/Trivy workflows | untested | added by this audit line, never executed on GitHub. Their configuration is the part of a CI change that can only be validated by a run |
-| **Dependency pinning** | the runtime is **locked**; the rest of the tree is not | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **other** components — `northstar-interop`, `northstar-host`, `northstar-run-contract`, `northstar-run-evidence`, `northstar-durable-run`, `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**. Only the runtime was locked here, because only the runtime's CI job was installing open ranges |
+| **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through `PIP_BUILD_CONSTRAINT` (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing |
+| **Build-constraint refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --allow-unsafe --output-file build-constraints.lock build-constraints.in` from the repository root, with pip-tools 7.7.0 and pip 26.3.1. `--allow-unsafe` is required: pip-compile refuses to pin `pip` and `setuptools` without it, and those are the two packages the lock exists for |
 | **Lockfile refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --output-file requirements.lock requirements-lock.in` from `components/northstar-agent-runtime/`, with pip-tools 7.7.0 and pip 26.3.1. A dependency updater that re-resolves on its own would move the lock without review, which is the freeze CI-6 fixed on the action side. The drift gate fails if the lock and the requirements disagree; it does not re-resolve, because a verdict that depends on what the index offers today is not a verdict about this tree |
 
 That last row is the honest limit of this audit: **every workflow this audit
