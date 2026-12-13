@@ -1,0 +1,19 @@
+# The INPUT to the lockfile.
+#
+# `requirements.lock` is compiled from this file.  Every entry here is a
+# REQUIREMENT (a range), and the lock pins the exact version and the
+# hash of every artefact that satisfies it.
+#
+# The three `-r` lines are the runtime's own requirement files.  The two
+# bare requirements are the `json-schema` extra, which CI installs
+# separately -- so a lock that omitted them would not cover what CI
+# installs.
+#
+# The companion components are NOT here: they are this repository's own
+# packages, installed by local path from the checkout, and there is no
+# published version of them to pin.
+-r requirements.txt
+-r requirements-tracing.txt
+-r requirements-test.txt
+jsonschema>=4.26,<5
+regex>=2025.7.31,<2027

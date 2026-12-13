@@ -67,14 +67,36 @@ A version floor is compared with `packaging.version`, so `1.45.2` is
 compared as a version and not as a string -- a string comparison would
 say `1.9.0 > 1.45.2`, which is false.
 
+THE LOCK IS CHECKED TOO
+-----------------------
+A floor is only a floor.  It says what the installer MAY resolve to; the
+lock says what it WILL resolve to.  Since the runtime's CI job installs
+with `pip install --require-hashes -r requirements.lock`, the version
+that lands on a CI host is the PINNED one, so the pinned one is what
+this check settles.
+
+A floor that excludes the vulnerable release and a lock that pins the
+vulnerable release are a contradiction, and the lock is the one that
+wins at install time.  So the lock's pins are checked against the same
+advisory table.
+
+`scripts/check-lockfile-drift.py` is the other half: it settles whether
+the lock still DESCRIBES the requirements.  This check settles whether
+the versions either of them name are SAFE.  They are different
+questions, so they are different gates.
+
 WHAT THIS CHECK DOES NOT DO
 ---------------------------
-It does not add a lockfile.  A lockfile is the right answer for
-reproducibility, and it is a separate slice: adding one changes what
-every CI job installs, which is a semantic change and not a tightening.
-It also does not UPPER-BOUND anything: an upper bound excludes a
-released version on the basis of a policy decision this repository has not
-made.
+It does not UPPER-BOUND anything: an upper bound excludes a released
+version on the basis of a policy decision this repository has not made.
+
+It does not check the lock's TRANSITIVE pins against the advisory table.
+The lock pins 29 packages, most of which are transitive (`certifi`,
+`idna`, `typing-extensions`, and so on).  A table that named all of
+them would be a table nobody keeps current, and a table nobody keeps
+current is worse than no table: it would look like coverage where there
+is none.  The table names the packages this repository DECLARES, and
+those are the ones whose versions are a decision this repository makes.
 
 Run: python3 scripts/check-dependency-advisories.py
 """
@@ -102,6 +124,9 @@ REQUIREMENTS_FILES = (
 
 #: The `pyproject.toml` that declares the same dependencies as extras.
 PYPROJECT = RUNTIME / "pyproject.toml"
+
+#: The lock the runtime's CI job installs from.
+LOCK = RUNTIME / "requirements.lock"
 
 #: The advisories that affect a declared dependency, and the version that
 #: fixes each one.  Read from the OSV API; see the module docstring.
@@ -192,6 +217,62 @@ def _lower_bound(spec: str) -> Version | None:
     return min(Version(bound) for bound in bounds)
 
 
+def _locked_versions() -> dict[str, str]:
+    """The versions the lock pins, as ``package -> version``.
+
+    A pin line is ``name==version``; the marker lines (``--index-url``,
+    ``--hash=...``) are not pins and are skipped.
+    """
+    locked: dict[str, str] = {}
+    if not LOCK.exists():
+        return locked
+    for raw in LOCK.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("-"):
+            continue
+        if "==" not in line:
+            continue
+        name, _, version = line.partition("==")
+        version = version.split()[0].strip()
+        # A line with an environment marker or an extras marker still
+        # pins the package; the version is what matters here.
+        if name.strip() and version:
+            locked[name.strip()] = version
+    return locked
+
+
+def _locked_problems() -> list[str]:
+    """Every lock pin that names a version the advisories affect."""
+    found: list[str] = []
+    locked = _locked_versions()
+    if not locked:
+        return found
+    for package, advisories in sorted(ADVISORIES.items()):
+        if package not in locked or not advisories:
+            continue
+        version = locked[package]
+        try:
+            pinned = Version(version)
+        except Exception:
+            found.append(
+                "requirements.lock pins %s==%s, which is not a version this "
+                "check could compare, so no advisory could be checked "
+                "against it." % (package, version)
+            )
+            continue
+        for advisory, fixed in advisories:
+            if pinned < Version(fixed):
+                found.append(
+                    "requirements.lock pins %s==%s, and %s affects every "
+                    "version of %s below %s, which is the version that fixes "
+                    "it. CI installs from this lock with --require-hashes, "
+                    "so %s is the version that runs on a CI host -- the "
+                    "floor in the requirements files does not change that."
+                    % (package, version, advisory, package, fixed, version)
+                )
+    return found
+
+
 def problems() -> list[str]:
     """Every declared requirement whose floor admits a vulnerable version."""
     if Requirement is None or Version is None:
@@ -233,6 +314,7 @@ def problems() -> list[str]:
                     "version, and the installer is free to resolve to it."
                     % (source, spec, floor, advisory, package, fixed_version)
                 )
+    found.extend(_locked_problems())
     return found
 
 
@@ -304,6 +386,61 @@ _SELF_TEST_CASES = [
 ]
 
 
+#: The self-test cases for the LOCK half of the check:
+#: ``(name, lock text, expected problem count)``.
+_LOCK_SELF_TEST_CASES = [
+    (
+        "a lock pinning a vulnerable version is a problem",
+        "opentelemetry-api==1.45.0\n",
+        2,
+    ),
+    (
+        "a lock pinning the first fixed version is still a problem",
+        # 1.45.1 fixes the tracestate advisory but not the traceparent
+        # one, which is fixed in 1.45.2.  A pin at 1.45.1 therefore
+        # still admits one advisory.
+        "opentelemetry-api==1.45.1\n",
+        1,
+    ),
+    (
+        "a lock pinning the fixed version is not a problem",
+        "opentelemetry-api==1.45.2\n",
+        0,
+    ),
+    (
+        "a lock pinning a vulnerable pytest is a problem",
+        "pytest==9.0.2\n",
+        1,
+    ),
+    (
+        "a lock pinning a safe pytest is not a problem",
+        "pytest==9.0.3\n",
+        0,
+    ),
+    (
+        "a lock pin that is not a pin is not a problem",
+        # The marker lines and the hash lines are not pins.
+        "--index-url https://pypi.org/simple\n--hash=sha256:abc\n",
+        0,
+    ),
+]
+
+
+def _locked_problems_for(lock_text: str) -> list[str]:
+    """The lock problems for one crafted lock text."""
+    import tempfile
+
+    original_lock = LOCK
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            crafted = Path(tmp) / "requirements.lock"
+            crafted.write_text(lock_text, encoding="utf-8")
+            globals()["LOCK"] = crafted
+            return _locked_problems()
+    finally:
+        globals()["LOCK"] = original_lock
+
+
 def _problems_for(spec: str) -> list[str]:
     """The problems in one requirement string."""
     package = _package_name(spec)
@@ -357,6 +494,13 @@ def self_test() -> int:
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
             )
+    for name, lock_text, expected in _LOCK_SELF_TEST_CASES:
+        found = _locked_problems_for(lock_text)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
     if failures:
         for failure in failures:
             print("DEPENDENCY ADVISORY SELF-TEST: %s" % failure, file=sys.stderr)
@@ -367,7 +511,8 @@ def self_test() -> int:
         )
         return 1
     print(
-        "dependency-advisory self-test: %d case(s) passed" % len(_SELF_TEST_CASES)
+        "dependency-advisory self-test: %d case(s) passed"
+        % (len(_SELF_TEST_CASES) + len(_LOCK_SELF_TEST_CASES))
     )
     return 0
 
@@ -388,8 +533,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     print(
-        "every declared dependency's floor excludes the versions the "
-        "recorded advisories affect"
+        "every declared dependency's floor, and every lock pin, excludes "
+        "the versions the recorded advisories affect"
     )
     return 0
 

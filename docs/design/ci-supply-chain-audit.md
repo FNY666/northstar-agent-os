@@ -1,10 +1,10 @@
 # CI supply-chain audit
 
-**Window 7, 2026-12-13.** Scope: `.github/` only — the repository's own CI
-configuration. This audit is the fallback named in the slice-3 brief: the
-core-path findings (P0-1, P0-2) are blocked by the Phase 0 spec freeze, and
-P1-3 and P1-4 are fixed, so the remaining verified work in this audit line was
-the CI supply chain.
+**Window 7, 2026-12-13.** Scope: the repository's own CI configuration
+(`.github/`) and the Python dependencies that CI installs. This audit is
+the fallback named in the slice-3 brief: the core-path findings (P0-1,
+P0-2) are blocked by the Phase 0 spec freeze, and P1-3 and P1-4 are fixed,
+so the remaining verified work in this audit line was the CI supply chain.
 
 Nothing was pushed. The work is delivered as a git bundle.
 
@@ -22,7 +22,26 @@ of the Python packages rather than the CI steps: *does the declared version
 exclude the ones with published advisories?* Three floors did not. CI-25
 is fixed; a third gate,
 `scripts/check-dependency-advisories.py`, settles the class in CI. The
-absence of a lockfile (CI-26) is recorded as a finding, not fixed.
+absence of a lockfile (CI-26) was recorded as a finding.
+
+### The ledger, re-derived
+
+The triage table has **26 numbered findings** (CI-1 … CI-26), plus three
+CI-9 sub-rows in the "Remaining, honestly" table. Counted from the table
+itself: **20 fixed**, **4 clean** (CI-10 … CI-13 — the audit looked, found
+no defect, and recorded that), **2 finding-only** (CI-9's signed releases
+and branch protection, CI-14's fork-PR token). Before slice 6 the counts
+were 19 / 4 / 3; CI-26 moved from finding-only to fixed.
+
+**Slice 6 (2026-12-13, third pass) — the lockfile.** CI-26 is **fixed**.
+The runtime's dependencies are compiled into
+`components/northstar-agent-runtime/requirements.lock`: 29 packages, each
+pinned to an exact version and to the sha256 of every artefact that carries
+it, and the CI job installs from it with `--require-hashes`. A fourth gate,
+`scripts/check-lockfile-drift.py`, fails when the lock stops describing the
+requirements it was compiled from. The advisory gate was also extended to
+read the lock's pins, because a floor that excludes a vulnerable release
+protects nothing if the lock pins the vulnerable one.
 
 ## Triage
 
@@ -53,7 +72,7 @@ absence of a lockfile (CI-26) is recorded as a finding, not fixed.
 | CI-23 | `codeql.yml` uploaded the same SARIF twice — `analyze` uploads by default, and the workflow uploaded it again under a second category | P2 | **fixed** |
 | CI-24 | `codeql.yml` asked for the alias `javascript-typescript`, but the SARIF file is named after the **canonical** id `javascript`, so the upload pointed at a file that does not exist | **P1** | **fixed** |
 | CI-25 | `opentelemetry-api>=1.20` and `opentelemetry-sdk>=1.20` admit two published advisories; `pytest>=8,<10` admits a third | **P1** | **fixed** — the floors are raised to the versions that fix them |
-| CI-26 | The repository has **no lockfile**, so every Python install resolves to whatever the index offers at that moment | P2 | **finding only** — a lockfile changes what every CI job installs; that is a separate slice, not a side effect of this one |
+| CI-26 | The repository had **no lockfile**, so every Python install resolved to whatever the index offered at that moment | P2 | **fixed** — the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` |
 
 ## CI-1 — The Scorecard job could not start
 
@@ -511,17 +530,191 @@ one admitting the vulnerable version.
 
 ## CI-26 — There is no lockfile
 
-**The finding.** The repository has no `requirements.lock`, no
+**The finding.** The repository had no `requirements.lock`, no
 `poetry.lock`, no `uv.lock`, no `package-lock.json` outside the offline
-benchmark fixtures. Every Python install resolves to whatever the index
-offers at that moment. CI is reproducible only in the sense that it
-installs *something* on every run.
+benchmark fixtures. Every Python install resolved to whatever the index
+offered at that moment. CI was reproducible only in the sense that it
+installed *something* on every run.
 
-**Not fixed here.** A lockfile changes what **every** CI job installs,
-which is a semantic change to the pipeline rather than a tightening of a
-floor, and the brief for this slice asked for safe, contract-preserving
-fixes. It is recorded as CI-26 with the owner and the reason, and it is a
-separate slice.
+**The fix.** The runtime component now has a lock, and the CI job installs
+from it.
+
+### The input file
+
+`components/northstar-agent-runtime/requirements-lock.in` is the INPUT to
+the lock. Every entry in it is a **requirement** — a range — and the lock
+resolves each one to an exact version and a hash:
+
+```
+-r requirements.txt
+-r requirements-tracing.txt
+-r requirements-test.txt
+jsonschema>=4.26,<5
+regex>=2025.7.31,<2027
+```
+
+The three `-r` lines are the runtime's own requirement files. The two bare
+requirements are the `json-schema` extra, which CI installs separately —
+so a lock that omitted them would not cover what CI installs, and the five
+tests that guard that extra would SKIP in the pipeline that gates every
+merge.
+
+The companion components (`northstar-run-contract`, `northstar-host`,
+`northstar-run-evidence`, `northstar-durable-run`) are **not** here: they
+are this repository's own packages, installed by local path from the
+checkout, and there is no published version of them to pin.
+
+### The lock
+
+`components/northstar-agent-runtime/requirements.lock` is compiled from the
+input with `pip-compile`:
+
+```
+pip-compile --strip-extras --generate-hashes \
+    --output-file requirements.lock requirements-lock.in
+```
+
+**29 packages**, each pinned to an exact version, and **537**
+`--hash=sha256:` lines — one per artefact, so a wheel and a sdist of the
+same version are both covered and a substituted artefact is refused.
+
+The tool versions are recorded in the lock's own header comment: pip-tools
+7.7.0, pip 26.3.1, Python 3.12. (pip-tools 7.5.1 is **broken** with modern
+pip — `AttributeError: 'InstallRequirement' object has no attribute
+'use_pep517'` — so the version is pinned in the recipe rather than left to
+`pip install pip-tools`.)
+
+The `via` comments in the lock carry **relative** paths. An earlier
+absolute-path build was discarded: a lock that names `/home/somebody/...`
+is a lock that only reproduces on one machine, and a lock that only
+reproduces on one machine is a lock that reproduces nowhere else.
+
+### The install
+
+The runtime's CI job now installs:
+
+```yaml
+- name: Install
+  run: |
+    python -m pip install --upgrade pip
+    pip install --require-hashes -r requirements.lock
+```
+
+`--require-hashes` makes pip **verify** every artefact's sha256 at fetch
+time, and it refuses to install from a requirements file that has an
+unhashed requirement. So the lock is not a note about what to install —
+it is the thing that is checked, at install time, on every artefact.
+
+### The drift gate
+
+A lock that stops describing its requirements is worse than no lock: CI
+keeps installing the pinned versions while the requirements say something
+else, and the two disagree with nobody noticing which one is read. So
+`scripts/check-lockfile-drift.py` settles it, and it is a **CI step**:
+
+```yaml
+- name: CI lockfile still describes the requirements
+  run: python3 scripts/check-lockfile-drift.py
+- name: CI lockfile drift gate can fail
+  run: python3 scripts/check-lockfile-drift.py --self-test
+```
+
+It checks three properties, all **offline**:
+
+1. every requirement in the input is satisfied by the version the lock
+   pins — a stale pin is a drift;
+2. every requirement in the input appears in the lock — a requirement
+   added without recompiling is a drift;
+3. every pinned version carries at least one `--hash=sha256:` line — a pin
+   without a hash is a pin the installer cannot check.
+
+It deliberately does **not** re-resolve against an index. Re-resolving
+would make the verdict a function of what the index offers today, which is
+the opposite of what a lockfile is for: a lock exists so that the answer
+does not change because somebody published a release.
+
+### The advisory gate now reads the lock too
+
+A floor is only a floor. It says what the installer **may** resolve to;
+the lock says what it **will**. Since CI installs from the lock, the pinned
+version is what runs on a CI host, so
+`scripts/check-dependency-advisories.py` was extended to check the lock's
+pins against the same advisory table. A floor that excludes the vulnerable
+release and a lock that pins the vulnerable release are a contradiction, and
+the lock is the one that wins at install time.
+
+The transitive pins (29 packages, most of them transitive: `certifi`,
+`idna`, `typing-extensions`, …) are **not** in the advisory table, and that
+is a recorded decision rather than an omission: a table naming all of them
+would be a table nobody keeps current, and a table nobody keeps current
+looks like coverage where there is none.
+
+The teeth of the new half, on a copy of the tree:
+
+| Mutation | The gate said | Result |
+|---|---|---|
+| the lock pins `opentelemetry-api==1.45.1` | "pins opentelemetry-api==1.45.1, and GHSA-mf5v-w3w3-f6cg affects every version below 1.45.2 … the floor in the requirements files does not change that" | **1 problem, exit 1** |
+| the lock pins `pytest==9.0.2` | "pins pytest==9.0.2, and GHSA-6w46-j5rx-g56g affects every version below 9.0.3" | **1 problem, exit 1** |
+| the real lock, unchanged | "every declared dependency's floor, and every lock pin, excludes the versions the recorded advisories affect" | **exit 0** |
+
+Note what the first mutation is: the requirements file says
+`opentelemetry-api>=1.45.2`, which the floor check accepts, and the gate
+still fires — because the version that would actually install is
+`1.45.1`. A floor that admits a vulnerable release and a lock that pins
+it are a contradiction, and only the pin one matters at install time.
+
+### Failing-before evidence
+
+The drift gate run against the tree at the slice-6 base commit
+(`37593a45`), with the gate copied in:
+
+```
+$ python3 scripts/check-lockfile-drift.py
+LOCKFILE DRIFT: requirements-lock.in does not exist, so there is nothing
+to check the lock against.
+
+1 problem(s). exit 1
+```
+
+The gate's self-test still passed 6/6 on that tree: the rules are the
+rules whether or not the repository satisfies them.
+
+### Teeth — three mutations, each one problem, each exit 1
+
+Run on a **copy** under `~/w7tmp/`, so the shared tree was never mutated:
+
+| Mutation | The gate said | Result |
+|---|---|---|
+| the lock pins `pytest==9.0.2` while the requirement says `>=9.0.3` | "the lock pins pytest==9.0.2, which does NOT satisfy 'pytest>=9.0.3,<10'" | **1 problem, exit 1** |
+| `pip-audit>=2.7` added to `requirements-lock.in`, lock not recompiled | "no version of pip-audit is pinned in the lock" | **1 problem, exit 1** |
+| the `--hash` lines removed from the `opentelemetry-api` pin | "the lock pins opentelemetry-api==1.46.1 with no --hash line" | **1 problem, exit 1** |
+
+Each mutation is a different rule: a stale pin, a missing pin, and an
+unhashed pin. A gate that only knew one of them would have passed two of
+the three.
+
+### That the lock actually works
+
+`pip install --require-hashes -r requirements.lock` in a fresh Python 3.12
+virtualenv: **exit 0**, 30 packages installed — `anthropic` 2.20.0,
+`opentelemetry-api` 1.46.1, `opentelemetry-sdk` 1.46.1, `pytest` 9.2.0,
+`jsonschema` 4.26.0, `regex` 2026.12.10, `pydantic` 2.14.4, and the rest.
+
+The runtime's own suites against the locked set —
+`tests/test_tracing.py` and `tests/test_tool_input_schema.py` — **47
+passed, 19 subtests passed**, 1.85 s. The second file is the one that
+carries the five `json-schema` guards, so they ran rather than skipped:
+with the lock covering the extra, the extra is installed, so the guards
+measure something.
+
+### What this slice did not do
+
+The other components (`northstar-interop`, `northstar-host`,
+`northstar-run-contract`, `northstar-run-evidence`, `northstar-durable-run`,
+`northstar-egress-sidecar`, `northstar-codex-sidecar`) have **no lock**,
+and the Node/TypeScript face (`sdk-ts`) has **no `package-lock.json`**.
+Only the runtime was locked here, because only the runtime's CI job was
+installing open ranges; the rest of the tree is a separate slice.
 
 ## The gate
 
@@ -730,6 +923,40 @@ reverted to their pre-fix values in a copy of the tree, and the gate
 reported **7 problems, exit 1** — one per declaration site (the
 requirements files and the extras), for each advisory.
 
+Since slice 6 the gate reads the **lock** as well as the floors, because
+CI installs from the lock: **16 of 16** self-test cases pass, the six new
+ones covering the lock's pins (a vulnerable pin, a pin at the first fix
+that still misses the second advisory, a safe pin, a safe `pytest` pin, and
+two cases proving that the marker and hash lines are not pins).
+
+## The fourth gate — the lockfile drift gate
+
+The third gate settles whether a version is SAFE. It does not settle
+whether the lock still DESCRIBES the requirements. Those are different
+questions, so they are different gates.
+
+`scripts/check-lockfile-drift.py` is the fourth gate:
+
+```yaml
+- name: CI lockfile still describes the requirements
+  run: python3 scripts/check-lockfile-drift.py
+- name: CI lockfile drift gate can fail
+  run: python3 scripts/check-lockfile-drift.py --self-test
+```
+
+It compares the lock against `requirements-lock.in` **in the tree**, and it
+is therefore offline and deterministic. It does not re-resolve against an
+index: re-resolving would make the verdict a function of what the index
+offers today, which is the opposite of what a lockfile is for.
+
+### Teeth
+
+**6 of 6** self-test cases pass, and three mutations on a **copy** of the
+tree each produced **1 problem, exit 1** — a stale pin, a requirement with
+no pin, and a pin with no hash. The failing-before run against the
+pre-slice-6 tree reported the absence of the input file and exited 1.
+Full record in the CI-26 section above.
+
 ## Validation
 
 ```bash
@@ -767,7 +994,7 @@ advisories affect
 
 # the dependency floor gate can fail
 $ python3 scripts/check-dependency-advisories.py --self-test
-dependency-advisory self-test: 10 case(s) passed
+dependency-advisory self-test: 16 case(s) passed
 
 # the raised floors resolve and install, and the runtime's own tracing
 # suite passes against them
@@ -803,8 +1030,11 @@ is a measurement of a tree, not a property of this slice.
   `CI actions are pinned` and `CI workflow contracts hold` steps, which read
   files and exit non-zero on a defect. Every trigger (`push`, `pull_request`,
   `schedule`, `tag`, `branch_protection_rule`) is as it was.
-* **No dependency version was changed.** The Python components' pins are in
-  `requirements*.txt` and were not touched.
+* **No dependency version was changed in slice 5.** The Python components'
+  pins are in `requirements*.txt` and were not touched by that slice.
+  **Slice 6 changed what CI INSTALLS**, not what the ranges say: the
+  runtime's ranges are unchanged from slice 5, and the lock resolves them
+  to exact versions. The other components' installs are untouched.
 * **The `SEMGREP_APP_TOKEN` secret was REMOVED, not reshaped** (CI-19). It
   was passed to the Semgrep step as an environment variable, and the shape
   was correct — the *presence* was the defect. `semgrep ci` with `--config`
@@ -827,7 +1057,8 @@ is a measurement of a tree, not a property of this slice.
 | CI-9 the `SECURITY.md` claim | **corrected** | the recorded finding said the repository has "no `SECURITY.md` policy for the CI surface". `SECURITY.md` **does exist and is tracked**. The claim was false; the row now says so |
 | The Scorecard **floor of 6.0** | untested | the workflow has never executed on GitHub, so the floor has never been measured against a real score. The floor is a claim the pipeline will test on its first run; if the first run fails, the floor is what gets reconsidered, not the gate |
 | The CodeQL and Semgrep/Trivy workflows | untested | added by this audit line, never executed on GitHub. Their configuration is the part of a CI change that can only be validated by a run |
-| **Dependency pinning** | open, finding only | the repository has **no lockfile**, and every Python install resolves to whatever the index offers at that moment. A lockfile changes what every CI job installs, so it is a separate slice, not a side effect of this one (CI-26) |
+| **Dependency pinning** | the runtime is **locked**; the rest of the tree is not | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **other** components — `northstar-interop`, `northstar-host`, `northstar-run-contract`, `northstar-run-evidence`, `northstar-durable-run`, `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**. Only the runtime was locked here, because only the runtime's CI job was installing open ranges |
+| **Lockfile refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --output-file requirements.lock requirements-lock.in` from `components/northstar-agent-runtime/`, with pip-tools 7.7.0 and pip 26.3.1. A dependency updater that re-resolves on its own would move the lock without review, which is the freeze CI-6 fixed on the action side. The drift gate fails if the lock and the requirements disagree; it does not re-resolve, because a verdict that depends on what the index offers today is not a verdict about this tree |
 
 That last row is the honest limit of this audit: **every workflow this audit
 touched has not yet run on GitHub.** What was verified here is what could be

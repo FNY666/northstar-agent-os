@@ -13,7 +13,7 @@ and the runtime declares that extra in `pyproject.toml`:
 
     json-schema = ["jsonschema>=4.26,<5", "regex>=2025.7.31,<2027"]
 
-The runtime component's CI job installs only:
+The runtime component's CI job installed only:
 
     pip install -r requirements.txt -r requirements-tracing.txt -r requirements-test.txt
 
@@ -22,6 +22,23 @@ those five tests **SKIP**.  A guard that skips is a guard that measures
 nothing: the Draft 2020-12 support, the local `$ref` resolution, the
 bounded-regex backtracking, and the timeout-can-not-become-a-failure
 property are all untested in the pipeline that gates every merge.
+
+THE JOB NOW INSTALLS FROM THE LOCK
+----------------------------------
+The job installs:
+
+    pip install --require-hashes -r requirements.lock
+
+The lock is compiled from `requirements-lock.in`, which names the three
+requirement files AND the two `json-schema` extras, so the lock covers
+everything the job installs -- including `jsonschema` and `regex`.  The
+five guarded tests therefore run against the locked versions.
+
+So the marker this file looked for has MOVED, and the test follows it.
+That is the whole point of reading the workflow by a marker rather than
+by a line number: the assertion failed with "the CI install line moved;
+this test must follow it", which is the test telling the truth about
+what happened.
 
 The suite has been green in CI for as long as the extra was missing,
 because "skipped" and "passed" both read as a green run.
@@ -65,7 +82,7 @@ def _install_step(workflow: str) -> str:
     comment does not install anything, and a check that reads comments
     would pass on a step that installs nothing.
     """
-    marker = "pip install -r requirements.txt -r requirements-tracing.txt -r requirements-test.txt"
+    marker = "pip install --require-hashes -r requirements.lock"
     index = workflow.find(marker)
     if index < 0:
         return ""
@@ -113,7 +130,7 @@ class CiInstallsTheJsonSchemaExtraTests(unittest.TestCase):
         """
         workflow = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn(
-            'pip install -r requirements.txt -r requirements-tracing.txt -r requirements-test.txt',
+            "pip install --require-hashes -r requirements.lock",
             workflow,
             "the CI install line moved; this test must follow it",
         )
@@ -122,14 +139,42 @@ class CiInstallsTheJsonSchemaExtraTests(unittest.TestCase):
         # install step is the one that names what the suite needs, and
         # reading the step as a unit is what makes the check checkable.
         install_step = _install_step(workflow)
+        # The install step must install the LOCK, and the lock's input
+        # must name the `json-schema` extra.  Together those are what
+        # make the five guarded tests run instead of skipping.
         self.assertIn(
-            "json-schema",
+            "requirements.lock",
             install_step,
-            "the runtime component's CI job does not install the "
-            "json-schema extra, so the five tests that guard it SKIP "
-            "instead of running: the pipeline is green without ever "
-            "measuring them",
+            "the runtime component's CI job does not install from the "
+            "lock, so the install is resolved from open ranges on every "
+            "run and the pinned set is not what CI uses",
         )
+        lock_input = (
+            RUNTIME / "requirements-lock.in"
+        ).read_text(encoding="utf-8")
+        for extra_dependency in ("jsonschema", "regex"):
+            self.assertIn(
+                extra_dependency,
+                lock_input,
+                "the lock's input does not name %s, so the lock does not "
+                "cover it and the five tests that guard the extra SKIP "
+                "instead of running: the pipeline is green without ever "
+                "measuring them" % extra_dependency,
+            )
+        # The requirement in the input must also be RESOLVED in the
+        # lock.  An input that names a package the lock does not pin
+        # means the job installs whatever the index offers for it, and
+        # the guard above would be satisfied by a lock that does not
+        # carry the extra at all.
+        lock = (RUNTIME / "requirements.lock").read_text(encoding="utf-8")
+        for extra_dependency in ("jsonschema", "regex"):
+            self.assertRegex(
+                lock,
+                r"(?m)^%s==[^\s]+" % re.escape(extra_dependency),
+                "the lock does not pin %s, so the job installs it from "
+                "the index at run time and the extra is not the version "
+                "this repository pinned" % extra_dependency,
+            )
 
     def test_the_checker_notices_a_workflow_without_the_extra(self):
         """The control: the check above is shown able to fail.
@@ -139,20 +184,21 @@ class CiInstallsTheJsonSchemaExtraTests(unittest.TestCase):
         """
         workflow = WORKFLOW.read_text(encoding="utf-8")
         stripped = workflow.replace(
-            "pip install --quiet '.[json-schema]'", "pip install --quiet ."
+            "pip install --require-hashes -r requirements.lock",
+            "pip install --quiet .",
         )
         self.assertNotEqual(
             workflow, stripped, "the plant did not land, so the control proves nothing"
         )
         self.assertNotIn(
-            "json-schema",
+            "requirements.lock",
             _install_step(stripped),
-            "the checker still found the extra in the stripped workflow",
+            "the checker still found the lock in the stripped workflow",
         )
         self.assertIn(
-            "json-schema",
+            "requirements.lock",
             _install_step(workflow),
-            "the checker lost the extra in the real workflow",
+            "the checker lost the lock in the real workflow",
         )
 
 

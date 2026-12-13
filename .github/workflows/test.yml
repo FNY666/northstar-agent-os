@@ -208,10 +208,28 @@ jobs:
         # The count above is DERIVED from the test module and held to it
         # by `tests/test_ci_installs_test_extras.py`: a hand-typed count
         # in prose drifts, and a drifted count is a claim that lies.
+        #
+        # THE INSTALL COMES FROM THE LOCK, NOT FROM THE RANGES.  The
+        # three requirement files are open ranges, so installing from
+        # them resolves to whatever the index offers at that moment --
+        # two different runs of this job can install two different sets
+        # of packages, and a run that breaks because a transitive
+        # dependency moved is a run whose cause is not in this tree.
+        #
+        # `requirements.lock` is the compiled form: every package pinned
+        # to an exact version AND to the sha256 of every artefact that
+        # carries it.  `--require-hashes` makes pip VERIFY those hashes
+        # on every artefact it fetches, so a substituted artefact is
+        # refused at install time rather than discovered later.  The
+        # lock's input, `requirements-lock.in`, names the three
+        # requirement files plus the two `json-schema` extras, so the
+        # lock covers everything this job installs.
+        #
+        # `scripts/check-lockfile-drift.py` is what keeps the lock and
+        # the requirements in agreement; it is a CI step.
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-tracing.txt -r requirements-test.txt
-          pip install --quiet '.[json-schema]'
+          pip install --require-hashes -r requirements.lock
       - name: Compile
         run: |
           # Every module the component ships, by glob rather than by hand: a curated list
@@ -309,7 +327,7 @@ jobs:
           python-version: '3.12'
       - name: Install the parser the workflow gates need
         # The CI gates below parse the workflow files as YAML and compare
-        # dependency floors as versions.
+        # dependency floors and locked versions as versions.
         #
         # A line-scanner would have to re-implement indentation, block
         # scalars and quoting to find a step's `with:` block, and every
@@ -422,6 +440,24 @@ jobs:
         # Its self-test drives every rule with a crafted requirement and
         # the number of problems that requirement must produce.
         run: python3 scripts/check-dependency-advisories.py --self-test
+      - name: CI lockfile still describes the requirements
+        # The runtime's job installs from `requirements.lock`, so the lock
+        # decides what CI runs.  A lock that no longer describes the
+        # requirement files is worse than no lock: CI keeps installing
+        # the pinned versions while the requirements say something else,
+        # and the two disagree with nobody noticing which one is read.
+        #
+        # The gate compares the lock against the requirements IN THE TREE,
+        # so it is offline and deterministic.  It does not re-resolve
+        # against an index: re-resolving would make the verdict a
+        # function of what the index offers today, which is the opposite
+        # of what a lockfile is for.
+        run: python3 scripts/check-lockfile-drift.py
+      - name: CI lockfile drift gate can fail
+        # The gate above is only informative if it is shown able to FAIL.
+        # Its self-test drives every rule with a crafted (lock, input)
+        # pair and the number of problems that pair must produce.
+        run: python3 scripts/check-lockfile-drift.py --self-test
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.
