@@ -1,0 +1,1 @@
+{"schema_version":"northstar.run.v1","run_id":"run-1","actor_id":"actor-1","workspace_id":"ws-1","task_kind":"research","prompt":"hello","timeout_ms":60000,"requested_capabilities":["read"],"parent_run_id":null}

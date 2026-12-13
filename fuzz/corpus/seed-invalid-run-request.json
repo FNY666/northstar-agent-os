@@ -1,0 +1,1 @@
+{"schema_version":"northstar.run.v1","run_id":"../escape","actor_id":"","workspace_id":"ws 1","task_kind":"admin","prompt":"","timeout_ms":true,"requested_capabilities":["read","read",42],"extra":1}

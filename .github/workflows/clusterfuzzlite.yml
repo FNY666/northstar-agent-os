@@ -1,0 +1,50 @@
+name: ClusterFuzzLite (code change)
+
+# Continuous fuzzing of Northstar's untrusted-input parsers
+# (run-contract request decoding + audit NDJSON parsing).
+# Time budget, agreed as the shortest verifiable setting:
+#   * fuzzing itself: 60 seconds per run (run-seconds below)
+#   * whole job hard cap: 10 minutes (timeout-minutes below)
+# A crash fails the job and the crashing input is uploaded as a
+# workflow artifact by ClusterFuzzLite (see fuzz/README.md for
+# retention and de-duplication rules).
+
+on:
+  push:
+    paths:
+      - 'components/northstar-run-contract/**'
+      - 'fuzz/**'
+      - '.clusterfuzzlite/**'
+      - '.github/workflows/clusterfuzzlite.yml'
+  pull_request:
+    paths:
+      - 'components/northstar-run-contract/**'
+      - 'fuzz/**'
+      - '.clusterfuzzlite/**'
+      - '.github/workflows/clusterfuzzlite.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz run contract (60s)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build fuzzers
+        uses: google/clusterfuzzlite/actions/build_fuzzers@v1
+        with:
+          language: python
+          sanitizer: address
+      - name: Run fuzzers (code-change, 60 seconds)
+        uses: google/clusterfuzzlite/actions/run_fuzzers@v1
+        with:
+          language: python
+          sanitizer: address
+          mode: code-change
+          run-seconds: 60
+          output-sarif: true
