@@ -24,13 +24,24 @@ is fixed; a third gate,
 `scripts/check-dependency-advisories.py`, settles the class in CI. The
 absence of a lockfile (CI-26) was recorded as a finding.
 
+**Slice 8 (2026-12-14, fifth pass) — the declaration itself.** Slice 7
+locked the build environment in CI, and left every component's own
+`[build-system] requires = ["setuptools>=61"]` exactly as it was — so
+the range still admitted nine advisories, and the exclusion lived in a
+CI setting rather than in the package's contract. The **published**
+wheels were worse: `release.yml` built them with no constraint and no
+locked pip, and the gate read only `test.yml`, so it never saw that
+job. CI-28 is **fixed**: the six declarations are narrowed to
+`setuptools>=84.1.0`, the release workflow applies the lock, and the
+gate now checks the declarations themselves and reads every workflow.
+
 **Slice 7 (2026-12-14, fourth pass) — the build environments.** Slice 6
 locked what the runtime *imports*. It did not lock what the runtime is
 *built with*: `pip install <component>` builds in an ISOLATED environment
 whose own requirements — the build backend — pip installs **from the
 index**, resolving an open range. Every component declares
 `setuptools>=61`, so that open range reached the index on every CI run
-that installed a component, and `setuptools>=61` admits **eleven**
+that installed a component, and `setuptools>=61` admits **nine**
 published advisories. CI-27 is **fixed**: `build-constraints.lock` pins
 the build backend (and pip, and the gates' own parser) to hashed
 versions, and every CI step that builds a component applies it.
@@ -100,6 +111,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-25 | `opentelemetry-api>=1.20` and `opentelemetry-sdk>=1.20` admit two published advisories; `pytest>=8,<10` admits a third | **P1** | **fixed** — the floors are raised to the versions that fix them |
 | CI-26 | The repository had **no lockfile**, so every Python install resolved to whatever the index offered at that moment | P2 | **fixed** — the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` |
 | CI-27 | Every component's **build environment** resolved its backend from the index: `setuptools>=61` is an open range, and it admits eleven published advisories | **P1** | **fixed** — `build-constraints.lock` pins the backend (and pip) to hashed versions, and every CI step that builds a component applies it through `PIP_BUILD_CONSTRAINT` **and** the `--build-constraint` flag, with the locked pip installed first (the variable alone is silently ignored by the pip CI starts with) |
+| CI-28 | The build backend was still an open range **in the component's own manifest**: every `pyproject.toml` declared `setuptools>=61`, so the exclusion of the nine advisories lived in a CI setting rather than in the package's contract — and the **release workflow**, which builds the six published wheels, had no constraint and no locked pip at all | **P1** | **fixed** — every declaration is narrowed to `setuptools>=84.1.0` (the fix for the newest advisory, so the range admits none), the release workflow installs the locked pip and passes `--build-constraint` to `pip wheel`, and the gate now reads **every** workflow in `.github/workflows/` and checks each component's **own declaration** against the advisory table |
 
 ## CI-1 — The Scorecard job could not start
 
@@ -791,8 +803,9 @@ requires = ["setuptools>=61"]
 
 so `setuptools>=61` reaches the index on **every** CI run that installs a
 component, and the version that arrives is whatever the index offers that
-day. `setuptools>=61` admits **eleven** published advisories, read from
-the OSV API:
+day. `setuptools>=61` admits **nine** published advisories (the table
+below lists **eleven** in all, but the two fixed in 0.7 are already
+excluded by a floor of 61), read from the OSV API:
 
 ```
 POST https://api.osv.dev/v1/query
@@ -822,12 +835,12 @@ that does not need one** — a dead lock is a lock nothing checks.
 
 | component | ships a wheel | third-party runtime deps | declared build deps | what CI installs | verdict |
 |---|---|---|---|---|---|
-| `northstar-agent-runtime` | yes | `anthropic`, `opentelemetry-*` (locked by CI-26) | `setuptools>=61` | the locked dependency set + the wheel | **locked** — CI-26 (runtime deps) + CI-27 (build env) |
-| `northstar-agent-interop` | yes | **none** (only sibling packages) | `setuptools>=61` | the wheel; siblings by local path | **locked** — CI-27 covers the build env; its only deps are this repo's own packages |
-| `northstar-host` | yes | **none** (only `northstar-run-contract`) | `setuptools>=61` | the wheel + the sibling by local path | **locked** — CI-27 |
-| `northstar-run-contract` | yes | **none** | `setuptools>=61` | the wheel | **locked** — CI-27 |
-| `northstar-run-evidence` | yes | **none** | `setuptools>=61` | the wheel | **locked** — CI-27 |
-| `northstar-durable-run` | yes | **none** (only three siblings) | `setuptools>=61` | the wheel + three siblings by local path | **locked** — CI-27 |
+| `northstar-agent-runtime` | yes | `anthropic`, `opentelemetry-*` (locked by CI-26) | `setuptools>=84.1.0` | the locked dependency set + the wheel | **locked** — CI-26 (runtime deps) + CI-27 (build env) |
+| `northstar-agent-interop` | yes | **none** (only sibling packages) | `setuptools>=84.1.0` | the wheel; siblings by local path | **locked** — CI-27 covers the build env; its only deps are this repo's own packages |
+| `northstar-host` | yes | **none** (only `northstar-run-contract`) | `setuptools>=84.1.0` | the wheel + the sibling by local path | **locked** — CI-27 |
+| `northstar-run-contract` | yes | **none** | `setuptools>=84.1.0` | the wheel | **locked** — CI-27 |
+| `northstar-run-evidence` | yes | **none** | `setuptools>=84.1.0` | the wheel | **locked** — CI-27 |
+| `northstar-durable-run` | yes | **none** (only three siblings) | `setuptools>=84.1.0` | the wheel + three siblings by local path | **locked** — CI-27 |
 | `northstar-egress-sidecar` | **no** — no `pyproject.toml` | — | — | **nothing**: `python -m py_compile` and `unittest` only, no install step | **no lock needed** — it never installs anything, so there is no open range to close. Recorded rather than given a dead lock |
 | `northstar-codex-sidecar` | **no** — no `pyproject.toml` | — | — | **nothing**: `py_compile`, `unittest` and `sh -n` only | **no lock needed** — same |
 | `sdk-ts` (the TypeScript face) | — | `dependencies: {}`, `devDependencies: {}` | — | **nothing**: `node --test` on source-only `.ts`; the workflow says so explicitly — "no `npm install`, no lockfile, no registry contact" | **no lock needed** — it has no dependencies to lock, and the CI step does not install any. A `package-lock.json` here would lock nothing and be a lie of a lock |
@@ -843,7 +856,7 @@ never install and are recorded with the evidence instead.
 
 | package | version | why it is here |
 |---|---|---|
-| `setuptools` | 84.2.1 | the build backend every component declares (`>=61`) |
+| `setuptools` | 84.2.1 | the build backend every component declares (`>=84.1.0`) |
 | `pip` | 26.3.1 | the tool that verifies every other lock, and itself an open range (`pip install --upgrade pip`) |
 | `pyyaml` | 6.0.3 | the parser the CI gates read the workflows with |
 | `packaging` | 26.0 | the version comparison the gates use |
@@ -968,7 +981,7 @@ enforces.
   run: python3 scripts/check-build-constraints.py --self-test
 ```
 
-It checks six things:
+It checks eight things:
 
 1. every build requirement any component declares is covered by the lock,
    and the locked version satisfies the declared range;
@@ -982,7 +995,11 @@ It checks six things:
    is silently ignored by the pip CI actually starts with;
 6. **every job that builds a component installs pip from the lock
    first** — the pip that honours the flag has to exist before the
-   first build.
+   first build;
+7. **every component's own declared build requirement excludes every
+   recorded advisory** — CI-28's rule, below;
+8. the gate reads **every** workflow in `.github/workflows/`, and every
+   problem names the file it is in.
 
 Rules 4 and 5 are the ones that matter most: a lock nothing applies is a
 note, and a constraint an old pip ignores is a note written in a
@@ -1086,6 +1103,140 @@ in this tree.
 It did not add a lock to the two sidecars or to `sdk-ts`, because the
 evidence above says they install nothing. A `package-lock.json` for a
 package with no dependencies would lock nothing and be a lie of a lock.
+
+## CI-28 — The range was still open in the package's own contract
+
+**The finding.** Slice 7 locked the build environment **in CI**. It left
+the component's own declaration exactly as it was:
+
+```toml
+[build-system]
+requires = ["setuptools>=61"]
+```
+
+That range still admits **nine** published setuptools advisories, and
+nothing in the *package* excludes them. A consumer who installs the
+component from an sdist, outside this repository's CI, gets whatever
+backend the range admits. The exclusion lived in a CI setting — a
+setting that is not the package's contract and does not travel with
+it.
+
+And the **published** artefacts had no lock at all. `.github/workflows/release.yml`
+builds the six wheels that are attached to the GitHub Release, with
+
+```yaml
+python -m pip wheel --no-deps --wheel-dir dist "components/$component"
+```
+
+— no `--build-constraint`, no `PIP_BUILD_CONSTRAINT`, and no locked pip
+installed first. The gate read **one** workflow (`test.yml`), so it never
+saw that job. The wheels people download were built with whatever
+backend the index offered that day.
+
+### The pick, and why
+
+**Narrow the declared range to `setuptools>=84.1.0` — a range, not a pin.**
+
+*Why 84.1.0:* it is the fix version of the newest published setuptools
+advisory (`GHSA-xmj3-9gf7-h52w`). It is the **narrowest** floor that
+excludes every advisory in the table — a floor one notch lower
+(`83.0.0`) admits `84.0.0`, and a floor at `83.0.0` excludes the
+advisory that `84.0.0` falls under.
+
+*Why a range and not `==`:* the declaration is the **component's**
+contract with its build; the **lock** is CI's choice of a version
+inside that contract. The gate already checks that the locked version
+**satisfies** the declared range, and that every pin carries a hash.
+An exact pin in six manifests would couple six packages to one CI lock
+version, and every setuptools release would force six manifest edits
+to keep a range that exists precisely so it does not have to.
+
+### Failing-before, measured
+
+The range is not just wide on paper. With the constraint permitting
+`setuptools<84` — the range as it was — the build environment
+**actually installed a backend below the newest fix**:
+
+```
+$ printf 'setuptools==83.0.0\n' > loose.txt
+$ pip wheel --no-deps --wheel-dir dist-before --build-constraint loose.txt       "components/northstar-run-contract" -v
+  Successfully installed setuptools-83.0.0
+  Successfully built northstar-run-contract
+exit 0
+```
+
+`setuptools>=61` admits **154** published versions, five of them below
+the newest fix (`81.0.0`, `82.0.0`, `82.0.1`, `83.0.0`, `84.0.0`).
+
+And the **gate did not catch the re-widening**. The pre-slice gate, run
+on a copy whose `northstar-run-contract` declaration had been re-widened
+back to `setuptools>=61`, read **green**:
+
+```
+$ python3 scripts/gate_before.py
+every component's build environment is locked to a hashed version, and
+every CI step that installs one applies the lock
+exit 0
+```
+
+Every other rule was still satisfied — the lock still covered the
+declaration, the pin still carried a hash, the CI steps still applied
+the constraint — because **none of those rules looked at the
+declaration itself**. A constraint that excludes a vulnerable backend,
+applied by CI, and a package whose own manifest admits it, produce the
+same green gate. That is the gap this slice closes.
+
+### The fix
+
+1. **All six `pyproject.toml` files** now declare
+   `requires = ["setuptools>=84.1.0"]`, with the reasoning in the file
+   next to the requirement.
+2. **A new gate rule**, `declaration_problems()`: every component's
+   **own** declared build requirement must have a lower bound at or
+   above the fix of every recorded advisory. A range with no lower
+   bound (`setuptools`), an upper bound (`setuptools<85`), or a floor
+   below a fix is a problem.
+3. **The release workflow** installs the locked pip first (from the
+   hashed lock, with `--require-hashes`) and passes `--build-constraint`
+   to `pip wheel`, and sets `PIP_BUILD_CONSTRAINT` at the **job** level.
+4. **The gate reads every workflow** in `.github/workflows/`, not just
+   `test.yml`, and every problem message names the file it is in.
+5. **The classifier knows about `pip wheel`** and about shell
+   **continuations**: the release job's wheel command is spread over two
+   physical lines and names its component as `components/$component`,
+   so a classifier that read physical lines and only knew the word
+   "install" would have seen nothing in the workflow that builds the
+   published artefacts.
+
+### Teeth
+
+Run on a **copy** under `~/w7tmp/s8`, holding the gate, the lock, the
+workflows and the six components' `pyproject.toml` files.
+
+| mutation | the gate said | result |
+|---|---|---|
+| **T0** the unmutated copy (the control) | "every component's build environment is locked…" | **exit 0** |
+| **C1** `northstar-run-contract`'s declaration re-widened to `setuptools>=61` | one problem per advisory the floor admits | **9 problems, exit 1** |
+| **C2** the `--build-constraint` flag removed from the release wheel build | "installs a component without the --build-constraint flag" | **1 problem, exit 1** |
+| **C3** the release job's `PIP_BUILD_CONSTRAINT` removed | "installs a component without setting PIP_BUILD_CONSTRAINT" | **1 problem, exit 1** |
+
+The **failing-before** control: the pre-slice gate, on the same
+re-widened copy, read **exit 0**. The **passing-after**: the new gate,
+on the same copy, read **9 problems, exit 1**. The copy was restored
+and re-run after each mutation — **exit 0**.
+
+### That the fix works
+
+* The **release wheel build**, replayed the way the workflow now writes
+  it — the locked pip installed from the hashed lock, then
+  `pip wheel --no-deps --wheel-dir dist --build-constraint <lock>`
+  — **exit 0**, wheel produced.
+* The **same build with the old declaration and a `<84` constraint**
+  — **exit 0**, with `setuptools-83.0.0` installed into the build
+  environment. That is the failing-before, measured on the real build.
+* The gate's **self-test**: **30 cases**, all passing — up from 19,
+  with the new cases covering the declaration rule, the wheel build, the
+  shell continuation, and the release workflow.
 
 ## The gate
 
@@ -1435,7 +1586,7 @@ of the figure above rather than folded into it.
 | `scripts/check-ci-workflow-contracts.py` | every declared input is one the action declares, every SARIF upload grants `security-events: write`, the Scorecard job satisfies the Scorecard API's verifier | 22 |
 | `scripts/check-dependency-advisories.py` | every declared dependency's floor **and every lock pin** excludes the versions the recorded advisories affect | 16 |
 | `scripts/check-lockfile-drift.py` | the lock still describes the requirements it was compiled from, and every pin carries a hash | 6 |
-| `scripts/check-build-constraints.py` | every component's build environment is locked to a hashed version, every CI step that installs one applies the lock **through the flag an old pip refuses**, and the locked pip is installed before the first build | 19 |
+| `scripts/check-build-constraints.py` | every component's build environment is locked to a hashed version, every CI step that installs one applies the lock **through the flag an old pip refuses**, the locked pip is installed before the first build, and every component's **own declaration** excludes a backend with a known advisory | 30 |
 
 ### Verified in a fresh clone
 
@@ -1501,13 +1652,25 @@ diffing the two failing sets — **identical**.
   runtime's ranges are unchanged from slice 5, and the lock resolves them
   to exact versions.
 * **Slice 7 did not change any component's declared dependency ranges
-  either.** `setuptools>=61` is still what every component declares —
+  either.** `setuptools>=61` was still what every component declared —
   that range is the COMPONENT's contract with its build, and narrowing
   it in six `pyproject.toml` files would be a semantic change to six
   packages. What changed is that the version installed into the build
   environment is now pinned, hashed and applied by CI. The same is true
   of `pip`: `pip install --upgrade pip` was replaced by an install from
   the lock, not by a narrower range somewhere else.
+* **Slice 8 IS that narrowing, and it is deliberate.** Slice 7's own
+  still-open list named it: *"setuptools>=61 is still what every
+  component declares."* A CI constraint is not a package's contract —
+  somebody who installs the component from a source distribution, with
+  no CI around them, still gets whatever backend the range admits. The
+  floor is now `84.1.0`, the fix for the newest published advisory, so
+  the range admits **no** advisory at all. It stays a **range** and not
+  a pin, because the lock is what pins the exact version; a pin in
+  six manifests would couple six packages to one CI lock and make every
+  setuptools release force six manifest edits. What it is NOT is a
+  narrowing of any component's **runtime** dependency ranges: those are
+  unchanged, and CI-26's lock still resolves them.
 * **No component was given a lock it does not need.** The two sidecars
   and the TypeScript face have no lock, because the evidence above says
   they install nothing.
