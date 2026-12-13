@@ -352,6 +352,13 @@ jobs:
         # it is a step in the pipeline rather than a tool somebody
         # remembers to run.
         run: python3 scripts/check-ci-action-pins.py
+      - name: CI pin gate can fail
+        # The gate above is only informative if it is shown able to
+        # FAIL.  Its own self-test drives every rule with a crafted
+        # input and the number of problems that input must produce, so
+        # a rule that stops firing is caught here rather than by a real
+        # defect reaching the pipeline.
+        run: python3 scripts/check-ci-action-pins.py --self-test
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.

@@ -50,7 +50,14 @@ _USES = re.compile(
     r"^(?P<indent>\s*)"
     r"(?:-\s+)?"
     r"uses:\s*"
-    r"(?P<action>[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)?)"
+    # The action's path may be any number of segments deep.  A pattern
+    # that allowed only ``owner/repo`` or ``owner/repo/subdir`` would
+    # SKIP a reference like ``owner/repo/actions/thing`` -- and a check
+    # that skips a reference it cannot name is a check that passes on
+    # the very references it was written to catch.  The depth is
+    # unbounded here; the segments are still restricted to the
+    # characters GitHub allows in a path.
+    r"(?P<action>[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+)"
     r"@(?P<ref>[^\s#]+)"
     r"\s*(?P<comment>#.*)?$"
 )
@@ -132,6 +139,12 @@ def problems_for(path: Path, text: str | None = None) -> list[str]:
         text = path.read_text(encoding="utf-8")
     problems: list[str] = []
     for number, action, ref, line in action_references(text):
+        if action.startswith("."):
+            # A LOCAL reusable workflow: ``uses: ./.github/workflows/x.yml``
+            # refers to a file in this repository, at this commit.  It
+            # has no upstream ref to pin, and demanding a SHA of it
+            # would be demanding something that does not exist.
+            continue
         if _SHA.match(ref):
             if not _VERSION_COMMENT.search(line):
                 problems.append(
@@ -218,7 +231,137 @@ def all_problems() -> list[str]:
     return problems
 
 
-def main() -> int:
+#: A checkout step that does the right thing, used as the base of the
+#: self-test cases.
+_GOOD_CHECKOUT = """\
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+"""
+
+#: The self-test cases.  Each is ``(name, workflow text, expected
+#: problem count)``.  A case with an expected count of zero must produce
+#: zero problems, and a case with a count of one or more must produce
+#: exactly that many -- so a rule that stopped firing fails the self
+#: test, and a rule that started firing on clean input fails it too.
+_SELF_TEST_CASES: list[tuple[str, str, int]] = [
+    (
+        "a clean pinned workflow has no problems",
+        _GOOD_CHECKOUT,
+        0,
+    ),
+    (
+        "an action on a tag is a problem",
+        _GOOD_CHECKOUT
+        + "      - uses: actions/setup-python@v5\n",
+        1,
+    ),
+    (
+        "an action on a branch is a problem",
+        _GOOD_CHECKOUT
+        + "      - uses: actions/setup-python@main\n",
+        1,
+    ),
+    (
+        "an abbreviated SHA is a problem",
+        _GOOD_CHECKOUT
+        + "      - uses: actions/setup-python@11d5960 # v4.4.0\n",
+        1,
+    ),
+    (
+        "a SHA with no version comment is a problem",
+        _GOOD_CHECKOUT
+        + "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n",
+        1,
+    ),
+    (
+        "a container image on a tag is a problem",
+        _GOOD_CHECKOUT
+        + "      - name: scan\n"
+        + "        image: semgrep/semgrep:latest\n",
+        1,
+    ),
+    (
+        "a checkout without persist-credentials false is a problem",
+        "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n",
+        1,
+    ),
+    (
+        "an action FOUR path segments deep is still checked",
+        _GOOD_CHECKOUT
+        + "      - uses: google/clusterfuzzlite/actions/build_fuzzers@v1\n",
+        1,
+    ),
+    (
+        "a deep action on a SHA is clean",
+        _GOOD_CHECKOUT
+        + "      - uses: google/clusterfuzzlite/actions/build_fuzzers@"
+        + "884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1\n",
+        0,
+    ),
+    (
+        "a local reusable workflow has no upstream ref to pin",
+        _GOOD_CHECKOUT
+        + "      - uses: ./.github/workflows/other.yml\n",
+        0,
+    ),
+    (
+        "a commented-out step is not a reference",
+        _GOOD_CHECKOUT
+        + "      # - uses: actions/setup-python@v5\n",
+        0,
+    ),
+    (
+        "two unpinned actions are two problems",
+        _GOOD_CHECKOUT
+        + "      - uses: actions/setup-python@v5\n"
+        + "      - uses: actions/setup-node@v4\n",
+        2,
+    ),
+]
+
+
+def self_test() -> int:
+    """Check that the rules fire on the defects they claim to catch.
+
+    A gate that has never been shown able to FAIL is a gate whose green
+    is uninformative.  Each case here is a crafted input and the number
+    of problems it must produce, so a rule that stops firing -- or a
+    rule that starts firing on clean input -- is caught by running this,
+    not by waiting for a real defect to reach the pipeline.
+
+    The cases are CRUFT-free by construction: each one states the
+    expected count, so a case cannot be satisfied by the gate simply
+    reporting "some problem" for any input.
+    """
+    failures: list[str] = []
+    for name, text, expected in _SELF_TEST_CASES:
+        path = Path("self-test.yml")
+        found = problems_for(path, text)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
+    if failures:
+        for failure in failures:
+            print("CI ACTION PIN SELF-TEST: %s" % failure, file=sys.stderr)
+        print(
+            "\n%d of %d self-test case(s) failed."
+            % (len(failures), len(_SELF_TEST_CASES)),
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        "ci-action-pin self-test: %d case(s) passed" % len(_SELF_TEST_CASES)
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--self-test" in argv:
+        return self_test()
     problems = all_problems()
     if problems:
         for problem in problems:
