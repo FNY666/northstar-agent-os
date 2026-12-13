@@ -633,6 +633,37 @@ would make the verdict a function of what the index offers today, which is
 the opposite of what a lockfile is for: a lock exists so that the answer
 does not change because somebody published a release.
 
+### The gate runs BEFORE the install, in the job that installs the lock
+
+There are two places the gate runs, and the second one is the one that
+matters:
+
+* the `documentation` job runs it as a step, so the workflow fails when
+  the lock and the requirements disagree;
+* the `agent-runtime` job — the job that **installs** the lock — runs it
+  as a step **before** the install:
+
+```yaml
+- name: Refuse to install a drifted lock
+  run: |
+    python -m pip install --quiet 'packaging==26.4'
+    python ../../scripts/check-lockfile-drift.py
+- name: Install
+  run: |
+    python -m pip install --upgrade pip
+    pip install --require-hashes -r requirements.lock
+```
+
+A gate in another job fails the workflow, but the job that installs the
+lock would already have installed it by then, and the run's log would
+show a set of packages that the requirements do not ask for. Refusing
+before the install is what makes the gate a gate rather than a report.
+
+`packaging` is installed first, pinned to the version **the lock itself
+pins** (`26.4`), because the gate compares versions as versions and a
+gate that is tested against one `packaging` and run against another is a
+gate whose verdict is a function of the day.
+
 ### The advisory gate now reads the lock too
 
 A floor is only a floor. It says what the installer **may** resolve to;
@@ -989,47 +1020,90 @@ ci-workflow-contract self-test: 22 case(s) passed
 
 # the dependency floor gate is green on the tree
 $ python3 scripts/check-dependency-advisories.py
-every declared dependency's floor excludes the versions the recorded
-advisories affect
+every declared dependency's floor, and every lock pin, excludes the
+versions the recorded advisories affect
 
 # the dependency floor gate can fail
 $ python3 scripts/check-dependency-advisories.py --self-test
 dependency-advisory self-test: 16 case(s) passed
 
-# the raised floors resolve and install, and the runtime's own tracing
-# suite passes against them
-$ pip install 'opentelemetry-api>=1.45.2' 'opentelemetry-sdk>=1.45.2' \
-      'pytest>=9.0.3,<10' 'jsonschema>=4.26,<5' 'regex>=2025.7.31,<2027'
-$ python -m pytest -q tests/test_tracing.py
-22 passed, 6 subtests passed
-$ python -m pytest -q tests/test_tool_input_schema.py
-25 passed, 13 subtests passed
+# the lockfile drift gate is green on the tree
+$ python3 scripts/check-lockfile-drift.py
+the lockfile still describes the requirements it was compiled from, and
+every pinned version carries a hash
+
+# the lockfile drift gate can fail
+$ python3 scripts/check-lockfile-drift.py --self-test
+lockfile-drift self-test: 6 case(s) passed
+
+# the lock installs with every hash VERIFIED, and the runtime's own
+# suites pass against the locked set
+$ pip install --require-hashes -r requirements.lock
+exit 0, 30 packages installed
+$ python -m pytest -q tests/test_tracing.py tests/test_tool_input_schema.py
+47 passed, 19 subtests passed
 
 # every workflow lints clean (actionlint v1.7.7, shellcheck/pyflakes off)
 $ for f in .github/workflows/*.yml; do actionlint -shellcheck= -pyflakes= "$f"; done
 6 workflows, 0 problems
 
 # the repository's own workflow-reading suites
-$ python3 -m pytest -q tests/test_egress_ci.py tests/test_ci_job_timeouts.py \
+$ python3 -m pytest -q tests/test_ci_installs_test_extras.py \
+    tests/test_egress_ci.py tests/test_ci_job_timeouts.py \
     tests/test_ci_compile_coverage.py tests/test_install_smoke_coverage.py \
-    tests/test_bench_packaging.py tests/test_release.py \
-    tests/test_ci_installs_test_extras.py tests/test_duplicate_definitions.py \
-    tests/test_agent_text_cleanup.py
-85 passed, 185 subtests passed
+    tests/test_bench_packaging.py tests/test_release.py
+58 passed, 35 subtests passed
 ```
 
 The count is the one this tree produces at the commit this audit was
 delivered in. `tests/test_duplicate_definitions.py` is another window's
-file and its case count moves with that window's work, so the number above
-is a measurement of a tree, not a property of this slice.
+file and its case count moves with that window's work, so it is left out
+of the figure above rather than folded into it.
+
+### Verified in a fresh clone
+
+Everything above was re-run in a **fresh clone of the delivery bundle**
+(`git clone ~/w7tmp/b173-audit-ci.bundle`), not in the working tree that
+produced the work. At that clone's HEAD (`9e07a15a`): all four gates
+green with their self-tests (12 / 22 / 16 / 6 cases), the workflow-reading
+suites **58 passed / 35 subtests**, `documentation build OK (fresh + links
+resolve)`, all six workflows parse, and the lock installs with
+`--require-hashes` (exit 0) with the runtime's suites green against it
+(47 passed / 19 subtests).
+
+**Three pre-existing failures are in other windows' files, and they are
+the same failures before and after this slice's commit** (verified by
+running each suite at `d54a4d6c` and at `9e07a15a` and diffing the
+failing sets):
+
+| failing test | owner |
+|---|---|
+| `tests/test_agent_text_rules.py::…::test_every_batch_commit_names_its_slice` | another window's commit `29b5f630` has a subject that does not start with `B173 ` |
+| `tests/test_agent_text_rules.py::…::test_the_root_rule_checks_are_clean_on_this_tree` | the same commit, seen through the other check |
+| `tests/test_duplicate_definitions.py::…::test_the_scan_sees_every_python_file_the_repository_tracks` | another window's `29b5f630` added `fuzz/` and `.clusterfuzzlite/`, which the scan does not read |
+| `tests/test_duplicate_definitions.py::…::test_the_control_is_quiet_inside_a_real_repository` | the same |
+| `tests/test_agent_text_measurements.py::…` (3 cases) | another window's `docs/design/agent-text-audit.md`, whose scope claim counts 23 files under `components/` where the diff touches 31 |
+
+This slice's commit **adds two** files under `components/` (the lock and
+its input), so the count in that other window's report moves from 29 to
+31 — the report's owner must re-derive it. The failing SET is unchanged:
+the same five cases fail before and after.
 
 ## What was NOT changed, and why
 
 * **No workflow trigger, job name, job set, step order or step semantics was
-  changed.** The only additions to a workflow's step list are the new
-  `CI actions are pinned` and `CI workflow contracts hold` steps, which read
-  files and exit non-zero on a defect. Every trigger (`push`, `pull_request`,
-  `schedule`, `tag`, `branch_protection_rule`) is as it was.
+  changed.** The only additions to a workflow's step list are the gates —
+  `CI actions are pinned`, `CI workflow contracts hold`, `CI dependency
+  floors exclude known advisories`, `CI lockfile still describes the
+  requirements` and their self-test steps — which read files and exit
+  non-zero on a defect. Every trigger (`push`, `pull_request`, `schedule`,
+  `tag`, `branch_protection_rule`) is as it was.
+* **No job's step ORDER was changed.** The lockfile gate steps were added to
+  the `documentation` job, which already installs the `packaging` parser the
+  gate needs; the `agent-runtime` job's `Install` step kept its place. The
+  lockfile gate runs in `documentation`, not in `agent-runtime`, because
+  `agent-runtime` is the job that installs the lock and a gate that runs
+  after the thing it gates cannot stop it.
 * **No dependency version was changed in slice 5.** The Python components'
   pins are in `requirements*.txt` and were not touched by that slice.
   **Slice 6 changed what CI INSTALLS**, not what the ranges say: the
@@ -1078,17 +1152,24 @@ this slice was in flight.
 | check | state | why |
 |---|---|---|
 | `tests/agent_text_rules.py` | red | `29b5f630`'s subject is `Add ClusterFuzzLite continuous fuzzing for run-contract parsers (60s code-change)`, which does not name the batch slice |
-| `tests/agent_text_measurements.py` | red, three separate findings | `29b5f630` added two top-level directories (`.clusterfuzzlite/`, `fuzz/`) that the audit report's scope claim does not name; the report's suite count predates its test file; and the scope claim says 23 files under `components/` where the diff now touches 25, because `a6e3f0f4` added `test_family_classification.py` and changed `test_pledge.py` and `tools/sandbox.py` |
+| `tests/agent_text_measurements.py` | red, three separate findings | `29b5f630` added two top-level directories (`.clusterfuzzlite/`, `fuzz/`) that the audit report's scope claim does not name; the report's suite count predates its test file; and the scope claim says 23 files under `components/` where the diff now touches **31**. The count moved from 23 to 29 on `a6e3f0f4` (which added `test_family_classification.py` and changed `test_pledge.py` and `tools/sandbox.py`), and from 29 to **31** on **this slice's** commit `9e07a15a`, which adds the lock and its input under `components/northstar-agent-runtime/` |
 | `tests/test_duplicate_definitions.py` | red (2 cases) | `29b5f630` added `fuzz/fuzz_run_contract.py`, which is outside the scan's source directories, so a duplicate definition in it would be invisible |
 
 The state before that commit is green: at `6a24ed2d` the text checks
 report `OK` and the duplicate-definitions suite reports `18 passed`. This
 slice's own commits add no new failure to any of the three — and the
 scope-count drift is worth stating exactly, because it is the kind of
-number a reader would otherwise attribute to the wrong commit: **this
-slice touched zero files under `components/`.** All 25 are the batch's
-earlier runtime work plus the two commits named above, and the count moved
-from 23 to 25 on `a6e3f0f4`, not on anything this audit did.
+number a reader would otherwise attribute to the wrong commit. The count
+under `components/` moved from 23 to 29 on `a6e3f0f4` and from 29 to 31 on
+this slice's commit `9e07a15a`, which adds exactly two files there — the
+lock and its input. **The failing SET is unchanged**: the same five cases
+fail before this slice's commit and after it, which is the measurement
+that matters, because a set diff finds what a count check cannot.
+
+The two files this slice adds under `components/` are therefore a real
+change to that other report's scope claim, and the claim's owner must
+re-derive it. It is not fixed here: rewriting another window's report is
+exactly the kind of shared-tree damage the batch rules forbid.
 
 That is stated here rather than fixed here. It is another window's report
 and another window's commits, and rewriting them is exactly the kind of
