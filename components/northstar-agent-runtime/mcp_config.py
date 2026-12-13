@@ -228,12 +228,9 @@ def add_mcp_arguments(verb: argparse.ArgumentParser) -> argparse._SubParsersActi
     listing.add_argument("--config", default="", metavar="PATH", help="read one file instead of searching")
     listing.add_argument("--json", action="store_true", help="print the parsed report as JSON")
     listing.set_defaults(handler=run_list)
-    try:
-        from mcp_oauth import add_mcp_auth_arguments
-    except ImportError:
-        add_mcp_auth_arguments = None
-    if add_mcp_auth_arguments is not None:
-        add_mcp_auth_arguments(actions)
+    from mcp_oauth import add_mcp_auth_arguments
+
+    add_mcp_auth_arguments(actions)
     return actions
 
 
