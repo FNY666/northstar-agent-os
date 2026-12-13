@@ -962,6 +962,7 @@ py-modules = [
     "mcp_oauth",
     "mcp_pivoting_detector",
     "mcp_semantic_diff",
+    "mcp_tasks",
     "mechanistic",
     "media_forensics",
     "membership_inference",

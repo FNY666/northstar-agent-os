@@ -215,6 +215,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
         "mcp_idempotency",
         "mcp_negotiate",
         "mcp_oauth",
+        "mcp_tasks",
         "decision_model",
         "action_card",
         "multisig",

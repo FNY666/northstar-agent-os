@@ -931,6 +931,38 @@ def _add_mcp_arguments(parser: argparse.ArgumentParser) -> None:
         mcp.add_argument("--mcp-allow-sensitive-input", action="store_true", help="allow an MCP elicitation to ask for a password/token/secret field. Off by default: secrets do not travel through a tool transport")
         mcp.add_argument("--mcp-allow-roots", action="store_true", help="let an MCP server list workspace roots; when allowed it is offered exactly one root, the workspace itself")
         mcp.add_argument("--mcp-max-rounds", type=int, default=3, help="how many times one tool call may be re-asked for input before the client gives up")
+        mcp.add_argument(
+            "--mcp-tasks",
+            action="store_true",
+            help=(
+                "opt into the official io.modelcontextprotocol/tasks extension: a "
+                "server may answer a call with resultType=task, and the runtime "
+                "polls tasks/get, answers tasks/update through the same elicitation "
+                "gate, and can send tasks/cancel. Off by default; modern protocol only"
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-task-store",
+            default="",
+            metavar="PATH",
+            help=(
+                "directory for durable task handles (default: "
+                "$XDG_STATE_HOME/northstar/mcp-tasks). The directory is 0700 and "
+                "the handle file 0600; a dry run does not create either"
+            ),
+        )
+        mcp.add_argument(
+            "--mcp-task-poll-timeout-ms",
+            type=int,
+            default=300_000,
+            help="how long one tool call may wait for a server task to finish (100..3600000 ms)",
+        )
+        mcp.add_argument(
+            "--mcp-task-max-polls",
+            type=int,
+            default=600,
+            help="maximum tasks/get requests for one tool call (1..10000)",
+        )
         mcp.add_argument("--mcp-seccomp", choices=("auto", "on", "off"), default="auto", help="seccomp-BPF denylist for MCP server processes on Linux (same escape-primitive denylist as the Shell process backend): auto applies it where loadable, on refuses to start where it is not, off runs the server command as-is")
         mcp.add_argument("--mcp-network", choices=("denied", "allowed"), default="denied", help="network for MCP server processes: denied (default) confines the server with Landlock TCP denial like the Shell process backend and refuses to start where that cannot be enforced; allowed runs the server with full host network (explicit opt-in for servers that need it)")
         mcp.add_argument("--mcp-filesystem", choices=("unconfined", "workspace"), default="unconfined", help="filesystem for MCP server processes: unconfined preserves compatibility; workspace applies a fail-closed Landlock boundary granting system/runtime paths read/execute, /etc and /proc read-only, minimal device access, and the current workspace read/write")
@@ -2544,6 +2576,41 @@ def _mcp_oauth_token_store_path(args: argparse.Namespace) -> str:
     return str(path)
 
 
+def _mcp_task_store_path(args: argparse.Namespace) -> str:
+    """The durable task-handle directory, normalized but never created here."""
+    raw = str(getattr(args, "mcp_task_store", "") or "").strip()
+    if raw:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            raise ValueError("--mcp-task-store must be an absolute path")
+        return str(path)
+    from mcp_tasks import default_task_store_path
+
+    return str(default_task_store_path())
+
+
+def _validate_mcp_task_options(args: argparse.Namespace) -> None:
+    """Reject an unusable Tasks plan before a dry run can print it as healthy."""
+    if not getattr(args, "mcp_tasks", False):
+        return
+    if getattr(args, "mcp_protocol", "auto") == "legacy":
+        raise ValueError(
+            "--mcp-tasks requires the modern protocol generation; legacy has no Tasks extension"
+        )
+    from mcp_tasks import MAX_MAX_POLLS, MAX_POLL_TIMEOUT_MS, MIN_POLL_TIMEOUT_MS
+
+    timeout = getattr(args, "mcp_task_poll_timeout_ms", 300_000)
+    if not MIN_POLL_TIMEOUT_MS <= timeout <= MAX_POLL_TIMEOUT_MS:
+        raise ValueError(
+            "--mcp-task-poll-timeout-ms must be between "
+            f"{MIN_POLL_TIMEOUT_MS} and {MAX_POLL_TIMEOUT_MS}"
+        )
+    polls = getattr(args, "mcp_task_max_polls", 600)
+    if not 1 <= polls <= MAX_MAX_POLLS:
+        raise ValueError(f"--mcp-task-max-polls must be between 1 and {MAX_MAX_POLLS}")
+    _mcp_task_store_path(args)
+
+
 def _mcp_launch(args: argparse.Namespace) -> tuple[
     list[tuple[str, list[str]]], list[tuple[str, str]], dict[str, Any], Any
 ]:
@@ -2651,6 +2718,8 @@ def _mcp_stance_note(args: argparse.Namespace) -> str:
             f"roots={'on' if getattr(args, 'mcp_allow_roots', False) else 'off'}",
             f"sensitive_input={'on' if getattr(args, 'mcp_allow_sensitive_input', False) else 'off'}",
             f"rounds={getattr(args, 'mcp_max_rounds', 3)}",
+            f"tasks={'on' if getattr(args, 'mcp_tasks', False) else 'off'}",
+            f"task_polls={getattr(args, 'mcp_task_max_polls', 600)}",
             f"network={getattr(args, 'mcp_network', 'denied')}",
             f"filesystem={getattr(args, 'mcp_filesystem', 'unconfined')}",
             f"oauth={','.join(oauth_servers) if oauth_servers else 'off'}",
@@ -2781,6 +2850,12 @@ def _connect_mcp_clients(
             "idempotency_key_carrier": getattr(
                 args, "mcp_idempotency_key_carrier", "meta"
             ),
+            "allow_tasks": bool(getattr(args, "mcp_tasks", False)),
+            "task_store_path": _mcp_task_store_path(args),
+            "task_poll_timeout_ms": getattr(
+                args, "mcp_task_poll_timeout_ms", 300_000
+            ),
+            "task_max_polls": getattr(args, "mcp_task_max_polls", 600),
             "seccomp": getattr(args, "mcp_seccomp", "auto"),
             "network": getattr(args, "mcp_network", "denied"),
             "filesystem": getattr(args, "mcp_filesystem", "unconfined"),
@@ -2892,6 +2967,12 @@ def _connect_mcp_clients(
                 "idempotency_header": bool(
                     getattr(args, "mcp_idempotency_key_header", False)
                 ),
+                "allow_tasks": bool(getattr(args, "mcp_tasks", False)),
+                "task_store_path": _mcp_task_store_path(args),
+                "task_poll_timeout_ms": getattr(
+                    args, "mcp_task_poll_timeout_ms", 300_000
+                ),
+                "task_max_polls": getattr(args, "mcp_task_max_polls", 600),
                 "network": "allowed",
                 "workspace_root": Path(args.workspace).resolve(),
             }
@@ -3015,6 +3096,7 @@ def _resolve_mcp_servers(
 
     Nothing is started here; `_run()` connects them only once it knows the run is real.
     """
+    _validate_mcp_task_options(args)
     mcp_http = _parse_mcp_http_servers(args)
     config_requested = str(getattr(args, "mcp_config", "off") or "off") != "off"
     if (

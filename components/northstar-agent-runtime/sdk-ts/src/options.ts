@@ -82,6 +82,14 @@ export type McpOptions = {
   allowSensitiveInput?: boolean;
   allowRoots?: boolean;
   maxRounds?: number;
+  /** Opt into the official io.modelcontextprotocol/tasks extension. */
+  tasks?: boolean;
+  /** Absolute directory for durable task handles; requires `tasks: true`. */
+  taskStore?: string;
+  /** Poll deadline for one task, 100..3600000 ms; requires `tasks: true`. */
+  taskPollTimeoutMs?: number;
+  /** Maximum tasks/get requests for one call, 1..10000; requires `tasks: true`. */
+  taskMaxPolls?: number;
 };
 
 export type SidecarOptions = {
@@ -233,6 +241,10 @@ const MCP_FLAGS: Record<keyof McpOptions, string> = {
   allowSensitiveInput: "--mcp-allow-sensitive-input",
   allowRoots: "--mcp-allow-roots",
   maxRounds: "--mcp-max-rounds",
+  tasks: "--mcp-tasks",
+  taskStore: "--mcp-task-store",
+  taskPollTimeoutMs: "--mcp-task-poll-timeout-ms",
+  taskMaxPolls: "--mcp-task-max-polls",
 };
 
 const SIDECAR_FLAGS: Record<keyof SidecarOptions, string> = {
@@ -565,6 +577,27 @@ function appendMcp(mcp: McpOptions, options: RunOptions, argv: string[]): void {
     if (value === undefined) continue;
     if (typeof value !== "boolean") fail(`${MCP_FLAGS[key]} expects a boolean`);
     if (value) argv.push(MCP_FLAGS[key]);
+  }
+  if (mcp.tasks !== undefined) {
+    if (typeof mcp.tasks !== "boolean") fail(`${MCP_FLAGS.tasks} expects a boolean`);
+    if (mcp.tasks) argv.push(MCP_FLAGS.tasks);
+  }
+  if (mcp.taskStore !== undefined) {
+    if (mcp.tasks !== true) fail("`mcp.taskStore` requires `mcp.tasks: true` (a handle store is not a silent opt-in)");
+    const value = checkString(mcp.taskStore, MCP_FLAGS.taskStore);
+    if (!value.startsWith("/")) fail(`${MCP_FLAGS.taskStore} must be an absolute path`);
+    push(value, MCP_FLAGS.taskStore, argv);
+  }
+  if (mcp.taskPollTimeoutMs !== undefined) {
+    if (mcp.tasks !== true) fail("`mcp.taskPollTimeoutMs` requires `mcp.tasks: true`");
+    push(checkNumber(mcp.taskPollTimeoutMs, MCP_FLAGS.taskPollTimeoutMs, { min: 100, max: 3_600_000, integer: true }), MCP_FLAGS.taskPollTimeoutMs, argv);
+  }
+  if (mcp.taskMaxPolls !== undefined) {
+    if (mcp.tasks !== true) fail("`mcp.taskMaxPolls` requires `mcp.tasks: true`");
+    push(checkNumber(mcp.taskMaxPolls, MCP_FLAGS.taskMaxPolls, { min: 1, max: 10_000, integer: true }), MCP_FLAGS.taskMaxPolls, argv);
+  }
+  if (mcp.tasks === true && mcp.protocol === "legacy") {
+    fail("`mcp.tasks` requires the modern protocol generation; legacy has no Tasks extension");
   }
   if (mcp.elicitAnswers !== undefined) {
     if (mcp.elicit !== true) fail("`mcp.elicitAnswers` requires `mcp.elicit: true` (answering is opt-in, not a side effect of supplying answers)");

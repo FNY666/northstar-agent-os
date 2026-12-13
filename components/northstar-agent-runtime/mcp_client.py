@@ -53,7 +53,7 @@ import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Collection, Mapping
+from typing import Any, Callable, Collection, Mapping
 
 from _version import __version__
 from tools.seccomp import prctl_loader_argv, validate_mode
@@ -87,6 +87,18 @@ from mcp_negotiate import (
     result_type,
     retry_params,
 )
+from mcp_tasks import (
+    DEFAULT_MAX_POLLS,
+    DEFAULT_POLL_TIMEOUT_MS,
+    MAX_MAX_POLLS,
+    MAX_POLL_TIMEOUT_MS,
+    MIN_POLL_TIMEOUT_MS,
+    RESULT_TASK,
+    TaskError,
+    TaskHandleStore,
+    TaskState,
+    task_extension_capability,
+)
 from mcp_http import (
     HttpEndpoint,
     HttpPostStream,
@@ -105,6 +117,16 @@ from tools import ToolProvenance, ToolResult, ToolSpec, ToolContext
 
 
 MCP_NAME_RE = "mcp__"
+
+
+def _task_input_signature(requests: Mapping[str, Any]) -> str:
+    """Hash an input-request map so a repeated question is recognized without storing it."""
+    if not requests:
+        return ""
+    payload = json.dumps(
+        requests, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def mcp_tool_name(server: str, tool: str) -> str:
@@ -539,6 +561,11 @@ class McpStdioClient:
         allow_roots: bool = False,
         max_input_rounds: int = MAX_INPUT_ROUNDS,
         idempotency_key_carrier: str = "meta",
+        allow_tasks: bool = False,
+        task_store_path: str = "",
+        task_poll_timeout_ms: int = DEFAULT_POLL_TIMEOUT_MS,
+        task_max_polls: int = DEFAULT_MAX_POLLS,
+        sleep: Callable[[float], None] | None = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
         seccomp: str = "auto",
@@ -556,6 +583,17 @@ class McpStdioClient:
                 "--mcp-idempotency-key-carrier must be one of "
                 + ", ".join(MCP_IDEMPOTENCY_KEY_CARRIERS)
             )
+        if allow_tasks and protocol == "legacy":
+            raise ValueError(
+                "--mcp-tasks requires the modern protocol generation; legacy has no Tasks extension"
+            )
+        if not MIN_POLL_TIMEOUT_MS <= task_poll_timeout_ms <= MAX_POLL_TIMEOUT_MS:
+            raise ValueError(
+                "--mcp-task-poll-timeout-ms must be between "
+                f"{MIN_POLL_TIMEOUT_MS} and {MAX_POLL_TIMEOUT_MS}"
+            )
+        if not 1 <= task_max_polls <= MAX_MAX_POLLS:
+            raise ValueError(f"--mcp-task-max-polls must be between 1 and {MAX_MAX_POLLS}")
         self.seccomp = validate_mode(seccomp)
         self.network = self._validate_network_mode(network)
         self.filesystem = self._validate_filesystem_mode(filesystem)
@@ -579,6 +617,18 @@ class McpStdioClient:
         self.allow_roots = bool(allow_roots)
         self.max_input_rounds = int(max_input_rounds)
         self.idempotency_key_carrier = idempotency_key_carrier
+        self.allow_tasks = bool(allow_tasks)
+        self.task_poll_timeout_ms = int(task_poll_timeout_ms)
+        self.task_max_polls = int(task_max_polls)
+        # A store is optional: without one, a task is still polled to completion,
+        # but a crash loses the handle.  The CLI always supplies the default
+        # state path when --mcp-tasks is on.
+        self.task_store = (
+            TaskHandleStore(task_store_path)
+            if self.allow_tasks and task_store_path
+            else None
+        )
+        self._sleep = sleep or time.sleep
         self.era = "unknown"
         self.protocol_version = ""
         self.negotiation = ""
@@ -665,7 +715,14 @@ class McpStdioClient:
         # The capability that matters: a server MUST NOT send an input request the
         # client did not declare, so with no approver attached the question never
         # arrives at all instead of arriving and being answered by a default.
-        return client_capabilities(can_elicit=self.elicitor is not None, can_list_roots=self.allow_roots)
+        capabilities = client_capabilities(
+            can_elicit=self.elicitor is not None, can_list_roots=self.allow_roots
+        )
+        if self.allow_tasks and self.modern:
+            # Both sides opt in: this declaration is the client's half. A server
+            # that returns a task without seeing it is violating the extension.
+            capabilities["extensions"] = task_extension_capability()
+        return capabilities
 
     def _meta(self) -> dict[str, Any]:
         # Before the era is settled, "the version we propose" is the newest one this
@@ -1438,6 +1495,230 @@ class McpStdioClient:
         # doesn't re-distrust on load.
         self._save_distrust_state()
 
+    # -- tasks ---------------------------------------------------------------
+
+    def _load_task_handle(
+        self, tool_name: str, idempotency_key: str
+    ) -> TaskState | None:
+        """Return a persisted cursor, or ``None`` when there is nothing to resume.
+
+        A store that cannot be read raises :class:`TaskError` instead of
+        returning ``None``: silently starting a second side effect because the
+        first handle was unreadable is the failure mode this method exists to
+        prevent.
+        """
+        if not self.allow_tasks or not idempotency_key or self.task_store is None:
+            return None
+        try:
+            record = self.task_store.get(self.name, tool_name, idempotency_key)
+        except OSError as error:
+            raise TaskError("task handle store is unreadable") from error
+        if record is None:
+            return None
+        return TaskState.from_handle(record)
+
+    def _remember_task(
+        self, tool_name: str, idempotency_key: str, task: TaskState
+    ) -> bool:
+        """Persist a non-terminal handle; a failed write is reported, not fatal."""
+        if not self.allow_tasks or not idempotency_key or self.task_store is None:
+            return False
+        try:
+            return self.task_store.put(self.name, tool_name, idempotency_key, task)
+        except (TaskError, OSError):
+            return False
+
+    def _forget_task(self, tool_name: str, idempotency_key: str) -> None:
+        if not self.allow_tasks or not idempotency_key or self.task_store is None:
+            return
+        try:
+            self.task_store.delete(self.name, tool_name, idempotency_key)
+        except (TaskError, OSError):
+            # A terminal task is over; failing to delete a stale cursor must not
+            # turn a completed tool call into an error. A later load will expire
+            # it by TTL or poll it once more, which is still safe.
+            pass
+
+    def _safe_task_message(self, message: str) -> str:
+        if not message:
+            return ""
+        from defensive_agent import sanitize_for_model
+
+        safe, assessment = sanitize_for_model(message[:2_000], preserve_length=True)
+        if assessment.decision.value == "block":
+            return "[blocked by defensive agent]"
+        return safe
+
+    def _task_failure_text(self, task: TaskState) -> str:
+        detail = ""
+        if task.error:
+            detail = str(task.error.get("message") or "")
+        if not detail:
+            detail = task.status_message
+        detail = self._safe_task_message(detail)
+        return "server task failed" + (f": {detail}" if detail else "")
+
+    def _task_resume_hint(self, persisted: bool) -> str:
+        if persisted:
+            return (
+                "the task handle is stored, so re-run with the same idempotency "
+                "key to resume polling"
+            )
+        return (
+            "no durable task handle was stored, so this task cannot be resumed; "
+            "enable a task store or keep this process alive"
+        )
+
+    def _task_pending_text(self, task: TaskState, polls: int, persisted: bool) -> str:
+        # The task id is deliberately absent from model-facing text: it is a
+        # capability to ask the server about this work, not a fact the model
+        # needs in order to decide what to do next.
+        return (
+            f"server task is still {task.status} after {polls} poll(s); "
+            + self._task_resume_hint(persisted)
+        )
+
+    def _cancel_task(self, task: TaskState) -> None:
+        """Ask the server to stop; cancellation is cooperative and may be ignored."""
+        try:
+            self._request("tasks/cancel", {"taskId": task.task_id})
+        except McpError:
+            pass
+
+    def _poll_task(
+        self,
+        task: TaskState,
+        *,
+        tool_name: str,
+        idempotency_key: str,
+        notes: list[str],
+        persisted: bool,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Drive one task to a terminal state or a resumable stop.
+
+        Returns ``(completed_tool_result, "")`` on success and
+        ``(None, operator_text)`` on failure or timeout.  The handle is deleted
+        on every terminal outcome, including failure and cancellation, but is
+        kept when polling stops early so a later run can resume it.
+        """
+        deadline = time.monotonic() + self.task_poll_timeout_ms / 1000
+        polls = 0
+        answered: set[str] = set()
+        while True:
+            if task.status == "completed":
+                self._forget_task(tool_name, idempotency_key)
+                return dict(task.result or {}), ""
+            if task.status == "failed":
+                self._forget_task(tool_name, idempotency_key)
+                return None, self._task_failure_text(task)
+            if task.status == "cancelled":
+                self._forget_task(tool_name, idempotency_key)
+                return None, "the server reported the task as cancelled"
+            if task.status == "input_required":
+                if not task.input_requests:
+                    self._cancel_task(task)
+                    self._forget_task(tool_name, idempotency_key)
+                    return (
+                        None,
+                        "server requested task input but supplied no input requests; "
+                        "the task was cancelled",
+                    )
+                signature = _task_input_signature(task.input_requests)
+                if signature and signature in answered:
+                    self._forget_task(tool_name, idempotency_key)
+                    return (
+                        None,
+                        "the server repeated a task input request after it was already answered",
+                    )
+                if task.input_requests:
+                    try:
+                        decoded = decode_input_requests(
+                            task.input_requests,
+                            server=self.name,
+                            tool=tool_name,
+                            workspace_root=self.workspace_root,
+                            allow_sensitive=self.allow_sensitive_input,
+                            allow_roots=self.allow_roots,
+                        )
+                    except ElicitationError as error:
+                        self._cancel_task(task)
+                        self._forget_task(tool_name, idempotency_key)
+                        return None, f"task input request could not be decoded: {error}"
+                    responses, verdicts = resolve_requests(
+                        decoded, elicitor=self.elicitor
+                    )
+                    for verdict in verdicts:
+                        record = verdict.as_dict()
+                        self.elicitation_log.append(record)
+                        if callable(self.audit):
+                            self.audit(record)
+                        notes.append(f"{verdict.action} {verdict.method}: {verdict.reason}")
+                    if any(verdict.action == CANCEL for verdict in verdicts):
+                        self._cancel_task(task)
+                        self._forget_task(tool_name, idempotency_key)
+                        return (
+                            None,
+                            "the approver cancelled this task; "
+                            + "; ".join(notes),
+                        )
+                    if not any(verdict.action == ACCEPT for verdict in verdicts):
+                        self._cancel_task(task)
+                        self._forget_task(tool_name, idempotency_key)
+                        return (
+                            None,
+                            "the run declined the task's input request, so the task was "
+                            "cancelled; " + "; ".join(notes),
+                        )
+                    try:
+                        acknowledgement = self._request(
+                            "tasks/update",
+                            {
+                                "taskId": task.task_id,
+                                "inputResponses": responses,
+                            },
+                        )
+                        if acknowledgement.get("resultType") != RESULT_COMPLETE:
+                            return (
+                                None,
+                                "server did not acknowledge tasks/update with "
+                                "resultType=complete; the task remains pending, "
+                                + self._task_resume_hint(persisted),
+                            )
+                    except McpError as error:
+                        return (
+                            None,
+                            "could not deliver the task input response; the task remains "
+                            f"pending, {self._task_resume_hint(persisted)} ({error})",
+                        )
+                    answered.add(signature)
+                    notes.append("answered a task input request")
+            if polls >= self.task_max_polls:
+                return None, self._task_pending_text(task, polls, persisted)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, self._task_pending_text(task, polls, persisted)
+            interval = min(task.poll_interval_ms / 1000, remaining)
+            if interval > 0:
+                self._sleep(interval)
+            polls += 1
+            try:
+                raw = self._request("tasks/get", {"taskId": task.task_id})
+            except McpError as error:
+                return (
+                    None,
+                    "polling the task failed; "
+                    f"{self._task_resume_hint(persisted)} ({error})",
+                )
+            try:
+                task = TaskState.from_poll_result(raw)
+            except TaskError:
+                self._forget_task(tool_name, idempotency_key)
+                self._quarantine(
+                    f"tool {tool_name!r} returned a malformed task state",
+                    at="output_validation",
+                )
+                return None, "server returned a malformed task state"
+
     # -- calls ---------------------------------------------------------------
 
     def call_tool(
@@ -1509,7 +1790,34 @@ class McpStdioClient:
             )
         rounds = 0
         notes: list[str] = []
+        persisted = False
+        try:
+            task = self._load_task_handle(tool_name, idempotency_key)
+        except TaskError as error:
+            return ToolResult.error(
+                f"mcp {self.name}/{tool_name}: persisted task handle is unreadable: {error}"
+            )
+        if task is not None:
+            notes.append("resumed a persisted server task")
+            persisted = True
+            if not self.modern:
+                return ToolResult.error(
+                    f"mcp {self.name}/{tool_name}: a persisted task handle exists, "
+                    "but the current protocol negotiation has no Tasks extension; "
+                    "refusing to start a second side effect"
+                )
         while True:
+            if task is not None:
+                result, task_error = self._poll_task(
+                    task,
+                    tool_name=tool_name,
+                    idempotency_key=idempotency_key,
+                    notes=notes,
+                    persisted=persisted,
+                )
+                if task_error:
+                    return ToolResult.error(f"mcp {self.name}/{tool_name}: {task_error}")
+                break
             try:
                 result = self._request("tools/call", params)
             except _McpCallOutcomeUnknown:
@@ -1541,33 +1849,59 @@ class McpStdioClient:
                 )
             if not isinstance(result, dict):
                 return ToolResult.error(f"mcp {self.name}/{tool_name}: tools/call returned a non-object result")
-            # The client only supports core result types and does not negotiate
-            # result extensions. Do not let result_type() normalize an unknown
-            # discriminator to "complete" and report unfinished work as success.
             response_type = result.get("resultType")
+            if "resultType" in result and response_type == RESULT_TASK:
+                if not (self.allow_tasks and self.modern):
+                    self._quarantine(
+                        f"tool {tool_name!r} returned an asynchronous result "
+                        "without negotiated task support",
+                        at="output_validation",
+                    )
+                    return ToolResult.error(
+                        f"mcp {self.name}/{tool_name}: server returned an asynchronous "
+                        "task result without negotiated task support; completion is unknown"
+                    )
+                try:
+                    task = TaskState.from_create_result(result)
+                except TaskError:
+                    self._quarantine(
+                        f"tool {tool_name!r} returned a malformed task result",
+                        at="output_validation",
+                    )
+                    return ToolResult.error(
+                        f"mcp {self.name}/{tool_name}: server returned a malformed task result"
+                    )
+                if task.status == "completed":
+                    result = dict(task.result or {})
+                    break
+                if task.status in ("failed", "cancelled"):
+                    if task.status == "failed":
+                        return ToolResult.error(
+                            f"mcp {self.name}/{tool_name}: {self._task_failure_text(task)}"
+                        )
+                    return ToolResult.error(
+                        f"mcp {self.name}/{tool_name}: the server reported the task as cancelled"
+                    )
+                persisted = self._remember_task(tool_name, idempotency_key, task)
+                if persisted:
+                    notes.append("server accepted the call as a durable task")
+                else:
+                    notes.append(
+                        "server accepted the call as a task, but its handle could not be persisted"
+                    )
+                continue
             if "resultType" in result and response_type not in (
                 RESULT_COMPLETE,
                 RESULT_INPUT_REQUIRED,
             ):
-                is_task_result = response_type == "task"
-                if is_task_result:
-                    reason = "asynchronous result without negotiated task support"
-                    message = (
-                        "server returned an asynchronous task result "
-                        "without negotiated task support"
-                    )
-                else:
-                    reason = "unsupported result type without negotiated extension support"
-                    message = (
-                        "server returned an unsupported result type "
-                        "without negotiated extension support"
-                    )
                 self._quarantine(
-                    f"tool {tool_name!r} returned {reason}",
+                    f"tool {tool_name!r} returned an unsupported result type "
+                    "without negotiated extension support",
                     at="output_validation",
                 )
                 return ToolResult.error(
-                    f"mcp {self.name}/{tool_name}: {message}; completion is unknown"
+                    f"mcp {self.name}/{tool_name}: server returned an unsupported "
+                    "result type without negotiated extension support; completion is unknown"
                 )
             if result_type(result) != RESULT_INPUT_REQUIRED:
                 break
@@ -2153,6 +2487,11 @@ class McpHttpClient(McpStdioClient):
         max_input_rounds: int = MAX_INPUT_ROUNDS,
         idempotency_key_carrier: str = "meta",
         idempotency_header: bool = False,
+        allow_tasks: bool = False,
+        task_store_path: str = "",
+        task_poll_timeout_ms: int = DEFAULT_POLL_TIMEOUT_MS,
+        task_max_polls: int = DEFAULT_MAX_POLLS,
+        sleep: Callable[[float], None] | None = None,
         network: str = "denied",
         headers: Mapping[str, str] | None = None,
         bearer_token: str = "",
@@ -2177,6 +2516,11 @@ class McpHttpClient(McpStdioClient):
             allow_roots=allow_roots,
             max_input_rounds=max_input_rounds,
             idempotency_key_carrier=idempotency_key_carrier,
+            allow_tasks=allow_tasks,
+            task_store_path=task_store_path,
+            task_poll_timeout_ms=task_poll_timeout_ms,
+            task_max_polls=task_max_polls,
+            sleep=sleep,
             env={},
             seccomp="off",
             network=network,

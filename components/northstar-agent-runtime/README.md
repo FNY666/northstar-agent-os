@@ -774,6 +774,58 @@ configuration importer still refuses `oauth`/`oauthClientId` fields, because a
 repository file must not silently choose an authorization flow; use the
 explicit CLI flags above.
 
+### MCP Tasks: durable long-running calls
+
+The 2026-07-28 Tasks extension (`io.modelcontextprotocol/tasks`) lets a server
+answer `tools/call` with `resultType: "task"` instead of a final result. This is
+an explicit opt-in, and only on the modern generation:
+
+```sh
+python3 -m cli run --workspace . --prompt "run the migration" \
+  --mcp-server "jobs=python3 /opt/mcp/jobs_server.py" \
+  --mcp-tasks \
+  --mcp-task-store /var/lib/northstar/mcp-tasks \
+  --allow-tool mcp__jobs__migrate
+```
+
+With `--mcp-tasks`, the client advertises the extension in every request's
+per-request capabilities. When a call returns a task handle, it polls
+`tasks/get`, honours the server's `pollIntervalMs` (clamped to 10 ms–30 s), and
+stops at `--mcp-task-poll-timeout-ms` (default 300000, range
+100–3600000) or `--mcp-task-max-polls` (default 600, range 1–10000). A
+`completed` task's `result` is then processed exactly like a synchronous tool
+result: `isError`, `structuredContent`/`outputSchema` validation, content
+flattening, provenance and the defensive sanitizer all still apply. `failed`
+and `cancelled` tasks become governed errors; `tasks/result` and `tasks/list`
+do not exist in this generation and are never sent.
+
+`input_required` is the one place a task can ask for more than a result. Its
+`inputRequests` go through the same elicitation gate as an ordinary MRTR round:
+with no `--mcp-elicit` approver every request is declined, and the client sends
+`tasks/cancel` rather than guessing an answer. An accepted answer is delivered
+with `tasks/update`; the server must acknowledge it with `resultType:
+"complete"`. The client refuses to answer the same input request twice, and a
+malformed task state quarantines the server like any other output-validation
+failure. An `input_required` state with no actual requests is treated as a
+server bug: the task is cancelled instead of being polled forever.
+
+The task handle is durable. `--mcp-task-store` names an absolute directory
+(default `$XDG_STATE_HOME/northstar/mcp-tasks`, or
+`~/.local/state/northstar/mcp-tasks`); the directory is 0700 and the JSON
+handle file is 0600 and atomically replaced. Handles are keyed by
+`server + tool + idempotency key`, and the key itself is hashed, never stored.
+Only non-terminal tasks are kept. A later call with the same key loads the
+handle and polls `tasks/get` **without sending `tools/call` again**, which is
+what makes a client crash or a bounded poll window resumable. Terminal tasks
+are deleted before their result is returned. A zero/expired `ttlMs` is not
+persisted. If the process crashes after the server created the task but before
+the handle was written, a retry can still duplicate the work: the durable
+store narrows that window, it does not replace receiver-side deduplication.
+Corrupt handle files, group/world-readable files or directories, and symlinked
+store directories fail closed before a second side effect is attempted. The
+task id is not placed in model-facing text; it is a capability to ask the
+server about the work, not a fact the model needs.
+
 Tool parameters annotated with `x-mcp-header` are mirrored as
 `Mcp-Param-{name}` using the specification's Base64 sentinel when a value is
 not header-safe. A tool with an invalid annotation is excluded from that
@@ -2151,6 +2203,7 @@ size (`result_chars`), so truncation is visible instead of inferred.
 | `mcp_idempotency.py`| server-side reference ledger for MCP dispatch: atomic reserve, replay, conflict, in-flight, outcome-unknown, TTL; not imported by the client |
 | `mcp_config.py`     | import stdio or modern HTTP MCP servers a workspace declares (`.mcp.json` and the host dialects), redact secrets, and say what was refused |
 | `mcp_negotiate.py`  | MCP generation rules as pure functions: `server/discover` era detection, version selection, per-request `_meta`, MRTR round planning |
+| `mcp_tasks.py`      | Tasks extension wire contract and durable handle store: `CreateTaskResult`/`tasks/get` validation, poll-interval clamping, 0600 hashed-key records |
 | `mcp_elicitation.py`| remote input requests decoded, bounded and routed to the approval gate: what may be answered, what is always declined, and what the audit records |
 | `audit_export.py`   | transcript replay as the canonical NDJSON audit feed (`audit.ndjson/1`)      |
 | `events.py`         | public event vocabulary: `event_to_dict` shapes + result `EXIT_CODES` |

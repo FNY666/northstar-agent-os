@@ -118,6 +118,11 @@ The traps a reader of the type alone would not guess, all of them inherited from
 - **`mcp.idempotencyKeyHeader` is a separate opt-in**, compiling to
   `--mcp-idempotency-key-header`. It adds the non-standard `Idempotency-Key` HTTP header
   only for HTTP servers whose receiver explicitly deduplicates that header.
+- **`mcp.tasks` opts into the official Tasks extension**, and is modern-generation only.
+  `taskStore` (an absolute path), `taskPollTimeoutMs` (100..3600000) and `taskMaxPolls`
+  (1..10000) require `tasks: true`; they are not silent side effects of each other. The
+  store holds non-terminal handles at 0600 in a 0700 directory, so a later run with the
+  same content-bound idempotency key polls `tasks/get` instead of repeating `tools/call`.
 - **`resumeRecord` needs `resumeFrom`**, and `contextFile` excludes `noProjectContext`.
 - **`retry: { enabled: false }` is the only spelling of `--no-retry`**; `true` means "leave the
   policy alone", not "retry everything".

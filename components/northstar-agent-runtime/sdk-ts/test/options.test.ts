@@ -209,6 +209,10 @@ test("MCP: servers, protocol, elicitation gating, and the config declaration", (
       elicitAnswers: { confirm: { action: "accept", content: { ok: true } } },
       allowRoots: true,
       maxRounds: 2,
+      tasks: true,
+      taskStore: "/tmp/northstar/tasks",
+      taskPollTimeoutMs: 120_000,
+      taskMaxPolls: 120,
     },
   });
   assert.equal(argv.filter((a) => a === "--mcp-server").length, 2);
@@ -227,6 +231,10 @@ test("MCP: servers, protocol, elicitation gating, and the config declaration", (
   assert.equal(flagValue(argv, "--mcp-elicit-answers"), '{"confirm":{"action":"accept","content":{"ok":true}}}');
   assert.equal(flagValue(argv, "--mcp-config"), "/tmp/.mcp.json");
   assert.equal(flagValue(argv, "--mcp-max-rounds"), "2");
+  assert.ok(argv.includes("--mcp-tasks"));
+  assert.equal(flagValue(argv, "--mcp-task-store"), "/tmp/northstar/tasks");
+  assert.equal(flagValue(argv, "--mcp-task-poll-timeout-ms"), "120000");
+  assert.equal(flagValue(argv, "--mcp-task-max-polls"), "120");
 
   assert.throws(() => argvOf({ prompt: "p", mcp: { elicitAnswers: {} } }), /requires `mcp.elicit: true`/);
   assert.throws(() => argvOf({ prompt: "p", mcp: { maxRounds: 0 } }), /expects a value >= 1/);
@@ -242,6 +250,10 @@ test("MCP: servers, protocol, elicitation gating, and the config declaration", (
   );
   assert.throws(() => argvOf({ prompt: "p", mcp: { protocol: "2024-01-01" } }), /must be one of auto, legacy, modern/);
   assert.throws(() => argvOf({ prompt: "p", mcp: { config: "yes" } }), /expects "off", "auto", or a path/);
+  assert.throws(() => argvOf({ prompt: "p", mcp: { taskStore: "/tmp/t" } }), /requires `mcp.tasks: true`/);
+  assert.throws(() => argvOf({ prompt: "p", mcp: { tasks: true, taskStore: "relative" } }), /must be an absolute path/);
+  assert.throws(() => argvOf({ prompt: "p", mcp: { tasks: true, taskMaxPolls: 0 } }), /expects a value >= 1/);
+  assert.throws(() => argvOf({ prompt: "p", mcp: { tasks: true, protocol: "legacy" } }), /legacy has no Tasks extension/);
   assert.throws(() => argvOf({ prompt: "p", mcp: { bogus: 1 } }), /northstar mcp options: unknown option\(s\) bogus/);
   for (const value of ["off", "auto"]) {
     assert.equal(flagValue(argvOf({ prompt: "p", mcp: { config: value } }), "--mcp-config"), value);

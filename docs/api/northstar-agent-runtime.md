@@ -8601,6 +8601,47 @@ Add the explicit ``northstar mcp auth`` action to the mcp verb.
 
 CLI handler for ``northstar mcp auth``.
 
+### `mcp_tasks`
+
+Source: `components/northstar-agent-runtime/mcp_tasks.py`
+
+MCP Tasks extension (``io.modelcontextprotocol/tasks``) client primitives.
+
+#### `TaskError`
+
+A task result that violates the extension schema.
+
+#### `task_extension_capability()`
+
+The ``extensions`` map a client declares when it opts into Tasks.
+
+#### `TaskState`
+
+One validated task snapshot from ``CreateTaskResult`` or ``tasks/get``.
+
+- `terminal` (property)
+- `from_create_result(result: Mapping[str, Any])`
+  - Validate a ``resultType: "task"`` answer to an ordinary request.
+- `from_poll_result(result: Mapping[str, Any])`
+  - Validate a ``tasks/get`` answer (``resultType: "complete"``).
+- `from_handle(record: Mapping[str, Any])`
+  - Rebuild a polling cursor from a persisted handle.
+#### `task_handle_key(server: str, tool: str, idempotency_key: str)`
+
+Hash the (server, tool, idempotency key) triple into a store key.
+
+#### `default_task_store_path()`
+
+``$XDG_STATE_HOME/northstar/mcp-tasks`` with the same rules as OAuth.
+
+#### `TaskHandleStore`
+
+A 0600, atomically replaced JSON map of resumable task handles.
+
+- `get(server: str, tool: str, idempotency_key: str)`
+- `put(server: str, tool: str, idempotency_key: str, task: TaskState)`
+  - Store a resumable handle and report whether a restart could use it.
+- `delete(server: str, tool: str, idempotency_key: str)`
 ### `decision_model`
 
 Source: `components/northstar-agent-runtime/decision_model.py`
