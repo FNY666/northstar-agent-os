@@ -2578,7 +2578,11 @@ def _mcp_oauth_token_store_path(args: argparse.Namespace) -> str:
 
 def _mcp_task_store_path(args: argparse.Namespace) -> str:
     """The durable task-handle directory, normalized but never created here."""
-    raw = str(getattr(args, "mcp_task_store", "") or "").strip()
+    value = getattr(args, "mcp_task_store", "")
+    # Tests and embedders may pass a mock namespace; only an actual string is
+    # a configured path.  Treating a mock as a relative path would make a
+    # harmless test double look like an unsafe store location.
+    raw = value.strip() if isinstance(value, str) else ""
     if raw:
         path = Path(raw).expanduser()
         if not path.is_absolute():
