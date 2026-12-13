@@ -550,6 +550,7 @@ EXCLUSION_REASON_KINDS: tuple[str, ...] = (
     "generated-artifact",
     "shared-internal-base",
     "numbered-probe-family",
+    "scratch-utility-family",
     "ops-bookkeeping",
     "policy-mechanism",
     "sandbox-config",
@@ -566,6 +567,7 @@ EXCLUSION_REASON_KINDS: tuple[str, ...] = (
 #: depends on dict or set iteration order.
 EXCLUSION_REASON_PRECEDENCE: tuple[str, ...] = (
     "numbered-probe-family",
+    "scratch-utility-family",
     "generated-artifact",
     "shared-internal-base",
     "ops-bookkeeping",
@@ -597,6 +599,30 @@ class ExclusionFamily:
         return tuple(f"{self.stem}_{index:02d}" for index in range(self.first, self.last + 1))
 
 
+#: The reason a family carries is DERIVED from its members, not declared beside
+#: them.  A probe family is a series of numbered *probes*; a scratch family is
+#: a series of numbered *utility generators*.  The two are told apart by a
+#: property every member of a family shares and every member of the other kind
+#: of family lacks.
+#:
+#: The property is the **schema pin**.  A probe module states the schema its
+#: output conforms to -- ``SCHEMA_PIN = "northstar.<name>.v1"`` -- because a
+#: probe's result is consumed by something that checks the shape.  A scratch
+#: generator states no schema: it is a utility, not a contract.
+#:
+#: Measured over all fifteen families, the split is exact: every one of the
+#: thirteen probe families has a schema pin on **every** member, and the two
+#: scratch families (``ba``, ``sm2``) have one on **none** of theirs.  See
+#: ``docs/design/exclusion-reasons.md`` §2.2 for the measurement.
+#:
+#: The consequence is that a family's reason cannot drift: a new ``ba_51`` that
+#: grew a schema pin would be classified as a probe, and a new ``tool_system_31``
+#: without one would be classified as scratch, in both cases without anybody
+#: editing this file.
+SCRATCH_FAMILY_REASON = "scratch-utility-family"
+PROBE_FAMILY_REASON = "numbered-probe-family"
+
+
 #: The numbered families of sibling modules in the runtime.
 #:
 #: Each entry was measured against the filesystem: every member named here is
@@ -608,7 +634,7 @@ EXCLUSION_FAMILIES: tuple[ExclusionFamily, ...] = (
         "Red-team attack probes, one per attack shape.",
     ),
     ExclusionFamily(
-        "ba", "ba", 1, 50, "numbered-probe-family",
+        "ba", "ba", 1, 50, SCRATCH_FAMILY_REASON,
         "Scratch utility modules from the benchmark-authoring batch.",
     ),
     ExclusionFamily(
@@ -652,7 +678,7 @@ EXCLUSION_FAMILIES: tuple[ExclusionFamily, ...] = (
         "Runtime isolation: seccomp, AppArmor, SELinux and sibling profiles.",
     ),
     ExclusionFamily(
-        "sm2", "sm2", 1, 30, "numbered-probe-family",
+        "sm2", "sm2", 1, 30, SCRATCH_FAMILY_REASON,
         "Scratch string-utility modules from the second mock batch.",
     ),
     ExclusionFamily(
@@ -757,6 +783,33 @@ def _has_design_tag(component: str, name: str) -> bool:
     return bool(re.search(r"\(D-(?:IN|OUT)-\d+", parts[1]))
 
 
+def _has_schema_pin(component: str, name: str) -> bool:
+    """Whether the module declares a schema pin.
+
+    A schema pin is a module-level constant whose name ends in
+    ``SCHEMA_PIN``: the shape of the record the module emits, stated by the
+    module itself.  It is read with the AST rather than with a substring
+    search, so a module that *mentions* ``SCHEMA_PIN`` in a docstring or a
+    comment is not counted as declaring one.
+    """
+    source = _module_source(component, name)
+    if not source:
+        return False
+    try:
+        tree = ast.parse(source, filename=name)
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id.endswith("SCHEMA_PIN"):
+                    return True
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id.endswith("SCHEMA_PIN"):
+                return True
+    return False
+
+
 def _family_for(component: str, name: str) -> ExclusionFamily | None:
     """The family a module belongs to, if any."""
     if component != "northstar-agent-runtime":
@@ -765,6 +818,53 @@ def _family_for(component: str, name: str) -> ExclusionFamily | None:
         if name in family.member_names():
             return family
     return None
+
+
+def family_reason(component: str, family: ExclusionFamily) -> str | None:
+    """The reason a family's members share, or ``None`` when they disagree.
+
+    A family is a probe series or a scratch-utility series, and the two are
+    told apart by the **schema pin**: every member of a probe family declares
+    one (a probe's output has a shape something else checks), and no member
+    of a scratch family does (a utility has no contract).
+
+    The reason is derived from the members rather than read from
+    ``ExclusionFamily.reason``, so a family cannot be *declared* to be one
+    kind of thing while its modules are another.  The declared ``reason`` is
+    kept as the family's stated intent, and the guard
+    ``test_a_family_s_reason_matches_what_its_members_show`` holds the two
+    to each other.
+
+    ``None`` means the family's members disagree -- some pinned, some not.
+    That is not a thing to resolve by guessing: it means one member changed
+    character, and the guard reports it.
+    """
+    pinned = [
+        _has_schema_pin(component, member)
+        for member in family.member_names()
+        if _module_source(component, member)
+    ]
+    if not pinned:
+        # Every member is absent from disk; nothing to derive from.
+        return None
+    if all(pinned):
+        return PROBE_FAMILY_REASON
+    if not any(pinned):
+        return SCRATCH_FAMILY_REASON
+    return None
+
+
+def module_family_reason(component: str, name: str) -> str:
+    """The reason a family member carries, derived from the member itself.
+
+    This is the narrowest derivation there is: the module is read, and its
+    own schema pin decides whether it is a probe or a scratch utility.  One
+    member changing character therefore changes only that member's reason --
+    it does not drag the other forty-nine with it.
+    """
+    if _has_schema_pin(component, name):
+        return PROBE_FAMILY_REASON
+    return SCRATCH_FAMILY_REASON
 
 
 def exclusion_reason_kinds(component: str, name: str) -> list[str]:
@@ -796,8 +896,14 @@ def _matching_reason_kinds(component: str, name: str) -> set[str]:
     """
     kinds: set[str] = set()
 
-    if _family_for(component, name) is not None:
-        kinds.add("numbered-probe-family")
+    family = _family_for(component, name)
+    if family is not None:
+        # The reason is read from the MEMBER, so one module changing
+        # character changes only its own reason.  Whether the family's
+        # members agree with each other is a question for the guard
+        # (``test_a_family_s_reason_matches_what_its_members_show``), not
+        # something the derivation has to paper over.
+        kinds.add(module_family_reason(component, name))
 
     named = EXCLUSION_NAMED.get(component, {}).get(name)
     if named is not None:
@@ -809,7 +915,8 @@ def _matching_reason_kinds(component: str, name: str) -> set[str]:
         kinds.add("probe-corpus")
     if name.endswith("_mock"):
         kinds.add("mock-stand-in")
-    if _has_design_tag(component, name) and "numbered-probe-family" not in kinds \
+    if _has_design_tag(component, name) and PROBE_FAMILY_REASON not in kinds \
+            and SCRATCH_FAMILY_REASON not in kinds \
             and "mock-stand-in" not in kinds:
         kinds.add("guard-detector")
 

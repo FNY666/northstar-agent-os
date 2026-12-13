@@ -183,7 +183,20 @@ _SYSTEM_READ_PATHS = ("/usr", "/bin", "/lib", "/lib64", "/sbin")
 
 
 def _runtime_read_paths() -> tuple[str, ...]:
-    """Existing runtime directories only; never widen to their /opt/home parents."""
+    """Existing runtime directories only; never widen to their /opt/home parents.
+
+    Every path returned here is one that exists on this host.  That is not
+    cosmetic: the pledge loader opens each root with ``O_PATH|O_DIRECTORY``
+    to attach a Landlock rule, and an ``open()`` of a directory that is not
+    there raises ``FileNotFoundError`` and kills the loader with exit 126.
+    A host without ``/lib64`` -- a 32-bit host, or one whose distribution
+    does not provide it -- would therefore fail every pledged subprocess
+    rather than run one.
+
+    The filter lives HERE rather than at each consumer, because the helper's
+    own name and docstring promise "existing runtime directories only" and
+    one consumer (``tools.pledge.filesystem_rules``) does not filter.
+    """
     import os
     import sysconfig
 
@@ -192,7 +205,8 @@ def _runtime_read_paths() -> tuple[str, ...]:
         candidates.extend(os.path.join(prefix, part) for part in ("bin", "lib", "lib64"))
     candidates.extend(sysconfig.get_path(key) for key in ("stdlib", "platstdlib"))
     extra = [os.path.realpath(path) for path in candidates if path and os.path.isdir(path)]
-    return tuple(dict.fromkeys([*_SYSTEM_READ_PATHS, *extra]))
+    existing = [path for path in (*_SYSTEM_READ_PATHS, *extra) if os.path.isdir(path)]
+    return tuple(dict.fromkeys(existing))
 
 
 class LandlockError(ValueError):

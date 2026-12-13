@@ -1,4 +1,4 @@
-# exclusion-reasons — 519 exclusions, 9 reasons
+# exclusion-reasons — 519 exclusions, 10 reasons
 
 Module: (none — this slice changes the documentation generator's data model, not
 a runtime module)
@@ -36,7 +36,7 @@ The other obvious answer is to find a *mechanical* property that separates the
 excluded modules from the published ones.  That was measured and rejected.
 Every candidate property was measured over both populations:
 
-| property | excluded (519) | published (1117) |
+| property | excluded (519) | published (1119) |
 |---|---|---|
 | has an `if __name__ == "__main__"` guard | 97.3 % | 78.7 % |
 | defines `stdlib_only()` | 81.3 % | 22.6 % |
@@ -56,16 +56,17 @@ reason be *derived*.
 
 ### 2.1 A reason is a kind, not a module
 
-`docbuild.EXCLUSION_REASON_KINDS` names nine kinds.  Every excluded module
+`docbuild.EXCLUSION_REASON_KINDS` names ten kinds.  Every excluded module
 lands under exactly one of them, and the landing is **derived** from the
 module — its name, its family stem, or the design tag in its own docstring —
 rather than declared beside it.
 
-A reviewer now checks **9 reasons**, not 519 names:
+A reviewer now checks **10 reasons**, not 519 names:
 
 | reason | modules | what the rule is |
 |---|---|---|
-| `numbered-probe-family` | 385 | the module is a member of a declared numbered family |
+| `numbered-probe-family` | 305 | the module is a member of a declared numbered **probe** family |
+| `scratch-utility-family` | 80 | the module is a member of a declared numbered **scratch-utility** family |
 | `guard-detector` | 49 | the module's docstring carries a `(D-IN-nnn)`/`(D-OUT-nnn)` tag |
 | `probe-corpus` | 35 | the module's name ends in `_probe`/`_probes` |
 | `policy-mechanism` | 19 | named: the module implements a mechanism documented elsewhere |
@@ -101,23 +102,23 @@ anybody adding its name.  This is the property the slice exists to have.
 
 The 15 families, all measured against the filesystem:
 
-| family | index range | members |
-|---|---|---|
-| `attack_extra` | 01..20 | 20 |
-| `ba` | 01..50 | 50 |
-| `crypto_defense` | 01..30 | 30 |
-| `def_extra` | 01..20 | 20 |
-| `inj_variant` | 01..20 | 20 |
-| `input_defense` | 01..30 | 30 |
-| `model_attack` | 01..20 | 20 |
-| `multi_attack` | 01..20 | 20 |
-| `out_def` | 31..50 | 20 |
-| `output_defense` | 08..22 | 15 |
-| `priv_esc` | 01..20 | 20 |
-| `runtime_defense` | 01..30 | 30 |
-| `sm2` | 01..30 | 30 |
-| `state_mgmt` | 01..30 | 30 |
-| `tool_system` | 01..30 | 30 |
+| family | index range | members | reason |
+|---|---|---|---|
+| `attack_extra` | 01..20 | 20 | `numbered-probe-family` |
+| `ba` | 01..50 | 50 | `scratch-utility-family` |
+| `crypto_defense` | 01..30 | 30 | `numbered-probe-family` |
+| `def_extra` | 01..20 | 20 | `numbered-probe-family` |
+| `inj_variant` | 01..20 | 20 | `numbered-probe-family` |
+| `input_defense` | 01..30 | 30 | `numbered-probe-family` |
+| `model_attack` | 01..20 | 20 | `numbered-probe-family` |
+| `multi_attack` | 01..20 | 20 | `numbered-probe-family` |
+| `out_def` | 31..50 | 20 | `numbered-probe-family` |
+| `output_defense` | 08..22 | 15 | `numbered-probe-family` |
+| `priv_esc` | 01..20 | 20 | `numbered-probe-family` |
+| `runtime_defense` | 01..30 | 30 | `numbered-probe-family` |
+| `sm2` | 01..30 | 30 | `scratch-utility-family` |
+| `state_mgmt` | 01..30 | 30 | `numbered-probe-family` |
+| `tool_system` | 01..30 | 30 | `numbered-probe-family` |
 
 Two of these ranges are **not** 1..n, and both are exactly what is on disk:
 `out_def` starts at 31 (01..30 belong to `output_defense`'s numbering
@@ -130,6 +131,46 @@ published.
 the mock batches (`ba_01` is `add_two`; `sm2_01` is `reverse_str`).  They are
 kept as two families because they are two generators, and the description
 says so.
+
+#### 2.2.1 The two scratch families were filed as probe families
+
+The reason a family carries is **derived from its members**, not read from
+the declaration, and the property that decides it is the **schema pin**.
+
+A probe module states the shape of the record it emits
+(`SCHEMA_PIN = "northstar.<name>.v1"`), because a probe's output is consumed
+by something that checks it.  A scratch generator states no schema: it is a
+utility, not a contract.  Measured over all fifteen families, the split is
+exact:
+
+| | families | members with a schema pin |
+|---|---|---|
+| probe families | 13 | **20/20, 30/30, … — every member of every one** |
+| scratch families (`ba`, `sm2`) | 2 | **0 of 50**, **0 of 30** |
+
+Not one probe family has a member without a pin, and not one scratch family
+has a member with one.  The discriminator is therefore exact, and the
+derivation reads the *module*:
+
+```python
+def module_family_reason(component: str, name: str) -> str:
+    if _has_schema_pin(component, name):
+        return PROBE_FAMILY_REASON
+    return SCRATCH_FAMILY_REASON
+```
+
+Before this, the two scratch families were filed under
+`numbered-probe-family`, so a reviewer asking "which modules are probes?"
+was told about 80 string utilities, and the reason itself named them
+"numbered probe family".  The declared `ExclusionFamily.reason` was never
+read by the derivation at all — it was decoration.  Now the declared reason
+and the derived one are held to each other by
+`test_a_family_s_reason_matches_what_its_members_show`, so neither can drift
+from the other.
+
+Because the derivation reads the module, a new `ba_51` is classified as
+scratch with nobody adding its name, and a `ba_52` that *did* declare a
+schema pin would be classified as a probe — which is what it would then be.
 
 ### 2.3 The precedence, and why it had to exist
 
@@ -152,7 +193,7 @@ exclusion stated in the rule itself:
 
 The disjointness is a property of the *classification*, not of today's
 exclusion list, so the test that pins it runs over the **whole public
-surface** (1636 modules), not just the exclusions.  Measured over that
+surface** (1686 modules), not just the exclusions.  Measured over that
 surface: **0 modules match more than one kind**.
 
 `EXCLUSION_REASON_PRECEDENCE` states the order the kinds are considered in,
@@ -194,19 +235,23 @@ temporal_decoupling_probe
 Those are *supported* probes — published precisely because they are the ones
 the API reference should carry.  A rule cannot both classify and decide.
 
-## 3. The tests (18 methods)
+## 3. The tests (22 methods)
 
 `tests/test_exclusion_reasons.py`:
 
 | test | what it pins |
 |---|---|
 | `test_every_exclusion_carries_exactly_one_reason` | every exclusion is classified, and no reason is recorded for a module that is not excluded |
-| `test_every_reason_is_a_declared_kind` | no reason outside the nine declared kinds |
+| `test_every_reason_is_a_declared_kind` | no reason outside the ten declared kinds |
 | `test_the_reason_kinds_are_disjoint` | over the **whole** public surface, no module matches two kinds |
 | `test_the_resolution_is_by_a_stated_precedence_not_by_accident` | the precedence names every kind once, and the recorded reason is the first match |
 | `test_the_grouping_is_derived_not_declared` | the recorded reason is one the module *derives* — no hand-maintained second list |
 | `test_a_new_module_in_a_family_is_grouped_without_being_named` | a family member derives its family's reason |
 | `test_the_derived_grouping_covers_every_exclusion_exactly_once` | no exclusion is left unclassified |
+| `test_a_family_s_reason_matches_what_its_members_show` | a family's declared reason and the reason its members derive are the same |
+| `test_the_reason_is_read_from_the_members_not_from_the_declaration` | a family declared as scratch but whose members are probes still derives the probe reason, and the other way round |
+| `test_the_scratch_families_are_not_classified_as_probe_families` | no `ba_*` or `sm2_*` member carries the probe reason |
+| `test_a_new_scratch_module_is_classified_by_its_members` | a planted `ba_51` is classified as scratch and a planted `ba_52` that declares a schema pin is classified as a probe — without being named |
 | `test_the_runtime_exclusions_are_reviewable_at_the_reason_level` | every declared kind is used, and the counts add up |
 | `test_every_family_matches_the_filesystem_exactly` | each family's declared range is exactly the set of files matching its stem — in both directions |
 | `test_every_family_member_is_excluded_and_nothing_else_is` | a family member is excluded, and is *not* published |

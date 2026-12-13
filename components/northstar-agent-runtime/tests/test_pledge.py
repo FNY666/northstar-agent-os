@@ -17,6 +17,8 @@ import unittest
 import support  # noqa: F401 — puts the runtime root on sys.path
 from support import RuntimeTestCase
 
+from tools import sandbox
+
 from tools.pledge import (
     DEFAULT_SHELL_PLEDGES,
     PROMISES,
@@ -159,11 +161,93 @@ class FilesystemRulesTest(RuntimeTestCase):
         self.assertFalse([r for r in rules if r.path == "/ws/.northstar/tmp"])
 
     def test_runtime_roots_are_always_read_exec(self):
+        from tools.sandbox import _runtime_read_paths
+
         rules = filesystem_rules(frozenset({"stdio"}), workspace="/ws", tmpdir="/t")
-        for root in ("/usr", "/bin", "/lib", "/lib64", "/sbin"):
+        for root in _runtime_read_paths():
             rule = [r for r in rules if r.path == root]
             self.assertEqual(len(rule), 1)
             self.assertTrue(rule[0].access & 0x1)  # EXECUTE
+
+    def test_every_runtime_root_exists_on_this_host(self):
+        # The pledge loader opens each runtime root with O_PATH|O_DIRECTORY to
+        # attach its Landlock rule, and an open() of a directory that is not
+        # there raises FileNotFoundError and kills the loader with exit 126.
+        # So a runtime root that does not exist must never reach the rules.
+        #
+        # This is host-dependent by construction: /lib64 is absent on hosts
+        # that do not provide it, and present on hosts that do.  What must
+        # hold on EVERY host is that the paths handed to the loader all
+        # exist.
+        from tools.sandbox import _runtime_read_paths
+
+        roots = _runtime_read_paths()
+        self.assertTrue(roots, "the runtime must have some readable roots")
+        for root in roots:
+            with self.subTest(root=root):
+                self.assertTrue(os.path.isdir(root), "%s does not exist on this host" % root)
+
+    def test_a_system_path_that_does_not_exist_is_not_offered_to_the_loader(self):
+        # The regression: _runtime_read_paths() returned _SYSTEM_READ_PATHS
+        # unfiltered, so on a host without /lib64 the loader was handed a
+        # path that is not there and died on open().
+        #
+        # The host-independent form of the check: the helper's own promise is
+        # "existing runtime directories only", and every path it returns must
+        # exist.  A path that is absent is offered to neither the loader nor
+        # the rules.
+        from tools.sandbox import _SYSTEM_READ_PATHS, _runtime_read_paths
+
+        roots = set(_runtime_read_paths())
+        for path in _SYSTEM_READ_PATHS:
+            with self.subTest(path=path):
+                if os.path.isdir(path):
+                    self.assertIn(path, roots)
+                else:
+                    self.assertNotIn(path, roots)
+        rules = filesystem_rules(frozenset({"stdio"}), workspace="/ws", tmpdir="/t")
+        for rule in rules:
+            if rule.path in _SYSTEM_READ_PATHS:
+                self.assertTrue(os.path.isdir(rule.path))
+
+    def test_a_system_path_that_is_absent_is_filtered_out_whatever_the_host(self):
+        # The host-independent form of the same rule, and the one that has
+        # teeth on EVERY host: a system path that is not a directory must
+        # not be offered, whatever else the host happens to provide.
+        #
+        # The system paths are replaced by a path that is certainly absent
+        # and one that is certainly present, so the check does not depend on
+        # what this machine provides.  Without the fix the absent one is
+        # returned, and the loader would die on open().
+        from tools.sandbox import _runtime_read_paths
+
+        with tempfile.TemporaryDirectory() as raw:
+            absent = os.path.join(raw, "not-here")
+            present = raw
+            original = sandbox._SYSTEM_READ_PATHS
+            try:
+                sandbox._SYSTEM_READ_PATHS = (absent, present)
+                roots = _runtime_read_paths()
+            finally:
+                sandbox._SYSTEM_READ_PATHS = original
+            self.assertNotIn(absent, roots, "a path that does not exist must be filtered out")
+            self.assertIn(present, roots, "a path that exists must be kept")
+            for root in roots:
+                with self.subTest(root=root):
+                    self.assertTrue(os.path.isdir(root))
+
+    def test_the_rules_offer_the_loader_only_paths_that_exist(self):
+        # The end-to-end shape of the fix: the rules the loader receives
+        # name only directories that are really there, so the loader's
+        # O_PATH|O_DIRECTORY open() cannot fail with FileNotFoundError.
+        from tools.sandbox import _runtime_read_paths
+
+        rules = filesystem_rules(frozenset({"stdio"}), workspace="/ws", tmpdir="/t")
+        roots = [r.path for r in rules if r.path in set(_runtime_read_paths())]
+        self.assertTrue(roots)
+        for path in roots:
+            with self.subTest(path=path):
+                self.assertTrue(os.path.isdir(path))
 
 
 class LandlockProbeTest(RuntimeTestCase):
