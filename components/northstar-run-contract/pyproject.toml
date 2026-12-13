@@ -1,5 +1,17 @@
 [build-system]
-requires = ["setuptools>=61"]
+# The build backend is a RANGE, and the range is the narrowest one that
+# excludes every published setuptools advisory: 84.1.0 is the fix for the
+# newest one (GHSA-xmj3-9gf7-h52w), so a floor below it admits a backend
+# with a known defect.  The floor used to be 61, which admits 154
+# published versions, five of them below that fix.
+#
+# This is a COMPONENT's contract with its build, not CI's choice of a
+# version: CI picks the exact version it builds with, in
+# `build-constraints.lock`, and `scripts/check-build-constraints.py`
+# checks that the locked version satisfies the range declared here and
+# carries a hash.  The range stays a range so that a setuptools release
+# does not force six manifest edits.
+requires = ["setuptools>=84.1.0"]
 build-backend = "setuptools.build_meta"
 
 [project]

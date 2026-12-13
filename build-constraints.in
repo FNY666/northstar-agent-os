@@ -6,12 +6,16 @@
 # component in this repository declares:
 #
 #     [build-system]
-#     requires = ["setuptools>=61"]
+#     requires = ["setuptools>=84.1.0"]
 #
-# so `setuptools>=61` reaches the index on every CI run that installs a
+# so that range reaches the index on every CI run that installs a
 # component, and the version that arrives is whatever the index offers
-# that day.  `setuptools>=61` admits eleven published advisories (the
-# table is in `scripts/check-build-constraints.py`).
+# that day.  The floor is 84.1.0 because that is the fix for the
+# newest published setuptools advisory (GHSA-xmj3-9gf7-h52w): a floor
+# below it admits a backend with a known defect, and the older floor
+# `setuptools>=61` admitted NINE such advisories (the table is in
+# `scripts/check-build-constraints.py`, which now checks each
+# component's own declaration against it).
 #
 # `PIP_CONSTRAINT` does NOT reach pip's isolated build environment --
 # pip 26.2 removed that.  `--build-constraint` and
