@@ -40,6 +40,18 @@ EXPECTED_JOBS = [
     "documentation",
 ]
 
+#: The jobs the OTHER workflows are expected to declare.  A job that
+#: disappears from one of them must not silently stop being guarded
+#: either -- the same reasoning as EXPECTED_JOBS, applied to the
+#: workflows the detector used not to read.
+EXPECTED_JOBS_ELSEWHERE = {
+    "clusterfuzzlite.yml": ["fuzz"],
+    "codeql.yml": ["analyze"],
+    "release.yml": ["release"],
+    "scorecard.yml": ["analysis", "floor"],
+    "semgrep-trivy.yml": ["semgrep", "trivy"],
+}
+
 
 class CiJobTimeoutTests(unittest.TestCase):
     """The rule, against the REAL workflow."""
@@ -69,6 +81,67 @@ class CiJobTimeoutTests(unittest.TestCase):
             % ", ".join(bad),
         )
 
+    def test_every_job_in_every_workflow_declares_a_timeout(self):
+        # The rule is about EVERY CI job, not the ones in one file.  The
+        # detector used to read `test.yml` only, and the `release` job --
+        # the one that creates a GitHub Release -- inherited GitHub's
+        # 360-minute default while the guard reported green.
+        missing = ci_job_timeouts.all_jobs_without_timeout()
+        self.assertEqual(
+            missing,
+            [],
+            "these CI jobs declare no timeout-minutes, so a hanging step "
+            "runs for GitHub's 360-minute default before the job is "
+            "cancelled: %s" % ", ".join(missing),
+        )
+
+    def test_no_job_in_any_workflow_declares_a_nonsensical_timeout(self):
+        bad = ci_job_timeouts.all_jobs_with_nonsensical_timeout()
+        self.assertEqual(
+            bad,
+            [],
+            "a job's timeout-minutes must be a positive number of minutes: %s"
+            % ", ".join(bad),
+        )
+
+    def test_the_detector_reads_every_workflow_and_not_just_one(self):
+        # A detector that found no workflows would read green over every
+        # job in the repository.  The count is pinned so a glob that
+        # stops matching cannot pass unnoticed.
+        names = ci_job_timeouts.all_job_names()
+        self.assertEqual(
+            sorted(names),
+            sorted(EXPECTED_JOBS_ELSEWHERE) + ["test.yml"],
+        )
+
+    def test_the_expected_jobs_in_the_other_workflows_are_still_present(self):
+        names = ci_job_timeouts.all_job_names()
+        for workflow, jobs in EXPECTED_JOBS_ELSEWHERE.items():
+            for job in jobs:
+                with self.subTest(workflow=workflow, job=job):
+                    self.assertIn(workflow, names)
+                    self.assertIn(job, names[workflow])
+
+    def test_the_release_job_is_bounded(self):
+        # The job that creates the GitHub Release is the one with
+        # `contents: write`, and it was the one with no limit.
+        limits = ci_job_timeouts.all_effective_timeout()
+        key = "release.yml:release"
+        self.assertIn(key, limits)
+        self.assertLess(
+            limits[key],
+            ci_job_timeouts.GITHUB_DEFAULT_TIMEOUT_MINUTES,
+            "the release job's limit must be below GitHub's 360-minute "
+            "default, or it does not bound anything",
+        )
+        self.assertGreater(
+            limits[key],
+            1,
+            "the release job's limit must be above its measured workload "
+            "(about 15 seconds of wheel building plus an 8-second doc "
+            "verify), or it fails on a slower runner",
+        )
+
     def test_the_workflow_declares_at_least_the_expected_jobs(self):
         # A scan that stopped finding jobs would pass vacuously.
         self.assertGreaterEqual(
@@ -91,6 +164,27 @@ class CiJobTimeoutTests(unittest.TestCase):
             for name, job in document["jobs"].items()
         }
         self.assertEqual(ci_job_timeouts.job_timeout(), parsed)
+
+    @unittest.skipIf(yaml is None, "PyYAML is not installed")
+    def test_the_detector_agrees_with_a_real_yaml_parser_in_every_workflow(self):
+        # The same independent cross-check, applied to EVERY workflow
+        # rather than to the one the detector was written for.  The
+        # detector reads the workflows with its own indentation-aware
+        # reader; a real YAML parser is an INDEPENDENT implementation of
+        # the same question, so agreement between the two is evidence the
+        # reader is right rather than merely self-consistent.
+        for path in ci_job_timeouts.workflow_paths():
+            with self.subTest(workflow=path.name):
+                with path.open(encoding="utf-8") as handle:
+                    document = yaml.safe_load(handle)
+                parsed = {
+                    name: job.get("timeout-minutes")
+                    for name, job in document["jobs"].items()
+                }
+                self.assertEqual(
+                    ci_job_timeouts.job_timeout(path.read_text(encoding="utf-8")),
+                    parsed,
+                )
 
     @unittest.skipIf(yaml is None, "PyYAML is not installed")
     def test_the_detector_agrees_with_a_real_yaml_parser_on_step_counts(self):
@@ -232,6 +326,46 @@ class GuardUnitTests(unittest.TestCase):
     def test_a_workflow_with_no_jobs_yields_no_missing_timeouts(self):
         workflow = "name: nothing\non: push\n"
         self.assertEqual(ci_job_timeouts.jobs_without_timeout(workflow), [])
+
+    def test_an_empty_workflow_yields_no_missing_timeouts(self):
+        # Empty input must not raise.  A detector that traces back on
+        # empty input is a detector that cannot be called on a file that
+        # is not there.
+        self.assertEqual(ci_job_timeouts.jobs_without_timeout(""), [])
+        self.assertEqual(ci_job_timeouts.job_names(""), [])
+        self.assertEqual(ci_job_timeouts.effective_timeout(""), {})
+        self.assertEqual(ci_job_timeouts.jobs_with_nonsensical_timeout(""), [])
+        self.assertEqual(ci_job_timeouts.job_step_count(""), {})
+
+    def test_a_workflow_that_is_only_comments_yields_no_missing_timeouts(self):
+        workflow = "# a comment\n# another\n"
+        self.assertEqual(ci_job_timeouts.jobs_without_timeout(workflow), [])
+
+    def test_a_job_whose_only_key_is_its_name_still_counts_as_a_job(self):
+        # A job with no body at all is still a job, and it declares no
+        # timeout.
+        workflow = "jobs:\n  empty:\n"
+        self.assertEqual(ci_job_timeouts.jobs_without_timeout(workflow), ["empty"])
+
+    def test_a_timeout_of_a_non_integer_is_not_read_as_a_limit(self):
+        # `timeout-minutes: "30"` is a string, not a number, and
+        # `timeout-minutes: soon` is not a limit at all.  Neither may be
+        # read as a declared bound.
+        workflow = (
+            "jobs:\n"
+            "  quoted:\n"
+            '    timeout-minutes: "30"\n'
+            "    steps:\n"
+            "      - run: echo hi\n"
+            "  word:\n"
+            "    timeout-minutes: soon\n"
+            "    steps:\n"
+            "      - run: echo hi\n"
+        )
+        self.assertEqual(
+            sorted(ci_job_timeouts.jobs_without_timeout(workflow)),
+            ["quoted", "word"],
+        )
 
 
 if __name__ == "__main__":

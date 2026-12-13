@@ -32,6 +32,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "test.yml"
 
+#: Every workflow in the repository, sorted.  The rule is about EVERY CI
+#: job, and a detector that reads one workflow file cannot see a job
+#: declared in another: the `release` job -- the one that creates a
+#: GitHub Release -- lives in `release.yml` and inherited GitHub's
+#: 360-minute default while this detector reported green over it.  A
+#: guard that reads only the file its own author edited is a guard over
+#: that file.
+WORKFLOWS_DIR = ROOT / ".github" / "workflows"
+
+
+def workflow_paths() -> list[Path]:
+    """Every workflow file, sorted, so a report is stable."""
+    if not WORKFLOWS_DIR.is_dir():
+        return []
+    return sorted(WORKFLOWS_DIR.glob("*.yml")) + sorted(WORKFLOWS_DIR.glob("*.yaml"))
+
 #: GitHub's default when a job declares no `timeout-minutes`.
 GITHUB_DEFAULT_TIMEOUT_MINUTES = 360
 
@@ -201,6 +217,67 @@ def jobs_with_nonsensical_timeout(text: str | None = None) -> list[str]:
         if value is not None and value <= 0:
             bad.append(name)
     return bad
+
+
+# --------------------------------------------------------------------------
+# The rule over EVERY workflow.
+#
+# The functions above answer the question about ONE workflow -- the one
+# the detector was written for.  These answer it about the repository,
+# which is the question the rule actually states.
+# --------------------------------------------------------------------------
+
+
+def _jobs_of_workflow(path: Path) -> dict[str, int | None]:
+    """One workflow's jobs and their declared timeouts."""
+    return job_timeout(path.read_text(encoding="utf-8"))
+
+
+def all_job_names() -> dict[str, list[str]]:
+    """Every job in every workflow, as ``{workflow file name: [job names]}``.
+
+    The file name is the KEY, because "a job declares no timeout" is not
+    actionable without knowing which file the job is in.
+    """
+    names: dict[str, list[str]] = {}
+    for path in workflow_paths():
+        names[path.name] = job_names(path.read_text(encoding="utf-8"))
+    return names
+
+
+def all_jobs_without_timeout() -> list[str]:
+    """Every job in every workflow that declares no timeout.
+
+    Each entry is ``"<workflow file>:<job>"``, so the report names both
+    the file and the job.
+    """
+    missing: list[str] = []
+    for path in workflow_paths():
+        for job in jobs_without_timeout(path.read_text(encoding="utf-8")):
+            missing.append("%s:%s" % (path.name, job))
+    return missing
+
+
+def all_jobs_with_nonsensical_timeout() -> list[str]:
+    """Every job in every workflow whose declared timeout cannot be real."""
+    bad: list[str] = []
+    for path in workflow_paths():
+        for job in jobs_with_nonsensical_timeout(path.read_text(encoding="utf-8")):
+            bad.append("%s:%s" % (path.name, job))
+    return bad
+
+
+def all_effective_timeout() -> dict[str, int]:
+    """Every job in every workflow, as CI will actually apply its limit.
+
+    Keyed ``"<workflow file>:<job>"``, so a job's effective limit can be
+    traced to the file that declares it.
+    """
+    limits: dict[str, int] = {}
+    for path in workflow_paths():
+        for job, value in effective_timeout(path.read_text(encoding="utf-8")).items():
+            limits["%s:%s" % (path.name, job)] = value
+    return limits
 
 
 def job_step_count(text: str | None = None) -> dict[str, int]:

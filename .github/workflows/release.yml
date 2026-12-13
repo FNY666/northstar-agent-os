@@ -28,6 +28,16 @@ jobs:
   release:
     name: Readiness gate, build wheels, create release
     runs-on: ubuntu-latest
+    # Every job in every workflow declares a timeout, so a hanging step
+    # is reported in minutes rather than after GitHub's 360-minute
+    # default.  This job's measured workload on this host is about 15
+    # seconds of wheel building (six wheels) plus an 8-second
+    # documentation verify, so 15 minutes leaves ample room for a
+    # slower runner while still bounding a hang.  It is the job with
+    # `contents: write` -- the one that creates the GitHub Release -- so
+    # a step that never returns would otherwise hold that grant open for
+    # six hours.
+    timeout-minutes: 15
     permissions:
       # Creating a GitHub Release writes to the repository's releases.  The
       # grant is on the JOB, so a step added to this file later starts from
