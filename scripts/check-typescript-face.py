@@ -298,6 +298,65 @@ def _lockfile_problems(sdk_dir: Path) -> list[str]:
 # --------------------------------------------------------------------------
 
 
+# --------------------------------------------------------------------------
+# The surfaces must EXIST.
+#
+# A gate that reports its property over a surface that is NOT THERE has
+# established nothing.  Measured, before this rule: with `sdk-ts/`
+# deleted from the tree, this gate printed "the TypeScript face's suite
+# step proves it collected tests, and the face installs nothing" and
+# exited 0 -- over a face that no longer existed.  The same is true of
+# the workflow: with `test.yml` deleted, the gate was green over a
+# workflow that no longer ran the suite.
+#
+# So the face's directory and the workflow that runs it are REQUIRED.
+# --------------------------------------------------------------------------
+
+
+def _absent_surface_problems(
+    sdk_dir: Path | None = None, workflow_path: Path | None = None
+) -> list[str]:
+    """Every governed surface that is not there.
+
+    The surfaces are the REAL ones by default, and are read from the
+    module globals so a coverage case can point them at a crafted tree.
+    """
+    found: list[str] = []
+    if sdk_dir is None:
+        sdk_dir = SDK_TS
+    if workflow_path is None:
+        workflow_path = WORKFLOWS / "test.yml"
+    if not sdk_dir.is_dir():
+        found.append(
+            "%s does not exist. The gate cannot establish that the "
+            "TypeScript face's suite step proves it collected tests, or "
+            "that the face has no unchecked dependency, when the face "
+            "itself is absent." % SDK_REL
+        )
+    elif not (sdk_dir / "package.json").is_file():
+        found.append(
+            "%s/package.json does not exist. The gate cannot establish "
+            "that the face declares no dependency when the manifest that "
+            "declares them is absent." % SDK_REL
+        )
+    if not workflow_path.is_file():
+        found.append(
+            "%s does not exist. The gate cannot establish that the "
+            "TypeScript face's suite step proves it collected tests when "
+            "the workflow that runs it is absent."
+            % _relative(workflow_path)
+        )
+    return found
+
+
+def _relative(path: Path) -> str:
+    """A path, relative to the repository root."""
+    try:
+        return str(path.relative_to(REPO))
+    except ValueError:
+        return str(path)
+
+
 def problems_for(
     workflow: dict | None = None,
     workflow_path: Path | None = None,
@@ -358,8 +417,17 @@ def _read_sources(sdk_dir: Path) -> dict[str, str]:
 
 
 def all_problems() -> list[str]:
-    """Every problem in the real tree."""
-    return problems_for()
+    """Every problem in the real tree.
+
+    The absent-surface rule is applied HERE, and not inside
+    `problems_for`, because the crafted self-test cases hand the gate
+    their own manifest, sources and workflow -- and a rule that insists
+    the REAL surfaces exist would fire on every one of them, saying
+    nothing about the rule under test.
+    """
+    problems = problems_for()
+    problems.extend(_absent_surface_problems())
+    return problems
 
 
 # --------------------------------------------------------------------------
@@ -548,6 +616,11 @@ def _self_test_problems(case) -> list[str]:
 #: silently narrowing what the self-test covers.
 _COVERAGE_CHECKS_RUN = 0
 
+#: How many times the absent-surface coverage check has RUN in this
+#: process.  Pinned for the same reason as the count above: a check on
+#: the checks can be switched off too.
+_ABSENT_CHECKS_RUN = 0
+
 
 def _coverage_problems() -> list[str]:
     """The surfaces the gate must read, checked through its OWN entry point.
@@ -566,7 +639,9 @@ def _coverage_problems() -> list[str]:
     import tempfile
 
     global _COVERAGE_CHECKS_RUN
+    global _ABSENT_CHECKS_RUN
     _COVERAGE_CHECKS_RUN += 1
+    _ABSENT_CHECKS_RUN += 1
 
     found: list[str] = []
     saved = (WORKFLOWS, SDK_TS)
@@ -603,7 +678,7 @@ def _coverage_problems() -> list[str]:
             )
             globals()["WORKFLOWS"] = workflows
             globals()["SDK_TS"] = sdk
-            reported = problems_for()
+            reported = all_problems()
     finally:
         globals()["WORKFLOWS"] = saved[0]
         globals()["SDK_TS"] = saved[1]
@@ -623,6 +698,68 @@ def _coverage_problems() -> list[str]:
                 "the gate's own entry point reported no problem for %s. "
                 "%s. (reported: %r)" % (marker, complaint, reported)
             )
+
+    # And the ABSENT surface: with the face's directory gone, the gate
+    # must not report that the face installs nothing -- it has
+    # established nothing at all.
+    saved = SDK_TS
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            globals()["SDK_TS"] = Path(directory) / "not-here"
+            absent = all_problems()
+    finally:
+        globals()["SDK_TS"] = saved
+    if not any("does not exist" in problem for problem in absent):
+        found.append(
+            "the gate's own entry point reported no problem for a "
+            "TypeScript face whose directory is absent. A gate that "
+            "reports its property over a surface that is not there has "
+            "established nothing -- measured: with `sdk-ts/` deleted, the "
+            "gate printed that the face's suite step proves it collected "
+            "tests, and exited 0. (reported: %r)" % (absent,)
+        )
+    # And the face PRESENT but its manifest ABSENT: a different hole,
+    # and a different branch.  The face directory existing is not the
+    # same surface as the manifest inside it existing.
+    saved = SDK_TS
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            bare = Path(directory) / "sdk-ts"
+            bare.mkdir()
+            globals()["SDK_TS"] = bare
+            no_manifest = all_problems()
+    finally:
+        globals()["SDK_TS"] = saved
+    if not any("package.json does not exist" in problem
+               for problem in no_manifest):
+        found.append(
+            "the gate's own entry point reported no problem for a "
+            "TypeScript face whose manifest is absent while its directory "
+            "exists. The rule must reach both. (reported: %r)"
+            % (no_manifest,)
+        )
+
+    # And the WORKFLOW absent: the face's suite step runs nowhere.
+    saved = WORKFLOWS
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            globals()["WORKFLOWS"] = Path(directory) / "no-workflows"
+            no_workflow = all_problems()
+    finally:
+        globals()["WORKFLOWS"] = saved
+    if not any("does not exist" in problem for problem in no_workflow):
+        found.append(
+            "the gate's own entry point reported no problem for a tree "
+            "whose workflow that runs the TypeScript face's suite is "
+            "absent. (reported: %r)" % (no_workflow,)
+        )
+
+    if _ABSENT_CHECKS_RUN != 1:
+        found.append(
+            "the gate's own coverage: the absent-surface coverage check "
+            "ran %d time(s), not 1. A check on the checks can be switched "
+            "off too, so the count is pinned." % _ABSENT_CHECKS_RUN
+        )
     return found
 
 

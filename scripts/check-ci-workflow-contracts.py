@@ -894,11 +894,39 @@ def problems_for(path: Path) -> list[str]:
     return problems
 
 
+def _absent_surface_problems() -> list[str]:
+    """Every governed surface that is not there.
+
+    Measured, before this rule: with `.github/workflows/` deleted from
+    the tree, this gate printed "every workflow's declared action inputs
+    are the ones the actions declare" and exited 0 -- over ZERO
+    workflows.  Every contract in every workflow was then unverified, and
+    nothing said so.
+
+    A gate that reports its property over a surface that is NOT THERE has
+    established nothing, so the workflows directory and at least one
+    workflow in it are REQUIRED.
+    """
+    found: list[str] = []
+    if not WORKFLOWS.is_dir():
+        found.append(
+            ".github/workflows does not exist. The gate cannot establish "
+            "that every workflow's declared action inputs are the ones "
+            "the actions declare when there are no workflows to read."
+        )
+        return found
+    if not (sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml"))):
+        found.append(
+            ".github/workflows contains no workflow. The gate cannot "
+            "establish that every workflow honours its contracts when "
+            "there is no workflow to read."
+        )
+    return found
+
+
 def all_problems() -> list[str]:
     """Every contract problem in every workflow."""
-    if not WORKFLOWS.is_dir():
-        return []
-    problems: list[str] = []
+    problems = _absent_surface_problems()
     for path in sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml")):
         problems.extend(problems_for(path))
     return problems
@@ -1293,6 +1321,60 @@ jobs:
 ]
 
 
+#: How many times the coverage check has RUN in this process.  A check on
+#: the checks has the same shape as any other check -- it can be switched
+#: off -- so the count is pinned.
+_COVERAGE_CHECKS_RUN = 0
+
+
+def _coverage_problems() -> list[str]:
+    """The surfaces the gate must read, checked through its OWN entry point.
+
+    The crafted cases call the rule functions DIRECTLY, so they can never
+    see the CALLER stop calling them: a gate whose `all_problems` stopped
+    reading the workflows still passes every crafted case, because every
+    crafted case hands it the workflow.  That is the CI-30 finding, for
+    the fifth time.
+
+    So the coverage is checked by pointing the gate's OWN global at a
+    crafted tree and calling it with no arguments.  The crafted tree here
+    has NO workflows at all, which is the case this slice is about: a
+    gate that reports "every workflow honours its contracts" over zero
+    workflows has established nothing.
+    """
+    import tempfile
+
+    global _COVERAGE_CHECKS_RUN
+    _COVERAGE_CHECKS_RUN += 1
+
+    found: list[str] = []
+    saved = WORKFLOWS
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            globals()["WORKFLOWS"] = Path(directory) / "workflows"
+            reported = all_problems()
+    finally:
+        globals()["WORKFLOWS"] = saved
+
+    if not any("does not exist" in problem for problem in reported):
+        found.append(
+            "the gate's own entry point reported no problem for a tree "
+            "whose workflows directory is ABSENT. A gate that reports "
+            "every workflow honours its contracts over zero workflows "
+            "has established nothing -- measured: with "
+            "`.github/workflows/` deleted, the gate printed that every "
+            "workflow's action inputs are the ones the actions declare, "
+            "and exited 0. (reported: %r)" % (reported,)
+        )
+    if _COVERAGE_CHECKS_RUN != 1:
+        found.append(
+            "the gate's own coverage: the coverage check ran %d time(s), "
+            "not 1. A check on the checks can be switched off too, so the "
+            "count is pinned." % _COVERAGE_CHECKS_RUN
+        )
+    return found
+
+
 def self_test() -> int:
     """Check that the rules fire on the defects they claim to catch."""
     if yaml is None:
@@ -1317,6 +1399,7 @@ def self_test() -> int:
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
             )
+    failures.extend(_coverage_problems())
     if failures:
         for failure in failures:
             print("CI WORKFLOW CONTRACT SELF-TEST: %s" % failure, file=sys.stderr)

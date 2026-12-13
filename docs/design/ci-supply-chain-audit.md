@@ -63,6 +63,24 @@ the suite existed, was collected, or ran at all. CI-33 is **fixed**: the
 step proves it collected tests, and a new gate settles both that and the
 face's having no dependency that no lock pins.
 
+**Slice 14 (2026-12-14, eleventh pass) — the surface that is not
+there.** The hunt for CI-33's shape (a runner that exits 0 over zero
+tests) came up empty on the Python faces -- `unittest discover` and
+`pytest` both **exit 5** when they collect nothing, measured -- so the
+hole was the *other* direction: **a gate that reports its property over
+a surface that is absent**. Every surface read by the six gates was
+guarded by "if it is not there, skip it", so deleting the surface and
+the gate reported its property over nothing at all. The advisory gate
+printed "every declared dependency's floor ... excludes the versions the
+recorded advisories affect" and exited 0 with `components/` deleted; the
+TypeScript gate printed "the face's suite step proves it collected
+tests, and the face installs nothing" and exited 0 with `sdk-ts/`
+deleted. A second facet sat underneath: the build gate's component list
+was a **hand-written tuple**, so a component added to the tree later
+carried no build-environment rule at all. CI-35 is **fixed**: every gate
+now refuses a governed surface that is missing, and the build gate's
+component list is derived from the tree.
+
 **Slice 12 (2026-12-14, ninth pass) — the components' own manifests.**
 CI-31 closed the advisory gate's blind spot over the *index* installs.
 The gate had a second blind spot over the *components*: it read the
@@ -169,6 +187,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-31 | The advisory gate read **one** surface -- the runtime's requirement files -- so the packages CI installs **from the index** (`pyyaml`, `packaging`) were in **no** advisory table at all; and the build gate's table listed `pip` with an **empty** list, which reads as "looked up, nothing affects it" and is false (OSV reports 13 advisories for pip) | **P2** | **fixed** -- the advisory gate now reads the build-constraint surface (input, lock and table), the two tables carry the real advisories, and a **table-coverage** rule refuses a package the lock pins and the table does not name |
 | CI-32 | The advisory gate read **one** component's manifest -- the runtime's -- so the **other five** components' `project.dependencies` were read by **no gate at all**; a component could gain an index dependency and nothing would say so. Today every one of those dependencies is a sibling component, so there was nothing to flag -- but that was luck, not a rule | **P2** | **fixed** -- the advisory gate now reads **every** component's `project.dependencies` and `optional-dependencies`, the set of sibling packages is **derived from the tree** rather than hand-written, and a package that is neither a sibling nor in an advisory table is a problem |
 | CI-33 | The TypeScript face's CI step ran `node --test "test/*.test.ts"`, and **`node --test` exits 0 when its glob matches nothing** -- measured. The step was green whether the suite existed, was collected, or ran at all. And the record that the face "installs nothing" was a **property of the source text**, read by no gate | **P2** | **fixed** -- the step now proves it collected tests (node's TAP reporter plus a check that `# tests N` is non-zero), and a new gate settles both: the step's assertion, and the face's having no unpinned dependency |
+| CI-35 | Every surface the six gates read was guarded by "if it is not there, skip it", so a **missing** surface was indistinguishable from a **clean** one: the advisory gate printed "every declared dependency's floor ... excludes the versions the recorded advisories affect" and exited 0 with `components/` deleted, and the TypeScript gate printed that the face's suite step proves it collected tests and exited 0 with `sdk-ts/` deleted. Separately, the build gate's component list was a **hand-written tuple**, so a component added to the tree later was governed by no build-environment rule | **P2** | **fixed** -- every gate now refuses a governed surface that is absent (and reports the surface by name), and the build gate's component list is **derived from the tree**, so a component added later is governed without anyone editing the gate |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -720,6 +739,177 @@ install model than this slice takes on, and one that would undo the
 "installs nothing" property this slice enforces. It needs a decision
 about whether the face's zero-dependency property is worth more than its
 type-checking.
+
+## CI-35 — A gate that reports its property over a surface that is not there
+
+**The findings.** Two, and the second one is the older habit this audit
+keeps finding.
+
+**F1 — an absent surface read as a clean one.** CI-33 found a runner that
+exits 0 over zero tests. The hunt for that shape in the other faces came
+up empty, and the measurement is worth recording:
+
+| runner | zero tests collected | exit |
+|---|---|---|
+| `node --test "test/*.test.ts"` (empty `test/`) | `# tests 0` | **0** |
+| `node --test` (nonexistent path) | -- | 1 |
+| `python -m unittest discover -s tests -p 'test_*.py'` | -- | **5** |
+| `python -m pytest -q tests` (empty dir) | -- | **5** |
+
+So the Python faces are safe: `unittest` and `pytest` both exit **5**,
+not 0, when they collect nothing. The hole was the *other* direction, and
+it is the one every gate in this repository shared: **every surface read
+by the six gates was guarded by "if it is not there, skip it"**. The
+advisory gate walked `REQUIREMENTS_FILES`, `PYPROJECT` and `LOCK`, and
+skipped whichever did not exist. The TypeScript gate read a workflow and
+a manifest, and skipped whichever did not exist. So a **missing** surface
+was indistinguishable from a **clean** one.
+
+Measured on this host, on a copy of the tree with one surface deleted and
+nothing else changed:
+
+| surface deleted | pre-slice: which gates still exited 0 | what a gate said |
+|---|---|---|
+| `components/` | advisory, **typescript-face**, action-pins, workflow-contracts | advisory: *"every declared dependency's floor, and every lock pin, excludes the versions the recorded advisories affect"* |
+| `sdk-ts/` | **all six** | typescript-face: *"the TypeScript face's suite step proves it collected tests, and the face installs nothing"* |
+| the runtime's `pyproject.toml` | **all six** | advisory: *"every declared dependency's floor ... excludes the versions the recorded advisories affect"* |
+| `build-constraints.in` | advisory, typescript-face, action-pins, workflow-contracts, build | -- |
+| the runtime's `requirements.txt` | advisory, typescript-face, action-pins, workflow-contracts, build | -- |
+| **every** workflow | advisory, typescript-face | action-pins and workflow-contracts both reported their property and exited 0 |
+
+The sharpest row is `sdk-ts/`: **all six gates exited 0**, and the
+TypeScript gate -- the one whose entire subject is that face -- said the
+face's suite step proves it collected tests, about a face that does not
+exist. A green light wired to nothing (CI-33) and a green light wired
+to nothing *at all* (here) are the same defect seen from two sides.
+
+**F2 — the build gate's component list was hand-written.** CI-27 moved
+the build environment into the lock, and CI-28 narrowed the six
+components' `[build-system] requires`. Both of those enumerated the
+components -- but the **build gate enumerated them in a literal tuple**
+in its own source:
+
+```python
+COMPONENTS = (
+    "northstar-agent-runtime",
+    "northstar-agent-interop",
+    ...
+)
+```
+
+so a component added to `components/` after that tuple was written would
+carry **no build-environment rule at all**. Measured: a planted
+component with `[build-system] requires = ["setuptools>=61"]` -- the
+**exact** CI-27 defect -- was reported by the advisory gate (for its
+`requests` dependency) but was **green** in the build gate, both before
+and after this slice's other work:
+
+```
+$ python3 scripts/check-build-constraints.py     # with the planted component
+every component's build environment is locked to a hashed version, and
+every CI step that installs one applies the lock
+exit=0
+```
+
+The same shape as the CI-32 finding, one level down: the advisory gate
+read **every** component's manifest, but the build gate read **the ones
+its author listed**.
+
+**The fixes.**
+
+1. **Every gate refuses a governed surface that is absent.** Each gate
+   gained an `_absent_surface_problems()` that names the missing
+   surface, says what the gate could not establish because of it, and is
+   called from the gate's **own entry point** -- `problems()` for the
+   advisory and build gates, `all_problems()` for the TypeScript,
+   action-pins and workflow-contracts gates. The rule is deliberately
+   **not** in the per-item rule function: the gates' crafted self-test
+   cases hand the gate their own manifests and workflows, and a rule
+   that fired on those would fail every case for the wrong reason.
+
+   The advisory gate's absent surfaces are: the three requirement files,
+   the runtime's `pyproject.toml`, the lock, the build-constraint input
+   and lock, and the components directory. The TypeScript gate's are:
+   the face directory, the face's `package.json`, and the workflow that
+   runs the face's suite. The two workflow gates' is: `.github/workflows`
+   and at least one workflow in it.
+
+2. **The build gate's component list is derived.** `_components()` walks
+   `components/*/pyproject.toml` and returns the names it finds; the
+   hand-written `COMPONENTS` tuple survives only as the **fallback** for
+   the case where the components directory is missing (and that case is
+   now itself a reported problem). A component added to the tree is
+   governed without anyone editing the gate.
+
+**Teeth.**
+
+*Failing-before*, measured by deleting each surface from a copy of the
+tree and running all six gates:
+
+| surface deleted | pre-slice all-green? | post-slice all-green? | post-slice: which gate refuses |
+|---|---|---|---|
+| `components/` | no | **no** | advisory, typescript-face, build-constraints, lockfile-drift |
+| `sdk-ts/` | **YES** | **no** | typescript-face |
+| the runtime's `pyproject.toml` | **YES** | **no** | dependency-advisories |
+| `build-constraints.in` | no | **no** | dependency-advisories, lockfile-drift |
+| the runtime's `requirements.txt` | no | **no** | dependency-advisories, lockfile-drift |
+| every workflow | no | **no** | typescript-face, ci-action-pins, ci-workflow-contracts, build-constraints |
+
+*Failing-before* on the hand-written component list, with a planted
+component declaring `setuptools>=61`:
+
+```
+PRE-SLICE  check-build-constraints    exit 0  every component's build environment is locked ...
+POST-SLICE check-build-constraints    exit 1  BUILD CONSTRAINT: northstar-planted-component
+          declares the build requirement 'setuptools>=61', whose lower
+          bound 61 is below 65.5.1, the version that fixes
+          GHSA-r9hx-vwmv-q579. ...
+```
+
+*Mutation teeth* -- every mutation of a rule's own branch, applied to the
+gate and run against its own self-test:
+
+| # | Mutation | Self-test |
+|---|---|---|
+| A1 | the advisory gate's absent-surface rule is not reached | **fails** |
+| A2 | the advisory gate's empty-components branch never fires | **fails** |
+| A3 | the TypeScript gate's absent-surface rule is not reached | **fails** |
+| A4 | the TypeScript gate's workflow-absent branch never fires | **fails** |
+| A5 | the TypeScript gate's manifest-absent branch never fires | **fails** |
+| A6 | the action-pins gate's absent-surface rule is not reached | **fails** |
+| A7 | the workflow-contracts gate's absent-surface rule is not reached | **fails** |
+| A8 | the build gate's component list is not derived | **fails** |
+| A9 | the build gate's components-directory rule never fires | **fails** |
+
+**Two shapes the self-test had to be taught.** The first: the coverage
+is checked through the gate's **own entry point** with its globals
+pointed at a crafted tree -- the CI-30 finding, for the fifth time. A
+self-test that exercises the rule *function* cannot see the *caller*
+stop calling it, which is precisely the defect F1 is.
+
+The second: an **absent** directory and an **empty** directory are
+different surfaces, and each has its own branch in the rule. The first
+version of the coverage checked only the absent case, and two mutations
+stayed green -- not because the rules were wrong, but because the
+`elif` branches were **unreachable from the coverage case**. The
+coverage now exercises all three TS surfaces (face absent, manifest
+absent, workflow absent) and both component-directory states (absent,
+present-but-empty).
+
+**Counts.** The gates' self-tests are **29** (advisory), **14**
+(TypeScript face), **12** (action pins), **22** (workflow contracts) and
+**46** (build constraints) cases, all passing; the targeted CI, release
+and TypeScript-parity tests pass (67 tests, 42 subtests).
+
+**What is still open.** Nothing in this slice: the two findings are
+closed by the gates themselves, and the gates' coverage of their own
+rules is pinned by mutation. The open items of this audit are
+unchanged -- CI-9 (branch protection, finding-only: the API answers
+`GET /rulesets` with `[]` and `GET /branches/main/protection` with
+401), CI-34 (the TypeScript face is never type-checked -- a decision,
+not a mechanical fix), and the transitive-pin and sibling-version items,
+which need the index or a publish and are therefore not closable
+offline.
 
 ## CI-1 — The Scorecard job could not start
 

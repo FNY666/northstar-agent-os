@@ -645,6 +645,88 @@ def _locked_problems() -> list[str]:
     return found
 
 
+# --------------------------------------------------------------------------
+# The surfaces must EXIST.
+#
+# Every read of a surface in this gate is guarded by "if it is not there,
+# skip it".  That is the right guard for a file that may legitimately be
+# absent, and the WRONG guard for a file whose absence means the property
+# cannot be established.
+#
+# Measured: with `components/` deleted from the tree, this gate reported
+# "every declared dependency's floor ... excludes the versions the
+# recorded advisories affect" and exited 0.  It had established nothing:
+# there were no declarations to check.  A gate that reports its property
+# over a surface that is NOT THERE is a green light wired to nothing --
+# the same shape as a CI step that runs a suite of zero tests.
+#
+# So each surface this gate governs is REQUIRED.  A missing one is a
+# problem, not a silence.
+# --------------------------------------------------------------------------
+
+
+def _absent_surface_problems() -> list[str]:
+    """Every governed surface that is not there."""
+    found: list[str] = []
+    for path in REQUIREMENTS_FILES:
+        if not path.exists():
+            found.append(
+                "%s does not exist. The gate cannot establish that the "
+                "runtime's declared dependencies exclude the versions the "
+                "recorded advisories affect when the file that declares "
+                "them is absent." % _surface_name(path)
+            )
+    if not PYPROJECT.exists():
+        found.append(
+            "%s does not exist. The gate cannot establish the runtime's "
+            "extras are free of advisories when the manifest that "
+            "declares them is absent." % _surface_name(PYPROJECT)
+        )
+    if not LOCK.exists():
+        found.append(
+            "%s does not exist. The gate cannot establish that the lock "
+            "pins no vulnerable version when the lock is absent."
+            % _surface_name(LOCK)
+        )
+    if not BUILD_REQUIREMENTS_FILE.exists():
+        found.append(
+            "%s does not exist. The gate cannot establish that the "
+            "packages CI installs from the index exclude the versions "
+            "the recorded advisories affect when the file that declares "
+            "them is absent." % _surface_name(BUILD_REQUIREMENTS_FILE)
+        )
+    if not BUILD_LOCK.exists():
+        found.append(
+            "%s does not exist. The gate cannot establish that the "
+            "build-constraint pins exclude the versions the recorded "
+            "advisories affect when the lock is absent."
+            % _surface_name(BUILD_LOCK)
+        )
+    if not COMPONENT_DIR.is_dir():
+        found.append(
+            "%s does not exist. The gate cannot establish that the "
+            "components' own manifests carry no unchecked dependency "
+            "when the components directory is absent."
+            % _surface_name(COMPONENT_DIR)
+        )
+    elif not _component_names():
+        found.append(
+            "%s contains no component with a pyproject.toml. The gate "
+            "cannot establish that the components' own manifests carry no "
+            "unchecked dependency when there is no component to read."
+            % _surface_name(COMPONENT_DIR)
+        )
+    return found
+
+
+def _surface_name(path: Path) -> str:
+    """A surface's path, relative to the repository root."""
+    try:
+        return str(path.relative_to(REPO))
+    except ValueError:
+        return str(path)
+
+
 def problems() -> list[str]:
     """Every declared requirement whose floor admits a vulnerable version."""
     if Requirement is None or Version is None:
@@ -689,6 +771,7 @@ def problems() -> list[str]:
     found.extend(_locked_problems())
     found.extend(_build_surface_problems())
     found.extend(_component_surface_problems())
+    found.extend(_absent_surface_problems())
     return found
 
 
@@ -849,6 +932,12 @@ def _problems_for(spec: str) -> list[str]:
     return out
 
 
+#: How many times the absent-surface coverage check has RUN in this
+#: process.  A check on the checks has the same shape as any other check
+#: -- it can be switched off -- so the count is pinned.
+_ABSENT_CHECKS_RUN = 0
+
+
 def _coverage_problems() -> list[str]:
     """The surfaces the gate must read, checked against its OWN call path.
 
@@ -867,6 +956,9 @@ def _coverage_problems() -> list[str]:
     """
     import shutil
     import tempfile
+
+    global _ABSENT_CHECKS_RUN
+    _ABSENT_CHECKS_RUN += 1
 
     found: list[str] = []
     saved = (BUILD_REQUIREMENTS_FILE, BUILD_LOCK)
@@ -1002,6 +1094,68 @@ def _coverage_problems() -> list[str]:
             "package set must be derived from the tree, and both sides "
             "of the comparison must normalise the name. (reported: %r)"
             % (len(reported), reported)
+        )
+
+    # And the ABSENT surface.  Measured, before this rule: with
+    # `components/` deleted from the tree, the gate printed "every
+    # declared dependency's floor ... excludes the versions the recorded
+    # advisories affect" and exited 0 -- over no components at all.  A
+    # gate that reports its property over a surface that is not there
+    # has established nothing.
+    saved = (REQUIREMENTS_FILES, PYPROJECT, LOCK, BUILD_REQUIREMENTS_FILE,
+             BUILD_LOCK, COMPONENT_DIR)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            empty = Path(directory)
+            globals()["REQUIREMENTS_FILES"] = tuple(
+                empty / name for name in ("requirements.txt",)
+            )
+            globals()["PYPROJECT"] = empty / "pyproject.toml"
+            globals()["LOCK"] = empty / "requirements.lock"
+            globals()["BUILD_REQUIREMENTS_FILE"] = empty / "build-constraints.in"
+            globals()["BUILD_LOCK"] = empty / "build-constraints.lock"
+            globals()["COMPONENT_DIR"] = empty / "components"
+            absent = problems()
+    finally:
+        (globals()["REQUIREMENTS_FILES"], globals()["PYPROJECT"],
+         globals()["LOCK"], globals()["BUILD_REQUIREMENTS_FILE"],
+         globals()["BUILD_LOCK"], globals()["COMPONENT_DIR"]) = saved
+
+    if not absent:
+        found.append(
+            "the gate's own entry point reported no problem for a tree "
+            "whose every governed surface is ABSENT. A gate that reports "
+            "its property over a surface that is not there has "
+            "established nothing -- measured: with `components/` deleted, "
+            "the gate printed that every declared dependency's floor "
+            "excludes the vulnerable versions, and exited 0."
+        )
+
+    # And the components directory PRESENT but EMPTY: a different hole,
+    # and a different branch.  An absent directory and a directory with
+    # nothing in it are not the same surface, and only one of them can
+    # be reached by the rule above.
+    saved_components = COMPONENT_DIR
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            empty_components = Path(directory) / "components"
+            empty_components.mkdir()
+            globals()["COMPONENT_DIR"] = empty_components
+            empty_dir = problems()
+    finally:
+        globals()["COMPONENT_DIR"] = saved_components
+    if not any("contains no component" in problem for problem in empty_dir):
+        found.append(
+            "the gate's own entry point reported no problem for a "
+            "components directory that exists but holds no component. An "
+            "absent directory and an empty one are different surfaces; "
+            "the rule must reach both. (reported: %r)" % (empty_dir,)
+        )
+    if _ABSENT_CHECKS_RUN != 1:
+        found.append(
+            "the gate's own coverage: the absent-surface coverage check "
+            "ran %d time(s), not 1. A check on the checks can be switched "
+            "off too, so the count is pinned." % _ABSENT_CHECKS_RUN
         )
     return found
 

@@ -139,6 +139,17 @@ except ImportError:  # pragma: no cover - the gate's own dependency
 REPO = Path(__file__).resolve().parent.parent
 
 #: The components that ship a wheel, and so have a build environment.
+#: The components whose build environment this gate governs.
+#:
+#: DERIVED from the tree, not hand-written.  A hand-written list is a
+#: list that stops naming what is there: measured, a component ADDED to
+#: the tree with `[build-system] requires = ["setuptools>=61"]` -- the
+#: exact CI-27 defect, an open range that admits nine advisories -- was
+#: GREEN in this gate and in the advisory gate, because neither of them
+#: read a component it did not already know about.
+#:
+#: The hand-written list survives as the FALLBACK, for a tree whose
+#: components directory cannot be read.
 COMPONENTS = (
     "northstar-agent-runtime",
     "northstar-agent-interop",
@@ -147,6 +158,23 @@ COMPONENTS = (
     "northstar-run-evidence",
     "northstar-durable-run",
 )
+
+#: The directory the components live in.
+COMPONENT_DIR = REPO / "components"
+
+
+def _components() -> list[str]:
+    """Every component directory that has a `pyproject.toml`.
+
+    DERIVED from the tree, so a component added later is governed
+    without anyone editing this file.
+    """
+    if not COMPONENT_DIR.is_dir():
+        return list(COMPONENTS)
+    found = sorted(
+        path.parent.name for path in COMPONENT_DIR.glob("*/pyproject.toml")
+    )
+    return found or list(COMPONENTS)
 
 #: The build-constraints lock, and the input it is compiled from.
 #:
@@ -233,6 +261,31 @@ def _workflow_paths() -> list[Path]:
 # --------------------------------------------------------------------------
 
 
+def _absent_surface_problems() -> list[str]:
+    """Every governed surface that is not there.
+
+    A gate that reports its property over a surface that is NOT THERE has
+    established nothing.  Measured, before this rule: with `components/`
+    deleted from the tree, the gate printed "every component's build
+    environment is locked to a hashed version" and exited 0 -- over no
+    components at all.
+    """
+    found: list[str] = []
+    if not COMPONENT_DIR.is_dir():
+        found.append(
+            "the components directory does not exist, so no component's "
+            "build environment could be checked. A gate that reports its "
+            "property over a surface that is not there has established "
+            "nothing."
+        )
+    elif not _components():
+        found.append(
+            "the components directory contains no component with a "
+            "pyproject.toml, so no build environment could be checked."
+        )
+    return found
+
+
 def _normalise(name: str) -> str:
     """A package name in the form pip writes it."""
     return re.sub(r"[-_.]+", "-", name).lower()
@@ -273,8 +326,8 @@ def _declared_build_requires() -> dict[str, list[tuple[str, str]]]:
     components all declare is reported once, with the components named.
     """
     found: dict[str, list[tuple[str, str]]] = {}
-    for component in COMPONENTS:
-        pyproject = REPO / "components" / component / "pyproject.toml"
+    for component in _components():
+        pyproject = COMPONENT_DIR / component / "pyproject.toml"
         if not pyproject.exists():
             continue
         config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
@@ -1568,6 +1621,75 @@ def self_test() -> int:
                 "the gate found no problem with a lock that covers nothing, "
                 "so a tree with no components would read as green"
             )
+    # The DERIVED component list.  A hand-written list is a list that
+    # stops naming what is there: measured, a component ADDED to the
+    # tree with `[build-system] requires = ["setuptools>=61"]` -- the
+    # exact CI-27 defect -- was GREEN in this gate, because the gate did
+    # not read a component it did not already know about.  So the gate
+    # must read a component that is in the tree but NOT in the
+    # hand-written list.
+    import tempfile
+
+    saved_component_dir = COMPONENT_DIR
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            added = base / "northstar-self-test-added"
+            added.mkdir()
+            (added / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "northstar-self-test-added"\n'
+                'version = "0.0.0"\n'
+                "dependencies = []\n"
+                "\n"
+                "[build-system]\n"
+                'requires = ["setuptools>=61"]\n'
+                'build-backend = "setuptools.build_meta"\n',
+                encoding="utf-8",
+            )
+            globals()["COMPONENT_DIR"] = base
+            derived = _components()
+            declared = _declared_build_requires()
+    finally:
+        globals()["COMPONENT_DIR"] = saved_component_dir
+
+    if "northstar-self-test-added" not in derived:
+        failures.append(
+            "a component present in the tree but absent from the "
+            "hand-written list was not read. The list must be DERIVED, "
+            "or a component added later is unchecked -- measured: a new "
+            "component with an open setuptools range was green."
+        )
+    if not any(
+        spec == "setuptools>=61" and component == "northstar-self-test-added"
+        for entries in declared.values()
+        for spec, component in entries
+    ):
+        failures.append(
+            "a component in the tree but not in the hand-written list was "
+            "not among the declared build requirements, so its build "
+            "environment is unchecked."
+        )
+
+    # And the ABSENT components directory.  A gate that reports its
+    # property over a surface that is not there has established nothing:
+    # measured, with `components/` deleted, the gate printed that every
+    # component's build environment is locked, and exited 0.
+    saved_absent = COMPONENT_DIR
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            globals()["COMPONENT_DIR"] = Path(directory) / "not-here"
+            absent_reported = _absent_surface_problems()
+    finally:
+        globals()["COMPONENT_DIR"] = saved_absent
+    if not absent_reported:
+        failures.append(
+            "the gate reported no problem for a tree whose components "
+            "directory is ABSENT. A gate that reports every component's "
+            "build environment is locked over no components has "
+            "established nothing."
+        )
+
     for name, mutation, expected in _TABLE_COVERAGE_SELF_TEST_CASES:
         table = dict(ADVISORIES)
         if mutation is None:
@@ -1661,6 +1783,7 @@ def main(argv: list[str] | None = None) -> int:
             "no workflow file could be found, so no CI step could be "
             "checked. A check that reads nothing measures nothing."
         )
+    problems.extend(_absent_surface_problems())
     for path in workflow_paths:
         workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
         for problem in workflow_problems(workflow, path.name):
