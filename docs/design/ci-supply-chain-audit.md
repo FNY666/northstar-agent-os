@@ -33,6 +33,16 @@ because it never read `release.yml`. The same shape as slice 8: a gate
 that reads only what its author edited. CI-29 is **fixed**: the release
 job declares a limit, and the guard reads every workflow.
 
+**Slice 10 (2026-12-14, seventh pass) — the locks, and what CI
+installs.** The repository has **two** hashed locks: `requirements.lock`
+(what the runtime imports) and `build-constraints.lock` (what CI installs
+from the index). The drift gate read **one** of them, and the workflow's
+own install of the gate's parser was an unhashed pin from the index that
+did not match either. CI-30 is **fixed**: the gate reads both pairs and
+names them, the parser comes from the hashed lock with
+`--require-hashes`, and a new rule refuses any CI step that installs
+from the index without a hashed lock.
+
 **Slice 8 (2026-12-14, fifth pass) — the declaration itself.** Slice 7
 locked the build environment in CI, and left every component's own
 `[build-system] requires = ["setuptools>=61"]` exactly as it was — so
@@ -122,6 +132,165 @@ protects nothing if the lock pins the vulnerable one.
 | CI-27 | Every component's **build environment** resolved its backend from the index: `setuptools>=61` is an open range, and it admits eleven published advisories | **P1** | **fixed** — `build-constraints.lock` pins the backend (and pip) to hashed versions, and every CI step that builds a component applies it through `PIP_BUILD_CONSTRAINT` **and** the `--build-constraint` flag, with the locked pip installed first (the variable alone is silently ignored by the pip CI starts with) |
 | CI-28 | The build backend was still an open range **in the component's own manifest**: every `pyproject.toml` declared `setuptools>=61`, so the exclusion of the nine advisories lived in a CI setting rather than in the package's contract — and the **release workflow**, which builds the six published wheels, had no constraint and no locked pip at all | **P1** | **fixed** — every declaration is narrowed to `setuptools>=84.1.0` (the fix for the newest advisory, so the range admits none), the release workflow installs the locked pip and passes `--build-constraint` to `pip wheel`, and the gate now reads **every** workflow in `.github/workflows/` and checks each component's **own declaration** against the advisory table |
 | CI-29 | The `release` job -- the only job with `contents: write`, the one that creates the GitHub Release -- declared **no `timeout-minutes`**, so it inherited GitHub's 360-minute default; and the timeout guard read **only `test.yml`**, so it reported green over it | **P2** | **fixed** — the release job declares `timeout-minutes: 15` (measured workload: ~15 s of wheel building plus an 8 s doc verify), and the guard now reads **every** workflow in `.github/workflows/`, names the file and the job in every report, and cross-checks itself against a real YAML parser in each one |
+| CI-30 | The drift gate read **one** of the repository's two hashed locks, so `build-constraints.in` could drift away from `build-constraints.lock` with every rule reading green; and the workflow's own install of the gate's parser was an **unhashed pin from the index** (`packaging==26.4`) that was neither the version the lock pins (26.0) nor hash-verified | **P2** | **fixed** — the drift gate now reads **both** lock pairs and names the pair in every message, the parser is installed **from the hashed lock with `--require-hashes`**, and a new rule refuses any CI step that installs from the index without a hashed lock |
+
+## CI-30 — The gate read one lock, and the parser came from the index unhashed
+
+**The findings.** Three, all measured, all the same shape as CI-29: the
+gate was scoped to what its author had edited, and the thing it did not
+read was the thing that mattered.
+
+**F1 — the drift gate read one of the repository's two hashed locks.**
+`scripts/check-lockfile-drift.py` compared `requirements.lock` against
+`components/northstar-agent-runtime/requirements-lock.in` and stopped
+there. `build-constraints.in` and `build-constraints.lock` — the pair
+that covers *everything this repository's CI installs from the index*,
+including the build backend, pip itself and the parser the gates read
+the workflows with — were invisible to it.
+
+Measured, on a copy of the tree with `build-constraints.in` drifted from
+`setuptools==84.2.1` to `setuptools==84.3.0`:
+
+```
+PRE-slice  scripts/check-lockfile-drift.py   ->  exit 0   (green)
+POST-slice scripts/check-lockfile-drift.py   ->  exit 1
+  LOCKFILE DRIFT: the build-constraints lock: the requirement
+  'setuptools==84.3.0' is declared by the lock's input, but the lock
+  pins setuptools==84.2.1, which does NOT satisfy it.
+```
+
+The other two gates were green over the same drift too — they do not
+read that pair either, which is a different question and a different
+gate.
+
+**F2 — the workflow installed a version the lock does not pin.** The
+`agent-runtime` job's drift-gate step began:
+
+```
+python -m pip install --quiet 'packaging==26.4'
+```
+
+and the comment beside it claimed the pin was "the version the lock
+itself pins". It was not: `build-constraints.lock` pins
+`packaging==26.0`. Measured: 26.4 against 26.0 — a mismatch, described
+in prose as a match.
+
+**F3 — that install was not hash-verified.** The line carried no
+`--require-hashes`, so the artefact pip fetched was verified against
+nothing. A pin without a hash is a version, not an artefact: the same
+version can be re-uploaded under a different hash and pip would accept
+it. (26.4 *is* hashed in the runtime lock, but the install did not use
+that lock, so the hash was never consulted.)
+
+**The fixes.**
+
+1. `scripts/check-lockfile-drift.py` holds `LOCK_PAIRS` — a list of
+   *named* pairs — and checks each one. Every message carries the
+   pair's label, because "the lock" is ambiguous the moment there are
+   two, and an anonymous lock cannot be acted on: nobody knows which
+   file to regenerate.
+2. The gate's own **coverage** is now checked: the self-test verifies
+   that the gate's own constant still names both pairs, and that every
+   problem carries its pair's label. Without this, the crafted
+   self-test cases — which build their own pairs — cannot see the
+   constant losing a pair, because every case hands the gate a pair to
+   read. Measured: reverting `LOCK_PAIRS` to one pair left the
+   pre-slice self-test **green** (12/12); with the coverage check it
+   fails.
+3. `.github/workflows/test.yml` installs the parser **from the hashed
+   lock**:
+
+   ```
+   python -m pip install --quiet --require-hashes -r ../../build-constraints.lock
+   ```
+
+4. `scripts/check-build-constraints.py` gained the class rule: **no CI
+   step may install from the index without a hashed lock**. The
+   exemptions are each for a stated reason — a component install (this
+   repository's own package, covered by the `--build-constraint` rule),
+   a line that installs nothing (`--version`, `--dry-run`), a line that
+   names a hashed lock or carries `--require-hashes`, and pip itself
+   (covered by its own rule, so that one defect is not counted twice).
+
+**F4 — found while fixing F3: a lock path that names a file that is not
+there.** The `documentation` job ran at the workspace root but named the
+lock `../../build-constraints.lock` — a path copied from the
+`agent-runtime` job, which *does* run in a subdirectory. Resolved from
+the workspace root, `../../` climbs out of the repository, so pip would
+have failed on a missing file and reported a broken lock rather than a
+wrong path. The path is now `build-constraints.lock`, and
+`scripts/check-build-constraints.py` resolves every lock path against
+**the job's own working directory**, so it cannot rot back. The same
+`../../` path in the `agent-runtime` job is still correct — that job's
+working directory is `components/northstar-agent-runtime`, so `../../`
+lands on the repository root, where the lock is.
+
+**Teeth.**
+
+*Mutation teeth on the drift gate* — each mutation breaks one rule, and
+the self-test must fail:
+
+| # | Mutation | Self-test |
+|---|---|---|
+| M1 | `LOCK_PAIRS` reverts to **one** pair (the original defect) | **fails** — "the gate does not read the build-constraints lock" |
+| M1b | the build pair is **renamed** (same pair, wrong label) | **fails** — the coverage check |
+| M2 | the "pin without a hash" rule never fires | **fails** |
+| M3 | the "requirement the lock does not cover" rule never fires | **fails** |
+| M3b | the same rule fires for **every** requirement | **fails** |
+| M4 | the "locked version does not satisfy the requirement" rule never fires | **fails** |
+| M5 | the label is dropped from the messages | **fails** |
+
+*Mutation teeth on the build-constraints gate*:
+
+| # | Mutation | Self-test |
+|---|---|---|
+| N1 | the index-install rule never fires | **fails** |
+| N2 | the index-install rule fires on every line | **fails** |
+| N3 | the comment exemption is removed | **fails** |
+| N4 | the lock-path rule never fires | **fails** |
+| N5 | the job's working directory is ignored (always the root) | **fails** |
+| N6 | a hashed lock is no longer an exemption | **fails** |
+| N7 | `--require-hashes` is no longer an exemption | **fails** |
+
+**Two count assertions that were counts and had to become
+assertions.** The drift gate's crafted cases asserted only the *number*
+of problems. Two of its rules can fire on one crafted input — "the lock
+does not cover this requirement" and "the locked version does not satisfy
+it" — and a count that expects 1 is satisfied by *either*. So a rule
+that stopped firing could leave the count untouched and the self-test
+green. Measured: with count-only assertions, mutation M3 (the
+"not covered" rule disabled) left the self-test **green** (12/12). Every
+case now also says **which** problem it expects, and M3 fails.
+
+The same shape on the build gate: the "COMMENTED install is not an
+install" case named a comment about `pip install --upgrade pip`, which
+is exempt *anyway* — so the case would pass whether or not the comment
+exemption worked. It was vacuous. The comment now names an install the
+rule *would* fire on, and the mutation that removes the comment
+exemption fails.
+
+**Counts.** The drift gate's self-test grew from 6 to **12** cases; the
+build-constraints gate's from 30 to **37**. All five gates and all five
+self-tests pass.
+
+**The hash check is real, not just a flag.** Measured in a fresh venv:
+`pip install --require-hashes -r build-constraints.lock` succeeds and
+yields `packaging 26.0` — the locked version, not the 26.4 the workflow
+used to pin. With every hash in the lock rewritten to zeroes, pip
+refuses:
+
+```
+ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.
+  packaging==26.0 from https://files.pythonhosted.org/...
+      Expected sha256 0000...0000
+           Got        b36f1fef9334a5588b4166f8bcd26a14e521f2b55e6b9de3aaa80d3ff7a37529
+```
+
+**Open.** The `documentation` job's lock path was fixed as part of this
+slice (F4), and the rule that keeps it fixed is in
+`scripts/check-build-constraints.py`. Nothing else in this slice is left
+open.
+
 
 ## CI-1 — The Scorecard job could not start
 
@@ -1748,8 +1917,8 @@ of the figure above rather than folded into it.
 | `scripts/check-ci-action-pins.py` | every action ref is a commit SHA, every container image a digest, every checkout drops its credentials | 12 |
 | `scripts/check-ci-workflow-contracts.py` | every declared input is one the action declares, every SARIF upload grants `security-events: write`, the Scorecard job satisfies the Scorecard API's verifier | 22 |
 | `scripts/check-dependency-advisories.py` | every declared dependency's floor **and every lock pin** excludes the versions the recorded advisories affect | 16 |
-| `scripts/check-lockfile-drift.py` | the lock still describes the requirements it was compiled from, and every pin carries a hash | 6 |
-| `scripts/check-build-constraints.py` | every component's build environment is locked to a hashed version, every CI step that installs one applies the lock **through the flag an old pip refuses**, the locked pip is installed before the first build, and every component's **own declaration** excludes a backend with a known advisory | 30 |
+| `scripts/check-lockfile-drift.py` | **every** lock still describes the requirements it was compiled from, every pin carries a hash, and the gate reads the pairs it claims to read | 12 |
+| `scripts/check-build-constraints.py` | every component's build environment is locked to a hashed version, every CI step that installs one applies the lock **through the flag an old pip refuses**, the locked pip is installed before the first build, every component's **own declaration** excludes a backend with a known advisory, **no CI step installs from the index without a hashed lock**, and **every lock path resolves inside the job's own working directory** | 37 |
 
 ### Verified in a fresh clone
 

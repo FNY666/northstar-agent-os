@@ -118,6 +118,7 @@ Run: python3 scripts/check-build-constraints.py
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 import tomllib
@@ -552,6 +553,20 @@ def workflow_problems(workflow: dict, workflow_name: str = "?") -> list[str]:
                     "the tool that verifies every other lock."
                     % (name, job_name, workflow_name)
                 )
+        for offender in _lock_paths_outside_the_job(
+            body, job, name, job_name, workflow_name
+        ):
+            problems.append(offender)
+        for offender in _install_from_the_index(body):
+            problems.append(
+                "the step %r in job %r of workflow %r installs from the "
+                "index without a hashed lock: %r. An install from the "
+                "index that is not pinned and not hashed is an open "
+                "range -- the version that arrives is whatever the index "
+                "offers that day. Install from one of the hashed locks "
+                "with --require-hashes."
+                % (name, job_name, workflow_name, offender)
+            )
     problems.extend(_ordering_problems(workflow))
     return problems
 
@@ -697,6 +712,158 @@ def _installs_pip(body: str) -> bool:
         if re.search(r"pip\s+install[^\n]*\bpip\b", subject):
             return True
     return False
+
+
+#: The lock files a CI step may name, with the repository-relative path
+#: each one is at.
+_LOCK_FILES = {
+    "build-constraints.lock": "build-constraints.lock",
+    "requirements.lock": "components/northstar-agent-runtime/requirements.lock",
+}
+
+
+def _job_working_directory(job: dict) -> str:
+    """The directory a job's `run` steps start in, repository-relative.
+
+    A job's `defaults.run.working-directory` is relative to the
+    WORKSPACE ROOT, and a job that does not set one starts at the
+    workspace root.  So the two are the same thing expressed two
+    ways, and a rule that only understands one of them reads a path
+    against the wrong base.
+    """
+    defaults = job.get("defaults") or {}
+    run_defaults = defaults.get("run") or {}
+    directory = str(run_defaults.get("working-directory") or "")
+    return directory.strip().strip("/")
+
+
+def _lock_paths_outside_the_job(
+    body: str, job: dict, step_name: str, job_name: str, workflow_name: str
+) -> list[str]:
+    """The lock paths in a step that do not resolve inside the job.
+
+    A step that installs from a lock names the lock by a PATH, and the
+    path is resolved against the job's working directory.  A path that
+    climbs out of the repository -- `../../build-constraints.lock` in a
+    job that runs at the repository root -- names a file that is not
+    there, and pip fails with a message about a missing file, which
+    reads like a broken lock rather than a broken path.
+
+    The path is resolved with the JOB's directory, not the
+    repository's, because that is what the runner does.
+    """
+    problems: list[str] = []
+    directory = _job_working_directory(job)
+    for line in _logical_lines(body):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        for lock_name in _LOCK_FILES:
+            for match in re.finditer(re.escape(lock_name), line):
+                # The path that names the lock: the whole path TOKEN
+                # that ends with the file name.  Taking only the last
+                # separator would drop the `../..` and turn a path
+                # that climbs out of the repository into a bare file
+                # name -- which is exactly the defect this rule is
+                # here to catch.
+                start = match.start()
+                while start > 0 and line[start - 1] not in " \t'\"":
+                    start -= 1
+                path = line[start:match.end()].strip().strip("'\"")
+                if not path:
+                    continue
+                # The path is resolved against the JOB's directory,
+                # because that is the directory the runner is in.
+                if "/" in path:
+                    resolved = Path(path)
+                elif directory:
+                    resolved = Path(directory) / path
+                else:
+                    resolved = Path(path)
+                if resolved.is_absolute():
+                    continue
+                try:
+                    normalised = os.path.normpath(
+                        str(Path(directory) / resolved) if directory
+                        else str(resolved)
+                    )
+                except ValueError:
+                    continue
+                if normalised.startswith(".."):
+                    problems.append(
+                        "the step %r in job %r of workflow %r names the lock "
+                        "%r as %r, which resolves OUTSIDE the repository "
+                        "(the job runs in %r, so the path resolves to %r, "
+                        "which does not exist). The lock is at %r. A path "
+                        "that climbs out of the repository names a file "
+                        "that is not there, and pip reports a missing file "
+                        "rather than a wrong path."
+                        % (step_name, job_name, workflow_name, lock_name,
+                           path, directory or ".", normalised,
+                           _LOCK_FILES[lock_name])
+                    )
+    return problems
+
+
+#: The hashed locks a CI step may install FROM.  An install that names
+#: one of these, with `--require-hashes`, is a verified artefact.
+HASHED_LOCKS = ("build-constraints.lock", "requirements.lock")
+
+
+def _install_from_the_index(body: str) -> list[str]:
+    """The `pip install` lines in a step that install FROM THE INDEX.
+
+    An install from the index is one that names no hashed lock.  Three
+    shapes are exempt, and each for a stated reason:
+
+    * a COMPONENT install -- this repository's own package, built from
+      the checkout.  Its build environment is covered by the
+      `--build-constraint` rule, which is a different surface.
+    * a line that installs nothing from the index at all -- pip's own
+      version banner, a `--dry-run`.
+    * a line that names a hashed lock, or that carries
+      `--require-hashes`.
+
+    Everything else is an install from the index, and an install from
+    the index that is not pinned and not hashed is an open range: the
+    version that arrives is whatever the index offers that day.
+    """
+    offenders: list[str] = []
+    for line in _logical_lines(body):
+        if "pip install" not in line:
+            continue
+        # A COMMENT is not a command.  A shell comment -- a line whose
+        # first non-blank character is `#` -- says what the code does
+        # NOT do, and reading it as a command is how a rule starts
+        # firing on the documentation of the thing it governs.
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        subject = re.sub(r"--build-constraint[= ]+\S+", "", line)
+        # A component install: this repository's own code.
+        if re.search(r"(^|\s)(\.|\.\./northstar-[a-z-]+)(\s|$|['\"]|;|&)", subject):
+            continue
+        if re.search(r"pip\s+install[^\n]*'\.\[[a-z]+\]'", subject):
+            continue
+        # A hashed lock, installed with its hashes checked.
+        if any(lock in subject for lock in HASHED_LOCKS):
+            continue
+        if "--require-hashes" in subject:
+            continue
+        # Nothing is installed: a version banner or a dry run.
+        if re.search(r"pip\s+install\s+--?(version|dry-run)\b", subject):
+            continue
+        # pip itself is covered by its OWN rule, which says more about
+        # it: that pip must come from the hashed lock and be installed
+        # with --require-hashes.  Counting it here as well would make
+        # every pip case report two problems for one defect, and a
+        # count that is a sum of several rules cannot attribute a
+        # movement to the rule that moved.
+        if re.search(r"pip\s+install[^\n]*(--upgrade\s+pip\b|\bpip\b)", subject):
+            continue
+        offenders.append(line.strip())
+    return offenders
+
 
 
 # --------------------------------------------------------------------------
@@ -1065,6 +1232,120 @@ _WORKFLOW_SELF_TEST_CASES = [
             )
         ]),
         1,
+    ),
+    (
+        "an install from the index without a hashed lock is a problem",
+        # The defect CI-30 is about: an exact pin, but an UNHASHED one,
+        # installed from the index.  A pin without a hash is a version,
+        # not an artefact.
+        _build_job([
+            _step(
+                "Install the parser",
+                "python -m pip install --quiet 'packaging==26.4'\n",
+            )
+        ]),
+        1,
+    ),
+    (
+        "an unpinned install from the index is a problem",
+        _build_job([
+            _step(
+                "Install the parser",
+                "python -m pip install --quiet packaging\n",
+            )
+        ]),
+        1,
+    ),
+    (
+        "an install from a hashed lock with --require-hashes is clean",
+        _build_job([
+            _step(
+                "Install the parser",
+                "python -m pip install --quiet --require-hashes "
+                "-r build-constraints.lock\n",
+            )
+        ]),
+        0,
+    ),
+    (
+        # `--require-hashes` on its own is an exemption: pip REFUSES an
+        # install whose requirements carry no hashes, so the install
+        # cannot silently resolve an open range -- it fails instead.
+        # The rule therefore does not fire on it.
+        "an install with --require-hashes and no hashed lock is clean",
+        _build_job([
+            _step(
+                "Install from an unhashed requirements file",
+                "python -m pip install --quiet --require-hashes "
+                "-r requirements.txt\n",
+            )
+        ]),
+        0,
+    ),
+    (
+        "a lock path that climbs out of the repository is a problem",
+        # The `documentation` job runs at the workspace root, so
+        # `../../build-constraints.lock` names a file two levels above
+        # the repository.  pip would report a missing file, which reads
+        # like a broken lock rather than a wrong path.
+        {
+            "jobs": {
+                "documentation": {
+                    "steps": [
+                        _step(
+                            "Install the parser",
+                            "python -m pip install --quiet --require-hashes "
+                            "-r ../../build-constraints.lock\n",
+                        )
+                    ]
+                }
+            }
+        },
+        1,
+    ),
+    (
+        "a lock path that climbs out of a SUBDIRECTORY job is clean",
+        # The same path, in a job that runs in a subdirectory, resolves
+        # to the repository root -- which is where the lock is.
+        {
+            "jobs": {
+                "agent-runtime": {
+                    "defaults": {
+                        "run": {
+                            "working-directory": "components/northstar-agent-runtime"
+                        }
+                    },
+                    "steps": [
+                        _step(
+                            "Install the parser",
+                            "python -m pip install --quiet --require-hashes "
+                            "-r ../../build-constraints.lock\n",
+                        )
+                    ]
+                }
+            }
+        },
+        0,
+    ),
+    (
+        "a COMMENTED install is not an install",
+        # A shell comment says what the code does NOT do.  Reading it as
+        # a command is how a rule starts firing on the documentation of
+        # the thing it governs.
+        _build_job([
+            _step(
+                "Install the parser",
+                # A comment that names an install the rule WOULD
+                # fire on.  A comment about pip would be exempt anyway
+                # (pip has its own rule), so this case would be
+                # VACUOUS: it would pass whether or not the comment
+                # exemption worked.
+                "# python -m pip install --quiet packaging\n"
+                "python -m pip install --quiet --require-hashes "
+                "-r build-constraints.lock\n",
+            )
+        ]),
+        0,
     ),
     (
         "a job that installs the locked pip AFTER it builds is a problem",
