@@ -1,2 +1,13 @@
 # Test runner used by pytest-based test modules; keep out of runtime dependencies.
-pytest>=8,<10
+#
+# The lower bound is 9.0.3, not 8, because of CVE-2025-71176
+# (GHSA-6w46-j5rx-g56g): pytest through 9.0.2 on UNIX relies on directories
+# named `/tmp/pytest-of-{user}`, which a local user can pre-create to cause a
+# denial of service or possibly gain privileges.  Fixed in 9.0.3.
+#
+# This repository uses no pytest `tmpdir` fixture -- the 58 occurrences of the
+# word are `tempfile.TemporaryDirectory` and ordinary parameter names -- so the
+# advisory is not reachable through the test suite either.  The bound is raised
+# anyway, because the requirement is what decides which version is installed,
+# and a bound that admits a vulnerable version protects nothing.
+pytest>=9.0.3,<10

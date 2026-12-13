@@ -16,13 +16,23 @@ on:
     tags:
       - 'v*'
 
+# The workflow-level default is read-only.  The one job below raises it to
+# exactly what it needs -- and nothing else in this file runs with a write
+# token.  GitHub applies the workflow-level block FIRST and the job-level
+# block SECOND, and a job-level block REPLACES the workflow-level one rather
+# than adding to it, so the grant below is the whole of it.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
     name: Readiness gate, build wheels, create release
     runs-on: ubuntu-latest
+    permissions:
+      # Creating a GitHub Release writes to the repository's releases.  The
+      # grant is on the JOB, so a step added to this file later starts from
+      # read-only unless it says otherwise.
+      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

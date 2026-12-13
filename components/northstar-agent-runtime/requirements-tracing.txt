@@ -4,4 +4,26 @@
 #
 # Tracing tests that need this are guarded with skipUnless, so a host without it
 # still gets a green run.
-opentelemetry-sdk>=1.20
+#
+# The lower bound is 1.45.2, not 1.20, because two advisories affect every
+# opentelemetry-api release before it:
+#
+#   GHSA-xcq7-p3pf-p88h / CVE-2026-126359 -- unbounded tracestate parsing.
+#     `TraceState.from_header` splits the inbound W3C `tracestate` header with a
+#     regex that starts with an unbounded optional-whitespace run and applies no
+#     length limit first, so a run of spaces or tabs that is not followed by a
+#     comma costs O(N^2) CPU: a ~100 KB header keeps a worker busy for ~6 s
+#     (spaces) to ~12 s (tabs).  Fixed in opentelemetry-api 1.45.1.
+#
+#   GHSA-mf5v-w3w3-f6cg / CVE-2026-126360 -- quadratic-time traceparent parsing.
+#     `TraceContextTextMapPropagator.extract()` runs a regex with quadratic
+#     backtracking over a malformed `traceparent` value.  Fixed in
+#     opentelemetry-api 1.45.2.
+#
+# The runtime does not itself extract trace context from an untrusted carrier,
+# so neither advisory is reachable here -- but the requirement is what
+# decides which version gets installed onto a host that DOES, and a lower
+# bound that admits a vulnerable version is not a lower bound that protects
+# anything.  The API this repository uses (TracerProvider, SimpleSpanProcessor,
+# InMemorySpanExporter) is unchanged across the range.
+opentelemetry-sdk>=1.45.2

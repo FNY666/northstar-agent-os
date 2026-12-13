@@ -3,7 +3,7 @@ name: ClusterFuzzLite (code change)
 # Continuous fuzzing of Northstar's untrusted-input parsers
 # (run-contract request decoding + audit NDJSON parsing).
 # Time budget, agreed as the shortest verifiable setting:
-#   * fuzzing itself: 60 seconds per run (run-seconds below)
+#   * fuzzing itself: 60 seconds per run (fuzz-seconds below)
 #   * whole job hard cap: 10 minutes (timeout-minutes below)
 # A crash fails the job and the crashing input is uploaded as a
 # workflow artifact by ClusterFuzzLite (see fuzz/README.md for
@@ -46,5 +46,16 @@ jobs:
           language: python
           sanitizer: address
           mode: code-change
-          run-seconds: 60
+          # The input is `fuzz-seconds`, not `run-seconds`.  The action.yml
+          # at the pinned SHA declares `fuzz-seconds` (required, default
+          # 600) and maps it to the container's FUZZ_SECONDS; `run-seconds`
+          # is not a declared input, so it was ignored and the fuzzer ran
+          # for the DEFAULT 600 seconds -- ten times the budget the comment
+          # and the job timeout above were written around.
+          fuzz-seconds: 60
+          # `github-token` is a REQUIRED input: the action passes it to the
+          # container as GITHUB_TOKEN so the fuzzer can upload the crashing
+          # input and the SARIF.  The action's own description says to use
+          # secrets.GITHUB_TOKEN and not to hardcode a token.
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           output-sarif: true

@@ -10,6 +10,30 @@
 # supply-chain score that only gets reported is a score that decays silently.
 # The floor is set where it is: the repository's current posture, minus the
 # margin that a single upstream advisory would otherwise consume.
+#
+# The floor check lives in a SEPARATE JOB, and that is not a style choice.
+# The Scorecard API VERIFIES this workflow before it accepts the published
+# results, and its verifier rejects any step in the scorecard job that is a
+# `run:` step instead of a `uses:` step:
+#
+#   ossf/scorecard-infra, api/app/server/verify_workflow.go
+#     errEmptyStepUses = errors.New("scorecard job must only have steps with `uses`")
+#     ...
+#     for _, step := range steps {
+#       stepUses := getStepUses(step)
+#       if stepUses == nil {
+#         return verificationError{e: errEmptyStepUses}
+#       }
+#
+# (This file was moved out of ossf/scorecard-webapp into ossf/scorecard-infra
+# on 2026-09-08, commit c2d48dae; the rules are unchanged.)  A `run:` step in
+# the scorecard job therefore makes the API REJECT the published results.
+# `fail_on_publish_error` defaults to false, so the rejection is only a
+# warning and the repository silently stops appearing on the Scorecard
+# dashboard and in the badge -- the score is still measured, but nobody
+# sees it.  Keeping the floor check in its own job keeps this job
+# compliant: the verifier only inspects the job that calls the
+# scorecard-action.
 
 name: Scorecard
 
@@ -29,6 +53,9 @@ on:
 # read the repository could write to issues, packages, pull requests
 # and the rest if any step were ever changed.  `contents: read` is the
 # floor; the job raises it to exactly what Scorecard needs.
+#
+# The verifier also rejects a workflow-level block that grants WRITE to any
+# scope, so this block must stay read-only.
 permissions:
   contents: read
 
@@ -57,7 +84,13 @@ jobs:
           # The published floor. Below this the job fails and the drop is
           # visible in the commit status.
           publish_results: true
-          file: results.sarif
+          # There is NO `file:` input.  The action's own action.yaml at
+          # this SHA declares exactly seven inputs -- results_file,
+          # results_format, repo_token, publish_results, file_mode,
+          # fail_on_publish_error, internal_publish_base_url,
+          # internal_default_token -- and `file` is not one of them.  An
+          # input the action does not declare is ignored, so it read as a
+          # pin but did nothing.
 
       - name: Upload the results as a code-scanning alert
         uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
@@ -65,34 +98,104 @@ jobs:
           sarif_file: results.sarif
           category: scorecard
 
-      - name: Fail below the published floor
+      - name: Upload the results as an artifact
+        # The artifact carries the JSON results, which is where the
+        # AGGREGATE score lives (see the floor job below).  `actions/
+        # upload-artifact` is on the verifier's allowlist, so this step
+        # keeps the job compliant.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorecard-results
+          path: |
+            results.sarif
+            results.json
+          retention-days: 5
+          if-no-files-found: error
+
+  floor:
+    name: Fail below the published floor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # This job reads the artifact the analysis job produced.  It needs to
+    # READ artifacts, which is what `actions: read` is for, and it must
+    # NOT have `id-token: write` -- the verifier rejects any OTHER job in
+    # the workflow that has it.
+    permissions:
+      actions: read
+      contents: read
+    needs: analysis
+    steps:
+      - name: Download the results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scorecard-results
+          path: results
+
+      - name: Read the aggregate score
         run: |
-          # The score is read from the SARIF the action wrote, not from a
+          # The score is read from the JSON the action wrote, not from a
           # second run of the tool: one measurement, one number.
+          #
+          # WHY THE JSON AND NOT THE SARIF.  The SARIF that Scorecard
+          # writes has NO properties on a result.  In scorecard v5.7.0
+          # (the version scorecard-action v2.6.0 ships -- its go.mod says
+          # `github.com/ossf/scorecard/v5 v5.7.0`), the SARIF result is:
+          #
+          #   type result struct {
+          #     RuleID    string `json:"ruleId"`
+          #     Level     string `json:"level,omitempty"`
+          #     RuleIndex int    `json:"ruleIndex"`
+          #     Message   text   `json:"message"`
+          #     Locations []location `json:"locations,omitempty"`
+          #     ...
+          #   }
+          #
+          # There is no `properties` key at all on a result, so the old
+          # step's `props.get('score')` could never find a score and the
+          # job would always exit 1 with "Scorecard produced no score".
+          # The per-check score appears only as TEXT inside the message
+          # ("score is N: ..."), which is a prose rendering, not a
+          # measurement a gate can read.
+          #
+          # The AGGREGATE score -- the single number the floor is about --
+          # lives in the JSON output's top-level `score` field:
+          #
+          #   type JSONScorecardResultV2 struct {
+          #     ...
+          #     AggregateScore jsonFloatScore `json:"score"`
+          #     Checks []jsonCheckResultV2 `json:"checks"`
+          #   }
+          #
+          # and `jsonFloatScore` marshals as `fmt.Sprintf("%.1f", s)`.
+          #
+          # WHY results.json EXISTS AT ALL.  scorecard-action's main.go:
+          #
+          #   if os.Getenv(options.EnvInputPublishResults) == "true" && ... {
+          #     if opts.InputResultsFormat != "json" {
+          #       opts.InputResultsFormat = "json"
+          #       opts.InputResultsFile = "results.json"
+          #       err = scorecard.Format(&result, opts)
+          #
+          # so with `publish_results: true` the action writes BOTH
+          # results.sarif (the requested format) and results.json.
+          set -euo pipefail
           python3 - <<'PY'
           import json, os, sys
           floor = 6.0
-          with open('results.sarif', encoding='utf-8') as handle:
-              sarif = json.load(handle)
-          score = None
-          for run in sarif.get('runs', []):
-              for result in run.get('results', []):
-                  props = result.get('properties', {}) or {}
-                  for key in ('score', 'Score'):
-                      if key in props:
-                          score = float(props[key])
-                          break
-                  if score is not None:
-                      break
-              if score is not None:
-                  break
-          if score is None:
-              # No score means the analysis did not run; that is a failure of
-              # the scan, not a pass.
-              print('Scorecard produced no score; the analysis did not run.', file=sys.stderr)
+          path = os.path.join("results", "results.json")
+          if not os.path.exists(path):
+              print(f"no scorecard results at {path}; the analysis did not run", file=sys.stderr)
               sys.exit(1)
-          print(f'Scorecard score {score} (floor {floor})')
+          with open(path, encoding="utf-8") as handle:
+              payload = json.load(handle)
+          if "score" not in payload:
+              # No score means the analysis did not run; that is a failure
+              # of the scan, not a pass.
+              print("scorecard results carry no aggregate score; the analysis did not run", file=sys.stderr)
+              sys.exit(1)
+          score = float(payload["score"])
+          print(f"Scorecard score {score} (floor {floor})")
           if score < floor:
-              print(f'Scorecard score {score} is below the floor {floor}.', file=sys.stderr)
+              print(f"Scorecard score {score} is below the floor {floor}.", file=sys.stderr)
               sys.exit(1)
           PY

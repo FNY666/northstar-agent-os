@@ -37,6 +37,12 @@ jobs:
     name: Semgrep (repository security invariants)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      # `github/codeql-action/upload-sarif` requires `security-events: write`
+      # -- its own action.yml at the pinned SHA says so.  Without it the
+      # upload is refused and the step throws.
+      security-events: write
+      contents: read
     container:
       # The image is pinned to its manifest-list digest, not to a tag.
       # `:latest` is a MOVING name: the bytes under it change whenever
@@ -71,6 +77,30 @@ jobs:
           # That hole is closed by the "No rule was skipped" step below.
           # (Note: --error is a `semgrep scan` flag, not a `semgrep ci`
           # one -- `semgrep ci` already fails on blocking findings.)
+          #
+          # NO SEMGREP_APP_TOKEN HERE, ON PURPOSE.  `semgrep ci` refuses to
+          # run when it is logged in AND given `--config`:
+          #
+          #   cli/src/semgrep/commands/ci.py, v1.188.0 (the version in the
+          #   pinned image):
+          #     elif token and config:
+          #       log.error("authenticated ci scans must use rules configured
+          #                  in the app; remove the config flag or log out")
+          #       sys.exit(FATAL_EXIT_CODE)          # 2
+          #
+          # `auth.get_token()` reads SEMGREP_APP_TOKEN from the environment,
+          # so setting the secret here made the job exit 2 before it
+          # scanned anything -- and a secret that is present but breaks the
+          # scan is worse than no secret, because the workflow reads as
+          # "authenticated and covered".
+          #
+          # The scan does not need the token.  Logged out with an explicit
+          # `--config`, `semgrep ci` runs the rules and exits 1 on a
+          # blocking finding (the ERROR-severity rules in
+          # .semgrep/northstar-security.yml), which is what this job wants.
+          # The registry configs (p/python, p/security-audit) are fetched
+          # from semgrep.dev over plain HTTPS; the token is not used for
+          # that fetch.
           semgrep ci \
             --config .semgrep/northstar-security.yml \
             --config p/python \
@@ -87,7 +117,6 @@ jobs:
             --exclude 'scripts/check-semgrep-rules-can-fire.py' \
             --sarif --output semgrep.sarif
         env:
-          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
           # The commit the ruleset was introduced on. Bump it only when the
           # recorded findings have been fixed, so a new finding is never
           # silently absorbed into a baseline bump. It is pinned here and
@@ -144,6 +173,12 @@ jobs:
     name: Trivy (dependencies and filesystem)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      # `github/codeql-action/upload-sarif` requires `security-events: write`
+      # -- its own action.yml at the pinned SHA says so.  Without it the
+      # upload is refused and the step throws.
+      security-events: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -152,11 +187,35 @@ jobs:
           # commits or tags, so the credentials are never needed -- and a
           # token left in a working tree is a token a later step can read.
           persist-credentials: false
+      - name: Install Trivy
+        # Trivy is NOT on the GitHub runner image.  `actions/runner-images`
+        # `images/ubuntu/toolsets/toolset-2404.json` and `toolset-2204.json`
+        # contain zero occurrences of "trivy", and the Ubuntu 24.04 image
+        # README's tool list has no trivy.  So a job that runs `trivy`
+        # without installing it gets "trivy: command not found" -- and the
+        # step fails with exit 127, before the scan, so the job measures
+        # nothing while the pipeline reads red.
+        #
+        # The version is PINNED, not "latest": the setup action's default is
+        # `latest`, which is a moving name, and this repository's own
+        # supply-chain rule is that a scanner that runs is a scanner whose
+        # bytes are named.  The install script verifies the downloaded
+        # tarball against the release's SHA-256 checksum file.
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+          cache: false
       - name: Scan the dependencies and the filesystem
         run: |
           # The filesystem scan looks for secrets and misconfigurations in the
           # tree; the dependency scan looks for known CVEs in what the
           # components pin. Both write SARIF for the code-scanning view.
+          #
+          # `--exit-code 0` on both scans: Trivy reports rather than fails
+          # on an advisory, because an unfixable upstream CVE is a record,
+          # not a build break. The failure decision is made by the step
+          # below, which reads the SARIF and fails on a secret or on an
+          # advisory that HAS a fixed version.
           trivy fs \
             --scanners vuln,secret,misconfig \
             --format sarif \

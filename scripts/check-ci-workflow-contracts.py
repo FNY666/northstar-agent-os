@@ -1,0 +1,1374 @@
+#!/usr/bin/env python3
+"""Check that the workflows' CONTRACTS hold, not just their pins.
+
+`scripts/check-ci-action-pins.py` answers one question: is every third-party
+action pinned to a commit SHA.  This script answers a different set of
+questions, all of them of the same shape -- "does this workflow say what it
+appears to say?" -- and all of them are questions a pin check cannot answer,
+because a workflow can be perfectly pinned and still never do the thing it
+is written to do.
+
+The questions:
+
+1. **Does every step's `with:` block use inputs the action declares?**
+   An action declares its inputs in its own `action.yml`.  An input it does
+   not declare is not an error: GitHub passes it through and the action
+   ignores it.  So `run-seconds: 60` on ClusterFuzzLite's `run_fuzzers`
+   looked like a 60-second budget and was in fact the action's DEFAULT, 600
+   seconds.  A silently ignored input is worse than a wrong one, because
+   the file says one thing and the job does another.
+
+2. **Does every required input the action declares actually get a value?**
+   The other direction of the same defect.
+
+3. **Does a workflow that uploads SARIF grant `security-events: write`?**
+   `github/codeql-action/upload-sarif` says so itself, in its own
+   `action.yml`: "The token must be the built-in GitHub Actions token, and
+   the workflow must have the `security-events: write` permission."  Without
+   the grant the upload is refused by the API with a 403, the action warns
+   and then re-throws, and the step fails -- so the scan runs, measures, and
+   the result is dropped.
+
+4. **Does the scorecard job contain only `uses:` steps?**
+   The Scorecard API verifies the workflow before it accepts published
+   results.  Its verifier rejects any step in the scorecard job that is a
+   `run:` step (`errEmptyStepUses`), and any job-level `env`/`defaults`,
+   and a container or services, and a workflow-level write permission.
+
+5. **Does every step that runs an interpreter find that interpreter?**
+   A step that runs `trivy` on a runner that has no trivy fails with exit
+   127 before it measures anything.
+
+6. **Does a `semgrep ci --config` step carry the app token?**
+   `semgrep ci` refuses to run when it is logged in AND given `--config`:
+   it exits 2 before it scans anything.  The secret's presence was not
+   coverage -- it was the failure.
+
+7. **Does every CodeQL analyze/upload pair name a file that can exist?**
+   The analyze step's `output` input is a DIRECTORY, and the SARIF inside
+   it is named after the CANONICAL language id, not the alias.
+
+The action input tables below were read from each action's own `action.yml`
+at the pinned SHA, which is where the truth lives.  They are recorded here
+rather than fetched at run time because the gate has to run offline, in CI,
+on a repository whose whole point in this slice was not to depend on the
+network for its own checks.
+
+The tables are keyed by ``owner/repo`` -- not by SHA -- because an input
+name is a property of the action, not of the commit, and the pin check
+already proves that every reference resolves to a pinned SHA.  The SHA each
+row was read at is recorded next to it, so a reviewer can check the table
+against upstream and see which version it describes.
+
+The one dependency is PyYAML, because the workflows are PARSED rather than
+line-scanned.  A line-scanner would have to re-implement indentation, block
+scalars and quoting to find a step's `with:` block, and every one of those
+is a place where the scanner answers a different question than the runner
+does.  The pin is `pyyaml==6.0.3`, the version the gate was developed and
+self-tested against.
+
+Run: python3 scripts/check-ci-workflow-contracts.py
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - the gate's own dependency
+    yaml = None
+
+REPO = Path(__file__).resolve().parent.parent
+WORKFLOWS = REPO / ".github" / "workflows"
+
+
+# --------------------------------------------------------------------------
+# The declared inputs of every third-party action this repository uses.
+#
+# ``owner/repo -> (sha the table was read at, {input: required})``
+#
+# Read from each action's own action.yml at that SHA.
+# --------------------------------------------------------------------------
+ACTION_INPUTS: dict[str, tuple[str, dict[str, bool]]] = {
+    "actions/checkout": (
+        "11d5960a326750d5838078e36cf38b85af677262",
+        {
+            "repository": False,
+            "ref": False,
+            "token": False,
+            "ssh-key": False,
+            "ssh-known-hosts": False,
+            "ssh-strict": False,
+            "ssh-user": False,
+            "persist-credentials": False,
+            "path": False,
+            "clean": False,
+            "filter": False,
+            "sparse-checkout": False,
+            "sparse-checkout-cone-mode": False,
+            "fetch-depth": False,
+            "fetch-tags": False,
+            "show-progress": False,
+            "lfs": False,
+            "submodules": False,
+            "set-safe-directory": False,
+            "github-server-url": False,
+        },
+    ),
+    "actions/setup-python": (
+        "a26af69be951a213d495a4c3e4e4022e16d87065",
+        {
+            "python-version": False,
+            "python-version-file": False,
+            "architecture": False,
+            "check-latest": False,
+            "token": False,
+            "cache": False,
+            "cache-dependency-path": False,
+            "update-environment": False,
+            "allow-prereleases": False,
+            "freethreaded": False,
+        },
+    ),
+    "actions/upload-artifact": (
+        "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        {
+            "name": False,
+            "path": True,
+            "if-no-files-found": False,
+            "retention-days": False,
+            "compression-level": False,
+            "overwrite": False,
+            "include-hidden-files": False,
+            "archive": False,
+            "artifact-id": False,
+            "artifact-url": False,
+            "artifact-digest": False,
+        },
+    ),
+    "actions/download-artifact": (
+        "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        {
+            "name": False,
+            "path": False,
+            "pattern": False,
+            "merge-multiple": False,
+            "github-token": False,
+            "repository": False,
+            "run-id": False,
+            "artifact-ids": False,
+            "skip-decompress": False,
+            "digest": False,
+        },
+    ),
+    "ossf/scorecard-action": (
+        "23f22cd43608bae7a1f1fa2603d7314dee9538a5",
+        {
+            "results_file": True,
+            "results_format": True,
+            "repo_token": False,
+            "publish_results": False,
+            "file_mode": False,
+            "fail_on_publish_error": False,
+            "internal_publish_base_url": False,
+            "internal_default_token": False,
+        },
+    ),
+    "github/codeql-action/init": (
+        "bd1677e6543e453c6fa94c1e3b3227af5a7d69d6",
+        {
+            "analysis-kinds": False,
+            "build-mode": False,
+            "check-run-id": False,
+            "config": False,
+            "config-file": False,
+            "db-location": False,
+            "debug": False,
+            "debug-artifact-name": False,
+            "debug-database-name": False,
+            "dependency-caching": False,
+            "external-repository-token": False,
+            "job-status": False,
+            "languages": False,
+            "matrix": False,
+            "packs": False,
+            "quality-queries": False,
+            "queries": False,
+            "ram": False,
+            "registries": False,
+            "setup-python-dependencies": False,
+            "source-root": False,
+            "threads": False,
+            "token": False,
+            "tools": False,
+            "trap-caching": False,
+        },
+    ),
+    "github/codeql-action/autobuild": (
+        "bd1677e6543e453c6fa94c1e3b3227af5a7d69d6",
+        {"matrix": False, "token": False, "working-directory": False},
+    ),
+    "github/codeql-action/analyze": (
+        "bd1677e6543e453c6fa94c1e3b3227af5a7d69d6",
+        {
+            "add-snippets": False,
+            "category": False,
+            "check_name": False,
+            "checkout_path": False,
+            "cleanup-level": False,
+            "expect-error": False,
+            "matrix": False,
+            "output": False,
+            "post-processed-sarif-path": False,
+            "ram": False,
+            "ref": False,
+            "sha": False,
+            "skip-queries": False,
+            "threads": False,
+            "token": False,
+            "upload": False,
+            "upload-database": False,
+            "wait-for-processing": False,
+        },
+    ),
+    "github/codeql-action/upload-sarif": (
+        "bd1677e6543e453c6fa94c1e3b3227af5a7d69d6",
+        {
+            "category": False,
+            "checkout_path": False,
+            "matrix": False,
+            "ref": False,
+            "sarif_file": True,
+            "sha": False,
+            "token": False,
+            "wait-for-processing": False,
+        },
+    ),
+    "aquasecurity/setup-trivy": (
+        "81e514348e19b6112ce2a7e3ecbafe19c1e1f567",
+        {
+            "version": False,
+            "path": False,
+            "cache": False,
+            "token": False,
+            "github-server-url": False,
+        },
+    ),
+    "google/clusterfuzzlite/actions/build_fuzzers": (
+        "884713a6c30a92e5e8544c39945cd7cb630abcd1",
+        {
+            "allowed-broken-targets-percentage": False,
+            "bad-build-check": False,
+            "dry-run": False,
+            "github-token": False,
+            "keep-unaffected-fuzz-targets": False,
+            "language": False,
+            "project-src-path": False,
+            "sanitizer": False,
+            "storage-repo": False,
+            "storage-repo-branch": False,
+            "storage-repo-branch-coverage": False,
+            "upload-build": False,
+        },
+    ),
+    "google/clusterfuzzlite/actions/run_fuzzers": (
+        "884713a6c30a92e5e8544c39945cd7cb630abcd1",
+        {
+            "language": False,
+            "fuzz-seconds": True,
+            "dry-run": False,
+            "sanitizer": False,
+            "mode": False,
+            "github-token": True,
+            "storage-repo": False,
+            "storage-repo-branch": False,
+            "storage-repo-branch-coverage": False,
+            "report-unreproducible-crashes": False,
+            "minimize-crashes": False,
+            "parallel-fuzzing": False,
+            "output-sarif": False,
+        },
+    ),
+}
+
+
+#: The action that uploads SARIF to GitHub's code scanning, and the
+#: permission its own action.yml names as required.
+SARIF_UPLOADER = "github/codeql-action/upload-sarif"
+
+#: The permission that permission is.
+SARIF_PERMISSION = "security-events"
+
+#: The action whose job the Scorecard API's verifier inspects.
+SCORECARD_ACTION = "ossf/scorecard-action"
+
+#: A `uses:` line, in a step, with the action and the ref.
+_USES = re.compile(
+    r"^(?P<indent>\s*)(?:-\s+)?uses:\s*"
+    r"(?P<action>[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+)"
+    r"@(?P<ref>[^\s#]+)"
+    r"\s*(?P<comment>#.*)?$"
+)
+
+#: A `run:` line, in a step.
+_RUN = re.compile(r"^(?P<indent>\s*)(?:-\s+)?run:\s*(?P<body>.*)$")
+
+
+class WorkflowError(Exception):
+    """The workflow file could not be parsed as YAML."""
+
+
+def load(path: Path) -> dict:
+    """Parse one workflow file.
+
+    YAML is parsed, not line-scanned: a rule that read the text would have
+    to re-implement indentation, block scalars and quoting to find the
+    `with:` block of a step, and every one of those is a place where a
+    line-scanner would answer a different question than the runner does.
+    """
+    if yaml is None:
+        raise WorkflowError("PyYAML is not installed")
+    try:
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # pragma: no cover - malformed YAML
+        raise WorkflowError(str(exc)) from exc
+    if not isinstance(parsed, dict):
+        raise WorkflowError("the workflow is not a mapping")
+    return parsed
+
+
+def steps_of(job: dict) -> list[dict]:
+    """The steps of a job, as a list of mappings."""
+    steps = job.get("steps") or []
+    return [step for step in steps if isinstance(step, dict)]
+
+
+def action_of(step: dict) -> str | None:
+    """The `owner/repo` a step uses, or None if it does not use an action.
+
+    A LOCAL reusable workflow (``./.github/workflows/x.yml``) has no
+    upstream input table, so it is not looked up.
+    """
+    uses = step.get("uses")
+    if not isinstance(uses, str):
+        return None
+    if "@" not in uses:
+        return None
+    name = uses.split("@", 1)[0]
+    if name.startswith("."):
+        return None
+    return name
+
+
+def granted_permissions(job: dict, workflow: dict) -> set[str]:
+    """The scopes granted WRITE in a job.
+
+    A job-level `permissions:` block REPLACES the workflow-level one
+    rather than adding to it, so the job's own block is what counts when
+    it has one.  This mirrors GitHub's own documented behaviour.
+    """
+    block = job.get("permissions")
+    if block is None:
+        block = workflow.get("permissions")
+    if not isinstance(block, dict):
+        # `permissions: read-all` / `write-all`, or absent.  `write-all`
+        # grants every scope, so treat it as granting everything.
+        if isinstance(block, str) and block.strip() == "write-all":
+            return {"*"}
+        return set()
+    return {
+        scope
+        for scope, value in block.items()
+        if isinstance(value, str) and value.strip() == "write"
+    }
+
+
+def input_problems(step: dict, action: str) -> list[str]:
+    """The input problems in one step."""
+    table = ACTION_INPUTS.get(action)
+    if table is None:
+        return []
+    _sha, declared = table
+    given = step.get("with")
+    if not isinstance(given, dict):
+        given = {}
+    problems: list[str] = []
+    for key in given:
+        if key not in declared:
+            problems.append(
+                "sets %r, which %s does not declare as an input. An "
+                "undeclared input is ignored, so this line does not do "
+                "what it says." % (key, action)
+            )
+    for key, required in declared.items():
+        if required and key not in given:
+            problems.append(
+                "does not set %r, which %s declares as REQUIRED" % (key, action)
+            )
+    return problems
+
+
+def sarif_problems(workflow: dict, path: Path) -> list[str]:
+    """Every SARIF upload that has no `security-events: write`."""
+    problems: list[str] = []
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for index, step in enumerate(steps_of(job)):
+            if action_of(step) != SARIF_UPLOADER:
+                continue
+            granted = granted_permissions(job, workflow)
+            if SARIF_PERMISSION not in granted:
+                problems.append(
+                    "%s: job %r uploads SARIF with %s but does not grant "
+                    "%s: write. The action's own action.yml says: \"The token "
+                    "must be the built-in GitHub Actions token, and the "
+                    "workflow must have the `security-events: write` "
+                    "permission.\" Without it the upload is refused and the "
+                    "step fails, so the scan's result is discarded."
+                    % (path.name, job_name, SARIF_UPLOADER, SARIF_PERMISSION)
+                )
+            _ = index
+    return problems
+
+
+def scorecard_problems(workflow: dict, path: Path) -> list[str]:
+    """The Scorecard API verifier's rules, applied to this workflow.
+
+    The rules come from ossf/scorecard-infra's
+    `api/app/server/verify_workflow.go` (moved there from
+    ossf/scorecard-webapp on 2026-09-08; the rules are unchanged).
+    """
+    problems: list[str] = []
+    scorecard_job = None
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        if any(action_of(step) == SCORECARD_ACTION for step in steps_of(job)):
+            scorecard_job = (job_name, job)
+            break
+    if scorecard_job is None:
+        return problems
+    job_name, job = scorecard_job
+
+    # The scorecard job must only have steps with `uses`.
+    for step in steps_of(job):
+        if step.get("run") is not None and action_of(step) is None:
+            problems.append(
+                "%s: the scorecard job %r has a `run:` step. The Scorecard "
+                "API's verifier rejects it: \"scorecard job must only have "
+                "steps with `uses`\" (errEmptyStepUses). The published "
+                "results are then refused, and with fail_on_publish_error "
+                "defaulting to false that refusal is only a warning -- so "
+                "the repository silently stops appearing on the Scorecard "
+                "dashboard." % (path.name, job_name)
+            )
+
+    # The scorecard job must not have env vars or defaults.
+    if job.get("env"):
+        problems.append(
+            "%s: the scorecard job %r sets `env:`. The Scorecard API's "
+            "verifier rejects it: \"scorecard job contains env vars\"."
+            % (path.name, job_name)
+        )
+    if job.get("defaults"):
+        problems.append(
+            "%s: the scorecard job %r sets `defaults:`. The Scorecard API's "
+            "verifier rejects it: \"scorecard job must not have defaults "
+            "set\"." % (path.name, job_name)
+        )
+
+    # The scorecard job must not have a container or services.
+    if job.get("container"):
+        problems.append(
+            "%s: the scorecard job %r sets `container:`. The Scorecard "
+            "API's verifier rejects it: \"job contains container or "
+            "service\"." % (path.name, job_name)
+        )
+    if job.get("services"):
+        problems.append(
+            "%s: the scorecard job %r sets `services:`. The Scorecard "
+            "API's verifier rejects it: \"job contains container or "
+            "service\"." % (path.name, job_name)
+        )
+
+    # No workflow-level permission may be `write`.
+    workflow_perms = workflow.get("permissions")
+    if isinstance(workflow_perms, dict):
+        for scope, value in workflow_perms.items():
+            if isinstance(value, str) and value.strip() == "write":
+                problems.append(
+                    "%s: the workflow-level permission %r is `write`. The "
+                    "Scorecard API's verifier rejects a workflow-level "
+                    "write permission: \"global perm is set to write\"."
+                    % (path.name, scope)
+                )
+    if isinstance(workflow_perms, str) and workflow_perms.strip() == "write-all":
+        problems.append(
+            "%s: the workflow-level permission is `write-all`. The "
+            "Scorecard API's verifier rejects it: \"global perm is set to "
+            "write-all\"." % path.name
+        )
+
+    # The workflow must not have a top-level env or defaults.
+    if workflow.get("env"):
+        problems.append(
+            "%s: the workflow sets a top-level `env:`. The Scorecard API's "
+            "verifier rejects it: \"workflow contains global env vars or "
+            "defaults\"." % path.name
+        )
+    if workflow.get("defaults"):
+        problems.append(
+            "%s: the workflow sets a top-level `defaults:`. The Scorecard "
+            "API's verifier rejects it: \"workflow contains global env vars "
+            "or defaults\"." % path.name
+        )
+
+    # No other job may have `id-token: write`.
+    for other_name, other in (workflow.get("jobs") or {}).items():
+        if other_name == job_name or not isinstance(other, dict):
+            continue
+        perms = other.get("permissions")
+        if isinstance(perms, dict):
+            token = perms.get("id-token")
+            if isinstance(token, str) and token.strip() == "write":
+                problems.append(
+                    "%s: the job %r has `id-token: write`. The Scorecard "
+                    "API's verifier rejects a non-scorecard job with "
+                    "id-token: write." % (path.name, other_name)
+                )
+
+    # The runner label must be a supported GitHub-hosted Ubuntu label.
+    runs_on = job.get("runs-on")
+    labels = runs_on if isinstance(runs_on, list) else [runs_on]
+    if len(labels) != 1:
+        problems.append(
+            "%s: the scorecard job %r must have exactly one runner label, "
+            "and has %d." % (path.name, job_name, len(labels))
+        )
+    else:
+        label = str(labels[0])
+        if not re.match(r"^ubuntu-(latest|\d{2}\.\d{2})(-arm)?$", label):
+            problems.append(
+                "%s: the scorecard job %r runs on %r, which the Scorecard "
+                "API's verifier does not accept. It accepts "
+                "ubuntu-latest, ubuntu-NN.NN and their -arm variants."
+                % (path.name, job_name, label)
+            )
+        elif not label.startswith("ubuntu-latest"):
+            version = label.split("-")[1]
+            if version < "22.04":
+                problems.append(
+                    "%s: the scorecard job %r runs on %r, which is older "
+                    "than the minimum the Scorecard API's verifier accepts "
+                    "(22.04)." % (path.name, job_name, label)
+                )
+    return problems
+
+
+def interpreter_problems(workflow: dict, path: Path) -> list[str]:
+    """Every `run:` step that shells out to a tool the job never installs.
+
+    A runner image is a FIXED list of tools.  `trivy` is not on it: the
+    `actions/runner-images` Ubuntu 24.04 and 22.04 toolsets contain zero
+    occurrences of "trivy".  So a step that runs `trivy` without an
+    install step fails with exit 127 -- before it measures anything --
+    and the job reads red for a reason that has nothing to do with the
+    code it was scanning.
+    """
+    problems: list[str] = []
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        # A container brings its own tools; a job inside one is not
+        # measured against the runner image.
+        if job.get("container"):
+            continue
+        installed: set[str] = set()
+        for step in steps_of(job):
+            uses = step.get("uses")
+            if isinstance(uses, str) and "setup-trivy" in uses:
+                installed.add("trivy")
+            if isinstance(uses, str) and "setup-" in uses:
+                for tool in ("trivy", "semgrep", "node", "python"):
+                    if tool in uses:
+                        installed.add(tool)
+        for step in steps_of(job):
+            run = step.get("run")
+            if not isinstance(run, str):
+                continue
+            for tool in ("trivy",):
+                if tool in installed:
+                    continue
+                if re.search(r"(^|[\s;&|])%s(\s|$)" % re.escape(tool), run):
+                    problems.append(
+                        "%s: job %r runs %r but nothing in the job installs "
+                        "it. The GitHub runner image does not carry it, so "
+                        "the step fails with exit 127 before it measures "
+                        "anything." % (path.name, job_name, tool)
+                    )
+    return problems
+
+
+#: `semgrep ci` refuses to run when it is logged in AND given `--config`.
+#:
+#: From cli/src/semgrep/commands/ci.py, v1.188.0 (the version in the
+#: pinned image):
+#:
+#:     elif token and config:
+#:       log.error("authenticated ci scans must use rules configured in the
+#:                  app; remove the config flag or log out")
+#:       sys.exit(FATAL_EXIT_CODE)          # 2
+#:
+#: `auth.get_token()` reads SEMGREP_APP_TOKEN from the environment, so
+#: setting the secret on the step makes the job exit 2 BEFORE it scans
+#: anything -- and a secret that is present but breaks the scan is worse
+#: than no secret, because the workflow reads as "authenticated and
+#: covered".
+_SEMGREP_TOKEN = re.compile(r"SEMGREP_APP_TOKEN")
+
+
+def semgrep_token_problems(workflow: dict, path: Path) -> list[str]:
+    """Every `semgrep ci` step that carries the app token.
+
+    The conflict is with `--config`, not with the token alone: a
+    `semgrep ci` step that is logged in and given `--config` exits 2
+    before it scans.  A `semgrep scan` step is unaffected -- the check
+    lives only in ci.py -- so the rule is scoped to `semgrep ci`.
+    """
+    problems: list[str] = []
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for step in steps_of(job):
+            run = step.get("run")
+            if not isinstance(run, str):
+                continue
+            if not re.search(r"(^|[\s;&|])semgrep(\s+|$)", run):
+                continue
+            if not re.search(r"(^|[\s;&|])ci(\s|$)", run):
+                continue
+            if "--config" not in run:
+                continue
+            env = step.get("env")
+            if not isinstance(env, dict):
+                continue
+            for key, value in env.items():
+                if not isinstance(key, str) or not _SEMGREP_TOKEN.search(key):
+                    continue
+                problems.append(
+                    "%s: job %r sets %s on a `semgrep ci --config` step. "
+                    "semgrep ci refuses to run when it is logged in AND "
+                    "given --config: it logs "
+                    "'authenticated ci scans must use rules configured in "
+                    "the app; remove the config flag or log out' and exits "
+                    "2, so the job fails before it scans anything. A secret "
+                    "that is present but breaks the scan is worse than no "
+                    "secret, because the workflow reads as 'authenticated "
+                    "and covered'." % (path.name, job_name, key)
+                )
+    return problems
+
+
+#: The CodeQL languages whose SARIF file is named after the id, and the
+#: ALIASES the action resolves to them.
+#:
+#: `analyze` writes `<outputDir>/<language>.sarif`, where `<language>` is
+#: the CANONICAL id -- the action resolves the workflow's value through
+#: the CodeQL CLI's alias table (`src/languages/builtin.json` maps
+#: "javascript-typescript" to "javascript"), and the file is named after
+#: the resolved id.  So a workflow that asks for the alias and then
+#: uploads `<alias>.sarif` uploads a file that does not exist.
+CODEQL_LANGUAGE_ALIASES = {
+    "javascript": "javascript",
+    "javascript-typescript": "javascript",
+    "typescript": "javascript",
+    "python": "python",
+    "go": "go",
+    "java": "java",
+    "kotlin": "java",
+    "cpp": "cpp",
+    "csharp": "csharp",
+    "ruby": "ruby",
+    "rust": "rust",
+    "swift": "swift",
+    "csharp-decompiled": "csharp",
+}
+
+
+def _matrix_combinations(job: dict) -> list[dict]:
+    """Every combination of matrix values a job expands into.
+
+    A job with no matrix is one combination with no values.  A job with
+    `matrix.include` is one combination per include entry.  A job with
+    plain matrix axes is the product of the axes.
+    """
+    strategy = job.get("strategy")
+    if not isinstance(strategy, dict):
+        return [{}]
+    matrix = strategy.get("matrix")
+    if not isinstance(matrix, dict):
+        return [{}]
+    include = matrix.get("include")
+    if isinstance(include, list) and include:
+        combos = []
+        for entry in include:
+            combos.append(entry if isinstance(entry, dict) else {})
+        return combos
+    axes = {
+        key: value
+        for key, value in matrix.items()
+        if key != "exclude" and isinstance(value, list)
+    }
+    if not axes:
+        return [{}]
+    combos = [{}]
+    for key, values in axes.items():
+        grown = []
+        for combo in combos:
+            for value in values:
+                child = dict(combo)
+                child[key] = value
+                grown.append(child)
+        combos = grown
+    return combos
+
+
+_MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
+
+
+def _substitute(template: str, combo: dict) -> list[str]:
+    """Every string a matrix template expands to.
+
+    A template that mentions no matrix key expands to itself.  A template
+    that mentions one expands to one string per value that key takes in
+    this combination.
+    """
+    refs = _MATRIX_REF.findall(template)
+    if not refs:
+        return [template]
+    out = [template]
+    for ref in refs:
+        if ref not in combo:
+            return []
+        value = combo[ref]
+        out = [item.replace("${{ matrix.%s }}" % ref, str(value)) for item in out]
+    return out
+
+
+def codeql_output_problems(workflow: dict, path: Path) -> list[str]:
+    """Every CodeQL analyze/upload pair whose SARIF path cannot exist.
+
+    Two separate facts are checked here, and both are about the FILE
+    the upload step reads:
+
+    1. `analyze`'s `output` input is a DIRECTORY, not a file name.
+       The action does
+       `const outputDir = actionsUtil.getRequiredInput("output")` and
+       exports it as SARIF_RESULTS_OUTPUT_DIR, then writes
+       `<outputDir>/<language>.sarif` into it.  So an `output` of
+       "python-results.sarif" makes a DIRECTORY of that name, and an
+       upload of "python-results.sarif/python-results.sarif" points at a
+       file that was never written.
+
+    2. The file is named after the CANONICAL language id, not the alias
+       the workflow wrote.  "javascript-typescript" resolves to
+       "javascript", so the file is "javascript.sarif".
+    """
+    problems: list[str] = []
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for combo in _matrix_combinations(job):
+            output_dirs: list[str] = []
+            languages: list[str] = []
+            uploads: list[str] = []
+            for step in steps_of(job):
+                uses = step.get("uses")
+                if not isinstance(uses, str):
+                    continue
+                given = step.get("with")
+                if not isinstance(given, dict):
+                    given = {}
+                if uses.startswith("github/codeql-action/analyze@"):
+                    out = given.get("output")
+                    if isinstance(out, str):
+                        output_dirs.extend(_substitute(out, combo))
+                if uses.startswith("github/codeql-action/init@"):
+                    lang = given.get("languages")
+                    if isinstance(lang, str):
+                        languages.extend(_substitute(lang, combo))
+                if uses.startswith("github/codeql-action/upload-sarif@"):
+                    sarif_file = given.get("sarif_file")
+                    if isinstance(sarif_file, str):
+                        uploads.extend(_substitute(sarif_file, combo))
+            if not output_dirs or not uploads:
+                continue
+            for directory in output_dirs:
+                if directory.endswith(".sarif"):
+                    problems.append(
+                        "%s: job %r sets the analyze step's `output` to %r, "
+                        "which ends in .sarif. That input is a DIRECTORY, "
+                        "not a file name: the action exports it as "
+                        "SARIF_RESULTS_OUTPUT_DIR and writes "
+                        "<outputDir>/<language>.sarif into it. A directory "
+                        "named after a file is a path the upload step cannot "
+                        "find." % (path.name, job_name, directory)
+                    )
+            for sarif_file in uploads:
+                directory = None
+                for candidate in output_dirs:
+                    if sarif_file.startswith(candidate + "/"):
+                        directory = candidate
+                        break
+                if directory is None:
+                    problems.append(
+                        "%s: job %r uploads %r, but the analyze step wrote "
+                        "into %r. The upload path must be inside the "
+                        "directory the analyze step was given, because the "
+                        "SARIF file is written there as "
+                        "<outputDir>/<language>.sarif."
+                        % (
+                            path.name,
+                            job_name,
+                            sarif_file,
+                            ", ".join(repr(d) for d in output_dirs),
+                        )
+                    )
+                    continue
+                leaf = sarif_file[len(directory) + 1:]
+                if not leaf.endswith(".sarif"):
+                    continue
+                stem = leaf[: -len(".sarif")]
+                for asked in languages:
+                    canonical = CODEQL_LANGUAGE_ALIASES.get(asked)
+                    if canonical is None:
+                        continue
+                    if stem != canonical:
+                        problems.append(
+                            "%s: job %r uploads %r, but the analyze step "
+                            "asked for the language %r, which the action "
+                            "resolves to the canonical id %r. The SARIF file "
+                            "is named after the RESOLVED id, so the file "
+                            "that exists is %r."
+                            % (
+                                path.name,
+                                job_name,
+                                sarif_file,
+                                asked,
+                                canonical,
+                                directory + "/" + canonical + ".sarif",
+                            )
+                        )
+    return problems
+
+
+def problems_for(path: Path) -> list[str]:
+    """Every contract problem in one workflow."""
+    try:
+        workflow = load(path)
+    except WorkflowError as exc:
+        return ["%s: cannot be parsed as YAML: %s" % (path.name, exc)]
+    problems: list[str] = []
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for step in steps_of(job):
+            action = action_of(step)
+            if action is None:
+                continue
+            for problem in input_problems(step, action):
+                problems.append("%s: job %r: %s" % (path.name, job_name, problem))
+    problems.extend(sarif_problems(workflow, path))
+    problems.extend(scorecard_problems(workflow, path))
+    problems.extend(interpreter_problems(workflow, path))
+    problems.extend(semgrep_token_problems(workflow, path))
+    problems.extend(codeql_output_problems(workflow, path))
+    return problems
+
+
+def all_problems() -> list[str]:
+    """Every contract problem in every workflow."""
+    if not WORKFLOWS.is_dir():
+        return []
+    problems: list[str] = []
+    for path in sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml")):
+        problems.extend(problems_for(path))
+    return problems
+
+
+# --------------------------------------------------------------------------
+# The self-test.
+#
+# Each case is a crafted workflow and the number of problems it must
+# produce.  A rule that stops firing, or a rule that starts firing on
+# clean input, is caught here rather than by a real defect reaching the
+# pipeline.
+# --------------------------------------------------------------------------
+
+_CLEAN_UPLOAD = """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Upload
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          sarif_file: results.sarif
+"""
+
+_CLEAN_SCORECARD = """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Run
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+"""
+
+_SELF_TEST_CASES: list[tuple[str, str, int]] = [
+    (
+        "a clean SARIF upload with the right permission has no problems",
+        _CLEAN_UPLOAD,
+        0,
+    ),
+    (
+        "a SARIF upload without security-events: write is a problem",
+        _CLEAN_UPLOAD.replace(
+            "      security-events: write\n", ""
+        ),
+        1,
+    ),
+    (
+        "a job-level permissions block REPLACES the workflow-level one",
+        # The job declares its own block, so the workflow-level grant does
+        # not apply to it -- GitHub applies the workflow-level block first
+        # and the job-level block second, and the job-level one REPLACES it.
+        _CLEAN_UPLOAD.replace(
+            "      security-events: write\n      contents: read\n",
+            "      contents: read\n",
+        ).replace(
+            "permissions:\n  contents: read\n",
+            "permissions:\n  security-events: write\n  contents: read\n",
+        ),
+        1,
+    ),
+    (
+        "a workflow-level grant with no job-level block applies",
+        _CLEAN_UPLOAD.replace(
+            "    permissions:\n      security-events: write\n      contents: read\n",
+            "",
+        ).replace(
+            "permissions:\n  contents: read\n",
+            "permissions:\n  security-events: write\n  contents: read\n",
+        ),
+        0,
+    ),
+    (
+        "an undeclared action input is a problem",
+        _CLEAN_UPLOAD.replace(
+            "          sarif_file: results.sarif\n",
+            "          sarif_file: results.sarif\n          file: results.sarif\n",
+        ),
+        1,
+    ),
+    (
+        "a missing required action input is a problem",
+        _CLEAN_UPLOAD.replace("          sarif_file: results.sarif\n", ""),
+        1,
+    ),
+    (
+        "a clean scorecard workflow has no problems",
+        _CLEAN_SCORECARD,
+        0,
+    ),
+    (
+        "a run: step in the scorecard job is a problem",
+        _CLEAN_SCORECARD
+        + "      - name: Floor\n        run: echo hi\n",
+        1,
+    ),
+    (
+        "a job-level env in the scorecard job is a problem",
+        _CLEAN_SCORECARD.replace(
+            "    steps:\n",
+            "    env:\n      FOO: bar\n    steps:\n",
+        ),
+        1,
+    ),
+    (
+        "a workflow-level write permission is a problem",
+        _CLEAN_SCORECARD.replace(
+            "permissions:\n  contents: read\n",
+            "permissions:\n  contents: write\n",
+        ),
+        1,
+    ),
+    (
+        "a run: step that runs trivy with no install is a problem",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Scan
+        run: trivy fs --format sarif --output out.sarif .
+""",
+        1,
+    ),
+    (
+        "a run: step that runs trivy after setup-trivy is clean",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+      - name: Scan
+        run: trivy fs --format sarif --output out.sarif .
+""",
+        0,
+    ),
+    (
+        "an undeclared run_fuzzers input is a problem",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: python
+          fuzz-seconds: 60
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-seconds: 60
+""",
+        1,
+    ),
+    (
+        "a missing required run_fuzzers input is a problem",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: python
+          fuzz-seconds: 60
+""",
+        1,
+    ),
+    (
+        "a local reusable workflow is not looked up",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  call:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/workflows/other.yml
+        with:
+          anything: goes
+""",
+        0,
+    ),
+    (
+        "a semgrep ci step that carries the app token is a problem",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Semgrep
+        run: semgrep ci --config .semgrep/rules.yml
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+""",
+        1,
+    ),
+    (
+        "a semgrep ci step with no token is not a problem",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Semgrep
+        run: semgrep ci --config .semgrep/rules.yml
+        env:
+          BASELINE_COMMIT: d642b483d9948b0dd38dd35628149099c93001db
+""",
+        0,
+    ),
+    (
+        "a semgrep SCAN step that carries the app token is not a problem",
+        # The refusal lives only in ci.py: `semgrep scan` has no such
+        # check, so a token on a scan step is harmless.
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Semgrep
+        run: semgrep scan --config .semgrep/rules.yml
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+""",
+        0,
+    ),
+    (
+        "a semgrep ci step with the token but no --config is not a problem",
+        # The conflict needs BOTH: logged in AND configured.
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Semgrep
+        run: semgrep ci
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+""",
+        0,
+    ),
+    (
+        "a codeql analyze output that ends in .sarif is a problem",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          output: python-results.sarif
+      - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          sarif_file: python-results.sarif
+""",
+        2,
+    ),
+    (
+        "a codeql upload of an alias-named sarif is a problem",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          languages: javascript-typescript
+      - uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          output: js-results
+      - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          sarif_file: js-results/javascript-typescript.sarif
+""",
+        1,
+    ),
+    (
+        "a codeql upload of the canonical sarif is not a problem",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          languages: javascript
+      - uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          output: js-results
+      - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          sarif_file: js-results/javascript.sarif
+""",
+        0,
+    ),
+]
+
+
+def self_test() -> int:
+    """Check that the rules fire on the defects they claim to catch."""
+    if yaml is None:
+        print(
+            "CI WORKFLOW CONTRACT SELF-TEST: PyYAML is not installed, so no "
+            "case could be parsed and none of the rules could be exercised. "
+            "A self-test that cannot parse its cases measures nothing.",
+            file=sys.stderr,
+        )
+        return 1
+    failures: list[str] = []
+    for name, text, expected in _SELF_TEST_CASES:
+        path = Path("self-test.yml")
+        try:
+            parsed = yaml.safe_load(text)
+        except Exception as exc:
+            failures.append("%s: the case does not parse: %s" % (name, exc))
+            continue
+        found = _problems_for_parsed(parsed, path)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
+    if failures:
+        for failure in failures:
+            print("CI WORKFLOW CONTRACT SELF-TEST: %s" % failure, file=sys.stderr)
+        print(
+            "\n%d of %d self-test case(s) failed."
+            % (len(failures), len(_SELF_TEST_CASES)),
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        "ci-workflow-contract self-test: %d case(s) passed"
+        % len(_SELF_TEST_CASES)
+    )
+    return 0
+
+
+def _problems_for_parsed(workflow: dict, path: Path) -> list[str]:
+    """The problems in an already-parsed workflow."""
+    problems: list[str] = []
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for step in steps_of(job):
+            action = action_of(step)
+            if action is None:
+                continue
+            for problem in input_problems(step, action):
+                problems.append("%s: job %r: %s" % (path.name, job_name, problem))
+    problems.extend(sarif_problems(workflow, path))
+    problems.extend(scorecard_problems(workflow, path))
+    problems.extend(interpreter_problems(workflow, path))
+    problems.extend(semgrep_token_problems(workflow, path))
+    problems.extend(codeql_output_problems(workflow, path))
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--self-test" in argv:
+        return self_test()
+    problems = all_problems()
+    if problems:
+        for problem in problems:
+            print("CI WORKFLOW CONTRACT: %s" % problem, file=sys.stderr)
+        print(
+            "\n%d workflow contract problem(s). A pinned workflow that does "
+            "not do what it says is still broken." % len(problems),
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        "every workflow's declared action inputs are the ones the actions "
+        "declare, every SARIF upload grants security-events: write, and "
+        "the scorecard job satisfies the Scorecard API's verifier"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -29,6 +29,16 @@ jobs:
     name: Analyze (python, javascript-typescript)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      # `github/codeql-action/upload-sarif` says so itself: "The token must
+      # be the built-in GitHub Actions token, and the workflow must have the
+      # `security-events: write` permission."  Its own action.yml at the
+      # pinned SHA carries that sentence.  Without the grant the upload is
+      # refused by the API with a 403 and the step throws, so the job goes
+      # red and NO alert is recorded -- the analysis runs, measures, and then
+      # the result is dropped on the floor.
+      security-events: write
+      contents: read
     strategy:
       # One language per job: the Python suite is the slow one, and running the
       # two together only makes both slower.
@@ -37,9 +47,11 @@ jobs:
         include:
           - language: python
             build-mode: none
-          - language: javascript-typescript
-            # The TypeScript face is built from its own project directory, so
-            # the autobuild step compiles the product and not the fixtures.
+          # The CANONICAL CodeQL language id, not the alias.  The action
+          # resolves "javascript-typescript" through the CodeQL CLI's alias
+          # table to "javascript", and the SARIF file is named after the
+          # resolved id -- so the matrix names what the file is called.
+          - language: javascript
             build-mode: autobuild
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -52,7 +64,25 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
         with:
-          language: ${{ matrix.language }}
+          # The input is `languages`, not `language`.  The action's own
+          # action.yml at the pinned SHA declares `languages` ("A
+          # comma-separated list of CodeQL languages to analyze") and has
+          # no `language` input at all.  An undeclared input is IGNORED,
+          # so `language:` left `languagesInput` undefined and the action
+          # AUTODETECTED the repository's languages instead:
+          #
+          #   src/config-utils.ts:
+          #     const languagesFromInput = getRawLanguagesNoAutodetect(languagesInput);
+          #     if (languagesFromInput.length > 0) { ... }
+          #     return { rawLanguages: await getRawLanguagesInRepo(...), autodetected: true };
+          #
+          # and `getRawLanguagesInRepo` asks the GitHub Languages API, so
+          # BOTH matrix legs analysed python AND typescript AND
+          # javascript AND actions -- while the `category:` below still
+          # labelled the results "/language:python" and
+          # "/language:javascript-typescript".  The matrix was not a
+          # matrix; it was the same analysis twice under two labels.
+          languages: ${{ matrix.language }}
           queries: security-and-quality
           config-file: ./.github/codeql-config.yml
           # The repository's TypeScript is ONE real project
@@ -73,7 +103,30 @@ jobs:
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
         with:
-          output: ${{ matrix.language }}-results.sarif
+          # `output` is the DIRECTORY the SARIF is written into, not a
+          # file name: the action does
+          #
+          #   const outputDir = actionsUtil.getRequiredInput("output");
+          #   action.env.export(EnvVar.SARIF_RESULTS_OUTPUT_DIR, outputDir);
+          #
+          # and writes `<outputDir>/<language>.sarif`.  So
+          # "python-results.sarif" made a DIRECTORY of that name, and the
+          # upload step below pointed at a FILE of that name inside it --
+          # a path that does not exist.
+          output: ${{ matrix.language }}-results
+          # `upload: never` because the UPLOAD is the next step, and
+          # `analyze` uploads by DEFAULT (`upload` defaults to "always",
+          # and getUploadValue maps undefined to "always").  So without
+          # this, `analyze` uploaded the alerts under the category below
+          # and then `upload-sarif` uploaded THE SAME SARIF AGAIN under a
+          # second category -- the same findings recorded twice, under two
+          # names, in the same alert set.
+          #
+          # `upload: never` does not stop the SARIF from being WRITTEN:
+          # the file is produced by `codeql database interpret-results`,
+          # which runs before the upload decision.  So the next step
+          # still has a file to upload.
+          upload: never
           # The alert set is the deliverable. Failing the job here would make
           # every informational alert a red build and get the workflow muted.
           category: '/language:${{ matrix.language }}'
@@ -82,5 +135,12 @@ jobs:
         if: always()
         uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
         with:
-          sarif_file: ${{ matrix.language }}-results.sarif
+          # The file the analyze step wrote is `<outputDir>/<language>.sarif`,
+          # where `<language>` is the CANONICAL language id, not the alias
+          # the workflow wrote.  The action resolves "javascript-typescript"
+          # through the CodeQL CLI's alias table to "javascript", so the
+          # file is `javascript.sarif`, not `javascript-typescript.sarif`.
+          # The matrix therefore names the canonical id, and the alias is
+          # only what the workflow's own vocabulary uses.
+          sarif_file: ${{ matrix.language }}-results/${{ matrix.language }}.sarif
           category: codeql-${{ matrix.language }}

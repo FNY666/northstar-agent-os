@@ -307,6 +307,26 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
+      - name: Install the parser the workflow gates need
+        # The CI gates below parse the workflow files as YAML and compare
+        # dependency floors as versions.
+        #
+        # A line-scanner would have to re-implement indentation, block
+        # scalars and quoting to find a step's `with:` block, and every
+        # one of those is a place where the scanner answers a different
+        # question than the runner does.  So the gates parse the files,
+        # and parsing needs a parser.  And a floor is compared with
+        # `packaging.version`, because a string comparison says `1.9.0` is
+        # GREATER than `1.45.2`, which is false.
+        #
+        # The versions are PINNED, like every other input to a gate: an
+        # unpinned dependency is a moving name, and a parser that changes
+        # how it reads a file changes what the gate says about that file.
+        # The pins are the versions the gates were developed and
+        # self-tested against -- not the newest releases, because a gate
+        # tested against one parser and run against another is a gate
+        # whose verdict is a function of the day.
+        run: python -m pip install --quiet 'pyyaml==6.0.3' 'packaging==26.0'
       - name: Setup Node for offline TypeScript fixtures
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -359,6 +379,49 @@ jobs:
         # a rule that stops firing is caught here rather than by a real
         # defect reaching the pipeline.
         run: python3 scripts/check-ci-action-pins.py --self-test
+      - name: CI workflow contracts hold
+        # A pinned workflow that does not do what it says is still broken.
+        # The pin gate above settles WHERE a workflow points; this gate
+        # settles WHAT it asks for, and it is a separate gate because
+        # pinning says nothing about correctness:
+        #
+        #   - every action input a workflow passes must be an input the
+        #     action DECLARES (an undeclared input is silently ignored,
+        #     so it reads as a setting and does nothing), and every
+        #     input the action REQUIRES must be passed (a required input
+        #     left out is a failure at run time, not a warning);
+        #   - every SARIF upload must be in a job that grants
+        #     `security-events: write` -- and a job-level permissions
+        #     block REPLACES the workflow-level one, so the grant has to
+        #     be where the job can see it;
+        #   - the scorecard job must satisfy the Scorecard API's own
+        #     verifier, or the API rejects the published results and the
+        #     repository silently drops off the dashboard;
+        #   - a step that invokes an interpreter must have installed it.
+        run: python3 scripts/check-ci-workflow-contracts.py
+      - name: CI workflow contract gate can fail
+        # The gate above is only informative if it is shown able to
+        # FAIL.  Its self-test drives every rule with a crafted input
+        # and the number of problems that input must produce, so a rule
+        # that stops firing is caught here rather than by a real defect
+        # reaching the pipeline.
+        run: python3 scripts/check-ci-workflow-contracts.py --self-test
+      - name: CI dependency floors exclude known advisories
+        # The version of a package that lands on a host is decided by a
+        # lower bound written in a requirements file, so the floor IS the
+        # supply-chain surface for Python dependencies.  A floor below the
+        # version that fixes an advisory admits a vulnerable version, and
+        # the installer is free to resolve to it.
+        #
+        # The advisory table is recorded in the gate, so the check runs
+        # offline -- a check that needs the network to run is a check that
+        # does not run in the pipeline.
+        run: python3 scripts/check-dependency-advisories.py
+      - name: CI dependency advisory gate can fail
+        # The gate above is only informative if it is shown able to FAIL.
+        # Its self-test drives every rule with a crafted requirement and
+        # the number of problems that requirement must produce.
+        run: python3 scripts/check-dependency-advisories.py --self-test
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.

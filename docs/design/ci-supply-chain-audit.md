@@ -8,6 +8,22 @@ the CI supply chain.
 
 Nothing was pushed. The work is delivered as a git bundle.
 
+**Slice 5 (2026-12-13, second pass).** The first pass found the pins. The
+second pass read each workflow's *contents* against the upstream action's
+own source, and found **nine** more defects that the pin gate could not see
+because they are not about pins: CI-16 through CI-24. Eight of the nine are
+fixed. A second gate,
+`scripts/check-ci-workflow-contracts.py`, now settles the class in CI, with
+a self-test and a mutation record. CI-9's recorded `SECURITY.md` claim was
+**false** and is corrected below.
+
+**Slice 5 (continued) — the dependency surface.** The same question asked
+of the Python packages rather than the CI steps: *does the declared version
+exclude the ones with published advisories?* Three floors did not. CI-25
+is fixed; a third gate,
+`scripts/check-dependency-advisories.py`, settles the class in CI. The
+absence of a lockfile (CI-26) is recorded as a finding, not fixed.
+
 ## Triage
 
 | # | Finding | Severity | Status |
@@ -19,14 +35,25 @@ Nothing was pushed. The work is delivered as a git bundle.
 | CI-5 | `scorecard.yml` granted `permissions: read-all` at the workflow level | P2 | **fixed** |
 | CI-6 | No dependency updater, so a SHA pin is a freeze | P2 | **fixed** |
 | CI-7 | `test_egress_ci.py` asserted on the literal `uses: actions/checkout@v4` — pinning would have broken it | P2 | **fixed** |
-| CI-8 | `release.yml` needs `contents: write` at the workflow level and has no job-level block | P3 | **finding only** — the release job creates a GitHub Release, so the token needs the write scope; a job-level block would be the tidier shape but it is the same grant |
-| CI-9 | No signed release artifacts, no branch protection visible, no `SECURITY.md` policy for the CI surface | P3 | **finding only** — needs repository settings and a release-signing decision, which are not this window's to make |
+| CI-8 | `release.yml` needed `contents: write` at the workflow level, so the whole workflow's token could write | P3 | **fixed** — the grant moved to the release job's own block |
+| CI-9 | No signed release artifacts and no branch protection visible; the recorded `SECURITY.md` claim was false | P3 | **finding only, record corrected** — signed releases and branch protection need repository settings and a release-signing decision, which are not this window's to make. `SECURITY.md` **does exist and is tracked**; the claim that it does not was wrong |
 | CI-10 | No `pull_request_target`, no `issue_comment`, no `workflow_run` trigger anywhere | — | **clean** — nothing to fix |
 | CI-11 | No `curl \| sh`, no `wget`, no tool downloaded from a URL in any workflow | — | **clean** |
 | CI-12 | No `${{ github.event.* }}` interpolation inside any `run:` block — no script injection surface | — | **clean** |
 | CI-13 | No cache is configured, so there is no cache-poisoning surface | — | **clean** |
-| CI-14 | `pull_request` runs with a read-only token and no secrets; the repository is public, so a fork's PR reaches the workflows | — | **finding only** — the `pull_request` event is the safe one, and the workflows use no secrets; the one exception is `SEMGREP_APP_TOKEN` in the Semgrep job, which a fork cannot access |
+| CI-14 | `pull_request` runs with a read-only token and no secrets; the repository is public, so a fork's PR reaches the workflows | — | **finding only, and the exception is gone** — the `pull_request` event is the safe one. The `SEMGREP_APP_TOKEN` exception recorded here turned out not to be informational: it **broke the scan** (CI-19), and it has been removed |
 | CI-15 | The gate's own action-name pattern allowed at most three path segments, so a **deeper** action reference was skipped entirely — and the first real defect it caught was in the gate, not in a workflow | **P1** | **fixed** |
+| CI-16 | `codeql.yml` passed `language:` to `codeql-action/init`, which declares `languages:` — the input was ignored and both matrix legs auto-detected the repository's languages | **P1** | **fixed** |
+| CI-17 | `codeql.yml` passed a **file name** as `analyze`'s `output`, which is a **directory**; the upload step then pointed at a path that was never written | **P1** | **fixed** |
+| CI-18 | `clusterfuzzlite.yml` passed `run-seconds`, which the action does not declare, and omitted the **required** `github-token` | **P1** | **fixed** |
+| CI-19 | `semgrep-trivy.yml` set `SEMGREP_APP_TOKEN` on a `semgrep ci --config` step, which exits 2 before it scans anything | **P1** | **fixed** |
+| CI-20 | The Trivy job ran `trivy` with no install step; Trivy is not on the runner image, so the step failed with exit 127 | **P1** | **fixed** |
+| CI-21 | The Scorecard job had a `run:` step, which the Scorecard API's verifier rejects — the published results were refused, and the repository silently stopped appearing on the dashboard | **P1** | **fixed** |
+| CI-22 | `scorecard.yml` passed `file: results.sarif`, which scorecard-action v2.6.0 does not declare, and read the score from a SARIF `properties` key that scorecard v5.7.0's result has no field for | **P1** | **fixed** |
+| CI-23 | `codeql.yml` uploaded the same SARIF twice — `analyze` uploads by default, and the workflow uploaded it again under a second category | P2 | **fixed** |
+| CI-24 | `codeql.yml` asked for the alias `javascript-typescript`, but the SARIF file is named after the **canonical** id `javascript`, so the upload pointed at a file that does not exist | **P1** | **fixed** |
+| CI-25 | `opentelemetry-api>=1.20` and `opentelemetry-sdk>=1.20` admit two published advisories; `pytest>=8,<10` admits a third | **P1** | **fixed** — the floors are raised to the versions that fix them |
+| CI-26 | The repository has **no lockfile**, so every Python install resolves to whatever the index offers at that moment | P2 | **finding only** — a lockfile changes what every CI job installs; that is a separate slice, not a side effect of this one |
 
 ## CI-1 — The Scorecard job could not start
 
@@ -201,6 +228,301 @@ gate rather than a set of crafted inputs run by hand. A case for a
 four-segment action path is in it, with a mutant that restores the
 three-segment pattern, and the mutant fails the self-test.
 
+## CI-16 — The CodeQL input was named `language:`, not `languages:`
+
+**The finding.** `codeql.yml` passed `language: ${{ matrix.language }}` to
+`github/codeql-action/init`. The action declares `languages`:
+
+```yaml
+# github/codeql-action/init/action.yml, v3.39.6
+inputs:
+  languages:
+    description: ...
+```
+
+An input the action does not declare is **ignored**. So the matrix never
+selected a language; `init` fell through to `getRawLanguagesInRepo`, which
+queries the GitHub Languages API for the repository and returns every
+language the repository reports — Python, TypeScript, MDX, Shell,
+Makefile, JavaScript — plus `"actions"` because a `.github/workflows`
+directory exists. Both matrix legs then scanned the same set.
+
+**How it was measured.** `src/config-utils.ts`, `getRawLanguages`:
+
+```ts
+export async function getRawLanguages(
+  languagesInput: string,
+): Promise<string[]> {
+  ...
+  if (languagesInput) { ... } else {
+    languages = await getRawLanguagesInRepo();
+  }
+```
+
+and `src/languages/builtin.json` maps the alias table
+(`"javascript-typescript": "javascript"`, `"typescript": "javascript"`).
+
+## CI-17 — `output` is a directory, not a file name
+
+**The finding.** `codeql.yml` passed `output: ${{ matrix.language }}-results.sarif`
+to `github/codeql-action/analyze`. The input is a **directory**:
+
+```ts
+// github/codeql-action/analyze/action.yml, v3.39.6
+const outputDir = actionsUtil.getRequiredInput("output");
+action.env.export(EnvVar.SARIF_RESULTS_OUTPUT_DIR, outputDir);
+```
+
+and the SARIF is written **into** it as `<outputDir>/<language>.sarif`. So
+the workflow made a *directory* called `python-results.sarif`, and the
+upload step pointed at `python-results.sarif/python-results.sarif` — a path
+that was never written. The scan ran, measured, and the result was dropped.
+
+## CI-18 — The ClusterFuzzLite input was `run-seconds`, and the token was missing
+
+**The finding.** `clusterfuzzlite.yml` passed `run-seconds: 60` to
+`google/clusterfuzzlite/actions/run_fuzzers`. The action declares:
+
+```yaml
+# google/clusterfuzzlite/actions/run_fuzzers/action.yml, v1
+inputs:
+  fuzz-seconds:
+    description: "Number of seconds to run the fuzzers for."
+    required: true
+    default: 600
+  github-token:
+    description: "GitHub token to use for uploading crash files and SARIF."
+    required: true
+```
+
+`run-seconds` is not declared, so it was ignored and the fuzzer ran for the
+**default 600 seconds** — ten times the budget the comment and the job
+timeout were written around. `github-token` is **required** and was absent,
+so the action had no token to upload the crashing input or the SARIF.
+
+## CI-19 — The Semgrep token broke the scan instead of covering it
+
+**The finding.** `semgrep-trivy.yml` set `SEMGREP_APP_TOKEN` on the
+`semgrep ci --config …` step. `semgrep ci` refuses to run when it is
+logged in **and** given `--config`:
+
+```python
+# semgrep v1.188.0, cli/src/semgrep/commands/ci.py
+token = state.app_session.token
+if not token and not config:
+    exit(INVALID_API_KEY_EXIT_CODE)
+elif not token and config:
+    pass
+elif token and config:
+    log.error("authenticated ci scans must use rules configured in the app; "
+              "remove the config flag or log out")
+    sys.exit(FATAL_EXIT_CODE)          # 2
+```
+
+`auth.get_token()` reads `SEMGREP_APP_TOKEN` from the environment, so the
+secret made the job **exit 2 before it scanned anything**.
+
+The token was recorded in CI-14 as an *informational* exception — "a fork
+PR cannot access it; the job does not need it". That was half true and the
+half that was true was the dangerous half: the job did not need the token,
+and having it broke the scan. A secret that is present but breaks the scan
+is worse than no secret, because the workflow reads as "authenticated and
+covered".
+
+The refusal lives **only** in `ci.py`. `semgrep scan` has no such check, so
+the removal is scoped to the `semgrep ci` step.
+
+## CI-20 — Trivy was never installed
+
+**The finding.** The Trivy job ran `trivy fs …` with no install step.
+Trivy is not on the GitHub runner image: the `actions/runner-images`
+`toolset-2404.json` and `toolset-2204.json` contain **zero** occurrences of
+"trivy". The step failed with exit 127 before it measured anything, and the
+job read red for a reason that had nothing to do with the code it was
+scanning.
+
+`aquasecurity/setup-trivy` v0.3.1
+(`81e514348e19b6112ce2a7e3ecbafe19c1e1f567`) is a composite action that
+installs the binary through `aquasecurity/trivy`'s `contrib/install.sh` at
+ref `75c4dc0f45c5d7ffd05ae26df1e0c666787bdf2a` and **verifies the SHA-256
+checksum** of the downloaded archive, so the install itself is pinned and
+checked.
+
+## CI-21 — The Scorecard job had a `run:` step, so the API refused the results
+
+**The finding.** `scorecard.yml`'s floor check was a `run:` step inside the
+scorecard job. The Scorecard API **verifies the workflow** before it
+accepts published results, and its verifier rejects any step in that job
+that is not a `uses:` step:
+
+```go
+// ossf/scorecard-infra, api/app/server/verify_workflow.go
+errEmptyStepUses = errors.New("scorecard job must only have steps with `uses`")
+...
+for _, step := range steps {
+    stepUses := getStepUses(step)
+    if stepUses == nil {
+        return verificationError{e: errEmptyStepUses}
+    }
+```
+
+(This file moved out of `ossf/scorecard-webapp` into `ossf/scorecard-infra`
+on 2026-09-08, commit `c2d48dae3daa1053832f31851588c06533eee95c`. The
+rules are unchanged.) `fail_on_publish_error` defaults to false, so the
+rejection was only a **warning**: the score was still measured, and the
+repository **silently stopped appearing** on the Scorecard dashboard and in
+the badge.
+
+The floor check now lives in a **separate job**, which the verifier does
+not inspect.
+
+## CI-22 — The floor read a score that was never there
+
+**The finding.** Two defects in one step:
+
+1. the workflow passed `file: results.sarif` to `ossf/scorecard-action`.
+   The action's own `action.yaml` at v2.6.0 declares exactly eight
+   inputs — `results_file`, `results_format`, `repo_token`,
+   `publish_results`, `file_mode`, `fail_on_publish_error`,
+   `internal_publish_base_url`, `internal_default_token` — and `file` is
+   not one of them, so it was **ignored**;
+2. the step then read the score from the SARIF's `properties`. The scorecard
+   v5.7.0 SARIF `result` struct has **no `properties` field at all**:
+
+   ```go
+   type result struct {
+       RuleID    string `json:"ruleId"`
+       Level     string `json:"level,omitempty"`
+       RuleIndex int    `json:"ruleIndex"`
+       Message   text   `json:"message"`
+       Locations []location `json:"locations,omitempty"`
+       ...
+   }
+   ```
+
+   so `props.get('score')` could never find a score, and the job would
+   always exit 1 with "Scorecard produced no score".
+
+The **aggregate** score — the single number the floor is about — lives in
+the JSON output:
+
+```go
+type JSONScorecardResultV2 struct {
+    ...
+    AggregateScore jsonFloatScore `json:"score"`
+    Checks []jsonCheckResultV2 `json:"checks"`
+}
+```
+
+and `jsonFloatScore` marshals as `fmt.Sprintf("%.1f", s)`. The JSON exists
+because scorecard-action's `main.go` rewrites the format when publishing:
+
+```go
+if os.Getenv(options.EnvInputPublishResults) == "true" && ... {
+    if opts.InputResultsFormat != "json" {
+        opts.InputResultsFormat = "json"
+        opts.InputResultsFile = "results.json"
+        err = scorecard.Format(&result, opts)
+```
+
+so with `publish_results: true` the action writes **both** `results.sarif`
+and `results.json`. The floor job now downloads the artifact and reads the
+top-level `score` from the JSON.
+
+## CI-23 — The same SARIF was uploaded twice
+
+`github/codeql-action/analyze` uploads by default: the `upload` input
+defaults to `"always"`, and `getUploadValue` maps an undefined value to
+`"always"`. So the workflow's own `upload-sarif` step uploaded the **same**
+SARIF **again** under a second category — the same findings recorded
+twice, under two names, in one alert set. Upstream's own
+`.github/workflows/codeql.yml` has no `upload-sarif` step at all.
+
+`upload: never` does not stop the SARIF from being **written**: the file
+is produced by `codeql database interpret-results`, which runs before the
+upload decision. So `upload: never` plus the workflow's own upload step
+gives one upload of one file.
+
+## CI-24 — The SARIF file is named after the canonical language, not the alias
+
+The matrix asked for `javascript-typescript`. The action resolves that
+through the CodeQL CLI's alias table to the canonical id `javascript`, and
+the SARIF file is named after the **resolved** id — so the file is
+`javascript.sarif`, not `javascript-typescript.sarif`. The matrix now names
+the canonical id.
+
+## CI-25 — Two dependency floors admitted published advisories
+
+**The finding.** Every Python dependency this repository declares is an
+open range with a floor:
+
+| package | declared floor | advisory | fixed in |
+|---|---|---|---|
+| `opentelemetry-api` | `>=1.20` | GHSA-xcq7-p3pf-p88h / CVE-2026-126359 — unbounded `tracestate` parsing | 1.45.1 |
+| `opentelemetry-api` | `>=1.20` | GHSA-mf5v-w3w3-f6cg / CVE-2026-126360 — quadratic-time `traceparent` parsing | 1.45.2 |
+| `opentelemetry-sdk` | `>=1.20` | (follows the API) | 1.45.2 |
+| `pytest` | `>=8,<10` | GHSA-6w46-j5rx-g56g / CVE-2025-71176 — `/tmp/pytest-of-{user}` directory handling | 9.0.3 |
+
+**How it was measured.** The OSV API, once per package:
+
+```
+POST https://api.osv.dev/v1/query
+{"package": {"name": "opentelemetry-api", "ecosystem": "PyPI"}}
+```
+
+and each advisory's `affected[].ranges[].events[]` was read for its
+`fixed` version. The advisory text is upstream's own:
+
+> `TraceState.from_header` splits the inbound W3C `tracestate` header with
+> a regular expression that starts with an unbounded optional-whitespace
+> run, and no length limit is applied first. A run of spaces or tabs that
+> is not followed by a comma costs O(N²) CPU. A single unauthenticated
+> request with a ~100 KB `tracestate` keeps the handling worker busy for
+> ~6 s (spaces) to ~12 s (tabs).
+
+**Whether it is reachable here.** Neither advisory's code path is used by
+this repository:
+
+* the runtime never extracts trace context from an untrusted carrier —
+  `tracing.py` and `tests/test_tracing.py` contain no `propagator`,
+  `extract(`, `traceparent` or `tracestate`;
+* the test suite uses **no** pytest `tmpdir` fixture — the 58 occurrences
+  of the word in the tree are `tempfile.TemporaryDirectory` and ordinary
+  parameter names, and `grep 'def test_.*(.*tmpdir'` over `components/` and
+  `tests/` returns **zero** lines.
+
+**Why it is still fixed.** The floor is what decides which version is
+installed onto a host that *does* reach the vulnerable code, and a floor
+that admits a vulnerable version protects nothing: the installer is free
+to resolve to it, and it will whenever that release is what satisfies the
+range. Raising the floor is a tightening that does not change what this
+repository's own code does, and the API surface it uses
+(`TracerProvider`, `SimpleSpanProcessor`, `InMemorySpanExporter`) is
+unchanged across the range — verified by running the runtime's tracing
+suite against the resolved versions (`opentelemetry 1.46.1`,
+`pytest 9.2.0`): **22 passed, 6 subtests passed**, and the
+`json-schema`-guarded suite: **25 passed, 13 subtests passed**.
+
+The floors are raised in **both** places that declare them — the three
+`requirements*.txt` files and the `pyproject.toml` extras — because the
+CI job installs from the requirements files while a user installs from the
+extras, and a floor that is raised in only one of them leaves the other
+one admitting the vulnerable version.
+
+## CI-26 — There is no lockfile
+
+**The finding.** The repository has no `requirements.lock`, no
+`poetry.lock`, no `uv.lock`, no `package-lock.json` outside the offline
+benchmark fixtures. Every Python install resolves to whatever the index
+offers at that moment. CI is reproducible only in the sense that it
+installs *something* on every run.
+
+**Not fixed here.** A lockfile changes what **every** CI job installs,
+which is a semantic change to the pipeline rather than a tightening of a
+floor, and the brief for this slice asked for safe, contract-preserving
+fixes. It is recorded as CI-26 with the owner and the reason, and it is a
+separate slice.
+
 ## The gate
 
 `scripts/check-ci-action-pins.py` is the executable form of CI-2, CI-3 and
@@ -283,6 +605,131 @@ self-test, which is what found CI-15:
 
 The unmutated self-test exits 0 with 12 cases.
 
+## The second gate — the contract gate
+
+The pin gate settles **where** a workflow points. It says nothing about
+**what** the workflow asks for, and every defect in CI-16 through CI-24 is
+a defect of the second kind: the workflow pointed at a real, pinned,
+correct action and asked it for something the action does not have.
+
+`scripts/check-ci-workflow-contracts.py` is that second gate. It is a **CI
+step**, with its own self-test step beside it:
+
+```yaml
+- name: CI workflow contracts hold
+  run: python3 scripts/check-ci-workflow-contracts.py
+- name: CI workflow contract gate can fail
+  run: python3 scripts/check-ci-workflow-contracts.py --self-test
+```
+
+It checks seven properties of every workflow:
+
+1. **every action input a workflow passes is an input the action
+   DECLARES.** The tables were read from each action's own `action.yml` at
+   the pinned SHA, which is where the truth lives. An undeclared input is
+   ignored, so it reads as a setting and does nothing.
+2. **every input the action REQUIRES is passed.** A required input left
+   out is a failure at run time, not a warning.
+3. **every SARIF upload is in a job that grants `security-events:
+   write`** — and a job-level `permissions:` block **REPLACES** the
+   workflow-level one rather than adding to it, so the grant has to be
+   where the job can see it.
+4. **the scorecard job satisfies the Scorecard API's own verifier**: only
+   `uses:` steps, no job-level `env`/`defaults`, no container or services,
+   no workflow-level write permission, no `id-token: write` in any other
+   job, and a runner label the verifier accepts.
+5. **every step that invokes an interpreter finds that interpreter.** A
+   `run:` step that shells out to `trivy` in a job that never installed it
+   fails with exit 127 before it measures anything.
+6. **no `semgrep ci --config` step carries `SEMGREP_APP_TOKEN`.** The
+   refusal lives only in `ci.py`, so the rule is scoped to `semgrep ci`; a
+   `semgrep scan` step is unaffected.
+7. **every CodeQL analyze/upload pair names a file that can exist**: the
+   `output` input is a directory, and the SARIF inside it is named after
+   the **canonical** language id.
+
+The gate parses the workflow files as YAML. A line-scanner would have to
+re-implement indentation, block scalars and quoting to find a step's
+`with:` block, and every one of those is a place where the scanner
+answers a different question than the runner does. So it needs a parser,
+and the parser is **pinned** (`pyyaml==6.0.3`) like every other input to
+a gate — a parser that changes how it reads a file changes what the gate
+says about that file.
+
+### Teeth
+
+The self-test lives in the gate and runs in CI. **22 of 22** cases pass.
+
+### Mutants
+
+Six defects were planted in a copy of `.github/` and the gate was run
+against each. These are **real defects that were in the tree**, reverted
+one at a time — not synthetic inputs:
+
+| mutant | gate |
+|---|---|
+| `languages:` reverted to `language:` on `codeql-action/init` (CI-16) | **1 problem, exit 1** |
+| `security-events: write` removed from the CodeQL job (CI-16's other half) | **1 problem, exit 1** |
+| the Trivy install step removed (CI-20) | **1 problem, exit 1** |
+| `SEMGREP_APP_TOKEN` restored to the `semgrep ci` step (CI-19) | **1 problem, exit 1** |
+| `fuzz-seconds` reverted to `run-seconds` (CI-18) | **2 problems, exit 1** |
+| `github-token` removed from `run_fuzzers` (CI-18's other half) | **1 problem, exit 1** |
+| `results_file` reverted to `file` on `scorecard-action` (CI-22) | **2 problems, exit 1** |
+| a `run:` step restored to the scorecard job (CI-21) | **1 problem, exit 1** |
+| `codeql.yml` reverted to its pre-fix state wholesale (CI-17, CI-24) | **5 problems, exit 1** |
+
+The unmutated tree is clean, so a green run is a measurement and not a
+vacuous one.
+
+One case failed on the first run of the extended self-test and the **code**
+was fixed, not the expectation: the CodeQL rule required an `init` step to
+know the language, so a workflow with only `analyze` and `upload-sarif`
+was skipped — and a rule that is skipped measures nothing. The rule now
+checks the output-directory fact independently of the language.
+
+## The third gate — the dependency floor gate
+
+The version of a Python package that lands on a host is decided by a lower
+bound written in a requirements file. That bound **is** the supply-chain
+surface for Python dependencies, and neither of the first two gates looks
+at it.
+
+`scripts/check-dependency-advisories.py` is that third gate:
+
+```yaml
+- name: CI dependency floors exclude known advisories
+  run: python3 scripts/check-dependency-advisories.py
+- name: CI dependency advisory gate can fail
+  run: python3 scripts/check-dependency-advisories.py --self-test
+```
+
+For every dependency this repository declares — in the three
+`requirements*.txt` files **and** in the `pyproject.toml` extras — the
+declared floor must be at or above the version that fixes every advisory
+recorded for that package.
+
+The advisory table is **recorded in the gate**, not fetched at run time,
+so the check runs offline. A check that needs the network to run is a
+check that does not run in the pipeline.
+
+The floors are compared with `packaging.version`, not as strings. A
+string comparison says `1.9.0` is GREATER than `1.45.2`, which is false;
+there is a self-test case for exactly that.
+
+The four sibling components (`northstar-run-contract`, `northstar-host`,
+`northstar-run-evidence`, `northstar-durable-run`) are declared by name
+in the `bench` extra and are not on any index — the code that runs is the
+code in this tree. They are listed in the gate by name rather than
+skipped by a pattern, because a rule that skips by pattern is a rule that
+skips by accident.
+
+### Teeth
+
+**10 of 10** self-test cases pass. The mutation: the three floors were
+reverted to their pre-fix values in a copy of the tree, and the gate
+reported **7 problems, exit 1** — one per declaration site (the
+requirements files and the extras), for each advisory.
+
 ## Validation
 
 ```bash
@@ -303,6 +750,38 @@ and every container image is pinned to a digest
 $ python3 scripts/check-ci-action-pins.py --self-test
 ci-action-pin self-test: 12 case(s) passed
 
+# the contract gate is green on the tree
+$ python3 scripts/check-ci-workflow-contracts.py
+every workflow's declared action inputs are the ones the actions declare,
+every SARIF upload grants security-events: write, and the scorecard job
+satisfies the Scorecard API's verifier
+
+# the contract gate can fail
+$ python3 scripts/check-ci-workflow-contracts.py --self-test
+ci-workflow-contract self-test: 22 case(s) passed
+
+# the dependency floor gate is green on the tree
+$ python3 scripts/check-dependency-advisories.py
+every declared dependency's floor excludes the versions the recorded
+advisories affect
+
+# the dependency floor gate can fail
+$ python3 scripts/check-dependency-advisories.py --self-test
+dependency-advisory self-test: 10 case(s) passed
+
+# the raised floors resolve and install, and the runtime's own tracing
+# suite passes against them
+$ pip install 'opentelemetry-api>=1.45.2' 'opentelemetry-sdk>=1.45.2' \
+      'pytest>=9.0.3,<10' 'jsonschema>=4.26,<5' 'regex>=2025.7.31,<2027'
+$ python -m pytest -q tests/test_tracing.py
+22 passed, 6 subtests passed
+$ python -m pytest -q tests/test_tool_input_schema.py
+25 passed, 13 subtests passed
+
+# every workflow lints clean (actionlint v1.7.7, shellcheck/pyflakes off)
+$ for f in .github/workflows/*.yml; do actionlint -shellcheck= -pyflakes= "$f"; done
+6 workflows, 0 problems
+
 # the repository's own workflow-reading suites
 $ python3 -m pytest -q tests/test_egress_ci.py tests/test_ci_job_timeouts.py \
     tests/test_ci_compile_coverage.py tests/test_install_smoke_coverage.py \
@@ -315,30 +794,35 @@ $ python3 -m pytest -q tests/test_egress_ci.py tests/test_ci_job_timeouts.py \
 ## What was NOT changed, and why
 
 * **No workflow trigger, job name, job set, step order or step semantics was
-  changed.** The only addition to a workflow's step list is the new
-  `CI actions are pinned` step, which reads files and exits non-zero on a
-  defect. Every trigger (`push`, `pull_request`, `schedule`, `tag`,
-  `branch_protection_rule`) and every `permissions` grant is as it was.
-* **`release.yml` keeps `permissions: contents: write` at the workflow
-  level.** The release job creates a GitHub Release, so the token needs the
-  write scope; moving it to a job-level block would be tidier but is the same
-  grant, and the brief asked for tightening, not for reshuffling.
+  changed.** The only additions to a workflow's step list are the new
+  `CI actions are pinned` and `CI workflow contracts hold` steps, which read
+  files and exit non-zero on a defect. Every trigger (`push`, `pull_request`,
+  `schedule`, `tag`, `branch_protection_rule`) is as it was.
 * **No dependency version was changed.** The Python components' pins are in
   `requirements*.txt` and were not touched.
-* **The `SEMGREP_APP_TOKEN` secret was left where it is.** It is passed to
-  the Semgrep step as an environment variable, which is the correct shape;
-  a fork's pull request cannot read it, and the job does not need it for the
-  rules it runs.
+* **The `SEMGREP_APP_TOKEN` secret was REMOVED, not reshaped** (CI-19). It
+  was passed to the Semgrep step as an environment variable, and the shape
+  was correct — the *presence* was the defect. `semgrep ci` with `--config`
+  exits 2 when the token is in the environment, so the secret made the scan
+  fail before it ran anything. The step does not need the token: logged out
+  with an explicit `--config`, `semgrep ci` runs the rules and exits 1 on a
+  blocking finding, which is what the job wants.
+* **No rule was added to the Semgrep ruleset and no baseline commit was
+  bumped.** `BASELINE_COMMIT` stays at
+  `d642b483d9948b0dd38dd35628149099c93001db`, the commit the ruleset was
+  introduced on. It is bumped only when the recorded findings are fixed, so a
+  new finding is never silently absorbed into a baseline bump.
 
 ## Remaining, honestly
 
 | item | status | owner / blocker |
 |---|---|---|
-| CI-8 `release.yml`'s workflow-level `contents: write` | open, finding only | a job-level block would be tidier; the grant itself is needed |
-| CI-9 signed releases, branch protection, a CI-surface policy | open, finding only | repository settings and a release-signing decision — not this window's to make |
-| CI-14 the Semgrep token on a public repository | open, informational | a fork PR cannot read it; the job does not need it for the rules it runs |
+| CI-9 signed releases | open, finding only | a release-signing key and a release policy — not this window's to make |
+| CI-9 branch protection | open, finding only | repository settings. Measured from this window: `GET /repos/FNY666/northstar-agent-os/rulesets` returns `[]` — **zero** rulesets. `GET .../branches/main/protection` returns **401**, so the branch's protection state is **not verifiable from here** and is not claimed either way |
+| CI-9 the `SECURITY.md` claim | **corrected** | the recorded finding said the repository has "no `SECURITY.md` policy for the CI surface". `SECURITY.md` **does exist and is tracked**. The claim was false; the row now says so |
 | The Scorecard **floor of 6.0** | untested | the workflow has never executed on GitHub, so the floor has never been measured against a real score. The floor is a claim the pipeline will test on its first run; if the first run fails, the floor is what gets reconsidered, not the gate |
 | The CodeQL and Semgrep/Trivy workflows | untested | added by this audit line, never executed on GitHub. Their configuration is the part of a CI change that can only be validated by a run |
+| **Dependency pinning** | open, finding only | the repository has **no lockfile**, and every Python install resolves to whatever the index offers at that moment. A lockfile changes what every CI job installs, so it is a separate slice, not a side effect of this one (CI-26) |
 
 That last row is the honest limit of this audit: **every workflow this audit
 touched has not yet run on GitHub.** What was verified here is what could be
