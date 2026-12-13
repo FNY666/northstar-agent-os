@@ -65,7 +65,12 @@ line-scanned.  A line-scanner would have to re-implement indentation, block
 scalars and quoting to find a step's `with:` block, and every one of those
 is a place where the scanner answers a different question than the runner
 does.  The pin is `pyyaml==6.0.3`, the version the gate was developed and
-self-tested against.
+self-tested against.  CI installs it from `build-constraints.lock`, which
+carries the version AND the artefact's hash, so the parser this gate
+reads the workflows with is verified on the way in -- and the lock also
+carries `pip` and `setuptools`, so it is the lock for everything this
+repository's CI installs from the index, not a requirements file of its
+own.
 
 Run: python3 scripts/check-ci-workflow-contracts.py
 """
