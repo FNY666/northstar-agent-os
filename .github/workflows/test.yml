@@ -347,9 +347,23 @@ jobs:
         with:
           node-version: '22'
       - name: TypeScript face tests
+        # `node --test` exits 0 when its glob matches NOTHING -- measured
+        # on this host -- so the step as it stood reported success whether
+        # the suite existed, was collected, or ran at all.  A green light
+        # wired to nothing is not a check.
+        #
+        # So the step now PROVES it collected tests: node's TAP reporter
+        # prints a `# tests N` summary line, and the step insists that N
+        # is not zero.  The output goes to a FILE rather than through a
+        # pipe, because this workflow's default `run:` shell is `bash -e`
+        # WITHOUT `pipefail`: `node ... | tee` would report tee's exit
+        # status and hide a failing suite.  With a redirect, a failing
+        # suite fails the step, and a missing suite fails the grep.
         run: |
           node --version
-          cd sdk-ts && node --test "test/*.test.ts"
+          tap=$(mktemp)
+          cd sdk-ts && node --test --test-reporter=tap "test/*.test.ts" > "$tap"
+          grep -E '^# tests [1-9]' "$tap"
       - name: CLI smoke
         # The public entry points must work from the installed layout: version,
         # environment self-check, dry-run (no request), the offline demo, and the
@@ -563,6 +577,26 @@ jobs:
         # Its self-test drives every rule with a crafted requirement and
         # the number of problems that requirement must produce.
         run: python3 scripts/check-dependency-advisories.py --self-test
+      - name: The TypeScript face's suite step proves it ran tests
+        # `node --test` exits 0 when its glob matches NOTHING -- measured
+        # on this host -- so the TypeScript face's suite step, as it
+        # stood, reported success whether the suite existed, was
+        # collected, or ran at all.  A green light wired to nothing is
+        # not a check.
+        #
+        # This gate settles the two things the face's contract rests on:
+        # the suite step proves it collected tests, and the face has no
+        # dependency that no lock pins.  "It installs nothing" was TRUE
+        # of the source text, and read by no gate.
+        run: python3 scripts/check-typescript-face.py
+      - name: TypeScript face gate can fail
+        # The gate above is only informative if it is shown able to FAIL.
+        # Its self-test drives every rule with a crafted input and the
+        # number of problems that input must produce, and it checks its
+        # OWN coverage through its own entry point -- a self-test that
+        # exercises the rule functions cannot see the caller stop calling
+        # them.
+        run: python3 scripts/check-typescript-face.py --self-test
       - name: CI lockfile still describes the requirements
         # The runtime's job installs from `requirements.lock`, so the lock
         # decides what CI runs.  A lock that no longer describes the

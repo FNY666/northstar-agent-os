@@ -53,6 +53,16 @@ is **fixed**: both surfaces are read, both tables carry the real
 advisories, and a table-coverage rule refuses a package the lock pins and
 the table does not name.
 
+**Slice 13 (2026-12-14, tenth pass) — the TypeScript face.** CI-32 closed
+the advisory gate's blind spot over the components' own manifests, and its
+"still open" list named the TypeScript face as *recorded, not enforced*.
+It was worse than that. The face's CI step ran `node --test "test/*.test.ts"`,
+and **`node --test` exits 0 when its glob matches nothing** -- measured, in
+a directory with an empty `test/`. So the step reported success whether
+the suite existed, was collected, or ran at all. CI-33 is **fixed**: the
+step proves it collected tests, and a new gate settles both that and the
+face's having no dependency that no lock pins.
+
 **Slice 12 (2026-12-14, ninth pass) — the components' own manifests.**
 CI-31 closed the advisory gate's blind spot over the *index* installs.
 The gate had a second blind spot over the *components*: it read the
@@ -158,6 +168,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-30 | The drift gate read **one** of the repository's two hashed locks, so `build-constraints.in` could drift away from `build-constraints.lock` with every rule reading green; and the workflow's own install of the gate's parser was an **unhashed pin from the index** (`packaging==26.4`) that was neither the version the lock pins (26.0) nor hash-verified | **P2** | **fixed** — the drift gate now reads **both** lock pairs and names the pair in every message, the parser is installed **from the hashed lock with `--require-hashes`**, and a new rule refuses any CI step that installs from the index without a hashed lock |
 | CI-31 | The advisory gate read **one** surface -- the runtime's requirement files -- so the packages CI installs **from the index** (`pyyaml`, `packaging`) were in **no** advisory table at all; and the build gate's table listed `pip` with an **empty** list, which reads as "looked up, nothing affects it" and is false (OSV reports 13 advisories for pip) | **P2** | **fixed** -- the advisory gate now reads the build-constraint surface (input, lock and table), the two tables carry the real advisories, and a **table-coverage** rule refuses a package the lock pins and the table does not name |
 | CI-32 | The advisory gate read **one** component's manifest -- the runtime's -- so the **other five** components' `project.dependencies` were read by **no gate at all**; a component could gain an index dependency and nothing would say so. Today every one of those dependencies is a sibling component, so there was nothing to flag -- but that was luck, not a rule | **P2** | **fixed** -- the advisory gate now reads **every** component's `project.dependencies` and `optional-dependencies`, the set of sibling packages is **derived from the tree** rather than hand-written, and a package that is neither a sibling nor in an advisory table is a problem |
+| CI-33 | The TypeScript face's CI step ran `node --test "test/*.test.ts"`, and **`node --test` exits 0 when its glob matches nothing** -- measured. The step was green whether the suite existed, was collected, or ran at all. And the record that the face "installs nothing" was a **property of the source text**, read by no gate | **P2** | **fixed** -- the step now proves it collected tests (node's TAP reporter plus a check that `# tests N` is non-zero), and a new gate settles both: the step's assertion, and the face's having no unpinned dependency |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -569,6 +580,146 @@ comment -- *"Install the dependency from this repository first until
 northstar-run-contract is published; then a bare `pip install .` resolves
 it."* The rule above is what keeps that sentence true, by refusing a
 dependency that is neither a sibling nor a checked index package.
+
+## CI-33 — The TypeScript face's suite step was green over an empty suite
+
+**The findings.** Two, and the first is the sharpest of this audit's
+shape: a step that reported success over nothing at all.
+
+**F1 — `node --test` exits 0 when its glob matches nothing.** The face's
+suite step in `test.yml` read:
+
+```yaml
+      - name: TypeScript face tests
+        run: |
+          node --version
+          cd sdk-ts && node --test "test/*.test.ts"
+```
+
+Measured on this host, in a directory with an empty `test/`:
+
+```
+# tests 0
+# pass 0
+# fail 0
+exit=0
+```
+
+So the step was green whether the tests existed, whether the glob matched
+them, and whether the runner collected them at all. A step that reports
+success over nothing is not a check; it is a green light wired to
+nothing. The same is true of `python -m pytest`, which also exits 0 with
+no tests collected -- so this is a property of the *runner*, not of node,
+and it applies to every "run the suite" step in any language.
+
+**F2 — "the face installs nothing" was a property of the source text, read
+by no gate.** The audit's own "Remaining, honestly" table said the
+TypeScript face has no `package-lock.json` "because the evidence says
+they install nothing". The evidence was: every import in `src/` and
+`test/` is relative or `node:`-prefixed. That is **true today** --
+
+```
+$ grep -rn 'from "[^".]' sdk-ts/src sdk-ts/test | grep -v 'from "node:'
+  (nothing)
+```
+
+-- and it was a **reading of the source text**, not a rule. One bare
+`import something` would make the face depend on a package from a
+registry that no lock pins and no advisory table names, and the pipeline
+would say nothing. CI-26 locked the Python runtime's dependencies, CI-27
+locked the build environment, CI-32 covered the components' manifests --
+and the one face that ships as TypeScript was covered by a sentence in a
+table.
+
+**The fixes.**
+
+1. **The step proves it collected tests.** Node's TAP reporter prints a
+   `# tests N` summary line, and the step now insists that N is not zero:
+
+   ```yaml
+          tap=$(mktemp)
+          cd sdk-ts && node --test --test-reporter=tap "test/*.test.ts" > "$tap"
+          grep -E '^# tests [1-9]' "$tap"
+   ```
+
+   The output goes to a **file**, not through a pipe, and that is
+   deliberate: this workflow's default `run:` shell is `bash -e` **without
+   `pipefail`**, so `node ... | tee` would report *tee's* exit status and
+   hide a failing suite. With a redirect, a failing suite fails the step,
+   and a missing suite fails the grep.
+
+2. **A new gate**, `scripts/check-typescript-face.py`, settles three
+   rules: the suite step must assert a test count; the face must declare
+   **no** dependency (`dependencies`, `devDependencies`,
+   `optionalDependencies`, `peerDependencies`) and no source may import a
+   bare module; and a `package-lock.json` must not exist, because no CI
+   step installs from it -- a lockfile nobody installs from is a promise
+   of pinned installs that nothing honours.
+
+**Teeth.**
+
+*Failing-before*, measured on the actual step, in a copy of the tree with
+the suite emptied:
+
+| step | suite emptied |
+|---|---|
+| the pre-slice step, verbatim | **exit 0** -- six lines of TAP, zero tests, green |
+| the post-slice step, verbatim | **exit 1** -- the grep finds no `# tests [1-9]` line |
+
+The three failure modes of the new step, each measured: an **empty
+suite** -> exit 1; a **missing `sdk-ts` directory** -> exit 1; a **failing
+test** -> exit 1.
+
+*Failing-before*, on a crafted tree with the pre-slice workflow and a
+planted bare import:
+
+```
+TYPESCRIPT FACE: test.yml: job 'agent-runtime': the step that runs the
+  TypeScript face's suite does not assert that it collected any test.
+TYPESCRIPT FACE: components/northstar-agent-runtime/sdk-ts/src/run.ts
+  imports 'some-registry-package'. ...
+```
+
+*Mutation teeth on the new gate*:
+
+| # | Mutation | Self-test |
+|---|---|---|
+| T1 | the collection assertion is never required | **fails** |
+| T2 | the bare-import rule never fires | **fails** |
+| T3 | the declared-dependency rule never fires | **fails** |
+| T4 | a bare import is not detected | **fails** |
+| T5 | the lockfile rule never fires | **fails** |
+| T6 | the workflow is never read | **fails** |
+| T7 | the `export ... from` form is not read | **fails** |
+| T8 | the coverage case is never run | **fails** |
+| T9 | the lockfile rule is not reached | **fails** |
+
+**Two shapes the self-test had to be taught.** The first version of the
+crafted cases handed the gate its workflow directly, so a gate that
+stopped reading the workflow still passed every case -- the CI-30
+finding, for the fourth time. The coverage is therefore checked through
+the gate's **own entry point**, with its globals pointed at a crafted
+tree, and the coverage check covers **all three** surfaces (the
+workflow, the manifest, the sources). The second: a check on the checks
+can itself be switched off, so the coverage check's **run count is
+pinned** at 1 -- otherwise removing the call narrowed what the self-test
+covers without anything failing.
+
+**Counts.** The new gate's self-test is **14** cases. All six gates and
+all six self-tests pass; the targeted CI, release and TypeScript-parity
+tests pass (67 tests, 42 subtests).
+
+**Open, and why it is not closed here.** The face's `tsconfig.json`
+carries `strict: true` and the package declares a `typecheck` script --
+and **no workflow runs it**, and `typescript` is not a dependency, so
+**nothing type-checks the TypeScript sources today**. That is recorded as
+**CI-34** rather than fixed here: making the face type-checked means
+adding `typescript` to `devDependencies`, which means a lockfile, which
+means the CI step must install from it -- a larger change to the face's
+install model than this slice takes on, and one that would undo the
+"installs nothing" property this slice enforces. It needs a decision
+about whether the face's zero-dependency property is worth more than its
+type-checking.
 
 ## CI-1 — The Scorecard job could not start
 
@@ -2306,7 +2457,8 @@ diffing the two failing sets — **identical**.
 | CI-9 the `SECURITY.md` claim | **corrected** | the recorded finding said the repository has "no `SECURITY.md` policy for the CI surface". `SECURITY.md` **does exist and is tracked**. The claim was false; the row now says so |
 | The Scorecard **floor of 6.0** | untested | the workflow has never executed on GitHub, so the floor has never been measured against a real score. The floor is a claim the pipeline will test on its first run; if the first run fails, the floor is what gets reconsidered, not the gate |
 | The CodeQL and Semgrep/Trivy workflows | untested | added by this audit line, never executed on GitHub. Their configuration is the part of a CI change that can only be validated by a run |
-| **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is **recorded, not enforced** for `sdk-ts` (CI never runs `npm ci`, and there is no `package-lock.json` to check). For the six components that *do* ship wheels, the equivalent evidence is now enforced: CI-32 reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate rather than by this paragraph |
+| **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |
+| **CI-34 — the TypeScript face is never type-checked** | open, finding only | `sdk-ts/tsconfig.json` carries `strict: true` and `package.json` declares a `typecheck` script (`tsc --noEmit`), but **no workflow runs it** and `typescript` is not a dependency -- so nothing type-checks the TypeScript sources today. Fixing it means adding `typescript` to `devDependencies`, which means a lockfile, which means the CI step must install from it -- and that would give up the "installs nothing" property CI-33 enforces. It needs a decision about which is worth more, not a mechanical fix |
 | **Build-constraint refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --allow-unsafe --output-file build-constraints.lock build-constraints.in` from the repository root, with pip-tools 7.7.0 and pip 26.3.1. `--allow-unsafe` is required: pip-compile refuses to pin `pip` and `setuptools` without it, and those are the two packages the lock exists for |
 | **Lockfile refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --output-file requirements.lock requirements-lock.in` from `components/northstar-agent-runtime/`, with pip-tools 7.7.0 and pip 26.3.1. A dependency updater that re-resolves on its own would move the lock without review, which is the freeze CI-6 fixed on the action side. The drift gate fails if the lock and the requirements disagree; it does not re-resolve, because a verdict that depends on what the index offers today is not a verdict about this tree |
 
