@@ -24,6 +24,15 @@ is fixed; a third gate,
 `scripts/check-dependency-advisories.py`, settles the class in CI. The
 absence of a lockfile (CI-26) was recorded as a finding.
 
+**Slice 9 (2026-12-14, sixth pass) — the jobs, not the file.** The
+timeout guard existed and read **one workflow**. The `release` job --
+the only job with `contents: write`, the one that creates the GitHub
+Release -- declared no `timeout-minutes` at all, so it inherited
+GitHub's 360-minute default, and the guard reported green over it
+because it never read `release.yml`. The same shape as slice 8: a gate
+that reads only what its author edited. CI-29 is **fixed**: the release
+job declares a limit, and the guard reads every workflow.
+
 **Slice 8 (2026-12-14, fifth pass) — the declaration itself.** Slice 7
 locked the build environment in CI, and left every component's own
 `[build-system] requires = ["setuptools>=61"]` exactly as it was — so
@@ -112,6 +121,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-26 | The repository had **no lockfile**, so every Python install resolved to whatever the index offered at that moment | P2 | **fixed** — the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` |
 | CI-27 | Every component's **build environment** resolved its backend from the index: `setuptools>=61` is an open range, and it admits eleven published advisories | **P1** | **fixed** — `build-constraints.lock` pins the backend (and pip) to hashed versions, and every CI step that builds a component applies it through `PIP_BUILD_CONSTRAINT` **and** the `--build-constraint` flag, with the locked pip installed first (the variable alone is silently ignored by the pip CI starts with) |
 | CI-28 | The build backend was still an open range **in the component's own manifest**: every `pyproject.toml` declared `setuptools>=61`, so the exclusion of the nine advisories lived in a CI setting rather than in the package's contract — and the **release workflow**, which builds the six published wheels, had no constraint and no locked pip at all | **P1** | **fixed** — every declaration is narrowed to `setuptools>=84.1.0` (the fix for the newest advisory, so the range admits none), the release workflow installs the locked pip and passes `--build-constraint` to `pip wheel`, and the gate now reads **every** workflow in `.github/workflows/` and checks each component's **own declaration** against the advisory table |
+| CI-29 | The `release` job -- the only job with `contents: write`, the one that creates the GitHub Release -- declared **no `timeout-minutes`**, so it inherited GitHub's 360-minute default; and the timeout guard read **only `test.yml`**, so it reported green over it | **P2** | **fixed** — the release job declares `timeout-minutes: 15` (measured workload: ~15 s of wheel building plus an 8 s doc verify), and the guard now reads **every** workflow in `.github/workflows/`, names the file and the job in every report, and cross-checks itself against a real YAML parser in each one |
 
 ## CI-1 — The Scorecard job could not start
 
@@ -1237,6 +1247,159 @@ and re-run after each mutation — **exit 0**.
 * The gate's **self-test**: **30 cases**, all passing — up from 19,
   with the new cases covering the declaration rule, the wheel build, the
   shell continuation, and the release workflow.
+
+## CI-29 — The one job with no bound was the one that writes
+
+**The finding.** The repository had a timeout guard, and the guard was
+right about what it read. It was wrong about **what it read**.
+
+`tests/ci_job_timeouts.py` held a detector whose `WORKFLOW` constant
+pointed at one file:
+
+```python
+WORKFLOW = ROOT / ".github" / "workflows" / "test.yml"
+```
+
+So "every CI job declares a timeout" was enforced over the four jobs in
+`test.yml` and over **nothing else**. Across the repository's six
+workflows there are **eleven** jobs, and exactly one of them declared
+no `timeout-minutes`:
+
+| workflow | job | timeout |
+|---|---|---|
+| `clusterfuzzlite.yml` | `fuzz` | 10 |
+| `codeql.yml` | `analyze` | 60 |
+| **`release.yml`** | **`release`** | **none — the 360-minute default** |
+| `scorecard.yml` | `analysis` | 15 |
+| `scorecard.yml` | `floor` | 5 |
+| `semgrep-trivy.yml` | `semgrep` | 20 |
+| `semgrep-trivy.yml` | `trivy` | 20 |
+| `test.yml` | `egress-sidecar` | 5 |
+| `test.yml` | `test` | 30 |
+| `test.yml` | `agent-runtime` | 45 |
+| `test.yml` | `documentation` | 15 |
+
+And the unbounded job is the one that **writes**: `release` is the only
+job in the repository with `contents: write`, and it is the job that
+creates the GitHub Release and attaches the six published wheels. A step
+that hangs in it — a `pip wheel` that stalls on a dead index, a
+`docbuild` that walks into a symlink loop — holds that grant open for
+**six hours** before GitHub cancels the job and reports anything.
+
+The design document for the rule said so itself, and the sentence was
+the defect:
+
+> **Every CI job in `.github/workflows/test.yml` declares a `timeout-minutes`.**
+
+The rule was scoped to a file, and the scope was what let the gap
+through. The rule now reads *every CI job in every workflow under
+`.github/workflows/`*.
+
+### Failing-before, measured
+
+On a copy of the tree carrying the defect unchanged, the pre-slice guard
+and the new one disagree about the same tree:
+
+```
+PRE-SLICE guard:
+  jobs it sees: ['egress-sidecar', 'test', 'agent-runtime', 'documentation']
+  jobs without a timeout: []
+  -> the release job is INVISIBLE to it
+
+NEW guard:
+  workflows it sees: ['clusterfuzzlite.yml', 'codeql.yml', 'release.yml',
+                      'scorecard.yml', 'semgrep-trivy.yml', 'test.yml']
+  jobs without a timeout: ['release.yml:release']
+```
+
+The pre-slice guard is **not broken**: it answers its question correctly
+about the file it reads. It is **scoped** to a file, and the gap it
+leaves is exactly the gap the rule claims to close.
+
+### The fix
+
+1. **The release job declares `timeout-minutes: 15`.** The limit is set
+   well above the job's measured workload and well below the 360-minute
+   default, following the rule the repository already follows for the
+   other ten jobs.
+
+2. **The detector reads every workflow.** `workflow_paths()` globs
+   `.github/workflows/*.yml` and `*.yaml`, and four new functions answer
+   the rule's question about the repository rather than about one file:
+   `all_job_names()`, `all_jobs_without_timeout()`,
+   `all_jobs_with_nonsensical_timeout()` and `all_effective_timeout()`.
+   Every report is keyed `"<workflow file>:<job>"`, because "a job
+   declares no timeout" is not actionable without knowing which file
+   the job is in.
+
+3. **The rule's statement is corrected.** The design document's rule
+   now says **every CI job in every workflow**, and the "what the
+   workflow looked like" table grew a row for the release job.
+
+4. **The cross-check against a real YAML parser is applied to every
+   workflow**, not only to `test.yml`. The detector does not parse YAML
+   — it uses its own indentation-aware reader — so the independent
+   parser is what tells a working reader from a self-consistent one.
+   One workflow is not enough to make that argument.
+
+### The limit, and why 15
+
+Measured on this host, the way the release workflow runs it: the locked
+pip installed from the hashed lock (3.2 s), then the six wheels built
+with `--build-constraint` (2.0 s to 3.9 s each, **14.7 s** in total),
+plus the documentation verify (**7.6 s**). The job's whole workload is
+therefore **under half a minute**, and 15 minutes leaves more than an
+order of magnitude of headroom for a slower runner while still
+bounding a hang.
+
+### Teeth
+
+Eleven mutations, each one in a **copy** under `~/w7tmp/`, each one
+confirmed to fail the slice's suite.
+
+**Six mutate the WORKFLOWS** — the defect class that matters here,
+because the defect is a missing declaration in a file:
+
+| mutation | result |
+|---|---|
+| **T0** the unmutated copy (the control) | **exit 0** |
+| **T1** the release job's timeout removed | **exit 1** |
+| **T2** the semgrep job's timeout removed | **exit 1** |
+| **T3** the codeql job's timeout removed | **exit 1** |
+| **T4** the release job's timeout made `0` | **exit 1** |
+| **T5** the release job's timeout removed | **exit 1** |
+| **T6** the release job's timeout moved onto a **step** | **exit 1** |
+
+**Five mutate the DETECTOR**:
+
+| mutation | result |
+|---|---|
+| **M1** the detector reads only `test.yml` again | **exit 1** |
+| **M2** a job-level timeout read from anywhere in the job | **exit 1** |
+| **M3** the `jobs:` region read as the whole file | **exit 1** |
+| **M4** a nonsensical timeout accepted | **exit 1** |
+| **M5** the workflow glob stops matching | **exit 1** |
+
+M1 is the mutation that matters most: it is the pre-slice behaviour,
+planted in the new detector, and the guard catches it.
+
+The copy was restored after each mutation and re-run — **exit 0**.
+
+### Crafted inputs, and empty input
+
+The guard's own suite was extended with the cases that make a rule
+hardened rather than merely working: a job whose only key is its own
+name still counts as a job (and declares no timeout); a
+`timeout-minutes: "30"` and a `timeout-minutes: soon` are **not** read
+as declared bounds; and **empty input does not raise** — an empty
+workflow, a comment-only workflow and the empty string all yield no
+missing timeouts and no exception.
+
+### The counts
+
+The slice's suite: **24 passed / 17 subtests**, up from 14 / 4. The
+repository's workflow-reading suites: **75 passed / 62 subtests**,
+unchanged.
 
 ## The gate
 

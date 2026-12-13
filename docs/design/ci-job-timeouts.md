@@ -2,7 +2,8 @@
 
 ## The rule
 
-> **Every CI job in `.github/workflows/test.yml` declares a `timeout-minutes`.**
+> **Every CI job in every workflow under `.github/workflows/` declares a
+> `timeout-minutes`.**
 
 A GitHub Actions job that declares no `timeout-minutes` inherits the
 platform default of **360 minutes**. A step that hangs — a `pip install`
@@ -10,6 +11,15 @@ that stalls on a dead index, a test suite that blocks on a socket, a
 `node --test` that never returns — therefore burns six hours of CI
 before GitHub cancels the job and reports anything. On a runner fleet
 that is six hours of paid capacity spent on a job that will fail anyway.
+
+**The rule was once scoped to one file**, and the scope was the defect:
+it said *every CI job in `.github/workflows/test.yml`*, and so the guard
+read `test.yml` and enforced the rule over its four jobs and over
+nothing else. The repository has six workflows and eleven jobs, and the
+one that was left unbounded was `release.yml`'s `release` job — the
+only job with `contents: write`, the one that creates the GitHub
+Release and attaches the published wheels. See
+`docs/design/ci-supply-chain-audit.md`, CI-29.
 
 ## What the workflow looked like
 
@@ -26,6 +36,24 @@ Two of the four jobs were unbounded, and they are the two largest: the
 `test` job runs every sidecar and contract component's compile, unit
 and packaging steps, and the `agent-runtime` job runs the runtime's
 21,352-test pytest suite plus the 13-guard invariant verification.
+
+**And one job in another file was unbounded too**, and nothing looked
+at it, because the guard read this one file. The complete picture
+across the repository's six workflows, before the second fix:
+
+| workflow | job | declared timeout | effective timeout |
+|---|---|---|---|
+| `clusterfuzzlite.yml` | `fuzz` | `10` | 10 min |
+| `codeql.yml` | `analyze` | `60` | 60 min |
+| **`release.yml`** | **`release`** | **none** | **360 min** |
+| `scorecard.yml` | `analysis` | `15` | 15 min |
+| `scorecard.yml` | `floor` | `5` | 5 min |
+| `semgrep-trivy.yml` | `semgrep` | `20` | 20 min |
+| `semgrep-trivy.yml` | `trivy` | `20` | 20 min |
+| `test.yml` | `egress-sidecar` | `5` | 5 min |
+| `test.yml` | `test` | `30` | 30 min |
+| `test.yml` | `agent-runtime` | `45` | 45 min |
+| `test.yml` | `documentation` | `15` | 15 min |
 
 The repository already had the convention and the precedent —
 `egress-sidecar` declares `timeout-minutes: 5` and
@@ -46,6 +74,7 @@ workloads:
 | `test` | ~3 min | **30 min** | 10× |
 | `agent-runtime` | ~13 min | **45 min** | 3.4× |
 | `documentation` | 64.4 s + 6.1 s | 15 min | unchanged |
+| `release` (in `release.yml`) | 3.2 s + 14.7 s (six wheels) + 7.6 s | **15 min** | unchanged |
 
 The `agent-runtime` job's 13 minutes is the sum of two measured runs:
 
@@ -107,12 +136,28 @@ Two independent checks back this up:
   step counts equal the parser's for the real workflow. The test
   skips when PyYAML is absent, so no new dependency is introduced.
 
+### Reading every workflow
+
+The detector originally read **one file**, and the second fix made it
+read every workflow in `.github/workflows/`. Four functions answer the
+rule's question about the repository rather than about one file:
+`all_job_names()`, `all_jobs_without_timeout()`,
+`all_jobs_with_nonsensical_timeout()` and `all_effective_timeout()`.
+Every report is keyed `"<workflow file>:<job>"`, so a report names the
+file the job is in — "a job declares no timeout" is not actionable
+without it.
+
+The cross-check against a real YAML parser is applied to **each**
+workflow for the same reason: one workflow is not enough to make the
+argument that the indentation-aware reader agrees with an independent
+implementation.
+
 ### The crafted-input tests
 
-The repository-level checks read the real workflow, which — once the
-fix lands — declares a timeout everywhere. On their own they could not
-tell a working detector from one that never fires. The eight crafted
-tests therefore pin:
+The repository-level checks read the real workflows, which — once the
+fix lands — declare a timeout everywhere. On their own they could not
+tell a working detector from one that never fires. The crafted tests
+therefore pin:
 
 * a job without a timeout is named;
 * a timeout belongs to its own job, and is not attributed to another;
@@ -120,10 +165,20 @@ tests therefore pin:
 * a zero or a negative timeout is reported as nonsensical;
 * a step-level timeout does not count as a job timeout;
 * the step count is read correctly;
-* a workflow with no jobs yields no missing timeouts.
+* a workflow with no jobs yields no missing timeouts;
+* a job whose only key is its own name still counts as a job;
+* `timeout-minutes: "30"` and `timeout-minutes: soon` are not read as
+  declared bounds;
+* **empty input does not raise** — an empty workflow, a comment-only
+  workflow and the empty string all yield no missing timeouts.
+
+The last group is the one that keeps the rule usable: a detector that
+raises on empty input cannot be called on a file that is not there.
 
 ## What did not change
 
 * No job's steps, commands, or ordering.
 * No component's source.
 * No version change, no tag, no release, no push, no merge.
+* The **limits** of the ten jobs that already declared one. The `release`
+  job gained a limit; nothing else moved.
