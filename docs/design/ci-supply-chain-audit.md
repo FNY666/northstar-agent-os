@@ -217,6 +217,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-37 | The released set was enumerated **by hand in five places** -- the release workflow's readiness gate, its wheel build, the install-smoke script, the release check and the release test -- and one of those enumerations was already **wrong**: `tests/release_check.py` named **five** components while `release.yml` published **six**. `northstar-run-evidence` was built, wheel-installed and published, and **no version check covered it**. Worse, the check that names the set was run by **nothing**: no CI step, no importer, and no `make` target -- while three documents promised `make release-check` | **P2** | **fixed** -- the set is derived **once**, from the tree, and every site reads it or is checked against it by a new gate, `scripts/check-release-component-set.py`, which refuses a site that names a different set (including one that names **none**) |
 | CI-38 | The **guard-reverting harness** -- `tools/verify_invariants.py`, the `Guard verification` step -- could report a guard as **covered by a suite that never ran**. It read a non-zero exit as "the test caught it", and a module that raises on import produces exactly that: `unittest` exits 1 with `ERROR: <name> (unittest.loader._FailedTest.<name>)` and no test ever executed. It also named each guard's **witness** -- the test that is supposed to notice -- and one witness was in a file the guard's own pattern **never collects** (`test_plugin_install.py` against the pattern `test_plugin_manifest*`), so the mismatch could only be a printed note. And the baseline ran **last**, after every mutation had been judged | **P2** | **fixed** -- a run is judged by what it names, not by its exit code: a collection error is `ERRORED` (neither a pass nor a catch), a witness the pattern cannot collect is a **failure**, the registry is checked before any mutation runs, and the baseline is taken over **each guard's own pattern** and **before** the mutations it justifies |
 | CI-39 | The release workflow's readiness gate was a **second, separately written copy** of the release rule, inside the one workflow that carries `contents: write`. The copy enumerated the six components **by hand** instead of deriving them, and it never checked the runtime's `_version.py` against the components' `pyproject.toml` versions -- so the copy that actually guarded a release was **weaker** than the module CI ran on every push. A **seventh** component would have been published and version-checked by nobody, and a runtime `_version.py` that disagreed with the components would have passed the gate | **P2** | **fixed** -- the rule has ONE implementation, `tests/release_check.py`, and both workflows call it (the CI step on every push, the release gate with `--tag` on a tag push). The gate now requires both call sites to call it, requires the release call site to pass a tag, and reports a workflow that carries its own copy |
+| CI-40 | The advisory gate read **three requirement files named by hand**, while the file that decides **what CI installs** -- `requirements-lock.in` -- was read by a DIFFERENT gate and never tied to that list. So a requirement file CI installs but the hand-written list does not name was checked by **nobody**, and the lock's input's **own** bare requirements were not a declaration surface at all. Measured: a fourth requirement file carrying `opentelemetry-api>=1.20` (two recorded advisories), named by the lock's input, left the advisory gate printing "every declared dependency's floor ... excludes the versions the recorded advisories affect" and **exiting 0**; a bare `opentelemetry-api>=1.20` added to the lock's input did the same | **P2** | **fixed** -- the requirement files are **derived from the lock's input** at call time, the lock's input's own requirements are a **declaration surface** held to the same advisory table, and a requirement file the lock's input names but that is absent is reported. The floor rule was also found to be written **three times** in the gate; it is now **one** rule with the wording as a parameter |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -1623,6 +1624,182 @@ with `[]` and `GET /branches/main/protection` with 401), CI-34 (the
 TypeScript face is never type-checked -- a decision, not a mechanical
 fix), and the transitive-pin and sibling-version items, which need the
 index or a publish and are therefore not closable offline.
+
+## CI-40 — The advisory gate read a hand-written list of the requirement files CI installs
+
+**The finding.** The advisory gate -- `scripts/check-dependency-advisories.py`
+-- is the gate that holds every declared dependency's floor against the
+recorded advisories. It read **three** requirement files, named by hand:
+
+```python
+REQUIREMENTS_FILES = (
+    RUNTIME / "requirements.txt",
+    RUNTIME / "requirements-tracing.txt",
+    RUNTIME / "requirements-test.txt",
+)
+```
+
+The file that decides **what CI actually installs** is a different one:
+`components/northstar-agent-runtime/requirements-lock.in`. The CI job
+installs `requirements.lock`, and that lock is compiled from the lock's
+input; the input names the requirement files with `-r` lines and carries
+requirements of its own. The two lists were never tied together, and
+**no gate read the lock's input as a declaration surface at all**.
+
+So the gate's claim -- "every declared dependency's floor, and every
+lock pin, excludes the versions the recorded advisories affect" -- was a
+claim about a hand-written list, and a requirement that CI installs but
+that list does not name was checked by nobody.
+
+**Measured, before this fix.** Two distinct shapes, both green:
+
+```
+$ # shape 1: a FOURTH requirement file, named by the lock's input, so CI installs it
+$ cat components/northstar-agent-runtime/requirements-extra.txt
+opentelemetry-api>=1.20
+$ python3 scripts/check-dependency-advisories.py
+every declared dependency's floor, and every lock pin, excludes the versions the recorded advisories affect
+$ echo $?
+0
+$ python3 scripts/check-lockfile-drift.py
+the lockfile still describes the requirements it was compiled from, and every pinned version carries a hash
+$ echo $?
+0
+
+$ # shape 2: a BARE requirement in the lock's input itself
+$ echo 'opentelemetry-api>=1.20' >> components/northstar-agent-runtime/requirements-lock.in
+$ python3 scripts/check-dependency-advisories.py
+every declared dependency's floor, and every lock pin, excludes the versions the recorded advisories affect
+$ echo $?
+0
+$ python3 scripts/check-lockfile-drift.py
+the lockfile still describes the requirements it was compiled from, and every pinned version carries a hash
+$ echo $?
+0
+```
+
+`opentelemetry-api>=1.20` admits **two** recorded advisories --
+`GHSA-xcq7-p3pf-p88h` (fixed in 1.45.1) and `GHSA-mf5v-w3w3-f6cg`
+(fixed in 1.45.2) -- and the gate that owns the advisory table said
+nothing.
+
+**The fix.** Two changes, and both derive rather than enumerate.
+
+1. **The requirement files are derived from the lock's input.** The set
+   is no longer three names; it is every `-r` line the lock's input
+   carries. A requirement file added later is covered without anyone
+   editing a list, and a file the lock's input stops naming leaves the
+   set. The derivation happens **at call time**, from the current
+   `LOCK_INPUT`, and not once at import -- a set computed once at
+   import cannot be pointed at a crafted tree, so no case could ever
+   exercise the derivation itself. The mutation probe found exactly
+   that: with the set computed at import, reverting the derivation to a
+   hand-written list left **every** case green.
+
+2. **The lock's input's own requirements are a declaration surface.**
+   A bare requirement line in `requirements-lock.in` is what the
+   compiled lock covers, so it is what CI installs, and it is now held
+   to the same advisory table as every other declaration.
+
+3. **A requirement file the lock's input names but that is not there is
+   reported.** CI installs it anyway, so its absence means a
+   requirement nobody can check and the lock cannot cover.
+
+**Two copies of the rule, found by the probe.** While probing the new
+rule, the mutation probe found that the gate carried the floor rule
+**twice**:
+
+- `_problems_for()` -- the function the self-test's own cases drive --
+  was a second, separately written copy of the floor rule, with a
+  hard-coded source name;
+- `_component_surface_problems_for()` was a **third** copy, written out
+  for the component surface with the same three rules.
+
+Both are now **one rule**: `_floor_problems_for()`, called by all three
+surfaces. The one thing that differs between surfaces -- the wording of
+the "nobody checked this" rule -- is a **parameter**, not a second
+implementation. This is the CI-39 shape, found in the gate that CI-39
+itself was about: *a rule written twice is a rule that can drift, and
+the copy that drifts is the copy nobody reads.*
+
+**The teeth.** The self-test grew from **29** cases to **36**, in a
+separate family (`_LOCK_INPUT_SELF_TEST_CASES`) so that a defect in one
+family cannot be covered by another. Each new case is a **crafted
+tree** -- a lock's input, the requirement files it names, and each
+file's text -- and each asserts the **TEXT** the report must carry, not
+a count:
+
+| case | asserts |
+|---|---|
+| a requirement file the lock's input names is READ | `requirements-extra.txt declares 'opentelemetry-api>=1.20'` |
+| a requirement the lock's input declares ITSELF is READ | `requirements-lock.in declares 'opentelemetry-api>=1.20'` |
+| a requirement file the lock's input names but that is ABSENT is reported | `names it, so CI installs it` |
+| a requirement the lock's input declares with NO FLOOR is a problem | `with no lower bound` |
+| an ABSENT lock's input is a problem | `does not exist. The gate cannot establish which` |
+| **CONTROL** -- a requirement file the lock's input does NOT name is not read | **no problem at all** |
+| **CONTROL** -- a SIBLING component the lock's input names is not a problem | **no problem at all** |
+
+The two controls matter as much as the five: a gate that read an
+unnamed requirement file would report a vulnerability no installer can
+reach, and a gate that reported a sibling component would report a
+false positive -- and a gate that is wrong often is a gate that is
+ignored.
+
+The component family was **converted from count assertions to text
+assertions** in the same slice, because a count accepts a report that
+fires for the wrong reason.
+
+The gate also grew **two coverage checks** on its own entry point: one
+that points the lock's input at a crafted tree carrying a bare
+vulnerable requirement, and one that points it at a crafted tree whose
+named requirement file carries one. The crafted cases call the rule
+functions **directly**, so they can never see the caller stop calling
+them -- the same shape as CI-30.
+
+**The mutations.** Twelve mutants, each of which must turn the teeth
+red (or the gate red, or the self-test red):
+
+| mutant | result |
+|---|---|
+| M1 the derivation is reverted to a hand-written list of three files | **fires** |
+| M2 the lock's input's own requirements are not read | **fires** |
+| M3 the missing-requirement-file rule is dropped | **fires** |
+| M4 the `-r` base resolution is inverted | **fires** |
+| M5 the CONTROL: the gate reads a requirement file the lock's input does not name | **fires** |
+| M6 the lock's input's own requirements are attributed to the wrong file | **fires** |
+| M7 the "no lower bound" rule is dropped | **fires** |
+| M8 the sibling exemption is dropped | **fires** |
+| M9 the component surface's wording parameter is dropped | **fires** |
+| M10 the lock's input's own requirements skip the no-floor case | **fires** |
+| M11 the absent lock's input is not reported | **fires** |
+| M12 the component surface's rule is reverted to its own copy | **fires** |
+
+Each turns the teeth red (or the gate red, or the self-test red); the
+tree was restored to green after each. **M1 and M12 survived the first
+run** and were fixed: M1 because the derivation was computed at import
+time and so could not be pointed at a crafted tree, and M12 because the
+component surface still carried its own copy of the rule.
+
+**What else was measured.** The gate's workload is unchanged: it reads
+the same three requirement files it always did, plus the lock's input
+(21 lines) and its own bare requirements. The self-test grew from 29 to
+36 cases and still runs in well under a second. The change adds **no**
+file to the tree and removes none.
+
+**What is still open.** This slice does **not** close the
+`make release-check` promise in three documents. That is a separate
+change, and it is blocked for a reason measured rather than assumed:
+`Makefile` is not among the top-level areas W1's `diff_scope_drift`
+check names, and W1's report scope claim does not name it either, so
+committing a Makefile edit adds exactly one new failing line to another
+window's report (`the diff touches Makefile, which the report's scope
+claim does not name`) -- measured, in a scratch clone, against the
+committed report. `CONTRIBUTING.md` is outside that map the same way.
+The open items of this audit are otherwise unchanged -- CI-9 (branch
+protection, finding-only), CI-34 (the TypeScript face is never
+type-checked -- a decision, not a mechanical fix), and the
+transitive-pin and sibling-version items, which need the index or a
+publish.
 
 ## CI-1 — The Scorecard job could not start
 
@@ -3364,6 +3541,8 @@ diffing the two failing sets — **identical**.
 | **`tests/release_check.py` omits a released component** | **fixed** (CI-37) | the release check's `PACKAGED` tuple listed **five** components while `release.yml` publishes **six**: `northstar-run-evidence` was built and released and was **not** in the tuple, so nothing checked that component's version alignment. The set is now **derived** from the tree (`tests/release_components.py`), the check reads it, and `scripts/check-release-component-set.py` requires every site that publishes a wheel to agree with it |
 | **The guard-reverting harness could pass on a suite that never ran** | **fixed** (CI-38) | `tools/verify_invariants.py` read a non-zero exit as "the mutation was caught", and a module that raises at import produces exactly that (exit 1, `unittest.loader._FailedTest`, no test executed). It also named a witness in a file its own pattern never collected (`test_plugin_install.py` against `test_plugin_manifest*`) and said so only in a note, and it took the baseline **last** over the **whole suite** -- which times out at 404 s against the inner `timeout=300`, so the baseline **always** failed to run. The run is now judged by what it **names** (a collection error is `ERRORED`, not a catch), an unreachable witness is a **failure** checked before any mutation runs, and the baseline is taken over **each guard's own pattern**, **first** |
 | **The release gate was a second copy of the rule, and the weaker one** | **fixed** (CI-39) | the release workflow's readiness gate carried its own heredoc implementation of the release rule -- a **second, separately written** copy of what `tests/release_check.py` implements and CI runs on every push. It enumerated the six components **by hand** (so a seventh would be published and version-checked by nobody) and never checked the runtime's `_version.py` against the components' `pyproject.toml` versions (so a `_version.py` that disagreed passed the gate that guarded the release -- measured). The rule now has **one** implementation and **two** call sites, and `scripts/check-release-component-set.py` requires both to call it, requires the release one to pass a tag, and reports a workflow that carries a copy |
+| **The advisory gate read a hand-written list of the requirement files CI installs** | **fixed** (CI-40) | `scripts/check-dependency-advisories.py` read **three** requirement files named by hand, while the file that decides **what CI installs** -- `requirements-lock.in` -- was read by a *different* gate and never tied to that list. So a requirement file CI installs but the list does not name was checked by **nobody**, and the lock's input's own bare requirements were not a declaration surface at all. Measured: a fourth requirement file carrying `opentelemetry-api>=1.20` (two recorded advisories), named by the lock's input, left the advisory gate printing "every declared dependency's floor ... excludes the versions the recorded advisories affect" and **exiting 0**; a bare `opentelemetry-api>=1.20` in the lock's input did the same. The requirement files are now **derived from the lock's input at call time**, the lock's input's own requirements are held to the same advisory table, and an absent requirement file the lock's input names is reported. The floor rule was also found to be written **three times** in the gate; it is now **one** rule with the wording as a parameter |
+| **The `make release-check` promise in three documents** | **open, blocked** | `CONTRIBUTING.md`, `docs/current-status.md` and `docs/guides/packaging-and-ci.md` promise a `make release-check` target that **does not exist** (`make: *** No rule to make target 'release-check'`). The rule it would run exists -- `tests/release_check.py` -- and CI runs it on every push; the release workflow runs it with `--tag`. The promise is unfulfilled because the fix touches `Makefile`, and `Makefile` is **not** among the top-level areas W1's `diff_scope_drift` check names, nor is it named in W1's report scope claim -- so committing a Makefile edit adds exactly one new failing line to another window's report (measured, in a scratch clone, against the committed report). `CONTRIBUTING.md` is outside that map the same way. This needs W1's report to name the area, or a decision to route the promise to the command that already exists |
 | **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |
 | **CI-34 — the TypeScript face is never type-checked** | open, finding only | `sdk-ts/tsconfig.json` carries `strict: true` and `package.json` declares a `typecheck` script (`tsc --noEmit`), but **no workflow runs it** and `typescript` is not a dependency -- so nothing type-checks the TypeScript sources today. Fixing it means adding `typescript` to `devDependencies`, which means a lockfile, which means the CI step must install from it -- and that would give up the "installs nothing" property CI-33 enforces. It needs a decision about which is worth more, not a mechanical fix |
 | **Build-constraint refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --allow-unsafe --output-file build-constraints.lock build-constraints.in` from the repository root, with pip-tools 7.7.0 and pip 26.3.1. `--allow-unsafe` is required: pip-compile refuses to pin `pip` and `setuptools` without it, and those are the two packages the lock exists for |
