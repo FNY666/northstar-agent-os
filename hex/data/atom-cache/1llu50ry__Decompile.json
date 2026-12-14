@@ -1,0 +1,8 @@
+{
+ "repo": "1llu50ry/Decompile",
+ "branch": "main",
+ "last_commit": "2026-11-21T23:41:31Z",
+ "last_commit_msg": "\n        fix(security): no shell in decompile retools (CodeQL #163-#165)\n    ",
+ "latest_release": "v0.0.1",
+ "release_date": "2026-11-21T23:33:31Z"
+}

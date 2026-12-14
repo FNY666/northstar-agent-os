@@ -1,0 +1,8 @@
+{
+ "repo": "apache/caldera",
+ "branch": "master",
+ "last_commit": "2026-12-01T19:22:49Z",
+ "last_commit_msg": "\n        ci: point SonarCloud analysis at the ASF project (apache/apache_calde…\n    ",
+ "latest_release": "v5.3.0",
+ "release_date": "2025-04-24T17:51:59Z"
+}

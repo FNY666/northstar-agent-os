@@ -1,0 +1,8 @@
+{
+ "repo": "dhicoc/dsh-reverse-skill",
+ "branch": "main",
+ "last_commit": "2026-11-14T12:07:18Z",
+ "last_commit_msg": "\n        chore(dist): make GitHub the only distribution channel, drop npm publ…\n    ",
+ "latest_release": "v1.2.1 — GitHub-only distribution, R46 routing, router layout fix",
+ "release_date": "2026-11-14T12:08:09Z"
+}

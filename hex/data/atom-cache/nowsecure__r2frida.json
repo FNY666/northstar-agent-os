@@ -1,0 +1,8 @@
+{
+ "repo": "nowsecure/r2frida",
+ "branch": "master",
+ "last_commit": "2026-11-30T08:54:06Z",
+ "last_commit_msg": "\n        Add opt-in signal handler tracing with dko\n    ",
+ "latest_release": "6.2.6",
+ "release_date": "2026-11-06T00:10:22Z"
+}

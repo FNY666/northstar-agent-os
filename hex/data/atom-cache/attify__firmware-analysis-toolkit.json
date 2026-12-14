@@ -1,0 +1,8 @@
+{
+ "repo": "attify/firmware-analysis-toolkit",
+ "branch": "master",
+ "last_commit": "2026-11-29T20:47:23Z",
+ "last_commit_msg": "\n        feat(inspect): add ELF symbol inspection and comparison (#132)\n    ",
+ "latest_release": "FAT 2.1.0",
+ "release_date": "2026-11-10T23:26:23Z"
+}

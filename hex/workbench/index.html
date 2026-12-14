@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hex · reverse-engineering workstation</title>
+<meta name="description" content="Hex workbench — Tier 0 browser-local analysis, durable walkthroughs and server-side tool execution.">
+<link rel="stylesheet" href="assets/workbench.css">
+</head>
+<body>
+
+<div class="app">
+
+  <!-- ============================================ left rail: 14 anchors -->
+  <nav class="rail" aria-label="Sections">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">HEX</span>
+      <span class="brand-ver" id="brand-ver">v13</span>
+    </div>
+    <div class="rail-scroll" id="rail-scroll"><!-- built by buildRail() --></div>
+    <div class="rail-foot">
+      <div><b>14</b> sections</div>
+      <div id="rail-foot-state">connecting…</div>
+    </div>
+  </nav>
+
+  <!-- ==================================================== top bar -->
+  <header class="topbar">
+    <div class="crumb" id="crumb"></div>
+    <div class="topbar-spacer"></div>
+    <div class="health-strip" id="health-strip" role="status" aria-live="polite">
+      <span class="dot"></span><span>connecting…</span>
+    </div>
+    <button class="btn" id="btn-probe" title="Re-check the API and refresh every view">Refresh</button>
+  </header>
+
+  <!-- ======================================================== main -->
+  <main class="main">
+    <div id="banner-host"></div>
+    <div id="view"></div>
+  </main>
+
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script src="assets/workbench.js"></script>
+</body>
+</html>

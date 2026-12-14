@@ -1,0 +1,8 @@
+{
+ "repo": "joernio/joern",
+ "branch": "master",
+ "last_commit": "2026-12-01T16:08:19Z",
+ "last_commit_msg": "\n        [SBT] Bump sbt to 2.1.2 and sbt-native-packager to 1.13.0 (#6604)\n    ",
+ "latest_release": "v4.0.696",
+ "release_date": "2026-12-01T10:06:08Z"
+}

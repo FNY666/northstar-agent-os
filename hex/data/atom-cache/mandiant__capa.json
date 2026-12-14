@@ -1,0 +1,8 @@
+{
+ "repo": "mandiant/capa",
+ "branch": "master",
+ "last_commit": "2026-12-01T16:09:43Z",
+ "last_commit_msg": "\n        viv: don&#39;t extract offsets from SIB operands based on SP/BP (#3249)\n    ",
+ "latest_release": "v10.0.0",
+ "release_date": "2026-10-16T14:20:55Z"
+}

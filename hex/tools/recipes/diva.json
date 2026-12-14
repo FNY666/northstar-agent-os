@@ -1,0 +1,155 @@
+{
+  "name": "diva-hand-build",
+  "sample": "jakhar.aseem.diva",
+  "why": "The official DIVA APK 404s, so the only way to have the sample is to rebuild it from the upstream source. The upstream gradle toolchain (gradle 2.4 / AGP 1.3.0 / jcenter()) is dead, so this recipe drives the toolchain that is actually present on this host: aapt2 (native arm64) + javac (JDK 21) + d8, then aapt add.",
+  "measured": "The recipe reproduces work/samples/round4/diva/build_apk_hand3.py, which was the 11-failures-to-11-fixes sequence recorded in notes/round4-diva-gates.md.",
+  "artifact": "app-unsigned.apk",
+  "stages": [
+    {
+      "name": "resources-compile-app",
+      "timeout": 900,
+      "cmd": [
+        "/usr/bin/aapt2", "compile",
+        "--dir", "{SRC}/app/src/main/res",
+        "-o", "{OUT}/flat/app.flat"
+      ]
+    },
+    {
+      "name": "resources-compile-appcompat",
+      "timeout": 900,
+      "cmd": [
+        "/usr/bin/aapt2", "compile",
+        "--dir", "/home/muse-newapi/platform-improve/work/tools/diva-libs/x/appcompat-v7/res",
+        "-o", "{OUT}/flat/appcompat-v7.flat"
+      ]
+    },
+    {
+      "name": "resources-compile-design",
+      "timeout": 900,
+      "cmd": [
+        "/usr/bin/aapt2", "compile",
+        "--dir", "/home/muse-newapi/platform-improve/work/tools/diva-libs/x/design/res",
+        "-o", "{OUT}/flat/design.flat"
+      ]
+    },
+    {
+      "name": "resources-compile-recyclerview",
+      "timeout": 900,
+      "cmd": [
+        "/usr/bin/aapt2", "compile",
+        "--dir", "/home/muse-newapi/platform-improve/work/tools/diva-libs/x/recyclerview-v7/res",
+        "-o", "{OUT}/flat/recyclerview-v7.flat"
+      ]
+    },
+    {
+      "name": "resources-unpack",
+      "type": "unzip",
+      "timeout": 300,
+      "src": "{OUT}/flat/app.flat",
+      "dest": "{OUT}/flat/app.d"
+    },
+    {
+      "name": "resources-unpack-appcompat",
+      "type": "unzip",
+      "timeout": 300,
+      "src": "{OUT}/flat/appcompat-v7.flat",
+      "dest": "{OUT}/flat/appcompat-v7.d"
+    },
+    {
+      "name": "resources-unpack-design",
+      "type": "unzip",
+      "timeout": 300,
+      "src": "{OUT}/flat/design.flat",
+      "dest": "{OUT}/flat/design.d"
+    },
+    {
+      "name": "resources-unpack-recyclerview",
+      "type": "unzip",
+      "timeout": 300,
+      "src": "{OUT}/flat/recyclerview-v7.flat",
+      "dest": "{OUT}/flat/recyclerview-v7.d"
+    },
+    {
+      "name": "resources-link",
+      "timeout": 900,
+      "repeat": {
+        "flats": {
+          "glob": "{OUT}/flat/*.d/*.flat",
+          "prefix": ["-R"]
+        }
+      },
+      "cmd": [
+        "/usr/bin/aapt2", "link",
+        "-I", "/home/muse-newapi/platform-improve/work/tools/android-sdk/android-6.0/android.jar",
+        "--manifest", "{SRC}/app/src/main/AndroidManifest.xml",
+        "--java", "{OUT}/gen",
+        "--auto-add-overlay",
+        "--min-sdk-version", "15",
+        "--target-sdk-version", "23",
+        "--version-code", "1",
+        "--version-name", "1.0",
+        "{flats}",
+        "-o", "{OUT}/app-unsigned.apk"
+      ]
+    },
+    {
+      "name": "javac",
+      "timeout": 900,
+      "cmd": [
+        "/usr/lib/jvm/java-21-openjdk-arm64/bin/javac",
+        "-nowarn", "-encoding", "UTF-8", "-source", "8", "-target", "8",
+        "-bootclasspath", "/home/muse-newapi/platform-improve/work/tools/android-sdk/android-6.0/android.jar",
+        "-cp", "/home/muse-newapi/platform-improve/work/tools/android-sdk/android-6.0/android.jar:{SRC}/app/src/main/java:/home/muse-newapi/platform-improve/work/tools/diva-libs/x/appcompat-v7/classes.jar:/home/muse-newapi/platform-improve/work/tools/diva-libs/x/design/classes.jar:/home/muse-newapi/platform-improve/work/tools/diva-libs/x/recyclerview-v7/classes.jar:/home/muse-newapi/platform-improve/work/tools/diva-libs/x/support-v4/classes.jar:/home/muse-newapi/platform-improve/work/tools/diva-libs/x/support-v13/classes.jar:/home/muse-newapi/platform-improve/work/tools/diva-libs/support-v4-23.1.0-internal_impl-23.1.0.jar:/home/muse-newapi/platform-improve/work/tools/diva-libs/support-v13-23.1.0-internal_impl-23.1.0.jar",
+        "-d", "{OUT}/classes",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/APICreds2Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/APICredsActivity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/AccessControl1Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/AccessControl2Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/AccessControl3Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/AccessControl3NotesActivity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/DivaJni.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/Hardcode2Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/HardcodeActivity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/InsecureDataStorage1Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/InsecureDataStorage2Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/InsecureDataStorage3Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/InsecureDataStorage4Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/InputValidation2URISchemeActivity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/InputValidation3Activity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/LogActivity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/MainActivity.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/NotesProvider.java",
+        "{SRC}/app/src/main/java/jakhar/aseem/diva/SQLInjectionActivity.java",
+        "{OUT}/gen/jakhar/aseem/diva/R.java"
+      ]
+    },
+    {
+      "name": "jar-classes",
+      "type": "jar",
+      "timeout": 300,
+      "src": "{OUT}/classes",
+      "dest": "{OUT}/app-classes.jar"
+    },
+    {
+      "name": "dex",
+      "timeout": 900,
+      "mkdirs": ["{OUT}/dex"],
+      "cmd": [
+        "/usr/lib/jvm/java-21-openjdk-arm64/bin/java",
+        "-cp", "/home/muse-newapi/platform-improve/work/tools/d8.jar",
+        "com.android.tools.r8.D8",
+        "--min-api", "15",
+        "--output", "{OUT}/dex",
+        "{OUT}/app-classes.jar"
+      ]
+    },
+    {
+      "name": "add-dex",
+      "timeout": 300,
+      "cmd": [
+        "/bin/sh", "-c",
+        "cd \"{OUT}/dex\" && qemu-i386 -L /tmp/i386root /home/muse-newapi/platform-improve/work/tools/android-sdk/android-6.0/aapt add \"{OUT}/app-unsigned.apk\" classes.dex"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+ "repo": "bethington/ghidra-mcp",
+ "branch": "main",
+ "last_commit": "2026-11-24T22:38:13Z",
+ "last_commit_msg": "\n        fix(release): download the real Ghidra 12.2 asset (20261016, not 2026…\n    ",
+ "latest_release": "GhidraMCP 7.1.0",
+ "release_date": "2026-11-24T22:41:11Z"
+}

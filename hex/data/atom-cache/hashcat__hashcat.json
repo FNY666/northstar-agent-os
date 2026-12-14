@@ -1,0 +1,8 @@
+{
+ "repo": "hashcat/hashcat",
+ "branch": "master",
+ "last_commit": "2026-12-01T19:27:04Z",
+ "last_commit_msg": "\n        Automatically updated docs/hashcat-help.md or docs/hashcat-example-ha…\n    ",
+ "latest_release": "hashcat v8.1.0",
+ "release_date": "2026-11-30T06:55:02Z"
+}

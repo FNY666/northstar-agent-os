@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+work/*
+!work/gaps.jsonl
+*.apk
+*.ipa
+*.jar
+pw.txt
+*.log
+data/gh-cache/

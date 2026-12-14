@@ -1,0 +1,8 @@
+{
+ "repo": "zcash/zcash",
+ "branch": "master",
+ "last_commit": "2026-07-19T15:11:41Z",
+ "last_commit_msg": "\n        Merge pull request #7217 from zcash/zcashd_eol\n    ",
+ "latest_release": "v6.20.0",
+ "release_date": "2026-06-03T21:24:57Z"
+}

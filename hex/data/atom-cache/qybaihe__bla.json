@@ -1,0 +1,8 @@
+{
+ "repo": "qybaihe/bla",
+ "branch": "main",
+ "last_commit": "2026-11-30T18:42:21Z",
+ "last_commit_msg": "\n        test(python): assert peer __name__ touch without pinning non-determin…\n    ",
+ "latest_release": "bla-agents: v3.7.0",
+ "release_date": "2026-11-29T13:44:34Z"
+}

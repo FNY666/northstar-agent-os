@@ -1,0 +1,8 @@
+{
+ "repo": "NationalSecurityAgency/ghidra",
+ "branch": "master",
+ "last_commit": "2026-12-01T09:47:03Z",
+ "last_commit_msg": "\n        Merge remote-tracking branch &#39;origin/GP-7547-dragonmacher-inst-dialog…\n    ",
+ "latest_release": "Ghidra 12.2",
+ "release_date": "2026-10-22T08:31:12Z"
+}

@@ -1,0 +1,8 @@
+{
+ "repo": "xjoker/delamain",
+ "branch": "main",
+ "last_commit": "2026-10-23T09:36:49Z",
+ "last_commit_msg": "\n        fix: scope workspace writes to the current APK identity\n    ",
+ "latest_release": "v20260724.4",
+ "release_date": "2026-07-24T09:25:15Z"
+}

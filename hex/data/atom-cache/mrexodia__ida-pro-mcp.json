@@ -1,0 +1,8 @@
+{
+ "repo": "mrexodia/ida-pro-mcp",
+ "branch": "main",
+ "last_commit": "2026-12-02T01:21:22Z",
+ "last_commit_msg": "\n        Merge pull request #569 from vfx2tact/remove-json-string-arg-decoding\n    ",
+ "latest_release": "1.5.0: Merge pull request #173 from momo5502/main",
+ "release_date": "2025-11-18T12:40:03Z"
+}

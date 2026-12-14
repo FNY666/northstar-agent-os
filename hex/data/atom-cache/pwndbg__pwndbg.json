@@ -1,0 +1,8 @@
+{
+ "repo": "pwndbg/pwndbg",
+ "branch": "dev",
+ "last_commit": "2026-12-01T10:14:45Z",
+ "last_commit_msg": "\n        ci(deps): bump the actions group with 6 updates (#4332)\n    ",
+ "latest_release": "2026.10.28",
+ "release_date": "2026-10-28T22:03:41Z"
+}

@@ -1,0 +1,8 @@
+{
+ "repo": "wireshark/wireshark",
+ "branch": "master",
+ "last_commit": "2026-12-02T01:42:55Z",
+ "last_commit_msg": "\n        tools: Add content checks to make-iana-constants.py\n    ",
+ "latest_release": "v4.6.11rc0",
+ "release_date": "2026-11-18T22:23:20Z"
+}

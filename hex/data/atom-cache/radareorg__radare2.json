@@ -1,0 +1,8 @@
+{
+ "repo": "radareorg/radare2",
+ "branch": "master",
+ "last_commit": "2026-12-01T18:38:37Z",
+ "last_commit_msg": "\n        Fix Linux and Windows build regressions\n    ",
+ "latest_release": "6.2.6",
+ "release_date": "2026-11-05T18:32:14Z"
+}

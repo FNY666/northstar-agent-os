@@ -1,0 +1,8 @@
+{
+ "repo": "duty1g/x64dbg-mcp-server",
+ "branch": "main",
+ "last_commit": "2026-11-25T07:40:56Z",
+ "last_commit_msg": "\n        docs: fix tool counts in README (84/72 → 80)\n    ",
+ "latest_release": "v1.9",
+ "release_date": "2026-11-22T06:47:05Z"
+}

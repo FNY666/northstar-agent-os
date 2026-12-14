@@ -1,0 +1,8 @@
+{
+ "repo": "REMnux/remnux-mcp-server",
+ "branch": "main",
+ "last_commit": "2026-11-16T14:04:36Z",
+ "last_commit_msg": "\n        fix(deps): move the hono overrides past the open advisories\n    ",
+ "latest_release": "v0.1.85",
+ "release_date": "2026-10-29T15:19:29Z"
+}

@@ -1,0 +1,8 @@
+{
+ "repo": "angr/angr",
+ "branch": "master",
+ "last_commit": "2026-12-01T23:50:33Z",
+ "last_commit_msg": "\n        Condition processor: restore the floating-point flag on a float negat…\n    ",
+ "latest_release": "v10.0.8",
+ "release_date": "2026-12-01T17:48:30Z"
+}

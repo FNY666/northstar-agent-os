@@ -1,0 +1,8 @@
+{
+ "repo": "nmap/nmap",
+ "branch": "master",
+ "last_commit": "2026-11-30T18:00:17Z",
+ "last_commit_msg": "\n        Fix packet offset carryover from rejected packets\n    ",
+ "latest_release": "v7.992",
+ "release_date": "2026-10-12T17:36:47Z"
+}

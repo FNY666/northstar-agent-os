@@ -1,0 +1,8 @@
+{
+ "repo": "BishopFox/sliver",
+ "branch": "master",
+ "last_commit": "2026-11-30T00:16:35Z",
+ "last_commit_msg": "\n        Fix profile name panic (#2448)\n    ",
+ "latest_release": "v1.7.9",
+ "release_date": "2026-10-25T21:00:15Z"
+}

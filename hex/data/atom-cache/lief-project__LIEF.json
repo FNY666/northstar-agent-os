@@ -1,0 +1,8 @@
+{
+ "repo": "lief-project/LIEF",
+ "branch": "main",
+ "last_commit": "2026-11-29T09:24:42Z",
+ "last_commit_msg": "\n        elf: require section coverage before shifting a LOAD\n    ",
+ "latest_release": "1.0.0",
+ "release_date": "2026-07-12T14:03:40Z"
+}

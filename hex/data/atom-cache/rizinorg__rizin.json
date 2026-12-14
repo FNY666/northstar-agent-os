@@ -1,0 +1,8 @@
+{
+ "repo": "rizinorg/rizin",
+ "branch": "dev",
+ "last_commit": "2026-11-30T09:44:55Z",
+ "last_commit_msg": "\n        replacing string commands with api calls, various fixes and cleaning …\n    ",
+ "latest_release": "Release v0.9.1",
+ "release_date": "2026-06-29T17:48:24Z"
+}

@@ -1,0 +1,8 @@
+{
+ "repo": "dyninst/dyninst",
+ "branch": "master",
+ "last_commit": "2026-11-30T19:56:44Z",
+ "last_commit_msg": "\n        build(deps): bump github/codeql-action/init from 4.39.4 to 4.39.5 (#2…\n    ",
+ "latest_release": "Dyninst v13.0.0",
+ "release_date": "2025-03-18T14:44:21Z"
+}

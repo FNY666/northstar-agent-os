@@ -1,0 +1,8 @@
+{
+ "repo": "skylot/jadx",
+ "branch": "master",
+ "last_commit": "2026-11-25T22:02:05Z",
+ "last_commit_msg": "\n        fix(gui): use native monospaced default code/smali font with CJK supp…\n    ",
+ "latest_release": "1.5.7",
+ "release_date": "2026-11-18T20:44:35Z"
+}
