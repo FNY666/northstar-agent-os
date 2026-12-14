@@ -231,8 +231,8 @@ jobs:
   agent-runtime:
     name: Agent runtime (offline unit tests)
     runs-on: ubuntu-latest
-    # The slowest job: a 21,352-test pytest suite (measured 6m52s) plus
-    # the 13-guard invariant verification (measured 5m06s) -- about 13
+    # The slowest job: a 21,352-test pytest suite (measured 6m44s) plus
+    # the 13-guard invariant verification (measured 66.87s) -- about 8
     # minutes in total on this host.  The limit is set well above that,
     # so a slower runner cannot produce a false failure, and well below
     # GitHub's 360-minute default, so a hang is bounded.

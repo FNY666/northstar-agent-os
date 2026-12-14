@@ -21,7 +21,7 @@ The measurement the limits are chosen against is recorded in
 ``docs/design/ci-job-timeouts.md`` and in the slice report.  In short:
 the ``agent-runtime`` job runs a 21,352-test pytest suite (measured
 6m52s on this host) plus a 13-guard invariant verification (measured
-5m06s), so its limit is set well above the measured workload rather
+66.87s), so its limit is set well above the measured workload rather
 than at it.
 """
 from __future__ import annotations

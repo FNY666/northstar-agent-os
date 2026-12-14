@@ -72,18 +72,26 @@ workloads:
 |---|---|---|---|
 | `egress-sidecar` | 4.5 s | 5 min | unchanged |
 | `test` | ~3 min | **30 min** | 10× |
-| `agent-runtime` | ~13 min | **45 min** | 3.4× |
+| `agent-runtime` | ~8 min | **45 min** | 5.7× |
 | `documentation` | 64.4 s + 6.1 s | 15 min | unchanged |
 | `release` (in `release.yml`) | 3.2 s + 14.7 s (six wheels) + 7.6 s | **15 min** | unchanged |
 
-The `agent-runtime` job's 13 minutes is the sum of two measured runs:
+The `agent-runtime` job's 8 minutes is the sum of two measured runs:
 
 * the runtime's pytest suite: 31,435 passed / 27 failed / 14 skipped /
   1,020 subtests in **404.48 s** (6m44s);
-* `tools/verify_invariants.py`: **5m06s** across 13 guards, each of
+* `tools/verify_invariants.py`: **66.87 s** across 13 guards, each of
   which already carries its own inner `timeout=300`.
 
-So 45 minutes is roughly 3.4× the measured wall clock, leaving room for
+That second figure was **5m06s** before CI-38, and the 5m06s was not a
+workload: the harness took its baseline over the **whole** suite, which is
+404.48 s against its own inner `timeout=300`, so the baseline **always**
+timed out and the step was running a timed-out copy of the suite it was
+already running. CI-38 gives each guard a baseline over **its own pattern**
+instead, and the whole step now measures **66.87 s** — the same 13 guards,
+each still bounded by its own `timeout=300`.
+
+So 45 minutes is roughly 5.7× the measured wall clock, leaving room for
 a runner materially slower than this host.
 
 The workflow contains **no failure-masking patterns** — no

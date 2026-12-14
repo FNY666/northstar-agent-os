@@ -198,18 +198,18 @@ class CiJobTimeoutTests(unittest.TestCase):
 
     def test_the_slowest_job_has_a_limit_above_its_measured_workload(self):
         # The agent-runtime job's measured workload on this host is about
-        # 13 minutes (a 21,352-test pytest suite plus the 13-guard
-        # invariant verification).  The limit must be well above it, so a
-        # slower runner cannot produce a false failure, and well below
-        # GitHub's 360-minute default, so a hang is bounded.
+        # 8 minutes (a 21,352-test pytest suite at 6m44s plus the 13-guard
+        # invariant verification at 66.87s).  The limit must be well above
+        # it, so a slower runner cannot produce a false failure, and well
+        # below GitHub's 360-minute default, so a hang is bounded.
         timeouts = ci_job_timeouts.effective_timeout()
         self.assertIn("agent-runtime", timeouts)
         limit = timeouts["agent-runtime"]
         self.assertGreater(
             limit,
-            13,
+            8,
             "the agent-runtime job's limit of %d minutes is at or below its "
-            "measured workload of about 13 minutes" % limit,
+            "measured workload of about 8 minutes" % limit,
         )
         self.assertLess(
             limit,

@@ -82238,7 +82238,19 @@ Revert each core guard in a throwaway copy of the component and confirm the matc
 
 Copy every component into a throwaway tree, keeping the `components/` layout.
 
+#### `registry_problems(component: Path | None=None)`
+
+Every guard whose named witness its own pattern cannot collect.
+
+#### `classify_run(code: int, output: str)`
+
+Judge one test run: what happened, and which tests say so.
+
 #### `run(component: Path, pattern: str)`
+
+#### `baseline_is_green(component: Path)`
+
+Is the untouched copy green?
 
 #### `main()`
 

@@ -215,6 +215,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-35 | Every surface the six gates read was guarded by "if it is not there, skip it", so a **missing** surface was indistinguishable from a **clean** one: the advisory gate printed "every declared dependency's floor ... excludes the versions the recorded advisories affect" and exited 0 with `components/` deleted, and the TypeScript gate printed that the face's suite step proves it collected tests and exited 0 with `sdk-ts/` deleted. Separately, the build gate's component list was a **hand-written tuple**, so a component added to the tree later was governed by no build-environment rule | **P2** | **fixed** -- every gate now refuses a governed surface that is absent (and reports the surface by name), and the build gate's component list is **derived from the tree**, so a component added later is governed without anyone editing the gate |
 | CI-36 | The `Semgrep ruleset can fire` step in the `documentation` job could **never pass**: it shelled out to `semgrep`, which is **not on the GitHub runner image** (the `actions/runner-images` Ubuntu 24.04 and 22.04 toolsets contain zero occurrences of "semgrep"), and no job installed it -- so the step died with exit 2 **before it planted anything**, at position 7 of 21, and every gate after it never ran. The gate that already knew this shape -- "a `run:` step that shells out to a tool the job never installs" -- checked only `trivy`, and skipped container jobs entirely | **P2** | **fixed** -- the step runs in the **pinned semgrep container** (the same image the `semgrep` job scans with), the gate declares its tool requirement in its own source so the contracts gate can read it, and the contracts gate now refuses a step that runs a tool the job does not provide **at that step** |
 | CI-37 | The released set was enumerated **by hand in five places** -- the release workflow's readiness gate, its wheel build, the install-smoke script, the release check and the release test -- and one of those enumerations was already **wrong**: `tests/release_check.py` named **five** components while `release.yml` published **six**. `northstar-run-evidence` was built, wheel-installed and published, and **no version check covered it**. Worse, the check that names the set was run by **nothing**: no CI step, no importer, and no `make` target -- while three documents promised `make release-check` | **P2** | **fixed** -- the set is derived **once**, from the tree, and every site reads it or is checked against it by a new gate, `scripts/check-release-component-set.py`, which refuses a site that names a different set (including one that names **none**) |
+| CI-38 | The **guard-reverting harness** -- `tools/verify_invariants.py`, the `Guard verification` step -- could report a guard as **covered by a suite that never ran**. It read a non-zero exit as "the test caught it", and a module that raises on import produces exactly that: `unittest` exits 1 with `ERROR: <name> (unittest.loader._FailedTest.<name>)` and no test ever executed. It also named each guard's **witness** -- the test that is supposed to notice -- and one witness was in a file the guard's own pattern **never collects** (`test_plugin_install.py` against the pattern `test_plugin_manifest*`), so the mismatch could only be a printed note. And the baseline ran **last**, after every mutation had been judged | **P2** | **fixed** -- a run is judged by what it names, not by its exit code: a collection error is `ERRORED` (neither a pass nor a catch), a witness the pattern cannot collect is a **failure**, the registry is checked before any mutation runs, and the baseline is taken over **each guard's own pattern** and **before** the mutations it justifies |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -1328,6 +1329,137 @@ API answers `GET /rulesets` with `[]` and
 is never type-checked -- a decision, not a mechanical fix), and the
 transitive-pin and sibling-version items, which need the index or a
 publish and are therefore not closable offline.
+
+## CI-38 — The harness read a suite that never ran as proof
+
+**The finding.** `components/northstar-agent-runtime/tools/verify_invariants.py`
+is the `Guard verification` step: for each of the repository's 13 guards it
+reverts the guard in a scratch copy and requires the tests to go **red**. The
+reverting is the whole point -- a guard that can be deleted without any test
+noticing is a guard that is not there.
+
+The harness judged a run by its **exit code**:
+
+```python
+red = code != 0 and not unknown
+```
+
+A module that raises at import time produces exactly that shape. `unittest`
+cannot collect it, substitutes `unittest.loader._FailedTest.<name>`, prints
+`ERROR: <name> (unittest.loader._FailedTest.<name>)` and exits **1** -- with
+**no test having run at all**. The harness read that as "the mutation was
+caught". The suite that never ran was the proof.
+
+**The second finding: the witness could not be seen.** Each guard names the
+test that is supposed to notice it, and the harness looked for it:
+
+```python
+hit = any(marker in line for line in names)
+if not hit:
+    print(f"    NOTE: marker {marker!r} did not appear ...")
+```
+
+A **note**. Not a failure. And for guard #6 the marker
+`test_a_tampered_bundle_is_refused_until_it_is_reviewed_again` lives in
+`tests/test_plugin_install.py`, while the guard's pattern was
+`test_plugin_manifest*` -- a pattern that **never collects the file the
+witness is in**. The harness therefore could never see that witness, and said
+so only in a note that did not fail the step.
+
+**The third finding: the baseline ran last, and always timed out.** The
+baseline (the untouched copy the mutations are compared against) was taken
+**after** every mutation had been judged, over the **whole suite**
+(`test_*.py`). On this host that suite is **404.48 s** against the harness's
+own inner `timeout=300` -- so the baseline **always** timed out, and the
+timeout was swallowed by the same `unknown` branch that printed a note. Every
+mutation was judged against a baseline that never ran.
+
+**How it was measured.** All three were measured, not inferred:
+
+- the OLD tool, run against a scratch tree whose test module raises at
+  import, printed `red = True` -- the proof of a catch -- and `hit = False`;
+- the NEW tool, on the same output, returns `verdict = ERRORED,
+  caught = 0, unusable = 1`;
+- the OLD tool, on guard #6's **real** output, computed `hit = False`; the
+  widened pattern `test_plugin_*` collects the witness and the marker line
+  `ERROR: test_a_tampered_bundle_is_refused_until_it_is_reviewed_again
+  (test_plugin_install.LoadAndPinTests.test_a_tampered_bundle_is_refused_until_it_is_reviewed_again)`
+  is present in the run;
+- the whole-suite baseline was timed at **404.48 s** against the inner
+  `timeout=300`.
+
+**The discriminator.** `unittest` prints `FAILED (errors=1)` and
+`FAILED (failures=1)` alike, so the summary line cannot tell them apart. The
+**class name** can: a collection error names
+`unittest.loader._FailedTest.<name>`, while a test that ran and raised names
+its real class (`test_err.T.test_raises`). The harness now classifies a run
+by what it **names**, not by what it **returns**.
+
+**The fix, in three rules.**
+
+1. **An unusable run is not a catch.** `classify_run(code, output)` returns
+   `RED` only when the run names a real failure or error; a run whose only
+   names are collection errors is `ERRORED`, and an `ERRORED` verdict is a
+   **failure** -- "the test run ERRORED instead of failing -- the suite did
+   not run, so this proves nothing about the guard".
+2. **An unreachable witness is a failure.** `registry_problems()` checks, for
+   every guard, that the named marker is inside a test file the guard's own
+   pattern collects (`fnmatch` over the pattern against the file name, plus
+   the marker in the file's text). A guard that names no witness is also
+   reported. The check runs **first**: if the registry is broken, the harness
+   prints `[   NOT JUDGED] <problem>` and returns 1 **without judging
+   anything** -- a broken registry must not be able to report success.
+3. **The baseline comes first, and it is the guard's own.** The baseline is
+   taken over **each guard's own pattern**, **before** any mutation is
+   judged, and it is **deduplicated** by pattern (10 distinct patterns for
+   13 guards). A guard whose own baseline is not green is skipped with
+   `[   NOT JUDGED] <title>` -- "the baseline copy is not green, so no
+   mutation can be judged" -- rather than judged against a baseline that
+   never ran.
+
+The whole-suite baseline survives only for the degenerate case of **no
+guards at all**, where it is still reported (with the failure details) as a
+failure.
+
+**The teeth.** `tests/test_tools_verify_invariants.py` grew from **8** tests
+to **22**. Every rule above has a test that fails without it: a collected
+suite that failed is a catch; a test that ran and raised is a catch; a suite
+that could not be imported is **not** a catch; a green run is green; a
+non-zero exit with no named failure is `ERRORED`; a real failure beside an
+unimportable module is still a catch; every guard names a witness its
+pattern collects; a marker outside the pattern is unreachable; a registry
+without a witness is reported; a broken baseline prevents every mutation from
+being judged; the baseline is consulted **before** the first mutation (one
+`prepare` call); a green baseline lets the mutation be judged against **its
+own** pattern; a mutation that went red through another test is a failure;
+an errored run is not reported as a catch.
+
+**Mutation teeth** -- five mutations of the harness's own branches, each run
+against the harness's own tests:
+
+| # | Mutation | Tests |
+|---|---|---|
+| M1 | the collection-error discriminator is dropped | **fails** |
+| M2 | every `ERROR:` is treated as a catch | **fails** |
+| M3 | the marker check is advisory again | **fails** |
+| M4 | the mutation is judged against a baseline that is not its own pattern | **fails** |
+| M5 | a broken baseline is still judged | **fails** |
+
+Each mutation turns the tree red (exit 1); the tree was restored to green
+(exit 0) after each.
+
+**The real harness, in the final design:** exit 0 -- "all 13 guards
+verified: reverting each one turns its test red" -- with all **10** per-pattern
+baselines OK, and the plugin guard's `RED` line now listing the named
+witness's file among the failures.
+
+**What is still open.** The `make release-check` promise in three documents,
+for the reason given above. The open items of this audit are otherwise
+unchanged -- CI-9 (branch protection, finding-only: the API answers
+`GET /rulesets` with `[]` and `GET /branches/main/protection` with 401),
+CI-34 (the TypeScript face is never type-checked -- a decision, not a
+mechanical fix), and the transitive-pin and sibling-version items, which need
+the index or a publish and are therefore not closable offline.
 
 ## CI-1 — The Scorecard job could not start
 
@@ -3067,6 +3199,7 @@ diffing the two failing sets — **identical**.
 | The CodeQL and Semgrep/Trivy workflows | untested | added by this audit line, never executed on GitHub. Their configuration is the part of a CI change that can only be validated by a run |
 | **CI-36 — the semgrep ruleset step runs in a container now** | **fixed here, still untested on GitHub** | the step was moved from the bare runner into the **pinned** `semgrep/semgrep@sha256:6b9720fe...` image (the same one the `semgrep` job scans with), so the ruleset is checked against the semgrep that scans the repository. The gate reads the ruleset with `ruamel.yaml` (the image has no PyYAML), and the image is pulled on the runner, so the step needs the runner's Docker daemon -- available on the hosted runner, and the reason the step is **not** marked `container:` |
 | **`tests/release_check.py` omits a released component** | **fixed** (CI-37) | the release check's `PACKAGED` tuple listed **five** components while `release.yml` publishes **six**: `northstar-run-evidence` was built and released and was **not** in the tuple, so nothing checked that component's version alignment. The set is now **derived** from the tree (`tests/release_components.py`), the check reads it, and `scripts/check-release-component-set.py` requires every site that publishes a wheel to agree with it |
+| **The guard-reverting harness could pass on a suite that never ran** | **fixed** (CI-38) | `tools/verify_invariants.py` read a non-zero exit as "the mutation was caught", and a module that raises at import produces exactly that (exit 1, `unittest.loader._FailedTest`, no test executed). It also named a witness in a file its own pattern never collected (`test_plugin_install.py` against `test_plugin_manifest*`) and said so only in a note, and it took the baseline **last** over the **whole suite** -- which times out at 404 s against the inner `timeout=300`, so the baseline **always** failed to run. The run is now judged by what it **names** (a collection error is `ERRORED`, not a catch), an unreachable witness is a **failure** checked before any mutation runs, and the baseline is taken over **each guard's own pattern**, **first** |
 | **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |
 | **CI-34 — the TypeScript face is never type-checked** | open, finding only | `sdk-ts/tsconfig.json` carries `strict: true` and `package.json` declares a `typecheck` script (`tsc --noEmit`), but **no workflow runs it** and `typescript` is not a dependency -- so nothing type-checks the TypeScript sources today. Fixing it means adding `typescript` to `devDependencies`, which means a lockfile, which means the CI step must install from it -- and that would give up the "installs nothing" property CI-33 enforces. It needs a decision about which is worth more, not a mechanical fix |
 | **Build-constraint refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --allow-unsafe --output-file build-constraints.lock build-constraints.in` from the repository root, with pip-tools 7.7.0 and pip 26.3.1. `--allow-unsafe` is required: pip-compile refuses to pin `pip` and `setuptools` without it, and those are the two packages the lock exists for |

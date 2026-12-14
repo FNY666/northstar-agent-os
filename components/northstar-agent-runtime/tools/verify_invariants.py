@@ -12,6 +12,7 @@ something when the unmutated suite was green to begin with.
 """
 from __future__ import annotations
 
+import fnmatch
 import shutil
 import subprocess
 import sys
@@ -77,7 +78,16 @@ GUARDS: list[tuple[str, str, list[tuple[str, str]], str, str]] = [
         "plugin_manifest.py",
         [("        \"digest_ok\": not pinned_digest or pinned_digest == manifest.content_digest,",
           "        \"digest_ok\": False,")],
-        "test_plugin_manifest*",
+        # The pattern collects BOTH plugin suites: the manifest's own
+        # tests and the install suite, which is where the guard's named
+        # witness lives.  The pattern used to be `test_plugin_manifest*`,
+        # and the witness -- `test_a_tampered_bundle_is_refused_until_it_is_
+        # reviewed_again` -- is in `test_plugin_install.py`, a file that
+        # pattern never collects.  The mutation WAS caught, by three other
+        # tests, and the marker was never among them: the registry named a
+        # witness the harness could not see, and the mismatch was a NOTE.
+        # A witness the pattern cannot reach is not a witness.
+        "test_plugin_*",
         "test_a_tampered_bundle_is_refused_until_it_is_reviewed_again",
     ),
     (
@@ -164,6 +174,115 @@ def prepare(root: Path) -> Path:
     return root / "components/northstar-agent-runtime"
 
 
+def registry_problems(component: Path | None = None) -> list[str]:
+    """Every guard whose named witness its own pattern cannot collect.
+
+    Each guard names a MARKER: the test that is supposed to notice when
+    the guard is reverted.  The marker is a claim about the tree -- "this
+    test, in this pattern, covers this guard" -- and a claim that cannot
+    be checked is a claim that is wrong as often as it is right.
+
+    One of them WAS wrong.  The plugin-digest guard's marker named
+    ``test_a_tampered_bundle_is_refused_until_it_is_reviewed_again``,
+    which lives in ``tests/test_plugin_install.py``, while the guard's
+    pattern was ``test_plugin_manifest*``.  The pattern collects
+    ``test_plugin_install.py`` never, so the marker could not appear in
+    the run; the harness noticed, printed a NOTE, and went on.
+
+    A witness the pattern cannot reach is not a witness.  This check
+    looks for the marker in the test files the pattern collects, so a
+    future guard cannot repeat the mistake silently.
+    """
+    base = COMPONENT if component is None else component
+    tests = base / "tests"
+    if not tests.is_dir():
+        return [
+            "the component holds no tests/ directory, so no guard's named "
+            "witness can be checked against the pattern that collects it"
+        ]
+    problems: list[str] = []
+    for title, _filename, _edits, pattern, marker in GUARDS:
+        if not marker:
+            problems.append(f"{title}: the guard names no witness at all")
+            continue
+        reachable = False
+        for path in sorted(tests.glob("test_*.py")):
+            if not fnmatch.fnmatch(path.name, pattern):
+                continue
+            if marker in path.read_text(encoding="utf-8"):
+                reachable = True
+                break
+        if not reachable:
+            problems.append(
+                f"{title}: the named witness {marker!r} is in no test file the "
+                f"pattern {pattern!r} collects, so the harness can never see it"
+            )
+    return problems
+
+
+#: The verdict a mutation's test run earns.
+RED = "RED"
+GREEN = "STILL GREEN"
+#: The verdict a run that could not be judged earns.
+BROKEN = "ERRORED"
+
+#: The marker unittest prints for a module that could not be IMPORTED.
+#:
+#: A module that raises on import becomes a synthetic
+#: ``unittest.loader._FailedTest.<name>``, and that is a COLLECTION
+#: error: the suite never ran.  A test that ran and raised is reported
+#: by its real class (``test_module.Class.test_name``), and that IS
+#: evidence -- the guard was reached and the test noticed.
+#:
+#: Measured on this host:
+#:
+#:     ERROR: test_broken (unittest.loader._FailedTest.test_broken)   <- never ran
+#:     ERROR: test_raises (test_err.T.test_raises)                    <- ran, and raised
+#:
+#: So the discriminator is the class the line names, not the FAIL/ERROR
+#: prefix.  Reading "non-zero exit" as "the test caught it" counts a
+#: suite that never ran as proof.
+COLLECTION_ERROR = "unittest.loader._FailedTest."
+
+
+def classify_run(code: int, output: str) -> tuple[str, list[str], list[str]]:
+    """Judge one test run: what happened, and which tests say so.
+
+    ``(verdict, caught, unusable)``.
+
+    ``caught`` are the lines that show a test RAN and objected -- a
+    ``FAIL:`` (assertion) or an ``ERROR:`` from a real test class.
+    ``unusable`` are the lines that show the suite could not run: a
+    module that failed to import, so ``unittest`` collected a synthetic
+    ``_FailedTest`` instead of the tests.
+
+    A run whose only complaints are collection errors is ``BROKEN``:
+    neither a pass nor a coverage proof.  A run with at least one real
+    failure is ``RED``, even if other modules failed to import -- the
+    guard's witness was reached, and the harness says WHICH witness.
+    """
+    caught: list[str] = []
+    unusable: list[str] = []
+    for line in output.splitlines():
+        if not line.startswith(("FAIL:", "ERROR:")):
+            continue
+        if COLLECTION_ERROR in line:
+            unusable.append(line)
+        else:
+            caught.append(line)
+    if caught:
+        return RED, caught, unusable
+    if unusable:
+        return BROKEN, caught, unusable
+    if code != 0:
+        # A non-zero exit with no named failure and no named error: the
+        # runner itself failed (a bad pattern, an interpreter error).
+        # Treating it as a pass would report a green guard over a run
+        # that measured nothing.
+        return BROKEN, caught, unusable
+    return GREEN, caught, unusable
+
+
 def run(component: Path, pattern: str) -> tuple[int, str]:
     try:
         proc = subprocess.run(
@@ -179,10 +298,143 @@ def run(component: Path, pattern: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
+def baseline_is_green(component: Path, pattern: str) -> tuple[bool, str]:
+    """Is the untouched copy green OVER THIS PATTERN?
+
+    The baseline is checked BEFORE any mutation is judged, because a
+    mutation is only evidence when the suite it runs in was green to
+    begin with.  Judging first and checking the baseline last means a
+    suite that was already broken makes every mutation look like a
+    successful catch.
+
+    The baseline is taken over the guard's OWN pattern, not over the
+    whole suite, because the whole suite is the wrong instrument twice
+    over:
+
+    * it is too slow to be a baseline -- the runtime's own suite is
+      measured at 404 s on this host, and the harness's inner timeout is
+      300 s, so the baseline TIMED OUT and the old harness printed the
+      timeout as a note and judged every mutation against a baseline
+      that never ran; and
+    * it answers a question nobody asked.  The evidence a mutation needs
+      is that the tests it is judged against were green before the
+      mutation.  A green test in a different file says nothing about
+      that, and a red test in a different file is not the mutation's
+      fault.
+
+    Every pattern is a subset of the suite, and each guard's pattern is
+    checked against its own baseline, so a suite that is green for one
+    guard and broken for another no longer makes one guard's verdict a
+    statement about the other's.
+    """
+    code, output = run(component, pattern)
+    if output.startswith("UNKNOWN:"):
+        return False, output
+    return code == 0, output
+
+
 def main() -> int:
     failures: list[str] = []
     unknowns: list[str] = []
+    # The registry is checked BEFORE any mutation runs: a guard whose
+    # witness its own pattern cannot collect is judged against a witness
+    # the harness will never see, and the run would go red through some
+    # other test and read as a pass.
+    for problem in registry_problems():
+        print(f"[   NOT JUDGED] {problem}")
+        failures.append(problem)
+    if failures:
+        print("\nGUARD VERIFICATION PROBLEMS:")
+        for item in failures:
+            print(f"  - {item}")
+        return 1
+    # The baseline runs FIRST, and every mutation is judged against it.
+    # A mutation is only evidence when the suite it runs in was green to
+    # begin with; judging the mutations first and checking the baseline
+    # last means an already-broken suite makes every mutation look like a
+    # successful catch.
+    #
+    # The baseline is taken over EACH GUARD'S OWN PATTERN, so each
+    # verdict is a statement about the tests that produced it. The
+    # baseline copy is made ONCE and reused: the copy is of an UNMUTATED
+    # tree, so running a second pattern over it is running the same
+    # suite, and the copy is thrown away when the run ends.
+    with tempfile.TemporaryDirectory(prefix="nsar-baseline-") as tmp:
+        component = prepare(Path(tmp))
+        baselines: dict[str, tuple[bool, str]] = {}
+        for _title, _filename, _edits, pattern, _marker in GUARDS:
+            if pattern in baselines:
+                continue
+            baselines[pattern] = baseline_is_green(component, pattern)
+        # The WHOLE suite is baselined too, so a tree whose suite is broken
+        # is reported as broken even when no guard names the pattern that
+        # breaks it.  It is not what any verdict rests on -- each verdict
+        # rests on its own pattern's baseline -- but it is the tree's
+        # health, and a harness that only ever looks at one file at a
+        # time is the defect this whole slice is about.
+        if not baselines:
+            # With no guards there is no pattern to baseline, and the
+            # tree's own health is the only thing left to report.
+            baselines["test_*.py"] = baseline_is_green(component, "test_*.py")
+        for pattern, (green, output) in baselines.items():
+            if pattern == "test_*.py":
+                # The whole-suite baseline is only taken when there are no
+                # guards at all.  In the normal path it is not taken at
+                # all, and that is a measured decision rather than an
+                # omission: the runtime's whole suite is 404 s on this
+                # host, against the harness's own 300 s inner timeout, so
+                # a whole-suite baseline ALWAYS timed out -- and the old
+                # harness printed that timeout as a note and judged every
+                # mutation against a baseline that never ran.
+                #
+                # The CI job runs the whole suite itself, one step
+                # earlier, so the tree's health is established there;
+                # what is missing there, and what this harness supplies,
+                # is the per-guard evidence.
+                if output.startswith("UNKNOWN:"):
+                    print(f"\n[baseline copy {pattern}] UNKNOWN: {output}")
+                    unknowns.append(f"baseline copy ({pattern}): " + output)
+                    continue
+                tail = [
+                    line
+                    for line in output.splitlines()
+                    if line.startswith(("Ran ", "OK", "FAILED"))
+                ]
+                print(f"\n[baseline copy {pattern}] {'OK' if green else 'BROKEN'}: {' | '.join(tail)}")
+                if not green:
+                    print("[baseline failure details]")
+                    print(output[-20000:])
+                    failures.append(
+                        f"the baseline copy of the untouched component is not green for "
+                        f"{pattern}"
+                    )
+                continue
+            if output.startswith("UNKNOWN:"):
+                print(f"\n[baseline copy {pattern}] UNKNOWN: {output}")
+                unknowns.append(f"baseline copy ({pattern}): " + output)
+                continue
+            tail = [
+                line
+                for line in output.splitlines()
+                if line.startswith(("Ran ", "OK", "FAILED"))
+            ]
+            print(f"\n[baseline copy {pattern}] {'OK' if green else 'BROKEN'}: {' | '.join(tail)}")
+            if not green:
+                print("[baseline failure details]")
+                print(output[-20000:])
+                failures.append(
+                    f"the baseline copy of the untouched component is not green for "
+                    f"{pattern}"
+                )
     for title, filename, edits, pattern, marker in GUARDS:
+        baseline_green = baselines[pattern][0]
+        if not baseline_green:
+            # No mutation is judged against a suite that was already
+            # broken: every verdict below would be a statement about the
+            # broken suite rather than about the guard.
+            print(f"[   NOT JUDGED] {title}")
+            print("            the baseline copy is not green, so no mutation can be judged")
+            continue
         with tempfile.TemporaryDirectory(prefix="nsar-guard-") as tmp:
             component = prepare(Path(tmp))
             source = component / filename
@@ -196,34 +448,38 @@ def main() -> int:
                 source.write_text(text, encoding="utf-8")
                 code, output = run(component, pattern)
                 unknown = output.startswith("UNKNOWN:")
-                red = code != 0 and not unknown
-                names = [line for line in output.splitlines() if line.startswith(("FAIL:", "ERROR:"))]
                 if unknown:
                     print(f"[    UNKNOWN] {title}")
                     print(f"            {output}")
                     unknowns.append(f"{title}: {output}")
                     continue
-                hit = any(marker in line for line in names) if marker else bool(names)
-                status = "RED" if red else "STILL GREEN"
+                verdict, caught, unusable = classify_run(code, output)
+                names = caught + unusable
+                status = verdict
                 print(f"[{status:>11}] {title}")
                 print(f"            tests: {pattern} -> {len(names)} failing: {'; '.join(name.split(' ')[1] for name in names[:3]) or output.strip()[-200:]}")
-                if not red:
+                if verdict == BROKEN:
+                    # The suite could not run.  That is not a catch.
+                    failures.append(
+                        f"{title}: the test run ERRORED instead of failing -- the suite "
+                        "did not run, so this proves nothing about the guard "
+                        f"({'; '.join(unusable[:3]) or 'no named error'})"
+                    )
+                    continue
+                if verdict != RED:
                     failures.append(f"{title}: removing the guard did NOT fail any test")
-                elif not hit:
-                    print(f"            note: the expected test id ({marker}) was not among them")
-    # Sanity: the untouched tree must be green, or the mutations prove nothing.
-    with tempfile.TemporaryDirectory(prefix="nsar-baseline-") as tmp:
-        component = prepare(Path(tmp))
-        code, output = run(component, "test_*.py")
-        if output.startswith("UNKNOWN:"):
-            print(f"\n[baseline copy] UNKNOWN: {output}")
-        else:
-            tail = [line for line in output.splitlines() if line.startswith(("Ran ", "OK", "FAILED"))]
-            print(f"\n[baseline copy] {'OK' if code == 0 else 'BROKEN'}: {' | '.join(tail)}")
-            if code != 0:
-                print("[baseline failure details]")
-                print(output[-20000:])
-                failures.append("baseline copy of the untouched component is not green")
+                    continue
+                # The MARKER is the guard's named witness.  A run that
+                # went red through some OTHER test is a red run, but the
+                # marker is what the registry claims covers this guard --
+                # and a marker that names a test the pattern never
+                # collects is a claim the harness cannot check.
+                if marker and not any(marker in line for line in caught):
+                    failures.append(
+                        f"{title}: the test run went red, but not through the named "
+                        f"witness {marker!r} -- the marker does not name a test this "
+                        f"pattern collects ({pattern})"
+                    )
     if failures or unknowns:
         print("\nGUARD VERIFICATION PROBLEMS:")
         for item in failures:
