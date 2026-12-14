@@ -218,6 +218,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-38 | The **guard-reverting harness** -- `tools/verify_invariants.py`, the `Guard verification` step -- could report a guard as **covered by a suite that never ran**. It read a non-zero exit as "the test caught it", and a module that raises on import produces exactly that: `unittest` exits 1 with `ERROR: <name> (unittest.loader._FailedTest.<name>)` and no test ever executed. It also named each guard's **witness** -- the test that is supposed to notice -- and one witness was in a file the guard's own pattern **never collects** (`test_plugin_install.py` against the pattern `test_plugin_manifest*`), so the mismatch could only be a printed note. And the baseline ran **last**, after every mutation had been judged | **P2** | **fixed** -- a run is judged by what it names, not by its exit code: a collection error is `ERRORED` (neither a pass nor a catch), a witness the pattern cannot collect is a **failure**, the registry is checked before any mutation runs, and the baseline is taken over **each guard's own pattern** and **before** the mutations it justifies |
 | CI-39 | The release workflow's readiness gate was a **second, separately written copy** of the release rule, inside the one workflow that carries `contents: write`. The copy enumerated the six components **by hand** instead of deriving them, and it never checked the runtime's `_version.py` against the components' `pyproject.toml` versions -- so the copy that actually guarded a release was **weaker** than the module CI ran on every push. A **seventh** component would have been published and version-checked by nobody, and a runtime `_version.py` that disagreed with the components would have passed the gate | **P2** | **fixed** -- the rule has ONE implementation, `tests/release_check.py`, and both workflows call it (the CI step on every push, the release gate with `--tag` on a tag push). The gate now requires both call sites to call it, requires the release call site to pass a tag, and reports a workflow that carries its own copy |
 | CI-40 | The advisory gate read **three requirement files named by hand**, while the file that decides **what CI installs** -- `requirements-lock.in` -- was read by a DIFFERENT gate and never tied to that list. So a requirement file CI installs but the hand-written list does not name was checked by **nobody**, and the lock's input's **own** bare requirements were not a declaration surface at all. Measured: a fourth requirement file carrying `opentelemetry-api>=1.20` (two recorded advisories), named by the lock's input, left the advisory gate printing "every declared dependency's floor ... excludes the versions the recorded advisories affect" and **exiting 0**; a bare `opentelemetry-api>=1.20` added to the lock's input did the same | **P2** | **fixed** -- the requirement files are **derived from the lock's input** at call time, the lock's input's own requirements are a **declaration surface** held to the same advisory table, and a requirement file the lock's input names but that is absent is reported. The floor rule was also found to be written **three times** in the gate; it is now **one** rule with the wording as a parameter |
+| CI-41 | The advisory table named only the packages the repository **DECLARES**, while the lock pins the packages it **INSTALLS** -- and the second set is the larger one. So the table could not be kept current by hand, and the packages it did NOT name were exactly the packages CI installs and nobody checks: `httpx2` (five advisories), `idna`, `anyio` and `h11` were pinned by the lock and in no table at all. Measured: with `httpx2==2.10.0` in the runtime's lock, the advisory gate printed its clearance line and **exiting 0**, and so did the drift gate and the build gate. Separately, a package name was normalised on **one side** of every comparison and not the other, so a lock that pins `opentelemetry_api` (which pip indexes as `opentelemetry-api`, PEP 503) was read as a DIFFERENT package -- one no table names -- and escaped every rule. Measured: `opentelemetry_api==1.45.0` in the runtime's lock, `setup_tools==70.0.0` in the build lock and `PyYAML==5.0` in the build input each left the advisory gate **exiting 0**. Third: a **version constraint on a sibling component** passed EVERY gate and CI FAILED, because the sibling is installed by local path at the tree's version `0.1.0.dev0`, which does not satisfy `>=0.1.0` | **P2** | **fixed** -- the table now names **every** package the two locks pin (29 + 4) and a rule refuses a pin the table does not name; every lookup normalises the name on **both** sides, each side by its own helper; a sibling constraint is checked against the version this tree declares; and the table is kept current by a **command** (`scripts/refresh-advisory-table.py`) rather than by hand |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -498,6 +499,14 @@ gate's docstring: a table naming all of them is a table nobody keeps
 current, and a table nobody keeps current looks like coverage where there
 is none.
 
+> **CLOSED by CI-41.** The standing decision was measured and found
+> wrong: the table named the packages the repository **DECLARES**, the
+> lock pins the packages it **INSTALLS**, and the second set is the
+> larger one -- so the packages the table did NOT name were exactly the
+> packages CI installs and nobody checks. The table now names every
+> package the lock pins, a rule refuses a pin it does not name, and a
+> **command** (`scripts/refresh-advisory-table.py`) keeps it current.
+
 ## CI-32 — The advisory gate read one component's manifest, and the other five were read by no gate at all
 
 **The finding.** CI-31 closed the advisory gate's blind spot over the
@@ -623,8 +632,9 @@ All five gates and all five self-tests pass; the targeted CI and release
 tests pass (46 tests, 42 subtests).
 
 **Open.** The *transitive* pins remain outside the table, by the same
-standing decision as CI-31. And a sibling component has **no published
-version to pin**: `northstar-host/pyproject.toml` says so in its own
+standing decision as CI-31 -- **closed by CI-41**, which measured that
+decision wrong and named every package the lock pins. A sibling
+component has **no published version to pin**: `northstar-host/pyproject.toml` says so in its own
 comment -- *"Install the dependency from this repository first until
 northstar-run-contract is published; then a bare `pip install .` resolves
 it."* The rule above is what keeps that sentence true, by refusing a
@@ -938,8 +948,10 @@ unchanged -- CI-9 (branch protection, finding-only: the API answers
 `GET /rulesets` with `[]` and `GET /branches/main/protection` with
 401), CI-34 (the TypeScript face is never type-checked -- a decision,
 not a mechanical fix), and the transitive-pin and sibling-version items,
-which need the index or a publish and are therefore not closable
-offline.
+which are **closed by CI-41**: the table now names every package the
+lock pins, the names are normalised on both sides of every comparison,
+and a sibling's version constraint is checked against the version this
+tree declares.
 
 ## CI-36 — A step that could never pass, and the rule that only checked one tool
 
@@ -1142,8 +1154,7 @@ audit are unchanged -- CI-9 (branch protection, finding-only: the API
 answers `GET /rulesets` with `[]` and `GET /branches/main/protection`
 with 401), CI-34 (the TypeScript face is never type-checked -- a
 decision, not a mechanical fix), and the transitive-pin and
-sibling-version items, which need the index or a publish and are
-therefore not closable offline.
+sibling-version items, which are **closed by CI-41**.
 
 ## CI-37 — The released set, enumerated five times, and wrong once
 
@@ -1333,8 +1344,8 @@ are otherwise unchanged -- CI-9 (branch protection, finding-only: the
 API answers `GET /rulesets` with `[]` and
 `GET /branches/main/protection` with 401), CI-34 (the TypeScript face
 is never type-checked -- a decision, not a mechanical fix), and the
-transitive-pin and sibling-version items, which need the index or a
-publish and are therefore not closable offline.
+transitive-pin and sibling-version items, which are **closed by
+CI-41**.
 
 ## CI-38 — The harness read a suite that never ran as proof
 
@@ -1464,8 +1475,8 @@ for the reason given above. The open items of this audit are otherwise
 unchanged -- CI-9 (branch protection, finding-only: the API answers
 `GET /rulesets` with `[]` and `GET /branches/main/protection` with 401),
 CI-34 (the TypeScript face is never type-checked -- a decision, not a
-mechanical fix), and the transitive-pin and sibling-version items, which need
-the index or a publish and are therefore not closable offline.
+mechanical fix), and the transitive-pin and sibling-version items, which
+are **closed by CI-41**.
 
 ## CI-39 — The release gate was a second copy of the rule, and the weaker one
 
@@ -1622,8 +1633,8 @@ window's report. The open items of this audit are otherwise unchanged --
 CI-9 (branch protection, finding-only: the API answers `GET /rulesets`
 with `[]` and `GET /branches/main/protection` with 401), CI-34 (the
 TypeScript face is never type-checked -- a decision, not a mechanical
-fix), and the transitive-pin and sibling-version items, which need the
-index or a publish and are therefore not closable offline.
+fix), and the transitive-pin and sibling-version items, which are
+**closed by CI-41**.
 
 ## CI-40 — The advisory gate read a hand-written list of the requirement files CI installs
 
@@ -1798,8 +1809,241 @@ committed report. `CONTRIBUTING.md` is outside that map the same way.
 The open items of this audit are otherwise unchanged -- CI-9 (branch
 protection, finding-only), CI-34 (the TypeScript face is never
 type-checked -- a decision, not a mechanical fix), and the
-transitive-pin and sibling-version items, which need the index or a
-publish.
+transitive-pin and sibling-version items, which are **closed by
+CI-41**.
+
+## CI-41 — The advisory table named the packages DECLARED, and the lock pins the packages INSTALLED
+
+**The finding.** `scripts/check-dependency-advisories.py` is the gate that
+holds every declared dependency's floor -- and every lock pin -- against
+the recorded advisories. Its table said, in its own docstring, that it
+deliberately did **not** cover the lock's transitive pins:
+
+> It does not check the lock's TRANSITIVE pins against the advisory table.
+> The lock pins 29 packages, most of which are transitive (`certifi`,
+> `idna`, `typing-extensions`, and so on). A table that named all of
+> them would be a table nobody keeps current, and a table nobody keeps
+> current is worse than no table: it would look like coverage where
+> there is none. The table names the packages this repository DECLARES,
+> and those are the ones whose versions are a decision this repository
+> makes.
+
+The reasoning is sound and the conclusion is wrong. The table named the
+packages the repository **DECLARES**; the lock pins the packages it
+**INSTALLS**; and the second set is the larger one. So the table could
+not be kept current by hand -- it would have to name 29 packages, most
+of them transitive -- and the packages it did **not** name were exactly
+the packages CI installs and nobody checks.
+
+**Measured, before this fix.** Three distinct holes, each green.
+
+**1. The transitive pin.** The runtime's lock pins 29 packages and the
+table named 6. Four of the 23 unnamed carry advisories:
+
+```
+$ # httpx2 in the lock (the real pin is 2.18.1; httpx2 carries five advisories)
+$ python3 scripts/check-dependency-advisories.py
+every declared dependency's floor, and every lock pin, excludes the versions the recorded advisories affect
+$ echo $?
+0
+$ python3 scripts/check-lockfile-drift.py
+$ echo $?
+0
+$ python3 scripts/check-build-constraints.py
+$ echo $?
+0
+```
+
+The same held for `idna` (two advisories, fixed in 3.7 and 3.15),
+`anyio` (three, fixed in 4.14.2) and `h11` (one, fixed in 0.16.0).
+Every one of them is installed on every CI host by the lock, and every
+one of them was in no table.
+
+**2. The alias.** pip indexes a distribution by a **normalised** name:
+every run of `-`, `_` and `.` folds into one `-`, and the name is
+lowercased (PEP 503). So `PyYAML`, `pyyaml` and `py.yaml` are ONE
+distribution, and `opentelemetry_api` is `opentelemetry-api`.
+
+The gate normalised one side of every comparison and not the other, so
+an alias was read as a DIFFERENT package -- one no table names -- and
+escaped every rule at once: neither checked nor reported as unchecked.
+Measured, all three green:
+
+```
+$ # the runtime's lock
+$ echo 'opentelemetry_api==1.45.0' >> components/northstar-agent-runtime/requirements.lock
+$ python3 scripts/check-dependency-advisories.py; echo $?     # 0
+$ python3 scripts/check-lockfile-drift.py;      echo $?      # 0
+$ python3 scripts/check-build-constraints.py;   echo $?      # 0
+
+$ # the build lock, and the build input
+$ echo 'setup_tools==70.0.0' >> build-constraints.lock
+$ python3 scripts/check-dependency-advisories.py; echo $?     # 0
+$ echo 'PyYAML==5.0' >> build-constraints.in
+$ python3 scripts/check-dependency-advisories.py; echo $?     # 0
+```
+
+`opentelemetry_api==1.45.0` is `opentelemetry-api==1.45.0`, which
+carries **two** advisories (`GHSA-xcq7-p3pf-p88h` fixed in 1.45.1,
+`GHSA-mf5v-w3w3-f6cg` fixed in 1.45.2).
+
+**3. The sibling version.** This repository's own components are
+installed by **local path** from this checkout, so there is no
+published version of them to be vulnerable -- and the gate correctly
+exempted them. But a **version constraint** on a sibling is a different
+thing, and the gate did not look at it.
+
+Measured: with `northstar-host` declaring
+`northstar-run-contract>=0.1.0`, **every** gate in the repository
+exited 0 -- the advisory gate, the drift gate, the build gate, the
+component-set gate, `tests/release_check.py` -- and CI **FAILED**,
+because pip resolves the sibling by local path at the tree's version
+`0.1.0.dev0`:
+
+```
+ERROR: Could not find a version that satisfies the requirement
+northstar-run-contract>=0.1.0 (from northstar-host)
+(from versions: none)
+```
+
+So the constraint is a statement about **this tree**, and a constraint
+this tree's own version does not admit cannot be satisfied at all.
+
+**The fix.** Four changes, and each one derives rather than enumerates.
+
+1. **The table names every package the lock pins, and a rule refuses a
+   pin it does not name.** The table was regenerated from the OSV API
+   for all 29 packages the runtime's lock pins and all 4 the build
+   lock pins, plus the packages the repository declares. The rule
+   "every package the lock pins must be named by the table" is the
+   direct answer to "a table nobody keeps current": a table a COMMAND
+   keeps current is a record, and a package the table does not name is
+   a package nobody checked. An **empty** entry is a CLAIM -- looked
+   up, nothing affects it -- and the rule is what keeps that claim and
+   a GAP apart.
+
+2. **The table is kept current by a command.**
+   `scripts/refresh-advisory-table.py` reads the OSV API for every
+   package the two locks pin and rewrites the two tables. It is the
+   **offline** half: the gate itself needs no network, because a check
+   that needs the network to run is a check that does not run in the
+   pipeline. `--check` reports whether the table on disk is what a
+   refresh would produce.
+
+   The refresh script found a real defect in the table while it was
+   being written: an advisory can carry **several** fix versions -- one
+   per affected range -- and the version a floor must exclude is the
+   **highest** of them, not the lowest. `pydantic`'s
+   `GHSA-5jqp-qgf6-3pvh` carries three ranges, fixed at 1.6.2, 1.7.4
+   and 1.8.2, and it affects 1.8.1: a floor at the lowest fix would
+   admit a version the advisory affects.
+
+3. **Both sides of every comparison are normalised, each by its own
+   helper.** `_advisory_index()` folds the TABLE side;
+   `_normalised_pins()` folds the LOCK side. Two helpers, not one,
+   because one helper makes the two normalisations an **equivalent
+   mutant of each other** -- invisible to a mutation probe, and a rule
+   with one untested half. The probe confirmed the difference: with one
+   helper, the table-side mutant **survived**; with two, it fires.
+
+4. **A sibling constraint is checked against the version this tree
+   declares.** A sibling with no version bound is still fine; a
+   constraint this tree's own version does not admit is reported; and a
+   tree whose sibling version cannot be read is reported rather than
+   waved through.
+
+**The teeth.** The gate's own self-test grew from **36** cases to
+**51**, in two new families -- `_TABLE_COVERAGE_SELF_TEST_CASES` and
+`_SIBLING_SELF_TEST_CASES` -- so a defect in one family cannot be
+covered by another. Each case asserts the **TEXT** the report must
+carry, and a case whose expected text is `None` is a **CONTROL**: it
+asserts that **nothing at all** is reported.
+
+| case | asserts |
+|---|---|
+| a package the lock pins that the table does not name is a problem | `requirements.lock pins httpx2, which is not named by the advisory table` |
+| **CONTROL** -- a package with an EMPTY table entry is not a problem | **no problem at all** |
+| **CONTROL** -- a pin in ALIAS form is covered by the table | **no problem at all** |
+| **CONTROL** -- a table entry for an unpinned package is not a problem | **no problem at all** |
+| a sibling constraint that admits the tree's version is fine | **no problem at all** |
+| **CONTROL** -- a sibling with no version bound is fine | **no problem at all** |
+| a sibling constraint of `>=0.1.0` against the tree's `0.1.0.dev0` is a problem | `which does not satisfy the constraint` |
+| a sibling constraint of `==0.0.1` is a problem | `which does not satisfy the constraint` |
+| a sibling whose tree version cannot be read is a problem | `this tree's own version for it could not be read` |
+| a lock pin of a vulnerable TRANSITIVE package is a problem | **5 problems** -- one per advisory in the entry |
+| a lock pin in ALIAS form is checked against the table | **2 problems** |
+| a lock pin is checked against a table entry in ALIAS form | **2 problems** |
+| a package in ALIAS form is looked up in the table (floor rule) | **2 problems** |
+| a build-constraint package in ALIAS form is looked up in the table | **3 problems** |
+
+The transitive case exists because the table entry for a transitive
+package is driven by **nothing else**: no declaration mentions it, so
+if one advisory of it were dropped from the table, only a case that
+pins it would notice. The mutation probe confirmed that -- see M1.
+
+**The external teeth.** `tests/test_dependency_advisories.py` (21
+tests) holds the gate's **structure**, and it has to be external: the
+gate's own self-test calls the coverage function, so a coverage check
+edited inside the gate is invisible to the gate's own self-test. That
+is the CI-30 shape, and it is how the coverage went missing the first
+time. So the external tests read the gate's **source** for the checks
+that must be present, and run the gate against **crafted** trees for
+the rules that must fire.
+
+**The mutations.** Nineteen mutants, each of which must turn the teeth
+red (or the gate red, or the self-test red):
+
+| mutant | result |
+|---|---|
+| M1 the table loses ONE advisory of a transitive package | **fires** |
+| M2 the table drops a transitive package ENTIRELY | **fires** |
+| M3 the advisory index stops normalising the TABLE side | **fires** |
+| M4 the pins helper stops normalising the LOCK side | **fires** |
+| M5 the table-coverage rule is dropped | **fires** |
+| M6 the table-coverage rule stops normalising the pin's name | **fires** |
+| M7 the sibling-version rule is dropped | **fires** |
+| M8 the sibling rule stops comparing the tree's own version | **fires** |
+| M9 the sibling rule accepts an unreadable version | **fires** |
+| M10 the floor rule's table lookup stops normalising | **fires** |
+| M11 the coverage case for the table rule is DELETED from the list | **fires** |
+| M12 the coverage case for the sibling rule is DELETED from the list | **fires** |
+| M13 the build surface's table lookup stops normalising | **fires** |
+| M14 the coverage list's pinned LENGTH is dropped | **fires** |
+| M15 the coverage case COUNT is changed | **fires** |
+| M16 the coverage-on-coverage count check is dropped | **fires** |
+| M17 the refresh script records the LOWEST fix version | **fires** |
+| M18 the refresh script reads the `-r` lines as packages | **fires** |
+| M19 the refresh script stops normalising the package name | **fires** |
+
+**Four survived the first run**, and each found a real weakness:
+
+* **M1** -- the table's CONTENT was driven by no case, so one advisory
+  disappearing from a transitive package's entry was invisible. Fixed
+  by the transitive lock-pin case, whose expected count is the number
+  of advisories in the entry.
+* **M3** -- the table-side normalisation was an **equivalent mutant**
+  of the lock-side one: `_locked_versions()` already normalised the
+  keys, so removing the lookup-side normalisation changed nothing.
+  Fixed by giving each side its own helper, so each is separately
+  testable.
+* **M11 and M12** -- the coverage checks were **inline blocks** in
+  `_coverage_problems()`, and a block deleted from a function is
+  invisible to every test: the self-test calls the function, and the
+  function is what was edited. Fixed by making the coverage cases
+  **rows in a list** whose length is pinned, so a deleted row is a
+  shorter list.
+
+**What else was measured.** The gate's workload is unchanged in kind: it
+reads the same surfaces it always did, plus the pins of the two locks.
+The self-test grew from 36 to 51 cases and still runs in well under a
+second. The refresh script adds **one** file to the tree and the
+external teeth add **one**.
+
+**What is still open.** This slice does **not** close the
+`make release-check` promise in three documents, and does not touch
+CI-9 (branch protection, finding-only) or CI-34 (the TypeScript face
+is never type-checked -- a decision, not a mechanical fix). The
+transitive-pin and sibling-version items are closed by this slice.
 
 ## CI-1 — The Scorecard job could not start
 
@@ -2401,11 +2645,17 @@ pins against the same advisory table. A floor that excludes the vulnerable
 release and a lock that pins the vulnerable release are a contradiction, and
 the lock is the one that wins at install time.
 
-The transitive pins (29 packages, most of them transitive: `certifi`,
-`idna`, `typing-extensions`, …) are **not** in the advisory table, and that
-is a recorded decision rather than an omission: a table naming all of them
-would be a table nobody keeps current, and a table nobody keeps current
-looks like coverage where there is none.
+> **Superseded by CI-41.** This section recorded the standing decision
+> that the transitive pins were **not** in the advisory table, because
+> "a table naming all of them would be a table nobody keeps current, and
+> a table nobody keeps current looks like coverage where there is none".
+> The decision was measured and found wrong: the table named the
+> packages the repository **declares**, the lock pins the packages it
+> **installs**, and the second set is the larger one -- so the packages
+> the table did NOT name were exactly the packages CI installs and
+> nobody checks. CI-41 names every package the lock pins, refuses a pin
+> the table does not name, and keeps the table current with a
+> **command**.
 
 The teeth of the new half, on a copy of the tree:
 
@@ -3541,7 +3791,8 @@ diffing the two failing sets — **identical**.
 | **`tests/release_check.py` omits a released component** | **fixed** (CI-37) | the release check's `PACKAGED` tuple listed **five** components while `release.yml` publishes **six**: `northstar-run-evidence` was built and released and was **not** in the tuple, so nothing checked that component's version alignment. The set is now **derived** from the tree (`tests/release_components.py`), the check reads it, and `scripts/check-release-component-set.py` requires every site that publishes a wheel to agree with it |
 | **The guard-reverting harness could pass on a suite that never ran** | **fixed** (CI-38) | `tools/verify_invariants.py` read a non-zero exit as "the mutation was caught", and a module that raises at import produces exactly that (exit 1, `unittest.loader._FailedTest`, no test executed). It also named a witness in a file its own pattern never collected (`test_plugin_install.py` against `test_plugin_manifest*`) and said so only in a note, and it took the baseline **last** over the **whole suite** -- which times out at 404 s against the inner `timeout=300`, so the baseline **always** failed to run. The run is now judged by what it **names** (a collection error is `ERRORED`, not a catch), an unreachable witness is a **failure** checked before any mutation runs, and the baseline is taken over **each guard's own pattern**, **first** |
 | **The release gate was a second copy of the rule, and the weaker one** | **fixed** (CI-39) | the release workflow's readiness gate carried its own heredoc implementation of the release rule -- a **second, separately written** copy of what `tests/release_check.py` implements and CI runs on every push. It enumerated the six components **by hand** (so a seventh would be published and version-checked by nobody) and never checked the runtime's `_version.py` against the components' `pyproject.toml` versions (so a `_version.py` that disagreed passed the gate that guarded the release -- measured). The rule now has **one** implementation and **two** call sites, and `scripts/check-release-component-set.py` requires both to call it, requires the release one to pass a tag, and reports a workflow that carries a copy |
-| **The advisory gate read a hand-written list of the requirement files CI installs** | **fixed** (CI-40) | `scripts/check-dependency-advisories.py` read **three** requirement files named by hand, while the file that decides **what CI installs** -- `requirements-lock.in` -- was read by a *different* gate and never tied to that list. So a requirement file CI installs but the list does not name was checked by **nobody**, and the lock's input's own bare requirements were not a declaration surface at all. Measured: a fourth requirement file carrying `opentelemetry-api>=1.20` (two recorded advisories), named by the lock's input, left the advisory gate printing "every declared dependency's floor ... excludes the versions the recorded advisories affect" and **exiting 0**; a bare `opentelemetry-api>=1.20` in the lock's input did the same. The requirement files are now **derived from the lock's input at call time**, the lock's input's own requirements are held to the same advisory table, and an absent requirement file the lock's input names is reported. The floor rule was also found to be written **three times** in the gate; it is now **one** rule with the wording as a parameter |
+| **The advisory gate read a hand-written list of the requirement files CI installs** | **fixed** (CI-40) | `scripts/check-dependency-advisories.py` read **three** requirement files named by hand, while the file that decides **what CI installs** -- `requirements-lock.in` -- was read by a *different* gate and never tied to that list. So a requirement file CI installs but the list does not name was checked by **nobody**, and the lock's input's own bare requirements were not a declaration surface at all. Measured: a fourth requirement file carrying `opentelemetry-api>=1.20` (two recorded advisories), named by the lock's input, left the advisory gate printing "every declared dependency's floor ... excludes the versions the recorded advisories affect" and **exiting 0**; a bare `opentelemetry-api>=1.20` in the lock's input did the same. The requirement files are now **derived from the lock's input at call time**, the lock's input's own requirements are held to the same advisory table, and an absent requirement file the lock's input names is reported. The floor rule was also found to be written **three times** in the gate; it is now **one** rule with the wording as a parameter || **The advisory table named the packages DECLARED, and the lock pins the packages INSTALLED** | **fixed** (CI-41) | the advisory table named only the packages the repository **declares**, while the runtime's lock pins 29 packages CI **installs** -- so the packages the table did NOT name were exactly the packages nobody checked: `httpx2` (five advisories), `idna`, `anyio` and `h11` were pinned by the lock and in no table at all. Measured: with `httpx2==2.10.0` in the lock, the advisory gate printed its clearance line and **exiting 0**, and so did the drift gate and the build gate. Separately, a package name was normalised on **one side** of every comparison and not the other, so a lock that pins `opentelemetry_api` (pip indexes it as `opentelemetry-api`, PEP 503) was read as a DIFFERENT package and escaped every rule -- measured green in the runtime lock, the build lock and the build input. Third, a **version constraint on a sibling component** passed EVERY gate and CI FAILED, because the sibling is installed by local path at the tree's version `0.1.0.dev0`, which does not satisfy `>=0.1.0`. The table now names every package the two locks pin and a rule refuses a pin it does not name; both sides of every comparison are normalised, each by its own helper; a sibling constraint is checked against the version this tree declares; and the table is kept current by a **command** (`scripts/refresh-advisory-table.py`) rather than by hand |
+
 | **The `make release-check` promise in three documents** | **open, blocked** | `CONTRIBUTING.md`, `docs/current-status.md` and `docs/guides/packaging-and-ci.md` promise a `make release-check` target that **does not exist** (`make: *** No rule to make target 'release-check'`). The rule it would run exists -- `tests/release_check.py` -- and CI runs it on every push; the release workflow runs it with `--tag`. The promise is unfulfilled because the fix touches `Makefile`, and `Makefile` is **not** among the top-level areas W1's `diff_scope_drift` check names, nor is it named in W1's report scope claim -- so committing a Makefile edit adds exactly one new failing line to another window's report (measured, in a scratch clone, against the committed report). `CONTRIBUTING.md` is outside that map the same way. This needs W1's report to name the area, or a decision to route the promise to the command that already exists |
 | **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |
 | **CI-34 — the TypeScript face is never type-checked** | open, finding only | `sdk-ts/tsconfig.json` carries `strict: true` and `package.json` declares a `typecheck` script (`tsc --noEmit`), but **no workflow runs it** and `typescript` is not a dependency -- so nothing type-checks the TypeScript sources today. Fixing it means adding `typescript` to `devDependencies`, which means a lockfile, which means the CI step must install from it -- and that would give up the "installs nothing" property CI-33 enforces. It needs a decision about which is worth more, not a mechanical fix |

@@ -85,18 +85,100 @@ the lock still DESCRIBES the requirements.  This check settles whether
 the versions either of them name are SAFE.  They are different
 questions, so they are different gates.
 
-WHAT THIS CHECK DOES NOT DO
----------------------------
+WHAT IT DOES NOT DO
+-------------------
 It does not UPPER-BOUND anything: an upper bound excludes a released
 version on the basis of a policy decision this repository has not made.
 
-It does not check the lock's TRANSITIVE pins against the advisory table.
-The lock pins 29 packages, most of which are transitive (`certifi`,
-`idna`, `typing-extensions`, and so on).  A table that named all of
-them would be a table nobody keeps current, and a table nobody keeps
-current is worse than no table: it would look like coverage where there
-is none.  The table names the packages this repository DECLARES, and
-those are the ones whose versions are a decision this repository makes.
+It does not check a package that is pinned only to a git commit or a
+local path: there is no released version to compare against, and the
+code that runs is the code in this tree.
+
+THE TRANSITIVE PINS, AND WHY THE TABLE NAMES THEM
+---------------------------------------------------
+The table used to name only the packages this repository DECLARES, and
+the docstring said why: "it does not check the lock's TRANSITIVE pins
+against the advisory table.  The lock pins 29 packages, most of which
+are transitive.  A table that named all of them would be a table nobody
+keeps current."
+
+That reasoning was sound and the conclusion was wrong, and the way it
+was wrong is measurable.  The table named the packages the repository
+DECLARES; the lock pins the packages it INSTALLS; and the second set
+is the larger one.  So the table could not be kept current by hand --
+it would have to name 29 packages, most of them transitive -- and the
+packages it DID NOT name were exactly the packages CI installs and
+nobody checks.
+
+Measured, on a crafted tree: with `httpx2==2.10.0` in the runtime's
+lock (the real pin is 2.18.1), this gate printed its clearance line
+and exited 0.  `httpx2` carries five advisories, the newest fixed in
+2.12.0.  The same held for `idna` (fixed 3.15), `anyio` (fixed 4.14.2)
+and `h11` (fixed 0.16.0) -- every one a package CI installs from the
+lock and no table named.  The drift gate and the build gate exited 0 on
+the same tree, because they read the same table.
+
+So the table now names every package the lock pins, AND a rule refuses
+a package the lock pins that the table does not name: "a package that
+is not in the table is a package nobody checked".  A table nobody keeps
+current is worse than no table, and the answer to that is not a smaller
+table -- it is a table a COMMAND keeps current:
+
+    python3 scripts/refresh-advisory-table.py
+
+reads the OSV API for every package the two locks pin and rewrites the
+tables below.  It is the OFFLINE half: the gate itself needs no
+network, so a check that needs the network to run is a check that does
+not run in the pipeline.  The empty entries are a CLAIM -- looked up,
+nothing affects it -- and the coverage rule is what keeps that claim
+and a GAP apart.
+
+THE NAMES ARE NORMALISED
+------------------------
+pip indexes a distribution by a normalised name: every run of `-`, `_`
+and `.` folds into one `-`, and the name is lowercased (PEP 503).  So
+`PyYAML`, `pyyaml` and `py.yaml` are ONE distribution, and `opentelemetry_api`
+is `opentelemetry-api`.
+
+A comparison that does not normalise both sides reads an alias as a
+DIFFERENT package -- one no table names -- so the pin is neither
+checked nor reported as unchecked.  Measured: with
+`opentelemetry_api==1.45.0` in the runtime's lock, this gate printed
+its clearance line and exited 0, and so did the drift gate and the
+build gate.  Same for `setup_tools==70.0.0` in the build lock, and
+`PyYAML==5.0` in the build input.
+
+Every lookup here goes through one normalising helper on each side of
+the comparison -- `_advisory_index` for the table, `_normalised_pins`
+for the lock -- so both halves are testable and neither can drift away
+from the other.
+
+THE SIBLING VERSIONS
+--------------------
+This repository's own components are installed by LOCAL PATH from this
+checkout, so there is no published version of them to be vulnerable:
+the code that runs is the code in this tree, checked by this tree's
+own checks.  A sibling is therefore not an unchecked index package.
+
+But a VERSION CONSTRAINT on a sibling is a different thing entirely,
+and it was a hole of its own.  The constraint is a statement about
+THIS tree, and the sibling is installed at THIS tree's version, so a
+constraint that does not admit that version cannot be satisfied at all.
+
+Measured: with `northstar-host` declaring
+`northstar-run-contract>=0.1.0`, every gate in the repository exited
+0 -- the advisory gate, the drift gate, the build gate, the
+component-set gate, `tests/release_check.py` -- and CI FAILED, because
+pip resolves the sibling by local path at the tree's version `0.1.0.dev0`,
+which does not satisfy `>=0.1.0`:
+
+    ERROR: Could not find a version that satisfies the requirement
+    northstar-run-contract>=0.1.0 (from northstar-host)
+    (from versions: none)
+
+So the constraint is now checked against the version this tree
+declares, and a constraint this tree's own version does not admit is
+reported.
 
 WHAT IT READS
 -------------
@@ -110,8 +192,11 @@ Every surface that can declare a dependency this repository installs:
 * the requirements the lock's input declares ITSELF -- the bare
   requirement lines in it, which the compiled lock covers and CI
   installs;
+* the runtime's lock -- every pin in it, including the TRANSITIVE
+  ones, and the requirement that every pin be named by the table;
 * the runtime's manifest's extras;
-* every component's own manifest;
+* every component's own manifest -- its index dependencies AND the
+  version constraints it puts on this repository's own siblings;
 * the build-constraint input and lock.
 
 And it reports a requirement file the lock's input names but that is
@@ -119,6 +204,7 @@ not there: CI installs it, so its absence means a requirement nobody
 can check.
 
 Run: python3 scripts/check-dependency-advisories.py
+       python3 scripts/check-dependency-advisories.py --self-test
 """
 from __future__ import annotations
 
@@ -304,18 +390,106 @@ LOCK = RUNTIME / "requirements.lock"
 #: fixes each one.  Read from the OSV API; see the module docstring.
 #:
 #: `package -> [(advisory id, fixed version)]`
+#:
+#: The table used to name only the packages this repository DECLARES.  The
+#: standing decision recorded in the docstring was that the lock's
+#: TRANSITIVE pins are outside it, because "a table that named all of them
+#: would be a table nobody keeps current".
+#:
+#: That decision was WRONG, and the way it was wrong is measurable.  The
+#: table names the packages the repository DECLARES; the lock pins the
+#: packages it INSTALLS, and the second set is the larger one.  So the
+#: table could not be kept current by hand -- it would have to name 29
+#: packages, most of them transitive -- and the packages it DID NOT name
+#: were exactly the packages CI installs and nobody checks.
+#:
+#: Measured, on a crafted tree: with `httpx2==2.10.0` in the runtime's
+#: lock (the real pin is 2.18.1), this gate printed "every declared
+#: dependency's floor, and every lock pin, excludes the versions the
+#: recorded advisories affect" and exited 0.  `httpx2` carries five
+#: advisories, the newest fixed in 2.12.0.  The same held for `idna`
+#: (fixed 3.15), `anyio` (fixed 4.14.2) and `h11` (fixed 0.16.0) -- every
+#: one a package CI installs from the lock and no table named.
+#:
+#: So the table is now DERIVED from the lock's own pins, and refreshed by
+#: a recorded command rather than by hand: `python3
+#: scripts/refresh-advisory-table.py` reads the OSV API for every package
+#: the locks pin and rewrites this table.  A table nobody keeps current is
+#: a table nobody checks; a table a COMMAND keeps current is a record.
+#:
+#: The empty entries are a CLAIM, not a silence: they say the package was
+#: looked up and no advisory affects it.  That claim is only true because
+#: the refresh script made the lookup -- and the coverage check below
+#: refuses a package the lock pins that the table does not name, which is
+#: the shape that let the hole exist.
+#:
+#: The table still names the packages the repository DECLARES as well,
+#: because a DECLARED floor is a decision this repository makes and is
+#: checked against the floor rule even when the package is not pinned.
 ADVISORIES: dict[str, list[tuple[str, str]]] = {
-    "anthropic": [],
+    "annotated-types": [],
+    "anthropic": [
+        ("GHSA-q5f5-3gjm-7mfm", "0.87.0"),
+        ("GHSA-w828-4qhx-vxx3", "0.87.0"),
+    ],
+    "anyio": [
+        ("GHSA-3w57-8xmc-8v26", "4.14.2"),
+        ("GHSA-5p39-cfhj-2xmp", "4.14.2"),
+        ("GHSA-82r6-8w77-94w6", "4.14.2"),
+    ],
+    "attrs": [],
+    "docstring-parser": [],
+    "h11": [
+        ("GHSA-vqfr-h8mv-ghfj", "0.16.0"),
+    ],
+    "httpcore2": [
+        ("GHSA-7mj9-2mp8-4m2p", "2.10.0"),
+    ],
+    "httpx2": [
+        ("GHSA-7mj9-2mp8-4m2p", "2.10.0"),
+        ("GHSA-8xx6-hgc6-gc2m", "2.12.0"),
+        ("GHSA-f2fp-rgf2-35cp", "2.10.0"),
+        ("GHSA-h4x7-gw46-3wm6", "2.11.0"),
+        ("GHSA-pf96-p4fj-6566", "2.11.0"),
+    ],
+    "idna": [
+        ("GHSA-65pc-fj4g-8rjx", "3.15"),
+        ("GHSA-jjg7-2v4v-x38h", "3.7"),
+    ],
+    "iniconfig": [],
+    "jiter": [],
+    "jsonschema": [],
+    "jsonschema-specifications": [],
     "opentelemetry-api": [
-        ("GHSA-xcq7-p3pf-p88h", "1.45.1"),
         ("GHSA-mf5v-w3w3-f6cg", "1.45.2"),
+        ("GHSA-xcq7-p3pf-p88h", "1.45.1"),
     ],
     "opentelemetry-sdk": [],
+    "opentelemetry-semantic-conventions": [],
+    "packaging": [],
+    "pluggy": [],
+    "pydantic": [
+        ("GHSA-5jqp-qgf6-3pvh", "1.8.2"),
+        ("GHSA-mr82-8j83-vxmv", "2.4.0"),
+    ],
+    "pydantic-core": [],
+    "pygments": [
+        ("GHSA-5239-wwwm-4pmq", "2.20.0"),
+        ("GHSA-9w8r-397f-prfh", "2.7.4"),
+        ("GHSA-fff8-4w9p-7v76", "2.1"),
+        ("GHSA-mrwq-x4v8-fh7p", "2.15.0"),
+        ("GHSA-pq64-v7f5-gqh8", "2.7.4"),
+    ],
     "pytest": [
         ("GHSA-6w46-j5rx-g56g", "9.0.3"),
     ],
-    "jsonschema": [],
+    "referencing": [],
     "regex": [],
+    "rpds-py": [],
+    "sniffio": [],
+    "truststore": [],
+    "typing-extensions": [],
+    "typing-inspection": [],
 }
 
 #: The SECOND surface: what this repository's CI installs FROM THE
@@ -346,36 +520,36 @@ BUILD_LOCK = REPO / "build-constraints.lock"
 #: SAYS so, instead of saying nothing and letting an empty list read as
 #: a clearance.
 BUILD_ADVISORIES: dict[str, list[tuple[str, str]]] = {
+    "packaging": [],
     "pip": [
         ("GHSA-4gv5-qhvr-36vv", "1.3"),
-        ("GHSA-g3p5-fjj9-h8gj", "1.3"),
-        ("GHSA-c5h8-cq4v-cvfm", "1.5"),
-        ("GHSA-53mr-44pp-crf4", "6.0"),
-        ("GHSA-gpvv-69j7-gwj8", "19.2"),
-        ("GHSA-5xp3-jfq3-5q8x", "21.1"),
-        ("GHSA-mq26-g339-26xf", "23.3"),
         ("GHSA-4xh5-x5gv-qwph", "25.3"),
-        ("GHSA-6vgw-5pg2-w6jp", "26.0"),
+        ("GHSA-53mr-44pp-crf4", "6.0"),
         ("GHSA-58qw-9mgm-455v", "26.1"),
+        ("GHSA-5xp3-jfq3-5q8x", "21.1"),
+        ("GHSA-6vgw-5pg2-w6jp", "26.0"),
+        ("GHSA-c5h8-cq4v-cvfm", "1.5"),
+        ("GHSA-g3p5-fjj9-h8gj", "1.3"),
+        ("GHSA-gpvv-69j7-gwj8", "19.2"),
         ("GHSA-jp4c-xjxw-mgf9", "26.1"),
-        ("GHSA-wf93-45jw-7689", "26.1.2"),
+        ("GHSA-mq26-g339-26xf", "23.3"),
         ("GHSA-qwm4-qh6w-59xr", "26.2.0"),
-    ],
-    "setuptools": [
-        ("GHSA-27x4-j476-jp5f", "0.7"),
-        ("GHSA-r9hx-vwmv-q579", "65.5.1"),
-        ("GHSA-cx63-2mw6-8hw5", "70.0.0"),
-        ("GHSA-5rjg-fvgr-3xxf", "78.1.1"),
-        ("GHSA-h35f-9h28-mq5c", "83.0.0"),
-        ("GHSA-xmj3-9gf7-h52w", "84.1.0"),
+        ("GHSA-wf93-45jw-7689", "26.1.2"),
     ],
     "pyyaml": [
-        ("GHSA-rprw-h62v-c2w7", "5.1"),
         ("GHSA-3pqx-4fqf-j49f", "5.2"),
         ("GHSA-6757-jp84-gxfx", "5.3.1"),
         ("GHSA-8q59-q68h-6hv4", "5.4"),
+        ("GHSA-rprw-h62v-c2w7", "5.1"),
     ],
-    "packaging": [],
+    "setuptools": [
+        ("GHSA-27x4-j476-jp5f", "0.7"),
+        ("GHSA-5rjg-fvgr-3xxf", "78.1.1"),
+        ("GHSA-cx63-2mw6-8hw5", "70.0.0"),
+        ("GHSA-h35f-9h28-mq5c", "83.0.0"),
+        ("GHSA-r9hx-vwmv-q579", "65.5.1"),
+        ("GHSA-xmj3-9gf7-h52w", "84.1.0"),
+    ],
 }
 
 
@@ -425,8 +599,8 @@ INTERNAL_PACKAGES = {
 }
 
 
-def _internal_packages() -> set[str]:
-    """The packages that are this repository's own.
+def _internal_components() -> dict[str, str]:
+    """This repository's own components, as ``normalised name -> version``.
 
     DERIVED from the tree, not hand-written: a component added later
     would not be in a hand-written list, and a sibling that the list
@@ -437,8 +611,12 @@ def _internal_packages() -> set[str]:
     cannot be read: without a fallback, an unreadable tree would make
     every sibling look like an index package, and the gate would report
     the repository's own components as unchecked dependencies.
+
+    The VERSION is carried with the name because a sibling's version is
+    what a version CONSTRAINT on that sibling has to admit.  See
+    `_sibling_version_problems`.
     """
-    derived: set[str] = set()
+    derived: dict[str, str] = {}
     for component in _component_names():
         pyproject = COMPONENT_DIR / component / "pyproject.toml"
         if tomllib is None:
@@ -447,12 +625,18 @@ def _internal_packages() -> set[str]:
             config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         except Exception:
             continue
-        name = (config.get("project", {}) or {}).get("name")
+        project = config.get("project", {}) or {}
+        name = project.get("name")
         if name:
-            derived.add(_normalise(name))
+            derived[_normalise(name)] = project.get("version") or ""
     if derived:
         return derived
-    return {_normalise(name) for name in INTERNAL_PACKAGES}
+    return {_normalise(name): "" for name in INTERNAL_PACKAGES}
+
+
+def _internal_packages() -> set[str]:
+    """The packages that are this repository's own."""
+    return set(_internal_components())
 
 
 def _declared_requirements() -> list[tuple[str, str, str]]:
@@ -546,11 +730,14 @@ def _build_locked_problems() -> list[str]:
     locked = _locked_versions(BUILD_LOCK)
     if not locked:
         return found
-    for package, advisories in sorted(BUILD_ADVISORIES.items()):
-        key = package.lower().replace("_", "-")
-        if key not in locked or not advisories:
+    index = _advisory_index(BUILD_ADVISORIES)
+    pins = _normalised_pins(locked)
+    for key in sorted(index):
+        advisories = index[key]
+        entry = pins.get(key)
+        if entry is None or not advisories:
             continue
-        version = locked[key]
+        package, version = entry
         try:
             pinned = Version(version)
         except Exception:
@@ -584,16 +771,47 @@ def _build_surface_problems() -> list[str]:
         BUILD_ADVISORIES,
     )
 
-def _locked_problems() -> list[str]:
-    """Every lock pin that names a version the advisories affect."""
+def _locked_problems(
+    table: dict[str, list[tuple[str, str]]] | None = None,
+) -> list[str]:
+    """Every lock pin that names a version the advisories affect.
+
+    The TABLE is a parameter so that a case can drive the rule over a
+    table the repository does not have -- a table written in a form
+    the comparison has to normalise, for instance.  A rule that can
+    only be exercised against the real table is a rule whose coverage
+    is a claim.
+
+    The pin's name is NORMALISED before the lookup, because pip
+    normalises it: a lock that pins ``opentelemetry_api==1.45.0`` pins
+    ``opentelemetry-api``, and a comparison that does not normalise
+    reads the pin as a DIFFERENT package -- one no table names, so the
+    vulnerable pin is neither checked nor reported as unchecked.
+    Measured: with ``opentelemetry_api==1.45.0`` in the runtime's lock
+    and nothing else declaring ``opentelemetry-api``, this gate printed
+    its clearance line and exited 0, and so did the drift gate and the
+    build gate.
+    """
     found: list[str] = []
     locked = _locked_versions()
     if not locked:
         return found
-    for package, advisories in sorted(ADVISORIES.items()):
-        if package not in locked or not advisories:
+    if table is None:
+        table = ADVISORIES
+    index = _advisory_index(table)
+    pins = _normalised_pins(locked)
+    for key in sorted(index):
+        advisories = index[key]
+        entry = pins.get(key)
+        if entry is None or not advisories:
             continue
-        version = locked[package]
+        # The report quotes the LOCK's own spelling, because that is
+        # what the lock says; the comparison is done in the form pip
+        # uses.  Both sides are normalised by their OWN helper, so a
+        # normalisation that is dropped on ONE side is a failure the
+        # self-test can see -- and not an equivalent mutant of the
+        # other side's normalisation.
+        package, version = entry
         try:
             pinned = Version(version)
         except Exception:
@@ -729,6 +947,64 @@ def _surface_name(path: Path) -> str:
         return str(path)
 
 
+def _table_coverage_problems() -> list[str]:
+    """Every package the locks pin that the advisory tables do not name.
+
+    This is the rule that makes the table's COVERAGE a fact rather than
+    a hope.  It is the shape CI-31 established for the build surface --
+    "every package the lock pins must be named by the table" -- applied
+    to the runtime's lock, which pins twenty-nine packages and named
+    six of them before this slice.
+
+    Measured, before this rule: `httpx2`, `idna`, `anyio` and `h11` were
+    pinned by the lock CI installs from, carried advisories, and were in
+    no table at all.  The gate printed its clearance line and exited 0.
+
+    The empty entry is a CLAIM that the package was looked up and no
+    advisory affects it.  A package that is ABSENT from the table is not
+    a claim at all -- it is a package nobody checked -- so it is
+    reported.
+    """
+    return _table_coverage_problems_for(_locked_versions(), ADVISORIES)
+
+
+def _table_coverage_problems_for(
+    locked: dict[str, str],
+    table: dict[str, list[tuple[str, str]]],
+) -> list[str]:
+    """The table-coverage problems for a CRAFTED lock and table.
+
+    The lock and the table are passed in rather than read from the
+    tree, so a case can drive the rule over a lock the repository does
+    not have.  A rule that can only be exercised against the real tree
+    is a rule whose coverage is a claim.
+    """
+    found: list[str] = []
+    named = set(_advisory_index(table))
+    pins = _normalised_pins(locked)
+    for key in sorted(pins):
+        # BOTH sides are NORMALISED before the comparison, and each
+        # side is normalised by its OWN helper: pip normalises a
+        # distribution name (PEP 503 folds every run of `-`, `_` and
+        # `.` into one `-`), so a lock that pins `opentelemetry_api`
+        # pins `opentelemetry-api`, and a comparison that normalises
+        # one side and not the other calls a covered pin a package
+        # nobody checked.
+        #
+        # The name is reported as it is WRITTEN, because that is what
+        # the lock says.
+        if key in named:
+            continue
+        written = pins[key][0]
+        found.append(
+            "requirements.lock pins %s, which is not named by the "
+            "advisory table. A package that is not in the table is a "
+            "package nobody checked, and this one is installed on every "
+            "CI host by the lock." % written
+        )
+    return found
+
+
 def problems() -> list[str]:
     """Every declared requirement whose floor admits a vulnerable version."""
     if Requirement is None or Version is None:
@@ -739,6 +1015,7 @@ def problems() -> list[str]:
         ]
     found = _floor_problems_for(_declared_requirements())
     found.extend(_locked_problems())
+    found.extend(_table_coverage_problems())
     found.extend(_build_surface_problems())
     found.extend(_component_surface_problems())
     found.extend(_absent_surface_problems())
@@ -804,6 +1081,17 @@ _SELF_TEST_CASES = [
         1,
     ),
     (
+        "a package in ALIAS form is looked up in the table",
+        # PEP 503 folds every run of `-`, `_` and `.` into one `-`, so
+        # `opentelemetry_api` and `opentelemetry-api` are the SAME
+        # distribution.  A table lookup that does not normalise reads
+        # the alias as a different package: the floor is then checked
+        # against an EMPTY entry -- a false clearance -- instead of
+        # against the advisories.
+        "opentelemetry_api>=1.20",
+        2,
+    ),
+    (
         "an internal sibling component is not a problem",
         # There is no published version of these to be vulnerable: the
         # code that runs is the code in this tree.
@@ -814,12 +1102,17 @@ _SELF_TEST_CASES = [
 
 
 #: The self-test cases for the LOCK half of the check:
-#: ``(name, lock text, expected problem count)``.
+#: ``(name, lock text, expected problem count, table or None)``.
+#:
+#: The TABLE is a parameter so a case can drive the rule over a table
+#: the repository does not have -- in particular a table written in a
+#: form the comparison has to normalise.
 _LOCK_SELF_TEST_CASES = [
     (
         "a lock pinning a vulnerable version is a problem",
         "opentelemetry-api==1.45.0\n",
         2,
+        None,
     ),
     (
         "a lock pinning the first fixed version is still a problem",
@@ -828,32 +1121,94 @@ _LOCK_SELF_TEST_CASES = [
         # still admits one advisory.
         "opentelemetry-api==1.45.1\n",
         1,
+        None,
     ),
     (
         "a lock pinning the fixed version is not a problem",
         "opentelemetry-api==1.45.2\n",
         0,
+        None,
     ),
     (
         "a lock pinning a vulnerable pytest is a problem",
         "pytest==9.0.2\n",
         1,
+        None,
     ),
     (
         "a lock pinning a safe pytest is not a problem",
         "pytest==9.0.3\n",
         0,
+        None,
     ),
     (
         "a lock pin that is not a pin is not a problem",
         # The marker lines and the hash lines are not pins.
         "--index-url https://pypi.org/simple\n--hash=sha256:abc\n",
         0,
+        None,
+    ),
+    (
+        "a lock pinning a vulnerable TRANSITIVE package is a problem",
+        # `httpx2` is TRANSITIVE: the repository does not declare it,
+        # it is in the lock because something else depends on it.  So
+        # no DECLARATION drives it -- only the lock does.  The case
+        # exists because the table entry for a transitive package is
+        # driven by nothing else: if one advisory of it were dropped
+        # from the table, only a case that pins it here would notice,
+        # and the count is the number of advisories below their fixes.
+        # 2.9.0 is below all five fixes (2.10.0, 2.12.0, 2.10.0,
+        # 2.11.0, 2.11.0), so the count is the number of advisories in
+        # the entry -- and dropping ANY one of them turns this case
+        # red.  A pin at 2.10.0 would only be below three of them.
+        "httpx2==2.9.0\n",
+        5,
+        None,
+    ),
+    (
+        "a lock pinning the fixed version of a TRANSITIVE package is "
+        "not a problem",
+        # The highest fix version for `httpx2` is 2.12.0, and every
+        # advisory in its entry is fixed at or below that.
+        "httpx2==2.12.0\n",
+        0,
+        None,
+    ),
+    (
+        "a lock pin is checked against a table entry in ALIAS form",
+        # The ALIAS is on the TABLE side this time.  The lock writes
+        # `opentelemetry-api`, and the table writes `opentelemetry_api`
+        # -- the same distribution, PEP 503.  A table side that does
+        # not normalise reads the entry as a DIFFERENT package, so the
+        # vulnerable pin is checked against an EMPTY entry -- a false
+        # clearance -- instead of against the two advisories.
+        "opentelemetry-api==1.45.0\n",
+        2,
+        {
+            "opentelemetry_api": [
+                ("GHSA-mf5v-w3w3-f6cg", "1.45.2"),
+                ("GHSA-xcq7-p3pf-p88h", "1.45.1"),
+            ],
+        },
+    ),
+    (
+        "a lock pin in ALIAS form is checked against the table",
+        # The same PEP 503 folding.  A pin written `opentelemetry_api`
+        # pins `opentelemetry-api`, and a lookup that does not normalise
+        # reads it as a DIFFERENT package -- one no table names -- so
+        # the vulnerable pin is neither checked nor reported as
+        # unchecked.
+        "opentelemetry_api==1.45.0\n",
+        2,
+        None,
     ),
 ]
 
 
-def _locked_problems_for(lock_text: str) -> list[str]:
+def _locked_problems_for(
+    lock_text: str,
+    table: dict[str, list[tuple[str, str]]] | None = None,
+) -> list[str]:
     """The lock problems for one crafted lock text."""
     import tempfile
 
@@ -863,7 +1218,7 @@ def _locked_problems_for(lock_text: str) -> list[str]:
             crafted = Path(tmp) / "requirements.lock"
             crafted.write_text(lock_text, encoding="utf-8")
             globals()["LOCK"] = crafted
-            return _locked_problems()
+            return _locked_problems(table)
     finally:
         globals()["LOCK"] = original_lock
 
@@ -890,6 +1245,111 @@ def _problems_for(spec: str) -> list[str]:
 #: process.  A check on the checks has the same shape as any other check
 #: -- it can be switched off -- so the count is pinned.
 _ABSENT_CHECKS_RUN = 0
+
+#: The COVERAGE CASES: the surfaces the gate must read, each checked
+#: through the gate's OWN entry point.
+#:
+#: The crafted cases above call the rule functions DIRECTLY, so they
+#: can never see the CALLER stop calling them -- which is where the
+#: coverage went missing the first time: the table-coverage rule
+#: existed for the build surface and was never applied to the
+#: runtime's lock.
+#:
+#: So each coverage case is a ROW in this list, and the list is
+#: iterated by `_coverage_problems`.  A list, and not a sequence of
+#: inline blocks, because a block that is DELETED from a function is
+#: invisible to every test -- measured: a mutation that removed the
+#: table-coverage block left every other case green, because the
+#: coverage of a rule is itself a rule and nothing was covering it.
+#: A row that is deleted from a LIST is visible: the list's length is
+#: pinned, and the row's own assertion is what the list is made of.
+#:
+#: The rows are ``(name, the problem text the entry point must
+#: report)``, and the runner builds the crafted tree each row needs.
+#: The rows that need a crafted tree carry the tree in the row.
+_COVERAGE_CASES: list[tuple[str, str]] = [
+    ("the build lock", "requirements.lock pins left-pad"),
+    ("the sibling constraint", "which does not satisfy the constraint"),
+]
+
+#: How many coverage cases there are.  The number is pinned, because a
+#: case that is DELETED from the list leaves a list that is shorter and
+#: every remaining case green -- which is exactly what a mutation that
+#: removes a coverage check does.
+_COVERAGE_CASE_COUNT = 2
+
+#: How many times each coverage case has run in this process.  A check
+#: on the checks has the same shape as any other check -- it can be
+#: switched off -- so the counts are pinned.
+#:
+#: A dict, and not a second module-level counter with a `global`
+#: statement: the counters are MUTATED, not rebound, and a name bound
+#: once at module level and then mutated is not a rebinding -- so the
+#: repository-wide rebinding measurement is unaffected by counting the
+#: counts.
+_COVERAGE_CHECK_COUNTS: dict[str, int] = {}
+
+
+def _run_coverage_case(name: str) -> list[str]:
+    """The problems the gate's own entry point reports for one case.
+
+    The case's crafted tree is built here, so the CASE is a row in
+    `_COVERAGE_CASES` and the tree it needs is here -- a row that
+    names a case the runner does not know is reported, rather than
+    quietly passing because no tree was built and no problem was
+    found.
+    """
+    import shutil
+    import tempfile
+
+    if name == "the build lock":
+        _COVERAGE_CHECK_COUNTS[name] = _COVERAGE_CHECK_COUNTS.get(name, 0) + 1
+        saved_lock = LOCK
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                crafted_lock = Path(directory) / "requirements.lock"
+                # A package NO table names -- which is the shape the
+                # hole had: `httpx2`, `idna`, `anyio` and `h11` were
+                # pinned by the lock CI installs from and were in no
+                # table at all.
+                crafted_lock.write_text(
+                    "left-pad==1.0.1 \\\n"
+                    "    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000\n",
+                    encoding="utf-8",
+                )
+                globals()["LOCK"] = crafted_lock
+                return problems()
+        finally:
+            globals()["LOCK"] = saved_lock
+
+    if name == "the sibling constraint":
+        _COVERAGE_CHECK_COUNTS[name] = _COVERAGE_CHECK_COUNTS.get(name, 0) + 1
+        saved_components = COMPONENT_DIR
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                shutil.copytree(COMPONENT_DIR, base / "components")
+                host = base / "components" / "northstar-host"
+                pyproject = host / "pyproject.toml"
+                text = pyproject.read_text(encoding="utf-8")
+                pyproject.write_text(
+                    text.replace(
+                        'dependencies = ["northstar-run-contract"]',
+                        'dependencies = ["northstar-run-contract>=0.1.0"]',
+                    ),
+                    encoding="utf-8",
+                )
+                globals()["COMPONENT_DIR"] = base / "components"
+                return problems()
+        finally:
+            globals()["COMPONENT_DIR"] = saved_components
+
+    # A case the runner does not know is a GAP in the runner, not a
+    # pass: it is reported, so a case that cannot run is visible.
+    return [
+        "the coverage case %r is not one this runner can build a crafted "
+        "tree for, so nothing was checked for it." % name
+    ]
 
 
 def _coverage_problems() -> list[str]:
@@ -1188,7 +1648,147 @@ def _coverage_problems() -> list[str]:
             "ran %d time(s), not 1. A check on the checks can be switched "
             "off too, so the count is pinned." % _ABSENT_CHECKS_RUN
         )
+
+    # And the NEW coverage cases, through the gate's OWN entry point.
+    # Each case is a ROW in `_COVERAGE_CASES`, and the rows are run
+    # here.  A row that is deleted from the list is visible -- the
+    # list's length is pinned, and the runner asserts it -- where a
+    # block deleted from this function would be invisible to every
+    # test.
+    for name, expected in _COVERAGE_CASES:
+        reported = _run_coverage_case(name)
+        if not any(expected in problem for problem in reported):
+            found.append(
+                "the gate's own entry point reported no problem for %s. "
+                "The rule exists, but the gate does not reach it, so the "
+                "rule settles nothing. (reported: %r)"
+                % (name, reported)
+            )
+    if len(_COVERAGE_CASES) != _COVERAGE_CASE_COUNT:
+        found.append(
+            "the gate's own coverage: the coverage list holds %d case(s), "
+            "not %d. A case deleted from the list leaves every remaining "
+            "case green, so the number is pinned."
+            % (len(_COVERAGE_CASES), _COVERAGE_CASE_COUNT)
+        )
+    for name, expected in _COVERAGE_CASES:
+        count = _COVERAGE_CHECK_COUNTS.get(name, 0)
+        if count != 1:
+            found.append(
+                "the gate's own coverage: the %r coverage check ran %d "
+                "time(s), not 1. A check on the checks can be switched off "
+                "too, so the count is pinned." % (name, count)
+            )
     return found
+
+
+#: The self-test cases for the TABLE-COVERAGE rule: a crafted lock, a
+#: crafted table, and the TEXT the gate must report.
+#:
+#: The rule is "every package the lock pins must be named by the table".
+#: The empty entry is a CLAIM that the package was looked up; a package
+#: ABSENT from the table is a package nobody checked.  The two are
+#: different things and the cases keep them apart -- a case that stops
+#: firing for a different reason still says something, so the assertion
+#: is on the TEXT.
+_TABLE_COVERAGE_SELF_TEST_CASES = [
+    (
+        "a package the lock pins that the table does not name is a problem",
+        {"httpx2": "2.10.0"},
+        {"opentelemetry-api": []},
+        "requirements.lock pins httpx2, which is not named by the "
+        "advisory table",
+    ),
+    (
+        "a package the lock pins that the table names with an EMPTY list is not a problem",
+        # The empty entry is a CLAIM: the package was looked up and no
+        # advisory affects it.  A control that looked for a problem by
+        # truthiness would measure nothing.
+        {"httpx2": "2.18.1"},
+        {"httpx2": []},
+        None,
+    ),
+    (
+        "a package the lock pins under an ALIAS NAME is covered by the table",
+        # pip normalises `opentelemetry_api` and `opentelemetry-api` to
+        # the SAME distribution -- PEP 503 folds every run of `-`, `_`
+        # and `.` into one `-`.  So the pin and the table entry must be
+        # compared in that form on BOTH sides, or a vulnerable pin
+        # written in the underscore form is read as a different package
+        # and is neither checked nor reported.
+        #
+        # Measured, before the fix: with `opentelemetry_api==1.45.0` in
+        # the runtime's lock and nothing else declaring
+        # `opentelemetry-api`, the advisory gate printed its clearance
+        # line and exited 0 -- and so did the drift gate and the build
+        # gate.
+        {"opentelemetry_api": "1.45.0"},
+        {"opentelemetry-api": [("GHSA-xcq7-p3pf-p88h", "1.45.1")]},
+        None,
+    ),
+    (
+        "a package the table names that the lock does not pin is not a problem",
+        # A table entry for a package the lock does not install is a
+        # record of a lookup, not a defect.
+        {"opentelemetry-api": "1.46.1"},
+        {"opentelemetry-api": [], "httpx2": []},
+        None,
+    ),
+]
+
+
+#: The self-test cases for the SIBLING-VERSION rule: a crafted
+#: declaration, a crafted map of this tree's own components, and the
+#: TEXT the gate must report.
+#:
+#: The rule is "a constraint on a sibling must admit this tree's own
+#: version of that sibling".  The sibling is installed by local path, so
+#: the constraint is a statement about THIS TREE.
+_SIBLING_SELF_TEST_CASES = [
+    (
+        "a sibling constraint that admits the tree's own version is not a problem",
+        [("northstar-run-contract", "northstar-run-contract>=0.1.0.dev0",
+          "northstar-host [dependencies]")],
+        {"northstar-run-contract": "0.1.0.dev0"},
+        None,
+    ),
+    (
+        "a sibling with NO version bound is not a problem",
+        # Every sibling in this repository declares it this way today:
+        # a bare name admits every version, including this tree's own.
+        [("northstar-run-contract", "northstar-run-contract",
+          "northstar-host [dependencies]")],
+        {"northstar-run-contract": "0.1.0.dev0"},
+        None,
+    ),
+    (
+        "a sibling constraint that EXCLUDES the tree's own version is a problem",
+        # The measured shape: `northstar-run-contract>=0.1.0` does not
+        # admit `0.1.0.dev0`, and CI failed on it after every gate had
+        # passed.
+        [("northstar-run-contract", "northstar-run-contract>=0.1.0",
+          "northstar-host [dependencies]")],
+        {"northstar-run-contract": "0.1.0.dev0"},
+        "which does not satisfy the constraint",
+    ),
+    (
+        "a sibling pinned to a version the tree does not have is a problem",
+        [("northstar-run-contract", "northstar-run-contract==0.0.1",
+          "northstar-host [dependencies]")],
+        {"northstar-run-contract": "0.1.0.dev0"},
+        "which does not satisfy the constraint",
+    ),
+    (
+        "a sibling whose tree version could not be read is a problem",
+        # The gate cannot establish that the constraint admits the
+        # version, so it says so rather than reading nothing and
+        # calling it a clearance.
+        [("northstar-run-contract", "northstar-run-contract>=0.1.0",
+          "northstar-host [dependencies]")],
+        {"northstar-run-contract": ""},
+        "this tree's own version for it could not be read",
+    ),
+]
 
 
 #: The self-test cases for the COMPONENT surface: a crafted manifest and
@@ -1293,6 +1893,16 @@ _BUILD_SELF_TEST_CASES = [
         [("pip", "pip==26.3.1", "build-constraints.in")],
         {"pip": "not-a-version"},
         1,
+    ),
+    (
+        "a build-constraint package in ALIAS form is looked up in the table",
+        # The same PEP 503 folding, on the build surface: `PyYAML` is
+        # `pyyaml`, and a lookup that does not normalise reads the
+        # declaration as a package in no table -- or, worse, checks it
+        # against an EMPTY entry.
+        [("PyYAML", "PyYAML==5.1", "build-constraints.in")],
+        {},
+        3,
     ),
     (
         "a build-constraint package with no advisories is not a problem",
@@ -1476,34 +2086,133 @@ _DEFAULT_UNCHECKED = (
 )
 
 
+def _sibling_version_problems(
+    package: str,
+    spec: str,
+    source: str,
+    internal: dict[str, str],
+) -> list[str]:
+    """Every problem with a VERSION CONSTRAINT on one of this repo's own.
+
+    A sibling component is installed by LOCAL PATH from the checkout, so
+    a constraint on it is not a statement about the index -- it is a
+    statement about THIS TREE.  And a constraint that this tree's own
+    version does not satisfy is a contradiction that no gate settled.
+
+    Measured: `northstar-host` declaring `northstar-run-contract>=0.1.0`
+    passed EVERY gate -- the advisory gate, the drift gate, the build
+    gate, the component-set gate and `tests/release_check.py` all exited
+    0 -- and then CI FAILED, because the sibling is installed by local
+    path at the tree's version `0.1.0.dev0`, and `0.1.0.dev0` does not
+    satisfy `>=0.1.0`.  pip's own error, reproduced on a venv with the
+    CI's exact sequence:
+
+        ERROR: Could not find a version that satisfies the requirement
+        northstar-run-contract>=0.1.0 (from northstar-host)
+        (from versions: none)
+
+    The failure lands in the "Host packaging smoke" step, AFTER the
+    component's tests have run, so a green test run is published as a
+    release that does not install.
+
+    So the rule is: a sibling's declared constraint must ADMIT the
+    sibling's own version in this tree.  A constraint with no version
+    bound admits every version, including this one, so it is fine -- and
+    that is the shape every sibling in this repository declares today.
+
+    The `internal` map is passed IN rather than read from the tree, so
+    a case can drive the rule over a sibling version the repository does
+    not have.
+    """
+    version = internal.get(_normalise(package))
+    if not version:
+        # The tree's version could not be read.  The gate cannot
+        # establish that the constraint admits it, so it says so rather
+        # than reading nothing and calling it a clearance.
+        return [
+            "%s declares %r, a sibling component, but this tree's own "
+            "version for it could not be read, so no constraint on it "
+            "could be checked. A constraint on a sibling is a statement "
+            "about this tree, and an unreadable version cannot settle "
+            "it." % (source, spec)
+        ]
+    if Requirement is None:
+        return []
+    try:
+        requirement = Requirement(spec)
+    except Exception:
+        return [
+            "%s declares %r, which this check could not read as a "
+            "requirement, so no constraint on it could be checked."
+            % (source, spec)
+        ]
+    if not requirement.specifier:
+        # No version bound: it admits every version, including this
+        # tree's own.  This is the shape every sibling declares today.
+        return []
+    try:
+        if requirement.specifier.contains(Version(version), prereleases=True):
+            return []
+    except Exception:
+        return [
+            "%s declares %r, and this tree's own version for that "
+            "sibling is %r, which this check could not compare, so no "
+            "constraint on it could be checked."
+            % (source, spec, version)
+        ]
+    return [
+        "%s declares %r, but this tree's own version of that sibling is "
+        "%s, which does not satisfy the constraint. The sibling is "
+        "installed by local path from this checkout, so the constraint "
+        "is a statement about this tree -- and an installer that holds "
+        "to it cannot install this tree's sibling at all."
+        % (source, spec, version)
+    ]
+
+
 def _floor_problems_for(
     declared: list[tuple[str, str, str]],
     unchecked_wording: str = _DEFAULT_UNCHECKED,
+    internal: dict[str, str] | None = None,
 ) -> list[str]:
     """The floor problems for a list of declared requirements.
 
     The rule the gate applies to a declared requirement, split out so a
     crafted case can drive it over a crafted declaration set.
 
-    There are THREE rules, and they are the same three for every
+    There are FOUR rules, and they are the same four for every
     surface the gate reads:
 
     1. a dependency that is a SIBLING COMPONENT is fine -- there is no
        published version of it to pin;
-    2. a dependency that is an INDEX PACKAGE must be covered by the
-       advisory table, and its floor must exclude the recorded
-       advisories;
-    3. a dependency that is neither is a package nobody checked.
+    2. a SIBLING COMPONENT with a VERSION CONSTRAINT must have a
+       constraint that admits THIS TREE's own version of that sibling;
+    3. an INDEX PACKAGE must be covered by the advisory table, and its
+       floor must exclude the recorded advisories;
+    4. a dependency that is neither is a package nobody checked.
 
-    The only thing that differs between surfaces is the wording of
-    rule 3, and that is a parameter.  A rule written twice is a rule
-    that can drift.
+    The only things that differ between surfaces are the wording of
+    rule 4, and the map of this tree's own components -- both are
+    parameters.  A rule written twice is a rule that can drift.
+
+    The `internal` map is passed IN rather than read from the tree, so
+    a crafted case can drive rule 2 over a sibling version the
+    repository does not have.
     """
     found: list[str] = []
+    if internal is None:
+        internal = _internal_components()
     for package, spec, source in declared:
-        advisories = ADVISORIES.get(package)
+        advisories = _advisory_index(ADVISORIES).get(_normalise(package))
         if advisories is None:
-            if _normalise(package) in _internal_packages():
+            if _normalise(package) in internal:
+                # A SIBLING component: there is no published version of
+                # it to be vulnerable, so no advisory applies.  But a
+                # VERSION CONSTRAINT on a sibling is a different thing
+                # entirely, and it is checked here.
+                found.extend(
+                    _sibling_version_problems(package, spec, source, internal)
+                )
                 continue
             found.append(unchecked_wording % (source, package))
             continue
@@ -1596,6 +2305,22 @@ def _locked_versions(lock: Path | None = None) -> dict[str, str]:
 
     A pin line is ``name==version``; the marker lines (``--index-url``,
     ``--hash=...``) are not pins and are skipped.
+
+    The KEYS ARE THE LOCK'S OWN SPELLING, and the COMPARISON
+    normalises them -- in ONE place, `_advisory_index` and its callers.
+    pip normalises a distribution name (PEP 503 folds every run of
+    `-`, `_` and `.` into one `-`), so a lock that pins
+    ``setup_tools==70.0.0`` pins ``setuptools``, and a comparison that
+    does not normalise both sides reads the pin as a DIFFERENT package
+    -- one that no advisory table names, so the pin is neither checked
+    nor reported as unchecked.  Measured: with
+    ``setup_tools==70.0.0`` in `build-constraints.lock` and the input
+    open at ``setuptools>=61``, the advisory gate printed its clearance
+    line and exited 0, while the pin was five advisories below the fix.
+
+    The spelling is kept so that a report can quote the lock's own
+    text: a report that says the lock pins ``pyyaml`` when the lock
+    says ``PyYAML`` is a report about a file nobody has.
     """
     if lock is None:
         lock = LOCK
@@ -1617,6 +2342,46 @@ def _locked_versions(lock: Path | None = None) -> dict[str, str]:
     return locked
 
 
+def _advisory_index(
+    table: dict[str, list[tuple[str, str]]],
+) -> dict[str, list[tuple[str, str]]]:
+    """An advisory table, keyed the way pip names a distribution.
+
+    PEP 503 folds every run of `-`, `_` and `.` into one `-` and
+    lowercases the name, so `PyYAML`, `pyyaml` and `py.yaml` are ONE
+    distribution.  Every lookup in this gate goes through here, so both
+    sides of every comparison are in that form -- and so a table entry
+    written in PyPI's own spelling is still found.
+
+    The normalisation is in ONE function rather than at each call site
+    on purpose: a rule that normalises at three places is three rules,
+    and the one that is forgotten is the one nobody reads.
+    """
+    return {_normalise(name): advisories for name, advisories in table.items()}
+
+
+def _normalised_pins(
+    locked: dict[str, str],
+) -> dict[str, tuple[str, str]]:
+    """A lock's pins, keyed the way pip names a distribution.
+
+    The VALUE is the pair (the lock's own spelling, the version), so a
+    report can quote what the lock says while the comparison is done in
+    the form pip uses.  The spelling is kept for the same reason the
+    lock's keys are: a report that says the lock pins `pyyaml` when the
+    lock says `PyYAML` is a report about a file nobody has.
+
+    Both sides of every comparison go through a normalising helper --
+    this one for the lock, `_advisory_index` for the table -- so the
+    two halves are separately testable and neither can quietly drift
+    away from the other.
+    """
+    return {
+        _normalise(written): (written, version)
+        for written, version in locked.items()
+    }
+
+
 def _build_surface_problems_for(
     declared: list[tuple[str, str, str]],
     locked: dict[str, str],
@@ -1631,7 +2396,7 @@ def _build_surface_problems_for(
     """
     found: list[str] = []
     for package, spec, source in declared:
-        advisories = table.get(package)
+        advisories = _advisory_index(table).get(_normalise(package))
         if advisories is None:
             found.append(
                 "%s declares %r, which is not in the advisory table. The "
@@ -1659,11 +2424,13 @@ def _build_surface_problems_for(
                     "fixes it." % (source, spec, floor, advisory, package,
                                    Version(fixed))
                 )
+    pins = _normalised_pins(locked)
     for package, advisories in sorted(table.items()):
-        key = package.lower().replace("_", "-")
-        if key not in locked or not advisories:
+        key = _normalise(package)
+        entry = pins.get(key)
+        if entry is None or not advisories:
             continue
-        version = locked[key]
+        version = entry[1]
         try:
             pinned = Version(version)
         except Exception:
@@ -1763,8 +2530,8 @@ def self_test() -> int:
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
             )
-    for name, lock_text, expected in _LOCK_SELF_TEST_CASES:
-        found = _locked_problems_for(lock_text)
+    for name, lock_text, expected, table in _LOCK_SELF_TEST_CASES:
+        found = _locked_problems_for(lock_text, table)
         if len(found) != expected:
             failures.append(
                 "%s: expected %d problem(s), the gate found %d: %s"
@@ -1776,6 +2543,40 @@ def self_test() -> int:
             failures.append(
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
+    for name, locked, table, expected in _TABLE_COVERAGE_SELF_TEST_CASES:
+        found = _table_coverage_problems_for(locked, table)
+        if expected is None:
+            # A CONTROL: the case asserts that NOTHING is reported, so
+            # the phrase must NOT appear.  A control that looks for a
+            # problem by truthiness measures nothing.
+            if found:
+                failures.append(
+                    "%s: expected no problem, the gate found %d: %s"
+                    % (name, len(found), "; ".join(found))
+                )
+            continue
+        if not any(expected in problem for problem in found):
+            failures.append(
+                "%s: expected a problem containing %r, the gate found: %s"
+                % (name, expected, "; ".join(found) or "(none)")
+            )
+    for name, declared, internal, expected in _SIBLING_SELF_TEST_CASES:
+        found = _floor_problems_for(declared, internal=internal)
+        if expected is None:
+            # A CONTROL: the case asserts that NOTHING is reported, so
+            # the phrase must NOT appear.  A control that looks for a
+            # problem by truthiness measures nothing.
+            if found:
+                failures.append(
+                    "%s: expected no problem, the gate found %d: %s"
+                    % (name, len(found), "; ".join(found))
+                )
+            continue
+        if not any(expected in problem for problem in found):
+            failures.append(
+                "%s: expected a problem containing %r, the gate found: %s"
+                % (name, expected, "; ".join(found) or "(none)")
             )
     for name, declared, expected in _COMPONENT_SELF_TEST_CASES:
         found = _component_surface_problems_for(declared)
@@ -1820,7 +2621,9 @@ def self_test() -> int:
             "\n%d of %d self-test case(s) failed."
             % (len(failures), len(_SELF_TEST_CASES) + len(_LOCK_SELF_TEST_CASES)
                + len(_BUILD_SELF_TEST_CASES) + len(_COMPONENT_SELF_TEST_CASES)
-               + len(_LOCK_INPUT_SELF_TEST_CASES)),
+               + len(_LOCK_INPUT_SELF_TEST_CASES)
+               + len(_TABLE_COVERAGE_SELF_TEST_CASES)
+               + len(_SIBLING_SELF_TEST_CASES)),
             file=sys.stderr,
         )
         return 1
@@ -1828,7 +2631,9 @@ def self_test() -> int:
         "dependency-advisory self-test: %d case(s) passed"
         % (len(_SELF_TEST_CASES) + len(_LOCK_SELF_TEST_CASES)
            + len(_BUILD_SELF_TEST_CASES) + len(_COMPONENT_SELF_TEST_CASES)
-           + len(_LOCK_INPUT_SELF_TEST_CASES))
+           + len(_LOCK_INPUT_SELF_TEST_CASES)
+           + len(_TABLE_COVERAGE_SELF_TEST_CASES)
+           + len(_SIBLING_SELF_TEST_CASES))
     )
     return 0
 
