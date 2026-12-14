@@ -1075,6 +1075,9 @@ the gate and run against its own self-test:
 | A4 | a container's tool survives the step that used it | **fails** |
 | A5 | the action-pins gate does not check run-step images | **fails** |
 | A6 | the action-pins gate cannot read the image out of the arguments | **fails** |
+| A6b | the action-pins gate reads physical lines, not logical ones | **fails** |
+| A6d | the action-pins gate reads a shell expansion as an image | **fails** |
+| A6e | the action-pins gate does not skip a flag's value | **fails** |
 | A7 | the semgrep gate's reader finds no rules | **fails** -- *"the ruleset declares no rules; the gate would plant every defect and check nothing"* |
 | A8 | the semgrep gate never reports a plant with no rule | **fails** |
 
@@ -1083,17 +1086,33 @@ where the gate runs; A7 stayed green through four earlier attempts
 before the bidirectional check existed, and the mutation record is what
 found it.
 
-**A facet the fix opened.** The repository had **no** `docker run` step
-before this one, so the action-pins gate had never been asked about an
-image a *run step* pulls -- its rule only covered `uses:` actions and
-job-level containers. A step that pulls `semgrep/semgrep:latest` would
-have moved under the gate's eye. The gate now reads the image out of a
-`docker run`/`docker pull` argument list -- skipping the flags, and
-knowing which flags take a value -- and requires a **manifest digest**,
-the same rule the job-level containers are held to.
+**A facet the fix opened, and three holes in the rule that closed it.**
+The repository had **no** `docker run` step before this one, so the
+action-pins gate had never been asked about an image a *run step* pulls
+-- its rule only covered `uses:` actions and job-level containers. A
+step that pulls `semgrep/semgrep:latest` would have moved under the
+gate's eye. The gate now reads the image out of a `docker run`/`docker
+pull` argument list and requires a **manifest digest**, the same rule
+the job-level containers are held to.
+
+Writing that rule was where the slice found three more defects, each
+of them a hole in a rule that looked right:
+
+| the hole | what it missed | the fix |
+|---|---|---|
+| the command was read as **physical lines** | a `docker run` wrapped over five lines with backslash continuations -- which is how the Semgrep gate's own step is written -- put the image on a line the reader never looked at | the reader now joins **logical** lines, the way the shell does |
+| the image was read as the **last** repository-looking token | the command after the image is often a PATH (`python3 scripts/check-semgrep-rules-can-fire.py`), which carries a `/` and was mistaken for the image | the image is the **first** non-flag argument, which is `docker run`'s own syntax |
+| an image with **no tag at all** was not seen | `docker run alpine` names no `/`, no `:`, and no `@` -- and it resolves to `:latest`, the most movable name of all | the first non-flag argument is the image whatever its shape |
+
+The third hole is the one the shape of the rule had baked in: the rule
+looked for a *tag*, and so could not refuse a name that had none. A
+mutation that made the flag-skipping inert (A6e) stayed green through
+two rounds until the flags that take a value -- `--publish 8080:80`,
+`--add-host example:10.0.0.1` -- were named, because a flag's value
+carries a colon and was being read as the image.
 
 **Counts.** The gates' self-tests are **29** (advisory), **26** (workflow
-contracts), **14** (action pins), **14** (TypeScript face), **12**
+contracts), **17** (action pins), **14** (TypeScript face), **12**
 (lockfile drift), **46** (build constraints) and **5** (semgrep rules),
 all passing; the targeted CI, release and TypeScript-parity suites pass
 (42 + 4 + 21 tests). In the pinned container the semgrep gate reports

@@ -174,6 +174,44 @@ _RUN_IMAGE = re.compile(
     r"(?P<args>[^\n]*)"
 )
 
+#: A `docker run` written with backslash line continuations is ONE
+#: command, not several.  The command line in a workflow step is
+#: routinely wrapped -- the Semgrep gate's own step is wrapped over five
+#: lines -- so the image is often NOT on the physical line that starts
+#: with `docker`.  Reading physical lines therefore misses the image
+#: exactly when the command is wrapped.
+_CONTINUATION = re.compile(r"\\\s*$")
+
+
+def logical_lines(text: str) -> list[tuple[int, str]]:
+    """The logical command lines of a workflow file.
+
+    A line ending in a backslash continues the next one, and the
+    continuation is joined with a space so the argument list is the one
+    the shell would see.  The line number of the FIRST physical line of
+    a logical line is kept, so a problem is reported where a reader
+    would look for it.
+    """
+    joined: list[tuple[int, str]] = []
+    number = 0
+    pending: str | None = None
+    pending_number = 0
+    for physical in text.splitlines():
+        number += 1
+        if pending is None:
+            pending_number = number
+            pending = physical
+        else:
+            pending = pending + " " + physical.strip()
+        if _CONTINUATION.search(pending):
+            pending = pending[: pending.rindex("\\")]
+            continue
+        joined.append((pending_number, pending))
+        pending = None
+    if pending is not None:
+        joined.append((pending_number, pending))
+    return joined
+
 
 #: The `docker` flags that take a value as a SEPARATE token.
 #:
@@ -181,23 +219,46 @@ _RUN_IMAGE = re.compile(
 #: does not look the same on the command line.  `--rm` takes none, so
 #: the token after it is the image; `--volume` takes one, so the token
 #: after it is a host path and not the image.
+#:
+#: The list is complete enough that a value which LOOKS like an image
+#: reference is not mistaken for one: `--publish 8080:80` and
+#: `--add-host example:10.0.0.1` both carry a colon, and both would
+#: otherwise be reported as an unpinned image.
 _FLAG_TAKES_VALUE = {
     "--volume", "-v", "--name", "-n", "--entrypoint", "--workdir", "-w",
     "--env", "-e", "--user", "-u", "--network", "--memory", "--cpus",
     "--mount", "--platform", "--pull",
+    "--publish", "-p", "--add-host", "--dns", "--dns-search", "--env-file",
+    "--tmpfs", "--shm-size", "--label", "-l", "--link", "--log-driver",
+    "--log-opt", "--security-opt", "--ulimit", "--device", "--sysctl",
+    "--network-alias", "--stop-signal", "--userland-proxy",
 }
+
+
+#: A token that is a SHELL EXPANSION rather than a literal.
+#:
+#: `docker run --rm "$IMAGE"` names no image the gate can read, and
+#: `docker run --rm "$(cat image.txt)"` names one the gate cannot
+#: know.  The gate does not guess: a token that expands is not read as
+#: an image, so the rule stays silent rather than reporting a name it
+#: cannot check.
+_EXPANSION = re.compile(r"[$(`]")
 
 
 def _image_in_args(args: str) -> str | None:
     """The image reference in a `docker run`/`docker pull` argument list.
 
-    The image is the last argument that names a REPOSITORY -- one that
-    carries a `/`, a tag `:` or a digest.  The flags and their values
-    come first and are skipped: a `--volume host:container` argument
-    carries a colon and would otherwise be mistaken for an image.
+    The image is the FIRST argument after the flags that names a
+    repository.  It must be the FIRST such argument and not the last:
+    `docker run` puts the image before the command, and the command is
+    often a PATH -- `python3 scripts/check-semgrep-rules-can-fire.py` --
+    which carries a `/` and would otherwise be mistaken for an image.
+
+    The flags and their values come first and are skipped: a
+    `--volume host:container` argument carries a colon and would
+    otherwise be mistaken for an image.
     """
     tokens = args.split()
-    image: str | None = None
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -210,9 +271,10 @@ def _image_in_args(args: str) -> str | None:
             if "=" not in token and token in _FLAG_TAKES_VALUE and index < len(tokens):
                 index += 1
             continue
-        if "/" in token or ":" in token or "@" in token:
-            image = token
-    return image
+        if _EXPANSION.search(token):
+            return None
+        return token
+    return None
 
 
 def run_container_images(text: str) -> list[tuple[int, str, str]]:
@@ -226,7 +288,7 @@ def run_container_images(text: str) -> list[tuple[int, str, str]]:
     `/` or a `:` or a digest) is taken.
     """
     found: list[tuple[int, str, str]] = []
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in logical_lines(text):
         stripped = line.strip()
         if stripped.startswith("#"):
             continue
@@ -238,7 +300,7 @@ def run_container_images(text: str) -> list[tuple[int, str, str]]:
         candidate = _image_in_args(match.group("args"))
         if candidate is None:
             continue
-        found.append((number, candidate, line.rstrip()))
+        found.append((number, candidate, stripped))
     return found
 
 
@@ -408,6 +470,35 @@ _SELF_TEST_CASES: list[tuple[str, str, int]] = [
         _GOOD_CHECKOUT
         + "      - name: scan\n"
         + "        run: docker run --rm semgrep/semgrep:latest python3 x.py\n",
+        1,
+    ),
+    (
+        "a container image a run step pulls with no tag at all is a "
+        "problem: a bare name resolves to :latest",
+        _GOOD_CHECKOUT
+        + "      - name: scan\n"
+        + "        run: docker run --rm alpine python3 x.py\n",
+        1,
+    ),
+    (
+        "a container image a run step pulls by shell expansion is not "
+        "read, because the gate cannot check a name it cannot resolve",
+        _GOOD_CHECKOUT
+        + "      - name: scan\n"
+        + "        run: docker run --rem \"$IMAGE\" python3 x.py\n",
+        0,
+    ),
+    (
+        "a container image a run step pulls on a tag is a problem even "
+        "when the command is wrapped over several lines",
+        _GOOD_CHECKOUT
+        + "      - name: scan\n"
+        + "        run: |\n"
+        + "          docker run --rm \\\n"
+        + "            --volume \"$GITHUB_WORKSPACE:/repo\" \\\n"
+        + "            --workdir /repo \\\n"
+        + "            semgrep/semgrep:latest \\\n"
+        + "            python3 scripts/check-semgrep-rules-can-fire.py\n",
         1,
     ),
     (
