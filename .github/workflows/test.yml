@@ -669,6 +669,43 @@ jobs:
         # Its self-test drives every rule with a crafted lock or workflow
         # and the number of problems that input must produce.
         run: python3 scripts/check-build-constraints.py --self-test
+      - name: The released set carries one aligned version
+        # The release readiness check: every component that ships a
+        # wheel carries the SAME version, that version carries the
+        # `.dev` suffix that marks the tree as unreleased, and the
+        # runtime's `_version.py` -- the single source the CLI prints
+        # and the MCP handshake advertises -- matches it.
+        #
+        # This check was a script that NOTHING ran: no workflow step,
+        # no importer, and no `make` target, while three documents
+        # promised `make release-check`.  So the rule existed as a
+        # sentence in a guide and as a file nobody executed, and it had
+        # already fallen a component behind -- it checked five of the
+        # six components that ship a wheel.
+        run: python3 tests/release_check.py
+      - name: Every site that publishes a wheel publishes the same set
+        # The released set was enumerated by hand in five places -- the
+        # release workflow's readiness gate, its wheel build, the
+        # install-smoke script, the Makefile's install target and the
+        # release check -- and one of those enumerations was already
+        # wrong: the release check named FIVE components while the
+        # release workflow published SIX.  `northstar-run-evidence`
+        # was built, wheel-installed and published, and no version check
+        # covered it.
+        #
+        # The set is derived once, from the tree, and this gate requires
+        # every site that publishes a wheel to agree with it.  It reads
+        # the two Python sites by IMPORTING them and comparing the
+        # value -- they derive the set, so their text does not name it --
+        # and the three text sites by the names they carry.
+        run: python3 scripts/check-release-component-set.py
+      - name: Release component set gate can fail
+        # The gate above is only informative if it is shown able to FAIL.
+        # Its self-test drives every rule against a CRAFTED TREE, with
+        # the gate's own globals pointed at it, so a rule that stops
+        # firing is caught here rather than by a real drift reaching a
+        # release.
+        run: python3 scripts/check-release-component-set.py --self-test
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.

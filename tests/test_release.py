@@ -10,19 +10,26 @@ well — it is the single source the CLI prints and the MCP handshake
 advertises.
 """
 import re
+import sys
 import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGED = (
-    "northstar-run-contract",
-    "northstar-run-evidence",
-    "northstar-host",
-    "northstar-durable-run",
-    "northstar-agent-interop",
-    "northstar-agent-runtime",
-)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import release_components  # noqa: E402
+
+#: The components that ship a wheel, DERIVED from the tree.
+#:
+#: This tuple used to be written out by hand -- and so did the one in
+#: `tests/release_check.py`, which had already fallen one component
+#: behind this one.  Two hand-written lists of the same set is one
+#: list too many, so both read the derived set now, and
+#: `scripts/check-release-component-set.py` requires every site that
+#: publishes a wheel to agree with it.
+PACKAGED: tuple[str, ...] = tuple(release_components.components())
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(\.dev\d+)?$")
 
 

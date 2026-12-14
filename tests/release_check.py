@@ -7,13 +7,32 @@ import sys
 import tomllib
 from pathlib import Path
 
-PACKAGED = (
-    "northstar-run-contract",
-    "northstar-host",
-    "northstar-durable-run",
-    "northstar-agent-interop",
-    "northstar-agent-runtime",
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import release_components  # noqa: E402
+
+#: The components that ship a wheel, DERIVED from the tree.
+#:
+#: This tuple used to be written out by hand, and it listed **five**
+#: components while the release workflow published **six** --
+#: `northstar-run-evidence` was built, wheel-installed and published, and
+#: no version check covered it.  The set now comes from
+#: `tests/release_components.py`, so a component added later is covered
+#: without anyone editing a list, and
+#: `scripts/check-release-component-set.py` says that every site which
+#: publishes a wheel agrees with it.
+PACKAGED: tuple[str, ...] = tuple(release_components.components())
+
+
+def packaged_for(root: Path) -> tuple[str, ...]:
+    """The components that ship a wheel, DERIVED from ``root``.
+
+    The set is derived from the tree being checked, not from the tree
+    this script happens to live in: the check takes a ``--root``, and
+    a set derived from the script's own location while the versions
+    are read from the given root would check two different trees.
+    """
+    return tuple(release_components.components(root))
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:\.dev\d+)?$")
 DEV_RE = re.compile(r"\.dev\d+$")
 
@@ -37,7 +56,8 @@ def runtime_module_version(root: Path) -> str:
 
 def versions_for(root: Path) -> tuple[dict[str, str], str]:
     """Return declared component versions and the runtime module version."""
-    versions = {name: component_version(root, name) for name in PACKAGED}
+    packaged = packaged_for(root)
+    versions = {name: component_version(root, name) for name in packaged}
     return versions, runtime_module_version(root)
 
 
@@ -95,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         require_development=args.tag is None,
     )
     print("release versions:")
-    for name in PACKAGED:
+    for name in versions:
         print(f"  {name}: {versions[name]}")
     print(f"  runtime _version.py: {runtime_version}")
     if args.tag:

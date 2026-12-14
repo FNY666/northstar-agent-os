@@ -28,6 +28,10 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import release_components  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 API_DIR = ROOT / "docs" / "api"
 
@@ -1170,15 +1174,14 @@ def is_runtime_module(path: Path) -> bool:
 
 
 def components_that_ship_a_wheel() -> list[str]:
-    """Every component that has a ``pyproject.toml`` and therefore a wheel."""
-    components = ROOT / "components"
-    if not components.is_dir():
-        return []
-    return sorted(
-        path.name
-        for path in components.iterdir()
-        if path.is_dir() and (path / "pyproject.toml").is_file()
-    )
+    """Every component that has a ``pyproject.toml`` and therefore a wheel.
+
+    The set comes from :mod:`release_components`, so the released set is
+    derived once and every site that names it names the SAME one.  This
+    function used to derive it a third time, on its own, and a fourth
+    derivation is a fourth list that can fall behind.
+    """
+    return release_components.components(ROOT)
 
 
 def flat_modules_on_disk(component: str) -> set[str]:
