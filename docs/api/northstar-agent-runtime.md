@@ -82248,9 +82248,9 @@ Judge one test run: what happened, and which tests say so.
 
 #### `run(component: Path, pattern: str)`
 
-#### `baseline_is_green(component: Path)`
+#### `baseline_is_green(component: Path, pattern: str)`
 
-Is the untouched copy green?
+Is the untouched copy green OVER THIS PATTERN?
 
 #### `main()`
 
