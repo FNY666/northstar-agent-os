@@ -1,4 +1,22 @@
-"""Shared local and CI checks for a Northstar software release."""
+"""Shared local and CI checks for a Northstar software release.
+
+THIS MODULE IS THE SINGLE IMPLEMENTATION of the release readiness rule.
+Both call sites read it:
+
+* the CI step "The released set carries one aligned version"
+  (``.github/workflows/test.yml``) runs it on every push;
+* the release workflow's readiness gate (``.github/workflows/release.yml``)
+  runs it with ``--tag`` on a tag push.
+
+The release workflow used to carry its OWN copy of the rule -- a heredoc
+Python inside the step -- and that copy was a second, SEPARATELY WRITTEN
+implementation of one rule: it enumerated the six components by hand
+rather than deriving them, and it never checked the runtime's
+``_version.py`` against the components' ``pyproject.toml`` versions.  So
+the copy that actually guarded a release was WEAKER than the module the
+CI ran on every push, and the two could agree with each other while both
+were wrong.  One rule, one implementation, two call sites.
+"""
 from __future__ import annotations
 
 import argparse
@@ -94,7 +112,12 @@ def validate_versions(
             errors.append("cannot validate tag while component versions are unavailable")
         else:
             if DEV_RE.search(aligned):
-                errors.append(f"tag release cannot use development version {aligned!r}")
+                errors.append(
+                    "tag release cannot use development version %r; drop the "
+                    ".dev suffix only when the release checklist in "
+                    "docs/guides/releasing-and-versioning.md is fully green"
+                    % aligned
+                )
             if tag != f"v{aligned}":
                 errors.append(f"tag {tag!r} does not match aligned version v{aligned}")
     return errors

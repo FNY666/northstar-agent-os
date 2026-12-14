@@ -30,6 +30,19 @@ Rule 2 is the one that makes the other two honest.  Without it, a site
 the gate cannot read is a site the gate passes: the same
 "an absent surface reads as a clean one" defect CI-35 closed for the
 CI gates.
+
+A FOURTH family, added later: a workflow that PUBLISHES a wheel must
+not carry its own implementation of the release readiness rule.  The
+release workflow used to hold one -- a heredoc Python inside its
+readiness-gate step -- and it was a second, separately written copy of
+the rule ``tests/release_check.py`` already implements and CI runs on
+every push.  That copy enumerated the components by hand instead of
+deriving them, and it never checked the runtime's ``_version.py``
+against the components' ``pyproject.toml`` versions, so the copy that
+actually guarded a release was WEAKER than the module the CI ran on
+every push.  Two copies of one rule is one copy too many, so the
+workflow now CALLS the shared module, and this gate requires both call
+sites to call it and neither to carry a copy.
 """
 from __future__ import annotations
 
@@ -40,6 +53,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - the gate's own dependency
+    yaml = None
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -71,12 +89,14 @@ _NAME_SHAPE = re.compile(r"\bnorthstar-[a-z0-9]+(?:-[a-z0-9]+)*\b")
 #: build each carry their own list, and they are separate steps, so a
 #: component could be version-aligned and not built.  Naming the two
 #: steps separately is what lets the gate say WHICH one drifted.
+#:
+#: The readiness gate is NO LONGER one of them: it does not name a set
+#: at all, because it CALLS the shared rule
+#: (``tests/release_check.py``), which derives the set itself.  A site
+#: that names a set here would be the second copy of the rule, so the
+#: readiness gate is checked by the CALL rule below instead: it must
+#: call the shared module, and it must not carry its own copy.
 SITES: tuple[tuple[str, str, str], ...] = (
-    (
-        ".github/workflows/release.yml",
-        "the release workflow's readiness gate",
-        r"for component in \(([^)]*)\):",
-    ),
     (
         ".github/workflows/release.yml",
         "the release workflow's wheel build",
@@ -117,6 +137,227 @@ PYTHON_SITES: tuple[tuple[str, str, str], ...] = (
         "PACKAGED",
     ),
 )
+
+#: The module that holds the ONE implementation of the release readiness
+#: rule.
+#:
+#: Both workflows that enforce the rule call this module.  The rule is
+#: "a release happens only when every component that ships a wheel
+#: carries the same version, that version is not a development version,
+#: and the tag names it" -- and the release workflow used to carry its
+#: own implementation of it.
+SHARED_RULE = "tests/release_check.py"
+
+#: The workflows that enforce the release readiness rule, and how each
+#: one is required to CALL the shared module.
+#:
+#: The requirement is that the step's command RUNS the shared module.
+#: A workflow that re-implements the rule in a heredoc names no module,
+#: so it fails the rule -- which is the point: the copy is the defect.
+#:
+#: The tag is required at the release call site and NOT at the CI one:
+#: the CI step runs on every push, where the tree carries a `.dev`
+#: version and there is no tag, so requiring one would refuse every
+#: push.  A release call site that does not pass the tag would check
+#: the version alignment and refuse nothing about the tag -- a release
+#: gate that cannot tell the tag from any other string.
+CALL_SITES: tuple[tuple[str, str, bool], ...] = (
+    (
+        ".github/workflows/test.yml",
+        "the CI release readiness step",
+        False,
+    ),
+    (
+        ".github/workflows/release.yml",
+        "the release workflow's readiness gate",
+        True,
+    ),
+)
+
+#: The pattern that finds a step's `run:` command in TEXT.
+#:
+#: Used only when PyYAML is not installed.  A YAML parse is the house
+#: pattern -- a line-scanner has to re-implement indentation, block
+#: scalars and quoting to find a step's command, and every one of those
+#: is a place where the scanner answers a different question than the
+#: runner does -- so the text scan is the FALLBACK, and the fallback
+#: reports that it is a fallback.
+_RUN_LINE = re.compile(r"^\s*run:\s*(?P<command>.+?)\s*$")
+
+#: The pattern that finds the shared module named in a command.
+_CALL = re.compile(re.escape(SHARED_RULE))
+
+
+def _steps_of(root: Path, relative: str) -> list[tuple[str, str]] | None:
+    """Every step's ``(name, run command)`` in a workflow.
+
+    ``None`` when the workflow cannot be read at all -- which is
+    DISTINCT from a workflow with no steps.  A workflow this function
+    cannot read is a surface this gate does not know, and the two must
+    not look alike.
+    """
+    path = root / relative
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if yaml is not None:
+        try:
+            parsed = yaml.safe_load(text)
+        except Exception:
+            return None
+        steps: list[tuple[str, str]] = []
+        if not isinstance(parsed, dict):
+            return None
+        for job in (parsed.get("jobs") or {}).values():
+            if not isinstance(job, dict):
+                continue
+            for step in job.get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                command = step.get("run")
+                if not isinstance(command, str):
+                    continue
+                name = step.get("name")
+                steps.append((name if isinstance(name, str) else "", command))
+        return steps
+    # The fallback: the first `run:` of each step, by text.
+    found: list[tuple[str, str]] = []
+    name = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("- name:"):
+            name = stripped.split(":", 1)[1].strip()
+            continue
+        match = _RUN_LINE.match(line)
+        if match:
+            found.append((name, match.group("command")))
+            name = ""
+    return found
+
+
+def _commands_of(root: Path, relative: str) -> list[str]:
+    """Every step's ``run`` command in a workflow, as a list."""
+    steps = _steps_of(root, relative)
+    if steps is None:
+        return []
+    return [command for _name, command in steps]
+
+
+def call_site_problems(root: Path) -> list[str]:
+    """Every way a call site fails to call the shared rule.
+
+    Three problems, and the third is the one that matters most:
+
+    1. the workflow does not call the shared module at all -- the rule
+       is not enforced where it is supposed to be;
+    2. a call site that must pass a tag does not -- a release gate
+       that cannot tell the tag from any other string;
+    3. a call site carries its OWN copy of the rule -- an inline
+       implementation of the version rule in the workflow's text.
+
+    Rule 3 is reported even when rule 1 is not: a workflow that calls
+    the shared module AND carries a copy is the worst case, because the
+    copy can be edited to disagree with the module while the call
+    still passes.  The copy is detected by looking for the rule's own
+    vocabulary in the workflow's text -- the things an implementation of
+    the rule has to mention -- rather than for a fixed block of text,
+    so a re-worded copy is still a copy.
+    """
+    problems: list[str] = []
+    for relative, description, requires_tag in CALL_SITES:
+        path = root / relative
+        if not path.is_file():
+            problems.append(
+                "%s: %s is gone, so the release readiness rule it enforces "
+                "cannot be read" % (relative, description)
+            )
+            continue
+        text = path.read_text(encoding="utf-8")
+        steps = _steps_of(root, relative)
+        if steps is None:
+            problems.append(
+                "%s: %s cannot be read, so the release readiness rule it "
+                "enforces is unknown -- an unreadable surface is not a "
+                "clean one" % (relative, description)
+            )
+            continue
+        calls = [step for step in steps if _CALL.search(step[1])]
+        commands = [command for _name, command in steps]
+        if not calls:
+            problems.append(
+                "%s: %s does not call %s, so the release readiness rule is "
+                "not enforced by the one implementation of it"
+                % (relative, description, SHARED_RULE)
+            )
+            # The copy check still runs: a workflow that does NOT call
+            # the shared module may still CARRY the rule, and a copy
+            # that replaced the call is the worst case -- it looks
+            # like the call is there and enforces something else.
+            problems.extend(_copy_problems(commands, relative, description))
+            continue
+        if requires_tag:
+            for step_name, command in calls:
+                if "--tag" not in command:
+                    problems.append(
+                        "%s: %s calls %s without a tag, so it cannot refuse a "
+                        "tag that does not match the aligned version"
+                        % (relative, description, SHARED_RULE)
+                    )
+        problems.extend(_copy_problems(commands, relative, description))
+    return problems
+
+
+#: The vocabulary of an implementation of the release readiness rule.
+#:
+#: An inline copy has to READ the versions, so it mentions either the
+#: component manifests or the TOML parser that reads them, and it has
+#: to COMPARE them, so it mentions a version-shaped string.  A copy that
+#: mentions neither is not a copy of this rule.
+#:
+#: The vocabulary is matched against a STEP's COMMAND, not against the
+#: whole workflow: a workflow that mentions `pyproject.toml` in an
+#: unrelated step -- a step that builds a wheel, say -- is not carrying
+#: a copy of the readiness rule, and a rule that reported it would be a
+#: rule that fires on the wrong surface.
+#:
+#: A step's command has its COMMENT lines stripped, because a workflow
+#: that explains that it once held a copy would otherwise read as one.
+#: The explanation is in the comment above the step that now calls the
+#: shared module.
+_COPY_VOCABULARY = (
+    re.compile(r"\bpyproject\.toml\b"),
+    re.compile(r"\btomllib\b"),
+    re.compile(r"\bproject\[?[\"']version"),
+    re.compile(r"readiness gate\s*:"),
+    re.compile(r"component versions drifted"),
+)
+
+
+def _strip_comments(text: str) -> str:
+    """A command with its comment lines removed."""
+    return "\n".join(
+        line for line in text.splitlines() if not line.strip().startswith("#")
+    )
+
+
+def _copy_problems(
+    commands: list[str],
+    relative: str,
+    description: str,
+) -> list[str]:
+    """Report a workflow that carries its own copy of the rule."""
+    for command in commands:
+        body = _strip_comments(command)
+        if any(pattern.search(body) for pattern in _COPY_VOCABULARY):
+            return [
+                "%s: %s carries its own implementation of the release "
+                "readiness rule; the rule has one implementation, %s, and a "
+                "second copy can be edited to disagree with it while the "
+                "call still passes"
+                % (relative, description, SHARED_RULE)
+            ]
+    return []
 
 
 def names_in(text: str, root: Path) -> set[str]:
@@ -267,6 +508,7 @@ def problems_for(root: Path = ROOT) -> list[str]:
             continue
         found = site_components(path, pattern, root)
         problems.extend(_compare(derived, found, relative, description))
+    problems.extend(call_site_problems(root))
     return problems
 
 
@@ -290,16 +532,29 @@ _CRAFT_COMPONENTS = (
 )
 
 
+def _as_block(command: str) -> str:
+    """A shell command as the body of a YAML block scalar.
+
+    Every line is indented by ten spaces, which is where a step's
+    block-scalar body sits in a real workflow.  The result parses as
+    YAML and yields the command back -- which is what the gate reads.
+    """
+    return "".join("          %s\n" % line for line in command.splitlines())
+
+
 def _craft_tree(
     base: Path,
     components: tuple[str, ...],
     site: tuple[str, ...] | None = None,
     python_site: tuple[str, ...] | None = None,
+    *,
+    release_gate: str | None = None,
+    ci_gate: str | None = None,
 ) -> Path:
-    """A tree with the components and the six publishing sites.
+    """A tree with the components and the publishing sites.
 
-    ``site`` is the set the TEXT sites name (the release workflow's two
-    steps, the install-smoke script and the Makefile) and
+    ``site`` is the set the TEXT sites name (the release workflow's
+    wheel build, the install-smoke script and the Makefile) and
     ``python_site`` is the set the PYTHON sites name (the release check
     and the release test).  They are separate parameters because they
     are separate FAMILIES, and the self-test has to be able to plant a
@@ -307,6 +562,11 @@ def _craft_tree(
     rule in one family could stop firing and the other would cover for
     it, which is the "two guards on one failure mask each other"
     defect.
+
+    ``release_gate`` and ``ci_gate`` are the READINESS-GATE commands the
+    two workflows run.  They are parameters so the self-test can plant a
+    copy, or a missing call, without text surgery -- a case cannot be
+    broken by a replacement that does not land.
 
     It is a parameter rather than text surgery, so the crafted tree is
     written the way a real tree is written -- and a case cannot be
@@ -316,6 +576,10 @@ def _craft_tree(
         site = components
     if python_site is None:
         python_site = components
+    if release_gate is None:
+        release_gate = 'python3 tests/release_check.py --tag "$GITHUB_REF_NAME"'
+    if ci_gate is None:
+        ci_gate = "python3 tests/release_check.py"
     for name in components:
         directory = base / "components" / name
         directory.mkdir(parents=True, exist_ok=True)
@@ -328,41 +592,42 @@ def _craft_tree(
     (base / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
     listed = " ".join(components)
     site_listed = " ".join(site)
+    # The release workflow's READINESS GATE calls the shared module --
+    # it does not name a set.  The crafted tree writes the call the way
+    # the real workflow writes it, so the crafted tree exercises the
+    # same text the gate reads.
+    #
+    # The command is written as a YAML BLOCK SCALAR with its content
+    # indented, because that is what a multi-line command is in a real
+    # workflow -- and a crafted tree whose YAML does not parse would
+    # make every case report "cannot be read", which is a DIFFERENT
+    # problem from the one the case plants.  A case that passes for
+    # the wrong reason is worse than no case.
     (base / ".github" / "workflows" / "release.yml").write_text(
         "jobs:\n"
         "  release:\n"
         "    steps:\n"
         "      - name: Readiness gate\n"
         "        run: |\n"
-        "          python3 - <<'PY'\n"
-        "          for component in (%s):\n"
-        "              pass\n"
-        "          PY\n"
+        "%s"
         "      - name: Build wheels\n"
         "        run: |\n"
         "          for component in %s; do\n"
         "            echo \"$component\"\n"
-        "          done\n" % (listed, listed),
+        "          done\n"
+        % (_as_block(release_gate), site_listed),
         encoding="utf-8",
     )
-    # The two release.yml sites are SEPARATE steps with SEPARATE lists,
-    # so the site under test replaces one of them and the other keeps
-    # the tree's own set.
-    (base / ".github" / "workflows" / "release.yml").write_text(
+    # The CI workflow calls the same module, WITHOUT a tag: it runs on
+    # every push, where there is no tag and the tree carries a `.dev`
+    # version.
+    (base / ".github" / "workflows" / "test.yml").write_text(
         "jobs:\n"
-        "  release:\n"
+        "  documentation:\n"
         "    steps:\n"
-        "      - name: Readiness gate\n"
+        "      - name: The released set carries one aligned version\n"
         "        run: |\n"
-        "          python3 - <<'PY'\n"
-        "          for component in (%s):\n"
-        "              pass\n"
-        "          PY\n"
-        "      - name: Build wheels\n"
-        "        run: |\n"
-        "          for component in %s; do\n"
-        "            echo \"$component\"\n"
-        "          done\n" % (site_listed, site_listed),
+        "%s" % _as_block(ci_gate),
         encoding="utf-8",
     )
     (base / "examples" / "install_smoke.sh").write_text(
@@ -451,6 +716,50 @@ _SELF_TEST_CASES: tuple[
     ),
 )
 
+#: The self-test cases for the CALL family.
+#:
+#: A separate list, for the same reason the set family has two: a defect
+#: planted in one family must not be covered by the other.  A call-site
+#: defect must be reported by the call rule and by NOTHING else, or a
+#: rule in one family could stop firing while the other covered for it.
+#:
+#: Each case names the command the release workflow's readiness gate
+#: runs, the command the CI workflow's step runs, and the TEXT the
+#: report must contain.  The text is required because "the gate said
+#: something" is not a verdict: a case that stops firing for a
+#: DIFFERENT reason still says something, and then it measures nothing.
+#: An empty expected text means "no problem at all".
+_CALL_SELF_TEST_CASES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "both workflows call the shared rule",
+        'python3 tests/release_check.py --tag "$GITHUB_REF_NAME"',
+        "python3 tests/release_check.py",
+        "",
+    ),
+    (
+        "the release workflow carries its own copy of the rule",
+        "python3 - <<'PY'\n"
+        "import tomllib\n"
+        "for component in (\"northstar-alpha\",):\n"
+        "    pyproject = tomllib.loads(component)\n"
+        "PY",
+        "python3 tests/release_check.py",
+        "carries its own implementation of the release readiness rule",
+    ),
+    (
+        "the release workflow calls the shared rule but does not pass a tag",
+        "python3 tests/release_check.py",
+        "python3 tests/release_check.py",
+        "without a tag",
+    ),
+    (
+        "the CI workflow does not call the shared rule",
+        'python3 tests/release_check.py --tag "$GITHUB_REF_NAME"',
+        "python3 -c 'print(1)'",
+        "does not call tests/release_check.py",
+    ),
+)
+
 
 def self_test() -> int:
     """Check that the rules fire on the defects they claim to catch."""
@@ -480,18 +789,45 @@ def self_test() -> int:
                         "; ".join(problems) or "(none)",
                     )
                 )
+    for (
+        name,
+        release_gate,
+        ci_gate,
+        expected_text,
+    ) in _CALL_SELF_TEST_CASES:
+        with tempfile.TemporaryDirectory(prefix="release-call-selftest-") as raw:
+            base = _craft_tree(
+                Path(raw),
+                _CRAFT_COMPONENTS,
+                _CRAFT_COMPONENTS,
+                _CRAFT_COMPONENTS,
+                release_gate=release_gate,
+                ci_gate=ci_gate,
+            )
+            problems = problems_for(base)
+            joined = "; ".join(problems)
+            if expected_text:
+                if expected_text not in joined:
+                    failures.append(
+                        "%s: expected a report containing %r, the gate said: %s"
+                        % (name, expected_text, joined or "(none)")
+                    )
+            elif problems:
+                failures.append(
+                    "%s: expected no problem, the gate said: %s" % (name, joined)
+                )
+    total = len(_SELF_TEST_CASES) + len(_CALL_SELF_TEST_CASES)
     if failures:
         for failure in failures:
             print("RELEASE COMPONENT SET SELF-TEST: %s" % failure, file=sys.stderr)
         print(
             "\n%d of %d self-test case(s) failed."
-            % (len(failures), len(_SELF_TEST_CASES)),
+            % (len(failures), total),
             file=sys.stderr,
         )
         return 1
     print(
-        "release-component-set self-test: %d case(s) passed"
-        % len(_SELF_TEST_CASES)
+        "release-component-set self-test: %d case(s) passed" % total
     )
     return 0
 

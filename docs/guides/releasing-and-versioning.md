@@ -8,23 +8,26 @@ is fully green.
 
 ## The version rule
 
-The five pip-installable components (`northstar-run-contract`,
-`northstar-host`, `northstar-durable-run`, `northstar-agent-interop`,
-`northstar-agent-runtime`) are **released together from one tag and carry one
-version**. `tests/test_release.py` enforces it:
+The **six** pip-installable components (`northstar-run-contract`,
+`northstar-run-evidence`, `northstar-host`, `northstar-durable-run`,
+`northstar-agent-interop`, `northstar-agent-runtime`) are **released
+together from one tag and carry one version**. The set is **derived from
+the tree** — a component directory with a `pyproject.toml` ships a wheel
+and joins the released set — so a component added later is covered
+without anyone editing a list. `tests/test_release.py` enforces the rule:
 
 - every `components/<name>/pyproject.toml` `project.version` parses as
   `major.minor.patch[.devN]`;
-- all five are identical;
+- all six are identical;
 - the runtime's `_version.py` `__version__` equals them (it is what the CLI
   prints and what the MCP handshake advertises);
 - **between releases the aligned version must be dev-suffixed**
   (`0.1.0.dev0`): the working tree is never mistaken for a shipped release.
 
-The `northstar-codex-sidecar` is not pip-packaged (shell + systemd), so it is
-not versioned here; the run-contract's *schema* versions (`northstar.run.v1`,
-`audit.ndjson/1`, ...) are versioned independently of software releases by
-design.
+The `northstar-codex-sidecar` and `northstar-egress-sidecar` are not
+pip-packaged (shell + systemd), so they are not versioned here; the
+run-contract's *schema* versions (`northstar.run.v1`, `audit.ndjson/1`,
+...) are versioned independently of software releases by design.
 
 ## The release readiness gate ("only when it is ready")
 
@@ -41,7 +44,7 @@ these hold. Work through the checklist; only then drop the `.dev` suffix:
       `--version` + `tools` + governance bench). Also import each public
       module from `/tmp` and run one offline `sdk.run()` if you are cutting
       a tagged release.
-- [ ] Version alignment: all five `pyproject.toml` + `_version.py` carry the
+- [ ] Version alignment: all six `pyproject.toml` + `_version.py` carry the
       same **plain** `major.minor.patch` (no `.dev` suffix) — the gate
       refuses dev-suffixed tags outright.
 - [ ] `CHANGELOG.md` has a release section for this version describing what
@@ -53,9 +56,22 @@ these hold. Work through the checklist; only then drop the `.dev` suffix:
 Automated backstop in `release.yml`: dev-suffix → refuse; tag name ≠
 `v<aligned version>` → refuse; stale docs → refuse.
 
+**The rule has one implementation.** `tests/release_check.py` holds it, and
+both workflows call it — the CI step "The released set carries one aligned
+version" (`test.yml`) on every push, and the release workflow's readiness
+gate (`release.yml`) with `--tag "$GITHUB_REF_NAME"` on a tag push. The
+release workflow used to carry its **own** copy of the rule, in a heredoc
+inside the readiness-gate step, and that copy was a second, separately
+written implementation: it enumerated the components **by hand** instead of
+deriving them, and it never checked the runtime's `_version.py` against the
+components' `pyproject.toml` versions — so the copy that actually guarded a
+release was **weaker** than the module CI ran on every push.
+`scripts/check-release-component-set.py` requires both call sites to call
+the shared module and neither to carry a copy.
+
 ## Cutting a release (only after the checklist is green)
 
-1. **Bump**: change all five `pyproject.toml` versions and the runtime
+1. **Bump**: change all six `pyproject.toml` versions and the runtime
    `_version.py` from `0.1.0.dev0` to the plain new version; write the
    `CHANGELOG.md` release section.
 2. **Verify locally**:

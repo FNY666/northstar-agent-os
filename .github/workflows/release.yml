@@ -87,32 +87,25 @@ jobs:
         # refuse a tag that does not match the aligned version, and refuse a
         # stale documentation build. Everything else (unit tests, guards,
         # packaging smokes) already ran green on this push in test.yml.
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import re, tomllib
-          from pathlib import Path
-          import os
-          tag = os.environ["GITHUB_REF_NAME"]
-          versions = {}
-          for component in ("northstar-run-contract", "northstar-run-evidence", "northstar-host",
-                            "northstar-durable-run", "northstar-agent-interop",
-                            "northstar-agent-runtime"):
-              pyproject = tomllib.loads((Path("components") / component / "pyproject.toml").read_text())
-              versions[component] = pyproject["project"]["version"]
-          if len(set(versions.values())) != 1:
-              raise SystemExit(f"readiness gate: component versions drifted: {versions}")
-          version = next(iter(set(versions.values())))
-          if re.search(r"\.dev\d*", version):
-              raise SystemExit(
-                  f"readiness gate: refusing to release pre-release version {version!r}; "
-                  "drop the .dev suffix only when the release checklist in "
-                  "docs/guides/releasing-and-versioning.md is fully green"
-              )
-          if tag != "v" + version:
-              raise SystemExit(f"readiness gate: tag {tag!r} does not match the aligned version v{version}")
-          print(f"readiness gate passed: releasing {version}")
-          PY
+        #
+        # The rule is NOT written here.  This step used to carry a heredoc
+        # Python that re-implemented the whole rule -- and that copy was a
+        # SECOND, SEPARATELY WRITTEN implementation of the rule
+        # `tests/release_check.py` already implements and CI runs on every
+        # push.  The copy enumerated the six components BY HAND instead of
+        # deriving them, and it never checked the runtime's `_version.py`
+        # against the components' `pyproject.toml` versions, so the copy
+        # that actually guarded a release was WEAKER than the module the CI
+        # ran on every push.  One rule, one implementation, two call sites:
+        # this step calls the same module the CI step calls, with the tag it
+        # is releasing.
+        #
+        # `--tag` makes the check FAIL on a dev-suffixed version and on a
+        # tag that does not match the aligned version, so the gate still
+        # refuses a premature release.  The tree's working tree carries
+        # `.dev0`, so a tag push from an unbumped tree is refused here --
+        # which is the point.
+        run: python3 tests/release_check.py --tag "$GITHUB_REF_NAME"
       - name: Documentation verify
         run: python3 tests/docbuild.py verify
       - name: Build wheels

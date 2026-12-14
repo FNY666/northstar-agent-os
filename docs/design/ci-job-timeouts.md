@@ -74,7 +74,7 @@ workloads:
 | `test` | ~3 min | **30 min** | 10× |
 | `agent-runtime` | ~8 min | **45 min** | 5.7× |
 | `documentation` | 64.4 s + 6.1 s | 15 min | unchanged |
-| `release` (in `release.yml`) | 3.2 s + 14.7 s (six wheels) + 7.6 s | **15 min** | unchanged |
+| `release` (in `release.yml`) | 3.2 s + 14.7 s (six wheels) + 7.6 s + 0.2 s | **15 min** | unchanged |
 
 The `agent-runtime` job's 8 minutes is the sum of two measured runs:
 

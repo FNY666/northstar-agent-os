@@ -216,6 +216,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-36 | The `Semgrep ruleset can fire` step in the `documentation` job could **never pass**: it shelled out to `semgrep`, which is **not on the GitHub runner image** (the `actions/runner-images` Ubuntu 24.04 and 22.04 toolsets contain zero occurrences of "semgrep"), and no job installed it -- so the step died with exit 2 **before it planted anything**, at position 7 of 21, and every gate after it never ran. The gate that already knew this shape -- "a `run:` step that shells out to a tool the job never installs" -- checked only `trivy`, and skipped container jobs entirely | **P2** | **fixed** -- the step runs in the **pinned semgrep container** (the same image the `semgrep` job scans with), the gate declares its tool requirement in its own source so the contracts gate can read it, and the contracts gate now refuses a step that runs a tool the job does not provide **at that step** |
 | CI-37 | The released set was enumerated **by hand in five places** -- the release workflow's readiness gate, its wheel build, the install-smoke script, the release check and the release test -- and one of those enumerations was already **wrong**: `tests/release_check.py` named **five** components while `release.yml` published **six**. `northstar-run-evidence` was built, wheel-installed and published, and **no version check covered it**. Worse, the check that names the set was run by **nothing**: no CI step, no importer, and no `make` target -- while three documents promised `make release-check` | **P2** | **fixed** -- the set is derived **once**, from the tree, and every site reads it or is checked against it by a new gate, `scripts/check-release-component-set.py`, which refuses a site that names a different set (including one that names **none**) |
 | CI-38 | The **guard-reverting harness** -- `tools/verify_invariants.py`, the `Guard verification` step -- could report a guard as **covered by a suite that never ran**. It read a non-zero exit as "the test caught it", and a module that raises on import produces exactly that: `unittest` exits 1 with `ERROR: <name> (unittest.loader._FailedTest.<name>)` and no test ever executed. It also named each guard's **witness** -- the test that is supposed to notice -- and one witness was in a file the guard's own pattern **never collects** (`test_plugin_install.py` against the pattern `test_plugin_manifest*`), so the mismatch could only be a printed note. And the baseline ran **last**, after every mutation had been judged | **P2** | **fixed** -- a run is judged by what it names, not by its exit code: a collection error is `ERRORED` (neither a pass nor a catch), a witness the pattern cannot collect is a **failure**, the registry is checked before any mutation runs, and the baseline is taken over **each guard's own pattern** and **before** the mutations it justifies |
+| CI-39 | The release workflow's readiness gate was a **second, separately written copy** of the release rule, inside the one workflow that carries `contents: write`. The copy enumerated the six components **by hand** instead of deriving them, and it never checked the runtime's `_version.py` against the components' `pyproject.toml` versions -- so the copy that actually guarded a release was **weaker** than the module CI ran on every push. A **seventh** component would have been published and version-checked by nobody, and a runtime `_version.py` that disagreed with the components would have passed the gate | **P2** | **fixed** -- the rule has ONE implementation, `tests/release_check.py`, and both workflows call it (the CI step on every push, the release gate with `--tag` on a tag push). The gate now requires both call sites to call it, requires the release call site to pass a tag, and reports a workflow that carries its own copy |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -1294,12 +1295,16 @@ the crafted tree made both families report the same defect and the text
 family's rule was covered by the Python family's. That is what
 separating the two families in the self-test fixed.
 
-**What else was measured.** The release workflow's readiness gate is a
+**What else was measured.** The release workflow's readiness gate was a
 **second, separately written copy** of the same rule, in the same
-file, in a heredoc. It is not touched here: it is a step inside the
-one workflow that carries `contents: write`, and replacing it is a
-separate change. The gate covers it -- it is one of the six sites, and
-the gate reads its names -- so a drift in it is now reported.
+file, in a heredoc. It was not touched by this slice -- it is a step
+inside the one workflow that carries `contents: write`, and replacing it
+is a separate change. The gate covered it -- it was one of the six
+sites, and the gate read its names -- so a drift in it was reported.
+
+**That separate change was made**, and it is CI-39: the copy is gone, the
+step calls the shared module, and the gate's new **call family** requires
+both call sites to call it and neither to carry a copy.
 
 The `Makefile`'s `install` target also names the six components, and
 the gate reads it. **A `make release-check` target was written and then
@@ -1460,6 +1465,164 @@ unchanged -- CI-9 (branch protection, finding-only: the API answers
 CI-34 (the TypeScript face is never type-checked -- a decision, not a
 mechanical fix), and the transitive-pin and sibling-version items, which need
 the index or a publish and are therefore not closable offline.
+
+## CI-39 — The release gate was a second copy of the rule, and the weaker one
+
+**The finding.** CI-37 closed the *set* drift: the released set is derived
+once, from the tree, and every site that publishes a wheel agrees with it.
+It left one site in place that the fix had to work around rather than
+close. The release workflow's **readiness gate** still carried its own
+list:
+
+```yaml
+      - name: Readiness gate
+        run: |
+          python3 - <<'PY'
+          for component in ("northstar-run-contract", "northstar-run-evidence",
+                            "northstar-host", "northstar-durable-run",
+                            "northstar-agent-interop", "northstar-agent-runtime"):
+              pyproject = tomllib.loads((Path("components") / component / "pyproject.toml").read_text())
+              versions[component] = pyproject["project"]["version"]
+          ...
+          PY
+```
+
+That is a **second, separately written implementation of the release
+rule** -- the rule `tests/release_check.py::validate_versions` already
+implements, and that the CI step "The released set carries one aligned
+version" runs on **every push**. CI-37 could not read that site as a
+*derived* site, so the set gate kept reading it as a *text* site: the
+pattern `for component in \(([^)]*)\):` exists only because the copy
+enumerated the set.
+
+**Why the copy was the weaker one.** Two differences, both measured:
+
+1. **The copy enumerated the set by hand.** It named six components.
+   A **seventh** component added to the tree would have been published
+   and version-checked by **nobody** -- measured on a scratch tree
+   carrying a seventh `pyproject.toml`: the shared rule reports
+   `northstar-seventh` among the versions it checks, and the copy's
+   tuple does not contain it.
+2. **The copy never checked the runtime's `_version.py`.** It read the
+   components' `pyproject.toml` versions and compared them with each
+   other; it never compared `components/northstar-agent-runtime/_version.py`
+   with them. That file is the single source the CLI prints and the MCP
+   handshake advertises. Measured on a scratch tree whose `_version.py`
+   said `0.9.9` while every component said `0.2.0`:
+
+   ```
+   OLD COPY:  readiness gate passed: releasing 0.2.0      (exit 0)
+   NEW RULE:  ERROR: runtime _version.py does not match
+                   northstar-agent-runtime: '0.9.9' != '0.2.0'   (exit 1)
+   ```
+
+So the copy that actually guarded a release was **weaker** than the
+module CI ran on every push -- and the two could agree with each other
+while both were wrong.
+
+**The fix.** One rule, one implementation, two call sites. The
+readiness gate's step is now:
+
+```yaml
+      - name: Readiness gate
+        run: python3 tests/release_check.py --tag "$GITHUB_REF_NAME"
+```
+
+**The semantics are preserved, and fail-closed.** `--tag` makes the
+shared rule refuse a dev-suffixed version and a tag that does not match
+the aligned version -- the same two refusals the copy made, measured:
+
+| tree | shared rule | the copy it replaced |
+|---|---|---|
+| `.dev0` tree, tag `v0.1.0` | **exit 1** -- dev version | exit 1 -- dev version |
+| `.dev0` tree, tag `v0.1.0.dev0` | **exit 1** -- dev version | exit 1 -- dev version |
+| bumped `0.2.0` tree, tag `v0.2.0` | **exit 0** -- `release-check: OK` | exit 0 -- passed |
+| bumped `0.2.0` tree, `_version.py` `0.9.9` | **exit 1** -- mismatch | **exit 0** -- passed |
+| bumped `0.2.0` tree plus a seventh component | covered | **not covered** |
+
+The one difference is the strengthening: the shared rule refuses two
+trees the copy accepted, and both refusals are the rule the copy was
+supposed to be enforcing.
+
+**The gate.** `scripts/check-release-component-set.py` gained a **call
+family** beside its set families, with three rules:
+
+1. a call site that does not call the shared module is a problem --
+   the rule is not enforced by the one implementation of it;
+2. a call site that must pass a tag and does not is a problem -- a
+   release gate that cannot tell the tag from any other string checks
+   the version alignment and refuses nothing about the tag;
+3. a workflow that carries its own copy of the rule is a problem, even
+   when it also calls the shared module -- a copy that replaced the
+   call can be edited to disagree with the module while the call still
+   passes.
+
+Rule 3 detects a copy by the **vocabulary** an implementation of the
+rule has to mention (the component manifests, the TOML parser that
+reads them, the version key, the rule's own error strings), matched
+against a **step's command** with the comments stripped -- so a
+re-worded copy is still a copy, a workflow that explains in a comment
+that it once held a copy is not one, and an unrelated step that mentions
+a manifest is not one either.
+
+The gate reads the workflows by **parsing** them, not by line-scanning:
+a line-scanner has to re-implement indentation, block scalars and
+quoting to find a step's command, and every one of those is a place
+where the scanner answers a different question than the runner does.
+
+**The teeth.** `tests/test_release_component_set.py` grew from **8** tests
+to **19**. Each rule has a test that fails without it, and each of the
+rule's own refusals has a test: both call sites call the one
+implementation; the release call site passes a tag and the CI one does
+not; neither workflow carries a copy; a workflow that carries a copy is
+reported; a **re-worded** copy is still a copy; a workflow that only
+calls the shared rule is **not** a copy; an unrelated step that mentions
+a manifest is **not** a copy; the shared rule refuses a dev-suffixed tag
+release, a tag that does not match, drifted component versions, and a
+runtime `_version.py` that does not match.
+
+The gate's own **self-test** grew from **7** cases to **11** -- the four
+new ones plant a copy, a missing tag, a missing call and a clean tree
+against a crafted tree, and each asserts the **text** the report must
+contain rather than merely that the gate said something. A case that
+stops firing for a different reason still says something, and then it
+measures nothing.
+
+**Mutation teeth** -- ten mutations, each against the gate's and the
+rule's own branches:
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | the copy rule is dropped entirely | **fires** |
+| M2 | the copy vocabulary is narrowed to one literal | **fires** |
+| M3 | the missing-call rule is dropped | **fires** |
+| M4 | the missing-tag rule is dropped | **fires** |
+| M5 | the workflow calls the rule but without the tag | **fires** |
+| M6 | the workflow carries the rule AND a real copy | **fires** |
+| M7 | the shared rule stops checking the runtime `_version.py` | **fires** |
+| M8 | the shared rule stops refusing a dev-suffixed tag release | **fires** |
+| M9 | the shared rule stops refusing a tag mismatch | **fires** |
+| M10 | the copy rule is unscoped (reports the whole workflow) | **fires** |
+
+Each turns the teeth red (or the gate red, or the self-test red); the
+tree was restored to green after each.
+
+**What else was measured.** The release job's measured workload gains
+**0.2 s** (the shared check), so its 15-minute limit is unchanged. The
+release workflow has **no** `defaults.run.working-directory`, so the
+step runs at the workspace root, where `tests/release_check.py` resolves
+-- measured from two different working directories, and both refuse a
+`.dev0` tree.
+
+**What is still open.** The `make release-check` promise in three
+documents, for the reason given above -- the Makefile is not in the
+report's scope claim, and touching it adds a failing line to another
+window's report. The open items of this audit are otherwise unchanged --
+CI-9 (branch protection, finding-only: the API answers `GET /rulesets`
+with `[]` and `GET /branches/main/protection` with 401), CI-34 (the
+TypeScript face is never type-checked -- a decision, not a mechanical
+fix), and the transitive-pin and sibling-version items, which need the
+index or a publish and are therefore not closable offline.
 
 ## CI-1 — The Scorecard job could not start
 
@@ -3200,6 +3363,7 @@ diffing the two failing sets — **identical**.
 | **CI-36 — the semgrep ruleset step runs in a container now** | **fixed here, still untested on GitHub** | the step was moved from the bare runner into the **pinned** `semgrep/semgrep@sha256:6b9720fe...` image (the same one the `semgrep` job scans with), so the ruleset is checked against the semgrep that scans the repository. The gate reads the ruleset with `ruamel.yaml` (the image has no PyYAML), and the image is pulled on the runner, so the step needs the runner's Docker daemon -- available on the hosted runner, and the reason the step is **not** marked `container:` |
 | **`tests/release_check.py` omits a released component** | **fixed** (CI-37) | the release check's `PACKAGED` tuple listed **five** components while `release.yml` publishes **six**: `northstar-run-evidence` was built and released and was **not** in the tuple, so nothing checked that component's version alignment. The set is now **derived** from the tree (`tests/release_components.py`), the check reads it, and `scripts/check-release-component-set.py` requires every site that publishes a wheel to agree with it |
 | **The guard-reverting harness could pass on a suite that never ran** | **fixed** (CI-38) | `tools/verify_invariants.py` read a non-zero exit as "the mutation was caught", and a module that raises at import produces exactly that (exit 1, `unittest.loader._FailedTest`, no test executed). It also named a witness in a file its own pattern never collected (`test_plugin_install.py` against `test_plugin_manifest*`) and said so only in a note, and it took the baseline **last** over the **whole suite** -- which times out at 404 s against the inner `timeout=300`, so the baseline **always** failed to run. The run is now judged by what it **names** (a collection error is `ERRORED`, not a catch), an unreachable witness is a **failure** checked before any mutation runs, and the baseline is taken over **each guard's own pattern**, **first** |
+| **The release gate was a second copy of the rule, and the weaker one** | **fixed** (CI-39) | the release workflow's readiness gate carried its own heredoc implementation of the release rule -- a **second, separately written** copy of what `tests/release_check.py` implements and CI runs on every push. It enumerated the six components **by hand** (so a seventh would be published and version-checked by nobody) and never checked the runtime's `_version.py` against the components' `pyproject.toml` versions (so a `_version.py` that disagreed passed the gate that guarded the release -- measured). The rule now has **one** implementation and **two** call sites, and `scripts/check-release-component-set.py` requires both to call it, requires the release one to pass a tag, and reports a workflow that carries a copy |
 | **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |
 | **CI-34 — the TypeScript face is never type-checked** | open, finding only | `sdk-ts/tsconfig.json` carries `strict: true` and `package.json` declares a `typecheck` script (`tsc --noEmit`), but **no workflow runs it** and `typescript` is not a dependency -- so nothing type-checks the TypeScript sources today. Fixing it means adding `typescript` to `devDependencies`, which means a lockfile, which means the CI step must install from it -- and that would give up the "installs nothing" property CI-33 enforces. It needs a decision about which is worth more, not a mechanical fix |
 | **Build-constraint refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --allow-unsafe --output-file build-constraints.lock build-constraints.in` from the repository root, with pip-tools 7.7.0 and pip 26.3.1. `--allow-unsafe` is required: pip-compile refuses to pin `pip` and `setuptools` without it, and those are the two packages the lock exists for |

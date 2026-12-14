@@ -204,5 +204,245 @@ class ReleaseComponentSetTests(unittest.TestCase):
         )
 
 
+class SingleRuleTests(unittest.TestCase):
+    """The release readiness rule has ONE implementation.
+
+    The release workflow used to carry its own copy of the rule -- a
+    heredoc Python inside its readiness-gate step -- and that copy was a
+    second, SEPARATELY WRITTEN implementation of the rule
+    ``tests/release_check.py`` already implements and CI runs on every
+    push.  The copy enumerated the six components BY HAND instead of
+    deriving them, and it never checked the runtime's ``_version.py``
+    against the components' ``pyproject.toml`` versions.
+
+    So the copy that actually guarded a release was WEAKER than the
+    module the CI ran on every push, and the two could agree with each
+    other while both were wrong.  One rule, one implementation, two call
+    sites.
+    """
+
+    def test_both_call_sites_call_the_one_implementation(self):
+        # The requirement is that the step's COMMAND runs the shared
+        # module.  A workflow that re-implements the rule names no
+        # module, so it fails this -- which is the point.
+        gate = _load_gate()
+        problems = gate.call_site_problems(ROOT)
+        self.assertEqual(
+            problems,
+            [],
+            "the release readiness rule is not enforced by one "
+            "implementation:\n  " + "\n  ".join(problems),
+        )
+
+    def test_the_release_workflow_calls_the_shared_rule_with_the_tag(self):
+        # A release gate that cannot tell the tag from any other string
+        # checks the version alignment and refuses nothing about the
+        # tag.  The CI call site must NOT pass a tag -- it runs on every
+        # push, where there is no tag and the tree carries a `.dev`
+        # version -- so the requirement is split by call site, not
+        # applied to both.
+        gate = _load_gate()
+        calls = {}
+        for relative, description, requires_tag in gate.CALL_SITES:
+            steps = gate._steps_of(ROOT, relative)
+            self.assertIsNotNone(steps, "%s cannot be read" % relative)
+            found = [
+                command for _name, command in steps
+                if gate._CALL.search(command)
+            ]
+            self.assertTrue(
+                found,
+                "%s does not call %s" % (relative, gate.SHARED_RULE),
+            )
+            calls[relative] = found
+        release_calls = calls[".github/workflows/release.yml"]
+        self.assertTrue(
+            any("--tag" in command for command in release_calls),
+            "the release workflow's readiness gate calls %s without a tag"
+            % gate.SHARED_RULE,
+        )
+        ci_calls = calls[".github/workflows/test.yml"]
+        self.assertFalse(
+            any("--tag" in command for command in ci_calls),
+            "the CI release step passes a tag, so it would refuse every "
+            "push: the working tree carries a .dev version and there is "
+            "no tag",
+        )
+
+    def test_neither_workflow_carries_its_own_copy_of_the_rule(self):
+        # The copy is the defect, so it is checked on its own: a
+        # workflow that calls the shared module AND carries a copy is
+        # the worst case, because the copy can be edited to disagree
+        # with the module while the call still passes.
+        gate = _load_gate()
+        for relative, description, _requires_tag in gate.CALL_SITES:
+            problems = gate._copy_problems(
+                gate._commands_of(ROOT, relative),
+                relative,
+                description,
+            )
+            self.assertEqual(
+                problems,
+                [],
+                "%s carries its own implementation of the release "
+                "readiness rule:\n  " % relative + "\n  ".join(problems),
+            )
+
+    def test_a_workflow_that_carries_a_copy_is_reported(self):
+        # THE TOOTH for the copy rule.  The gate must report a workflow
+        # that carries the rule's own vocabulary -- it has to read the
+        # component manifests, and it has to compare versions.
+        gate = _load_gate()
+        copy = (
+            "jobs:\n"
+            "  release:\n"
+            "    steps:\n"
+            "      - name: Readiness gate\n"
+            "        run: |\n"
+            "          python3 - <<'PY'\n"
+            "          import tomllib\n"
+            "          for component in (\"northstar-alpha\",):\n"
+            "              pyproject = tomllib.loads(component)\n"
+            "          PY\n"
+        )
+        problems = gate._copy_problems(
+            [copy], ".github/workflows/release.yml", "the release workflow"
+        )
+        self.assertTrue(
+            problems,
+            "the gate found no problem with a workflow that carries its "
+            "own copy of the release readiness rule",
+        )
+        self.assertIn("carries its own implementation", problems[0])
+
+    def test_a_re_worded_copy_is_still_a_copy(self):
+        # The copy is detected by the VOCABULARY an implementation of
+        # the rule has to mention, not by a fixed block of text -- so a
+        # copy that is written differently is still a copy.
+        gate = _load_gate()
+        copy = (
+            "jobs:\n"
+            "  release:\n"
+            "    steps:\n"
+            "      - name: Gate\n"
+            "        run: |\n"
+            "          python3 -c \"import tomllib; "
+            "print(tomllib.loads(open('components/northstar-agent-runtime/"
+            "pyproject.toml').read()))\"\n"
+        )
+        problems = gate._copy_problems(
+            [copy], ".github/workflows/release.yml", "the release workflow"
+        )
+        self.assertTrue(
+            problems,
+            "a re-worded copy of the rule was not detected, so a copy "
+            "only has to look like the one that was removed",
+        )
+
+    def test_a_workflow_that_only_calls_the_shared_rule_is_not_a_copy(self):
+        # The CONTROL: the gate must not report the real workflows,
+        # which explain in their comments that they once held a copy.
+        # The explanation is in a comment, and a comment is not a copy.
+        gate = _load_gate()
+        for relative, description, _requires_tag in gate.CALL_SITES:
+            problems = gate._copy_problems(
+                gate._commands_of(ROOT, relative),
+                relative,
+                description,
+            )
+            self.assertEqual(problems, [])
+
+    def test_an_unrelated_step_that_mentions_a_manifest_is_not_a_copy(self):
+        # The copy rule is SCOPED to a step's command: a workflow that
+        # mentions `pyproject.toml` in an unrelated step -- a step that
+        # builds a wheel, say -- is not carrying a copy of the readiness
+        # rule.  A rule that reported it would fire on the wrong
+        # surface, and a gate that fires on the wrong surface is a gate
+        # that gets switched off.
+        gate = _load_gate()
+        commands = [
+            "python3 tests/release_check.py --tag \"$GITHUB_REF_NAME\"",
+            "for component in %s; do\n"
+            "  python -m pip wheel --no-deps \"components/$component\"\n"
+            "done" % " ".join(sorted(gate.release_components.component_names())),
+        ]
+        problems = gate._copy_problems(
+            commands, ".github/workflows/release.yml", "the release workflow"
+        )
+        self.assertEqual(
+            problems,
+            [],
+            "a step that mentions a component manifest was reported as a "
+            "copy of the release readiness rule: %s" % problems,
+        )
+
+    def test_the_shared_rule_refuses_a_dev_suffixed_tag_release(self):
+        # The SEMANTICS the workflow's copy enforced, now enforced by
+        # the one implementation.  A tag release of a dev-suffixed
+        # version must be refused -- this is the "no premature
+        # releases" bar, and it is the whole point of the gate.
+        import release_check
+
+        errors = release_check.validate_versions(
+            {"northstar-agent-runtime": "0.1.0.dev0"},
+            "0.1.0.dev0",
+            tag="v0.1.0.dev0",
+        )
+        self.assertTrue(
+            any("development version" in error for error in errors),
+            "the shared rule accepted a dev-suffixed tag release: %s"
+            % errors,
+        )
+
+    def test_the_shared_rule_refuses_a_tag_that_does_not_match(self):
+        import release_check
+
+        errors = release_check.validate_versions(
+            {"northstar-agent-runtime": "0.1.0"},
+            "0.1.0",
+            tag="v0.2.0",
+        )
+        self.assertTrue(
+            any("does not match aligned version" in error for error in errors),
+            "the shared rule accepted a tag that does not match the "
+            "aligned version: %s" % errors,
+        )
+
+    def test_the_shared_rule_refuses_drifted_component_versions(self):
+        import release_check
+
+        errors = release_check.validate_versions(
+            {
+                "northstar-agent-runtime": "0.1.0",
+                "northstar-host": "0.2.0",
+            },
+            "0.1.0",
+        )
+        self.assertTrue(
+            any("drifted" in error for error in errors),
+            "the shared rule accepted drifted component versions: %s"
+            % errors,
+        )
+
+    def test_the_shared_rule_refuses_a_runtime_version_that_does_not_match(self):
+        # The check the workflow's copy NEVER made.  Its copy read the
+        # components' pyproject versions and compared them with each
+        # other; it never compared the runtime's `_version.py` with
+        # them.  So a tree whose `_version.py` disagreed -- the version
+        # the CLI prints and the MCP handshake advertises -- passed the
+        # gate that guarded the release.
+        import release_check
+
+        errors = release_check.validate_versions(
+            {"northstar-agent-runtime": "0.1.0"},
+            "0.1.0.dev0",
+        )
+        self.assertTrue(
+            any("_version.py does not match" in error for error in errors),
+            "the shared rule accepted a runtime _version.py that does not "
+            "match the components: %s" % errors,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
