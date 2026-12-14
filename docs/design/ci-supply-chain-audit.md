@@ -219,6 +219,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-39 | The release workflow's readiness gate was a **second, separately written copy** of the release rule, inside the one workflow that carries `contents: write`. The copy enumerated the six components **by hand** instead of deriving them, and it never checked the runtime's `_version.py` against the components' `pyproject.toml` versions -- so the copy that actually guarded a release was **weaker** than the module CI ran on every push. A **seventh** component would have been published and version-checked by nobody, and a runtime `_version.py` that disagreed with the components would have passed the gate | **P2** | **fixed** -- the rule has ONE implementation, `tests/release_check.py`, and both workflows call it (the CI step on every push, the release gate with `--tag` on a tag push). The gate now requires both call sites to call it, requires the release call site to pass a tag, and reports a workflow that carries its own copy |
 | CI-40 | The advisory gate read **three requirement files named by hand**, while the file that decides **what CI installs** -- `requirements-lock.in` -- was read by a DIFFERENT gate and never tied to that list. So a requirement file CI installs but the hand-written list does not name was checked by **nobody**, and the lock's input's **own** bare requirements were not a declaration surface at all. Measured: a fourth requirement file carrying `opentelemetry-api>=1.20` (two recorded advisories), named by the lock's input, left the advisory gate printing "every declared dependency's floor ... excludes the versions the recorded advisories affect" and **exiting 0**; a bare `opentelemetry-api>=1.20` added to the lock's input did the same | **P2** | **fixed** -- the requirement files are **derived from the lock's input** at call time, the lock's input's own requirements are a **declaration surface** held to the same advisory table, and a requirement file the lock's input names but that is absent is reported. The floor rule was also found to be written **three times** in the gate; it is now **one** rule with the wording as a parameter |
 | CI-41 | The advisory table named only the packages the repository **DECLARES**, while the lock pins the packages it **INSTALLS** -- and the second set is the larger one. So the table could not be kept current by hand, and the packages it did NOT name were exactly the packages CI installs and nobody checks: `httpx2` (five advisories), `idna`, `anyio` and `h11` were pinned by the lock and in no table at all. Measured: with `httpx2==2.10.0` in the runtime's lock, the advisory gate printed its clearance line and **exiting 0**, and so did the drift gate and the build gate. Separately, a package name was normalised on **one side** of every comparison and not the other, so a lock that pins `opentelemetry_api` (which pip indexes as `opentelemetry-api`, PEP 503) was read as a DIFFERENT package -- one no table names -- and escaped every rule. Measured: `opentelemetry_api==1.45.0` in the runtime's lock, `setup_tools==70.0.0` in the build lock and `PyYAML==5.0` in the build input each left the advisory gate **exiting 0**. Third: a **version constraint on a sibling component** passed EVERY gate and CI FAILED, because the sibling is installed by local path at the tree's version `0.1.0.dev0`, which does not satisfy `>=0.1.0` | **P2** | **fixed** -- the table now names **every** package the two locks pin (29 + 4) and a rule refuses a pin the table does not name; every lookup normalises the name on **both** sides, each side by its own helper; a sibling constraint is checked against the version this tree declares; and the table is kept current by a **command** (`scripts/refresh-advisory-table.py`) rather than by hand |
+| CI-42 | The command that keeps the advisory table current could write a table the gate would still **clear**. Three holes, all measured on a crafted tree: (1) a **degraded answer** emptied a table entry -- the OSV API answers `{}` for a package with no advisory AND `{}` for a package that does not exist, byte-identical -- so a loss looked exactly like "no advisory", the refresh wrote it, and the gate then reported `[]` for a pin of `httpx2==2.10.0` and **exited 0**; (2) the **extras marker** is not part of a distribution's name -- pip installs `httpx2`, not `httpx2[http2]` -- so the gate's DECLARATION path stripped it and its LOCK path did not, and the refresh had a **third** copy of the rule: a lock pinning `httpx2[http2]==2.10.0` reported **nothing** while the same pin without the marker was reported three times; (3) a response that is **not an answer** -- a body that is not an object, or an object with no `vulns` key -- was read as "no advisory", recording a lookup that never happened | **P2** | **fixed** -- an advisory may leave the table only when the answer **explains** it (the answer says it is withdrawn, or a human names it with `--accept-removal`), so a loss is refused and nothing is written; the name rule lives in the **gate** and the refresh takes it from there; a non-answer is refused; and the empty object `{}` is still read as the legitimate "no advisory" answer |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -2045,6 +2046,181 @@ CI-9 (branch protection, finding-only) or CI-34 (the TypeScript face
 is never type-checked -- a decision, not a mechanical fix). The
 transitive-pin and sibling-version items are closed by this slice.
 
+## CI-42 — The command that keeps the advisory table current could write a table the gate would still clear
+
+**The finding.** CI-41 closed the hole that made the advisory table
+impossible to keep current by hand, and it shipped the fix as a
+**command**: `scripts/refresh-advisory-table.py` reads the OSV API for
+every package the two locks pin and rewrites the two tables in the
+gate's source. A command that writes a security table is a place where
+the table can be emptied without anyone noticing -- and this one could.
+
+The gate itself was sound. The command was the hole: it took the API's
+answer and wrote it into the table, and it took the package's name from
+**its own** copy of a rule the gate also had. Three distinct ways to
+write a table the gate still clears, all measured before they were
+closed.
+
+**Measured, before this fix.**
+
+**1. A degraded answer emptied an entry.** The OSV API answers `{}`
+for a package that has no advisory, and `{}` for a package that does
+not exist -- **byte-identical**, measured. So a degraded answer, a
+truncated response, or an answer about a different package is
+**indistinguishable** from "no advisory", and the refresh wrote it into
+the table. With `httpx2`'s five advisories gone:
+
+```
+$ # the refresh, with an API that answers {} for everything
+$ python3 scripts/refresh-advisory-table.py
+rewrote the advisory tables in .../check-dependency-advisories.py
+$ echo $?
+0
+$ python3 scripts/check-dependency-advisories.py
+every declared dependency's floor, and every lock pin, excludes the versions the recorded advisories affect
+$ echo $?
+0
+```
+
+The table now says `"httpx2": []`, and the lock pins `httpx2==2.10.0` --
+below all five fixes (2.10.0, 2.12.0, 2.10.0, 2.11.0, 2.11.0). The
+gate clears it. **A table that lost an advisory clears a pin the
+advisory affects**, and nothing about the write said so.
+
+**2. The extras marker was a third copy of the name rule.** An extras
+marker is not part of a distribution's name: pip installs `httpx2`, not
+`httpx2[http2]`, and there is no distribution called the latter -- so
+the index answers "no advisory" for it, exactly as it does for a
+package that does not exist. The gate's **declaration** path already
+stripped the marker (`packaging`'s `Requirement.name` does); the gate's
+**lock** path did not, because it split the line on `==` and kept
+whatever was on the left. So the two paths disagreed about the name of
+the same pin, and the refresh -- which had a third copy of the rule
+again -- looked up `httpx2[http2]` and wrote an empty entry for it,
+while the real `httpx2` entry went unconsulted.
+
+Measured, on the pre-fix tree:
+
+```
+$ python3 -c "...gate._locked_problems_for('httpx2[http2]==2.10.0\n')"
+[]                                          # the marker pin: NOTHING
+$ python3 -c "...gate._locked_problems_for('httpx2==2.10.0\n')"
+[three advisories]                          # the same pin, without the marker
+```
+
+**3. A response that was not an answer was read as "no advisory".** A
+body that is not an object, or an object with no `vulns` key, is a
+*different response* -- a quota message, an error page, a proxy's
+interstitial. Reading it as "no advisory" records a lookup that never
+happened.
+
+**What was measured and is NOT a hole.** The interrupted refresh. The
+refresh writes the gate's whole file in ONE `write_text`, so the two
+tables cannot be half-written; a crash mid-write leaves a syntactically
+broken gate, which fails loudly -- measured: a truncated gate exits 1
+with a `SyntaxError`. That is loud, so it is not a fail-open.
+
+**The fix.** Three rules, each in one place.
+
+1. **A lookup that did not happen is not a claim.** An advisory may
+   leave the table only when the new answer **explains** it: the answer
+   says the advisory is **withdrawn**, or a human names it with
+   `--accept-removal`. Any other loss is **refused**, the refusal names
+   the advisory and the package, and **nothing is written**. A package
+   that leaves the *package set* is not a loss -- that set comes from
+   the lock files and the requirement files, so it is a FILE change a
+   reviewer reads.
+2. **The name rule lives in the gate.** The refresh loads
+   `scripts/check-dependency-advisories.py` and takes
+   `_distribution_name` and `_normalise` from it. A second copy is the
+   defect this slice is about, so there is none -- and if the gate
+   cannot be loaded, the refresh refuses.
+3. **A response that is not an answer is refused.** A body that is not
+   an object is refused; an object that is **not empty** and has no
+   `vulns` key is refused. The empty object `{}` **is** the API's
+   legitimate "no advisory" answer and is still read as one -- a rule
+   that refused it could never write an empty entry, and the empty
+   entry is what says "looked up, nothing affects it".
+
+**The teeth.** `tests/test_advisory_refresh_failclosed.py` (13 tests)
+holds the refresh's rules, and it is **external** and **offline**: the
+refresh's lookup is a **parameter**, so a degraded answer is handed to
+it directly, and the script is driven over a **copy** of the gate in a
+scratch tree -- never over the working tree.
+
+| case | asserts |
+|---|---|
+| a degraded answer is refused and **nothing is written** | exit 1, and the gate's source is byte-identical afterwards |
+| the refusal **names** the advisory and the package that would have been lost | `GHSA-7mj9-2mp8-4m2p` and `httpx2` are in the report |
+| a **withdrawn** advisory may leave the table | exit 0, and the advisory's id is gone from the table |
+| a human may accept a removal with `--accept-removal` | exit 0, and the accepted advisory's id is gone from the table |
+| a body that is not an object is refused | `not an object` |
+| an object with no `vulns` key is refused | `no 'vulns' key` |
+| the **empty object** is the "no advisory" answer | `([], [])` -- and it is NOT refused |
+| the refresh looks up the **distribution**, not the marker | `httpx2` was asked for, `httpx2[http2]` was not |
+| the gate reads the same pin the way the refresh does | the gate's lock map holds `httpx2`, not `httpx2[http2]` |
+| the gate **reports** the pin as the lock writes it | the report says `httpx2[http2]==2.10.0` |
+| the lookup is a **parameter** | `def build_tables(rules=None, lookup=None,` |
+| the gate is the **one source** of a package name | the refresh has no `def normalise(` of its own |
+| a removal is refused unless it is explained | the refresh compares the old table with the new one |
+
+Two cases were added to the **gate's own** self-test, because the gate's
+self-test is the thing CI runs:
+
+| case | asserts |
+|---|---|
+| a lock pin with an **extras marker** is checked against the table | **2 problems** -- the same count as the same pin without the marker |
+| a **case deleted** from a self-test list is visible | the self-test list lengths are pinned, and `self_test` checks them |
+
+The pinned list lengths are a real finding, not a formality: a mutation
+that **renamed** the marker case left the self-test at "52 case(s)
+passed" and the rule untested, because nothing pinned the list's
+**length**. The counts are now pinned, and the pin is checked from
+**outside** the gate as well -- a self-test cannot see its own list
+shrink if the pin is deleted with it.
+
+**The mutations.** Twelve mutants, each of which must turn the teeth
+red (or the gate red, or the self-test red):
+
+| mutant | result |
+|---|---|
+| M1 the removal check is not made | **fires** |
+| M2 the removal check accepts every removal | **fires** |
+| M3 the withdrawal is not read from the answer | **fires** |
+| M4 a non-answer is read as "no advisory" | **fires** |
+| M5 a body that is not an object is read as "no advisory" | **fires** |
+| M6 the extras marker is not stripped from the **gate's** lock pin | **fires** |
+| M7 the extras marker is not stripped from the **refresh's** lock pin | **fires** |
+| M8 the refresh gets its own copy of the name rule | **fires** |
+| M9 the lookup is not injectable | **fires** |
+| M9b the refresh hard-codes the live lookup | **fires** |
+| M9c the pinned self-test list lengths are not checked | **fires** |
+| M10 the gate's self-test **loses** the marker case | **fires** |
+
+M9 was a **no-op mutant** in the first run -- the pattern it patched
+was a comment, so the mutant changed nothing -- and a no-op mutant
+measures nothing. It was replaced with one that removes the parameter
+itself, and M9b was added to cover the case where the parameter exists
+but the code ignores it. M10 was a **rename** in the first run, which is
+behaviour-equivalent; it now **deletes** the case, which is the
+mutation that matters, and it fires because the list length is pinned.
+
+**What else was measured.** The gate's workload is unchanged: it reads
+the same surfaces it always did. The self-test grew from 51 to 52
+cases. The refresh script adds **no** file to the tree -- it already
+existed -- and the external teeth add **one**.
+
+**What is still open.** This slice does **not** close the
+`make release-check` promise in three documents, and does not touch
+CI-9 (branch protection, finding-only) or CI-34 (the TypeScript face
+is never type-checked -- a decision, not a mechanical fix). One further
+gap is **recorded, not closed**: the advisory gate's table-coverage
+rule covers the **runtime** lock only. The **build** lock is covered by
+`scripts/check-build-constraints.py`, which has its own table and its own
+coverage rule -- measured: a build lock pinning `left-pad` is reported
+by the build gate -- so no pin is unchecked, but the two tables are
+still maintained by two different rules.
+
 ## CI-1 — The Scorecard job could not start
 
 **The finding.** `.github/workflows/scorecard.yml` used
@@ -3793,6 +3969,7 @@ diffing the two failing sets — **identical**.
 | **The release gate was a second copy of the rule, and the weaker one** | **fixed** (CI-39) | the release workflow's readiness gate carried its own heredoc implementation of the release rule -- a **second, separately written** copy of what `tests/release_check.py` implements and CI runs on every push. It enumerated the six components **by hand** (so a seventh would be published and version-checked by nobody) and never checked the runtime's `_version.py` against the components' `pyproject.toml` versions (so a `_version.py` that disagreed passed the gate that guarded the release -- measured). The rule now has **one** implementation and **two** call sites, and `scripts/check-release-component-set.py` requires both to call it, requires the release one to pass a tag, and reports a workflow that carries a copy |
 | **The advisory gate read a hand-written list of the requirement files CI installs** | **fixed** (CI-40) | `scripts/check-dependency-advisories.py` read **three** requirement files named by hand, while the file that decides **what CI installs** -- `requirements-lock.in` -- was read by a *different* gate and never tied to that list. So a requirement file CI installs but the list does not name was checked by **nobody**, and the lock's input's own bare requirements were not a declaration surface at all. Measured: a fourth requirement file carrying `opentelemetry-api>=1.20` (two recorded advisories), named by the lock's input, left the advisory gate printing "every declared dependency's floor ... excludes the versions the recorded advisories affect" and **exiting 0**; a bare `opentelemetry-api>=1.20` in the lock's input did the same. The requirement files are now **derived from the lock's input at call time**, the lock's input's own requirements are held to the same advisory table, and an absent requirement file the lock's input names is reported. The floor rule was also found to be written **three times** in the gate; it is now **one** rule with the wording as a parameter || **The advisory table named the packages DECLARED, and the lock pins the packages INSTALLED** | **fixed** (CI-41) | the advisory table named only the packages the repository **declares**, while the runtime's lock pins 29 packages CI **installs** -- so the packages the table did NOT name were exactly the packages nobody checked: `httpx2` (five advisories), `idna`, `anyio` and `h11` were pinned by the lock and in no table at all. Measured: with `httpx2==2.10.0` in the lock, the advisory gate printed its clearance line and **exiting 0**, and so did the drift gate and the build gate. Separately, a package name was normalised on **one side** of every comparison and not the other, so a lock that pins `opentelemetry_api` (pip indexes it as `opentelemetry-api`, PEP 503) was read as a DIFFERENT package and escaped every rule -- measured green in the runtime lock, the build lock and the build input. Third, a **version constraint on a sibling component** passed EVERY gate and CI FAILED, because the sibling is installed by local path at the tree's version `0.1.0.dev0`, which does not satisfy `>=0.1.0`. The table now names every package the two locks pin and a rule refuses a pin it does not name; both sides of every comparison are normalised, each by its own helper; a sibling constraint is checked against the version this tree declares; and the table is kept current by a **command** (`scripts/refresh-advisory-table.py`) rather than by hand |
 
+| **The command that keeps the advisory table current could write a table the gate would still clear** | **fixed** (CI-42) | CI-41 shipped the advisory table's keeper as a **command**, `scripts/refresh-advisory-table.py`, and the command had three ways to write a table the gate clears. (1) A **degraded answer**: the OSV API answers `{}` for a package with no advisory AND `{}` for a package that does not exist -- byte-identical -- so a loss was indistinguishable from "no advisory"; the refresh wrote it, and the gate then reported `[]` for `httpx2==2.10.0` and **exited 0** on a pin below five fixes. (2) The **extras marker** is not part of a distribution's name -- pip installs `httpx2`, not `httpx2[http2]` -- so the gate's DECLARATION path stripped it and its LOCK path did not, and the refresh had a **third** copy of the rule: a lock pinning `httpx2[http2]==2.10.0` reported **nothing** while the same pin without the marker was reported three times. (3) A response that is **not an answer** was read as "no advisory", recording a lookup that never happened. An advisory may now leave the table only when the answer **explains** it (withdrawn, or `--accept-removal`), the name rule lives in the **gate** and the refresh takes it from there, and a non-answer is refused while the empty object `{}` is still read as the legitimate "no advisory" answer. Twelve mutants, all fire. **Recorded, not closed:** the advisory gate's table-coverage rule covers the **runtime** lock only; the build lock is covered by `scripts/check-build-constraints.py`, which has its own table and its own coverage rule, so no pin is unchecked -- but the two tables are maintained by two different rules |
 | **The `make release-check` promise in three documents** | **open, blocked** | `CONTRIBUTING.md`, `docs/current-status.md` and `docs/guides/packaging-and-ci.md` promise a `make release-check` target that **does not exist** (`make: *** No rule to make target 'release-check'`). The rule it would run exists -- `tests/release_check.py` -- and CI runs it on every push; the release workflow runs it with `--tag`. The promise is unfulfilled because the fix touches `Makefile`, and `Makefile` is **not** among the top-level areas W1's `diff_scope_drift` check names, nor is it named in W1's report scope claim -- so committing a Makefile edit adds exactly one new failing line to another window's report (measured, in a scratch clone, against the committed report). `CONTRIBUTING.md` is outside that map the same way. This needs W1's report to name the area, or a decision to route the promise to the command that already exists |
 | **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |
 | **CI-34 — the TypeScript face is never type-checked** | open, finding only | `sdk-ts/tsconfig.json` carries `strict: true` and `package.json` declares a `typecheck` script (`tsc --noEmit`), but **no workflow runs it** and `typescript` is not a dependency -- so nothing type-checks the TypeScript sources today. Fixing it means adding `typescript` to `devDependencies`, which means a lockfile, which means the CI step must install from it -- and that would give up the "installs nothing" property CI-33 enforces. It needs a decision about which is worth more, not a mechanical fix |

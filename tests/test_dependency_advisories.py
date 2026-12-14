@@ -246,6 +246,57 @@ class AdvisoryGateStructureTests(unittest.TestCase):
                     "entry point" % expected,
                 )
 
+    def test_the_self_test_case_lists_are_pinned_in_length(self):
+        # A case DELETED from a self-test list is invisible to every
+        # other test: the self-test iterates whatever is there, so
+        # removing the case that pins a rule leaves the self-test green
+        # and the rule untested.  Measured: a mutation that renamed the
+        # extras-marker case left the self-test at 52 cases passed and
+        # the rule untested.
+        #
+        # So each list's length is pinned in the gate's source, and the
+        # gate's self-test checks it -- but the gate's own self-test
+        # cannot see its OWN list shrink if the pin is deleted with it,
+        # so the pin is checked from HERE.
+        gate = _load_gate()
+        counts = gate._SELF_TEST_LIST_COUNTS
+        self.assertTrue(
+            counts,
+            "the gate does not pin the lengths of its self-test case "
+            "lists, so a case deleted from one of them is invisible",
+        )
+        for list_name, cases, expected in counts:
+            with self.subTest(list=list_name):
+                self.assertEqual(
+                    len(cases),
+                    expected,
+                    "the gate's %s holds %d case(s) and %d are pinned -- a "
+                    "case deleted from the list is invisible to every "
+                    "other test"
+                    % (list_name, len(cases), expected),
+                )
+        source = GATE.read_text(encoding="utf-8")
+        self.assertIn(
+            "for list_name, cases, expected_count in _SELF_TEST_LIST_COUNTS:",
+            source,
+            "the gate's self-test does not check the pinned list lengths, "
+            "so the pin is a constant nobody reads",
+        )
+
+    def test_the_extras_marker_case_is_in_the_gate_self_test(self):
+        # The marker rule's case must be IN the gate's self-test list,
+        # not only in this file.  A case that lives only outside the
+        # gate is a case the gate's own self-test does not run -- and
+        # the gate's self-test is the thing CI runs.
+        gate = _load_gate()
+        names = [case[0] for case in gate._LOCK_SELF_TEST_CASES]
+        self.assertTrue(
+            any("EXTRAS MARKER" in name for name in names),
+            "the gate's own self-test has no case for a lock pin that "
+            "carries an extras marker, so the rule is untested by the "
+            "self-test CI runs",
+        )
+
     def test_the_coverage_case_list_is_pinned_in_length(self):
         # A case DELETED from the list leaves a shorter list and every
         # remaining case green -- which is exactly what removing a

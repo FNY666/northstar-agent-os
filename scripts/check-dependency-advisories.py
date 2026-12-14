@@ -697,6 +697,50 @@ def _normalise(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def _distribution_name(text: str) -> str:
+    """The DISTRIBUTION a requirement line names.
+
+    A requirement can carry an **extras marker** -- ``httpx2[http2]`` --
+    and an extras marker names a set of optional dependencies of the
+    distribution, not a distribution of its own.  pip installs
+    ``httpx2``; there is no distribution called ``httpx2[http2]``, and
+    the index has nothing to say about one.
+
+    So the marker is STRIPPED, and the name that comes out is the
+    distribution pip will resolve.
+
+    Measured, and this was a FAIL-OPEN: the declaration path already
+    stripped it -- `packaging`'s ``Requirement.name`` does -- but the
+    LOCK path did not, because it split the line on ``==`` and kept
+    whatever was on the left.  So the two paths disagreed about the
+    name of the same pin, and a lock that pinned
+    ``httpx2[http2]==2.10.0`` was checked against a table entry named
+    ``httpx2[http2]`` -- a distribution that does not exist.  A refresh
+    gave that name an EMPTY entry, because the index answers "no
+    advisory" for a package that does not exist, exactly as it answers
+    "no advisory" for one that does -- and then the gate cleared a pin
+    that was below five advisories' fixes.
+
+    The rule lives in ONE place so the two paths cannot disagree about
+    it again.
+    """
+    text = text.strip()
+    if Requirement is not None:
+        try:
+            return Requirement(text).name
+        except Exception:
+            pass
+    # Without `packaging`, or on a line `packaging` cannot parse, the
+    # marker is cut by hand: everything from the first `[` to the
+    # matching `]`.
+    start = text.find("[")
+    if start != -1:
+        end = text.find("]", start)
+        if end != -1:
+            text = text[:start] + text[end + 1:]
+    return text.strip()
+
+
 def _build_declared_requirements() -> list[tuple[str, str, str]]:
     """Every requirement `build-constraints.in` declares.
 
@@ -1199,6 +1243,23 @@ _LOCK_SELF_TEST_CASES = [
         # the vulnerable pin is neither checked nor reported as
         # unchecked.
         "opentelemetry_api==1.45.0\n",
+        2,
+        None,
+    ),
+    (
+        "a lock pin with an EXTRAS MARKER is checked against the table",
+        # An extras marker is not part of a distribution's name: pip
+        # installs `opentelemetry-api`, not
+        # `opentelemetry-api[something]`, and there is no distribution
+        # called the latter -- so a lookup under the marked name finds
+        # nothing, and "nothing" reads as "no advisory".
+        # Measured, and this was a FAIL-OPEN: the gate's DECLARATION
+        # path already stripped the marker -- `packaging`'s
+        # `Requirement.name` does -- but the LOCK path did not, so the
+        # two paths disagreed about the name of the same pin, and this
+        # pin reported NOTHING while the same pin without the marker
+        # was reported twice.
+        "opentelemetry-api[socks]==1.45.0\n",
         2,
         None,
     ),
@@ -2320,7 +2381,11 @@ def _locked_versions(lock: Path | None = None) -> dict[str, str]:
 
     The spelling is kept so that a report can quote the lock's own
     text: a report that says the lock pins ``pyyaml`` when the lock
-    says ``PyYAML`` is a report about a file nobody has.
+    says ``PyYAML`` is a report about a file nobody has.  It is also
+    the spelling that carries the extras marker -- a lock that pins
+    ``httpx2[http2]==2.10.0`` writes that -- and `_normalised_pins`
+    strips the marker for the LOOKUP while quoting the spelling for
+    the REPORT.  See `_distribution_name`.
     """
     if lock is None:
         lock = LOCK
@@ -2335,8 +2400,6 @@ def _locked_versions(lock: Path | None = None) -> dict[str, str]:
             continue
         name, _, version = line.partition("==")
         version = version.split()[0].strip()
-        # A line with an environment marker or an extras marker still
-        # pins the package; the version is what matters here.
         if name.strip() and version:
             locked[name.strip()] = version
     return locked
@@ -2371,13 +2434,23 @@ def _normalised_pins(
     lock's keys are: a report that says the lock pins `pyyaml` when the
     lock says `PyYAML` is a report about a file nobody has.
 
+    The KEY is the lock's spelling with the EXTRAS MARKER stripped and
+    then PEP 503 normalisation applied, and that order matters.  The
+    marker is not part of a distribution's name -- pip installs
+    `httpx2`, not `httpx2[http2]`, and there is no distribution called
+    `httpx2[http2]` -- so a lookup under the marked name finds nothing
+    and reads as "no advisory".  Measured: with `httpx2[http2]==2.10.0`
+    in the lock, the lock rule reported NOTHING for a pin three
+    advisories affect, while the same pin without the marker was
+    reported three times.
+
     Both sides of every comparison go through a normalising helper --
     this one for the lock, `_advisory_index` for the table -- so the
     two halves are separately testable and neither can quietly drift
     away from the other.
     """
     return {
-        _normalise(written): (written, version)
+        _normalise(_distribution_name(written)): (written, version)
         for written, version in locked.items()
     }
 
@@ -2511,6 +2584,51 @@ def _component_surface_problems_for(
     return _floor_problems_for(declared, unchecked_wording=_COMPONENT_UNCHECKED)
 
 
+#: How many cases each self-test list holds.
+#:
+#: A case DELETED from a list is invisible to every other test: the
+#: self-test iterates whatever is there, so removing the case that
+#: pins the rule leaves the self-test green and the rule untested.
+#: Measured: a mutation that renamed the extras-marker case -- which
+#: the mutation probe found -- left the self-test at 52 cases passed
+#: and the rule untested, because nothing pinned the list's LENGTH.
+#:
+#: So each list's length is pinned here, and `self_test` checks it.
+#: The counts are the ones measured at the time this was written; a
+#: case added later must raise the count, which is a visible edit.
+_SELF_TEST_CASE_COUNT = 11
+_LOCK_SELF_TEST_CASE_COUNT = 11
+_BUILD_SELF_TEST_CASE_COUNT = 9
+_TABLE_COVERAGE_SELF_TEST_CASE_COUNT = 4
+_SIBLING_SELF_TEST_CASE_COUNT = 5
+_COMPONENT_SELF_TEST_CASE_COUNT = 5
+_LOCK_INPUT_SELF_TEST_CASE_COUNT = 7
+
+#: The lists and their pinned counts, so the check below is one loop
+#: rather than seven.
+_SELF_TEST_LIST_COUNTS = [
+    ("_SELF_TEST_CASES", _SELF_TEST_CASES, _SELF_TEST_CASE_COUNT),
+    ("_LOCK_SELF_TEST_CASES", _LOCK_SELF_TEST_CASES, _LOCK_SELF_TEST_CASE_COUNT),
+    ("_BUILD_SELF_TEST_CASES", _BUILD_SELF_TEST_CASES, _BUILD_SELF_TEST_CASE_COUNT),
+    (
+        "_TABLE_COVERAGE_SELF_TEST_CASES",
+        _TABLE_COVERAGE_SELF_TEST_CASES,
+        _TABLE_COVERAGE_SELF_TEST_CASE_COUNT,
+    ),
+    ("_SIBLING_SELF_TEST_CASES", _SIBLING_SELF_TEST_CASES, _SIBLING_SELF_TEST_CASE_COUNT),
+    (
+        "_COMPONENT_SELF_TEST_CASES",
+        _COMPONENT_SELF_TEST_CASES,
+        _COMPONENT_SELF_TEST_CASE_COUNT,
+    ),
+    (
+        "_LOCK_INPUT_SELF_TEST_CASES",
+        _LOCK_INPUT_SELF_TEST_CASES,
+        _LOCK_INPUT_SELF_TEST_CASE_COUNT,
+    ),
+]
+
+
 def self_test() -> int:
     """Check that the rule fires on the defects it claims to catch."""
     if Requirement is None or Version is None:
@@ -2523,6 +2641,14 @@ def self_test() -> int:
         )
         return 1
     failures: list[str] = []
+    for list_name, cases, expected_count in _SELF_TEST_LIST_COUNTS:
+        if len(cases) != expected_count:
+            failures.append(
+                "%s holds %d case(s) and %d are pinned -- a case that was "
+                "DELETED from the list is invisible to every other test, "
+                "because the self-test iterates whatever is there."
+                % (list_name, len(cases), expected_count)
+            )
     for name, spec, expected in _SELF_TEST_CASES:
         found = _problems_for(spec)
         if len(found) != expected:
