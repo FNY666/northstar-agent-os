@@ -81,6 +81,18 @@ carried no build-environment rule at all. CI-35 is **fixed**: every gate
 now refuses a governed surface that is missing, and the build gate's
 component list is derived from the tree.
 
+**Slice 15 (2026-12-14, twelfth pass) — the step that could never
+pass.** The gates had all been fixed, but one of the *steps* had not: the
+`Semgrep ruleset can fire` step in the `documentation` job shelled out to
+`semgrep`, which the GitHub runner image does not carry, so it died with
+exit 2 before it planted anything. It sat at position 7 of 21, so the
+gates *after* it never ran -- including every gate this audit added. The
+contracts gate already had a rule for the shape ("a `run:` step that
+shells out to a tool the job never installs"), but it checked only
+`trivy`. CI-36 is **fixed**: the step runs in the pinned semgrep
+container, the requirement is declared where the gate can read it, and
+the rule now settles every gate's declared tools.
+
 **Slice 12 (2026-12-14, ninth pass) — the components' own manifests.**
 CI-31 closed the advisory gate's blind spot over the *index* installs.
 The gate had a second blind spot over the *components*: it read the
@@ -188,6 +200,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-32 | The advisory gate read **one** component's manifest -- the runtime's -- so the **other five** components' `project.dependencies` were read by **no gate at all**; a component could gain an index dependency and nothing would say so. Today every one of those dependencies is a sibling component, so there was nothing to flag -- but that was luck, not a rule | **P2** | **fixed** -- the advisory gate now reads **every** component's `project.dependencies` and `optional-dependencies`, the set of sibling packages is **derived from the tree** rather than hand-written, and a package that is neither a sibling nor in an advisory table is a problem |
 | CI-33 | The TypeScript face's CI step ran `node --test "test/*.test.ts"`, and **`node --test` exits 0 when its glob matches nothing** -- measured. The step was green whether the suite existed, was collected, or ran at all. And the record that the face "installs nothing" was a **property of the source text**, read by no gate | **P2** | **fixed** -- the step now proves it collected tests (node's TAP reporter plus a check that `# tests N` is non-zero), and a new gate settles both: the step's assertion, and the face's having no unpinned dependency |
 | CI-35 | Every surface the six gates read was guarded by "if it is not there, skip it", so a **missing** surface was indistinguishable from a **clean** one: the advisory gate printed "every declared dependency's floor ... excludes the versions the recorded advisories affect" and exited 0 with `components/` deleted, and the TypeScript gate printed that the face's suite step proves it collected tests and exited 0 with `sdk-ts/` deleted. Separately, the build gate's component list was a **hand-written tuple**, so a component added to the tree later was governed by no build-environment rule | **P2** | **fixed** -- every gate now refuses a governed surface that is absent (and reports the surface by name), and the build gate's component list is **derived from the tree**, so a component added later is governed without anyone editing the gate |
+| CI-36 | The `Semgrep ruleset can fire` step in the `documentation` job could **never pass**: it shelled out to `semgrep`, which is **not on the GitHub runner image** (the `actions/runner-images` Ubuntu 24.04 and 22.04 toolsets contain zero occurrences of "semgrep"), and no job installed it -- so the step died with exit 2 **before it planted anything**, at position 7 of 21, and every gate after it never ran. The gate that already knew this shape -- "a `run:` step that shells out to a tool the job never installs" -- checked only `trivy`, and skipped container jobs entirely | **P2** | **fixed** -- the step runs in the **pinned semgrep container** (the same image the `semgrep` job scans with), the gate declares its tool requirement in its own source so the contracts gate can read it, and the contracts gate now refuses a step that runs a tool the job does not provide **at that step** |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -910,6 +923,191 @@ unchanged -- CI-9 (branch protection, finding-only: the API answers
 not a mechanical fix), and the transitive-pin and sibling-version items,
 which need the index or a publish and are therefore not closable
 offline.
+
+## CI-36 — A step that could never pass, and the rule that only checked one tool
+
+**The finding.** Two facts, and the first one made the second one
+invisible.
+
+**F1 — `semgrep` is not on the runner image.** The gate
+`scripts/check-semgrep-rules-can-fire.py` plants one defect per rule in
+`.semgrep/northstar-security.yml` and asks `semgrep` whether every rule
+reports its plant. The `Semgrep ruleset can fire` step ran it on the
+**bare runner**:
+
+```yaml
+      - name: Semgrep ruleset can fire
+        run: python3 scripts/check-semgrep-rules-can-fire.py
+```
+
+The `actions/runner-images` Ubuntu 24.04 Readme (image version
+`20261129.29.1`) was fetched in full: the **Tools** list, the **CLI
+Tools** list, the apt package list and the cached-tools list between
+them contain **zero** occurrences of "semgrep". The same is true of the
+22.04 toolsets. The `semgrep` job in `semgrep-trivy.yml` does have it --
+that job runs inside the pinned image
+`semgrep/semgrep@sha256:6b9720fe...`, which carries semgrep 1.188.0 --
+but the `documentation` job declares no `container:`, so it ran on the
+bare runner, where the tool is absent.
+
+The gate's own behaviour when the tool is missing:
+
+```
+$ python3 scripts/check-semgrep-rules-can-fire.py
+semgrep is not installed; cannot check the rules. ...
+$ echo $?
+2
+```
+
+So the step could never pass. It died **before it planted anything** --
+it did not measure the ruleset and find them wanting; it never reached
+the measurement.
+
+**And the step was in the middle of the job.** The `documentation` job's
+steps, at the time:
+
+| # | step | what it settles |
+|---|---|---|
+| 0-6 | checkout, install the parser, setup Node, structure tests, build and link check, agent-text checks | the repository's own suites |
+| **7** | **Semgrep ruleset can fire** | **the ruleset's own teeth** |
+| 8-20 | action pins, workflow contracts, dependency advisories, TypeScript face, lockfile drift, build constraints, task fixture controls, delivery seal | **every gate this audit added** |
+
+A step that fails at position 7 stops the job there. The thirteen steps
+after it -- **every gate this audit wrote** -- never ran. So the audit's
+own gates were, on that job, unmeasured: the pipeline was red for a
+reason that had nothing to do with the code, and the gates that would
+have spoken about the code were silent.
+
+**F2 — the gate that already knew this shape checked one tool.** The
+contracts gate has a rule for exactly this defect:
+
+> Every `run:` step that shells out to a tool the job never installs.
+
+It checked `trivy`, and it read the tool from the step's own **text**.
+Two things followed. First, the rule could not see a gate whose tool
+requirement is not named in its step -- and this gate's step named
+`python3`, not `semgrep`, so the rule never fired on it. Second, the
+rule **skipped container jobs entirely** (`if job.get("container"):
+continue`), because a container brings its own tools and a job inside
+one is not measured against the runner image. That skip is right; but it
+also meant the rule could not see a step that runs a container image
+*from inside a bare-runner job* -- which is exactly how a bare job can
+have the tool.
+
+**How the fix was measured.** The tool requirement is now declared
+**where the gate that needs it lives**:
+
+```python
+#: The tools this gate needs to run at all.
+REQUIRED_TOOLS = ("semgrep",)
+```
+
+The contracts gate reads that declaration with `ast` -- it parses every
+`scripts/*.py` and picks up the module-level `REQUIRED_TOOLS` -- so the
+requirement is a machine-readable fact rather than a phrase in a
+comment. The step now runs in the **pinned container**, the same image
+the `semgrep` job scans with:
+
+```yaml
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/repo" \
+            --workdir /repo \
+            semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 \
+            python3 scripts/check-semgrep-rules-can-fire.py
+```
+
+The pinned image carries `ruamel.yaml` rather than PyYAML, so the gate
+reads the ruleset with whichever reader is present.
+
+**The rule, before and after.** Measured on a copy of the tree with the
+step reverted to its pre-slice form:
+
+| tree | the contracts gate |
+|---|---|
+| **pre-slice** (bare runner, one step) | exit **0** -- *"every workflow's declared action inputs are the ones the actions declare..."* |
+| **post-slice** (the pinned container) | exit **0** |
+| **pre-slice** step, with the new rule | exit **1** -- *"job 'documentation' runs 'check-semgrep-rules-can-fire.py', which needs the 'semgrep' tool, but nothing in the job provides it AT THAT STEP."* |
+
+**The ordering, and why the rule had to change to catch it.** The first
+version of the rule collected the available tools **per job**: any step
+in the job that ran the semgrep container marked `semgrep` available for
+the whole job. That passes the pre-slice case for the wrong reason --
+the *later* container step vouched for the *earlier* bare step, and the
+earlier step would still have failed. So the availability is now carried
+**step by step**: a `setup-` action provides its tool to that step and
+every step after it, and a container image provides its tool to **that
+step only** -- the image is gone when the step ends.
+
+The lesson is the same one this audit has recorded five times now: a
+check that looks at the job instead of the step reports the *job*'s
+property when the question was about the step. And it is a new instance
+of "a container's tool does not outlast the container": a tool that is
+present because of a container is present only where the container is.
+
+**The gate's own blind spot, found by the mutation.** The semgrep gate
+compared the ruleset and its plants in **one direction**:
+`missing = rule_ids - set(PLANTS)` -- every rule must have a plant. That
+is satisfied **vacuously** by an empty rule set, and by a reader that
+failed to read the ruleset. The gate would then scan its plants, find
+that every planted defect is reported -- the ruleset on disk still has
+the rules -- and exit 0, having established nothing about the ruleset it
+was supposed to read.
+
+The check is now **bidirectional**: the ruleset and the plants must be
+the same set, so a rule with no plant, a plant whose rule was deleted,
+and an empty ruleset are all failures. A **self-test** was added for it,
+so the rule is checkable without the semgrep binary:
+
+```
+$ python3 scripts/check-semgrep-rules-can-fire.py --self-test
+semgrep-rule self-test: 5 case(s) passed
+```
+
+**Mutation teeth.** Every mutation of a rule's own branch, applied to
+the gate and run against its own self-test:
+
+| # | Mutation | Result |
+|---|---|---|
+| A1 | the contracts gate's tool-requirement rule is not reached | **fails** |
+| A2 | the contracts gate never reads the declared requirements | **fails** |
+| A3 | the contracts gate does not require the tool | **fails** |
+| A4 | a container's tool survives the step that used it | **fails** |
+| A5 | the action-pins gate does not check run-step images | **fails** |
+| A6 | the action-pins gate cannot read the image out of the arguments | **fails** |
+| A7 | the semgrep gate's reader finds no rules | **fails** -- *"the ruleset declares no rules; the gate would plant every defect and check nothing"* |
+| A8 | the semgrep gate never reports a plant with no rule | **fails** |
+
+A7 and A8 are measured **inside the pinned container**, because that is
+where the gate runs; A7 stayed green through four earlier attempts
+before the bidirectional check existed, and the mutation record is what
+found it.
+
+**A facet the fix opened.** The repository had **no** `docker run` step
+before this one, so the action-pins gate had never been asked about an
+image a *run step* pulls -- its rule only covered `uses:` actions and
+job-level containers. A step that pulls `semgrep/semgrep:latest` would
+have moved under the gate's eye. The gate now reads the image out of a
+`docker run`/`docker pull` argument list -- skipping the flags, and
+knowing which flags take a value -- and requires a **manifest digest**,
+the same rule the job-level containers are held to.
+
+**Counts.** The gates' self-tests are **29** (advisory), **26** (workflow
+contracts), **14** (action pins), **14** (TypeScript face), **12**
+(lockfile drift), **46** (build constraints) and **5** (semgrep rules),
+all passing; the targeted CI, release and TypeScript-parity suites pass
+(42 + 4 + 21 tests). In the pinned container the semgrep gate reports
+*"all 9 rules fire on every line of their planted defect"*, and
+`semgrep validate` reports *"Configuration is valid - found 0 fatal
+errors, 0 skippable error(s), and 9 rule(s)"*.
+
+**What is still open.** Nothing in this slice. The open items of this
+audit are unchanged -- CI-9 (branch protection, finding-only: the API
+answers `GET /rulesets` with `[]` and `GET /branches/main/protection`
+with 401), CI-34 (the TypeScript face is never type-checked -- a
+decision, not a mechanical fix), and the transitive-pin and
+sibling-version items, which need the index or a publish and are
+therefore not closable offline.
 
 ## CI-1 — The Scorecard job could not start
 
@@ -2647,6 +2845,8 @@ diffing the two failing sets — **identical**.
 | CI-9 the `SECURITY.md` claim | **corrected** | the recorded finding said the repository has "no `SECURITY.md` policy for the CI surface". `SECURITY.md` **does exist and is tracked**. The claim was false; the row now says so |
 | The Scorecard **floor of 6.0** | untested | the workflow has never executed on GitHub, so the floor has never been measured against a real score. The floor is a claim the pipeline will test on its first run; if the first run fails, the floor is what gets reconsidered, not the gate |
 | The CodeQL and Semgrep/Trivy workflows | untested | added by this audit line, never executed on GitHub. Their configuration is the part of a CI change that can only be validated by a run |
+| **CI-36 — the semgrep ruleset step runs in a container now** | **fixed here, still untested on GitHub** | the step was moved from the bare runner into the **pinned** `semgrep/semgrep@sha256:6b9720fe...` image (the same one the `semgrep` job scans with), so the ruleset is checked against the semgrep that scans the repository. The gate reads the ruleset with `ruamel.yaml` (the image has no PyYAML), and the image is pulled on the runner, so the step needs the runner's Docker daemon -- available on the hosted runner, and the reason the step is **not** marked `container:` |
+| **`tests/release_check.py` omits a released component** | open, finding only | the release check's `PACKAGED` tuple lists **five** components, but `release.yml` builds and publishes **six**: `northstar-run-evidence` is built and released and is **not** in the tuple, so nothing checks that component's version alignment between the workspace, the wheel and the release. `tests/test_release.py` carries its own correct six-component tuple, so the omission is in the *check*, not the test. It is recorded here rather than fixed here because it is outside this audit's subject (the CI configuration) and outside this slice's scope |
 | **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |
 | **CI-34 — the TypeScript face is never type-checked** | open, finding only | `sdk-ts/tsconfig.json` carries `strict: true` and `package.json` declares a `typecheck` script (`tsc --noEmit`), but **no workflow runs it** and `typescript` is not a dependency -- so nothing type-checks the TypeScript sources today. Fixing it means adding `typescript` to `devDependencies`, which means a lockfile, which means the CI step must install from it -- and that would give up the "installs nothing" property CI-33 enforces. It needs a decision about which is worth more, not a mechanical fix |
 | **Build-constraint refresh** | manual, by design | the lock is regenerated by `pip-compile --strip-extras --generate-hashes --allow-unsafe --output-file build-constraints.lock build-constraints.in` from the repository root, with pip-tools 7.7.0 and pip 26.3.1. `--allow-unsafe` is required: pip-compile refuses to pin `pip` and `setuptools` without it, and those are the two packages the lock exists for |

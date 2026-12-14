@@ -160,6 +160,88 @@ def container_images(text: str) -> list[tuple[int, str, str]]:
     return found
 
 
+#: A container image named in a RUN step: `docker run ... semgrep/semgrep:1.2.3`.
+#:
+#: A workflow can pull an image two ways: a job-level `container:` key
+#: and a `docker run` inside a `run:` step.  The first form is covered
+#: by the `image:` rule; the second was not covered at all, and the
+#: repository had no `docker run` until the Semgrep gate step needed
+#: one -- so the rule was missing exactly when it first became
+#: reachable.  A moving tag in a `docker run` is the same moving name
+#: as a moving tag in an `image:` key, so it must be pinned the same way.
+_RUN_IMAGE = re.compile(
+    r"\bdocker\s+(?:run|pull)\b"
+    r"(?P<args>[^\n]*)"
+)
+
+
+#: The `docker` flags that take a value as a SEPARATE token.
+#:
+#: Named explicitly, because a flag that takes a value and a flag that
+#: does not look the same on the command line.  `--rm` takes none, so
+#: the token after it is the image; `--volume` takes one, so the token
+#: after it is a host path and not the image.
+_FLAG_TAKES_VALUE = {
+    "--volume", "-v", "--name", "-n", "--entrypoint", "--workdir", "-w",
+    "--env", "-e", "--user", "-u", "--network", "--memory", "--cpus",
+    "--mount", "--platform", "--pull",
+}
+
+
+def _image_in_args(args: str) -> str | None:
+    """The image reference in a `docker run`/`docker pull` argument list.
+
+    The image is the last argument that names a REPOSITORY -- one that
+    carries a `/`, a tag `:` or a digest.  The flags and their values
+    come first and are skipped: a `--volume host:container` argument
+    carries a colon and would otherwise be mistaken for an image.
+    """
+    tokens = args.split()
+    image: str | None = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token.startswith("-"):
+            # A flag that TAKES A VALUE consumes the next token.  The
+            # flags that take one are named: a boolean flag like `--rm`
+            # takes none, and treating every flag as taking one would
+            # swallow the image itself.
+            if "=" not in token and token in _FLAG_TAKES_VALUE and index < len(tokens):
+                index += 1
+            continue
+        if "/" in token or ":" in token or "@" in token:
+            image = token
+    return image
+
+
+def run_container_images(text: str) -> list[tuple[int, str, str]]:
+    """Every container image a RUN step pulls, as (line, image, line).
+
+    The image is the LAST token on the command line that looks like an
+    image reference -- the one after the flags, which is where `docker
+    run` expects it.  A `--volume host:container` argument carries a
+    colon and could be mistaken for an image, so the candidates are
+    collected and the last one that names a repository (a name with a
+    `/` or a `:` or a digest) is taken.
+    """
+    found: list[tuple[int, str, str]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if "docker" not in stripped or "run" not in stripped and "pull" not in stripped:
+            continue
+        match = _RUN_IMAGE.search(line)
+        if match is None:
+            continue
+        candidate = _image_in_args(match.group("args"))
+        if candidate is None:
+            continue
+        found.append((number, candidate, line.rstrip()))
+    return found
+
+
 def problems_for(path: Path, text: str | None = None) -> list[str]:
     """The pinning problems in one workflow.
 
@@ -204,6 +286,16 @@ def problems_for(path: Path, text: str | None = None) -> list[str]:
         problems.append(
             "%s:%d: the container image %r is pinned to a tag, which moves. "
             "Pin it to its manifest digest (name@sha256:...): %s"
+            % (path.name, number, image, line.strip())
+        )
+    for number, image, line in run_container_images(text):
+        name, _, digest = image.partition("@")
+        if _DIGEST.match(digest):
+            continue
+        problems.append(
+            "%s:%d: the container image %r a run step pulls is pinned to a "
+            "tag, which moves. Pin it to its manifest digest "
+            "(name@sha256:...): %s"
             % (path.name, number, image, line.strip())
         )
     problems.extend(credential_problems(path, text))
@@ -310,6 +402,23 @@ _SELF_TEST_CASES: list[tuple[str, str, int]] = [
         + "      - name: scan\n"
         + "        image: semgrep/semgrep:latest\n",
         1,
+    ),
+    (
+        "a container image a run step pulls on a tag is a problem",
+        _GOOD_CHECKOUT
+        + "      - name: scan\n"
+        + "        run: docker run --rm semgrep/semgrep:latest python3 x.py\n",
+        1,
+    ),
+    (
+        "a container image a run step pulls on a digest is clean",
+        _GOOD_CHECKOUT
+        + "      - name: scan\n"
+        + "        run: docker run --rm --volume \"$GITHUB_WORKSPACE:/repo\" \\\n"
+        + "          semgrep/semgrep@sha256:"
+        + "6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 \\\n"
+        + "          python3 scripts/check-semgrep-rules-can-fire.py\n",
+        0,
     ),
     (
         "a checkout without persist-credentials false is a problem",

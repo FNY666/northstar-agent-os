@@ -24,6 +24,19 @@ REPO = Path(__file__).resolve().parent.parent
 RULES = REPO / ".semgrep" / "northstar-security.yml"
 SEMGREP = shutil.which("semgrep") or "/tmp/auditvenv/bin/semgrep"
 
+#: The external tools this gate needs to do its job.
+#:
+#: The gate PLANTS a defect per rule and asks semgrep whether the rule
+#: reports it, so without the semgrep binary the gate can measure
+#: nothing -- it cannot plant-and-check anything at all.
+#:
+#: The list is declared HERE, in the script that needs the tools, and
+#: `scripts/check-ci-workflow-contracts.py` READS it.  A workflow that
+#: runs this gate must make these tools available, and a requirement
+#: written here is a requirement a machine can check -- which is the
+#: only kind that does not go stale.
+REQUIRED_TOOLS = ("semgrep",)
+
 # rule id -> (plant source, the line the finding must land on)
 PLANTS: dict[str, tuple[str, int | tuple[int, ...]]] = {
     # The rule fires on a control assigned the DISABLING STRING. Every
@@ -91,22 +104,64 @@ PLANTS: dict[str, tuple[str, int | tuple[int, ...]]] = {
 }
 
 
+def _rule_ids() -> set[str]:
+    """The rule ids the ruleset declares.
+
+    The ruleset is parsed with whichever YAML reader is available, so the
+    gate runs in the pinned semgrep container -- where PyYAML is absent
+    and `ruamel.yaml` is present -- as well as on a developer machine
+    that has PyYAML.  A gate that could only run in one of the two
+    would be a gate that runs in neither, which is the defect this
+    slice fixes.
+
+    `ruamel.yaml` is used through its safe loader, which parses the same
+    YAML 1.2 subset PyYAML does for this file: a mapping with a
+    `rules:` key, each rule a mapping with an `id:` key.
+    """
+    script = (
+        "import sys,json\n"
+        "try:\n"
+        "    import yaml\n"
+        "    data = yaml.safe_load(open(sys.argv[1]))\n"
+        "except ImportError:\n"
+        "    from ruamel.yaml import YAML\n"
+        "    data = YAML(typ='safe').load(open(sys.argv[1]))\n"
+        "print(json.dumps(data))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script, str(RULES)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return {rule["id"] for rule in json.loads(out)["rules"]}
+
+
 def main() -> int:
     if not SEMGREP or not Path(SEMGREP).exists():
-        print("semgrep is not installed; cannot check the rules", file=sys.stderr)
+        # The message says WHERE the tool must come from, because a
+        # missing tool that the job never installs is a step that fails
+        # before it measures anything -- and the fix is to run the gate
+        # where the tool is.
+        print(
+            "semgrep is not installed; cannot check the rules. This gate "
+            "needs the `semgrep` binary: run it in the pinned "
+            "semgrep/semgrep container, or install semgrep first.",
+            file=sys.stderr,
+        )
         return 2
-    rules = json.loads(
-        subprocess.run(
-            ["python3", "-c",
-             "import sys,yaml,json;print(json.dumps(yaml.safe_load(open(sys.argv[1]))))",
-             str(RULES)],
-            capture_output=True, text=True, check=True,
-        ).stdout
-    )["rules"]
-    rule_ids = {r["id"] for r in rules}
-    missing = rule_ids - set(PLANTS)
-    if missing:
-        print(f"rules with no plant: {sorted(missing)}", file=sys.stderr)
+    # The ruleset and the plants must be EQUAL sets.  A rule set that
+    # is EMPTY satisfies "every rule has a plant" vacuously -- and so
+    # does a ruleset the reader failed to read.  The gate then scans
+    # the plants, finds that every planted defect is reported (the
+    # ruleset on disk still has the rules), and exits 0 -- having
+    # established nothing about the ruleset it was supposed to read.
+    #
+    # The other direction matters too: a plant whose rule was deleted
+    # from the ruleset is a defect the gate can no longer check, and it
+    # must say so rather than pass over it.
+    problems = _set_agreement_problems(_rule_ids(), set(PLANTS))
+    if problems:
+        for problem in problems:
+            print(problem, file=sys.stderr)
         return 1
 
     failures: list[str] = []
@@ -168,5 +223,116 @@ def main() -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# The self-test.
+#
+# The gate's own rules are checked WITHOUT semgrep, so the checks that
+# can be made offline are made offline.  What needs semgrep -- that each
+# rule FIRES on its plant -- is checked by the gate itself, in the
+# pinned container, which is where the step runs.
+#
+# The offline part covers the two ways the gate could report success
+# over nothing: a ruleset it failed to read, and a plant whose rule was
+# deleted.  Both are sets that must be EQUAL, and a reader that returns
+# an empty set satisfies "every rule has a plant" vacuously.
+# --------------------------------------------------------------------------
+
+_SELF_TEST_CASES: list[tuple[str, set[str], set[str], bool]] = [
+    (
+        "the ruleset and the plants agree",
+        {"rule-a", "rule-b"},
+        {"rule-a", "rule-b"},
+        True,
+    ),
+    (
+        "a rule with no plant is a problem",
+        {"rule-a", "rule-b"},
+        {"rule-a"},
+        False,
+    ),
+    (
+        "a plant with no rule is a problem",
+        {"rule-a"},
+        {"rule-a", "rule-b"},
+        False,
+    ),
+    (
+        "an empty ruleset is a problem, not a vacuous pass",
+        set(),
+        {"rule-a"},
+        False,
+    ),
+    (
+        "an empty ruleset with no plants is a problem too",
+        set(),
+        set(),
+        False,
+    ),
+]
+
+
+def _set_agreement_problems(rule_ids: set[str], plants: set[str]) -> list[str]:
+    """The disagreements between the ruleset's rules and the plants."""
+    problems: list[str] = []
+    if not rule_ids:
+        problems.append(
+            "the ruleset declares no rules; the gate would plant every "
+            "defect and check nothing"
+        )
+        return problems
+    missing = sorted(rule_ids - plants)
+    if missing:
+        problems.append("rules with no plant: %s" % missing)
+    orphans = sorted(plants - rule_ids)
+    if orphans:
+        problems.append(
+            "plants with no rule: %s. The ruleset no longer declares them, "
+            "so the defects they plant are no longer checked by anything."
+            % orphans
+        )
+    return problems
+
+
+def self_test() -> int:
+    """Check the rules that can be checked without the semgrep binary."""
+    failures: list[str] = []
+    for name, rule_ids, plants, expected in _SELF_TEST_CASES:
+        problems = _set_agreement_problems(rule_ids, plants)
+        if bool(problems) != (not expected):
+            failures.append(
+                "%s: expected %s, the check said %s: %s"
+                % (
+                    name,
+                    "no problem" if expected else "a problem",
+                    "no problem" if not problems else "a problem",
+                    "; ".join(problems) or "(none)",
+                )
+            )
+    # And the real ruleset: it must declare exactly the rules the
+    # plants cover, so the gate cannot pass over a deleted rule.
+    try:
+        real = _rule_ids()
+    except Exception as exc:  # pragma: no cover - a broken ruleset
+        failures.append("the ruleset could not be read: %s" % exc)
+        real = set()
+    problems = _set_agreement_problems(real, set(PLANTS))
+    failures.extend(
+        "the real ruleset: %s" % problem for problem in problems
+    )
+    if failures:
+        for failure in failures:
+            print("SEMGREP RULE SELF-TEST: %s" % failure, file=sys.stderr)
+        print(
+            "\n%d of %d self-test case(s) failed."
+            % (len(failures), len(_SELF_TEST_CASES)),
+            file=sys.stderr,
+        )
+        return 1
+    print("semgrep-rule self-test: %d case(s) passed" % len(_SELF_TEST_CASES))
+    return 0
+
+
 if __name__ == "__main__":
+    if "--self-test" in sys.argv[1:]:
+        sys.exit(self_test())
     sys.exit(main())

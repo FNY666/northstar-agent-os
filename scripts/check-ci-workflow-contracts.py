@@ -76,6 +76,7 @@ Run: python3 scripts/check-ci-workflow-contracts.py
 """
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
@@ -573,6 +574,60 @@ def scorecard_problems(workflow: dict, path: Path) -> list[str]:
     return problems
 
 
+def _gate_tool_requirements() -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Every repository gate that declares the external tools it needs.
+
+    The declaration lives in the gate's own source -- a script named
+    `REQUIRED_TOOLS` listing the tools it shells out to -- so the
+    requirement is read from where it is written rather than duplicated
+    here.  A gate that needs `semgrep` and says so is a gate whose
+    requirement a workflow can be checked against.
+    """
+    global _GATE_TOOL_REQUIREMENTS
+    if _GATE_TOOL_REQUIREMENTS is not None:
+        return _GATE_TOOL_REQUIREMENTS
+    found: list[tuple[str, tuple[str, ...]]] = []
+    scripts = sorted((REPO / "scripts").glob("*.py"))
+    for script in scripts:
+        try:
+            tree = ast.parse(script.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            names = [
+                target.id for target in node.targets
+                if isinstance(target, ast.Name)
+            ]
+            if "REQUIRED_TOOLS" not in names:
+                continue
+            try:
+                tools = ast.literal_eval(node.value)
+            except ValueError:
+                continue
+            if isinstance(tools, (list, tuple)) and all(
+                isinstance(tool, str) for tool in tools
+            ):
+                found.append((script.name, tuple(tools)))
+    _GATE_TOOL_REQUIREMENTS = tuple(found)
+    return _GATE_TOOL_REQUIREMENTS
+
+
+#: The cached reading of the gates' declared tool requirements.
+_GATE_TOOL_REQUIREMENTS: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+
+#: Container images that carry a tool the runner image does not.
+#:
+#: A step that runs a tool inside one of these images HAS the tool: the
+#: image brings it.  The image is matched on its repository name, so a
+#: pinned digest (`semgrep/semgrep@sha256:...`) is matched too -- the
+#: digest is the pin, not a different image.
+_CONTAINER_TOOLS: tuple[tuple[str, str], ...] = (
+    ("semgrep/semgrep", "semgrep"),
+)
+
+
 def interpreter_problems(workflow: dict, path: Path) -> list[str]:
     """Every `run:` step that shells out to a tool the job never installs.
 
@@ -591,21 +646,39 @@ def interpreter_problems(workflow: dict, path: Path) -> list[str]:
         # measured against the runner image.
         if job.get("container"):
             continue
-        installed: set[str] = set()
+        # A tool must be available AT the step that needs it.  The
+        # availability is therefore carried forward step by step: a
+        # setup action in step 3 provides its tool to step 3 and every
+        # step after it, and NOT to step 2.
+        #
+        # That ordering matters.  A job-wide set would let a step that
+        # runs a container image carrying the tool vouch for a step
+        # BEFORE it -- so a job whose first step shells out to the tool
+        # on the bare runner and whose later step runs the tool in a
+        # container would read as covered, and the first step would
+        # still fail.  The container brings the tool with it for THAT
+        # step, and only for that step.
+        available: set[str] = set()
         for step in steps_of(job):
             uses = step.get("uses")
             if isinstance(uses, str) and "setup-trivy" in uses:
-                installed.add("trivy")
+                available.add("trivy")
             if isinstance(uses, str) and "setup-" in uses:
                 for tool in ("trivy", "semgrep", "node", "python"):
                     if tool in uses:
-                        installed.add(tool)
-        for step in steps_of(job):
+                        available.add(tool)
             run = step.get("run")
             if not isinstance(run, str):
                 continue
+            # A `docker run` of an image that carries the tool brings it
+            # with it -- the tool is present for THIS step, whatever the
+            # runner image carries.
+            here = set(available)
+            for image, tool in _CONTAINER_TOOLS:
+                if image in run:
+                    here.add(tool)
             for tool in ("trivy",):
-                if tool in installed:
+                if tool in here:
                     continue
                 if re.search(r"(^|[\s;&|])%s(\s|$)" % re.escape(tool), run):
                     problems.append(
@@ -614,6 +687,31 @@ def interpreter_problems(workflow: dict, path: Path) -> list[str]:
                         "the step fails with exit 127 before it measures "
                         "anything." % (path.name, job_name, tool)
                     )
+            # And the tools a REPOSITORY GATE declares it needs.  A gate
+            # that plants a defect and asks a tool whether the tool
+            # reports it cannot measure anything without that tool, and
+            # the gate says so in its own source -- so the requirement is
+            # read from there rather than guessed from the step's text.
+            for script, tools in _gate_tool_requirements():
+                if script not in run:
+                    continue
+                for tool in tools:
+                    if tool in here:
+                        continue
+                    problems.append(
+                        "%s: job %r runs %r, which needs the %r tool, but "
+                        "nothing in the job provides it AT THAT STEP. The "
+                        "GitHub runner image does not carry %s, so the step "
+                        "fails before it measures anything -- and a step "
+                        "that fails before it measures anything is a step "
+                        "that stops the job before the gates after it run."
+                        % (path.name, job_name, script, tool, tool)
+                    )
+            # The container's tool does not survive the step: it was in
+            # the image, and the image is gone.
+            available = here - {
+                tool for image, tool in _CONTAINER_TOOLS if image in run
+            }
     return problems
 
 
@@ -1082,6 +1180,101 @@ jobs:
         1,
     ),
     (
+        "a run: step that runs a gate needing semgrep, with no semgrep, "
+        "is a problem",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  documentation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Semgrep ruleset can fire
+        run: python3 scripts/check-semgrep-rules-can-fire.py
+""",
+        1,
+    ),
+    (
+        "a run: step that runs a gate needing semgrep inside the pinned "
+        "semgrep container is clean",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  documentation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Semgrep ruleset can fire
+        run: |
+          docker run --rm \\
+            --volume "$GITHUB_WORKSPACE:/repo" \\
+            --workdir /repo \\
+            semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 \\
+            python3 scripts/check-semgrep-rules-can-fire.py
+""",
+        0,
+    ),
+    (
+        "a container step that provides semgrep does not vouch for an "
+        "EARLIER step that needs it on the bare runner",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  documentation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Semgrep ruleset can fire
+        run: python3 scripts/check-semgrep-rules-can-fire.py
+      - name: Semgrep gate can fail
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/repo" \
+            --workdir /repo \
+            semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 \
+            python3 scripts/check-semgrep-rules-can-fire.py --self-test
+""",
+        1,
+    ),
+    (
+        "a container step that provides semgrep does not vouch for a "
+        "LATER step that needs it on the bare runner",
+        """\
+name: T
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  documentation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Semgrep gate can fail
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/repo" \
+            --workdir /repo \
+            semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 \
+            python3 scripts/check-semgrep-rules-can-fire.py --self-test
+      - name: Semgrep ruleset can fire
+        run: python3 scripts/check-semgrep-rules-can-fire.py
+""",
+        1,
+    ),
+    (
         "a run: step that runs trivy after setup-trivy is clean",
         """\
 name: T
@@ -1371,6 +1564,45 @@ def _coverage_problems() -> list[str]:
             "the gate's own coverage: the coverage check ran %d time(s), "
             "not 1. A check on the checks can be switched off too, so the "
             "count is pinned." % _COVERAGE_CHECKS_RUN
+        )
+
+    # And the tool-requirement rule, through the gate's OWN entry point,
+    # over a crafted tree: a workflow whose step runs a gate that needs
+    # a tool the runner image does not carry.  A rule exercised only by
+    # a crafted case cannot see the CALLER stop calling it -- which is
+    # the defect this rule exists to catch, in the rule's own gate.
+    saved = WORKFLOWS
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            crafted = Path(directory) / "workflows"
+            crafted.mkdir()
+            (crafted / "t.yml").write_text(
+                "name: T\n"
+                "on:\n"
+                "  push:\n"
+                "permissions:\n"
+                "  contents: read\n"
+                "jobs:\n"
+                "  documentation:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - name: Semgrep ruleset can fire\n"
+                "        run: python3 scripts/check-semgrep-rules-can-fire.py\n",
+                encoding="utf-8",
+            )
+            globals()["WORKFLOWS"] = crafted
+            tool_reported = all_problems()
+    finally:
+        globals()["WORKFLOWS"] = saved
+    if not any("needs the 'semgrep' tool" in problem
+               for problem in tool_reported):
+        found.append(
+            "the gate's own entry point reported no problem for a workflow "
+            "whose step runs a gate that needs the semgrep tool, with "
+            "nothing in the job providing it. Measured: with the step as "
+            "it stood, the documentation job failed at step 7 of 21 with "
+            "exit 2, and every gate after it never ran. (reported: %r)"
+            % (tool_reported,)
         )
     return found
 
