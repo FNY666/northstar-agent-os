@@ -64,6 +64,13 @@ _NAME_HEADER_SOURCES: dict[str, str] = {
     "tools/call": "name",
     "resources/read": "uri",
     "prompts/get": "name",
+    # Tasks requests are routed by task id, not by the tool that created the
+    # task.  The 2026-07-28 extension makes this a MUST for Streamable HTTP:
+    # a load balancer must be able to send every poll/update/cancel for one
+    # task to the instance that holds its state.
+    "tasks/get": "taskId",
+    "tasks/update": "taskId",
+    "tasks/cancel": "taskId",
 }
 
 #: A caller may supply auth and routing headers, but never these.

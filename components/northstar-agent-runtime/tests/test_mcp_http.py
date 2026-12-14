@@ -431,6 +431,21 @@ class HttpEndpointTests(unittest.TestCase):
         with self.assertRaises(HttpTransportError):
             mirror_headers("tools/call", {"arguments": {}}, protocol_version="2026-07-28")
 
+    def test_tasks_requests_route_by_task_id(self):
+        for method in ("tasks/get", "tasks/update", "tasks/cancel"):
+            with self.subTest(method=method):
+                headers = mirror_headers(
+                    method,
+                    {"taskId": "task-abc"},
+                    protocol_version="2026-07-28",
+                )
+                self.assertEqual(headers["Mcp-Method"], method)
+                self.assertEqual(headers["Mcp-Name"], "task-abc")
+        with self.assertRaises(HttpTransportError):
+            mirror_headers(
+                "tasks/get", {"taskId": ""}, protocol_version="2026-07-28"
+            )
+
     def test_sse_parser_ignores_comments_and_joins_data(self):
         body = b": keepalive\n\ndata: {\"jsonrpc\":\"2.0\"}\n\ndata: line1\ndata: line2\n\n"
         self.assertEqual(parse_sse_data(body), ['{"jsonrpc":"2.0"}', "line1\nline2"])
