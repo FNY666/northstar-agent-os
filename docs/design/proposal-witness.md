@@ -301,10 +301,17 @@ Named precisely, per the slice's instruction and q5's DO-NOT-ADMIT.
 | `components/northstar-agent-runtime/proposal_witness.py` | NEW — the module |
 | `components/northstar-agent-runtime/tests/test_proposal_witness.py` | NEW — 52 teeth |
 | `components/northstar-agent-runtime/pyproject.toml` | one name added to `py-modules` (the module ships) |
+| `components/northstar-agent-runtime/runtime_registration.py` | one registration added — the registry is the runtime's list of "every module", and a module on disk that the registry does not name is a gap the closure gate reports |
+| `components/northstar-agent-runtime/tests/test_installed_surface_registration.py` | the flat and installed counts re-measured: 1614 → 1615 and 1637 → 1638 |
+| `components/northstar-agent-runtime/tests/test_py_modules_list.py` | the wheel's entry count re-measured: 1637 → 1638 |
+| `components/northstar-agent-runtime/tests/test_runtime_data_files.py` | the wheel's top-level module count re-measured: 1614 → 1615 |
 | `tests/docbuild.py` | one name added to the API manifest |
 | `docs/api/northstar-agent-runtime.md` | regenerated (`python3 tests/docbuild.py build`) |
 | `tests/test_component_packaging_closure.py` | the runtime surface count ratchet moved 1637 → 1638, 1614 → 1615 |
 
-The count ratchet is a measurement, not a preference: the module ships,
-so the installed surface grew by one, and the ratchet that pins the
-surface must say so.
+The count ratchets are measurements, not preferences: the module ships,
+so the installed surface grew by one, and the ratchets that pin the
+surface must say so. The same is true of the registration: a module on
+disk that the registry does not name is exactly the gap the
+`registration_closure` gate exists to report, so shipping this module
+without registering it would have been shipping a new gate failure.
