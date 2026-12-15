@@ -961,6 +961,60 @@ class WaitLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(WaitError, "missing its committed history"):
             self.ledger.health()
 
+    def test_budget_reports_empty_ledger_without_writing(self) -> None:
+        budget = self.ledger.budget()
+        self.assertEqual(budget.state, "empty")
+        self.assertEqual(budget.committed_records, 0)
+        self.assertEqual(budget.records_remaining, budget.record_limit)
+        self.assertFalse(budget.warning)
+        self.assertFalse(budget.continue_as_new_suggested)
+        self.assertFalse(budget.at_limit)
+        self.assertFalse(budget.needs_recovery)
+        self.assertFalse(self.ledger.path.exists())
+
+    def test_budget_warns_at_twenty_percent(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.wait_for_signal("run-2", "step-2", "go", now=101)
+        with mock.patch.object(durable_wait, "MAX_RECORDS", 10):
+            budget = self.ledger.budget()
+        self.assertEqual(budget.committed_records, 2)
+        self.assertEqual(budget.record_utilization, 0.2)
+        self.assertTrue(budget.warning)
+        self.assertFalse(budget.continue_as_new_suggested)
+        self.assertFalse(budget.at_limit)
+
+    def test_budget_suggests_continue_as_new_at_eighty_percent(self) -> None:
+        for index in range(4):
+            self.ledger.wait_for_signal(
+                f"run-{index}", f"step-{index}", "go", now=100 + index
+            )
+        with mock.patch.object(durable_wait, "MAX_RECORDS", 5):
+            budget = self.ledger.budget()
+        self.assertEqual(budget.committed_records, 4)
+        self.assertEqual(budget.record_utilization, 0.8)
+        self.assertTrue(budget.continue_as_new_suggested)
+        self.assertFalse(budget.at_limit)
+
+    def test_budget_reports_a_hard_limit_and_uncommitted_tail(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        with mock.patch.object(durable_wait, "MAX_RECORDS", 1):
+            budget = self.ledger.budget()
+        self.assertTrue(budget.at_limit)
+        self.assertEqual(budget.records_remaining, 0)
+
+        with mock.patch.object(
+            durable_wait.WaitLedger,
+            "_commit_head_locked",
+            side_effect=WaitCommitUncertain("injected stale head"),
+        ):
+            with self.assertRaises(WaitCommitUncertain):
+                self.ledger.signal("run-1", "step-1", "go", now=110)
+        budget = self.ledger.budget()
+        self.assertEqual(budget.state, "uncommitted_tail")
+        self.assertTrue(budget.needs_recovery)
+        self.assertFalse(budget.continue_as_new_suggested)
+        self.assertGreater(budget.uncommitted_bytes, 0)
+
     def test_recover_refuses_unheaded_history_unless_explicitly_reset(self) -> None:
         source = WaitLedger(Path(self.tmp.name) / "source")
         source.wait_for_signal("run-1", "step-1", "go", now=100)

@@ -103,6 +103,14 @@ What an explicit :meth:`WaitLedger.recover` changed, if anything.
 Read-only diagnosis of the committed boundary.
 
 - `needs_recovery` (property)
+#### `WaitBudget`
+
+Read-only history budget for a wait ledger.
+
+- `warning` (property)
+- `continue_as_new_suggested` (property)
+- `at_limit` (property)
+- `needs_recovery` (property)
 #### `WaitLedger`
 
 Append-only wait records under one private, local directory.
@@ -129,6 +137,8 @@ Append-only wait records under one private, local directory.
   - Return the latest wait state, expiring a due timer first.
 - `health()`
   - Inspect the committed boundary without repairing or appending.
+- `budget()`
+  - Report committed history usage against the hard writer ceilings.
 - `recover(*, allow_uncommitted_reset: bool=False)`
   - Repair the provable crash window after an uncertain append.
 - `reconcile(run_id: str, step_id: str, *, generation: int=0)`

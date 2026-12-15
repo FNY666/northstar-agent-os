@@ -66,6 +66,12 @@ MAX_RECORDS = 10_000
 MAX_LEDGER_BYTES = 64 * 1024 * 1024
 MAX_HEAD_BYTES = 4096
 DEFAULT_LOCK_TIMEOUT_SECONDS = 5.0
+# Temporal warns at 20% of its event-history ceiling and limits an execution
+# at 51,200 events / 50 MB.  Northstar keeps smaller local ceilings, but the
+# same two-stage signal: warn early, then suggest continue-as-new before the
+# writer itself starts rejecting appends.
+BUDGET_WARNING_RATIO = 0.20
+BUDGET_CONTINUE_AS_NEW_RATIO = 0.80
 
 _ID_RE = re.compile(r"^[^\s/\\\x00-\x1f\x7f]+$")
 _SIGNAL_RE = re.compile(r"^[^\x00-\x1f\x7f]+$")
@@ -694,6 +700,60 @@ class WaitLedgerHealth:
     uncommitted_bytes: int
     head_present: bool
     ledger_digest: str | None
+
+    @property
+    def needs_recovery(self) -> bool:
+        return self.state in {"uncommitted_tail", "uncommitted_history"}
+
+
+@dataclass(frozen=True)
+class WaitBudget:
+    """Read-only history budget for a wait ledger.
+
+    The writer enforces hard ceilings of ``MAX_RECORDS`` and
+    ``MAX_LEDGER_BYTES``.  This report adds the two softer thresholds a host
+    needs before a continue-as-new rollover: ``warning`` at 20% of either
+    ceiling and ``continue_as_new_suggested`` at 80%.  It never appends,
+    truncates or repairs; ``state`` and ``needs_recovery`` come from
+    :meth:`WaitLedger.health`.
+
+    ``committed_records`` and ``committed_bytes`` describe the exact head
+    boundary.  Uncommitted tail bytes are reported separately and do not make
+    a continuation safe; recover them explicitly first.
+    """
+
+    state: str
+    committed_records: int
+    record_limit: int
+    records_remaining: int
+    record_utilization: float
+    committed_bytes: int
+    byte_limit: int
+    bytes_remaining: int
+    byte_utilization: float
+    active_waits: int
+    uncommitted_bytes: int
+    head_digest: str | None
+
+    @property
+    def warning(self) -> bool:
+        return (
+            self.record_utilization >= BUDGET_WARNING_RATIO
+            or self.byte_utilization >= BUDGET_WARNING_RATIO
+        )
+
+    @property
+    def continue_as_new_suggested(self) -> bool:
+        if self.state != "ok":
+            return False
+        return (
+            self.record_utilization >= BUDGET_CONTINUE_AS_NEW_RATIO
+            or self.byte_utilization >= BUDGET_CONTINUE_AS_NEW_RATIO
+        )
+
+    @property
+    def at_limit(self) -> bool:
+        return self.records_remaining <= 0 or self.bytes_remaining <= 0
 
     @property
     def needs_recovery(self) -> bool:
@@ -2213,6 +2273,40 @@ class WaitLedger:
                 head["ledger_digest"],
             )
 
+    def budget(self) -> WaitBudget:
+        """Report committed history usage against the hard writer ceilings.
+
+        This is a read-only planning hint, not a continuation operation.  A
+        caller that sees ``continue_as_new_suggested`` must still drain or
+        explicitly carry active waits, choose a destination, and perform the
+        rollover as a separate protocol.  ``needs_recovery`` is never a
+        reason to reset history; call :meth:`recover` only with independent
+        evidence, as with :meth:`health`.
+        """
+        health = self.health()
+        records = health.committed_records
+        committed_bytes = health.committed_bytes
+        record_utilization = (
+            records / MAX_RECORDS if MAX_RECORDS else 1.0
+        )
+        byte_utilization = (
+            committed_bytes / MAX_LEDGER_BYTES if MAX_LEDGER_BYTES else 1.0
+        )
+        return WaitBudget(
+            state=health.state,
+            committed_records=records,
+            record_limit=MAX_RECORDS,
+            records_remaining=max(0, MAX_RECORDS - records),
+            record_utilization=record_utilization,
+            committed_bytes=committed_bytes,
+            byte_limit=MAX_LEDGER_BYTES,
+            bytes_remaining=max(0, MAX_LEDGER_BYTES - committed_bytes),
+            byte_utilization=byte_utilization,
+            active_waits=health.active_waits,
+            uncommitted_bytes=health.uncommitted_bytes,
+            head_digest=health.ledger_digest,
+        )
+
     def recover(self, *, allow_uncommitted_reset: bool = False) -> WaitRecovery:
         """Repair the provable crash window after an uncertain append.
 
@@ -2380,6 +2474,8 @@ class WaitLedger:
 
 __all__ = [
     "DEFAULT_LOCK_TIMEOUT_SECONDS",
+    "BUDGET_CONTINUE_AS_NEW_RATIO",
+    "BUDGET_WARNING_RATIO",
     "HEAD_SCHEMA_VERSION",
     "MAX_LEDGER_BYTES",
     "MAX_GENERATION",
@@ -2392,6 +2488,7 @@ __all__ = [
     "WAIT_TIMED_OUT",
     "WAIT_WAITING",
     "WaitConflict",
+    "WaitBudget",
     "WaitCommitUncertain",
     "WaitDecision",
     "WaitError",

@@ -175,6 +175,17 @@ or mismatched head as healthy. An `uncommitted_history` result is a warning,
 not permission to reset: the caller still needs independent evidence before
 calling `recover(allow_uncommitted_reset=True)`.
 
+`budget()` turns the same committed boundary into a continuation signal. It
+reports committed records/bytes, remaining capacity, active waits, and two
+ratios: `warning` at 20% of either hard ceiling and
+`continue_as_new_suggested` at 80%. `at_limit` is true when either writer
+ceiling is exhausted. Like `health()`, it never appends, truncates or
+repairs; an uncommitted tail is reported separately and blocks the
+continue-as-new suggestion. A suggested continuation still needs a separate
+rollover protocol: drain or explicitly carry active waits, choose a
+destination, and bind the old and new histories. The budget does not perform
+that rollover.
+
 Storage is deliberately narrower than "a directory path": every ancestor must
 be owned by root or the current user and must not be renameable by another
 user (a group/world-writable parent needs the sticky bit, as in `/tmp`). The

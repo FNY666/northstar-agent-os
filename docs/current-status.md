@@ -484,3 +484,10 @@ python3 tests/docbuild.py verify
 - `RuntimeJournal.turn_waiting` 现在可选 `wait_ref`，严格校验 run/turn/attempt；`wait_ref(turn, attempt)` 只读回带引用的最近 `step.waiting`，retry 事件没有引用时保持旧行为。`checkpoint_created(..., wait_ref=...)` 把引用写进 checkpoint payload，`verify_checkpoint_binding(..., expected_wait_ref=...)` 可在 fork/resume 时拒绝被替换或伪造的引用。runtime 的 `StepJournal` Protocol 与 `NullStepJournal` 增加同名可选参数，现有 retry/compaction 路径不传，旧事件字节不变。
 - 测试：新增 `tests/test_wait_journal.py` **10 项**，覆盖 WaitRef 往返/篡改拒绝、preview 只读、journal 记录与读回、turn/attempt 不匹配拒绝、checkpoint 引用验证、bridge begin/resume、journal 失败不创建 wait、marker 无账本记录 fail-closed、过期 deadline 不写 marker、提交不确定恢复重试、checkpoint 缺失 wait 拒绝。durable-run 全量 **638 passed（11 skipped）**；runtime `test_runtime_step_journal` **41 passed**。`make install-smoke`、docbuild、`git diff --check` 复跑通过。
 - 边界：这是单机、本地文件系统上的显式绑定，不是 dispatcher、租约协议、跨主机 fencing 或 exactly-once；也没有把 runtime 的 retry `step.waiting` 自动变成 durable approval wait。runtime 层端到端审批恢复仍是后续切片。
+
+## 2026-12-15 durable wait 历史预算切片：20% 预警与 80% continue-as-new 建议
+
+- Temporal 在 51,200 事件/50 MB 上限的 20%（10,240 事件/10 MB）开始警告，并在接近上限时建议 continue-as-new。Northstar 的本地账本硬上限是 10,000 条/64 MiB；本切片新增只读 `WaitBudget`，保留同样的两阶段信号：`warning` 在任一硬上限的 20%，`continue_as_new_suggested` 在 80%，`at_limit` 在任一上限耗尽时为真。
+- `WaitLedger.budget()` 复用 `health()` 的 committed boundary，报告已提交记录/字节、剩余容量、active wait 数、未提交后缀和 head digest；不追加、不截断、不修复。`uncommitted_tail`/`uncommitted_history` 不算可继续状态，`needs_recovery` 为真时不会给出 continue-as-new 建议；`uncommitted_history` 仍不能被自动重置。
+- 预算只是 rollover 的前置信号，不执行 continue-as-new。真正的切片仍需排空或显式携带 active waits、选择目标、绑定新旧历史，并处理源账本关闭后的写入拒绝；本切片不宣称已经具备历史轮转。
+- 测试：`tests/test_durable_wait.py` 从 71 项增至 **75 项**，新增空账本、20% 预警、80% 建议、硬上限、未提交后缀阻断与不写账本断言。durable-run 全量 **642 passed（11 skipped）**；`make install-smoke`、docbuild、`git diff --check` 复跑通过。
