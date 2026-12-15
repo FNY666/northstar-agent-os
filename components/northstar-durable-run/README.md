@@ -111,13 +111,16 @@ plane for waits that must outlive a worker: an approval webhook, a human
 reply, a child run, or a wall-clock deadline. The API is `create_wait`,
 `wait_for_signal`, `sleep_until`, `signal`, `cancel`, `cancel_run`, `poll`,
 `expire`, `list_active`, `reconcile`, `health` and `recover`. A wait identity is
-`sha256(run_id, step_id, kind, signal_name, deadline_at)`; duplicate creates
-are idempotent, a second active wait for the same step conflicts, and a
-duplicate signal is idempotent only with the same payload digest. The ledger
-does not schedule anything: a caller or supervisor looks again after the
-deadline or when a signal arrives. `cancel_run` sweeps every active wait for
-one run under a single lock; due waits become `timed_out`, the rest become
-`cancelled`, and a second sweep returns an empty list.
+`sha256(run_id, step_id, kind, signal_name, deadline_at)` for generation 0;
+an optional non-zero `generation` adds a distinct identity suffix. Generation
+0 keeps the original bytes so records written before the field existed remain
+valid. Duplicate creates are idempotent, a second active wait for the same
+step conflicts even across generations, and a duplicate signal is idempotent
+only with the same payload digest. The ledger does not schedule anything: a
+caller or supervisor looks again after the deadline or when a signal arrives.
+`cancel_run` sweeps every active wait for one run under a single lock; due
+waits become `timed_out`, the rest become `cancelled`, and a second sweep
+returns an empty list.
 
 `signal(..., deadline_at=..., create_if_missing=True)` is the
 signal-with-start form. If no wait exists, the ledger first records an
@@ -132,6 +135,16 @@ identity and must match both the waiter and any active wait; a signalled
 signal-with-start wait with a different deadline is rejected instead of
 starting a second, unsignalled wait. The signal remains a wake-up, never an
 authorization.
+
+`generation` is the explicit multi-round identity. `create_wait`,
+`wait_for_signal`, `sleep_until`, `signal`, `cancel`, `poll` and `reconcile`
+accept it; `signal`, `cancel`, `poll` and `reconcile` target exactly one
+generation, while `list_active` and `cancel_run` cover every generation of a
+run. A first approval wait can use generation 0 and a later round generation
+1, so the second wait has its own identity instead of colliding with the
+already-signalled first wait. The `AgentLoop` approval path still defaults to
+one round; wiring generations into its attempt state is the next integration
+step, not a claim that multi-round approval already works end to end.
 
 Every append is bound by a sealed `waits.head`
 (`northstar.durable-wait-head.v1`) carrying the committed byte count, record

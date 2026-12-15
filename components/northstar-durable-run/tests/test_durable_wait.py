@@ -14,6 +14,7 @@ from unittest import mock
 
 import durable_wait
 from durable_wait import (
+    MAX_GENERATION,
     MAX_LEDGER_BYTES,
     SCHEMA_VERSION,
     WaitConflict,
@@ -22,6 +23,7 @@ from durable_wait import (
     WaitLedger,
     WaitMismatch,
     WaitNotFound,
+    WaitRecord,
     WaitUncommittedHistory,
     _wait_id,
 )
@@ -131,6 +133,101 @@ class WaitLedgerTests(unittest.TestCase):
         )
         self.assertEqual(late, early)
         self.assertEqual(self.ledger.poll("run-1", "step-1", now=106), early)
+
+    def test_generation_distinguishes_repeated_waits_for_the_same_step(self) -> None:
+        first = self.ledger.wait_for_signal(
+            "run-1", "step-1", "approval", now=100, deadline_at=200
+        )
+        self.assertEqual(first.generation, 0)
+        self.assertEqual(
+            self.ledger.signal("run-1", "step-1", "approval", now=110).status,
+            "signalled",
+        )
+
+        second = self.ledger.wait_for_signal(
+            "run-1", "step-1", "approval", now=120, deadline_at=200, generation=1
+        )
+        self.assertEqual(second.generation, 1)
+        self.assertNotEqual(first.wait_id, second.wait_id)
+        self.assertEqual(
+            self.ledger.poll("run-1", "step-1", now=121, generation=0).status,
+            "signalled",
+        )
+        self.assertEqual(
+            self.ledger.poll("run-1", "step-1", now=121, generation=1).status,
+            "waiting",
+        )
+        self.assertEqual(
+            [wait.generation for wait in self.ledger.list_active()], [1]
+        )
+        self.assertEqual(
+            self.ledger.signal(
+                "run-1", "step-1", "approval", now=130, generation=1
+            ).status,
+            "signalled",
+        )
+        self.assertEqual(self.ledger.list_active(), [])
+
+    def test_a_new_generation_cannot_start_while_another_generation_is_active(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "approval", now=100)
+        with self.assertRaises(WaitConflict):
+            self.ledger.wait_for_signal(
+                "run-1", "step-1", "approval", now=101, generation=1
+            )
+        with self.assertRaises(WaitMismatch):
+            self.ledger.signal(
+                "run-1",
+                "step-1",
+                "approval",
+                now=102,
+                create_if_missing=True,
+                generation=1,
+            )
+        with self.assertRaises(WaitNotFound):
+            self.ledger.poll("run-1", "step-1", now=103, generation=1)
+
+    def test_signal_with_start_targets_only_its_generation(self) -> None:
+        early = self.ledger.signal(
+            "run-1",
+            "step-1",
+            "approval",
+            now=100,
+            deadline_at=200,
+            create_if_missing=True,
+            generation=2,
+        )
+        self.assertEqual(early.generation, 2)
+        self.assertEqual(early.status, "signalled")
+        with self.assertRaises(WaitNotFound):
+            self.ledger.poll("run-1", "step-1", now=101, generation=1)
+        late = self.ledger.wait_for_signal(
+            "run-1", "step-1", "approval", now=102, deadline_at=200, generation=2
+        )
+        self.assertEqual(late, early)
+
+    def test_generation_is_bounded_and_legacy_records_stay_identity_compatible(self) -> None:
+        self.assertEqual(
+            _wait_id("run-1", "step-1", "signal", "go", 100),
+            _wait_id("run-1", "step-1", "signal", "go", 100, 0),
+        )
+        self.assertNotEqual(
+            _wait_id("run-1", "step-1", "signal", "go", 100),
+            _wait_id("run-1", "step-1", "signal", "go", 100, 1),
+        )
+        created = self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.assertEqual(created.generation, 0)
+        document = self.ledger._load()[0].to_dict()
+        self.assertNotIn("generation", document)
+        self.assertEqual(WaitRecord.from_dict(document).generation, 0)
+        for invalid in (-1, 1.0, True, MAX_GENERATION + 1):
+            with self.assertRaises(WaitError):
+                self.ledger.wait_for_signal(
+                    "run-1",
+                    "step-1",
+                    "go",
+                    now=101,
+                    generation=invalid,  # type: ignore[arg-type]
+                )
 
     def test_signal_with_start_is_idempotent_only_with_the_same_payload(self) -> None:
         first = self.ledger.signal(

@@ -99,25 +99,25 @@ Append-only wait records under one private, local directory.
 
 - `cross_process_serialized` (property)
   - Whether this host exposes every primitive required by ledger writes.
-- `create_wait(run_id: str, step_id: str, *, kind: str, signal_name: str | None=None, deadline_at: int | None=None, now: int, payload: Mapping[str, Any] | None=None)`
+- `create_wait(run_id: str, step_id: str, *, kind: str, signal_name: str | None=None, deadline_at: int | None=None, now: int, payload: Mapping[str, Any] | None=None, generation: int=0)`
   - Record a wait and return its current decision.
-- `wait_for_signal(run_id: str, step_id: str, signal_name: str, *, now: int, deadline_at: int | None=None, payload: Mapping[str, Any] | None=None)`
+- `wait_for_signal(run_id: str, step_id: str, signal_name: str, *, now: int, deadline_at: int | None=None, payload: Mapping[str, Any] | None=None, generation: int=0)`
   - Convenience wrapper around :meth:`create_wait`.
-- `sleep_until(run_id: str, step_id: str, deadline_at: int, *, now: int, payload: Mapping[str, Any] | None=None)`
+- `sleep_until(run_id: str, step_id: str, deadline_at: int, *, now: int, payload: Mapping[str, Any] | None=None, generation: int=0)`
   - Create a timer wait; the caller releases its worker until the deadline.
-- `signal(run_id: str, step_id: str, signal_name: str, *, now: int, payload: Mapping[str, Any] | None=None, reason: str='', deadline_at: int | None=None, create_if_missing: bool=False)`
+- `signal(run_id: str, step_id: str, signal_name: str, *, now: int, payload: Mapping[str, Any] | None=None, reason: str='', deadline_at: int | None=None, create_if_missing: bool=False, generation: int=0)`
   - Resolve a waiting step with a matching signal.
-- `cancel(run_id: str, step_id: str, *, now: int, reason: str='')`
+- `cancel(run_id: str, step_id: str, *, now: int, reason: str='', generation: int=0)`
   - Resolve a waiting step without a signal (operator cancellation).
 - `cancel_run(run_id: str, *, now: int, reason: str='')`
   - Cancel every active wait for one run in a single locked sweep.
-- `poll(run_id: str, step_id: str, *, now: int)`
+- `poll(run_id: str, step_id: str, *, now: int, generation: int=0)`
   - Return the latest wait state, expiring a due timer first.
 - `health()`
   - Inspect the committed boundary without repairing or appending.
 - `recover(*, allow_uncommitted_reset: bool=False)`
   - Repair the provable crash window after an uncertain append.
-- `reconcile(run_id: str, step_id: str)`
+- `reconcile(run_id: str, step_id: str, *, generation: int=0)`
   - Read persisted state without appending a timeout transition.
 - `expire(*, now: int)`
   - Expire every due wait; used by a supervisor's periodic sweep.

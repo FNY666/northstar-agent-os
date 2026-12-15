@@ -234,6 +234,7 @@ def _wait_id(
     kind: str,
     signal_name: str | None,
     deadline_at: int | None,
+    generation: int = 0,
 ) -> str:
     material = "\x00".join(
         (
@@ -243,8 +244,25 @@ def _wait_id(
             signal_name or "",
             "" if deadline_at is None else str(deadline_at),
         )
-    ).encode("utf-8")
+    )
+    # Generation 0 keeps the original identity bytes so every wait written
+    # before this field existed remains byte-compatible.  A later round adds
+    # an explicit suffix instead of overloading signal_name or deadline.
+    if generation:
+        material += f"\x00generation:{generation}"
+    material = material.encode("utf-8")
     return "sha256:" + hashlib.sha256(material).hexdigest()
+
+
+MAX_GENERATION = 2**31 - 1
+
+
+def _require_generation(value: Any) -> int:
+    if type(value) is not int or value < 0 or value > MAX_GENERATION:
+        raise WaitError(
+            f"generation must be an integer between 0 and {MAX_GENERATION}"
+        )
+    return value
 
 
 @dataclass(frozen=True)
@@ -268,6 +286,11 @@ class WaitRecord:
     # source lets create_wait reject a waiter with a different deadline
     # instead of silently starting a second, unsignalled wait.
     source: str = "create"
+    # A generation distinguishes repeated waits for the same run/step/signal
+    # (for example approval round 2 after round 1 was signalled).  Zero is
+    # omitted from serialization and from the wait identity for compatibility
+    # with records written before this field existed.
+    generation: int = 0
 
     @property
     def terminal(self) -> bool:
@@ -291,6 +314,8 @@ class WaitRecord:
         }
         if self.source != "create":
             result["source"] = self.source
+        if self.generation:
+            result["generation"] = self.generation
         return result
 
     @classmethod
@@ -312,7 +337,7 @@ class WaitRecord:
             "payload_digest",
             "reason",
         }
-        if set(value) - {"source"} != expected or expected - set(value):
+        if set(value) - {"source", "generation"} != expected or expected - set(value):
             raise WaitError("wait record has unknown or missing fields")
         if value["schema_version"] != SCHEMA_VERSION:
             raise WaitError("wait record schema_version is unsupported")
@@ -354,7 +379,10 @@ class WaitRecord:
         source = value.get("source", "create")
         if source not in {"create", "signal_with_start"}:
             raise WaitError("source is invalid")
-        if wait_id != _wait_id(run_id, step_id, kind, signal_name, deadline_at):
+        generation = _require_generation(value.get("generation", 0))
+        if wait_id != _wait_id(
+            run_id, step_id, kind, signal_name, deadline_at, generation
+        ):
             raise WaitError("wait_id does not match its record")
 
         # These constraints make timeout precedence and the state machine
@@ -391,6 +419,7 @@ class WaitRecord:
             payload_digest=digest,
             reason=reason,
             source=source,
+            generation=generation,
         )
 
 
@@ -404,6 +433,7 @@ class WaitDecision:
     step_id: str
     kind: str
     signal_name: str | None
+    generation: int
     created_at: int
     deadline_at: int | None
     resolved_at: int | None
@@ -478,6 +508,7 @@ def _decision(record: WaitRecord) -> WaitDecision:
         step_id=record.step_id,
         kind=record.kind,
         signal_name=record.signal_name,
+        generation=record.generation,
         created_at=record.created_at,
         deadline_at=record.deadline_at,
         resolved_at=record.resolved_at,
@@ -1440,7 +1471,10 @@ class WaitLedger:
 
     @staticmethod
     def _active_for_step(
-        state: Mapping[str, WaitRecord], run_id: str, step_id: str
+        state: Mapping[str, WaitRecord],
+        run_id: str,
+        step_id: str,
+        generation: int | None = 0,
     ) -> WaitRecord | None:
         active = [
             record
@@ -1448,6 +1482,7 @@ class WaitLedger:
             if record.run_id == run_id
             and record.step_id == step_id
             and record.status == WAIT_WAITING
+            and (generation is None or record.generation == generation)
         ]
         if len(active) > 1:
             raise WaitError("wait ledger has multiple active waits for one step")
@@ -1466,12 +1501,16 @@ class WaitLedger:
 
     @staticmethod
     def _latest_for_step(
-        state: Mapping[str, WaitRecord], run_id: str, step_id: str
+        state: Mapping[str, WaitRecord],
+        run_id: str,
+        step_id: str,
+        generation: int | None = 0,
     ) -> WaitRecord | None:
         matches = [
             record
             for record in state.values()
             if record.run_id == run_id and record.step_id == step_id
+            and (generation is None or record.generation == generation)
         ]
         if not matches:
             return None
@@ -1496,6 +1535,7 @@ class WaitLedger:
         deadline_at: int | None = None,
         now: int,
         payload: Mapping[str, Any] | None = None,
+        generation: int = 0,
     ) -> WaitDecision:
         """Record a wait and return its current decision.
 
@@ -1508,6 +1548,7 @@ class WaitLedger:
         run_id = _require_id(run_id, "run_id")
         step_id = _require_id(step_id, "step_id")
         now = _require_time(now, "now")
+        generation = _require_generation(generation)
         if kind not in _KINDS:
             raise WaitError("kind must be 'signal' or 'timer'")
         if kind == "signal":
@@ -1524,7 +1565,9 @@ class WaitLedger:
             if deadline_at <= now:
                 raise WaitError("deadline_at must be later than now")
         body, digest = _payload(payload)
-        wait_id = _wait_id(run_id, step_id, kind, signal_name, deadline_at)
+        wait_id = _wait_id(
+            run_id, step_id, kind, signal_name, deadline_at, generation
+        )
         with self._locked() as directory_fd:
             records = self._load_locked(directory_fd)
             state = self._derive(records)
@@ -1540,6 +1583,7 @@ class WaitLedger:
                     and record.step_id == step_id
                     and record.kind == "signal"
                     and record.signal_name == signal_name
+                    and record.generation == generation
                     and record.status == WAIT_SIGNALLED
                     and record.source == "signal_with_start"
                 ):
@@ -1549,7 +1593,7 @@ class WaitLedger:
                     raise WaitMismatch(
                         "a signal-with-start wait exists with a different deadline"
                     )
-            active = self._active_for_step(state, run_id, step_id)
+            active = self._active_for_step(state, run_id, step_id, None)
             if active is not None:
                 raise WaitConflict("step already has an active wait")
             watermark = self._step_watermark(state, run_id, step_id)
@@ -1568,6 +1612,7 @@ class WaitLedger:
                 payload=body,
                 payload_digest=digest,
                 reason="",
+                generation=generation,
             )
             return _decision(self._append_locked(directory_fd, record))
 
@@ -1580,6 +1625,7 @@ class WaitLedger:
         now: int,
         deadline_at: int | None = None,
         payload: Mapping[str, Any] | None = None,
+        generation: int = 0,
     ) -> WaitDecision:
         """Convenience wrapper around :meth:`create_wait`."""
         return self.create_wait(
@@ -1590,6 +1636,7 @@ class WaitLedger:
             deadline_at=deadline_at,
             now=now,
             payload=payload,
+            generation=generation,
         )
 
     def sleep_until(
@@ -1600,6 +1647,7 @@ class WaitLedger:
         *,
         now: int,
         payload: Mapping[str, Any] | None = None,
+        generation: int = 0,
     ) -> WaitDecision:
         """Create a timer wait; the caller releases its worker until the deadline."""
         return self.create_wait(
@@ -1609,6 +1657,7 @@ class WaitLedger:
             deadline_at=deadline_at,
             now=now,
             payload=payload,
+            generation=generation,
         )
 
     def signal(
@@ -1622,6 +1671,7 @@ class WaitLedger:
         reason: str = "",
         deadline_at: int | None = None,
         create_if_missing: bool = False,
+        generation: int = 0,
     ) -> WaitDecision:
         """Resolve a waiting step with a matching signal.
 
@@ -1643,6 +1693,7 @@ class WaitLedger:
         step_id = _require_id(step_id, "step_id")
         signal_name = _require_signal(signal_name)
         now = _require_time(now, "now")
+        generation = _require_generation(generation)
         deadline_at = _optional_time(deadline_at, "deadline_at")
         if deadline_at is not None and not create_if_missing:
             raise WaitError("deadline_at requires create_if_missing=True")
@@ -1652,18 +1703,31 @@ class WaitLedger:
         reason = _require_reason(reason)
         with self._locked() as directory_fd:
             state = self._state_locked(directory_fd)
-            active = self._active_for_step(state, run_id, step_id)
+            active = self._active_for_step(state, run_id, step_id, generation)
             if active is None:
+                other_active = self._active_for_step(state, run_id, step_id, None)
+                if other_active is not None:
+                    raise WaitMismatch(
+                        "signal targets a generation with no active wait"
+                    )
                 if create_if_missing:
                     wait_id = _wait_id(
-                        run_id, step_id, "signal", signal_name, deadline_at
+                        run_id,
+                        step_id,
+                        "signal",
+                        signal_name,
+                        deadline_at,
+                        generation,
                     )
                     current = state.get(wait_id)
                     if current is not None:
                         if current.status == WAIT_SIGNALLED and current.payload_digest == digest:
                             return _decision(current)
                         raise WaitConflict("wait is already resolved")
-                    if self._latest_for_step(state, run_id, step_id) is not None:
+                    if (
+                        self._latest_for_step(state, run_id, step_id, generation)
+                        is not None
+                    ):
                         raise WaitConflict("step already has a resolved wait")
                     watermark = self._step_watermark(state, run_id, step_id)
                     if watermark is not None and now < watermark:
@@ -1683,6 +1747,7 @@ class WaitLedger:
                         payload_digest=empty_digest,
                         reason="",
                         source="signal_with_start",
+                        generation=generation,
                     )
                     created = self._append_locked(directory_fd, record)
                     resolved = self._transition(
@@ -1696,6 +1761,7 @@ class WaitLedger:
                     and record.step_id == step_id
                     and record.kind == "signal"
                     and record.signal_name == signal_name
+                    and record.generation == generation
                 ]
                 if not resolved:
                     raise WaitNotFound("no wait exists for this run/step")
@@ -1730,6 +1796,7 @@ class WaitLedger:
         *,
         now: int,
         reason: str = "",
+        generation: int = 0,
     ) -> WaitDecision:
         """Resolve a waiting step without a signal (operator cancellation).
 
@@ -1740,10 +1807,11 @@ class WaitLedger:
         run_id = _require_id(run_id, "run_id")
         step_id = _require_id(step_id, "step_id")
         now = _require_time(now, "now")
+        generation = _require_generation(generation)
         reason = _require_reason(reason)
         with self._locked() as directory_fd:
             state = self._state_locked(directory_fd)
-            active = self._active_for_step(state, run_id, step_id)
+            active = self._active_for_step(state, run_id, step_id, generation)
             if active is None:
                 raise WaitNotFound("no active wait exists for this run/step")
             if active.deadline_at is not None and now >= active.deadline_at:
@@ -1795,16 +1863,19 @@ class WaitLedger:
                 decisions.append(_decision(self._append_locked(directory_fd, updated)))
             return decisions
 
-    def poll(self, run_id: str, step_id: str, *, now: int) -> WaitDecision:
+    def poll(
+        self, run_id: str, step_id: str, *, now: int, generation: int = 0
+    ) -> WaitDecision:
         """Return the latest wait state, expiring a due timer first."""
         run_id = _require_id(run_id, "run_id")
         step_id = _require_id(step_id, "step_id")
         now = _require_time(now, "now")
+        generation = _require_generation(generation)
         with self._locked() as directory_fd:
             state = self._state_locked(directory_fd)
-            active = self._active_for_step(state, run_id, step_id)
+            active = self._active_for_step(state, run_id, step_id, generation)
             if active is None:
-                latest = self._latest_for_step(state, run_id, step_id)
+                latest = self._latest_for_step(state, run_id, step_id, generation)
                 if latest is None:
                     raise WaitNotFound("no wait exists for this run/step")
                 return _decision(latest)
@@ -1934,7 +2005,9 @@ class WaitLedger:
                 head["ledger_digest"],
             )
 
-    def reconcile(self, run_id: str, step_id: str) -> WaitDecision:
+    def reconcile(
+        self, run_id: str, step_id: str, *, generation: int = 0
+    ) -> WaitDecision:
         """Read persisted state without appending a timeout transition.
 
         This is the comparison operation after :class:`WaitCommitUncertain`,
@@ -1948,12 +2021,13 @@ class WaitLedger:
         """
         run_id = _require_id(run_id, "run_id")
         step_id = _require_id(step_id, "step_id")
+        generation = _require_generation(generation)
         with self._locked() as directory_fd:
             state = self._state_locked(directory_fd)
-            active = self._active_for_step(state, run_id, step_id)
+            active = self._active_for_step(state, run_id, step_id, generation)
             if active is not None:
                 return _decision(active)
-            latest = self._latest_for_step(state, run_id, step_id)
+            latest = self._latest_for_step(state, run_id, step_id, generation)
             if latest is None:
                 raise WaitNotFound("no wait exists for this run/step")
             return _decision(latest)
@@ -2024,6 +2098,7 @@ class WaitLedger:
             payload_digest=digest,
             reason=reason,
             source=current.source,
+            generation=current.generation,
         )
         # Use schema parsing as the single source of truth for terminal rules.
         return WaitRecord.from_dict(record.to_dict())
@@ -2033,6 +2108,7 @@ __all__ = [
     "DEFAULT_LOCK_TIMEOUT_SECONDS",
     "HEAD_SCHEMA_VERSION",
     "MAX_LEDGER_BYTES",
+    "MAX_GENERATION",
     "MAX_PAYLOAD_BYTES",
     "SCHEMA_VERSION",
     "TERMINAL_STATUSES",
@@ -2045,6 +2121,7 @@ __all__ = [
     "WaitDecision",
     "WaitError",
     "WaitLedger",
+    "WaitLedgerHealth",
     "WaitMismatch",
     "WaitNotFound",
     "WaitRecovery",
