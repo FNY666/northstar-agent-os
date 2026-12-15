@@ -539,8 +539,17 @@ def _satisfies(spec: str, version: str) -> bool:
 # --------------------------------------------------------------------------
 
 
-def lock_problems(lock_text: str) -> list[str]:
-    """Every way the lock does not cover the declared build requirements."""
+def lock_problems(
+    lock_text: str,
+    declared: dict | None = None,
+) -> list[str]:
+    """Every way the lock does not cover the declared build requirements.
+
+    The declared set is a PARAMETER so that a case can drive the rule
+    over a declaration set the repository does not have -- several
+    components declaring one package at DIFFERENT floors, which is the
+    shape the rule's first-declaration-only bug could not see.
+    """
     problems: list[str] = []
     locked = _parse_lock(lock_text)
     if not locked:
@@ -548,7 +557,8 @@ def lock_problems(lock_text: str) -> list[str]:
             "the build-constraints lock pins nothing, so the build "
             "environment resolves its backend from the index on every run"
         ]
-    declared = _declared_build_requires()
+    if declared is None:
+        declared = _declared_build_requires()
     if not declared:
         # A gate that finds no component to check has checked nothing, and
         # a check that checks nothing passes.  This is the state a copy of
@@ -560,25 +570,58 @@ def lock_problems(lock_text: str) -> list[str]:
             "passes, and a pass that means nothing is not a pass."
         ]
     for key, declarations in sorted(declared.items()):
-        spec, component = declarations[0]
-        components = ", ".join(sorted({name for _, name in declarations}))
+        # EVERY declaration is checked, not only the first one.
+        #
+        # Measured, before this fix: six components declared
+        # `setuptools>=84.1.0` and one declared `setuptools>=90.0.0`,
+        # and the lock pins 84.2.1.  The rule checked only the FIRST
+        # declaration -- the alphabetically first component's -- so the
+        # fifth component's stricter floor was invisible and the gate
+        # exited 0, saying every component's build environment was
+        # locked to a hashed version.  A rule that checks one of six
+        # declarations has checked one sixth of what it claims.
+        #
+        # And the report names the components that declare the
+        # requirement and the requirement THEY declare.  The old report
+        # named every component and quoted ONE component's
+        # specifier, so a reader was told the host declared a range it
+        # does not declare.
+        # One report per PACKAGE, but every declaration is checked and
+        # every component is named with the requirement IT declares.
+        # A report that lists six components and quotes one component's
+        # specifier tells a reader that all six declare it.
+        detail = "; ".join(
+            "%s declares %r" % (component, spec)
+            for spec, component in declarations
+        )
         if key not in locked:
             problems.append(
-                "%s declares the build requirement %r, but no version of %s "
-                "is pinned in the build-constraints lock. The build "
-                "environment therefore resolves it from the index on every "
-                "run. (declared by: %s)" % (components, spec, key, components)
+                "no version of %s is pinned in the build-constraints lock, "
+                "but %s. The build environment therefore resolves it from "
+                "the index on every run." % (key, detail)
             )
             continue
         version, hash_count = locked[key]
-        if not _satisfies(spec, version):
+        unsatisfied = [
+            (component, spec)
+            for spec, component in declarations
+            if not _satisfies(spec, version)
+        ]
+        if unsatisfied:
             problems.append(
-                "%s declares the build requirement %r, but the lock pins "
-                "%s==%s, which does NOT satisfy it. The lock and the "
+                "the build-constraints lock pins %s==%s, which does NOT "
+                "satisfy every declaration of it: %s. The lock and the "
                 "declaration disagree, and the build environment is "
-                "installed from the lock." % (components, spec, key, version)
+                "installed from the lock."
+                % (
+                    key,
+                    version,
+                    "; ".join(
+                        "%s declares %r" % (component, spec)
+                        for component, spec in unsatisfied
+                    ),
+                )
             )
-            continue
         if hash_count == 0:
             problems.append(
                 "the build-constraints lock pins %s==%s with no --hash "
@@ -1600,6 +1643,52 @@ _TABLE_COVERAGE_SELF_TEST_CASES = [
 #: Each case is ``(name, mine, record, expected problems)``, and the
 #: expected count is a COUNT -- so a rule that stopped comparing, or a
 #: rule that started comparing things it should not, is visible.
+#: The DECLARATION SET cases: a package several components declare at
+#: DIFFERENT floors, and the lock satisfies only some of them.
+#:
+#: Measured, before this rule (2026-12-15): six components declared
+#: `setuptools>=84.1.0` and one declared `setuptools>=90.0.0`, the lock
+#: pinned 84.2.1, and the rule checked only the FIRST declaration --
+#: so the stricter floor was invisible and the gate exited 0.
+_DECLARATION_SET_SELF_TEST_CASES = [
+    (
+        "every declaration of a package is checked, not only the first",
+        [("setuptools>=84.1.0", "alpha"), ("setuptools>=90.0.0", "zulu")],
+        "setuptools==84.2.1",
+        1,
+        "zulu declares 'setuptools>=90.0.0'",
+        None,
+    ),
+    (
+        "a report names only the component whose declaration fails",
+        # The OLD report listed EVERY component and quoted ONE
+        # component's specifier, so it told a reader that all six
+        # declared a range only one declared.
+        [("setuptools>=84.1.0", "alpha"), ("setuptools>=90.0.0", "zulu")],
+        "setuptools==84.2.1",
+        1,
+        "zulu declares 'setuptools>=90.0.0'",
+        "alpha declares",
+    ),
+    (
+        "a package every component declares at the SAME floor is clean",
+        [("setuptools>=84.1.0", "alpha"), ("setuptools>=84.1.0", "zulu")],
+        "setuptools==84.2.1",
+        0,
+        None,
+        None,
+    ),
+    (
+        "a package the lock does not pin is reported",
+        [("setuptools>=84.1.0", "alpha"), ("setuptools>=84.1.0", "zulu")],
+        "pip==26.3.1",
+        1,
+        "no version of setuptools is pinned",
+        None,
+    ),
+]
+
+
 _COMPONENT_SURFACE_SELF_TEST_CASES = [
     (
         "a component whose build requirement the record names is clean",
@@ -2206,6 +2295,7 @@ _WORKFLOW_SELF_TEST_CASE_COUNT = 24
 _TABLE_COVERAGE_SELF_TEST_CASE_COUNT = 4
 _TABLE_AGREEMENT_SELF_TEST_CASE_COUNT = 10
 _COMPONENT_SURFACE_SELF_TEST_CASE_COUNT = 7
+_DECLARATION_SET_SELF_TEST_CASE_COUNT = 4
 
 #: The lists and their pinned counts, so the check is one loop rather
 #: than five.
@@ -2235,6 +2325,11 @@ _SELF_TEST_LIST_COUNTS = [
         "_COMPONENT_SURFACE_SELF_TEST_CASES",
         _COMPONENT_SURFACE_SELF_TEST_CASES,
         _COMPONENT_SURFACE_SELF_TEST_CASE_COUNT,
+    ),
+    (
+        "_DECLARATION_SET_SELF_TEST_CASES",
+        _DECLARATION_SET_SELF_TEST_CASES,
+        _DECLARATION_SET_SELF_TEST_CASE_COUNT,
     ),
 ]
 
@@ -2359,6 +2454,48 @@ def self_test() -> int:
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
             )
+    for (
+        name,
+        declarations,
+        lock_text,
+        expected,
+        direction,
+        forbidden,
+    ) in _DECLARATION_SET_SELF_TEST_CASES:
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        for spec, component in declarations:
+            grouped.setdefault(_normalise(_package_name(spec)), []).append(
+                (spec, component)
+            )
+        found = [
+            problem
+            for problem in lock_problems(lock_text, grouped)
+            if "does NOT satisfy" in problem or "no version of" in problem
+        ]
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
+        if direction is not None:
+            if not any(direction in problem for problem in found):
+                failures.append(
+                    "%s: expected a report naming %r, the gate reported: %s"
+                    % (name, direction, "; ".join(found) or "(none)")
+                )
+        if forbidden is not None:
+            # The component that DID declare the satisfied requirement
+            # must NOT be named as the one that did not.  A report
+            # that lists every component of a package tells a reader
+            # that all of them declare the failing requirement.
+            if any(forbidden in problem for problem in found):
+                failures.append(
+                    "%s: the report names %r, which declares a requirement "
+                    "the lock DOES satisfy. A report that names a "
+                    "component whose own declaration is satisfied points "
+                    "a reader at the wrong manifest: %s"
+                    % (name, forbidden, "; ".join(found) or "(none)")
+                )
     for name, surfaces, table, expected, direction in _COMPONENT_SURFACE_SELF_TEST_CASES:
         if surfaces is None and table is None:
             # The REAL surface and the REAL record, read from the tree.
@@ -2437,7 +2574,8 @@ def self_test() -> int:
                 len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES)
                 + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES)
                 + len(_TABLE_AGREEMENT_SELF_TEST_CASES)
-                + len(_COMPONENT_SURFACE_SELF_TEST_CASES),
+                + len(_COMPONENT_SURFACE_SELF_TEST_CASES)
+                + len(_DECLARATION_SET_SELF_TEST_CASES),
             ),
             file=sys.stderr,
         )
@@ -2447,7 +2585,8 @@ def self_test() -> int:
         % (len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES)
            + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES)
            + len(_TABLE_AGREEMENT_SELF_TEST_CASES)
-           + len(_COMPONENT_SURFACE_SELF_TEST_CASES))
+           + len(_COMPONENT_SURFACE_SELF_TEST_CASES)
+           + len(_DECLARATION_SET_SELF_TEST_CASES))
     )
     return 0
 

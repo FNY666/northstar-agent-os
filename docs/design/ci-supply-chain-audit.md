@@ -222,6 +222,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-42 | The command that keeps the advisory table current could write a table the gate would still **clear**. Three holes, all measured on a crafted tree: (1) a **degraded answer** emptied a table entry -- the OSV API answers `{}` for a package with no advisory AND `{}` for a package that does not exist, byte-identical -- so a loss looked exactly like "no advisory", the refresh wrote it, and the gate then reported `[]` for a pin of `httpx2==2.10.0` and **exited 0**; (2) the **extras marker** is not part of a distribution's name -- pip installs `httpx2`, not `httpx2[http2]` -- so the gate's DECLARATION path stripped it and its LOCK path did not, and the refresh had a **third** copy of the rule: a lock pinning `httpx2[http2]==2.10.0` reported **nothing** while the same pin without the marker was reported three times; (3) a response that is **not an answer** -- a body that is not an object, or an object with no `vulns` key -- was read as "no advisory", recording a lookup that never happened | **P2** | **fixed** -- an advisory may leave the table only when the answer **explains** it (the answer says it is withdrawn, or a human names it with `--accept-removal`), so a loss is refused and nothing is written; the name rule lives in the **gate** and the refresh takes it from there; a non-answer is refused; and the empty object `{}` is still read as the legitimate "no advisory" answer |
 | CI-43 | The **build** surface's advisories were recorded **twice**, under **two** rules, and a drift between the two copies was invisible to **both** gates. `scripts/check-dependency-advisories.py` holds `BUILD_ADVISORIES` -- the copy a **command** writes (`scripts/refresh-advisory-table.py`) -- while `scripts/check-build-constraints.py` holds a **hand-maintained** `ADVISORIES` table of its own, checked by its own rule. Measured: changing the record of record's `setuptools` fix version from `84.1.0` to `84.2.0` while the hand-written copy stayed at `84.1.0` left **both** gates **exiting 0**; every component declares `setuptools>=84.1.0`, which **admits** the vulnerable `84.1.0`, and the advisory gate never reads a component's `build-system.requires` at all -- it reads `build-constraints.in`. Separately, the two rules gave **different counts** for the same pin (`setuptools==70.0.0`: the build gate said **5**, the advisory gate said **3**), because the build gate records the **PYSEC** identifier of an advisory the advisory gate records under its **GHSA** identifier -- the same advisory counted twice | **P2** | **fixed** -- the build gate now **reads the record of record** and compares it against its own copy, reporting a disagreement about a package, an advisory, or a **fix version**; a record that **cannot be read** is reported rather than treated as a clearance; and the **PYSEC** identifiers are dropped before the comparison, because a PYSEC id is the **same** advisory under its other name. The comparison is wired into the build gate's own problem assembly, so a drift is reported by **both** gates rather than resolved by whichever ran last |
 | CI-44 | The **component** surface -- every component's own `build-system.requires`, the build requirements pip actually resolves in the isolated build environment of every `pip install <component>` -- was governed by a **floor rule only**. A floor rule says nothing about a package it does not know, so a component could declare a build requirement on a package no advisory table names and the gate read **green**: the floor rule skipped it (`if not advisories: continue`), because a package with no advisories looks exactly like a package nobody checked. Second: a component that declares **NO** build system at all was read as "declares nothing" -- but pip's PEP 517 default for a project with no `[build-system]` section is `setuptools>=40.8.0` (read from pip's own `pip._internal.pyproject`), a floor below **every** published setuptools advisory. Measured: removing a component's `[build-system]` section left **BOTH** gates **exiting 0** | **P2** | **fixed** -- the build gate now reads the **component surface** and checks it against the **record of record**: a build requirement on a package the record does not name is reported, a component with no build system is reported (with pip's default floor checked against the record's fix versions, not merely against the record's package set -- the default's package IS named by the record, so a coverage check alone would pass it), a manifest that **cannot be read** is reported, and a record that **cannot be read** is reported rather than treated as a clearance |
+| CI-45 | The build gate held a **declaration set** -- six components declare `setuptools`, so six declarations collapse into one list -- and the rule took `declarations[0]`, the **alphabetically first** component's specifier, and compared the lock's pinned version against **that one**, while the report named **all six** components. Two defects follow: a **stricter** floor declared by any component other than the first is **invisible** (the first declaration's looser floor is satisfied, so the lock passes and the stricter declaration is never read), and a **looser** floor is **attributed to every component**, including the components that declared a floor the lock *does* satisfy -- so the report says "does NOT satisfy every declaration of it" and then quotes one component's specifier while naming six culprits. Measured: `northstar-run-contract` (the fifth of six) declaring `setuptools>=90.0.0` against a lock pinning `84.2.1` left **both** gates **exiting 0**; making `northstar-agent-interop` (the first) the strict one exited 1, but the report named **all six** components | **P2** | **fixed** -- the declaration set is a **parameter**, **every** declaration of a package is compared against the lock's pinned version, and one report per package names **each failing component with the specifier it declares** -- the satisfied components are no longer named |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -2555,6 +2556,152 @@ prevented -- the lock cannot pin a package the component does not
 declare, so the two surfaces are still reconciled by a report rather
 than by construction.
 
+## CI-45 — The build gate checked only the FIRST declaration of each package
+
+**The finding.** CI-44 closed the component surface's *coverage* -- every
+component's `build-system.requires` is now read. This finding is about
+what happens when **more than one component declares the same package**,
+and it was found by re-reading the rule CI-44 left behind.
+
+The build gate holds a **declaration set**: `package -> [(specifier,
+component), ...]`. Six components declare `setuptools`, so six
+declarations collapse into one list. The rule then took
+`declarations[0]` -- the **alphabetically first** component's specifier --
+and compared the lock's pinned version against **that one**, while the
+report named **all six** components. Two defects follow, and they point
+in opposite directions:
+
+- a **stricter** floor declared by any component *other* than the first
+  is **invisible**: the first declaration's looser floor is satisfied, so
+  the lock passes and the stricter declaration is never read;
+- a **looser** floor is **attributed to every component**, including the
+  components that declared a floor the lock *does* satisfy.
+
+The second is the more damaging one in practice, because the report is
+what a reader trusts: it says "the lock does NOT satisfy every
+declaration of it" and then quotes **one** component's specifier while
+naming **six** components as the culprits. The reader cannot tell which
+declaration the report is about.
+
+**Measured, before this fix.** Two plants, both on a scratch tree with
+the lock unchanged (`setuptools==84.2.1`) and every other component
+declaring `setuptools>=84.1.0`:
+
+**1. The stricter floor of a non-first component was invisible.**
+
+```
+$ # northstar-run-contract declares setuptools>=90.0.0
+$ python3 scripts/check-build-constraints.py ; echo "build gate: $?"
+every component's build environment is locked to a hashed version, and every CI step that installs one applies the lock
+build gate: 0
+$ python3 scripts/check-dependency-advisories.py ; echo "advisory gate: $?"
+every declared dependency's floor, and every lock pin, excludes the versions the recorded advisories affect
+advisory gate: 0
+```
+
+`northstar-run-contract` is the **fifth** of the six, so its
+`>=90.0.0` was never compared with the lock's `84.2.1`. Both gates read
+green over a component whose declared floor the locked backend cannot
+satisfy.
+
+**2. The report attributed the failure to all six components.**
+
+```
+$ # northstar-agent-interop (the ALPHABETICALLY FIRST) declares setuptools>=90.0.0
+$ python3 scripts/check-build-constraints.py ; echo "build gate: $?"
+the build-constraints lock pins setuptools==84.2.1, which does NOT satisfy
+every declaration of it: northstar-agent-interop declares 'setuptools>=90.0.0'.
+...
+build gate: 1
+```
+
+The exit code was right, but the sentence named **one** component's
+specifier while the wording ("every declaration of it") invited the
+reading that all six declarations disagreed. The five components that
+declared `>=84.1.0` -- which the lock **does** satisfy -- were named as
+though they had failed.
+
+**The fix.** `lock_problems` takes the declaration set as a
+**parameter**, and checks **every** declaration of a package against the
+lock's pinned version:
+
+```python
+unsatisfied = [
+    (component, spec)
+    for spec, component in declarations
+    if not _satisfies(spec, version)
+]
+```
+
+One report is emitted per **package**, and it names **each failing
+component with the specifier it declares** -- not the first component's
+specifier, and not a list of components that includes the ones that
+pass. The "the lock does not pin this package at all" branch was changed
+the same way: it now names every declaring component with **its** spec.
+
+Making the set a parameter is what lets the rule be **driven** over a
+declaration set the repository does not have -- several components
+declaring one package at **different** floors, which is the exact shape
+the `declarations[0]` bug could not see.
+
+**The teeth.** `tests/test_build_declaration_set.py` (14 tests) is
+**external** and **offline**, and it asserts the **direction** of the
+report, not only its existence -- a report that names the wrong
+component is a failure even though the exit code is right.
+
+| case | asserts |
+|---|---|
+| every declaration of a package is checked | the rule does not read one declaration |
+| the **failing** declaration is the one named | the report names the component that disagrees |
+| a **satisfied** component is **not** named | the false attribution is gone |
+| every declaration satisfied is clean | the **control** |
+| a package the lock does not pin is reported **once** | one report per package |
+| the **real** declaration set is clean | the **control** on the tree |
+| `declarations[0]` is **absent from the source** | the shape cannot come back |
+| the rule iterates `declarations` | the shape is not reintroduced by another route |
+| the `unsatisfied` list is present | the collection is not dropped |
+| the declaration-set cases are in the gate's own self-test | the gate tests the rule |
+| the self-test list lengths are **pinned** | a deleted case is visible |
+| a **deleted** case is visible **to the gate** | the gate's own self-test refuses a short list |
+| the gate's self-test **passes** | exit 0 |
+| the gate **passes on the real tree** | exit 0 |
+
+**The mutants.** Nine mutants, each of which must turn the teeth red:
+
+| mutant | result |
+|---|---|
+| M1 the rule checks only the **first** declaration of a package | **fires** |
+| M2 the unsatisfied declarations are **not** collected | **fires** |
+| M3 the report names **every** component of the package | **fires** |
+| M4 the report names **no** component of the package | **fires** |
+| M5 the lock's version is **not** compared against the declaration | **fires** |
+| M6 a package the lock does not pin is **not** reported | **fires** |
+| M7 the **pinned** self-test list lengths are not checked | **fires** |
+| M8 the gate's own declaration-set case is **deleted** | **fires** |
+| M9 the declaration set is **not** a parameter | **fires** |
+
+M2 and M5 **survived the first run** -- M5 because its pattern had gone
+stale after the rule was rewritten (a stale pattern measures nothing, so
+the mutant was corrected rather than counted), and M2 because the
+mutant was written as `unsatisfied = [] or [...]`, which still yields
+the list. Both were corrected and re-measured; the run above is 9/9
+with **0 survivors**.
+
+**What else was measured.** The build gate's self-test grew from 63 to
+**67** cases. The external teeth add **one** file. The gate reads the
+same surfaces it always did.
+
+**What is still open.** The slice-24 item -- "a component that declares
+a build requirement the **lock** does not pin is **reported**, not
+prevented" -- was re-measured and is **sound as a report**: the report
+is wired into the gate and it fires (a component declaring `left-pad`
+produced two reports and exit 1). It cannot be closed by construction,
+because the lock is compiled from `build-constraints.in` and a component
+may legitimately declare a package the input does not name; a
+**cross-check gate** would have to read both surfaces and refuse the
+disagreement, which is what the report already does. That item stays
+**recorded, not closed**, and this slice does not claim otherwise.
+
 ## CI-1 — The Scorecard job could not start
 
 **The finding.** `.github/workflows/scorecard.yml` used
@@ -4304,6 +4451,8 @@ diffing the two failing sets — **identical**.
 | **The advisory gate read a hand-written list of the requirement files CI installs** | **fixed** (CI-40) | `scripts/check-dependency-advisories.py` read **three** requirement files named by hand, while the file that decides **what CI installs** -- `requirements-lock.in` -- was read by a *different* gate and never tied to that list. So a requirement file CI installs but the list does not name was checked by **nobody**, and the lock's input's own bare requirements were not a declaration surface at all. Measured: a fourth requirement file carrying `opentelemetry-api>=1.20` (two recorded advisories), named by the lock's input, left the advisory gate printing "every declared dependency's floor ... excludes the versions the recorded advisories affect" and **exiting 0**; a bare `opentelemetry-api>=1.20` in the lock's input did the same. The requirement files are now **derived from the lock's input at call time**, the lock's input's own requirements are held to the same advisory table, and an absent requirement file the lock's input names is reported. The floor rule was also found to be written **three times** in the gate; it is now **one** rule with the wording as a parameter || **The advisory table named the packages DECLARED, and the lock pins the packages INSTALLED** | **fixed** (CI-41) | the advisory table named only the packages the repository **declares**, while the runtime's lock pins 29 packages CI **installs** -- so the packages the table did NOT name were exactly the packages nobody checked: `httpx2` (five advisories), `idna`, `anyio` and `h11` were pinned by the lock and in no table at all. Measured: with `httpx2==2.10.0` in the lock, the advisory gate printed its clearance line and **exiting 0**, and so did the drift gate and the build gate. Separately, a package name was normalised on **one side** of every comparison and not the other, so a lock that pins `opentelemetry_api` (pip indexes it as `opentelemetry-api`, PEP 503) was read as a DIFFERENT package and escaped every rule -- measured green in the runtime lock, the build lock and the build input. Third, a **version constraint on a sibling component** passed EVERY gate and CI FAILED, because the sibling is installed by local path at the tree's version `0.1.0.dev0`, which does not satisfy `>=0.1.0`. The table now names every package the two locks pin and a rule refuses a pin it does not name; both sides of every comparison are normalised, each by its own helper; a sibling constraint is checked against the version this tree declares; and the table is kept current by a **command** (`scripts/refresh-advisory-table.py`) rather than by hand |
 
 | **The command that keeps the advisory table current could write a table the gate would still clear** | **fixed** (CI-42) | CI-41 shipped the advisory table's keeper as a **command**, `scripts/refresh-advisory-table.py`, and the command had three ways to write a table the gate clears. (1) A **degraded answer**: the OSV API answers `{}` for a package with no advisory AND `{}` for a package that does not exist -- byte-identical -- so a loss was indistinguishable from "no advisory"; the refresh wrote it, and the gate then reported `[]` for `httpx2==2.10.0` and **exited 0** on a pin below five fixes. (2) The **extras marker** is not part of a distribution's name -- pip installs `httpx2`, not `httpx2[http2]` -- so the gate's DECLARATION path stripped it and its LOCK path did not, and the refresh had a **third** copy of the rule: a lock pinning `httpx2[http2]==2.10.0` reported **nothing** while the same pin without the marker was reported three times. (3) A response that is **not an answer** was read as "no advisory", recording a lookup that never happened. An advisory may now leave the table only when the answer **explains** it (withdrawn, or `--accept-removal`), the name rule lives in the **gate** and the refresh takes it from there, and a non-answer is refused while the empty object `{}` is still read as the legitimate "no advisory" answer. Twelve mutants, all fire. **Recorded, not closed:** the advisory gate's table-coverage rule covers the **runtime** lock only; the build lock is covered by `scripts/check-build-constraints.py`, which has its own table and its own coverage rule, so no pin is unchecked -- but the two tables are maintained by two different rules |
+| **The build gate checked only the FIRST declaration of each package** | **fixed** (CI-45) | The build gate holds a **declaration set** -- six components declare `setuptools`, so six declarations collapse into one list -- and the rule took `declarations[0]`, the **alphabetically first** component's specifier, and compared the lock's pinned version against **that one**, while the report named **all six** components. Two defects followed, in opposite directions: a **stricter** floor declared by a component other than the first was **invisible**, and a **looser** floor was **attributed to every component**, including the ones whose floor the lock *does* satisfy -- so the report quoted one component's specifier while naming six culprits, and a reader could not tell which declaration it was about. Measured: `northstar-run-contract` (the fifth of six) declaring `setuptools>=90.0.0` against a lock pinning `84.2.1` left **both** gates **exiting 0**; making `northstar-agent-interop` (the first) the strict one exited 1 with the false attribution intact. The declaration set is now a **parameter**, **every** declaration is compared against the lock's version, and the report names **each failing component with the specifier it declares**. Nine mutants, all fire |
+
 | **The `make release-check` promise in three documents** | **open, blocked** | `CONTRIBUTING.md`, `docs/current-status.md` and `docs/guides/packaging-and-ci.md` promise a `make release-check` target that **does not exist** (`make: *** No rule to make target 'release-check'`). The rule it would run exists -- `tests/release_check.py` -- and CI runs it on every push; the release workflow runs it with `--tag`. The promise is unfulfilled because the fix touches `Makefile`, and `Makefile` is **not** among the top-level areas W1's `diff_scope_drift` check names, nor is it named in W1's report scope claim -- so committing a Makefile edit adds exactly one new failing line to another window's report (measured, in a scratch clone, against the committed report). `CONTRIBUTING.md` is outside that map the same way. This needs W1's report to name the area, or a decision to route the promise to the command that already exists |
 | **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |
 | **CI-34 — the TypeScript face is never type-checked** | open, finding only | `sdk-ts/tsconfig.json` carries `strict: true` and `package.json` declares a `typecheck` script (`tsc --noEmit`), but **no workflow runs it** and `typescript` is not a dependency -- so nothing type-checks the TypeScript sources today. Fixing it means adding `typescript` to `devDependencies`, which means a lockfile, which means the CI step must install from it -- and that would give up the "installs nothing" property CI-33 enforces. It needs a decision about which is worth more, not a mechanical fix |
