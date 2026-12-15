@@ -109,13 +109,15 @@ supervision is single-host by design.
 `WaitLedger` (`durable_wait.py`) is a single-host, append-only JSONL control
 plane for waits that must outlive a worker: an approval webhook, a human
 reply, a child run, or a wall-clock deadline. The API is `create_wait`,
-`wait_for_signal`, `sleep_until`, `signal`, `cancel`, `poll`, `expire`,
-`list_active`, `reconcile` and `recover`. A wait identity is
+`wait_for_signal`, `sleep_until`, `signal`, `cancel`, `cancel_run`, `poll`,
+`expire`, `list_active`, `reconcile` and `recover`. A wait identity is
 `sha256(run_id, step_id, kind, signal_name, deadline_at)`; duplicate creates
 are idempotent, a second active wait for the same step conflicts, and a
 duplicate signal is idempotent only with the same payload digest. The ledger
 does not schedule anything: a caller or supervisor looks again after the
-deadline or when a signal arrives.
+deadline or when a signal arrives. `cancel_run` sweeps every active wait for
+one run under a single lock; due waits become `timed_out`, the rest become
+`cancelled`, and a second sweep returns an empty list.
 
 `signal(..., deadline_at=..., create_if_missing=True)` is the
 signal-with-start form. If no wait exists, the ledger first records an

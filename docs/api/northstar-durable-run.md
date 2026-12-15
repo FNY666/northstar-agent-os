@@ -104,6 +104,8 @@ Append-only wait records under one private, local directory.
   - Resolve a waiting step with a matching signal.
 - `cancel(run_id: str, step_id: str, *, now: int, reason: str='')`
   - Resolve a waiting step without a signal (operator cancellation).
+- `cancel_run(run_id: str, *, now: int, reason: str='')`
+  - Cancel every active wait for one run in a single locked sweep.
 - `poll(run_id: str, step_id: str, *, now: int)`
   - Return the latest wait state, expiring a due timer first.
 - `recover(*, allow_uncommitted_reset: bool=False)`

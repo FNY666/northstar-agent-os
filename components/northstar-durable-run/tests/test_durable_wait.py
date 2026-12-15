@@ -319,6 +319,44 @@ class WaitLedgerTests(unittest.TestCase):
         with self.assertRaises(WaitNotFound):
             self.ledger.cancel("run-1", "step-1", now=106)
 
+    def test_cancel_run_resolves_every_active_wait_once(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-a", "go", now=100)
+        self.ledger.wait_for_signal(
+            "run-1", "step-b", "go", now=100, deadline_at=150
+        )
+        self.ledger.wait_for_signal("run-2", "step-c", "go", now=100)
+
+        decisions = self.ledger.cancel_run(
+            "run-1", now=110, reason="run cancelled"
+        )
+        self.assertEqual([item.step_id for item in decisions], ["step-a", "step-b"])
+        self.assertEqual([item.status for item in decisions], ["cancelled", "cancelled"])
+        self.assertEqual(
+            [item.step_id for item in self.ledger.list_active()], ["step-c"]
+        )
+        self.assertEqual(self.ledger.cancel_run("run-1", now=111), [])
+        self.assertEqual(
+            self.ledger.poll("run-1", "step-a", now=112).status, "cancelled"
+        )
+
+    def test_cancel_run_persists_timeout_for_due_waits(self) -> None:
+        self.ledger.sleep_until("run-1", "step-a", 150, now=100)
+        decisions = self.ledger.cancel_run(
+            "run-1", now=150, reason="run cancelled"
+        )
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].status, "timed_out")
+        self.assertEqual(decisions[0].resolved_at, 150)
+        self.assertEqual(self.ledger.list_active(), [])
+
+    def test_cancel_run_rejects_clock_rollback_without_writing(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-a", "go", now=100)
+        with self.assertRaises(WaitError):
+            self.ledger.cancel_run("run-1", now=99)
+        self.assertEqual(
+            self.ledger.poll("run-1", "step-a", now=101).status, "waiting"
+        )
+
     def test_unknown_waits_are_not_created_by_signals_or_polls(self) -> None:
         with self.assertRaises(WaitNotFound):
             self.ledger.signal("run-1", "step-1", "go", now=100)

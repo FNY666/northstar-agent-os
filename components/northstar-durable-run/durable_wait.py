@@ -1722,6 +1722,46 @@ class WaitLedger:
             record = self._transition(active, WAIT_CANCELLED, now, {}, reason=reason)
             return _decision(self._append_locked(directory_fd, record))
 
+    def cancel_run(
+        self, run_id: str, *, now: int, reason: str = ""
+    ) -> list[WaitDecision]:
+        """Cancel every active wait for one run in a single locked sweep.
+
+        This is the run-lifecycle form of :meth:`cancel`: it does not require
+        the caller to list active waits first and race another process between
+        the list and each cancel.  Deadline precedence is unchanged; a wait
+        whose deadline has elapsed is persisted as ``timed_out`` rather than
+        rewritten as cancelled.  The method is idempotent for an already
+        terminal run: a second sweep returns an empty list.
+        """
+        run_id = _require_id(run_id, "run_id")
+        now = _require_time(now, "now")
+        reason = _require_reason(reason)
+        with self._locked() as directory_fd:
+            state = self._state_locked(directory_fd)
+            active = sorted(
+                (
+                    record
+                    for record in state.values()
+                    if record.run_id == run_id and record.status == WAIT_WAITING
+                ),
+                key=lambda item: (item.deadline_at or 0, item.wait_id),
+            )
+            if any(record.created_at > now for record in active):
+                raise WaitError("clock moved backwards while cancelling a run")
+            decisions: list[WaitDecision] = []
+            for record in active:
+                if record.deadline_at is not None and now >= record.deadline_at:
+                    updated = self._transition(
+                        record, WAIT_TIMED_OUT, now, {}, reason="deadline elapsed"
+                    )
+                else:
+                    updated = self._transition(
+                        record, WAIT_CANCELLED, now, {}, reason=reason
+                    )
+                decisions.append(_decision(self._append_locked(directory_fd, updated)))
+            return decisions
+
     def poll(self, run_id: str, step_id: str, *, now: int) -> WaitDecision:
         """Return the latest wait state, expiring a due timer first."""
         run_id = _require_id(run_id, "run_id")
