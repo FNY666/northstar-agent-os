@@ -65010,6 +65010,10 @@ The live authority state: grants, revocations, epochs, policy.
 
 A single-use binding to a canonical action and an authority state.
 
+- `as_dict()`
+  - The witness as a plain mapping.
+- `from_dict(obj: Mapping[str, Any])`
+  - Read a witness from a mapping, or ``None`` when it is not one.
 #### `WitnessLedger`
 
 The issued witnesses, and the ones already consumed.
@@ -65028,6 +65032,61 @@ The issued witnesses, and the ones already consumed.
   - The ids of every issued witness, sorted.
 - `consumed()`
   - The ids of every consumed witness.
+#### `ClockMovedBackwards`
+
+An instant older than one already recorded was offered.
+
+#### `WitnessClock`
+
+An injected clock: a monotonic source of instants.
+
+- `read()`
+  - The current instant.
+- `observe(instant: int)`
+  - Accept ``instant``; refuse one older than the highest seen.
+- `set(instant: int)`
+  - Move the clock to ``instant``; refuse to move it backwards.
+- `advance(seconds: int)`
+  - Move the clock forward by ``seconds``; never backwards.
+- `highest` (property)
+  - The highest instant the clock has reported.
+#### `LedgerRecord`
+
+One record in the durable ledger.
+
+- `as_dict()`
+- `as_line()`
+  - The line as it is written to the log.
+- `from_dict(obj: Mapping[str, Any])`
+  - Read one record, or ``None`` when the object is not one.
+#### `DurableLedgerError`
+
+The durable ledger is damaged in a way that must not be forgiven.
+
+#### `DurableWitnessLedger`
+
+A file-backed ledger whose consumption survives a process restart.
+
+- `records()`
+  - Every whole record, in order.
+- `next_sequence()`
+  - The next issuance number (part of the witness id).
+- `issue(witness: Witness, *, now: int | None=None, number: int=0)`
+  - Record a newly issued witness, durably.
+- `get(witness_id: str)`
+  - The witness with this id, or ``None``.
+- `consume(witness_id: str, *, now: int | None=None)`
+  - Consume a witness. Returns whether this call was the one.
+- `is_consumed(witness_id: str)`
+  - Whether this witness has been consumed.
+- `issued()`
+  - The ids of every issued witness, sorted.
+- `consumed()`
+  - The ids of every consumed witness.
+- `repaired()`
+  - The witness ids a torn tail claimed, one per repair.
+- `chain_head` (property)
+  - The hash of the last record.
 #### `Refusal`
 
 A refusal: a reason from the closed vocabulary, and a detail.
@@ -65038,7 +65097,7 @@ A refusal: a reason from the closed vocabulary, and a detail.
 The result of a commit attempt.
 
 - `as_dict()`
-#### `qualify(action: Action, grant_id: str, *, authority: Authority, registry: ClosureRegistry, ledger: WitnessLedger, now: int, ttl_seconds: int=60)`
+#### `qualify(action: Action, grant_id: str, *, authority: Authority, registry: ClosureRegistry, ledger: WitnessLedger, now: int | None=None, ttl_seconds: int=60, clock: WitnessClock | None=None)`
 
 Qualify an action into a single-use witness.
 
@@ -65046,17 +65105,17 @@ Qualify an action into a single-use witness.
 
 The only place an effect can happen, and the only place a witness dies.
 
-- `commit(witness: Witness, action: Action, *, now: int, payload: Any=None)`
+- `commit(witness: Witness, action: Action, *, now: int | None=None, payload: Any=None)`
   - Commit a witnessed action.
 #### `WitnessGate`
 
 Qualification and commit, for a caller that already has a path.
 
-- `qualify(key: str, action: Action, grant_id: str, *, now: int)`
+- `qualify(key: str, action: Action, grant_id: str, *, now: int | None=None)`
   - Qualify an action for a pipeline key.
-- `commit(key: str, action: Action, *, now: int)`
+- `commit(key: str, action: Action, *, now: int | None=None)`
   - Commit a qualified action.
-- `sink(key: str, action: Action, *, now: int)`
+- `sink(key: str, action: Action, *, now: int | None=None)`
   - The effect-sink callable: commit, or raise :class:`WitnessRefused`.
 #### `stdlib_only()`
 
