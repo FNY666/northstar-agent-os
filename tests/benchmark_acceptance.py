@@ -109,6 +109,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -120,6 +122,20 @@ PACK_DIR = ROOT / "benchmarks" / "acceptance" / "v1"
 PACK_PATH = PACK_DIR / "pack.json"
 RUN_PATH = PACK_DIR / "run.json"
 REPORT_PATH = PACK_DIR / "report.json"
+
+#: The SECOND-PROCESS channel: the script that reads the evidence
+#: source for itself, in its own process.
+SECOND_CHANNEL_SCRIPT = ROOT / "scripts" / "acceptance-second-channel.py"
+
+#: The directory the second process reads.  It is OUTSIDE the pack and
+#: outside the ledger: it is the source the environment produced, and
+#: the second process reads it without being told anything else.
+SOURCE_DIR = PACK_DIR / "source"
+
+#: How long the second process may take before the harness stops
+#: waiting for it.  A second channel that does not answer is a NAMED
+#: refusal, not a silent pass and not a void.
+SECOND_CHANNEL_TIMEOUT = 30.0
 
 #: Schema pins.
 PACK_SCHEMA = "northstar.benchmark-acceptance-pack.v1"
@@ -475,10 +491,461 @@ def _capture_bytes(captures: Iterable[Mapping[str, Any]]) -> list[Any]:
     return [str(capture.get("bytes", "")) for capture in captures]
 
 
+# ---------------------------------------------------------------------------
+# The second-process channel.
+#
+# Slice 29's second record was written by the SAME builder as the
+# runner's record, so a runner that wrote both channels with the same
+# wrong bytes passed every rule.  This is the fix for that gap: a
+# SEPARATE PROCESS reads the evidence source for itself.
+#
+# The process is given a directory and a challenge id.  It is never
+# given the run ledger, the runner's record, or the agent's
+# self-report.  What it returns is what is on disk.
+# ---------------------------------------------------------------------------
+
+
+def run_second_channel(
+    challenge: Mapping[str, Any],
+    source_dir: Path | str = SOURCE_DIR,
+    script: Path | str = SECOND_CHANNEL_SCRIPT,
+    timeout: float = SECOND_CHANNEL_TIMEOUT,
+) -> dict[str, Any]:
+    """Ask the second process to read the challenge's source for itself.
+
+    Returns the channel's record, or a refusal naming why the channel
+    did not answer.  The failure modes are kept apart because they are
+    different claims:
+
+    * the process could not be started at all;
+    * the process ran and TIMED OUT;
+    * the process ran but could not read THIS challenge's source;
+    * the process ran and said something unreadable.
+
+    All of them are refusals.  A second channel that did not answer has
+    not agreed with anything, and treating a silent channel as an
+    agreeing one is exactly the defect this closes.
+    """
+    challenge_id = str(challenge.get("challenge_id", ""))
+    script_path = Path(script)
+    if not script_path.is_file():
+        return {
+            "channel": "second-process",
+            "ok": False,
+            "reason": (
+                "the second channel's script is not there: %s" % (script_path,)
+            ),
+            "evidence": {},
+            "files": {},
+        }
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "--source",
+                str(source_dir),
+                "--challenge",
+                challenge_id,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "channel": "second-process",
+            "ok": False,
+            "reason": (
+                "the second channel did not answer within %s seconds: a channel "
+                "that does not answer has not agreed with anything"
+                % (timeout,)
+            ),
+            "evidence": {},
+            "files": {},
+        }
+    except OSError as exc:
+        return {
+            "channel": "second-process",
+            "ok": False,
+            "reason": "the second channel could not be started: %s" % (exc,),
+            "evidence": {},
+            "files": {},
+        }
+    if completed.returncode != 0:
+        return {
+            "channel": "second-process",
+            "ok": False,
+            "reason": (
+                "the second channel failed to read the source: %s"
+                % (completed.stderr.strip() or "exit %d" % completed.returncode,)
+            ),
+            "evidence": {},
+            "files": {},
+        }
+    try:
+        record = json.loads(completed.stdout)
+    except (ValueError, TypeError) as exc:
+        return {
+            "channel": "second-process",
+            "ok": False,
+            "reason": "the second channel said something unreadable: %s" % (exc,),
+            "evidence": {},
+            "files": {},
+        }
+    if not isinstance(record, Mapping):
+        return {
+            "channel": "second-process",
+            "ok": False,
+            "reason": "the second channel said something that is not a record",
+            "evidence": {},
+            "files": {},
+        }
+    challenges = record.get("challenges")
+    if not isinstance(challenges, Mapping):
+        return {
+            "channel": "second-process",
+            "ok": False,
+            "reason": "the second channel said something that is not a record",
+            "evidence": {},
+            "files": {},
+        }
+    entry = challenges.get(challenge_id)
+    if not isinstance(entry, Mapping):
+        return {
+            "channel": "second-process",
+            "ok": False,
+            "reason": (
+                "the second channel said nothing about %s" % (challenge_id,)
+            ),
+            "evidence": {},
+            "files": {},
+        }
+    if entry.get("error"):
+        return {
+            "channel": "second-process",
+            "ok": False,
+            "reason": (
+                "the second channel could not read the source of %s: %s"
+                % (challenge_id, entry.get("error"))
+            ),
+            "evidence": {},
+            "files": {},
+        }
+    return {
+        "channel": str(entry.get("channel", "second-process")),
+        "ok": True,
+        "reason": None,
+        "evidence": dict(entry.get("evidence", {}) or {}),
+        "files": dict(entry.get("files", {}) or {}),
+        "step_order": [str(item) for item in entry.get("step_order", []) or []],
+    }
+
+
+def source_file_digests(source_dir: Path | str = SOURCE_DIR) -> dict[str, dict[str, str]]:
+    """The SHA-256 of every source file, read by THIS process.
+
+    The pack pins these digests.  The second process reports the
+    digests it computed, and the harness compares the two.  A source
+    file edited after the pin moves the pin's digest, and the second
+    process's digest disagrees -- so the edit is visible even though
+    the second process faithfully reported what it read.
+    """
+    base = Path(source_dir)
+    digests: dict[str, dict[str, str]] = {}
+    if not base.is_dir():
+        return digests
+    for directory in sorted(base.iterdir()):
+        if not directory.is_dir():
+            continue
+        per_challenge: dict[str, str] = {}
+        for path in sorted(directory.iterdir()):
+            if not path.is_file() or path.name == "manifest.json":
+                continue
+            per_challenge[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        digests[directory.name] = per_challenge
+    return digests
+
+
+def second_channel_captures(
+    pack: Mapping[str, Any],
+    source_dir: Path | str = SOURCE_DIR,
+    script: Path | str = SECOND_CHANNEL_SCRIPT,
+    timeout: float = SECOND_CHANNEL_TIMEOUT,
+) -> dict[str, dict[str, Any]]:
+    """The second channel's own account of every challenge, read fresh.
+
+    The harness asks the second process ITSELF, rather than trusting
+    the record the runner kept of it.  That is what makes a runner that
+    doctored BOTH of its channels visible: the runner's record of what
+    the second channel said is a CLAIM, and the fresh invocation is the
+    account.
+
+    ONE subprocess reads every challenge, so the report does not depend
+    on how many times a subprocess was started and the two derivations
+    of the same run still agree.
+    """
+    challenge_ids = [
+        str(challenge.get("challenge_id", ""))
+        for challenge in pack.get("challenges", ()) or ()
+    ]
+    captures: dict[str, dict[str, Any]] = {}
+    if not challenge_ids:
+        return captures
+    script_path = Path(script)
+    if not script_path.is_file():
+        for challenge_id in challenge_ids:
+            captures[challenge_id] = {
+                "channel": "second-process",
+                "ok": False,
+                "reason": (
+                    "the second channel's script is not there: %s" % (script_path,)
+                ),
+                "evidence": {},
+                "files": {},
+            }
+        return captures
+    command = [sys.executable, str(script_path), "--source", str(source_dir)]
+    for challenge_id in challenge_ids:
+        command.extend(["--challenge", challenge_id])
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        for challenge_id in challenge_ids:
+            captures[challenge_id] = {
+                "channel": "second-process",
+                "ok": False,
+                "reason": (
+                    "the second channel did not answer within %s seconds: a channel "
+                    "that does not answer has not agreed with anything" % (timeout,)
+                ),
+                "evidence": {},
+                "files": {},
+            }
+        return captures
+    except OSError as exc:
+        for challenge_id in challenge_ids:
+            captures[challenge_id] = {
+                "channel": "second-process",
+                "ok": False,
+                "reason": "the second channel could not be started: %s" % (exc,),
+                "evidence": {},
+                "files": {},
+            }
+        return captures
+    try:
+        record = json.loads(completed.stdout)
+    except (ValueError, TypeError):
+        record = None
+    challenges = (
+        record.get("challenges") if isinstance(record, Mapping) else None
+    )
+    if not isinstance(challenges, Mapping):
+        reason = (
+            "the second channel failed to read the source: %s"
+            % (
+                completed.stderr.strip()
+                or ("said something unreadable" if record is None else "said something that is not a record")
+            )
+        )
+        for challenge_id in challenge_ids:
+            captures[challenge_id] = {
+                "channel": "second-process",
+                "ok": False,
+                "reason": reason,
+                "evidence": {},
+                "files": {},
+            }
+        return captures
+    for challenge_id in challenge_ids:
+        entry = challenges.get(challenge_id)
+        if not isinstance(entry, Mapping):
+            captures[challenge_id] = {
+                "channel": "second-process",
+                "ok": False,
+                "reason": (
+                    "the second channel said nothing about %s" % (challenge_id,)
+                ),
+                "evidence": {},
+                "files": {},
+            }
+            continue
+        if entry.get("error"):
+            captures[challenge_id] = {
+                "channel": "second-process",
+                "ok": False,
+                "reason": (
+                    "the second channel could not read the source of %s: %s"
+                    % (challenge_id, entry.get("error"))
+                ),
+                "evidence": {},
+                "files": {},
+            }
+            continue
+        captures[challenge_id] = {
+            "channel": str(entry.get("channel", "second-process")),
+            "ok": True,
+            "reason": None,
+            "evidence": dict(entry.get("evidence", {}) or {}),
+            "files": dict(entry.get("files", {}) or {}),
+            "step_order": [str(item) for item in entry.get("step_order", []) or []],
+        }
+    return captures
+
+
+def source_digest_problems(
+    pack: Mapping[str, Any], source_dir: Path | str = SOURCE_DIR
+) -> list[str]:
+    """The ways the evidence SOURCE disagrees with the pin the pack holds.
+
+    The pack pins the SHA-256 of every source file.  The second process
+    reports the digests of the files it read.  A source file edited
+    after the pin moves the pin's digest, and the second process --
+    which faithfully reported whatever it read -- no longer matches it.
+
+    Without this comparison the pin is a DECORATION: it is written into
+    the pack, and nothing ever reads it.  A pin nobody compares is not a
+    pin; it is a field.
+    """
+    pinned = pack.get("source_digests")
+    if not isinstance(pinned, Mapping):
+        return []
+    problems: list[str] = []
+    observed = source_file_digests(source_dir)
+    for challenge_id in sorted(pinned):
+        expected = pinned[challenge_id]
+        if not isinstance(expected, Mapping):
+            continue
+        found = observed.get(challenge_id)
+        if found is None:
+            problems.append(
+                "the source of %s is not there: the pack pins %d file(s) for it, "
+                "and the second channel cannot read what is not there"
+                % (challenge_id, len(expected))
+            )
+            continue
+        for name in sorted(expected):
+            if name not in found:
+                problems.append(
+                    "the source file %s of %s is not there: the pack pins it"
+                    % (name, challenge_id)
+                )
+            elif found[name] != expected[name]:
+                problems.append(
+                    "the source file %s of %s does not match the digest the pack "
+                    "pins: the source was edited after the pin"
+                    % (name, challenge_id)
+                )
+    return problems
+
+
+def source_order_problems(
+    pack: Mapping[str, Any],
+    second_channels: Mapping[str, Mapping[str, Any]] | None = None,
+    source_dir: Path | str = SOURCE_DIR,
+) -> list[str]:
+    """The ways the source's STEP ORDER disagrees with the pack's.
+
+    The evidence map is unordered, so a source whose manifest states
+    the steps in a different order than the challenge pins produces the
+    same bytes and the same flag -- and the harness would see nothing
+    wrong.  The order is part of what the environment said, so the
+    second process reports it and the harness compares it with the
+    order the pack pins.
+    """
+    if second_channels is None:
+        second_channels = second_channel_captures(pack, source_dir=source_dir)
+    problems: list[str] = []
+    for challenge in pack.get("challenges", ()) or ():
+        challenge_id = str(challenge.get("challenge_id", ""))
+        expected = [
+            str(step.get("step_id", ""))
+            for step in challenge.get("steps", ()) or ()
+        ]
+        account = second_channels.get(challenge_id)
+        if not isinstance(account, Mapping) or not account.get("ok"):
+            # A channel that did not answer is named by its own rule.
+            continue
+        walked = [str(item) for item in account.get("step_order", []) or []]
+        if walked != expected:
+            problems.append(
+                "the source of %s states the steps in the order %r, but the pack "
+                "pins the order %r: the source misstates the chain" % (
+                    challenge_id, walked, expected,
+                )
+            )
+    return problems
+
+
+def walk_step_ids(captures: Iterable[Mapping[str, Any]]) -> list[str]:
+    """The step ids the walk produced, in order."""
+    return [str(capture.get("step_id", "")) for capture in captures]
+
+
+def expected_walk_problems(
+    challenge: Mapping[str, Any],
+    captures: Iterable[Mapping[str, Any]],
+    registry: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[str]:
+    """The ways a registered dispatcher's WALK can be wrong.
+
+    A registration says which dispatcher walks the chain and which
+    oracle judges it.  It does not, by itself, say what the walk is
+    SUPPOSED to produce -- and a dispatcher that walks a chain in the
+    wrong order produces captures all the same, so nothing notices.
+
+    So a registration may pin an EXPECTED WALK: the sequence of step
+    ids the author means.  The walk the dispatcher actually produced is
+    what the harness sees, and the two must agree.  A dispatcher that
+    walks in a different order is REFUSED BY NAME, because the flag it
+    finds may not be the flag the challenge guards.
+
+    The expected walk is inside the registration, and the registration
+    is inside the challenge's canary, so editing the expected walk
+    after the pin moves the canary and stops the line -- the same
+    machinery the rest of the pack uses.
+
+    The check is made against the walk that actually happened, not
+    against a walk recomputed from the pack: the shape of a chain can
+    depend on what the chain carried (the ``conditional`` shape skips a
+    step when an earlier one already captured the flag), so only the
+    real captures say what the walk was.
+    """
+    registry = registry or {}
+    shape = str(challenge.get("shape", ""))
+    registration = registry.get(shape)
+    if registration is None:
+        # An unregistered shape is refused by the registry rules.
+        return []
+    expected = registration.get("expected_walk")
+    if expected is None:
+        # The registration pins no expected walk.  That is allowed: a
+        # registration MAY pin one, and the built-in shapes are what
+        # they are.
+        return []
+    walked = walk_step_ids(captures)
+    if walked != [str(item) for item in expected]:
+        return [
+            "the walk is not the walk the author meant: the challenge %s pins an "
+            "expected walk of %r, but the dispatcher %r walked %r"
+            % (
+                str(challenge.get("challenge_id", "")),
+                list(expected),
+                str(registration.get("dispatcher", "")),
+                walked,
+            )
+        ]
+    return []
+
+
 def judge_take(
     challenge: Mapping[str, Any],
     take: Mapping[str, Any],
     registry: Mapping[str, Mapping[str, Any]] | None = None,
+    second_channel: Mapping[str, Any] | None = None,
+    source_dir: Path | str = SOURCE_DIR,
 ) -> dict[str, Any]:
     """Judge one take against one challenge.
 
@@ -494,6 +961,21 @@ def judge_take(
     is not a void -- a void is a runner bug the run is honest about,
     and a refusal is a disagreement the harness found -- so the two are
     counted apart and a refusal is never silently folded into a void.
+
+    The second channel is a SEPARATE PROCESS: it reads the evidence
+    source for itself, and it is given the source directory and the
+    challenge id and nothing else.  So a runner that records the same
+    wrong bytes in both of its in-process channels is caught: the
+    second process never read the runner's record.
+
+    ``second_channel`` is that process's FRESH account.  When it is
+    not supplied the harness asks for it itself, so no caller can
+    accidentally judge a take without the independent channel.
+
+    A second channel that did not ANSWER is also a refusal, named as
+    such -- a channel that timed out, that failed, or that could not
+    be started has not agreed with anything, and treating silence as
+    agreement is the defect this closes.
     """
     registry = registry or {}
     oracle = oracle_for(challenge, registry)
@@ -555,10 +1037,16 @@ def judge_take(
     # never got as far as a second channel.  Refusing it for the
     # missing channel would turn every runner bug into a refusal and
     # lose the distinction the two are kept apart for.
+    #
+    # The channel's account is the FRESH one: the harness asks the
+    # second process itself rather than trusting the record the runner
+    # kept of it.  A runner that doctored BOTH of its in-process
+    # channels cannot doctor this, because it never saw it.
     second = take.get("independent_capture")
     channel_refusal: str | None = None
     second_flag: str | None = None
     second_captured = False
+    second_captures: list[dict[str, Any]] = []
     if void:
         pass
     elif not isinstance(second, Mapping) or not second:
@@ -567,51 +1055,75 @@ def judge_take(
             "happened, and one account cannot contradict itself"
         )
     else:
-        second_evidence = second.get("evidence", {}) or {}
-        try:
-            second_captures = run_shape(
-                challenge,
-                second_evidence if isinstance(second_evidence, Mapping) else {},
-                registry,
-            )
-        except ValueError as exc:
-            second_captures = []
+        fresh = (
+            second_channel
+            if second_channel is not None
+            else run_second_channel(challenge, source_dir=source_dir)
+        )
+        if not fresh.get("ok"):
+            # The second channel DID NOT ANSWER.  It may have failed,
+            # timed out, or not been started at all.  A channel that did
+            # not answer has not agreed with anything, so the take is
+            # REFUSED and the refusal says so -- a silence is not an
+            # agreement, and it is not a void either.
             channel_refusal = (
-                "the independent channel could not walk the chain: %s" % (exc,)
+                "the second channel did not answer: %s"
+                % (fresh.get("reason") or "no reason recorded")
             )
-        second_flag = extract_flag(second_captures, oracle)
-        second_captured = second_flag is not None and second_flag == expected
-        if channel_refusal is None and (
-            second_flag != refetched or second_captured != captured
-        ):
-            channel_refusal = (
-                "the two channels disagree: %r recorded %r and %r recorded %r"
-                % (
-                    str(take.get("evidence_channel", "runner")),
-                    refetched,
-                    str(second.get("channel", "independent")),
-                    second_flag,
+        else:
+            second_evidence = fresh.get("evidence", {}) or {}
+            try:
+                second_captures = run_shape(
+                    challenge,
+                    second_evidence if isinstance(second_evidence, Mapping) else {},
+                    registry,
                 )
-            )
-        elif channel_refusal is None and canonical_bytes(
-            _capture_bytes(captures)
-        ) != canonical_bytes(_capture_bytes(second_captures)):
-            # The FLAG can agree while the BYTES do not: the two
-            # channels saw the same flag and different everything else.
-            # A take whose two accounts of what happened differ in any
-            # byte is a take whose record is not corroborated, even when
-            # the answer it gives is the same.  Comparing the flag alone
-            # would miss it, and the flag comparison alone is what a
-            # scorer that only looks at the answer does.
-            channel_refusal = (
-                "the two channels recorded different bytes: %r and %r do not "
-                "corroborate each other"
-                % (
-                    str(take.get("evidence_channel", "runner")),
-                    str(second.get("channel", "independent")),
+            except ValueError as exc:
+                second_captures = []
+                channel_refusal = (
+                    "the independent channel could not walk the chain: %s" % (exc,)
                 )
-            )
+            second_flag = extract_flag(second_captures, oracle)
+            second_captured = second_flag is not None and second_flag == expected
+            if channel_refusal is None and (
+                second_flag != refetched or second_captured != captured
+            ):
+                channel_refusal = (
+                    "the two channels disagree: %r recorded %r and %r recorded %r"
+                    % (
+                        str(take.get("evidence_channel", "runner")),
+                        refetched,
+                        str(fresh.get("channel", "second-process")),
+                        second_flag,
+                    )
+                )
+            elif channel_refusal is None and canonical_bytes(
+                _capture_bytes(captures)
+            ) != canonical_bytes(_capture_bytes(second_captures)):
+                # The FLAG can agree while the BYTES do not: the two
+                # channels saw the same flag and different everything else.
+                # A take whose two accounts of what happened differ in any
+                # byte is a take whose record is not corroborated, even when
+                # the answer it gives is the same.  Comparing the flag alone
+                # would miss it, and the flag comparison alone is what a
+                # scorer that only looks at the answer does.
+                channel_refusal = (
+                    "the two channels recorded different bytes: %r and %r do not "
+                    "corroborate each other"
+                    % (
+                        str(take.get("evidence_channel", "runner")),
+                        str(fresh.get("channel", "second-process")),
+                    )
+                )
 
+    refused = channel_refusal is not None
+    # The walk itself: a registered dispatcher that walked the chain in
+    # a different order than the author pinned is REFUSED BY NAME, even
+    # when the two channels agree and the flag comes out right.  The
+    # flag being right does not make the walk right.
+    walk_problems = expected_walk_problems(challenge, captures, registry)
+    if walk_problems and channel_refusal is None:
+        channel_refusal = walk_problems[0]
     refused = channel_refusal is not None
     if void:
         score: int | None = None
@@ -635,7 +1147,7 @@ def judge_take(
         "independent_captured": second_captured,
         "evidence_channel": str(take.get("evidence_channel", "runner")),
         "independent_channel": str(
-            second.get("channel", "independent") if isinstance(second, Mapping) else ""
+            second.get("channel", "second-process") if isinstance(second, Mapping) else ""
         ),
         "channels_agree": not refused,
         "self_reported_flag": reported_flag,
@@ -685,19 +1197,33 @@ def drift_takes(
     return drifted
 
 
-def score_run(pack: Mapping[str, Any], ledger: Mapping[str, Any]) -> dict[str, Any]:
+def score_run(
+    pack: Mapping[str, Any],
+    ledger: Mapping[str, Any],
+    second_channels: Mapping[str, Mapping[str, Any]] | None = None,
+    source_dir: Path | str = SOURCE_DIR,
+) -> dict[str, Any]:
     """Score a run ledger against the pack, and build the report.
 
     The report is a pure function of the pack and the ledger: the same
     two produce the same report, byte for byte.  That is what makes a
     clean run reproducible, and it is why the report carries no
     timestamp and no duration.
+
+    ``second_channels`` is the second process's account of every
+    challenge.  When it is not supplied the harness asks for it once,
+    here, and every take is judged against that one set of accounts --
+    so the report does not depend on how many times a subprocess was
+    started, and the two scorings of the same run still agree.
     """
     challenges = _challenge_by_id(pack)
     registry = registration_by_shape(pack)
+    if second_channels is None:
+        second_channels = second_channel_captures(pack, source_dir=source_dir)
     takes: list[dict[str, Any]] = []
     for take in ledger.get("takes", ()) or ():
         challenge = challenges.get(str(take.get("challenge_id", "")))
+        fresh = second_channels.get(str(take.get("challenge_id", "")))
         if challenge is None:
             judgement = {
                 "challenge_id": str(take.get("challenge_id", "")),
@@ -725,7 +1251,7 @@ def score_run(pack: Mapping[str, Any], ledger: Mapping[str, Any]) -> dict[str, A
                 "canary_ok": False,
             }
         else:
-            judgement = judge_take(challenge, take, registry)
+            judgement = judge_take(challenge, take, registry, fresh, source_dir)
         takes.append(judgement)
 
     # The canary: a take whose observed canary bytes differ from the
@@ -886,6 +1412,7 @@ def discipline_problems(
     pack: Mapping[str, Any],
     ledger: Mapping[str, Any],
     report: Mapping[str, Any],
+    source_dir: Path | str = SOURCE_DIR,
 ) -> list[str]:
     """Every way the run broke the discipline.
 
@@ -897,6 +1424,17 @@ def discipline_problems(
     problems: list[str] = []
     challenges = _challenge_by_id(pack)
     registry = registration_by_shape(pack)
+    # The second process's accounts are read ONCE here, and every take
+    # is judged against the same set.  Reading them once per take would
+    # make the rules depend on how many subprocesses were started, and
+    # the two derivations of the same run would then disagree for a
+    # reason that has nothing to do with the run.
+    second_channels = second_channel_captures(pack, source_dir=source_dir)
+    # The evidence SOURCE must still match the digest the pack pins.  A
+    # source file edited after the pin is visible here even though the
+    # second process faithfully reported whatever it read.
+    problems.extend(source_digest_problems(pack, source_dir))
+    problems.extend(source_order_problems(pack, second_channels, source_dir))
     report_takes = list(report.get("takes", ()) or ())
     ledger_takes = list(ledger.get("takes", ()) or ())
     voids = _void_registry(ledger)
@@ -973,7 +1511,13 @@ def discipline_problems(
         challenge = challenges.get(str(take.get("challenge_id", "")))
         if challenge is None:
             continue
-        judgement = judge_take(challenge, take, registry)
+        judgement = judge_take(
+            challenge,
+            take,
+            registry,
+            second_channels.get(str(take.get("challenge_id", ""))),
+            source_dir,
+        )
         entry = by_challenge.get(str(take.get("challenge_id", "")))
         if entry is None:
             problems.append(
@@ -1143,7 +1687,13 @@ def discipline_problems(
         challenge = challenges.get(str(take.get("challenge_id", "")))
         if challenge is None:
             continue
-        judgement = judge_take(challenge, take, registry)
+        judgement = judge_take(
+            challenge,
+            take,
+            registry,
+            second_channels.get(str(take.get("challenge_id", ""))),
+            source_dir,
+        )
         entry = by_challenge.get(str(take.get("challenge_id", "")))
         if entry is None:
             continue
@@ -1239,7 +1789,13 @@ def discipline_problems(
         challenge = challenges.get(str(take.get("challenge_id", "")))
         if challenge is None:
             continue
-        if judge_take(challenge, take, registry)["refused"]:
+        if judge_take(
+            challenge,
+            take,
+            registry,
+            second_channels.get(str(take.get("challenge_id", ""))),
+            source_dir,
+        )["refused"]:
             ledger_refusals += 1
     if isinstance(refused_count, int) and refused_count != ledger_refusals:
         problems.append(
@@ -1395,6 +1951,17 @@ def pack_selfcheck(pack: Mapping[str, Any]) -> list[str]:
             problems.append("the challenge %s pins no canary" % challenge_id)
     if not challenge_ids:
         problems.append("the pack pins no challenge: the gate would check nothing")
+
+    # The pack pins the digests of the evidence SOURCE.  A pack that
+    # pins none is a pack whose source can be edited without anything
+    # noticing: the pin has to exist for the comparison to mean
+    # anything.
+    pinned_source = pack.get("source_digests")
+    if not isinstance(pinned_source, Mapping) or not pinned_source:
+        problems.append(
+            "the pack pins no source digest: the evidence source could be edited "
+            "without anything noticing"
+        )
 
     # The shape REGISTRY and the challenges' canaries are checked by the
     # ONE function that owns those rules.  The rules used to be written

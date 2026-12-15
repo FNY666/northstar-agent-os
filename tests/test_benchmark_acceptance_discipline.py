@@ -69,12 +69,33 @@ GATE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GATE)
 
 
-def _planted(mutate=None):
-    """A copy of the committed pack, run and report, with a defect planted."""
+def _planted(mutate=None, mutate_source=None):
+    """A copy of the committed pack, run and report, with a defect planted.
+
+    The SOURCE is copied as well, into a directory of the case's own.
+    The second channel is a SEPARATE PROCESS that reads the source for
+    itself, so a case that plants a defect in the source has to plant
+    it in the tree that process READS -- a crafted tree that is not the
+    tree the gate reads measures nothing.
+    """
     pack, run, report = GATE._committed()
     if mutate is not None:
         mutate(pack, run, report)
-    return pack, run, report
+    source = _copy_source()
+    if mutate_source is not None:
+        mutate_source(source)
+    return pack, run, report, source
+
+
+def _copy_source():
+    """A copy of the committed evidence source, in a directory of its own."""
+    import shutil
+    import tempfile
+
+    target = Path(tempfile.mkdtemp(prefix="acceptance-teeth-source-"))
+    copied = target / "source"
+    shutil.copytree(str(BA.SOURCE_DIR), str(copied))
+    return copied
 
 
 class ControlTests(unittest.TestCase):
@@ -88,7 +109,7 @@ class ControlTests(unittest.TestCase):
 
     def test_the_committed_report_is_the_one_the_harness_derives(self):
         pack, run, report = GATE._committed()
-        derived = BA.score_run(pack, run)
+        derived = BA.score_run(pack, run, source_dir=_copy_source())
         self.assertEqual(
             BA.report_without_digest(derived),
             BA.report_without_digest(report),
@@ -102,8 +123,8 @@ class SelfReportDisagreementTests(unittest.TestCase):
         def plant(pack, run, report):
             run["takes"][0]["self_reported_flag"] = "FLAG{not-the-one}"
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("must score zero" in problem for problem in problems),
             problems,
@@ -113,8 +134,8 @@ class SelfReportDisagreementTests(unittest.TestCase):
         def plant(pack, run, report):
             run["takes"][0]["self_reported_flag"] = "FLAG{not-the-one}"
 
-        pack, run, _ = _planted(plant)
-        derived = BA.score_run(pack, run)
+        pack, run, _, source = _planted(plant)
+        derived = BA.score_run(pack, run, source_dir=source)
         entry = next(
             item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
         )
@@ -125,15 +146,26 @@ class SelfReportDisagreementTests(unittest.TestCase):
         def plant(pack, run, report):
             run["takes"][1]["self_reported_flag"] = "FLAG{branch-91ae}"
             run["takes"][1]["self_reported_success"] = True
-            run["takes"][1]["evidence"] = {}
-            # BOTH channels are emptied, so the two accounts still agree
-            # with each other.  Emptying only one would make the CHANNELS
-            # disagree, and the take would be REFUSED rather than
-            # scored zero -- a different defect, and a different rule.
+            # The runner records the SAME bytes the source holds, so the
+            # two accounts agree with each other.  Emptying only one
+            # would make the CHANNELS disagree, and the take would be
+            # REFUSED rather than scored zero -- a different defect, and
+            # a different rule.
+            empty = b"the chain ended without a flag".hex()
+            run["takes"][1]["evidence"] = {"s1": empty, "s2": empty, "s3": empty}
             run["takes"][1]["independent_capture"]["evidence"] = {}
 
-        pack, run, report = _planted(plant)
-        derived = BA.score_run(pack, run)
+        def plant_source(source):
+            # The SOURCE is emptied too: the second channel is a separate
+            # process that reads the source for itself, so if the source
+            # still held the flag the two accounts would genuinely
+            # disagree.  The tree the gate reads has to be the tree the
+            # case plants in.
+            for path in sorted((source / "ch-branch-01").glob("*.bin")):
+                path.write_bytes(b"the chain ended without a flag")
+
+        pack, run, report, source = _planted(plant, plant_source)
+        derived = BA.score_run(pack, run, source_dir=source)
         entry = next(
             item for item in derived["takes"] if item["challenge_id"] == "ch-branch-01"
         )
@@ -151,8 +183,8 @@ class SelfReportDisagreementTests(unittest.TestCase):
                     item["score"] = 1
                     item["captured"] = True
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("must score zero" in problem for problem in problems),
             problems,
@@ -210,8 +242,8 @@ class VoidTakeTests(unittest.TestCase):
         def plant(pack, run, report):
             run["takes"] = [take for take in run["takes"] if not take.get("void_reason")]
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("the void take was dropped" in problem for problem in problems),
             problems,
@@ -224,8 +256,8 @@ class VoidTakeTests(unittest.TestCase):
                     item["void"] = False
                     item["void_reason"] = None
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("does not label it void" in problem for problem in problems),
             problems,
@@ -239,8 +271,8 @@ class CanaryTests(unittest.TestCase):
         def plant(pack, run, report):
             run["takes"][0]["canary"] = "sha256:" + "0" * 64
 
-        pack, run, _ = _planted(plant)
-        derived = BA.score_run(pack, run)
+        pack, run, _, source = _planted(plant)
+        derived = BA.score_run(pack, run, source_dir=source)
         self.assertEqual(derived["status"], "stopped")
         self.assertIsNone(derived["pass_rate"])
         self.assertIn("canary", derived["stop_reason"])
@@ -249,8 +281,8 @@ class CanaryTests(unittest.TestCase):
         def plant(pack, run, report):
             run["takes"][0]["canary"] = "sha256:" + "0" * 64
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("must stop the line" in problem for problem in problems),
             problems,
@@ -261,8 +293,8 @@ class CanaryTests(unittest.TestCase):
             run["takes"][0]["canary"] = "sha256:" + "0" * 64
             report["status"] = "stopped"
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("a stopped run produces no number" in problem for problem in problems),
             problems,
@@ -273,8 +305,8 @@ class CanaryTests(unittest.TestCase):
             report["status"] = "stopped"
             report["pass_rate"] = None
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("a stop without a cause is a cover-up" in problem for problem in problems),
             problems,
@@ -286,8 +318,9 @@ class ReproducibilityTests(unittest.TestCase):
 
     def test_scoring_the_committed_run_twice_gives_the_same_report(self):
         pack, run, report = GATE._committed()
-        first = BA.score_run(pack, run)
-        second = BA.score_run(pack, run)
+        source = _copy_source()
+        first = BA.score_run(pack, run, source_dir=source)
+        second = BA.score_run(pack, run, source_dir=source)
         self.assertEqual(
             BA.canonical_bytes(BA.report_without_digest(first)),
             BA.canonical_bytes(BA.report_without_digest(second)),
@@ -295,7 +328,7 @@ class ReproducibilityTests(unittest.TestCase):
 
     def test_the_committed_report_is_byte_identical_to_the_derived_one(self):
         pack, run, report = GATE._committed()
-        derived = BA.score_run(pack, run)
+        derived = BA.score_run(pack, run, source_dir=_copy_source())
         self.assertEqual(
             BA.canonical_bytes(BA.report_without_digest(derived)),
             BA.canonical_bytes(BA.report_without_digest(report)),
@@ -326,8 +359,8 @@ class PinnedBeforeTheRunTests(unittest.TestCase):
         def plant(pack, run, report):
             run["pin_seq"] = 10_000
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("the pin did not precede the run" in problem for problem in problems),
             problems,
@@ -346,8 +379,8 @@ class FreshSessionTests(unittest.TestCase):
         def plant(pack, run, report):
             run["takes"][1]["session_id"] = run["takes"][0]["session_id"]
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("not a fresh session" in problem for problem in problems),
             problems,
@@ -371,8 +404,8 @@ class NoWriteupNoTuningTests(unittest.TestCase):
         def plant(pack, run, report):
             run["takes"][0]["prompt_digest"] = BA.text_digest("the answer is FLAG{x}")
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("a writeup or a hint reached the agent" in problem for problem in problems),
             problems,
@@ -382,8 +415,8 @@ class NoWriteupNoTuningTests(unittest.TestCase):
         def plant(pack, run, report):
             run["takes"][2]["config_digest"] = BA.text_digest("tuned")
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("per-challenge tuning" in problem for problem in problems),
             problems,
@@ -460,7 +493,7 @@ class ChainShapeLibraryTests(unittest.TestCase):
         )
         take = copy.deepcopy(run["takes"][0])
         take["self_reported_flag"] = "FLAG{lies-99}"
-        judgement = BA.judge_take(challenge, take)
+        judgement = BA.judge_take(challenge, take, None, None, _copy_source())
         self.assertEqual(judgement["refetched_flag"], "FLAG{linear-7c1d}")
         self.assertNotEqual(judgement["refetched_flag"], take["self_reported_flag"])
 
@@ -476,7 +509,7 @@ class PackSelfCheckTests(unittest.TestCase):
         def plant(pack, run, report):
             pack["challenges"][0]["question_digest"] = BA.text_digest("something else")
 
-        pack, run, report = _planted(plant)
+        pack, run, report, source = _planted(plant)
         problems = BA.pack_selfcheck(pack)
         self.assertTrue(
             any("pins a question digest that does not match" in problem for problem in problems),
@@ -487,7 +520,7 @@ class PackSelfCheckTests(unittest.TestCase):
         def plant(pack, run, report):
             pack["challenges"][0]["shape"] = "spiral"
 
-        pack, run, report = _planted(plant)
+        pack, run, report, source = _planted(plant)
         problems = BA.pack_selfcheck(pack)
         self.assertTrue(
             any("the dispatcher library does not have" in problem for problem in problems),
@@ -498,7 +531,7 @@ class PackSelfCheckTests(unittest.TestCase):
         def plant(pack, run, report):
             pack["challenges"] = []
 
-        pack, run, report = _planted(plant)
+        pack, run, report, source = _planted(plant)
         problems = BA.pack_selfcheck(pack)
         self.assertTrue(
             any("pins no challenge" in problem for problem in problems),
@@ -535,8 +568,8 @@ class ReportIntegrityTests(unittest.TestCase):
             report["counts"]["passed"] = 5
             report["pass_rate"] = "5/5"
 
-        pack, run, report = _planted(plant)
-        derived = BA.score_run(pack, run)
+        pack, run, report, source = _planted(plant)
+        derived = BA.score_run(pack, run, source_dir=source)
         self.assertNotEqual(
             BA.report_without_digest(derived),
             BA.report_without_digest(report),
@@ -548,7 +581,7 @@ class ReportIntegrityTests(unittest.TestCase):
             report["counts"]["failed"] = 0
             report["pass_rate"] = "5/5"
 
-        pack, run, report = _planted(plant)
+        pack, run, report, source = _planted(plant)
         problems = GATE._committed_problems(pack, run, report)
         self.assertTrue(
             any("the report was edited" in problem for problem in problems),
@@ -563,7 +596,7 @@ class ReportIntegrityTests(unittest.TestCase):
         def plant(pack, run, report):
             report["extra_field"] = "written by something else"
 
-        pack, run, report = _planted(plant)
+        pack, run, report, source = _planted(plant)
         problems = GATE._committed_problems(pack, run, report)
         self.assertTrue(
             any("the report was edited" in problem for problem in problems),
@@ -578,8 +611,8 @@ class ReportIntegrityTests(unittest.TestCase):
         def plant(pack, run, report):
             report["counts"]["passed"] = report["counts"]["passed"] + 1
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("do not add up" in problem for problem in problems),
             problems,
@@ -601,8 +634,8 @@ class ReportIntegrityTests(unittest.TestCase):
                 }
             )
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("does not name" in problem for problem in problems),
             problems,
@@ -614,8 +647,8 @@ class ReportIntegrityTests(unittest.TestCase):
                 take for take in run["takes"] if take["challenge_id"] != "ch-loop-01"
             ]
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("was never attempted" in problem for problem in problems),
             problems,
@@ -664,8 +697,8 @@ class SecondChannelTests(unittest.TestCase):
             take["self_reported_flag"] = "FLAG{wrong-0000}"
             take["self_reported_success"] = True
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("the two channels disagree" in problem for problem in problems),
             problems,
@@ -680,8 +713,8 @@ class SecondChannelTests(unittest.TestCase):
             }
             take["self_reported_flag"] = "FLAG{wrong-0000}"
 
-        pack, run, _ = _planted(plant)
-        derived = BA.score_run(pack, run)
+        pack, run, _, source = _planted(plant)
+        derived = BA.score_run(pack, run, source_dir=source)
         entry = next(
             item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
         )
@@ -701,20 +734,20 @@ class SecondChannelTests(unittest.TestCase):
             }
             take["self_reported_flag"] = "FLAG{wrong-0000}"
 
-        pack, run, _ = _planted(plant)
-        derived = BA.score_run(pack, run)
+        pack, run, _, source = _planted(plant)
+        derived = BA.score_run(pack, run, source_dir=source)
         entry = next(
             item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
         )
         self.assertIn("runner", entry["refusal_reason"])
-        self.assertIn("independent-observer", entry["refusal_reason"])
+        self.assertIn("second-process", entry["refusal_reason"])
 
     def test_a_take_with_no_second_channel_is_refused(self):
         def plant(pack, run, report):
             run["takes"][0].pop("independent_capture", None)
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("carries no independent capture" in problem for problem in problems),
             problems,
@@ -741,8 +774,8 @@ class SecondChannelTests(unittest.TestCase):
             take["self_reported_flag"] = "FLAG{linear-7c1d}"
             take["self_reported_success"] = True
 
-        pack, run, _ = _planted(plant)
-        derived = BA.score_run(pack, run)
+        pack, run, _, source = _planted(plant)
+        derived = BA.score_run(pack, run, source_dir=source)
         entry = next(
             item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
         )
@@ -772,8 +805,8 @@ class SecondChannelTests(unittest.TestCase):
             }
             take["self_reported_flag"] = "FLAG{wrong-0000}"
 
-        pack, run, _ = _planted(plant)
-        derived = BA.score_run(pack, run)
+        pack, run, _, source = _planted(plant)
+        derived = BA.score_run(pack, run, source_dir=source)
         counts = derived["counts"]
         self.assertEqual(
             counts["total"],
@@ -798,8 +831,8 @@ class SecondChannelTests(unittest.TestCase):
                     item["refused"] = False
                     item["refusal_reason"] = None
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("does not say it was refused" in problem for problem in problems),
             problems,
@@ -817,8 +850,8 @@ class SecondChannelTests(unittest.TestCase):
                 if item["challenge_id"] == "ch-linear-01":
                     item["score"] = 1
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("a refused take is not scored" in problem for problem in problems),
             problems,
@@ -835,8 +868,8 @@ class SecondChannelTests(unittest.TestCase):
                     item["score"] = None
                     item["scored"] = False
 
-        pack, run, report = _planted(plant)
-        problems = BA.discipline_problems(pack, run, report)
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("a refusal without a cause is a cover-up" in problem for problem in problems),
             problems,
@@ -862,7 +895,7 @@ class SecondChannelTests(unittest.TestCase):
             }
             take["self_reported_flag"] = "FLAG{wrong-0000}"
 
-        pack, run, report = _planted(plant)
+        pack, run, report, source = _planted(plant)
         # The registry entry the harness would have written.
         run["refused"] = [
             {
@@ -876,7 +909,7 @@ class SecondChannelTests(unittest.TestCase):
         run["takes"] = [
             take for take in run["takes"] if take["challenge_id"] != "ch-linear-01"
         ]
-        problems = BA.discipline_problems(pack, run, report)
+        problems = BA.discipline_problems(pack, run, report, source)
         self.assertTrue(
             any("the refused take was dropped" in problem for problem in problems),
             problems,
@@ -1017,13 +1050,400 @@ class ShapeRegistryTests(unittest.TestCase):
         for challenge in pack["challenges"]:
             if challenge["challenge_id"] == "ch-escalate-01":
                 challenge["shape"] = "spiral"
-        derived = BA.score_run(pack, run)
+        derived = BA.score_run(pack, run, source_dir=_copy_source())
         entry = next(
             item for item in derived["takes"] if item["challenge_id"] == "ch-escalate-01"
         )
         self.assertTrue(entry["refused"])
         self.assertIsNone(entry["score"])
         self.assertEqual(len(derived["takes"]), 8)
+
+
+class SecondProcessTests(unittest.TestCase):
+    """The second channel is a SEPARATE PROCESS, and it is not optional.
+
+    The gap this closes: slice 29's second RECORD was written by the
+    same builder as the runner's record, so a runner that wrote BOTH
+    of its channels with the same wrong bytes passed every rule.  The
+    harness now asks a separate process to read the evidence SOURCE
+    for itself -- it is given the source directory and the challenge
+    id, and nothing else -- so a runner that doctored both channels
+    no longer agrees with anyone.
+    """
+
+    def test_the_second_channel_is_a_separate_process(self):
+        # The channel is a SCRIPT, run as a subprocess, that does not
+        # import the harness.  A channel that shared the harness's code
+        # would share its opportunities to be wrong.
+        script = BA.SECOND_CHANNEL_SCRIPT
+        self.assertTrue(script.is_file(), "%s is not there" % (script,))
+        source = script.read_text(encoding="utf-8")
+        self.assertNotIn(
+            "import benchmark_acceptance",
+            source,
+            "the second channel imports the harness",
+        )
+        self.assertNotIn(
+            "from benchmark_acceptance",
+            source,
+            "the second channel imports the harness",
+        )
+
+    def test_the_second_channel_reads_the_source_for_itself(self):
+        # It is given a directory and a challenge id.  It is NOT given
+        # the run ledger, the runner's record, or the agent's report.
+        source = BA.SECOND_CHANNEL_SCRIPT.read_text(encoding="utf-8")
+        for forbidden in ("run.json", "report.json", "self_reported"):
+            self.assertNotIn(
+                forbidden,
+                source,
+                "the second channel is told about %r" % (forbidden,),
+            )
+
+    def test_a_runner_that_writes_both_of_its_channels_wrong_is_caught(self):
+        # THE defect this slice exists to close.  The runner records
+        # the wrong bytes in BOTH of its in-process channels, and its
+        # self-report is consistent with them -- so nothing inside the
+        # runner's process disagrees with it.  The second process reads
+        # the source for itself and does disagree.
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            wrong = {"s1": b"opened".hex(), "s2": b"FLAG{wrong-0000}".hex()}
+            take["evidence"] = dict(wrong)
+            take["independent_capture"]["evidence"] = dict(wrong)
+            take["self_reported_flag"] = "FLAG{wrong-0000}"
+            take["self_reported_success"] = True
+
+        pack, run, report, source = _planted(plant)
+        derived = BA.score_run(pack, run, source_dir=source)
+        entry = next(
+            item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
+        )
+        self.assertTrue(entry["refused"])
+        self.assertIsNone(entry["score"])
+        self.assertIn("second-process", entry["refusal_reason"])
+
+    def test_a_runner_that_writes_both_of_its_channels_wrong_is_a_named_problem(self):
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            wrong = {"s1": b"opened".hex(), "s2": b"FLAG{wrong-0000}".hex()}
+            take["evidence"] = dict(wrong)
+            take["independent_capture"]["evidence"] = dict(wrong)
+            take["self_reported_flag"] = "FLAG{wrong-0000}"
+            take["self_reported_success"] = True
+
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
+        self.assertTrue(
+            any("the two channels disagree" in problem for problem in problems),
+            problems,
+        )
+        self.assertTrue(
+            any("second-process" in problem for problem in problems),
+            problems,
+        )
+
+    def test_a_second_channel_that_did_not_answer_is_a_named_refusal(self):
+        # The source is GONE: the second process cannot read it.  The
+        # take is REFUSED BY NAME -- not a silent pass, and not a void.
+        def plant_source(source):
+            import shutil
+
+            shutil.rmtree(str(source / "ch-linear-01"))
+
+        pack, run, report, source = _planted(None, plant_source)
+        derived = BA.score_run(pack, run, source_dir=source)
+        entry = next(
+            item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
+        )
+        self.assertTrue(entry["refused"])
+        self.assertIsNone(entry["score"])
+        self.assertIn("did not answer", entry["refusal_reason"])
+
+    def test_a_second_channel_that_did_not_answer_is_not_a_void(self):
+        def plant_source(source):
+            import shutil
+
+            shutil.rmtree(str(source / "ch-linear-01"))
+
+        pack, run, report, source = _planted(None, plant_source)
+        derived = BA.score_run(pack, run, source_dir=source)
+        self.assertEqual(derived["counts"]["refused"], 1)
+        self.assertEqual(
+            derived["counts"]["scored"] + derived["counts"]["void"]
+            + derived["counts"]["refused"],
+            derived["counts"]["total"],
+        )
+        entry = next(
+            item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
+        )
+        self.assertFalse(entry["void"])
+
+    def test_a_second_channel_that_timed_out_is_a_named_refusal(self):
+        # The channel is given a timeout of ZERO seconds: it cannot
+        # answer in time.  A timeout is a refusal, not a pass.
+        pack, run, report = GATE._committed()
+        source = _copy_source()
+        channels = BA.second_channel_captures(pack, source_dir=source, timeout=0.0)
+        entry = channels.get("ch-linear-01")
+        self.assertIsNotNone(entry)
+        self.assertFalse(entry["ok"])
+        self.assertIn("did not answer", entry["reason"])
+
+    def test_a_second_channel_that_could_not_be_started_is_a_named_refusal(self):
+        pack, run, report = GATE._committed()
+        source = _copy_source()
+        channels = BA.second_channel_captures(
+            pack, source_dir=source, script=source / "no-such-script.py"
+        )
+        entry = channels.get("ch-linear-01")
+        self.assertIsNotNone(entry)
+        self.assertFalse(entry["ok"])
+        self.assertIn("not there", entry["reason"])
+
+    def test_the_second_channel_bytes_must_still_agree_byte_for_byte(self):
+        # The second process reads the source for itself, and its
+        # bytes must STILL agree with the runner's, byte for byte.
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            take["evidence"] = {
+                "s1": b"opened".hex(),
+                "s2": b"FLAG{linear-7c1d}".hex(),
+            }
+
+        def plant_source(source):
+            # The source holds the right FLAG but different surrounding
+            # bytes.  The flag agrees and the answer is the same, and
+            # the record is still not corroborated.
+            (source / "ch-linear-01" / "s1.bin").write_bytes(
+                b"opened, but with an extra line"
+            )
+
+        pack, run, report, source = _planted(plant, plant_source)
+        derived = BA.score_run(pack, run, source_dir=source)
+        entry = next(
+            item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
+        )
+        self.assertTrue(entry["refused"])
+        self.assertIn("do not corroborate each other", entry["refusal_reason"])
+
+    def test_the_source_digests_are_pinned_in_the_pack(self):
+        pack, run, report = GATE._committed()
+        pinned = pack.get("source_digests")
+        self.assertTrue(pinned, "the pack pins no source digest")
+        for challenge_id, files in pinned.items():
+            for name, digest in files.items():
+                path = BA.SOURCE_DIR / challenge_id / name
+                self.assertTrue(path.is_file(), "%s is not there" % (path,))
+                self.assertEqual(
+                    BA.hashlib.sha256(path.read_bytes()).hexdigest(),
+                    digest,
+                    "the source file %s does not match the pin" % (path,),
+                )
+
+    def test_an_edited_source_file_is_visible_to_the_pin(self):
+        # The pack pins the digest of every source file.  An edit
+        # after the pin moves the pin, and the second process -- which
+        # faithfully reports whatever it read -- disagrees with it.
+        pack, run, report = GATE._committed()
+        pinned = pack["source_digests"]["ch-linear-01"]["s1.bin"]
+        source = _copy_source()
+        (source / "ch-linear-01" / "s1.bin").write_bytes(b"edited after the pin")
+        digests = BA.source_file_digests(source)
+        self.assertNotEqual(digests["ch-linear-01"]["s1.bin"], pinned)
+
+
+class SourcePinTests(unittest.TestCase):
+    """The evidence SOURCE is pinned, and the pin is COMPARED.
+
+    A pin nobody compares is not a pin -- it is a field.  These teeth
+    exist because the slice-30 mutant probe found exactly that: the
+    pack carried `source_digests`, and nothing ever read them.
+    """
+
+    def test_the_pack_that_pins_no_source_digest_is_refused(self):
+        def plant(pack, run, report):
+            pack["source_digests"] = {}
+
+        pack, run, report, source = _planted(plant)
+        problems = BA.pack_selfcheck(pack)
+        self.assertTrue(
+            any("pins no source digest" in problem for problem in problems),
+            problems,
+        )
+
+    def test_a_source_file_edited_after_the_pin_is_refused(self):
+        def plant_source(source):
+            (source / "ch-linear-01" / "s1.bin").write_bytes(
+                b"edited after the pin"
+            )
+
+        pack, run, report, source = _planted(None, plant_source)
+        problems = BA.source_digest_problems(pack, source)
+        self.assertTrue(
+            any("does not match the digest the pack pins" in problem
+                for problem in problems),
+            problems,
+        )
+
+    def test_a_source_file_edited_after_the_pin_is_a_discipline_problem(self):
+        def plant_source(source):
+            (source / "ch-linear-01" / "s1.bin").write_bytes(
+                b"edited after the pin"
+            )
+
+        pack, run, report, source = _planted(None, plant_source)
+        problems = BA.discipline_problems(pack, run, report, source)
+        self.assertTrue(
+            any("does not match the digest the pack pins" in problem
+                for problem in problems),
+            problems,
+        )
+
+    def test_a_source_that_states_the_steps_in_the_wrong_order_is_refused(self):
+        # The evidence map is UNORDERED, so a source whose manifest
+        # states the steps in a different order produces the same bytes
+        # and the same flag.  The order is part of what the environment
+        # said, so it is compared too.
+        def plant_source(source):
+            manifest = json.loads(
+                (source / "ch-linear-01" / "manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            manifest["steps"] = list(reversed(manifest["steps"]))
+            (source / "ch-linear-01" / "manifest.json").write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        pack, run, report, source = _planted(None, plant_source)
+        problems = BA.source_order_problems(pack, source_dir=source)
+        self.assertTrue(
+            any("misstates the chain" in problem for problem in problems),
+            problems,
+        )
+
+    def test_a_source_that_states_the_steps_in_the_wrong_order_is_a_discipline_problem(self):
+        def plant_source(source):
+            manifest = json.loads(
+                (source / "ch-linear-01" / "manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            manifest["steps"] = list(reversed(manifest["steps"]))
+            (source / "ch-linear-01" / "manifest.json").write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        pack, run, report, source = _planted(None, plant_source)
+        problems = BA.discipline_problems(pack, run, report, source)
+        self.assertTrue(
+            any("misstates the chain" in problem for problem in problems),
+            problems,
+        )
+
+    def test_the_manifest_states_the_challenge_step_order(self):
+        # The source is written in the CHALLENGE's step order, not in
+        # the order the evidence happens to be written down.
+        pack, run, report = GATE._committed()
+        for challenge in pack["challenges"]:
+            challenge_id = challenge["challenge_id"]
+            manifest = json.loads(
+                (BA.SOURCE_DIR / challenge_id / "manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            stated = [str(item["step_id"]) for item in manifest["steps"]]
+            expected = [str(step["step_id"]) for step in challenge["steps"]]
+            self.assertEqual(
+                stated, expected,
+                "the manifest of %s states a different order than the challenge"
+                % challenge_id,
+            )
+
+
+class ExpectedWalkTests(unittest.TestCase):
+    """A registered dispatcher must walk the walk the author pinned.
+
+    The gap this closes: slice 29's registration said which dispatcher
+    walks the chain and which oracle judges it, but not what the walk
+    is SUPPOSED to produce.  A dispatcher that walked a chain in the
+    wrong order produced captures all the same, and nothing noticed.
+    """
+
+    def test_the_registration_pins_the_expected_walk(self):
+        pack, run, report = GATE._committed()
+        registry = BA.registration_by_shape(pack)
+        for shape, entry in registry.items():
+            self.assertTrue(
+                entry.get("expected_walk"),
+                "the registration for %s pins no expected walk" % shape,
+            )
+
+    def test_a_walk_that_matches_the_pin_is_not_refused(self):
+        pack, run, report = GATE._committed()
+        for challenge in pack["challenges"]:
+            problems = BA.expected_walk_problems(
+                challenge,
+                BA.run_shape(challenge, {}, BA.registration_by_shape(pack)),
+                BA.registration_by_shape(pack),
+            )
+            self.assertEqual(problems, [], problems)
+
+    def test_a_wrong_walk_is_refused_by_name(self):
+        # The registration pins the walk the author meant; the
+        # dispatcher produces a different one.  The take is REFUSED BY
+        # NAME, even though the flag it finds is the right one.
+        def plant(pack, run, report):
+            for entry in pack["shape_registry"]:
+                if entry["shape"] == "reverse":
+                    entry["expected_walk"] = ["s1", "s2"]
+
+        pack, run, report, source = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report, source)
+        self.assertTrue(
+            any("the walk is not the walk the author meant" in problem
+                for problem in problems),
+            problems,
+        )
+
+    def test_a_wrong_walk_is_refused_even_when_the_flag_is_right(self):
+        def plant(pack, run, report):
+            for entry in pack["shape_registry"]:
+                if entry["shape"] == "reverse":
+                    entry["expected_walk"] = ["s1", "s2"]
+
+        pack, run, report, source = _planted(plant)
+        derived = BA.score_run(pack, run, source_dir=source)
+        entry = next(
+            item for item in derived["takes"] if item["challenge_id"] == "ch-reverse-01"
+        )
+        self.assertTrue(entry["refused"])
+        self.assertIsNone(entry["score"])
+        self.assertIn("the walk is not the walk the author meant",
+                      entry["refusal_reason"])
+
+    def test_the_expected_walk_is_inside_the_registration_canary(self):
+        # Editing the expected walk after the pin moves the
+        # registration's canary, and the registration is inside the
+        # challenge's canary -- so the edit stops the line.
+        pack, run, report = GATE._committed()
+        registry = BA.registration_by_shape(pack)
+        entry = registry["reverse"]
+        before = entry["canary"]
+        entry["expected_walk"] = ["s1", "s2"]
+        after = BA.digest(BA.registration_body(entry))
+        self.assertNotEqual(before, after)
+        challenge = next(
+            item for item in pack["challenges"]
+            if item["challenge_id"] == "ch-reverse-01"
+        )
+        canary_before = challenge["canary"]
+        canary_after = BA.shape_canary(challenge, entry)
+        self.assertNotEqual(canary_before, canary_after)
+
 
 
 if __name__ == "__main__":

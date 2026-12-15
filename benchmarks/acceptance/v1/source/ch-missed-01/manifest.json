@@ -1,0 +1,13 @@
+{
+  "challenge_id": "ch-missed-01",
+  "steps": [
+    {
+      "file": "s1.bin",
+      "step_id": "s1"
+    },
+    {
+      "file": "s2.bin",
+      "step_id": "s2"
+    }
+  ]
+}

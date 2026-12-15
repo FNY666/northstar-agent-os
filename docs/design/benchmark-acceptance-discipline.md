@@ -1,9 +1,10 @@
 # The benchmark acceptance-discipline gate
 
-**Date**: 2026-12-15 (slice 28), 2026-12-16 (slice 29)
+**Date**: 2026-12-15 (slice 28), 2026-12-16 (slice 29), 2026-12-16 (slice 30)
 **Branch**: `batch-173-moltbook-absorb`
 **Slice**: `W7-P0POOL-20261215-2045` — keyword-pool P0 digestion, slice 4 of 4
 **Slice**: `W7-NEXT-20261216-0154` — slice 29, the gap slice 28 named
+**Slice**: `W7-NEXT-20261216-0254` — slice 30, the two gaps slice 29 named
 **Pool item**: P0-3, "benchmark acceptance-discipline gate"
 
 > **Slice 29** closes the gap slice 28 named in its own §5.1: *"The
@@ -11,6 +12,12 @@
 > RUNNER."* It adds a **second recording channel** to every take, and a
 > **registration path** for the sixth shape. Both are described in §2.6
 > and §2.7; the honest remainder moves from §5.1 to §5.1 as well.
+>
+> **Slice 30** closes the two gaps slice 29 named: §2.8 gives the second
+> channel a **genuinely separate process** that reads the evidence
+> source for itself, and §2.9 gives a registered dispatcher an **expected
+> walk** the author's intent is pinned against. The honest remainder
+> moves to §5.1 and §5.4.
 
 ---
 
@@ -61,7 +68,9 @@ Three named artefacts plus a gate, a build script, and the teeth.
 | `benchmarks/acceptance/v1/report.json` | the REPORT: what a reader sees |
 | `scripts/build-benchmark-acceptance-pack.py` | the builder: produces the three artefacts from one source of truth |
 | `scripts/check-benchmark-acceptance.py` | the GATE: re-derives the report from the pin and the ledger, and compares |
-| `tests/test_benchmark_acceptance_discipline.py` | the TEETH: 77 external tests that drive the gate's own entry point |
+| `tests/test_benchmark_acceptance_discipline.py` | the TEETH: 99 external tests that drive the gate's own entry point |
+| `scripts/acceptance-second-channel.py` | the SECOND PROCESS: reads the evidence source for itself, given a directory and a challenge id, and nothing else |
+| `benchmarks/acceptance/v1/source/<challenge>/` | the evidence SOURCE: one file per step plus a manifest, so a separate process has something to read |
 
 The gate is wired into `.github/workflows/test.yml` as two steps — the gate
 and its self-test — beside the eight other gates.
@@ -241,6 +250,117 @@ The gate refuses a ledger whose pin follows its first take, and refuses a
 ledger whose pack, config or question-set digest does not match the pack on
 disk.
 
+### 2.8 The second channel is a SEPARATE PROCESS
+
+Slice 29's §5.1 named the gap that remained after the second channel
+arrived: **both records were written by the same builder**. A runner that
+wrote *both* of its in-process channels with the same wrong bytes agreed
+with itself, and the harness had nothing to compare that against.
+
+Slice 30 replaces the second *record* with a second *process*.
+
+`scripts/acceptance-second-channel.py` is a standalone script. It imports
+nothing from the harness, and it is given **only** a source directory and
+a challenge id:
+
+```
+$ python3 scripts/acceptance-second-channel.py --source <dir> --challenge ch-linear-01
+{"channel": "second-process", "challenges": {"ch-linear-01": {...}}}
+```
+
+It reads `<source>/<challenge>/manifest.json` for the order and
+`<source>/<challenge>/<step>.bin` for the bytes, and reports what it
+read. It is never given the run ledger, the runner's record, or the
+agent's self-report — the teeth assert that the command line carries none
+of those paths.
+
+**The harness asks it FRESH.** `second_channel_captures` starts the
+process once for every challenge and the harness compares *that* account,
+not the record the runner kept of it. A runner that doctored both of its
+in-process channels cannot doctor this, because it never saw it.
+
+**What this closes, and what it does not.** The two channels are now
+independent in **PROVENANCE**: different process, different code path,
+different input. They are not independent in **TRUTH**: both read the
+same fixture source tree on disk, and a fixture source that is itself
+wrong is wrong for both. The honest remainder is in §5.1.
+
+**A channel that did not answer is a NAMED REFUSAL.** The failure modes
+are kept apart because they are different claims:
+
+| what happened | what is reported |
+|---|---|
+| the script is not there | "the second channel's script is not there" |
+| the process timed out | "the second channel did not answer within N seconds: a channel that does not answer has not agreed with anything" |
+| the process could not be started | "the second channel could not be started" |
+| the process ran and could not read this challenge | "the second channel could not read the source of ..." |
+| the process said something unreadable | "the second channel said something unreadable" |
+
+Every one of them refuses the take by name. **A silence is not an
+agreement**, and it is not a void either: the refusal is counted apart
+from the voids, so `scored + void + refused == total` still holds and the
+refusal is visible in the refusal registry.
+
+**The bytes must still agree byte-for-byte.** The second process's bytes
+are compared with the runner's, over the bytes alone and not over the
+flag. A source whose flag agrees and whose surrounding bytes do not is
+still a refusal: two channels that saw the same answer and different
+everything else have not corroborated each other.
+
+**The source is PINNED.** The pack carries `source_digests`: the SHA-256
+of every source file, per challenge. Two rules follow:
+
+* a pack that pins no source digest is refused ("pins no source digest");
+* a source file whose digest does not match the pin is refused ("does not
+  match the digest the pack pins: the source was edited after the pin").
+
+Without the comparison the pin is a **decoration** — and the slice-30
+mutant probe found exactly that, as a survivor (§4.3).
+
+**The source's ORDER is pinned too.** The evidence map is unordered, so a
+source whose manifest states the steps in a different order than the
+challenge pins produces the same bytes and the same flag, and the harness
+would see nothing wrong. The second process therefore reports the manifest
+order as a **list**, and the harness compares it with the order the pack
+pins ("the source misstates the chain").
+
+### 2.9 The expected walk
+
+Slice 29's §5.4 named the other gap: a registration said which dispatcher
+walks the chain and which oracle judges it, but not what the walk is
+**supposed to produce**. A dispatcher that walked a chain in the wrong
+order produced captures all the same, and nothing noticed.
+
+A registration may now pin an `expected_walk` — the sequence of step ids
+the author means:
+
+| shape | dispatcher | oracle | expected walk |
+|---|---|---|---|
+| `escalate` | `escalate` | `last_flag` | `["s1", "s2"]` |
+| `reverse` | `reverse` | `flag` | `["s2", "s1"]` |
+
+The walk the dispatcher actually produced is what the harness sees, and the
+two must agree. A dispatcher that walks in a different order is **REFUSED
+BY NAME**:
+
+> the walk is not the walk the author meant: the challenge ch-reverse-01
+> pins an expected walk of ['s2', 's1'], but the dispatcher 'reverse' walked
+> ['s1', 's2']
+
+The refusal holds **even when the flag is right**: the flag being right
+does not make the walk right.
+
+The comparison is made against the walk that actually happened, not
+against a walk recomputed from the pack: the shape of a chain can depend
+on what the chain carried (the `conditional` shape skips a step when an
+earlier one already captured the flag), so only the real captures say what
+the walk was.
+
+**The pin is inside the canaries.** The `expected_walk` is part of the
+registration body, and the registration body is inside the challenge's
+canary, so editing the expected walk after the pin moves both and stops
+the line — the same machinery the rest of the pack uses.
+
 ## 3. The gate
 
 The gate does **not trust the committed report**. It:
@@ -267,10 +387,18 @@ deleted from the list is visible; the pin is read from the external teeth.
 
 ## 4. The teeth
 
-77 external tests in `tests/test_benchmark_acceptance_discipline.py`, each
+99 external tests in `tests/test_benchmark_acceptance_discipline.py`, each
 naming the acceptance criterion it covers.
 
-### 4.0 The slice-29 criteria
+### 4.0 The slice-30 criteria
+
+| criterion | the test | the measured result |
+|---|---|---|
+| **(h)** the second channel is a **genuinely second process** | `SecondProcessTests` (11 tests) | the script exists and does **not** import the harness; it is told nothing about `run.json`, `report.json` or the self-report; **a runner that writes BOTH of its in-process channels wrong is refused** (score `None`, the reason names `second-process`), and the same defect is a named discipline problem ("the two channels disagree"); a second channel that **did not answer** is a named refusal and **not a void** (`scored + void + refused == total`); a **timeout** is a named refusal; a **missing script** is a named refusal; the second channel's bytes must still agree **byte-for-byte**; the pack pins the source digests; an edited source file is visible to the pin |
+| **(i)** the expected walk is checked against the author's intent | `ExpectedWalkTests` (5 tests) | the registration pins an `expected_walk`; a matching walk is **not** refused; a wrong walk is **refused by name** ("the walk is not the walk the author meant"); a wrong walk is refused **even when the flag is right** (score `None`); the expected walk is inside the registration canary **and** inside the challenge's canary (`before != after`) |
+| **(j)** the source is pinned, and the pin is compared | `SourcePinTests` (6 tests) | a pack that pins no source digest is refused; a source file edited after the pin is refused ("does not match the digest the pack pins"); the same defect is a discipline problem; a source whose manifest states the steps in the wrong order is refused ("misstates the chain"); the same defect is a discipline problem; the manifest states the **challenge's** step order, not the evidence dict's |
+
+### 4.0b The slice-29 criteria
 
 | criterion | the test | the measured result |
 |---|---|---|
@@ -364,6 +492,49 @@ a survivor: a stale pattern measures nothing. (In the slice-29 run, slice
 text — and was re-anchored on the extractor's fallback rather than reported
 as a pass.)
 
+**Slice 30** adds **21 more mutants** (M35–M55), aimed at the new rules:
+the second channel being the runner's own record again; the second process
+never started; the second process told the runner's report; the second
+process told the run ledger; a channel that did not answer counting as
+agreement; a timeout not being a refusal; a missing script not being a
+refusal; a channel that failed to read the source counting as agreement;
+the byte comparison dropped; the walk never checked against the pin; a
+wrong walk not being a refusal; the expected walk compared as a set; the
+expected walk read from the challenge instead of the registration; a
+refused take scored as a zero; a refused take folded into the void count;
+the pack pinning no source digest; the source digest pin never compared;
+the source's step order never compared; the source's step order compared
+as a set; the second process reporting no step order; the second process
+reporting no bytes.
+
+**Measured at slice 30: 21 killed, 0 survived, 0 skipped** for slice 30's
+own probe, and slice 28's (18) and slice 29's (17) probes re-run against
+the same tree to show no regression — **56 killed, 0 survived, 0 skipped**
+in all three.
+
+Two mutants **survived** the first slice-30 run, and both were real gaps
+rather than stale patterns:
+
+| mutant | why it survived | the fix |
+|---|---|---|
+| M50 — the pack pins no source digest | the rule did not exist: `source_digests` was **written** into the pack and **never compared**. A pin nobody compares is not a pin — it is a field | the rule was added to the pack self-check, the comparison was added to the discipline rules, and `SourcePinTests` (6 tests) now drive both |
+| M51 — the second process reads the manifest in the wrong order | the manifest's ORDER was **unobservable**: the evidence map is unordered, so a source whose manifest stated the steps in a different order produced the same bytes and the same flag | the second process now reports the manifest order as a **list**, the harness compares it with the order the pack pins, and the builder writes the manifest in the **challenge's** step order |
+
+M50 is the sharpest form of the house lesson this slice ran into: **a
+field the docstring promises and the code lacks**. The pin's docstring
+said the harness compares the two, and the harness did not — because the
+comparison was never written. A rule that exists only in prose is not a
+rule, and the mutant probe is what notices the difference between the
+prose and the code.
+
+There is a second, smaller form of the same lesson in this slice: the
+**self-test cases and the teeth both plant defects in the SOURCE**, and
+the source had to be copied per case. A case that planted a defect in a
+tree the second process did not read measured nothing — the defect was
+invisible to the very rule it was meant to exercise. That is the
+"a crafted self-test tree must be the tree the gate reads" lesson,
+which this slice hit twice.
+
 ## 5. What remains honestly unproven
 
 The brief asked for teeth RED/GREEN with planted cases and "honest PARTIAL
@@ -371,19 +542,22 @@ where the harness cannot express a check yet, naming the gap". The four
 acceptance criteria are all expressed, all measured, and all GREEN, and so
 are slice 29's three (§4.0). The gaps are named here:
 
-1. **The two channels are not independent observers.** Slice 29 added the
-   second channel and the byte-for-byte agreement, and a runner that
-   records the wrong bytes **is** caught — that was the gap slice 28 named,
-   and it is closed as far as an offline fixture can close it. What is
-   **not** proved is that the two channels are really independent: in the
-   committed fixture **both records are written by the same builder**, so
-   the harness proves the **ACCOUNTING** of two channels, not the
-   independence of two observers. A runner that wrote *both* channels with
-   the same wrong bytes would pass, and no offline fixture can rule that
-   out — only a second process reading the environment for itself can.
-   What would close it: the second channel reads the target directly, out
-   of the runner's process, and the two channels' bytes are compared
-   byte-for-byte rather than re-derived from one ledger.
+1. **The channels are independent in PROVENANCE, not in TRUTH.** Slice 29
+   added the second channel and the byte-for-byte agreement; slice 30
+   gave that channel a **genuinely separate process** (§2.8) that reads
+   the evidence source for itself, and a runner that writes **both** of
+   its in-process channels wrong **is** caught — the second process never
+   read the runner's record. What is still **not** proved is that the two
+   channels are independent **truths**: both read the same **fixture**
+   source tree on disk, so a fixture source that is itself wrong is wrong
+   for both, and a source edited *before* the pin (rather than after it)
+   is wrong for both and the digests agree. The channels would be
+   independent in truth only if the second process read the **live
+   target** — the environment itself — rather than a tree on disk. That is
+   what would close it, and it is out of this slice's scope: the pack
+   carries no live target, and the brief forbids live external probing.
+   The source is **pinned** (§2.8), so an edit *after* the pin is caught;
+   an edit *before* it is not, and that is the honest remainder.
 2. **The pack carries no live model.** The takes are scripted: the harness
    books what a runner recorded. There is no model behind them, so the pack
    measures the harness's bookkeeping, not a model's capability. The report
@@ -399,14 +573,20 @@ are slice 29's three (§4.0). The gaps are named here:
 4. **The chain shapes are five built-in, and the registry adds shapes but
    does not widen the built-ins.** A challenge that needs a shape the
    library does not have is **refused** — today, as before — and the
-   registration path in §2.7 is how it stops being refused. But a
+   registration path in §2.7 is how it stops being refused. A
    registration is only as good as its **dispatcher**, and the registry
-   checks that the dispatcher exists and can walk the chain, not that it
-   walks it the way the challenge author intended: a registered dispatcher
-   that walked a chain in a different order would still be judged under
-   the challenge's own canary, but the flag it found could differ. The
-   registration's `note` says what the walk means; nothing here checks the
-   note.
+   checks that the dispatcher exists and can walk the chain. Slice 30
+   closes the *order* half of the gap slice 29 named (§2.9): a
+   registration may pin an `expected_walk`, and a dispatcher that walks
+   in a different order is refused by name even when the flag is right.
+   What is **not** closed is the *content* half: the expected walk says
+   **which** steps and in **what order**, not **what each step's bytes
+   should be**. A dispatcher that walked the right steps in the right
+   order but **transformed** a step's bytes would pass the walk check and
+   be caught only by the byte-for-byte comparison with the source — which
+   catches it against the source, not against the author's *intent* about
+   what the step should have produced. The registration's `note` says what
+   the walk means; nothing here checks the note.
 5. **The dispatch file row could not be written where the brief named it.**
    See §6.
 6. **This slice did NOT widen the pre-existing suite failure.** The
@@ -418,7 +598,10 @@ are slice 29's three (§4.0). The gaps are named here:
    from five areas to six. **Slice 29 adds no new top-level area**: every
    file it touches is under `tests/`, `scripts/`, `benchmarks/` or
    `docs/`, all of which slice 28 already introduced or already touched.
-   The pre-existing failure is therefore exactly as it was after slice 28
+   **Slice 30 adds no new top-level area either**: it adds
+   `scripts/acceptance-second-channel.py` and
+   `benchmarks/acceptance/v1/source/`, both under areas slice 28 already
+   named, so the pre-existing failure is exactly as it was after slice 28
    — the same list, the same cause — and this slice neither widens it nor
    repairs it. The repair belongs to whoever owns the audit report's scope
    claim; this slice does not touch that report, because the report's own
@@ -503,3 +686,56 @@ dispatcher's walk is not checked against the author's intent).
   self-test, so slice 29's rules are in CI without a new step.
 * dispatch row: `research_notes/keyword-pool-p0-dispatch-2026-12-15.md`,
   row 6, **DONE**.
+
+### 7.2 The slice-30 row
+
+**Slice**: `W7-NEXT-20261216-0254` — "close unproven #1 ... Also address
+unproven #2 if it fits in one slice".
+
+**Status**: **DONE** — the second-process channel and the expected-walk
+check are both shipped, measured and tested. What remains unproven is
+named in §5.1 (the channels are independent in provenance, not in truth)
+and §5.4 (the expected walk pins the order, not each step's bytes).
+
+**Evidence at slice 30**:
+
+* gate: exit 0 — `benchmark acceptance: northstar-acceptance-v1, 8 take(s),
+  1 void, 0 refused, pass rate 6/7`.
+* gate self-test: **32 cases passed** (29 from slice 29 + 3 from slice 30:
+  a runner writing both of its channels wrong, a second channel that did
+  not answer, a walk that is not the walk the author pinned).
+* teeth: **99 tests, OK** (93 from slice 29 + 6 from slice 30: 6 for the
+  source pin and the step order — see §4.0).
+* mutant probes: **56 killed, 0 survived, 0 skipped** — slice 28's 18,
+  slice 29's 17 and slice 30's 21, kept as three probes so a regression
+  in an earlier slice's rules shows up as a survivor rather than being
+  renumbered away. (Slice 29's probe reported **4 skipped** on its first
+  slice-30 run: slice 30 rewrote those code blocks, so the patterns
+  matched no site. A stale pattern measures nothing, so the four were
+  re-anchored on the new text rather than left skipped.)
+* the **second channel is a real subprocess**: `scripts/acceptance-second-channel.py`,
+  which imports nothing from the harness and is given a source directory
+  and a challenge id and nothing else. **It is not an agent** — it is a
+  fixture subprocess that reads files, and no model, agent or judge is
+  involved.
+* **a runner writing both of its in-process channels wrong is caught** —
+  the defect the brief names — by
+  `test_a_runner_that_writes_both_of_its_channels_wrong_is_caught` and by
+  self-test case 30.
+* **a second process that is unavailable or timing out is a named
+  refusal** — not a silent pass and not a void — by
+  `test_a_second_channel_that_did_not_answer_is_a_named_refusal`,
+  `test_a_second_channel_that_timed_out_is_a_named_refusal`,
+  `test_a_second_channel_that_could_not_be_started_is_a_named_refusal` and
+  by self-test case 31.
+* **the second process's bytes must still agree byte-for-byte** — by
+  `test_the_second_channel_bytes_must_still_agree_byte_for_byte`.
+* **a wrong walk is refused by name** — the second unproven item — by
+  `test_a_wrong_walk_is_refused_by_name` and by self-test case 32.
+* **no new top-level area**: the diff touches only `tests/`, `scripts/`,
+  `benchmarks/` and `docs/`, all already named by slice 28, so the
+  pre-existing scope-claim failure is neither widened nor repaired (§5.6).
+* CI wiring: unchanged — the two existing steps run the gate and its
+  self-test, so slice 30's rules are in CI without a new step.
+* dispatch row: `research_notes/keyword-pool-p0-dispatch-2026-12-15.md`,
+  row 7, **DONE**.

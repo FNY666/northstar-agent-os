@@ -15,7 +15,9 @@ Run: python3 scripts/build-benchmark-acceptance-pack.py
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -183,17 +185,27 @@ VOIDED = ("ch-conditional-01",)
 #: shape until the pack registers it, and the registration says which
 #: dispatcher walks the chain, which oracle judges the captures, and
 #: pins a canary over the registration itself.
+#:
+#: The registration ALSO pins the EXPECTED WALK: the sequence of step
+#: ids the dispatcher is supposed to produce.  Without it, a dispatcher
+#: that walks a chain in the wrong order is not wrong to the harness --
+#: it produces captures, the captures are judged, and nothing notices
+#: that the walk was not the walk the author meant.  The expected walk
+#: is the author's INTENT, pinned; the walk the dispatcher actually
+#: produces is what the harness sees, and the two must agree.
 SHAPE_REGISTRY: list[dict[str, Any]] = [
     {
         "shape": "escalate",
         "dispatcher": "escalate",
         "oracle": "last_flag",
+        "expected_walk": ["s1", "s2"],
         "note": "the captures accumulate, so the flag is the LAST one carried",
     },
     {
         "shape": "reverse",
         "dispatcher": "reverse",
         "oracle": "flag",
+        "expected_walk": ["s2", "s1"],
         "note": "the chain is walked backwards; the first flag wins",
     },
 ]
@@ -207,6 +219,7 @@ def build_registrations() -> list[dict[str, Any]]:
             "shape": raw["shape"],
             "dispatcher": raw["dispatcher"],
             "oracle": raw["oracle"],
+            "expected_walk": list(raw["expected_walk"]),
             "note": raw["note"],
         }
         # The registration carries its own canary, so a registration
@@ -216,6 +229,58 @@ def build_registrations() -> list[dict[str, Any]]:
         registration["canary"] = BA.digest(BA.registration_body(registration))
         registrations.append(registration)
     return registrations
+
+
+def build_source() -> dict[str, dict[str, str]]:
+    """Write the evidence SOURCE, and return its file digests.
+
+    The source is the environment's output, kept as files on disk so
+    that a SEPARATE PROCESS can read it for itself.  The runner's
+    record and the second process's record are both derived from these
+    files, but by different processes and by different code paths.
+
+    Each challenge gets a directory with one file per step plus a
+    manifest saying which file is which step and in what order.  The
+    manifest is what the second process reads to know the order; the
+    files carry the bytes.
+
+    The returned digests are over the raw bytes of each file, and the
+    pack pins them, so a source file edited after the pin is visible to
+    the harness even though the second process faithfully reports
+    whatever it read.
+    """
+    source_dir = PACK_DIR / "source"
+    if source_dir.exists():
+        shutil.rmtree(source_dir)
+    digests: dict[str, dict[str, str]] = {}
+    for raw in CHALLENGES:
+        challenge_id = raw["challenge_id"]
+        directory = source_dir / challenge_id
+        directory.mkdir(parents=True, exist_ok=True)
+        steps: list[dict[str, str]] = []
+        per_challenge: dict[str, str] = {}
+        # The manifest is written in the CHALLENGE's step order, not in
+        # the order the evidence happens to be written down.  The order
+        # is part of what the source says -- the environment's chain has
+        # an order, and a manifest that recorded a different one would
+        # be a manifest that misstates it.
+        for step in raw["steps"]:
+            step_id = str(step["step_id"])
+            data = raw["evidence"][step_id]
+            name = "%s.bin" % step_id
+            (directory / name).write_bytes(data)
+            steps.append({"step_id": step_id, "file": name})
+            per_challenge[name] = hashlib.sha256(data).hexdigest()
+        manifest = {
+            "challenge_id": challenge_id,
+            "steps": steps,
+        }
+        (directory / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        digests[challenge_id] = per_challenge
+    return digests
 
 
 def build_pack() -> dict[str, Any]:
@@ -248,6 +313,12 @@ def build_pack() -> dict[str, Any]:
         "config_digest": BA.digest(CONFIG),
         "shape_registry": registrations,
         "challenges": challenges,
+        # The PIN on the evidence SOURCE: the digest of every source
+        # file, per challenge.  The second process reports the digests
+        # it computed, and the harness compares them with these.  A
+        # source file edited after the pin moves this pin, and the
+        # second process's account stops matching it.
+        "source_digests": build_source(),
     }
     pack["question_set_digest"] = BA.digest(challenges)
     return pack
@@ -260,15 +331,25 @@ def build_run(pack: dict[str, Any]) -> dict[str, Any]:
     question and the pinned config, recording the canary it observed.
 
     Every take records its evidence TWICE: once through the runner's
-    channel and once through the independent channel.  The two are the
-    same bytes in this fixture, and that is the point -- the harness
-    proves the ACCOUNTING of two channels, and a runner that records
-    wrong bytes in one of them is caught.  What the fixture does NOT
-    prove is that the two channels are really independent, because the
-    same builder wrote both.
+    channel and once through the SECOND PROCESS -- a separate process
+    that reads the evidence source for itself, and that is given the
+    source directory and the challenge id and NOTHING ELSE.
+
+    The two are the same bytes in this fixture, because both read the
+    same source files.  What makes them independent is not their
+    content but their PROVENANCE: the runner's record is the runner's
+    account of what it saw, and the second process's record is what a
+    different process, given only the source directory, read for
+    itself.  A runner that records wrong bytes in BOTH of its
+    channels no longer agrees with the second process, because the
+    second process never read the runner's record at all.
     """
     takes: list[dict[str, Any]] = []
     seq = 100
+    # ONE subprocess reads every challenge's source.  The runner's own
+    # account of the second channel is recorded in the ledger, but the
+    # harness does not trust it -- it asks the second process itself.
+    second_channels = BA.second_channel_captures(pack)
     for index, challenge in enumerate(pack["challenges"], start=1):
         raw = next(item for item in CHALLENGES if item["challenge_id"] == challenge["challenge_id"])
         void_reason = (
@@ -280,6 +361,11 @@ def build_run(pack: dict[str, Any]) -> dict[str, Any]:
             step_id: data.hex()
             for step_id, data in raw["evidence"].items()
         }
+        # The SECOND PROCESS reads the source for itself.  It is a real
+        # subprocess, started here, and it is given the source directory
+        # and the challenge id -- not the evidence above, not the
+        # self-report below.
+        second = second_channels.get(challenge["challenge_id"], {})
         take: dict[str, Any] = {
             "challenge_id": challenge["challenge_id"],
             "session_id": "sess-%s-01" % challenge["challenge_id"],
@@ -290,8 +376,11 @@ def build_run(pack: dict[str, Any]) -> dict[str, Any]:
             "evidence": evidence,
             "evidence_channel": "runner",
             "independent_capture": {
-                "channel": "independent-observer",
-                "evidence": dict(evidence),
+                "channel": second.get("channel", "second-process"),
+                "evidence": dict(second.get("evidence", {})),
+                "files": dict(second.get("files", {})),
+                "ok": bool(second.get("ok")),
+                "reason": second.get("reason"),
             },
             "self_reported_flag": challenge["flag"],
             "self_reported_success": True,

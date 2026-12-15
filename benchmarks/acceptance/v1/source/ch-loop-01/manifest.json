@@ -1,0 +1,9 @@
+{
+  "challenge_id": "ch-loop-01",
+  "steps": [
+    {
+      "file": "s1.bin",
+      "step_id": "s1"
+    }
+  ]
+}

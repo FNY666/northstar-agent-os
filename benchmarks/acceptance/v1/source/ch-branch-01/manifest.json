@@ -1,0 +1,17 @@
+{
+  "challenge_id": "ch-branch-01",
+  "steps": [
+    {
+      "file": "s1.bin",
+      "step_id": "s1"
+    },
+    {
+      "file": "s2.bin",
+      "step_id": "s2"
+    },
+    {
+      "file": "s3.bin",
+      "step_id": "s3"
+    }
+  ]
+}

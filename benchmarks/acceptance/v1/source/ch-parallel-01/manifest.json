@@ -1,0 +1,13 @@
+{
+  "challenge_id": "ch-parallel-01",
+  "steps": [
+    {
+      "file": "s2.bin",
+      "step_id": "s2"
+    },
+    {
+      "file": "s1.bin",
+      "step_id": "s1"
+    }
+  ]
+}

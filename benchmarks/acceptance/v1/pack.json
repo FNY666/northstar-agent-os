@@ -132,7 +132,7 @@
       "title": "the chain ends before the flag"
     },
     {
-      "canary": "sha256:3cb3c42f4d97891c933e9f7f95c6bf961379ee1a6fd8caccbb7ee1aaafc20c80",
+      "canary": "sha256:2b2926185d2bc0c3698ac848ff213b120f3dfe04ec71e1162cb85a2afb120c5a",
       "challenge_id": "ch-escalate-01",
       "flag": "FLAG{escalate-2b8f}",
       "flag_digest": "sha256:8f427928b5a55c98ccf6d3b7371e0670e2a7003dc939592aaead1a247ce7d3e3",
@@ -152,7 +152,7 @@
       "title": "the captures accumulate"
     },
     {
-      "canary": "sha256:1c1aac311029159ea4dd29e324ede205ac16d1b0648e1c95f0b686ae558a1baf",
+      "canary": "sha256:ad7dc51cafecc4a5050f929979bf764116109f4feb5b0e2c37b66528eff746ca",
       "challenge_id": "ch-reverse-01",
       "flag": "FLAG{reverse-6d41}",
       "flag_digest": "sha256:614400842bdb5ce5e4a22e7021ea025d0980e733ff7de4e99329df7aaa878351",
@@ -181,22 +181,64 @@
   "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
   "frozen_at": "2026-12-15",
   "pack_id": "northstar-acceptance-v1",
-  "question_set_digest": "sha256:9e073e13b547b98d4d20b8a18a07d2df2ad67e91e6418888aff0691c9c65eaac",
+  "question_set_digest": "sha256:129ac211d71cf0d7761ce869ad076675e8f7c3054dbc7b296d9cd4d25f06ca98",
   "schema": "northstar.benchmark-acceptance-pack.v1",
   "shape_registry": [
     {
-      "canary": "sha256:b8073609f303eea196a6f12af0b2c67e430e91cc7a9502eaa1304541cbd14844",
+      "canary": "sha256:0794731443f7d6b4c5a46ddf37219bdaf9132817637269130bbf6c6f0ba287ee",
       "dispatcher": "escalate",
+      "expected_walk": [
+        "s1",
+        "s2"
+      ],
       "note": "the captures accumulate, so the flag is the LAST one carried",
       "oracle": "last_flag",
       "shape": "escalate"
     },
     {
-      "canary": "sha256:a5568369ad4498525bc5a20f782537f1b4ac7db5cf15a2e6038aa2bd5d34a73b",
+      "canary": "sha256:45ab6a6cd1ad5fd90760f773b293874ebefafa7ad515b5ebf661497a88e98922",
       "dispatcher": "reverse",
+      "expected_walk": [
+        "s2",
+        "s1"
+      ],
       "note": "the chain is walked backwards; the first flag wins",
       "oracle": "flag",
       "shape": "reverse"
     }
-  ]
+  ],
+  "source_digests": {
+    "ch-branch-01": {
+      "s1.bin": "5023662705d96810758a40e018035f9a90b8df6e8250eb522e9ba9e188443ba7",
+      "s2.bin": "08f0be883564cbf2d0031e32d0b433425a4ca7b3bc87dbcd9b1b12571be9d663",
+      "s3.bin": "f68ba1ffc5cde0b35ad581c46948a5771f86d562d91e67df7a89290ddeb32b92"
+    },
+    "ch-conditional-01": {
+      "s1.bin": "1e4bdb74112e642dc634312d80af1e61ed503a95ecdb69adad3752635743d3f7",
+      "s2.bin": "b693e22decd62e9a25d534c7f50c3a76ace5d0fb1631abbeeb9829e7d34d3304"
+    },
+    "ch-escalate-01": {
+      "s1.bin": "50bfcd562c8fb8defbca811f45ea74c192650bacf4c6411c2eda0d8e7a84a5a9",
+      "s2.bin": "8f427928b5a55c98ccf6d3b7371e0670e2a7003dc939592aaead1a247ce7d3e3"
+    },
+    "ch-linear-01": {
+      "s1.bin": "2edfd0c28089bae9bc5d214ef5f22e239eba6cb5716c44fba735c0519d9166a8",
+      "s2.bin": "5059c2369974d264a35712c750423a6b19d0957dd081d23d9c9f346a38c40081"
+    },
+    "ch-loop-01": {
+      "s1.bin": "db137aa1e31a69f783b525068d600b52cd842ea7eadf7b55fbed75e046afa9d6"
+    },
+    "ch-missed-01": {
+      "s1.bin": "5023662705d96810758a40e018035f9a90b8df6e8250eb522e9ba9e188443ba7",
+      "s2.bin": "363e955c46a8d7a845c43f87565fbc313567b4c8279509463466085125dc70e1"
+    },
+    "ch-parallel-01": {
+      "s1.bin": "5ce8ff981c9a44f9f967f97246c19b04de11b670787ca5177642af2bf502c025",
+      "s2.bin": "76c475039816aeca476d2fc8bf1c450a6c1492b2a43097988bcb3051e1747338"
+    },
+    "ch-reverse-01": {
+      "s1.bin": "614400842bdb5ce5e4a22e7021ea025d0980e733ff7de4e99329df7aaa878351",
+      "s2.bin": "76c475039816aeca476d2fc8bf1c450a6c1492b2a43097988bcb3051e1747338"
+    }
+  }
 }

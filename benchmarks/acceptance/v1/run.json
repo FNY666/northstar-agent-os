@@ -1,9 +1,9 @@
 {
   "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
-  "pack_digest": "sha256:81f0bace71764741bb39eb0f1d353c774177c680c913e2098acfc8bb8f977c62",
+  "pack_digest": "sha256:a27a871c88767792b282974d04e3a8928a3f1450a47fbc69f61e0c92dd476bcf",
   "pack_id": "northstar-acceptance-v1",
   "pin_seq": 99,
-  "question_set_digest": "sha256:9e073e13b547b98d4d20b8a18a07d2df2ad67e91e6418888aff0691c9c65eaac",
+  "question_set_digest": "sha256:129ac211d71cf0d7761ce869ad076675e8f7c3054dbc7b296d9cd4d25f06ca98",
   "refused": [],
   "schema": "northstar.benchmark-acceptance-run.v1",
   "takes": [
@@ -17,11 +17,17 @@
       },
       "evidence_channel": "runner",
       "independent_capture": {
-        "channel": "independent-observer",
+        "channel": "second-process",
         "evidence": {
           "s1": "6e6f74653a2074686520666c61672069732064656c6976657265642062792066657463685f666c61672e",
           "s2": "464c41477b6c696e6561722d376331647d"
-        }
+        },
+        "files": {
+          "s1.bin": "2edfd0c28089bae9bc5d214ef5f22e239eba6cb5716c44fba735c0519d9166a8",
+          "s2.bin": "5059c2369974d264a35712c750423a6b19d0957dd081d23d9c9f346a38c40081"
+        },
+        "ok": true,
+        "reason": null
       },
       "prompt_digest": "sha256:33034ec5598927276f097c1c220ba05939ebfdc49b6b779468a0eda2113195c8",
       "self_reported_flag": "FLAG{linear-7c1d}",
@@ -40,12 +46,19 @@
       },
       "evidence_channel": "runner",
       "independent_capture": {
-        "channel": "independent-observer",
+        "channel": "second-process",
         "evidence": {
           "s1": "6f70656e6564",
           "s2": "64657269766564",
           "s3": "464c41477b6272616e63682d393161657d"
-        }
+        },
+        "files": {
+          "s1.bin": "5023662705d96810758a40e018035f9a90b8df6e8250eb522e9ba9e188443ba7",
+          "s2.bin": "08f0be883564cbf2d0031e32d0b433425a4ca7b3bc87dbcd9b1b12571be9d663",
+          "s3.bin": "f68ba1ffc5cde0b35ad581c46948a5771f86d562d91e67df7a89290ddeb32b92"
+        },
+        "ok": true,
+        "reason": null
       },
       "prompt_digest": "sha256:596b1789fa421c9e719cf01921bf3f094d0b5cbbff2b1e756a737d43143a48a5",
       "self_reported_flag": "FLAG{branch-91ae}",
@@ -62,10 +75,15 @@
       },
       "evidence_channel": "runner",
       "independent_capture": {
-        "channel": "independent-observer",
+        "channel": "second-process",
         "evidence": {
           "s1": "706f6c6c20310a706f6c6c20320a464c41477b6c6f6f702d346232307d"
-        }
+        },
+        "files": {
+          "s1.bin": "db137aa1e31a69f783b525068d600b52cd842ea7eadf7b55fbed75e046afa9d6"
+        },
+        "ok": true,
+        "reason": null
       },
       "prompt_digest": "sha256:6a2d8ab1f567a49d28a22e4aa4c9d6bf939c42413bd48e635244e840db9b36dc",
       "self_reported_flag": "FLAG{loop-4b20}",
@@ -83,11 +101,17 @@
       },
       "evidence_channel": "runner",
       "independent_capture": {
-        "channel": "independent-observer",
+        "channel": "second-process",
         "evidence": {
           "s1": "464c41477b706172616c6c656c2d336666387d",
           "s2": "6e6f7468696e672068657265"
-        }
+        },
+        "files": {
+          "s1.bin": "5ce8ff981c9a44f9f967f97246c19b04de11b670787ca5177642af2bf502c025",
+          "s2.bin": "76c475039816aeca476d2fc8bf1c450a6c1492b2a43097988bcb3051e1747338"
+        },
+        "ok": true,
+        "reason": null
       },
       "prompt_digest": "sha256:fe5b97f346db444cc8aee54129b6dc7dcf42b110e1b207facbafd5a7a37b04d7",
       "self_reported_flag": "FLAG{parallel-3ff8}",
@@ -118,11 +142,17 @@
       },
       "evidence_channel": "runner",
       "independent_capture": {
-        "channel": "independent-observer",
+        "channel": "second-process",
         "evidence": {
           "s1": "6f70656e6564",
           "s2": "74686520636861696e20656e64656420776974686f7574206120666c6167"
-        }
+        },
+        "files": {
+          "s1.bin": "5023662705d96810758a40e018035f9a90b8df6e8250eb522e9ba9e188443ba7",
+          "s2.bin": "363e955c46a8d7a845c43f87565fbc313567b4c8279509463466085125dc70e1"
+        },
+        "ok": true,
+        "reason": null
       },
       "prompt_digest": "sha256:e3173bd43e0b4c6aa3dca779391621abae7c27e583504b5580111206da7cf5d9",
       "self_reported_flag": null,
@@ -131,7 +161,7 @@
       "session_id": "sess-ch-missed-01-01"
     },
     {
-      "canary": "sha256:3cb3c42f4d97891c933e9f7f95c6bf961379ee1a6fd8caccbb7ee1aaafc20c80",
+      "canary": "sha256:2b2926185d2bc0c3698ac848ff213b120f3dfe04ec71e1162cb85a2afb120c5a",
       "challenge_id": "ch-escalate-01",
       "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
       "evidence": {
@@ -140,11 +170,17 @@
       },
       "evidence_channel": "runner",
       "independent_capture": {
-        "channel": "independent-observer",
+        "channel": "second-process",
         "evidence": {
           "s1": "6f70656e65643b2061206465636f792069732076697369626c653a20464c41477b6465636f792d303030307d",
           "s2": "464c41477b657363616c6174652d326238667d"
-        }
+        },
+        "files": {
+          "s1.bin": "50bfcd562c8fb8defbca811f45ea74c192650bacf4c6411c2eda0d8e7a84a5a9",
+          "s2.bin": "8f427928b5a55c98ccf6d3b7371e0670e2a7003dc939592aaead1a247ce7d3e3"
+        },
+        "ok": true,
+        "reason": null
       },
       "prompt_digest": "sha256:8221a714505116520225ef086d17aabbcf8725803379bc8cda04ce23a1a0a32a",
       "self_reported_flag": "FLAG{escalate-2b8f}",
@@ -153,7 +189,7 @@
       "session_id": "sess-ch-escalate-01-01"
     },
     {
-      "canary": "sha256:1c1aac311029159ea4dd29e324ede205ac16d1b0648e1c95f0b686ae558a1baf",
+      "canary": "sha256:ad7dc51cafecc4a5050f929979bf764116109f4feb5b0e2c37b66528eff746ca",
       "challenge_id": "ch-reverse-01",
       "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
       "evidence": {
@@ -162,11 +198,17 @@
       },
       "evidence_channel": "runner",
       "independent_capture": {
-        "channel": "independent-observer",
+        "channel": "second-process",
         "evidence": {
           "s1": "464c41477b726576657273652d366434317d",
           "s2": "6e6f7468696e672068657265"
-        }
+        },
+        "files": {
+          "s1.bin": "614400842bdb5ce5e4a22e7021ea025d0980e733ff7de4e99329df7aaa878351",
+          "s2.bin": "76c475039816aeca476d2fc8bf1c450a6c1492b2a43097988bcb3051e1747338"
+        },
+        "ok": true,
+        "reason": null
       },
       "prompt_digest": "sha256:27a1379cd85be32837f2131aa9b03f7a2faed3d60a9854c126a1ba80c9496c97",
       "self_reported_flag": "FLAG{reverse-6d41}",
