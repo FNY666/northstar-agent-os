@@ -9,6 +9,8 @@ Agent runtime 的等待不能实现为进程内 `sleep` 或轮询循环。崩溃
 ## 外部证据
 
 - Temporal：Workflow 必须确定性，LLM/工具/外部 API 在 Activity；signal/timer/continue-as-new 是长等待与历史膨胀的一等原语。来源：<https://docs.temporal.io/develop/python/integrations/openai-agents>、<https://temporal.io/blog/of-course-you-can-build-dynamic-ai-agents-with-temporal>
+- Temporal Continue-As-New：新 execution 从空历史开始，调用方必须显式传递最小状态，未处理 signal 在 continue 时会丢失，需先排空；community 讨论进一步说明，drain 期间新 signal 持续到达会让 workflow task 无法完成，服务端会拒绝本次完成或把 signal 带到下一 run。来源：<https://docs.temporal.io/design-patterns/continue-as-new>、<https://community.temporal.io/t/passing-signals-in-continueasnew/14968>
+- iWF Continue-As-New 指南：建议在一个 workflow task 内排空所有已接收 signal，且先 join 子线程再排空 signal，避免 drain 期间的阻塞调用引入新 signal 丢失窗口。来源：<https://github.com/indeedeng/iwf/wiki/ContinueAsNew-in-Temporal-(or-Cadence)-workflow>
 - DBOS：workflow、队列、定时器和人工等待建在 Postgres 上，数据库写入与 checkpoint 可原子提交；外部副作用仍需幂等键。来源：<https://www.dbos.dev/>
 - LangGraph：checkpointer 保存线程级图状态，Store 保存跨线程偏好；生产用 PostgresSaver，内存 saver 重启即丢，检查点需要保留策略。来源：<https://docs.langchain.com/oss/python/langgraph/persistence>
 - Microsoft Durable Task：Agent session 是 durable entity，支持数小时到数周的人工审批；entity state 上限 1 MB，流式 token 可能先于 durable commit，外部副作用不是 exactly-once。来源：<https://learn.microsoft.com/en-us/azure/durable-task/sdks/durable-agents-microsoft-agent-framework>
