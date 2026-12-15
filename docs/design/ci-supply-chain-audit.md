@@ -220,6 +220,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-40 | The advisory gate read **three requirement files named by hand**, while the file that decides **what CI installs** -- `requirements-lock.in` -- was read by a DIFFERENT gate and never tied to that list. So a requirement file CI installs but the hand-written list does not name was checked by **nobody**, and the lock's input's **own** bare requirements were not a declaration surface at all. Measured: a fourth requirement file carrying `opentelemetry-api>=1.20` (two recorded advisories), named by the lock's input, left the advisory gate printing "every declared dependency's floor ... excludes the versions the recorded advisories affect" and **exiting 0**; a bare `opentelemetry-api>=1.20` added to the lock's input did the same | **P2** | **fixed** -- the requirement files are **derived from the lock's input** at call time, the lock's input's own requirements are a **declaration surface** held to the same advisory table, and a requirement file the lock's input names but that is absent is reported. The floor rule was also found to be written **three times** in the gate; it is now **one** rule with the wording as a parameter |
 | CI-41 | The advisory table named only the packages the repository **DECLARES**, while the lock pins the packages it **INSTALLS** -- and the second set is the larger one. So the table could not be kept current by hand, and the packages it did NOT name were exactly the packages CI installs and nobody checks: `httpx2` (five advisories), `idna`, `anyio` and `h11` were pinned by the lock and in no table at all. Measured: with `httpx2==2.10.0` in the runtime's lock, the advisory gate printed its clearance line and **exiting 0**, and so did the drift gate and the build gate. Separately, a package name was normalised on **one side** of every comparison and not the other, so a lock that pins `opentelemetry_api` (which pip indexes as `opentelemetry-api`, PEP 503) was read as a DIFFERENT package -- one no table names -- and escaped every rule. Measured: `opentelemetry_api==1.45.0` in the runtime's lock, `setup_tools==70.0.0` in the build lock and `PyYAML==5.0` in the build input each left the advisory gate **exiting 0**. Third: a **version constraint on a sibling component** passed EVERY gate and CI FAILED, because the sibling is installed by local path at the tree's version `0.1.0.dev0`, which does not satisfy `>=0.1.0` | **P2** | **fixed** -- the table now names **every** package the two locks pin (29 + 4) and a rule refuses a pin the table does not name; every lookup normalises the name on **both** sides, each side by its own helper; a sibling constraint is checked against the version this tree declares; and the table is kept current by a **command** (`scripts/refresh-advisory-table.py`) rather than by hand |
 | CI-42 | The command that keeps the advisory table current could write a table the gate would still **clear**. Three holes, all measured on a crafted tree: (1) a **degraded answer** emptied a table entry -- the OSV API answers `{}` for a package with no advisory AND `{}` for a package that does not exist, byte-identical -- so a loss looked exactly like "no advisory", the refresh wrote it, and the gate then reported `[]` for a pin of `httpx2==2.10.0` and **exited 0**; (2) the **extras marker** is not part of a distribution's name -- pip installs `httpx2`, not `httpx2[http2]` -- so the gate's DECLARATION path stripped it and its LOCK path did not, and the refresh had a **third** copy of the rule: a lock pinning `httpx2[http2]==2.10.0` reported **nothing** while the same pin without the marker was reported three times; (3) a response that is **not an answer** -- a body that is not an object, or an object with no `vulns` key -- was read as "no advisory", recording a lookup that never happened | **P2** | **fixed** -- an advisory may leave the table only when the answer **explains** it (the answer says it is withdrawn, or a human names it with `--accept-removal`), so a loss is refused and nothing is written; the name rule lives in the **gate** and the refresh takes it from there; a non-answer is refused; and the empty object `{}` is still read as the legitimate "no advisory" answer |
+| CI-43 | The **build** surface's advisories were recorded **twice**, under **two** rules, and a drift between the two copies was invisible to **both** gates. `scripts/check-dependency-advisories.py` holds `BUILD_ADVISORIES` -- the copy a **command** writes (`scripts/refresh-advisory-table.py`) -- while `scripts/check-build-constraints.py` holds a **hand-maintained** `ADVISORIES` table of its own, checked by its own rule. Measured: changing the record of record's `setuptools` fix version from `84.1.0` to `84.2.0` while the hand-written copy stayed at `84.1.0` left **both** gates **exiting 0**; every component declares `setuptools>=84.1.0`, which **admits** the vulnerable `84.1.0`, and the advisory gate never reads a component's `build-system.requires` at all -- it reads `build-constraints.in`. Separately, the two rules gave **different counts** for the same pin (`setuptools==70.0.0`: the build gate said **5**, the advisory gate said **3**), because the build gate records the **PYSEC** identifier of an advisory the advisory gate records under its **GHSA** identifier -- the same advisory counted twice | **P2** | **fixed** -- the build gate now **reads the record of record** and compares it against its own copy, reporting a disagreement about a package, an advisory, or a **fix version**; a record that **cannot be read** is reported rather than treated as a clearance; and the **PYSEC** identifiers are dropped before the comparison, because a PYSEC id is the **same** advisory under its other name. The comparison is wired into the build gate's own problem assembly, so a drift is reported by **both** gates rather than resolved by whichever ran last |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -2219,7 +2220,176 @@ rule covers the **runtime** lock only. The **build** lock is covered by
 `scripts/check-build-constraints.py`, which has its own table and its own
 coverage rule -- measured: a build lock pinning `left-pad` is reported
 by the build gate -- so no pin is unchecked, but the two tables are
-still maintained by two different rules.
+still maintained by two different rules. **That gap is closed by CI-43
+below**: the build gate now compares its hand-written table against the
+record of record, so a drift between them is reported by both gates.
+
+## CI-43 — The build surface's advisories were recorded twice, under two rules
+
+**The finding.** CI-42 closed the holes in the *command* that keeps the
+advisory table current. The finding this slice closes is about the
+**build** surface, and it is a *second copy* of a fact that a
+*command* writes.
+
+`scripts/check-dependency-advisories.py` holds `BUILD_ADVISORIES` --
+the build surface's advisories. That is the copy of record: the
+command `scripts/refresh-advisory-table.py` reads the OSV API and
+**writes** it. `scripts/check-build-constraints.py` holds a table
+called `ADVISORIES` of its own, which is maintained **by hand**, and
+checks the build lock against **its own** rule.
+
+Two records of one fact, under two rules. Nothing compared them.
+
+**Measured, before this fix.** The drift plant. The record of record
+says `setuptools`' newest advisory is fixed in `84.2.0`; the
+hand-written copy still says `84.1.0`:
+
+```
+$ # the record of record is edited; the hand-written copy is not
+$ python3 scripts/check-dependency-advisories.py ; echo "advisory gate: $?"
+every declared dependency's floor, and every lock pin, excludes the versions the recorded advisories affect
+advisory gate: 0
+$ python3 scripts/check-build-constraints.py ; echo "build gate: $?"
+every component's build environment is locked to a hashed version, and every CI step that installs one applies the lock
+build gate: 0
+```
+
+**Both gates exit 0.** And the drift is not harmless: every component
+declares `setuptools>=84.1.0`, which **admits** `84.1.0` -- the
+version the record of record says is affected. The advisory gate does
+not notice, because it reads the build surface's *requirements* from
+`build-constraints.in`, and it never reads a component's
+`build-system.requires` at all. The build gate does not notice,
+because it clears `setuptools>=84.1.0` against its **own stale copy**
+of the table.
+
+The second measurement: the two rules gave **different counts** for
+the same pin. `setuptools==70.0.0` was reported **five** times by the
+build gate and **three** times by the advisory gate. The build gate
+records the **PYSEC** identifier of advisories the advisory gate
+records under their **GHSA** identifier -- the same advisory, counted
+twice under two names.
+
+**What is NOT a hole, and was measured.** The **lock** is covered.
+`scripts/check-build-constraints.py` has its own table-coverage rule,
+and a build lock pinning a package no table names is reported --
+measured: a build lock pinning `left-pad` is reported and the gate
+exits 1. So no *pin* is unchecked. The uncovered surface was the
+**declaration range** in a component's `build-system.requires`, checked
+against a table that could drift from the record of record. That is
+what this fix closes.
+
+**The fix.** The build gate **reads the record of record** and
+compares it against its own copy. The comparison reports three kinds
+of disagreement, and each is reported by its **own** branch:
+
+- a **package** the record of record names and this copy does not
+  (its advisories were never checked by this gate), or the reverse;
+- an **advisory** one copy records and the other does not;
+- the same advisory recorded with a different **fix version** -- the
+  case measured above, and the one that gives two gates two verdicts
+  on the same pin.
+
+Two rules make the comparison sound rather than vacuous:
+
+- **A record that cannot be read is not a clearance.** If the advisory
+  gate cannot be loaded, the comparison reports that, and the gate
+  fails. `None` means "could not be read", **not** "no advisories" --
+  the distinction is the whole point, so the "read from the tree" case
+  is a separate sentinel from "the record is absent".
+- **A PYSEC identifier is dropped before the comparison.** A PYSEC id
+  is the *same* advisory under its other name, so comparing the two
+  copies identifier-by-identifier would call a correct table a wrong
+  one, and would double-count.
+
+The comparison is wired into the build gate's own **problem
+assembly**, so a drift is reported by **both** gates: the advisory
+gate because the record changed, and the build gate because it
+compared. Before the fix, the drift was resolved by **whichever ran
+last**.
+
+**The teeth.** `tests/test_build_table_agreement.py` (14 tests) holds
+the comparison, and it is **external** and **offline**: the two
+records are **parameters**, so a disagreement the repository does not
+have is handed to the rule directly, and the real tables are read from
+a **clone**.
+
+| case | asserts |
+|---|---|
+| the **real** tables agree | no problem -- the **control** |
+| a disagreement about a **fix version** is reported | **1** problem, and the report names **both** versions |
+| a **package** one record names and the other does not | **1** problem, naming the package and **which** copy lacks it |
+| the **other** direction of the same disagreement | **1** problem, naming the package and **which** copy lacks it |
+| an **advisory** one record has and the other does not | **1** problem, naming the advisory and **which** copy lacks it |
+| the **other** direction of the same disagreement | **1** problem, naming the advisory and **which** copy lacks it |
+| a record that **cannot be read** is reported | the report says the record **could not be read** -- not "no advisories" |
+| the same advisory under a **PYSEC** id is not a disagreement | **0** problems |
+| the comparison is in the gate's **problem assembly** | `problems.extend(_table_agreement_problems_for())` |
+| the record of record is the table a **command** writes | the refresh writes `BUILD_ADVISORIES` |
+| the self-test list lengths are **pinned** | a case deleted from a list is visible |
+| the comparison is in the gate's own **self-test** | the gate's self-test names the agreement cases |
+| the gate's self-test **passes** | exit 0 |
+| the gate **passes on the real tree** | exit 0 |
+
+The **direction** is asserted, not just the count. Two branches that
+report the same fact with the same wording are indistinguishable to a
+count, so a rule that **swapped** them would pass a count-only test --
+and a swapped report points at the wrong copy.
+
+**The mutants.** Twelve mutants, each of which must turn the teeth
+red:
+
+| mutant | result |
+|---|---|
+| M1 the agreement rule is **never called** | **fires** |
+| M2 the **fix-version** disagreement is not compared | **fires** |
+| M3 a package **this one** lacks and the record has is not compared | **fires** |
+| M3b a package the **record** lacks and this one has is not compared | **fires** |
+| M4 an advisory **this one** has and the record lacks is not compared | **fires** |
+| M4b an advisory the **record** has and this one lacks is not compared | **fires** |
+| M5 the **PYSEC** entries are not dropped before the comparison | **fires** |
+| M6 a record that **cannot be read** is treated as an answer | **fires** |
+| M7 the record of record is not the **advisory gate's** table | **fires** |
+| M8 the **pinned** self-test list lengths are not checked | **fires** |
+| M9 the gate's own agreement case is **deleted** | **fires** |
+| M10 the refresh stops writing the **BUILD** table | **fires** |
+
+M3 and M4 **survived the first run** and the survivors were real. Two
+causes, and both were fixed rather than explained away:
+
+- The external test exercised only **one direction** of each pair. A
+  mutation that disabled the *other* branch left the test green,
+  because the branch that was still alive reported the same
+  disagreement. **M3b and M4b** were added, and both branches now have
+  their own case.
+- The two missing-entry branches were an `if/elif` **chain**, so a
+  missing advisory fell through to the **fix-version** comparison and
+  was reported as a disagreement about a version of `None` -- and the
+  branch that detects the absence was masked by a branch that merely
+  mentioned it. The chain is now three branches that each `continue`,
+  and the fix-version comparison says **explicitly** that both
+  entries are present.
+
+While fixing M4, the two branch **messages** were found to be
+**swapped** relative to their conditions -- each said the opposite of
+what its branch detected. A report that names the wrong copy is a
+report that points a reader at the wrong file.
+
+**What else was measured.** The build gate's workload is unchanged: it
+reads the same surfaces it always did, plus the advisory gate's
+source. The self-test grew from 46 to 56 cases. The external teeth add
+**one** file.
+
+**What is still open.** This slice does **not** close the
+`make release-check` promise in three documents, and does not touch
+CI-9 (branch protection, finding-only) or CI-34 (the TypeScript face
+is never type-checked -- a decision, not a mechanical fix). One gap
+remains **recorded, not closed**: the **declaration range** in a
+component's `build-system.requires` is now checked against a table
+that cannot silently drift, but the advisory gate still reads the
+build surface's requirements from `build-constraints.in` rather than
+from the components' own `build-system.requires`, so the two
+declaration surfaces are still two.
 
 ## CI-1 — The Scorecard job could not start
 

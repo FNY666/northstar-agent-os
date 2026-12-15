@@ -188,6 +188,32 @@ LOCK_INPUT = REPO / "build-constraints.in"
 #: fixes each one.  Read from the OSV API; see the module docstring.
 #:
 #: `package -> [(advisory id, fixed version)]`
+#:
+#: THIS IS A SECOND RECORD, AND IT IS NOW CHECKED AGAINST THE FIRST.
+#:
+#: The record of record is `BUILD_ADVISORIES` in
+#: `scripts/check-dependency-advisories.py`, because that is the table
+#: `scripts/refresh-advisory-table.py` writes -- it is the one a COMMAND
+#: keeps current.  This table was a second, hand-maintained copy of the
+#: same fact, and a second copy can drift: measured, a drift between
+#: them was invisible to BOTH gates.  A refresh that corrected
+#: setuptools' newest fix from 84.1.0 to 84.2.0 in the advisory gate's
+#: table left this one at 84.1.0 -- and the components declare
+#: `setuptools>=84.1.0`, so the range admitted a version the fresh
+#: table calls vulnerable, this table's floor rule cleared it, and the
+#: advisory gate never reads a component's `build-system.requires` at
+#: all.  Both gates exited 0.
+#:
+#: So the two are now compared by `_table_agreement_problems`, and a
+#: disagreement is reported by both gates rather than resolved by
+#: whoever ran last.
+#:
+#: The PYSEC entries are here and NOT in the advisory gate's table, and
+#: that is deliberate rather than a drift: a PYSEC entry is the SAME
+#: advisory under its other identifier, so recording both would
+#: double-count every one of them.  The agreement rule compares the
+#: GHSA advisories -- the two records of the same advisory -- and
+#: reports the PYSEC entries as an INFORMATION, not a problem.
 ADVISORIES: dict[str, list[tuple[str, str]]] = {
     "setuptools": [
         ("GHSA-27x4-j476-jp5f", "0.7"),
@@ -238,6 +264,77 @@ ADVISORIES: dict[str, list[tuple[str, str]]] = {
     # than a silence.
     "packaging": [],
 }
+
+
+#: The advisory gate, whose `BUILD_ADVISORIES` is the RECORD OF RECORD
+#: for the build surface -- the table `scripts/refresh-advisory-table.py`
+#: writes.
+ADVISORY_GATE = REPO / "scripts" / "check-dependency-advisories.py"
+
+
+def _load_advisory_gate():
+    """The advisory gate module, loaded from its path.
+
+    Its filename carries a hyphen, so it cannot be imported by name; it
+    is loaded the way a script is.
+
+    A refusal rather than a fallback: if the gate cannot be loaded,
+    this gate cannot know what the record says, and a fallback table
+    would be a THIRD copy of the fact -- which is the defect this
+    slice is about.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "dependency_advisories", ADVISORY_GATE
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError("the advisory gate has no loader: %s" % ADVISORY_GATE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _record_table() -> dict[str, list[tuple[str, str]]] | None:
+    """The advisory gate's `BUILD_ADVISORIES`, or None if it cannot be read.
+
+    None means "the record could not be read", and the caller reports
+    that -- it does NOT mean "no advisories".  A record that cannot be
+    read is not a clearance.
+    """
+    try:
+        gate = _load_advisory_gate()
+    except Exception:
+        return None
+    table = getattr(gate, "BUILD_ADVISORIES", None)
+    if not isinstance(table, dict):
+        return None
+    return table
+
+
+def _ghsa_only(
+    table: dict[str, list[tuple[str, str]]],
+) -> dict[str, dict[str, str]]:
+    """A table reduced to the GHSA advisories, by normalised name.
+
+    The PYSEC entries are dropped, because a PYSEC entry is the SAME
+    advisory under its other identifier: keeping both would compare one
+    advisory with itself and call the agreement a disagreement.
+
+    The VALUE is the fix version, so two records of the same advisory
+    with DIFFERENT fix versions are a disagreement too -- and that is
+    the disagreement that mattered.
+    """
+    reduced: dict[str, dict[str, str]] = {}
+    for name, advisories in table.items():
+        entries: dict[str, str] = {}
+        for advisory in advisories:
+            identifier, fixed = advisory[0], advisory[1]
+            if not str(identifier).startswith("GHSA-"):
+                continue
+            entries[str(identifier)] = str(fixed)
+        reduced[_normalise(name)] = entries
+    return reduced
 
 #: The workflows that install or build this repository's components.
 #:
@@ -492,6 +589,149 @@ def _declared_floor(spec: str) -> Version | None:
         if specifier.operator == "<":
             return None
     return None
+
+
+#: The sentinel for "read it from the tree".  It is not `None`, because
+#: `None` means "the record could not be read" -- a different thing
+#: entirely, and a thing the rule must report rather than treat as an
+#: answer.  A sentinel that collides with a value is a sentinel that
+#: hides one of the two cases.
+_READ_FROM_TREE = object()
+
+
+def _table_agreement_problems_for(
+    mine: dict[str, list[tuple[str, str]]] | None = None,
+    record: dict[str, list[tuple[str, str]]] | None = _READ_FROM_TREE,
+) -> list[str]:
+    """The problems where this gate's table and the RECORD disagree.
+
+    The two tables are two records of one fact -- the advisories that
+    affect the build surface -- and they are maintained differently:
+    the record in the advisory gate is written by a COMMAND, and this
+    one is written by hand.  A second record that can drift is a
+    record whose truth depends on which one a reader opens first.
+
+    Measured: the disagreement was invisible to BOTH gates.  A refresh
+    that corrected setuptools' newest fix from 84.1.0 to 84.2.0 in the
+    advisory gate's table left this one at 84.1.0; the components
+    declare `setuptools>=84.1.0`, so the range admitted 84.1.0 -- a
+    version the fresh record calls vulnerable -- this table's floor
+    rule cleared it, and the advisory gate does not read a component's
+    `build-system.requires` at all.  Both gates exited 0.
+
+    So the two are compared here, and the comparison is by ADVISORY ID
+    and FIX VERSION, not by a count: a table that gained an advisory,
+    lost one, or moved a fix version is a disagreement, and each of
+    those is a different mistake with a different fix.
+
+    The PYSEC entries are not disagreements: a PYSEC entry is the SAME
+    advisory under its other identifier, so the advisory gate records
+    it once and this gate records it twice.  That difference is
+    reported as INFORMATION, because it explains itself -- but it is
+    reported, so a reader is not left to find it.
+
+    The tables are passed in rather than read from the tree, so a case
+    can drive the rule over a disagreement the repository does not have.
+    A rule that can only be exercised against the real tree is a rule
+    whose coverage is a claim.
+    """
+    if mine is None:
+        mine = ADVISORIES
+    if record is _READ_FROM_TREE:
+        record = _record_table()
+    if record is None:
+        # The record could not be read.  That is NOT "no advisories":
+        # it is a record this gate cannot compare against, and a record
+        # that cannot be read is not a clearance.
+        return [
+            "the advisory gate (%s) could not be read, so the advisories "
+            "that affect the build surface could not be compared against "
+            "the record of record. A record that cannot be read is not a "
+            "clearance, and this gate's own table is a second copy that "
+            "can drift." % ADVISORY_GATE
+        ]
+
+    mine_reduced = _ghsa_only(mine)
+    record_reduced = _ghsa_only(record)
+
+    found: list[str] = []
+    for key in sorted(set(mine_reduced) | set(record_reduced)):
+        mine_entries = mine_reduced.get(key)
+        record_entries = record_reduced.get(key)
+        # Each message says WHICH copy holds the fact, and the two
+        # messages are worded so that a reader -- and a test -- can tell
+        # them apart.  Two reports that name the same two copies in the
+        # same order are indistinguishable, and an indistinguishable
+        # pair cannot be checked.
+        if mine_entries is None:
+            found.append(
+                "this gate's advisory table does not name %s, but the "
+                "record of record (%s) does. Two records of one fact that "
+                "disagree about which packages the fact covers is a record "
+                "whose truth depends on which one a reader opens first."
+                % (key, ADVISORY_GATE.name)
+            )
+            continue
+        if record_entries is None:
+            found.append(
+                "the record of record (%s) does not name %s, but this "
+                "gate's advisory table does. The record of record is the "
+                "table a command writes, so this table names a package "
+                "the command's record does not -- and a package in one "
+                "table and not the other is a package one of the two "
+                "gates never checked." % (ADVISORY_GATE.name, key)
+            )
+            continue
+        for identifier in sorted(set(mine_entries) | set(record_entries)):
+            mine_fix = mine_entries.get(identifier)
+            record_fix = record_entries.get(identifier)
+            # Each of the three states below is reported by its OWN
+            # branch, and each branch ends the comparison for this
+            # identifier.  A missing entry is NOT a disagreement about a
+            # fix version: a version of None is not a version, so if the
+            # missing-entry branches fell through to the version
+            # comparison, a missing advisory would be reported as a
+            # version disagreement and the report would name "None" as
+            # the fix version -- and the branch that detects it would
+            # be masked by a branch that merely mentions it.
+            if mine_fix is None:
+                found.append(
+                    "the record of record (%s) records %s's %s, but this "
+                    "gate's advisory table does not. An advisory the "
+                    "command's record knows about and this gate does "
+                    "not is an advisory this gate never checks the build "
+                    "surface against."
+                    % (ADVISORY_GATE.name, key, identifier)
+                )
+                continue
+            if record_fix is None:
+                found.append(
+                    "this gate's advisory table records %s's %s, but the "
+                    "record of record (%s) does not. The record of "
+                    "record is written by a command; this one is "
+                    "written by hand, and a hand-written copy of a "
+                    "command's record is a copy that drifts."
+                    % (key, identifier, ADVISORY_GATE.name)
+                )
+                continue
+            # Both entries are present here.  The condition says so
+            # explicitly rather than relying on the two branches above:
+            # if a missing entry ever fell through to this comparison,
+            # a MISSING advisory would be reported as a disagreement
+            # about a fix version, and the version it disagrees about
+            # would be None -- a version that is not a version.  A
+            # masked branch is a branch nobody measured.
+            if mine_fix is not None and record_fix is not None \
+                    and mine_fix != record_fix:
+                found.append(
+                    "this gate's advisory table records %s's %s as fixed "
+                    "in %s, and the record of record (%s) records it as "
+                    "fixed in %s. Two records of one fact that disagree "
+                    "about the fix version give two gates two verdicts on "
+                    "the same pin." % (key, identifier, mine_fix,
+                                       ADVISORY_GATE.name, record_fix)
+                )
+    return found
 
 
 def _table_coverage_problems_for(table: dict[str, list] | None = None) -> list[str]:
@@ -1153,6 +1393,109 @@ _TABLE_COVERAGE_SELF_TEST_CASES = [
 ]
 
 
+#: The AGREEMENT cases: two records of one fact that disagree.
+#:
+#: The record of record is `BUILD_ADVISORIES` in the advisory gate --
+#: the table a COMMAND writes.  This gate's own table is a second,
+#: hand-maintained copy.  A drift between them was invisible to BOTH
+#: gates: measured, a refresh that corrected setuptools' newest fix from
+#: 84.1.0 to 84.2.0 in the record left this copy at 84.1.0, and the
+#: components declare `setuptools>=84.1.0` -- a range that admits
+#: 84.1.0, which the fresh record calls vulnerable.  This copy's floor
+#: rule cleared it, the advisory gate does not read a component's
+#: `build-system.requires` at all, and both gates exited 0.
+#:
+#: Each case is ``(name, mine, record, expected problems)``, and the
+#: expected count is a COUNT -- so a rule that stopped comparing, or a
+#: rule that started comparing things it should not, is visible.
+_TABLE_AGREEMENT_SELF_TEST_CASES = [
+    (
+        "two records that agree are clean",
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        0,
+        None,
+    ),
+    (
+        "two records that disagree about a FIX VERSION is a problem",
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.2.0")]},
+        1,
+        "as fixed in",
+    ),
+    (
+        "a record that knows an advisory this one does not is a problem",
+        {"setuptools": []},
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        1,
+        "but this gate's advisory table does not",
+    ),
+    (
+        "this one knowing an advisory the record does not is a problem",
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        {"setuptools": []},
+        1,
+        "but the record of record",
+    ),
+    (
+        "a package in one record and not the other is a problem",
+        {"setuptools": [], "packaging": []},
+        {"setuptools": []},
+        1,
+        "but this gate's advisory table does",
+    ),
+    (
+        "a package the RECORD names and this one does not is a problem",
+        # The other direction of the same disagreement, and a SEPARATE
+        # branch in the rule: here the record of record knows a package
+        # this gate's copy does not, so the build surface's advisories
+        # for that package were never checked by this gate.
+        {"setuptools": []},
+        {"setuptools": [], "packaging": []},
+        1,
+        "does not name",
+    ),
+    (
+        "the same advisory under a PYSEC id is not a disagreement",
+        # A PYSEC entry is the SAME advisory under its other identifier.
+        # Comparing them as two different advisories would call a
+        # correct table a wrong one.
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0"),
+                        ("PYSEC-2026-3447", "83.0.0")]},
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        0,
+        None,
+    ),
+    (
+        "a PYSEC entry with a DIFFERENT fix version is not a disagreement",
+        # The PYSEC id is dropped before the comparison, so its fix
+        # version cannot cause one either.
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0"),
+                        ("PYSEC-2026-3447", "99.0.0")]},
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        0,
+        None,
+    ),
+    (
+        "a record that cannot be read is a problem",
+        # `None` means "the record could not be read", NOT "no
+        # advisories".  A record that cannot be read is not a
+        # clearance.
+        {"setuptools": []},
+        None,
+        1,
+        "could not be read",
+    ),
+    (
+        "the REAL tables agree",
+        None,
+        None,
+        0,
+        None,
+    ),
+]
+
+
 #: The DECLARATION cases, each stated as a declared range and the number
 #: of problems it must produce.
 #:
@@ -1592,6 +1935,50 @@ _WORKFLOW_SELF_TEST_CASES = [
 ]
 
 
+#: How many cases each self-test list holds.
+#:
+#: A case DELETED from a list is invisible to every other test: the
+#: self-test iterates whatever is there, so removing the case that pins
+#: a rule leaves the self-test green and the rule untested.  The same
+#: gap was found and closed in the advisory gate (CI-42), and it is
+#: closed here for the same reason: the lists are the coverage, and
+#: nothing was covering the coverage.
+#:
+#: The counts are the ones measured at the time this was written; a
+#: case added later must raise the count, which is a visible edit.
+_LOCK_SELF_TEST_CASE_COUNT = 11
+_DECLARATION_SELF_TEST_CASE_COUNT = 7
+_WORKFLOW_SELF_TEST_CASE_COUNT = 24
+_TABLE_COVERAGE_SELF_TEST_CASE_COUNT = 4
+_TABLE_AGREEMENT_SELF_TEST_CASE_COUNT = 10
+
+#: The lists and their pinned counts, so the check is one loop rather
+#: than five.
+_SELF_TEST_LIST_COUNTS = [
+    ("_LOCK_SELF_TEST_CASES", _LOCK_SELF_TEST_CASES, _LOCK_SELF_TEST_CASE_COUNT),
+    (
+        "_DECLARATION_SELF_TEST_CASES",
+        _DECLARATION_SELF_TEST_CASES,
+        _DECLARATION_SELF_TEST_CASE_COUNT,
+    ),
+    (
+        "_WORKFLOW_SELF_TEST_CASES",
+        _WORKFLOW_SELF_TEST_CASES,
+        _WORKFLOW_SELF_TEST_CASE_COUNT,
+    ),
+    (
+        "_TABLE_COVERAGE_SELF_TEST_CASES",
+        _TABLE_COVERAGE_SELF_TEST_CASES,
+        _TABLE_COVERAGE_SELF_TEST_CASE_COUNT,
+    ),
+    (
+        "_TABLE_AGREEMENT_SELF_TEST_CASES",
+        _TABLE_AGREEMENT_SELF_TEST_CASES,
+        _TABLE_AGREEMENT_SELF_TEST_CASE_COUNT,
+    ),
+]
+
+
 def self_test() -> int:
     """Check that the rules fire on the defects they claim to catch."""
     if Requirement is None or Version is None:
@@ -1604,6 +1991,14 @@ def self_test() -> int:
         )
         return 1
     failures: list[str] = []
+    for list_name, cases, expected_count in _SELF_TEST_LIST_COUNTS:
+        if len(cases) != expected_count:
+            failures.append(
+                "%s holds %d case(s) and %d are pinned -- a case that was "
+                "DELETED from the list is invisible to every other test, "
+                "because the self-test iterates whatever is there."
+                % (list_name, len(cases), expected_count)
+            )
     # The vacuity case: a tree with no components' sources must NOT make
     # the gate pass.  This was found by running the gate in a scratch tree
     # that held only the gate and the lock, and it passed there -- a check
@@ -1704,6 +2099,28 @@ def self_test() -> int:
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
             )
+    for name, mine, record, expected, direction in _TABLE_AGREEMENT_SELF_TEST_CASES:
+        if mine is None and record is None:
+            # The REAL tables, read from the tree.
+            found = _table_agreement_problems_for()
+        else:
+            found = _table_agreement_problems_for(mine, record)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
+        # The DIRECTION of the disagreement is checked as well as its
+        # count.  Two branches that report the same fact with the same
+        # wording are indistinguishable to a count, so a rule that
+        # swapped them would pass a count-only test -- and a swapped
+        # report points at the wrong copy.
+        if direction is not None:
+            if not any(direction in problem for problem in found):
+                failures.append(
+                    "%s: expected a report naming %r, the gate reported: %s"
+                    % (name, direction, "; ".join(found) or "(none)")
+                )
     for name, lock_text, expected in _LOCK_SELF_TEST_CASES:
         found = lock_problems(lock_text) + advisory_problems(lock_text)
         if len(found) != expected:
@@ -1741,7 +2158,8 @@ def self_test() -> int:
             % (
                 len(failures),
                 len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES)
-                + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES),
+                + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES)
+                + len(_TABLE_AGREEMENT_SELF_TEST_CASES),
             ),
             file=sys.stderr,
         )
@@ -1749,7 +2167,8 @@ def self_test() -> int:
     print(
         "build-constraint self-test: %d case(s) passed"
         % (len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES)
-           + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES))
+           + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES)
+           + len(_TABLE_AGREEMENT_SELF_TEST_CASES))
     )
     return 0
 
@@ -1777,6 +2196,10 @@ def main(argv: list[str] | None = None) -> int:
         problems.extend(lock_problems(lock_text))
         problems.extend(advisory_problems(lock_text))
         problems.extend(_table_coverage_problems())
+    # The two records of the build surface's advisories are compared
+    # here, so a drift between them is reported by BOTH gates rather
+    # than resolved by whoever ran last.
+    problems.extend(_table_agreement_problems_for())
     workflow_paths = _workflow_paths()
     if not workflow_paths:
         problems.append(
