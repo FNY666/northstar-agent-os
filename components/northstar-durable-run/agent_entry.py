@@ -21,7 +21,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from action_gateway import ActionGateway, ToolSpec
 from agent_loop import AgentLoop, PostconditionResult
@@ -32,6 +32,9 @@ from governed_dispatch import GovernedActionDispatcher
 from repo_read import RepoReadTool
 from workspace_list import WorkspaceListTool
 from workspace_write import WorkspaceWriteTool
+
+if TYPE_CHECKING:
+    from durable_wait import WaitLedger
 
 LIST_ACTION = "workspace.list"
 READ_ACTION = "repo.read"
@@ -196,6 +199,7 @@ class AgentHarness:
         max_resumes: int = 2,
         faults: dict[str, Callable[..., None]] | None = None,
         observer_hook: Callable[..., Any] | None = None,
+        wait_ledger: "WaitLedger | None" = None,
     ):
         if not isinstance(run, RunContract):
             raise ValueError("run must be a RunContract")
@@ -299,6 +303,7 @@ class AgentHarness:
                 WRITE_ACTION: self._bound(WRITE_ACTION),
             },
             observer=self.observe,
+            wait_ledger=wait_ledger,
         )
 
     # ------------------------------------------------------------------ host

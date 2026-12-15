@@ -5,15 +5,19 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import fcntl
 
 from durable_contract import RunContract
+
+if TYPE_CHECKING:
+    from durable_wait import WaitLedger
 
 _PLAN_SCHEMA = "northstar.agent-plan.v1"
 _STEP_SCHEMA = "northstar.agent-plan-step.v1"
@@ -24,6 +28,7 @@ _MAX_ID = 128
 _MAX_PAYLOAD_BYTES = 256_000
 _MAX_STEPS = 64
 _MAX_PLAN_STEP_ID_CHARS = 128
+_APPROVAL_WAIT_SIGNAL = "approval"
 
 
 def _canonical(value: Any) -> bytes:
@@ -395,6 +400,10 @@ class LoopEvent:
     # every other event type).  Written by the loop, consumed by diagnosis;
     # never produced from arbitrary model/provider text (R20 rule).
     detail: str | None = None
+    # A durable wake-up marker is intentionally narrower than ``detail``.  It
+    # is set only when an injected WaitLedger owns the approval wait, so a
+    # later process cannot silently remove the ledger and redispatch an action.
+    wait_signal_name: str | None = None
 
     @classmethod
     def create(
@@ -416,6 +425,7 @@ class LoopEvent:
         idempotency_key: str,
         recorded_at: int,
         detail: str | None = None,
+        wait_signal_name: str | None = None,
     ) -> "LoopEvent":
         if sequence <= 0:
             raise ValueError("sequence must be positive")
@@ -437,6 +447,11 @@ class LoopEvent:
         if detail is not None:
             if not isinstance(detail, str) or not detail or len(detail) > 400:
                 raise ValueError("loop event detail is invalid")
+        if wait_signal_name is not None:
+            if event_type != "step.awaiting_approval":
+                raise ValueError("wait signal marker is only valid for approval waits")
+            if wait_signal_name != _APPROVAL_WAIT_SIGNAL:
+                raise ValueError("wait signal marker is invalid")
         _id(step_id, "step_id")
         execution_id = _optional_id(execution_id, "execution_id")
         attempt_id = _optional_id(attempt_id, "attempt_id")
@@ -480,6 +495,8 @@ class LoopEvent:
         # detail is added only when set (pre-R21 journals stay verifiable).
         if detail is not None:
             unsigned["detail"] = detail
+        if wait_signal_name is not None:
+            unsigned["wait_signal_name"] = wait_signal_name
         return cls(
             schema_version=_LOOP_SCHEMA,
             sequence=sequence,
@@ -499,6 +516,7 @@ class LoopEvent:
             idempotency_key=idempotency_key,
             recorded_at=recorded_at,
             detail=detail,
+            wait_signal_name=wait_signal_name,
         )
 
     @classmethod
@@ -509,10 +527,11 @@ class LoopEvent:
             "attempt", "status", "reason_code", "observed_digest", "output_digest",
             "plan_step_manifest", "idempotency_key", "recorded_at",
         }
-        # R21: ``detail`` is optional -- journals written before R21 lack it.
+        # ``detail`` and ``wait_signal_name`` are optional so journals written
+        # before these additions still verify byte-for-byte.
         if not isinstance(value, dict):
             raise ValueError("loop event has unknown or missing fields")
-        unknown = set(value) - fields - {"detail"}
+        unknown = set(value) - fields - {"detail", "wait_signal_name"}
         if unknown or (fields - set(value)):
             raise ValueError("loop event has unknown or missing fields")
         if value["schema_version"] != _LOOP_SCHEMA:
@@ -534,6 +553,7 @@ class LoopEvent:
             idempotency_key=value["idempotency_key"],
             recorded_at=value["recorded_at"],
             detail=value.get("detail"),
+            wait_signal_name=value.get("wait_signal_name"),
         )
         supplied = _digest_field(value["event_digest"], "event_digest")
         if supplied != event.event_digest:
@@ -564,6 +584,8 @@ class LoopEvent:
         # round-trip byte-identically (the digest covers every present key).
         if self.detail is not None:
             result["detail"] = self.detail
+        if self.wait_signal_name is not None:
+            result["wait_signal_name"] = self.wait_signal_name
         return result
 
 
@@ -597,6 +619,7 @@ class AgentLoop:
         workspace_id: str,
         actions: dict[str, Callable[..., Any]],
         observer: Callable[..., Any],
+        wait_ledger: "WaitLedger | None" = None,
     ):
         if not isinstance(run, RunContract):
             raise ValueError("run must be a RunContract")
@@ -607,11 +630,26 @@ class AgentLoop:
             raise ValueError("actions must be a mapping of IDs to callables")
         if not callable(observer):
             raise ValueError("observer must be callable")
+        if wait_ledger is not None:
+            # Avoid a runtime import cycle while retaining a narrow, concrete
+            # interface.  The ledger remains host-owned and must not live in
+            # the agent workspace or evidence directory by default.
+            from durable_wait import WaitLedger
+            if not isinstance(wait_ledger, WaitLedger):
+                raise ValueError("wait_ledger must be a WaitLedger")
         self.run_contract = run
         self.actor_id = _id(actor_id, "actor_id")
         self.workspace_id = _id(workspace_id, "workspace_id")
         self.evidence_path = Path(evidence_path).absolute()
         self.lock_path = self.evidence_path.with_name(self.evidence_path.name + ".lock")
+        # Event appends use ``lock_path`` briefly.  The separate execution
+        # lock spans a whole run/resume so two cooperating processes cannot
+        # both observe the same signalled approval wait and invoke an action.
+        # It is deliberately distinct so _append_event() can keep taking its
+        # short-lived evidence lock while an execution owns this longer lock.
+        self.execution_lock_path = self.evidence_path.with_name(
+            self.evidence_path.name + ".execution.lock"
+        )
         self.checkpoint_path = self.evidence_path.with_name(
             self.evidence_path.name + ".checkpoint.json"
         )
@@ -620,6 +658,7 @@ class AgentLoop:
         os.chmod(self.lock_path, 0o600)
         self.actions = dict(actions)
         self.observer = observer
+        self.wait_ledger = wait_ledger
 
     @contextmanager
     def _locked(self):
@@ -638,6 +677,56 @@ class AgentLoop:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             except OSError as error:
                 raise ValueError("agent loop lock release failed") from error
+        finally:
+            lock.close()
+
+    @contextmanager
+    def _execution_locked(self):
+        """Serialize a full execution across cooperating local processes.
+
+        The evidence append lock alone is too narrow: a second process can
+        otherwise see an idempotently appended ``step.attempted`` event and
+        still call the action while the first process is between its append and
+        its postcondition observation.  This lock is released by the kernel if
+        its owner crashes.  It is local POSIX coordination, not an external
+        effect idempotency guarantee.
+        """
+        try:
+            descriptor = os.open(
+                self.execution_lock_path,
+                os.O_RDWR
+                | os.O_CREAT
+                | os.O_NOFOLLOW
+                | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+        except OSError as error:
+            raise ValueError("agent loop execution lock is unavailable") from error
+        try:
+            info = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+            ):
+                raise ValueError(
+                    "agent loop execution lock is not a private regular file"
+                )
+            os.fchmod(descriptor, 0o600)
+            lock = os.fdopen(descriptor, "r+b", buffering=0)
+        except Exception:
+            os.close(descriptor)
+            raise
+        try:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            except OSError as error:
+                raise ValueError("agent loop execution lock is unavailable") from error
+            yield
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            except OSError as error:
+                raise ValueError("agent loop execution lock release failed") from error
         finally:
             lock.close()
 
@@ -772,6 +861,8 @@ class AgentLoop:
                 # Waiting does not consume the attempt budget: count the waits so
                 # the budget can keep counting executions only.
                 old["waits"] = old.get("waits", 0) + 1
+                if event.wait_signal_name is not None:
+                    old["wait_signal_name"] = event.wait_signal_name
                 steps[event.step_id] = old
                 status = "awaiting_approval"
                 current_step_id = event.step_id
@@ -798,7 +889,7 @@ class AgentLoop:
                 current_step_id = event.step_id if event.step_id != "__loop__" else current_step_id
                 continue
             if event.event_type == "loop.failed":
-                if status not in {"running", "paused_unknown"} or event.status != "failed":
+                if status not in {"running", "paused_unknown", "awaiting_approval"} or event.status != "failed":
                     raise ValueError("loop.failed follows invalid loop state")
                 status = "failed"
                 current_step_id = None
@@ -873,6 +964,7 @@ class AgentLoop:
         idempotency_key: str,
         recorded_at: int,
         detail: str | None = None,
+        wait_signal_name: str | None = None,
     ) -> LoopEvent:
         with self._locked():
             events = self._read_locked()
@@ -895,6 +987,7 @@ class AgentLoop:
                         idempotency_key=idempotency_key,
                         recorded_at=recorded_at,
                         detail=detail,
+                        wait_signal_name=wait_signal_name,
                     )
                     if candidate.to_dict() == existing.to_dict():
                         return existing
@@ -916,6 +1009,7 @@ class AgentLoop:
                 idempotency_key=idempotency_key,
                 recorded_at=recorded_at,
                 detail=detail,
+                wait_signal_name=wait_signal_name,
             )
             events.append(event)
             self._derive(events)
@@ -1072,7 +1166,11 @@ class AgentLoop:
                 raise
             except ActionAwaitingApproval as error:
                 # Waiting is not an execution: record it and stop, without
-                # observing a postcondition the step never produced.
+                # observing a postcondition the step never produced.  When a
+                # host injected a WaitLedger, the evidence marker is written
+                # first.  The two ledgers are not one transaction: a crash
+                # between them leaves a marker without a wait and recovery
+                # deliberately fails closed instead of redispatching.
                 self._append_event(
                     plan_digest=plan.plan_digest,
                     event_type="step.awaiting_approval",
@@ -1084,7 +1182,67 @@ class AgentLoop:
                     reason_code=_failure_reason(error),
                     idempotency_key=f"{attempt_id}:awaiting-approval",
                     recorded_at=now,
+                    wait_signal_name=(
+                        _APPROVAL_WAIT_SIGNAL if self.wait_ledger is not None else None
+                    ),
                 )
+                if self.wait_ledger is not None:
+                    from durable_wait import WaitCommitUncertain
+
+                    try:
+                        try:
+                            wait = self.wait_ledger.wait_for_signal(
+                                plan.run_id,
+                                step.step_id,
+                                _APPROVAL_WAIT_SIGNAL,
+                                now=now,
+                                deadline_at=step.deadline_at,
+                            )
+                        except WaitCommitUncertain:
+                            # The append may have committed the record without
+                            # publishing its head.  recover() only truncates
+                            # bytes the head never committed; retrying the
+                            # create for the same run/step/signal is idempotent
+                            # and bounded to one attempt.
+                            self.wait_ledger.recover()
+                            wait = self.wait_ledger.wait_for_signal(
+                                plan.run_id,
+                                step.step_id,
+                                _APPROVAL_WAIT_SIGNAL,
+                                now=now,
+                                deadline_at=step.deadline_at,
+                            )
+                    except Exception:
+                        # Do not copy an external/storage exception into the
+                        # evidence journal.  A persistent marker means every
+                        # recovery is gated, and a failed creation has no safe
+                        # fallback that could redispatch the action.
+                        self._append_event(
+                            plan_digest=plan.plan_digest,
+                            event_type="loop.failed",
+                            step_id=step.step_id,
+                            status="failed",
+                            reason_code="approval_wait_unavailable",
+                            idempotency_key=f"{attempt_id}:approval-wait-unavailable",
+                            recorded_at=now,
+                        )
+                        return PostconditionResult("unknown", "approval_wait_unavailable")
+                    if wait.status != "waiting":
+                        # This can only happen when a previous durable wait
+                        # for the same step was already terminal (normally
+                        # signalled).  Reusing it would make every resume
+                        # redispatch the gateway forever.  Multiple approval
+                        # rounds need an explicit future generation field.
+                        self._append_event(
+                            plan_digest=plan.plan_digest,
+                            event_type="loop.failed",
+                            step_id=step.step_id,
+                            status="failed",
+                            reason_code="approval_wait_already_resolved",
+                            idempotency_key=f"{attempt_id}:approval-wait-resolved",
+                            recorded_at=now,
+                        )
+                        return PostconditionResult("unknown", "approval_wait_already_resolved")
                 return PostconditionResult("unknown", "awaiting_approval")
             except ActionNotExecuted as error:
                 output = None
@@ -1205,6 +1363,84 @@ class AgentLoop:
                 recorded_at=now,
             )
         elif state.status == "awaiting_approval":
+            waiting_step_id = state.current_step_id
+            waiting_details = (
+                state.steps.get(waiting_step_id) if waiting_step_id is not None else None
+            )
+            if waiting_details is None:
+                raise ValueError("awaiting approval state has no current step")
+            if waiting_details.get("wait_signal_name") is not None:
+                # A durable signal does not authorize an action.  It merely
+                # permits this loop to invoke the ordinary gateway again,
+                # which must revalidate the approval token, caller, input
+                # digest, policy revision, and expiry for the new ToolCall.
+                decision = None
+                failure_reason = "approval_wait_unavailable"
+                if self.wait_ledger is None:
+                    failure_reason = "approval_wait_ledger_missing"
+                else:
+                    try:
+                        decision = self.wait_ledger.poll(
+                            plan.run_id, waiting_step_id, now=now
+                        )
+                    except Exception:
+                        decision = None
+                if decision is None:
+                    self._append_event(
+                        plan_digest=plan.plan_digest,
+                        event_type="loop.failed",
+                        step_id=waiting_step_id,
+                        status="failed",
+                        reason_code=failure_reason,
+                        idempotency_key=(
+                            f"{plan.plan_digest}:{waiting_step_id}:approval-wait-{failure_reason}"
+                        ),
+                        recorded_at=now,
+                    )
+                    return self._load_state(plan.plan_digest)  # type: ignore[return-value]
+                waiting_step = next(
+                    (step for step in plan.steps if step.step_id == waiting_step_id),
+                    None,
+                )
+                if (
+                    waiting_step is None
+                    or decision.kind != "signal"
+                    or decision.signal_name != _APPROVAL_WAIT_SIGNAL
+                    or decision.deadline_at != waiting_step.deadline_at
+                ):
+                    self._append_event(
+                        plan_digest=plan.plan_digest,
+                        event_type="loop.failed",
+                        step_id=waiting_step_id,
+                        status="failed",
+                        reason_code="approval_wait_unavailable",
+                        idempotency_key=(
+                            f"{plan.plan_digest}:{waiting_step_id}:approval-wait-unavailable"
+                        ),
+                        recorded_at=now,
+                    )
+                    return self._load_state(plan.plan_digest)  # type: ignore[return-value]
+                if decision.status == "waiting":
+                    return state
+                if decision.status == "timed_out":
+                    failure_reason = "approval_wait_timed_out"
+                elif decision.status == "cancelled":
+                    failure_reason = "approval_wait_cancelled"
+                elif decision.status != "signalled":
+                    failure_reason = "approval_wait_unavailable"
+                if failure_reason != "approval_wait_unavailable" or decision.status != "signalled":
+                    self._append_event(
+                        plan_digest=plan.plan_digest,
+                        event_type="loop.failed",
+                        step_id=waiting_step_id,
+                        status="failed",
+                        reason_code=failure_reason,
+                        idempotency_key=(
+                            f"{plan.plan_digest}:{waiting_step_id}:approval-wait-{failure_reason}"
+                        ),
+                        recorded_at=now,
+                    )
+                    return self._load_state(plan.plan_digest)  # type: ignore[return-value]
             resume_marker = state.sequence + 1
             self._append_event(
                 plan_digest=plan.plan_digest,
@@ -1280,6 +1516,8 @@ class AgentLoop:
                     break
                 if result.verdict == "unknown":
                     current = self._load_state(plan.plan_digest)
+                    if current is not None and current.status == "failed":
+                        return current
                     if current.steps[step.step_id]["status"] == "awaiting_approval":
                         # Waiting is not an execution: keep the budget untouched.
                         return current
@@ -1330,12 +1568,13 @@ class AgentLoop:
         now: int,
         current_policy_revision: str,
     ) -> LoopState:
-        return self._execute(
-            plan,
-            owner_id=owner_id,
-            now=now,
-            current_policy_revision=current_policy_revision,
-        )
+        with self._execution_locked():
+            return self._execute(
+                plan,
+                owner_id=owner_id,
+                now=now,
+                current_policy_revision=current_policy_revision,
+            )
 
     def resume(
         self,
@@ -1345,12 +1584,13 @@ class AgentLoop:
         now: int,
         current_policy_revision: str,
     ) -> LoopState:
-        return self._execute(
-            plan,
-            owner_id=owner_id,
-            now=now,
-            current_policy_revision=current_policy_revision,
-        )
+        with self._execution_locked():
+            return self._execute(
+                plan,
+                owner_id=owner_id,
+                now=now,
+                current_policy_revision=current_policy_revision,
+            )
 
     def state(self, plan_digest: str) -> LoopState:
         _digest_field(plan_digest, "plan_digest")

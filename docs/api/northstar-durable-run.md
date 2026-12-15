@@ -41,6 +41,79 @@ Assert that a step belongs to the supplied run lineage.
 
 Assert that an event belongs to both its run and step lineage.
 
+### `durable_wait`
+
+Source: `components/northstar-durable-run/durable_wait.py`
+
+Durable waiting primitives for agent runs.
+
+#### `WaitError`
+
+A wait record or ledger violates its schema or storage boundary.
+
+#### `WaitCommitUncertain`
+
+An append may have reached durable storage, but did not fully commit.
+
+#### `WaitConflict`
+
+The caller asked to create or resolve a conflicting wait.
+
+#### `WaitNotFound`
+
+No wait exists for the requested run/step.
+
+#### `WaitMismatch`
+
+The signal name or kind does not match the active wait.
+
+#### `WaitUncommittedHistory`
+
+Non-empty ledger bytes exist without a head that commits them.
+
+#### `WaitRecord`
+
+One immutable ledger entry, not the derived wait state.
+
+- `terminal` (property)
+- `to_dict()`
+- `from_dict(value: Any)`
+#### `WaitDecision`
+
+The caller's next move: continue, or release the worker and look later.
+
+- `resolved` (property)
+- `signalled` (property)
+#### `WaitRecovery`
+
+What an explicit :meth:`WaitLedger.recover` changed, if anything.
+
+#### `WaitLedger`
+
+Append-only wait records under one private, local directory.
+
+- `cross_process_serialized` (property)
+  - Whether this host exposes every primitive required by ledger writes.
+- `create_wait(run_id: str, step_id: str, *, kind: str, signal_name: str | None=None, deadline_at: int | None=None, now: int, payload: Mapping[str, Any] | None=None)`
+  - Record a wait and return its current decision.
+- `wait_for_signal(run_id: str, step_id: str, signal_name: str, *, now: int, deadline_at: int | None=None, payload: Mapping[str, Any] | None=None)`
+  - Convenience wrapper around :meth:`create_wait`.
+- `sleep_until(run_id: str, step_id: str, deadline_at: int, *, now: int, payload: Mapping[str, Any] | None=None)`
+  - Create a timer wait; the caller releases its worker until the deadline.
+- `signal(run_id: str, step_id: str, signal_name: str, *, now: int, payload: Mapping[str, Any] | None=None, reason: str='')`
+  - Resolve a waiting step with a matching signal.
+- `cancel(run_id: str, step_id: str, *, now: int, reason: str='')`
+  - Resolve a waiting step without a signal (operator cancellation).
+- `poll(run_id: str, step_id: str, *, now: int)`
+  - Return the latest wait state, expiring a due timer first.
+- `recover(*, allow_uncommitted_reset: bool=False)`
+  - Repair the provable crash window after an uncertain append.
+- `reconcile(run_id: str, step_id: str)`
+  - Read persisted state without appending a timeout transition.
+- `expire(*, now: int)`
+  - Expire every due wait; used by a supervisor's periodic sweep.
+- `list_active()`
+  - Return active waits, ordered by deadline then wait id.
 ### `event_store`
 
 Source: `components/northstar-durable-run/event_store.py`
@@ -541,7 +614,7 @@ Contract: the action is waiting for an external condition (e.g. approval).
 
 #### `LoopEvent`
 
-- `create(*, sequence: int, prev_event_digest: str | None, plan_digest: str, event_type: str, step_id: str, execution_id: str | None, attempt_id: str | None, attempt: int, status: str, reason_code: str | None, observed_digest: str | None, output_digest: str | None, plan_step_manifest: tuple[dict[str, Any], ...] | None=None, idempotency_key: str, recorded_at: int, detail: str | None=None)`
+- `create(*, sequence: int, prev_event_digest: str | None, plan_digest: str, event_type: str, step_id: str, execution_id: str | None, attempt_id: str | None, attempt: int, status: str, reason_code: str | None, observed_digest: str | None, output_digest: str | None, plan_step_manifest: tuple[dict[str, Any], ...] | None=None, idempotency_key: str, recorded_at: int, detail: str | None=None, wait_signal_name: str | None=None)`
 - `from_dict(value: Any)`
 - `to_dict()`
 #### `LoopState`

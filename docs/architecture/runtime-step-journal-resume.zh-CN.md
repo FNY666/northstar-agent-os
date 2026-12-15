@@ -1018,3 +1018,37 @@ CLI 新增 `--mcp-tasks`、`--mcp-task-store PATH`（绝对路径，默认 `$XDG
 `_poll_task()` 在每次循环开头和睡眠之后各消费一次通知。只有 `lastUpdatedAt` 不倒退、且不会用旧快照覆盖终态的通知才进入缓存；收到终态后直接返回，跳过下一次 `tasks/get`。非终态通知不会结束轮询，因为服务器仍是任务状态的权威，通知只是延迟优化。服务器拒绝 taskIds、确认缺失、错误订阅 ID、错误 taskId、畸形通知或流异常都只记录 `mcp.task_subscription_declined` / `mcp.task_subscription_lost` 审计事件并回退轮询，不隔离主服务器；任务通知是 Beta 扩展的可选能力，不能让它把一条本来可用的同步连接变成不可用。
 
 测试用真实 loopback HTTP 夹具：`tools/call` 返回 `resultType=task`，第二条 `subscriptions/listen` 流确认 `taskIds=["task-1"]` 后推送完整 `notifications/tasks`，断言结果直接完成且请求日志里没有 `tasks/get`；第二个用例让服务器返回空 taskIds，断言客户端回退到 `tasks/get` 并仍完成。限制：不实现服务端 Tasks 参考实现、通知重连、`Last-Event-ID`、跨版本 wire 兼容承诺或多任务并发订阅；任务通知不改变句柄 TTL、审批和取消语义。
+
+## 17. Durable wait 与 runtime journal 的四层关系（2026-12-15）
+
+等待不是一种事件，也不是一个线程。它至少涉及四层，每层回答不同的问题：
+
+```text
+WaitLedger          等待控制面：这个 run/step 在等什么、是否已唤醒、何时到期
+RuntimeJournal      事实层：run/step/tool 事件、checkpoint binding、lease/fencing
+Supervisor          活性层：谁还活着、租约是否过期、何时扫描到期等待
+Queue/Dispatcher    投递层：谁在何时拿到可执行工作
+```
+
+这四层不能互相替代：
+
+- `WaitLedger` 只保存等待状态，不调度、不投递、不决定授权。`signal` 是“某件事发生了”的 observation，不是 approval token，也不是继续执行的许可。
+- `RuntimeJournal` 是 run 历史的唯一写者；wait 记录是另一套状态机，不能塞进 `step.waiting` 的 payload 就当作已经绑定。
+- `Supervisor` 只决定“现在该不该看这个等待”，不决定“这个等待是否允许执行”。
+- `Queue/Dispatcher` 只决定“谁来执行”，不能绕过 `ActionGateway` 的审批、策略和幂等校验。
+
+### `step.waiting` 的正式绑定设计（后续切片）
+
+当前 runtime 的 `step.waiting` 只用于 provider retry/recovery，payload 是 `reason`、`attempt`、`next_attempt`，没有 durable wait 引用。正式接入时应采用以下顺序：
+
+1. 高风险 action 返回“等待审批”时，先由 journal 写 `step.waiting`，payload 增加 `wait_ref`：`schema`、`wait_id`、`signal_name`、`deadline_digest`，并绑定当前 attempt。
+2. 再创建 `WaitLedger` 记录（空 payload，signal 名称固定为 `approval`）。两步不是跨文件事务；先写 journal marker、后创建 wait，崩溃在中间时恢复必须 fail-closed，而不是重新派发 action。
+3. 恢复时读取 checkpoint，取出 `wait_ref`，打开同一个 `WaitLedger`，先用 `reconcile()` 做只读比较；只有此前确实收到 `WaitCommitUncertain` 时才先调用 `recover()`。比较 `wait_id`、signal 名称和 deadline，任何不匹配都写 `step.failed`。
+4. `waiting` 状态释放 worker，不写 `step.started`、不调用 action。`signalled` 才允许写新的 attempt 的 `step.started`，随后仍要经过 `ActionGateway` 的完整授权校验；signal 本身不改变授权。
+5. checkpoint 同时绑定 journal sequence 和 `wait_id`/wait digest。checkpoint 引用了账本中不存在的 wait，或账本中的 wait 与 checkpoint 的 run/step/deadline 不一致，都 fail-closed。
+
+### 当前实现状态
+
+`components/northstar-durable-run/durable_wait.py` 已实现等待账本、sealed head、显式 `recover()`、祖先目录校验和锁 token；`AgentLoop(..., wait_ledger=...)` 已实现 `step.awaiting_approval` marker、恢复前 wait gate、`WaitCommitUncertain` 后的一次恢复重试，以及跨进程执行锁。该路径属于 durable-run 的 AgentLoop，不是 runtime 的 `step_journal.py`。
+
+`components/northstar-agent-runtime/step_journal.py` 仍是 runtime durable journal 的 Protocol，尚未增加 `wait_ref`；runtime 的审批等待跨进程恢复、`step.waiting` 到 WaitLedger 的正式映射、checkpoint 的 wait binding 都留待后续切片。因此当前不能宣称 runtime 层已经具备 durable approval wait，也不能宣称跨主机等待或分布式唤醒。

@@ -37,6 +37,7 @@ py-modules = [
     "completion_contract_v2",
     "completion_replay",
     "durable_contract",
+    "durable_wait",
     "evaluation",
     "event_migration",
     "event_store",

@@ -10,7 +10,14 @@ sys.path.insert(0, str(COMPONENT_ROOT))
 sys.path.insert(0, str(COMPONENT_ROOT.parent / "northstar-run-contract"))
 
 from durable_contract import RunContract  # noqa: E402
-from agent_loop import AgentPlan, AgentLoop, LoopEvent, PlanStep, PostconditionResult  # noqa: E402
+from agent_loop import (  # noqa: E402
+    ActionAwaitingApproval,
+    AgentPlan,
+    AgentLoop,
+    LoopEvent,
+    PlanStep,
+    PostconditionResult,
+)
 
 
 RUN = RunContract.from_dict(
@@ -507,6 +514,42 @@ class AgentLoopDurabilityTests(unittest.TestCase):
                 recorded_at=100,
             )
         self.assertFalse("unplanned" in self.path.read_text(encoding="utf-8"))
+
+    def test_legacy_awaiting_approval_checkpoint_without_wait_marker_is_readable(self):
+        plan = self.plan()
+
+        def waiting(step, attempt_id):
+            raise ActionAwaitingApproval("approval pending")
+
+        self.loop.actions["workspace.write"] = waiting
+        state = self.loop.run(
+            plan,
+            owner_id="worker-loop-001",
+            now=100,
+            current_policy_revision="policy-loop-1",
+        )
+        self.assertEqual(state.status, "awaiting_approval")
+        self.assertNotIn("wait_signal_name", state.steps["write"])
+        checkpoint = self.path.with_name(self.path.name + ".checkpoint.json")
+        document = json.loads(checkpoint.read_text(encoding="utf-8"))
+        self.assertNotIn("wait_signal_name", document["state"]["steps"]["write"])
+        self.assertEqual(self.loop.state(plan.plan_digest), state)
+
+    def test_execution_lock_rejects_symlink(self):
+        lock = self.path.with_name(self.path.name + ".execution.lock")
+        target = Path(self.tempdir.name) / "execution-lock-target"
+        target.write_text("", encoding="utf-8")
+        target.chmod(0o600)
+        lock.symlink_to(target)
+        plan = self.plan()
+        with self.assertRaisesRegex(ValueError, "unavailable|private regular file"):
+            self.loop.run(
+                plan,
+                owner_id="worker-loop-001",
+                now=100,
+                current_policy_revision="policy-loop-1",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

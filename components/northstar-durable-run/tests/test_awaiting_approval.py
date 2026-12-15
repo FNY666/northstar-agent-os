@@ -9,8 +9,11 @@ import hashlib
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -27,6 +30,7 @@ from agent_loop import AgentLoop, AgentPlan, PostconditionResult  # noqa: E402
 from authorization import HostPolicy, authorize_run  # noqa: E402
 from binding import sign_binding, verify_binding  # noqa: E402
 from durable_contract import RunContract  # noqa: E402
+from durable_wait import WaitCommitUncertain, WaitLedger  # noqa: E402
 from governed_dispatch import GovernedActionDispatcher  # noqa: E402
 
 BINDING_SECRET = b"await-binding"
@@ -104,7 +108,15 @@ class AwaitingApprovalTests(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
-    def _run(self, approval_provider, *, now=1_001, max_attempts=1, deadline_at=1_900):
+    def _run(
+        self,
+        approval_provider,
+        *,
+        now=1_001,
+        max_attempts=1,
+        deadline_at=1_900,
+        wait_ledger=None,
+    ):
         gateway = ActionGateway(approval_secret=APPROVAL_SECRET)
         gateway.register(ToolSpec(
             name="workspace.write_file", required_capability="workspace:write",
@@ -126,7 +138,7 @@ class AwaitingApprovalTests(unittest.TestCase):
 
         loop = AgentLoop(RUN, self.evidence, actor_id=ACTOR, workspace_id=WORKSPACE,
                          actions={"workspace.write_file": dispatcher.bind("workspace.write_file")},
-                         observer=observer)
+                         observer=observer, wait_ledger=wait_ledger)
         loop.admit(plan, current_policy_revision=POLICY)
         return loop.run(plan, owner_id=ACTOR, now=now, current_policy_revision=POLICY), plan
 
@@ -138,6 +150,9 @@ class AwaitingApprovalTests(unittest.TestCase):
 
     def _waits(self):
         return len([event for event in self._events() if event["event_type"] == "step.awaiting_approval"])
+
+    def _ledger(self):
+        return WaitLedger(Path(self.tempdir.name) / "durable-waits")
 
     def test_waiting_does_not_consume_the_attempt_budget(self):
         ready = {"value": False}
@@ -189,6 +204,182 @@ class AwaitingApprovalTests(unittest.TestCase):
         self.assertNotEqual(state.status, "finished")
         self.assertNotEqual(state.status, "awaiting_approval")
         self.assertEqual(self.calls, [])
+
+    def test_durable_wait_blocks_resume_until_an_empty_signal_arrives(self):
+        ready = {"value": False}
+        provider = lambda call: approval(call) if ready["value"] else None
+        ledger = self._ledger()
+
+        state, plan = self._run(provider, wait_ledger=ledger)
+        self.assertEqual(state.status, "awaiting_approval")
+        self.assertEqual(self.calls, [])
+        wait = ledger.poll(RUN.run_id, "write", now=1_002)
+        self.assertEqual((wait.kind, wait.signal_name, wait.status), ("signal", "approval", "waiting"))
+        self.assertEqual(wait.deadline_at, 1_900)
+        self.assertEqual(wait.payload, {})
+        evidence = self.evidence.read_text(encoding="utf-8")
+        self.assertIn('"wait_signal_name":"approval"', evidence)
+        self.assertNotIn(APPROVAL_SECRET.decode("utf-8"), evidence)
+        self.assertNotIn(APPROVAL_SECRET.decode("utf-8"), ledger.path.read_text(encoding="utf-8"))
+
+        # A fresh process using the same evidence must not write a resume event
+        # or invoke the high-risk executor while the durable wait remains open.
+        before = self.evidence.read_bytes()
+        reopened = AgentLoop(
+            RUN,
+            self.evidence,
+            actor_id=ACTOR,
+            workspace_id=WORKSPACE,
+            actions={"workspace.write_file": lambda step, attempt: self.fail("action must not run")},
+            observer=lambda step, attempt: self.fail("observer must not run"),
+            wait_ledger=WaitLedger(ledger.directory),
+        )
+        waiting = reopened.resume(plan, owner_id=ACTOR, now=1_010, current_policy_revision=POLICY)
+        self.assertEqual(waiting.status, "awaiting_approval")
+        self.assertEqual(self.evidence.read_bytes(), before)
+
+        ledger.signal(RUN.run_id, "write", "approval", now=1_020)
+        ready["value"] = True
+        state, _ = self._run(provider, now=1_021, wait_ledger=WaitLedger(ledger.directory))
+        self.assertEqual(state.status, "finished")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_commit_uncertain_wait_creation_is_recovered_and_retried_once(self):
+        ledger = self._ledger()
+        real_wait = WaitLedger.wait_for_signal
+        real_recover = WaitLedger.recover
+        attempts = {"wait": 0, "recover": 0}
+
+        def flaky_wait(ledger_self, *args, **kwargs):
+            attempts["wait"] += 1
+            if attempts["wait"] == 1:
+                raise WaitCommitUncertain("injected uncertain create")
+            return real_wait(ledger_self, *args, **kwargs)
+
+        def counting_recover(ledger_self, **kwargs):
+            attempts["recover"] += 1
+            return real_recover(ledger_self, **kwargs)
+
+        with mock.patch.object(WaitLedger, "wait_for_signal", new=flaky_wait), \
+             mock.patch.object(WaitLedger, "recover", new=counting_recover):
+            state, _ = self._run(lambda call: None, wait_ledger=ledger)
+
+        self.assertEqual(state.status, "awaiting_approval")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(attempts, {"wait": 2, "recover": 1})
+        wait = ledger.poll(RUN.run_id, "write", now=1_002)
+        self.assertEqual((wait.kind, wait.signal_name, wait.status),
+                         ("signal", "approval", "waiting"))
+
+    def test_signal_is_not_an_approval_token(self):
+        ledger = self._ledger()
+        state, _ = self._run(lambda call: None, wait_ledger=ledger)
+        self.assertEqual(state.status, "awaiting_approval")
+        ledger.signal(RUN.run_id, "write", "approval", now=1_010)
+
+        # A signal permits one fresh gateway query. It cannot cause execution
+        # when the query still has no valid signed approval.
+        state, _ = self._run(lambda call: None, now=1_011, wait_ledger=WaitLedger(ledger.directory))
+        self.assertEqual(state.status, "failed")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self._events()[-1]["reason_code"], "approval_wait_already_resolved")
+
+    def test_two_recoverers_cannot_execute_one_signalled_action(self):
+        ledger = self._ledger()
+        state, plan = self._run(lambda call: None, wait_ledger=ledger)
+        self.assertEqual(state.status, "awaiting_approval")
+        ledger.signal(RUN.run_id, "write", "approval", now=1_010)
+
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def executor(arguments):
+            calls.append(arguments)
+            entered.set()
+            self.assertTrue(release.wait(timeout=3))
+            return {"status": "written"}
+
+        def build_loop():
+            gateway = ActionGateway(approval_secret=APPROVAL_SECRET)
+            gateway.register(ToolSpec(
+                name="workspace.write_file", required_capability="workspace:write",
+                required_scope="workspace:write", resource_kind="workspace",
+                risk_level="high", executor=executor,
+            ))
+            dispatcher = GovernedActionDispatcher(
+                gateway, authorization_token_provider=token,
+                authorization_secret=AUTH_SECRET, now_provider=lambda: 1_021,
+                approval_provider=approval,
+            )
+            dispatcher.register_plan(plan)
+            return AgentLoop(
+                RUN, self.evidence, actor_id=ACTOR, workspace_id=WORKSPACE,
+                actions={"workspace.write_file": dispatcher.bind("workspace.write_file")},
+                observer=lambda step, attempt: (
+                    PostconditionResult("verified", "write_ok",
+                                        "sha256:" + hashlib.sha256(b"written").hexdigest())
+                    if calls else PostconditionResult("unknown", "write_unverified")
+                ),
+                wait_ledger=WaitLedger(ledger.directory),
+            )
+
+        first, second = build_loop(), build_loop()
+        results = []
+        errors = []
+
+        def resume(loop):
+            try:
+                results.append(loop.resume(
+                    plan, owner_id=ACTOR, now=1_021, current_policy_revision=POLICY
+                ))
+            except BaseException as error:
+                errors.append(error)
+
+        first_thread = threading.Thread(target=resume, args=(first,))
+        first_thread.start()
+        self.assertTrue(entered.wait(timeout=3))
+        second_thread = threading.Thread(target=resume, args=(second,))
+        second_thread.start()
+        time.sleep(0.05)
+        release.set()
+        first_thread.join(timeout=5)
+        second_thread.join(timeout=5)
+        self.assertFalse(first_thread.is_alive())
+        self.assertFalse(second_thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([state.status for state in results], ["finished", "finished"])
+
+    def test_durable_wait_timeout_cancel_and_missing_ledger_fail_closed(self):
+        for resolution, expected in (("timeout", "approval_wait_timed_out"), ("cancel", "approval_wait_cancelled")):
+            with self.subTest(resolution=resolution):
+                self.evidence.unlink(missing_ok=True)
+                self.evidence.with_name(self.evidence.name + ".checkpoint.json").unlink(missing_ok=True)
+                self.calls.clear()
+                ledger = WaitLedger(Path(self.tempdir.name) / f"waits-{resolution}")
+                state, _ = self._run(lambda call: None, now=1_001, deadline_at=1_100, wait_ledger=ledger)
+                self.assertEqual(state.status, "awaiting_approval")
+                if resolution == "timeout":
+                    resumed_now = 1_100
+                else:
+                    ledger.cancel(RUN.run_id, "write", now=1_010)
+                    resumed_now = 1_011
+                state, _ = self._run(lambda call: None, now=resumed_now, deadline_at=1_100,
+                                     wait_ledger=WaitLedger(ledger.directory))
+                self.assertEqual(state.status, "failed")
+                self.assertEqual(self._events()[-1]["event_type"], "loop.failed")
+                self.assertEqual(self._events()[-1]["reason_code"], expected)
+                self.assertEqual(self.calls, [])
+
+        self.evidence.unlink(missing_ok=True)
+        self.evidence.with_name(self.evidence.name + ".checkpoint.json").unlink(missing_ok=True)
+        ledger = self._ledger()
+        state, _ = self._run(lambda call: None, wait_ledger=ledger)
+        self.assertEqual(state.status, "awaiting_approval")
+        missing, _ = self._run(lambda call: None, now=1_002, wait_ledger=None)
+        self.assertEqual(missing.status, "failed")
+        self.assertEqual(self._events()[-1]["reason_code"], "approval_wait_ledger_missing")
 
 
 if __name__ == "__main__": unittest.main()

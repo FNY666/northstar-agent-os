@@ -1,0 +1,115 @@
+# Durable wait 原语研究笔记（2026-12-15）
+
+## 结论
+
+Agent runtime 的等待不能实现为进程内 `sleep` 或轮询循环。崩溃后必须能回答：这个 run/step 在等什么、是否已经收到信号、定时器是否到期、重复信号是否与第一次相同。Northstar 的 `durable_wait.py` 把等待做成 append-only 的本地账本，提供 `create_wait()`、`wait_for_signal()`、`sleep_until()`、`signal()`、`cancel()`、`poll()`、`expire()`、`list_active()`、`reconcile()` 和 `recover()`；调用方释放 worker，由 supervisor 或下一次请求重新检查。
+
+这一层刻意不实现调度器、分布式队列或 exactly-once 信号投递。它是单机、显式、可恢复的等待状态，和 `durable-run` 的其余部分保持相同边界。信号只是“某件事发生了”的证据；是否允许继续仍由调用方的授权与策略决定。
+
+## 外部证据
+
+- Temporal：Workflow 必须确定性，LLM/工具/外部 API 在 Activity；signal/timer/continue-as-new 是长等待与历史膨胀的一等原语。来源：<https://docs.temporal.io/develop/python/integrations/openai-agents>、<https://temporal.io/blog/of-course-you-can-build-dynamic-ai-agents-with-temporal>
+- DBOS：workflow、队列、定时器和人工等待建在 Postgres 上，数据库写入与 checkpoint 可原子提交；外部副作用仍需幂等键。来源：<https://www.dbos.dev/>
+- LangGraph：checkpointer 保存线程级图状态，Store 保存跨线程偏好；生产用 PostgresSaver，内存 saver 重启即丢，检查点需要保留策略。来源：<https://docs.langchain.com/oss/python/langgraph/persistence>
+- Microsoft Durable Task：Agent session 是 durable entity，支持数小时到数周的人工审批；entity state 上限 1 MB，流式 token 可能先于 durable commit，外部副作用不是 exactly-once。来源：<https://learn.microsoft.com/en-us/azure/durable-task/sdks/durable-agents-microsoft-agent-framework>
+- OpenHands Software Agent SDK：事件溯源 + deterministic replay，单一可变 ConversationState，工具规格与执行器分离，暂停/恢复与审批是 runtime 能力。来源：<https://arxiv.org/abs/2511.03690v2>
+
+这些系统的共同点不是“通知即授权”，而是把等待、唤醒和继续执行拆成不同的耐久事实。Northstar 采用同样的分层：signal 只改变等待状态，不携带、不存储、也不代替 approval token。
+
+## 设计决策
+
+### 为什么用独立 JSONL 账本
+
+`EventStore` 的 run/step 事件已经能表达 `run.waiting` 和 `step.waiting`，但它的 payload 只保存 digest，不保存 signal 名称、截止时间或 payload；把这些字段塞进现有事件会改变 schema 或依赖 blob 旁路。新账本用 `northstar.durable-wait.v1` 的完整记录保存这些字段，避免让等待语义寄生在 checkpoint 或 transcript 中。未来可以把账本摘要映射为 `step.waiting`/`step.started` 事件，或把记录摘要写入 EventStore，而不是现在强行合并两套状态机。
+
+### Sealed head 与历史承诺
+
+每次追加后，writer 依次执行：ledger `fsync` → 目录 `fsync` → 临时 head 文件写入与 `fsync` → `renameat` 原子替换 `waits.head` → 目录 `fsync` → 重新读取并验证。head 的 schema 是 `northstar.durable-wait-head.v1`，绑定 `ledger_bytes`、`record_count` 和 `ledger_digest`（SHA-256）。
+
+head 是恢复承诺：格式合法但被截短到旧 JSONL 前缀的历史会 fail-closed，不能被误认为“还有一个未决 wait”。head 与完整 JSONL 不是跨文件原子事务；它们的提交顺序只保证“没有 head 的字节不算已提交”，不保证 ledger 与 head 在任意掉电点同时可见。
+
+### 身份与幂等
+
+`wait_id = sha256(run_id \0 step_id \0 kind \0 signal_name \0 deadline_at)`。同一组参数重复创建是幂等的；同一步骤已有另一个 active wait 时拒绝，避免两个消费者都以为拥有同一个唤醒权。`signal` 只接受匹配的 signal 名称；重复 signal 只有 payload digest 相同才幂等，否则冲突。`cancel` 和 `timed_out` 都是终态，不能再转换。
+
+### 时间与时钟
+
+所有时间是非负整数 epoch 秒。timer 的 `deadline_at` 必须晚于 `created_at`；`signal`/`cancel` 的 `now` 早于 `created_at` 时拒绝，避免时钟回拨把终态写成过去。`poll()` 在 `now >= deadline_at` 时把 waiting 转成 timed_out；`expire()` 供 supervisor 周期扫描。没有使用 monotonic clock，因为跨进程恢复需要可比的时间；时钟同步仍是宿主责任。
+
+### 文件安全与目录锚定
+
+最终目录必须是当前用户所有、权限恰好 0700；ledger、head 和永久锁必须是 0600、单链接普通文件。所有文件通过逐组件打开的 directory FD 和 `O_NOFOLLOW` 访问，拒绝 symlink、FIFO、硬链接、错误属主、组/其他可读以及损坏 JSON。
+
+目录锚定比“最终目录 0700”更强：从 `/` 开始逐级打开并校验每个祖先，要求属主是 root 或当前用户，且不能被其他用户 rename。组/其他可写但没有 sticky bit 的父目录会被拒绝；root 所有的 sticky `/tmp` 这类共享目录允许。最终目录的 `(st_dev, st_ino)` 绑定到 `WaitLedger` 实例，目录在两次操作之间被替换时 fail-closed。
+
+永久锁文件内保存随机 generation token。仅比较 `(st_dev, st_ino)` 不够：本地文件系统在 `unlink` 后会立即复用 inode。新实例可以继承已有 token；已经持有 token 的实例看到空 token 或不同 token 时，判定锁被替换并拒绝。锁 token 在 `flock` 保护下初始化，两个进程同时首次打开时只有一个写入，另一个继承。
+
+这些检查是协作式本机边界，不是对同 UID 持续篡改私有目录的防御。`O_NOFOLLOW` 不能阻止目录被 rename；祖先权限、实例 inode 绑定和锁 token 让跨用户或可观察的替换 fail-closed，但不能让被攻陷的同 UID 进程变得可信。ledger 根应放在宿主可信、agent 不可写的位置。
+
+### 提交不确定、回滚与显式恢复
+
+`WaitCommitUncertain` 表示追加可能已到达存储，但没有完整提交。writer 在能证明 head 尚未发布时回滚：
+
+- 首次创建且尚未写 head：删除本次创建的 ledger（空文件或半写文件），下一次读取看到干净的空历史。
+- 已有 ledger 且 head 未发布：把 ledger 截回上一提交的字节前缀，旧 head 仍然精确匹配。
+- 无法回滚（例如 head rename 后验证失败）：保留现场，交给 `recover()`。
+
+`recover()` 是显式修复，不是普通读取的一部分：
+
+- head 存在且其承诺的前缀长度、记录数和摘要都匹配：`head.ledger_bytes` 之后的字节是未提交后缀，`ftruncate` 截断并 `fsync` 文件与目录；返回 `truncated_uncommitted`。
+- ledger 为空且没有 head：删除空文件，返回 `removed_empty_ledger`。
+- ledger 非空且没有 head：可能是首次 head 提交失败，也可能是 head 被删除；默认抛 `WaitUncommittedHistory`，只有调用方确认首次追加失败并显式传入 `allow_uncommitted_reset=True` 才删除，返回 `reset_uncommitted`。
+- head 损坏、前缀与 head 不匹配、ledger 比 head 短：继续 fail-closed，不自动修复，必须从独立保留的副本恢复。
+- 已完全匹配：返回 `unchanged`，不写任何字节。
+
+`poll()`、`reconcile()`、`list_active()` 永远不修改历史。`reconcile()` 是 `WaitCommitUncertain` 之后的严格比较操作：需要修复时先 `recover()`，再比较返回的 wait identity、payload 和状态与调用方原本意图是否一致。
+
+### 与 AgentLoop 的审批等待集成
+
+`AgentLoop(..., wait_ledger=None)` 和 `AgentHarness(..., wait_ledger=None)` 保持向后兼容。高风险 action 抛 `ActionAwaitingApproval` 时，loop 先写 `step.awaiting_approval`，带可验证的 `wait_signal_name="approval"` marker，再创建空 payload 的 wait。
+
+恢复时，marker 存在就必须 poll ledger：
+
+- `waiting`：原样返回，不写 `loop.started`，不调用 action。
+- `signalled`：允许重新调用原 `ActionGateway`；gateway 仍要完整校验 approval token、审批人、input digest、policy revision 和到期时间。
+- `timed_out`/`cancelled`/`missing`/`corrupt`/`mismatch`：fail-closed 写 `loop.failed`。
+
+创建 wait 时若遇到 `WaitCommitUncertain`，loop 调用一次 `recover()`，然后对同一 run/step/signal 做一次幂等重试；仍失败则写 `approval_wait_unavailable`。signal 不携带、不存储、也不代替 approval token。已 signal 后再次得到 `ActionAwaitingApproval` 时以 `approval_wait_already_resolved` 终止：本切片每步只支持一轮审批，多轮审批需要后续显式的 generation 字段。
+
+`AgentLoop.run()`/`resume()` 在完整执行期间持有 `<evidence>.execution.lock` 的 `flock`，防止两个恢复者同时消费同一个已 signal 的审批等待并重复执行高风险 action。证据 append 仍使用短锁 `<evidence>.lock`。这是协作式本机串行化，不是外部效果幂等保证；宿主绕过 `AgentLoop` 直接调用 action 时，锁不提供保护。
+
+### 边界
+
+- 不做信号投递保证；信号是账本事实，不是消息队列。
+- 不做定时器线程；调用方或 supervisor 负责在 `deadline_at` 之后调用 `poll()`/`expire()`。
+- 不保存任意大 payload；上限 4 KiB，超出拒绝。
+- 不自动恢复 run；恢复器读取 `list_active()` 后仍需结合 lease、transcript 和 checkpoint 决定是否继续。
+- 单机、受信任本地 POSIX 文件系统；代码不主动识别或拒绝 NFS/CIFS/FUSE，跨主机需要数据库或真正的分布式协调层。
+- 不提供跨文件事务、分布式锁、跨主机 fencing、调度器或 exactly-once；`waits.head` 与 `waits.jsonl` 的提交顺序只界定“哪些字节算已提交”。
+- 同 UID 且能持续改写私有目录的对手不在威胁模型内；ledger 根必须放在 agent 不可写的位置。
+
+## 测试与验证
+
+`components/northstar-durable-run/tests/test_durable_wait.py` 51 项，覆盖：
+
+- 信号创建/轮询/幂等、错误 signal、重复创建与冲突、timer 到期、deadline 后 signal 拒绝、取消、未知 wait、重开恢复、active 排序、批量 expire、时钟回拨、非法形状。
+- 权限、组可读、symlink 目录/文件/锁、FIFO、硬链接、缺失 POSIX 原语、有界锁超时。
+- 短写、零进度、部分写、ledger/head/directory `fsync` 成功后报错、head rename 成功后报错、目录层级 fsync、密封 head、记录/字节预算。
+- `recover()` 的未提交后缀截断、空账本清理、无 head 历史拒绝与显式重置、损坏/不匹配 head 拒绝、完全匹配不变。
+- 共享可写父目录拒绝、sticky 共享目录允许、目录替换检测、锁 token 替换检测。
+- 真实多进程 create/signal 竞争；两个恢复者并发只能执行一次高风险 action（在 `test_awaiting_approval.py`）。
+
+验证命令与结果：
+
+```text
+cd components/northstar-durable-run
+PYTHONPATH=. python3 -m unittest \
+  tests.test_durable_wait tests.test_awaiting_approval tests.test_agent_loop -v
+Ran 77 tests ... OK
+
+PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py'
+Ran 605 tests in 15.927s
+OK (skipped=11)
+```
+
+`python3 tests/docbuild.py build` 与 `verify` 通过，`durable_wait` 已加入 durable-run 的公开 API manifest；`git diff --check` 无输出。

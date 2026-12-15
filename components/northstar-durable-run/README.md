@@ -20,9 +20,14 @@ pip install ../northstar-run-contract ../northstar-host ../northstar-run-evidenc
 pip install .  # resolves the declared dependencies once published
 ```
 
-The wheel installs the slice modules (`durable_contract`, `event_store`,
-`durable_audit`, `action_gateway`, `runner`, `verifier`, `trace_metrics`,
-`evaluation`, `kernel_journal`) as top-level modules; the version
+The wheel installs the slice modules as top-level modules: contracts and
+history (`durable_contract`, `event_store`, `event_migration`,
+`durable_audit`, `runner`, `verifier`, `trace_metrics`, `evaluation`,
+`kernel_journal`, `runtime_journal`), authorization and effects
+(`action_gateway`, `governed_dispatch`, `tool_ledger`, `tool_allowlist`,
+`tool_receipt`, `receipt_gate`, `timelock`), durable waits (`durable_wait`),
+the agent loop (`agent_loop`, `agent_entry`, `agent_driver`), planners and
+workspace tools, and the benchmark/replay helpers. The version
 (`0.1.0.dev0`, unreleased) is declared in `pyproject.toml`.
 
 ## Boundaries
@@ -98,6 +103,55 @@ action key. `RunSupervisor.supervise(owner_id, now, spawn_worker)` runs one
 cycle — acquire, heartbeat in a background thread, watch the spawned process —
 and reports `"completed"` or `"worker-died"`. The lease is a local file, so
 supervision is single-host by design.
+
+### Durable waits: wake-ups are not authorization
+
+`WaitLedger` (`durable_wait.py`) is a single-host, append-only JSONL control
+plane for waits that must outlive a worker: an approval webhook, a human
+reply, a child run, or a wall-clock deadline. The API is `create_wait`,
+`wait_for_signal`, `sleep_until`, `signal`, `cancel`, `poll`, `expire`,
+`list_active`, `reconcile` and `recover`. A wait identity is
+`sha256(run_id, step_id, kind, signal_name, deadline_at)`; duplicate creates
+are idempotent, a second active wait for the same step conflicts, and a
+duplicate signal is idempotent only with the same payload digest. The ledger
+does not schedule anything: a caller or supervisor looks again after the
+deadline or when a signal arrives.
+
+Every append is bound by a sealed `waits.head`
+(`northstar.durable-wait-head.v1`) carrying the committed byte count, record
+count and SHA-256. A syntactically valid JSONL prefix without that exact head
+is never accepted as history. A `WaitCommitUncertain` means the append may
+have reached storage without publishing its head. The writer rolls back to the
+previous committed prefix when it can prove no head was published; otherwise
+the host must call `recover()`, then `reconcile()`, before retrying. `recover`
+only truncates bytes beyond the committed head or removes an empty ledger. It
+refuses to guess about a non-empty ledger without a head unless the caller
+explicitly passes `allow_uncommitted_reset=True` after confirming the first
+append failed. A corrupt or mismatched head is never repaired automatically.
+Reads (`poll`, `reconcile`, `list_active`) never mutate history.
+
+Storage is deliberately narrower than "a directory path": every ancestor must
+be owned by root or the current user and must not be renameable by another
+user (a group/world-writable parent needs the sticky bit, as in `/tmp`). The
+final directory is 0700 and current-user owned; the ledger, head and lock are
+0600 single-link regular files opened through pinned directory descriptors
+with `O_NOFOLLOW`. An instance binds the final directory's `(st_dev, st_ino)`
+and a random lock-file token, so a replacement between operations fails
+closed even when the filesystem recycles the inode. This is a local,
+trusted-filesystem boundary: it does not identify NFS/CIFS/FUSE, and a
+same-UID process that continuously rewrites a private directory is outside
+the threat model. Keep the ledger root outside the agent workspace.
+
+`AgentLoop(..., wait_ledger=...)` writes `step.awaiting_approval` with a
+`wait_signal_name` marker, then creates an empty-payload wait. On resume a
+marker requires the ledger: `waiting` returns without invoking the action;
+only `signalled` permits another call to the ordinary `ActionGateway`, which
+must still validate the approval token, actor, input digest, policy revision
+and expiry. The signal is a wake-up, not an authorization, and it is never
+stored in or substituted for an approval token. A second
+`ActionAwaitingApproval` after a signal terminates with
+`approval_wait_already_resolved`: this slice supports one approval round per
+step; multiple rounds need an explicit future generation field.
 
 ### Kernel run journal
 
