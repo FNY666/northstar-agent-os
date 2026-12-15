@@ -1317,6 +1317,7 @@ REGISTRY = (
     _registration("prompt_template", "runtime", "2026-10-08", "Prompt template lifecycle ledger (register / version / render / validate)."),
     _registration("proof_assistant", "runtime", "2026-10-07", "Interactive theorem proving: session bookkeeping for goal-driven proofs."),
     _registration("property_tester", "runtime", "2026-10-08", "Property-based testing interface (Hypothesis shaped, simulated)."),
+    _registration("proposal_witness", "keyword-pool p0 digestion", "2026-12-15", "Proposal-to-commit witness: a tool_use becomes a non-effective candidate act, and only a single-use witness bound to the canonical action and the authorisation-state projection reaches the trusted sink."),
     _registration("proptech_agents", "one-hundred-fifty-ninth", "2026-10-04", "Real-estate & proptech AI discipline gates (one-hundred-fifty-ninth batch)."),
     _registration("provenance", "runtime", "2026-10-08", "Content provenance (attest/verify/trace) interface, simulated."),
     _registration("provenance_attestor", "runtime", "2026-10-08", "Provenance attestor: SLSA-shaped build provenance bookkeeping."),

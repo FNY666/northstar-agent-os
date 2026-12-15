@@ -64908,6 +64908,164 @@ Build an ``audit.ndjson/1`` event for the property tester.
 
 Self-check: given, example, check, shrink, pins, audit.
 
+### `proposal_witness`
+
+Source: `components/northstar-agent-runtime/proposal_witness.py`
+
+Proposal-to-commit witness: a non-effective candidate act, a single-use witness, and a transitive-closure binding gate.
+
+#### `ProposalWitnessError`
+
+Raised for malformed inputs; a refusal is returned, never raised.
+
+#### `ClosureError`
+
+Raised when a closure graph is malformed or cannot be walked.
+
+#### `CandidateError`
+
+Raised when a tool_use block cannot be read as a candidate act.
+
+#### `WitnessRefused`
+
+Raised by the sink adapter when a commit is refused.
+
+#### `ClosureNode`
+
+One node of the typed closure graph.
+
+#### `ClosureGraph`
+
+A typed graph of files, packages, tools, models and services.
+
+- `node(name: str)`
+  - The node with this name.
+- `digest_of(name: str)`
+  - The digest of the closure rooted at ``name``.
+- `root_digest()`
+  - The digest of the closure rooted at :attr:`root`.
+- `reaches(root: str, target: str)`
+  - Whether ``target`` is inside the closure rooted at ``root``.
+#### `ClosureRegistry`
+
+The live closure graph, as the trusted sink sees it.
+
+- `current()`
+  - The graph in force right now.
+- `install(graph: ClosureGraph)`
+  - Install a new graph (a redeployment, or a rollback).
+#### `Action`
+
+A canonical action: what would happen, in a form that can be bound.
+
+- `of(*, tool: str, params: Mapping[str, Any], effect: str, purpose: str)`
+  - Build an action from a parameter mapping.
+- `canonical()`
+  - The canonical encoding of the whole action.
+- `digest()`
+  - The digest the witness binds to.
+#### `CandidateAct`
+
+A proposal, with no effect behind it.
+
+#### `candidate_from_tool_use(block: Mapping[str, Any], *, effect: str, purpose: str, grant_id: str)`
+
+Read a ``tool_use`` block as a **non-effective** candidate act.
+
+#### `Authorisation`
+
+What an authority granted, and to what.
+
+#### `Projection`
+
+The authorisation-state projection: everything the authority said.
+
+- `digest()`
+  - The digest of the fields **no named check owns**.
+#### `Authority`
+
+The live authority state: grants, revocations, epochs, policy.
+
+- `grant(grant_id: str)`
+  - The grant with this id, or ``None``.
+- `grants()`
+  - The ids of every recorded grant, sorted.
+- `revoke(grant_id: str)`
+  - Revoke a grant. Returns whether it was live.
+- `unrevoke(grant_id: str)`
+  - Un-revoke a grant (the authority changed its mind).
+- `revoked()`
+  - The ids of every revoked grant.
+- `epoch` (property)
+  - The current policy epoch.
+- `set_epoch(epoch: int)`
+  - Move to a new policy epoch. A policy change is an epoch move.
+- `policy_digest` (property)
+  - The digest of the policy in force.
+- `set_policy_digest(digest: str)`
+  - Replace the policy digest. A policy change is also this.
+- `projection(grant_id: str, graph: ClosureGraph)`
+  - The **live** projection for this grant, or ``None`` if unknown.
+#### `Witness`
+
+A single-use binding to a canonical action and an authority state.
+
+#### `WitnessLedger`
+
+The issued witnesses, and the ones already consumed.
+
+- `next_sequence()`
+  - The next issuance number (part of the witness id).
+- `issue(witness: Witness)`
+  - Record a newly issued witness.
+- `get(witness_id: str)`
+  - The witness with this id, or ``None``.
+- `consume(witness_id: str)`
+  - Consume a witness. Returns whether this call was the one.
+- `is_consumed(witness_id: str)`
+  - Whether this witness has been consumed.
+- `issued()`
+  - The ids of every issued witness, sorted.
+- `consumed()`
+  - The ids of every consumed witness.
+#### `Refusal`
+
+A refusal: a reason from the closed vocabulary, and a detail.
+
+- `as_dict()`
+#### `CommitOutcome`
+
+The result of a commit attempt.
+
+- `as_dict()`
+#### `qualify(action: Action, grant_id: str, *, authority: Authority, registry: ClosureRegistry, ledger: WitnessLedger, now: int, ttl_seconds: int=60)`
+
+Qualify an action into a single-use witness.
+
+#### `TrustedSink`
+
+The only place an effect can happen, and the only place a witness dies.
+
+- `commit(witness: Witness, action: Action, *, now: int, payload: Any=None)`
+  - Commit a witnessed action.
+#### `WitnessGate`
+
+Qualification and commit, for a caller that already has a path.
+
+- `qualify(key: str, action: Action, grant_id: str, *, now: int)`
+  - Qualify an action for a pipeline key.
+- `commit(key: str, action: Action, *, now: int)`
+  - Commit a qualified action.
+- `sink(key: str, action: Action, *, now: int)`
+  - The effect-sink callable: commit, or raise :class:`WitnessRefused`.
+#### `stdlib_only()`
+
+AST check: this module imports stdlib modules only.
+
+#### `main()`
+
+Self-check: the module's own invariants, offline and deterministic.
+
 ### `proptech_agents`
 
 Source: `components/northstar-agent-runtime/proptech_agents.py`

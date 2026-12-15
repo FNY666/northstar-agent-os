@@ -1207,6 +1207,7 @@ py-modules = [
     "prompt_template",
     "proof_assistant",
     "property_tester",
+    "proposal_witness",
     "proptech_agents",
     "provenance",
     "provenance_attestor",
