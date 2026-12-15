@@ -224,6 +224,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-44 | The **component** surface -- every component's own `build-system.requires`, the build requirements pip actually resolves in the isolated build environment of every `pip install <component>` -- was governed by a **floor rule only**. A floor rule says nothing about a package it does not know, so a component could declare a build requirement on a package no advisory table names and the gate read **green**: the floor rule skipped it (`if not advisories: continue`), because a package with no advisories looks exactly like a package nobody checked. Second: a component that declares **NO** build system at all was read as "declares nothing" -- but pip's PEP 517 default for a project with no `[build-system]` section is `setuptools>=40.8.0` (read from pip's own `pip._internal.pyproject`), a floor below **every** published setuptools advisory. Measured: removing a component's `[build-system]` section left **BOTH** gates **exiting 0** | **P2** | **fixed** -- the build gate now reads the **component surface** and checks it against the **record of record**: a build requirement on a package the record does not name is reported, a component with no build system is reported (with pip's default floor checked against the record's fix versions, not merely against the record's package set -- the default's package IS named by the record, so a coverage check alone would pass it), a manifest that **cannot be read** is reported, and a record that **cannot be read** is reported rather than treated as a clearance |
 | CI-45 | The build gate held a **declaration set** -- six components declare `setuptools`, so six declarations collapse into one list -- and the rule took `declarations[0]`, the **alphabetically first** component's specifier, and compared the lock's pinned version against **that one**, while the report named **all six** components. Two defects follow: a **stricter** floor declared by any component other than the first is **invisible** (the first declaration's looser floor is satisfied, so the lock passes and the stricter declaration is never read), and a **looser** floor is **attributed to every component**, including the components that declared a floor the lock *does* satisfy -- so the report says "does NOT satisfy every declaration of it" and then quotes one component's specifier while naming six culprits. Measured: `northstar-run-contract` (the fifth of six) declaring `setuptools>=90.0.0` against a lock pinning `84.2.1` left **both** gates **exiting 0**; making `northstar-agent-interop` (the first) the strict one exited 1, but the report named **all six** components | **P2** | **fixed** -- the declaration set is a **parameter**, **every** declaration of a package is compared against the lock's pinned version, and one report per package names **each failing component with the specifier it declares** -- the satisfied components are no longer named |
 | CI-46 | The workflow-contract gate's `ACTION_INPUTS` table is **hand-enumerated** -- one row per third-party action -- and the rule that reads it said **nothing** about an action it did not know (`if table is None: return []`). The workflows used **thirteen** third-party actions and the table named **twelve**: `actions/setup-node` was missing. Measured: a step setting `node-verison: '22'` (a misspelling) on that action left **every gate in the repository exiting 0** -- the runner ignores an input the action does not declare, so the step installed the runner's default Node instead of 22, and the TypeScript face ran on the wrong version. Second: the table records the SHA it was **read at**, and nothing tied that to the SHA the workflow **pins**, so a workflow that moved to a different commit was checked against a table describing a different version of the action | **P2** | **fixed** -- the missing row is added (read from the action's own `action.yml` at the pinned SHA); an action the table does not name is now **reported**, with the set of actions derived from the workflows; and an action pinned at a SHA the table was not read at is **reported** |
+| CI-47 | The release-component-set gate held the publishing sites in a hand-written table (`SITES`), and **two of its three patterns never matched their own sites** -- the component lists in `release.yml` and `install_smoke.sh` are written across two lines with a backslash between them, and `[^^\n]*?` cannot cross a line boundary. A pattern that does not match falls back to "every component name the FILE mentions anywhere", so the fallback could not see an **omission**: a file that mentioned the omitted component in a **comment** still yielded the whole set. Measured: `release.yml`'s wheel build changed to omit `northstar-agent-runtime`, with a comment naming it, left the gate printing its clearance line and **exiting 0** -- the gate was green on a release workflow that would publish **five** wheels. Second: the table named three sites, and a fourth -- a new script that publishes wheels -- was checked by nothing; a planted `examples/new_smoke.sh` publishing five of the six components left the gate **exiting 0** | **P2** | **fixed** -- the sites are now **derived** from the tree (a surface that runs a `pip install`/`pip wheel` reaching into `components/`), each site's set is read from the **loop header whose body contains the command** rather than from the whole file, the tree's files are read **through git** and the tree must be the **top** of its own repository, and a tree whose files **cannot be listed** is **reported** -- an unknown set of sites is not an empty one |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -2862,6 +2863,174 @@ lock does not pin is **reported**, not **prevented** -- stays
 package the input does not name, so the two surfaces cannot be
 reconciled by construction.
 
+## CI-47 — The release gate named the publishing sites, and its own patterns never matched them
+
+**The finding.** `scripts/check-release-component-set.py` answers one
+question: *does every site that publishes a wheel publish the SAME set
+of wheels as the tree derives?* It held the answer's inputs in a
+hand-written table, `SITES` -- three rows, one per site, each with a
+hand-written **pattern** that found that site's component list:
+
+```python
+SITES = (
+    (".github/workflows/release.yml", "...", r"for component in ([^\n]*?); do"),
+    ("examples/install_smoke.sh",    "...", r"for c in ([^\n]*?); do"),
+    ("Makefile",                    "...", r"^(?:\t\./\.venv/bin/pip install \./components/\S+\n)+"),
+)
+```
+
+Two independent defects follow, and **both were live in the tree as
+it stood**.
+
+**1. Two of the three patterns never matched their own sites.** The
+component lists in `release.yml` and `install_smoke.sh` are written
+across two lines with a backslash between them:
+
+```
+          for component in northstar-run-contract northstar-run-evidence northstar-host northstar-durable-run \
+                            northstar-agent-interop northstar-agent-runtime; do
+```
+
+`[^\n]*?` cannot cross a line boundary, so `for component in
+([^\n]*?); do` matched **nothing** in `release.yml`, and `for c in
+([^\n]*?); do` matched **nothing** in `install_smoke.sh`. The gate
+never noticed, because a pattern that does not match falls back:
+
+```python
+match = re.search(pattern, text, flags=re.MULTILINE)
+if match is None:
+    found = names_in(text, root)     # <- every name the FILE mentions
+    return found or None
+```
+
+The fallback reads **every component name anywhere in the file**. In
+the tree as it stood that fallback happened to yield the right six --
+the two files name no other component -- so the gate printed its
+clearance line. But the fallback cannot see an **omission**: a file
+that mentions the omitted component *anywhere* -- in a comment, in an
+unrelated step -- still yields the whole set.
+
+**Measured, before this fix.** `release.yml`'s wheel build was
+changed to omit `northstar-agent-runtime`, and a **comment** was added
+naming it:
+
+```
+$ python3 scripts/check-release-component-set.py ; echo "exit: $?"
+every site that publishes a wheel publishes the same 6 components: northstar-agent-interop, northstar-agent-runtime, northstar-durable-run, northstar-host, northstar-run-contract, northstar-run-evidence
+exit: 0
+```
+
+The gate was green on a release workflow that would publish **five**
+wheels. The **control** -- the same omission with **no** comment to
+rescue it -- exited 1, which is what proved the hole was the
+fallback and not the rule.
+
+**2. A site that was not on the list was checked by nothing.** The
+table named three sites; a fourth -- a new script that publishes
+wheels -- matched no row and was never read. Measured: a planted
+`examples/new_smoke.sh` publishing five of the six components left the
+gate **exiting 0**. This is the CI-46 shape exactly: a hand-enumerated
+table covers what was there when it was written and nothing else.
+
+**The fix.** The sites are now **derived** from the tree, and each
+site's set is read from the **loop header that feeds the `pip`
+command** -- not from the whole file:
+
+- a **site** is a surface (`.sh`, `.yml`, `Makefile`) that runs a
+  `pip install` or a `pip wheel` reaching into `components/`;
+- a site's **set** lives in a `for` header (`for c in a b c; do`), and
+  the command inside names only the **variable** (`components/$c`), so
+  the header is resolved by the **loop whose body contains the
+  command** -- counted to its `done`, not taken as "the nearest header
+  above";
+- the tree's files are read **through git**, and the tree must be the
+  **top** of its own repository, so a scratch tree left beside a
+  checkout is not read as part of it;
+- a tree whose files **cannot be listed** is **reported**: an unknown
+  set of sites is not an empty one. The listing is done *first*, so a
+  tree that cannot be read is not hidden behind a different problem.
+
+Measured on the real tree: the derivation finds exactly the three real
+sites, with **no** hand-enumerated exclusions -- the shared working
+tree holds another window's worktree (`base/`) and a scratch tree
+(`.poteto-scratch/`), and neither is read, because both are
+untracked.
+
+**The teeth.** The gate's own self-test grew from **11** to **24**
+cases across **four** lists (the set family, the call family, the new
+**discovery** family, and a new **unlistable** family), and every list
+length is **pinned** -- a case deleted from a self-test list is
+invisible to every other test, because the self-test iterates whatever
+is there. The pin is checked from **outside** the gate, in the
+external teeth, because the gate's own self-test cannot see its own
+list shrink when the pin is deleted with it.
+
+| mutant | result |
+|---|---|
+| M1 the discovery rule is **never called** | **fires** |
+| M2 a continuation line is not joined onto the one before it | **fires** |
+| M3 a comment line is read as a command | **fires** |
+| M4 the innermost enclosing loop is not the one used | **fires** |
+| M5 an unreadable set is read as an empty set | **fires** |
+| M6 the set is read from the whole file, not the header | **fires** |
+| M7 a site that names one component is not a site | **fires** |
+| M8 the derived set is not compared with what the site publishes | **fires** |
+| M9 the self-test list length is not checked | **survives -- checked from OUTSIDE** |
+| M10 an unlistable tree is read as a tree with no sites | **fires** |
+| M11 the reported omission is not reported | **fires** |
+| M12 the tree's top is not checked against the tree asked about | **fires** |
+| M13 an empty file list is read as a tree with no files | **fires** |
+| M14 the loop body is not counted, so the wrong loop is found | **fires** |
+| M15 a `pip install` of a lock file is read as publishing a component | **fires** |
+| M16 an unreadable site is compared as an empty one | **fires** |
+
+Fifteen of sixteen fire. **M9 survives by construction**: the pin
+lives inside the gate, and a gate's own self-test cannot see its own
+list shrink -- the same CI-42 lesson, and the pin is therefore read
+from the external teeth.
+
+Six mutants survived the **first** run, and every survivor was a real
+gap in the teeth, not a stale pattern:
+
+- **M3** survived because the case planted a commented *header*, and a
+  header that begins `#` never matched `^\s*for` anyway -- so the
+  guard was not load-bearing. The case now plants a commented **pip
+  command**, which names a component the site does not publish: a
+  reader that took the comment for a command would add it to the
+  published set. The expected text is **empty**, so the case says the
+  gate must report nothing at all.
+- **M4** survived because no case had two loops with the **same
+  variable name**, so "the innermost" and "the nearest" were the same
+  answer. The case now has an inner loop under a different set.
+- **M7** survived because every case named two or more components, so
+  the "one component" branch was never taken.
+- **M9** survived because the pin is external by construction.
+- **M12** survived because the subtree case pointed at a directory with
+  no `components/`, so it failed for the **empty derived set** -- a
+  different problem -- and measured nothing. The case now points at a
+  directory that has its own `components/`, so the only thing that can
+  be wrong is the listing.
+- **M14** survived because no case had a nested loop **before** the
+  command. A reader that did not count the loop bodies took the inner
+  loop's set -- which names a *different* set under the *same*
+  variable name -- and published a set the site does not publish.
+
+**What else was measured.** The gate's self-test grew **11 -> 24**
+cases. The external teeth add **one** file,
+`tests/test_release_component_set_discovery.py` (**16** tests). The
+other seven gates and their self-tests are unchanged and green, except
+the two that exit 2 in this environment for reasons that predate this
+slice (`check-code-task-pack.py` needs Node >= 24 and finds v22.23.4;
+`check-semgrep-rules-can-fire.py` needs semgrep, which is not
+installed) -- both exit 2 at HEAD as well.
+
+**What is still open.** This slice does not close the `make
+release-check` promise in three documents, and does not touch CI-9
+(finding-only) or CI-34 (a decision, not a mechanical fix). The
+slice-24/25 item -- a component declaring a build requirement the
+lock does not pin is **reported**, not **prevented** -- stays
+**recorded, not closed**, for the reason CI-45 records.
+
 ## CI-1 — The Scorecard job could not start
 
 **The finding.** `.github/workflows/scorecard.yml` used
@@ -4615,6 +4784,7 @@ diffing the two failing sets — **identical**.
 
 | **The action-input table was hand-enumerated, and an action it did not name was governed by no rule** | **fixed** (CI-46) | `scripts/check-ci-workflow-contracts.py` holds `ACTION_INPUTS`: one row per third-party action, giving the inputs it declares and which are **required**, read from its own `action.yml` at the SHA the workflow pins. The table was **hand-enumerated**, and the rule that reads it said **nothing** about an action it did not know. The workflows used **thirteen** third-party actions and the table named **twelve** -- `actions/setup-node` was missing -- so a step setting `node-verison: '22'` on it left **every gate in the repository exiting 0**: the runner ignores an input the action does not declare, so the step installed the runner's default Node instead of 22 and the TypeScript face ran on the wrong version. Separately, the table's recorded read-at SHA was tied to nothing, so a workflow that moved to a different commit was checked against a table describing a **different version** of the action. The missing row is added, an action the table does not name is now **reported** (with the set derived from the workflows), and an action pinned at a SHA the table was not read at is **reported**. The gate's self-test grew 26 -> 31 and its coverage check now drives the gate's own entry point over a crafted tree. Nine mutants, all fire |
 
+| **The release gate named the publishing sites, and its own patterns never matched them** | **fixed** (CI-47) | `scripts/check-release-component-set.py` held the three publishing sites in a hand-written table (`SITES`), each with a hand-written pattern that found that site's component list. **Two of the three patterns never matched their own sites**: the lists in `release.yml` and `install_smoke.sh` are written across two lines with a backslash between them, and `[^\n]*?` cannot cross a line boundary. A pattern that does not match falls back to "every component name the FILE mentions anywhere", so it could not see an **omission** -- a file that named the omitted component in a **comment** still yielded the whole set. Measured: `release.yml`'s wheel build changed to omit `northstar-agent-runtime`, with a comment naming it, left the gate **exiting 0** -- green on a release that would publish **five** wheels. Second: a fourth publishing site, added later, was checked by nothing -- a planted `examples/new_smoke.sh` left the gate **exiting 0**. The sites are now **derived** from the tree, each site's set is read from the **loop header whose body contains the command** (the bodies are **counted** to their `done`, not taken as "the nearest header above"), the tree's files are read **through git** with the tree required to be the **top** of its own repository, and a tree whose files **cannot be listed** is **reported**. The gate's self-test grew **11 -> 24** across four lists, each length **pinned** and the pin read from **outside** the gate. Sixteen mutants; fifteen fire, and the sixteenth (the pin) is checked externally by construction |
 | **The `make release-check` promise in three documents** | **open, blocked** | `CONTRIBUTING.md`, `docs/current-status.md` and `docs/guides/packaging-and-ci.md` promise a `make release-check` target that **does not exist** (`make: *** No rule to make target 'release-check'`). The rule it would run exists -- `tests/release_check.py` -- and CI runs it on every push; the release workflow runs it with `--tag`. The promise is unfulfilled because the fix touches `Makefile`, and `Makefile` is **not** among the top-level areas W1's `diff_scope_drift` check names, nor is it named in W1's report scope claim -- so committing a Makefile edit adds exactly one new failing line to another window's report (measured, in a scratch clone, against the committed report). `CONTRIBUTING.md` is outside that map the same way. This needs W1's report to name the area, or a decision to route the promise to the command that already exists |
 | **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |
 | **CI-34 — the TypeScript face is never type-checked** | open, finding only | `sdk-ts/tsconfig.json` carries `strict: true` and `package.json` declares a `typecheck` script (`tsc --noEmit`), but **no workflow runs it** and `typescript` is not a dependency -- so nothing type-checks the TypeScript sources today. Fixing it means adding `typescript` to `devDependencies`, which means a lockfile, which means the CI step must install from it -- and that would give up the "installs nothing" property CI-33 enforces. It needs a decision about which is worth more, not a mechanical fix |
