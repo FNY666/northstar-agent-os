@@ -150,8 +150,8 @@ Append-only wait records under one private, local directory.
   - Report committed history usage against the hard writer ceilings.
 - `continued_to()`
   - Return the committed continuation marker, if this ledger was closed.
-- `continue_as_new(destination: str | Path, *, now: int, reason: str='')`
-  - Close this ledger and create a fresh, empty continuation destination.
+- `continue_as_new(destination: str | Path, *, now: int, reason: str='', carry_active: bool=False)`
+  - Close this ledger and hand its observable waits to a fresh ledger.
 - `recover(*, allow_uncommitted_reset: bool=False)`
   - Repair the provable crash window after an uncertain append.
 - `reconcile(run_id: str, step_id: str, *, generation: int=0)`

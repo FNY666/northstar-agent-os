@@ -1332,8 +1332,11 @@ class WaitLedgerTests(unittest.TestCase):
         )
         self.assertEqual(self.ledger.continued_to(), marker)
 
-        with self.assertRaises(WaitLedgerContinued):
+        with self.assertRaises(WaitLedgerContinued) as error:
             self.ledger.wait_for_signal("run-2", "step-2", "go", now=130)
+        self.assertEqual(
+            error.exception.destination, str(destination.absolute())
+        )
         with self.assertRaises(WaitLedgerContinued):
             self.ledger.continue_as_new(Path(self.tmp.name) / "again", now=131)
 
@@ -1589,3 +1592,141 @@ class WaitLedgerTests(unittest.TestCase):
         self.assertEqual(after.continued_to, str(Path(self.tmp.name) / "next"))
         self.assertFalse(after.continue_as_new_suggested)
         self.assertTrue(after.at_limit)
+
+    def test_continue_as_new_can_carry_waiting_and_signalled_waits(self) -> None:
+        waiting = self.ledger.wait_for_signal(
+            "run-1", "step-1", "approval", now=100, deadline_at=200
+        )
+        signalled = self.ledger.wait_for_signal(
+            "run-2", "step-2", "approval", now=101, deadline_at=200
+        )
+        self.ledger.signal(
+            "run-2",
+            "step-2",
+            "approval",
+            now=102,
+            payload={"approved": True, "by": "operator"},
+        )
+        expired = self.ledger.wait_for_signal(
+            "run-3", "step-3", "approval", now=103, deadline_at=110
+        )
+        self.assertEqual(
+            self.ledger.poll("run-3", "step-3", now=120).status, "timed_out"
+        )
+
+        destination = Path(self.tmp.name) / "next"
+        continuation = self.ledger.continue_as_new(
+            destination, now=130, reason="carry live waits", carry_active=True
+        )
+        expected_ids = tuple(sorted((waiting.wait_id, signalled.wait_id)))
+        self.assertEqual(continuation.carried_wait_ids, expected_ids)
+        self.assertIsNotNone(continuation.destination_head_digest)
+        self.assertNotIn(expired.wait_id, continuation.carried_wait_ids)
+
+        marker = self.ledger.continued_to()
+        self.assertEqual(marker["carried_wait_ids"], list(expected_ids))
+        self.assertEqual(
+            marker["destination_head_digest"],
+            continuation.destination_head_digest,
+        )
+        manifest = json.loads(
+            (destination / "continuation.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["carried_wait_ids"], list(expected_ids))
+        self.assertEqual(
+            manifest["destination_head_digest"],
+            continuation.destination_head_digest,
+        )
+
+        with self.assertRaises(WaitLedgerContinued) as error:
+            self.ledger.signal("run-1", "step-1", "approval", now=131)
+        self.assertEqual(
+            error.exception.destination, str(destination.absolute())
+        )
+        next_ledger = WaitLedger(error.exception.destination)
+        self.assertEqual(next_ledger.health().committed_records, 3)
+        self.assertEqual(
+            [record.wait_id for record in next_ledger.list_active()],
+            [waiting.wait_id],
+        )
+        self.assertEqual(
+            next_ledger.poll("run-1", "step-1", now=131).status, "waiting"
+        )
+        self.assertEqual(
+            next_ledger.poll("run-2", "step-2", now=131).payload["by"],
+            "operator",
+        )
+        self.assertEqual(
+            next_ledger.signal("run-1", "step-1", "approval", now=132).status,
+            "signalled",
+        )
+        self.assertEqual(
+            next_ledger.wait_for_signal(
+                "run-1", "step-1", "approval", now=133, deadline_at=200
+            ).status,
+            "signalled",
+        )
+        self.assertEqual(
+            next_ledger.wait_for_signal(
+                "run-2", "step-2", "approval", now=133, deadline_at=200
+            ).status,
+            "signalled",
+        )
+
+    def test_continue_as_new_rejects_carrying_too_many_waits(self) -> None:
+        for index in range(durable_wait.MAX_CARRIED_WAITS + 1):
+            self.ledger.wait_for_signal(
+                f"run-{index}", f"step-{index}", "approval", now=100 + index
+            )
+        destination = Path(self.tmp.name) / "next"
+        with self.assertRaisesRegex(WaitError, "cannot carry more than"):
+            self.ledger.continue_as_new(
+                destination, now=200, carry_active=True
+            )
+        self.assertFalse(destination.exists())
+        self.assertFalse((self.root / "waits.continued").exists())
+
+    def test_continue_as_new_rejects_a_non_boolean_carry_flag(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.signal("run-1", "step-1", "go", now=110)
+        with self.assertRaisesRegex(WaitError, "carry_active"):
+            self.ledger.continue_as_new(
+                Path(self.tmp.name) / "next", now=120, carry_active=1  # type: ignore[arg-type]
+            )
+
+    def test_continued_to_rejects_an_unknown_carried_wait(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        destination = Path(self.tmp.name) / "next"
+        self.ledger.continue_as_new(
+            destination, now=110, carry_active=True
+        )
+        marker_path = self.root / "waits.continued"
+        document = json.loads(marker_path.read_text(encoding="utf-8"))
+        document["carried_wait_ids"] = [
+            _wait_id("other-run", "other-step", "signal", "go", None)
+        ]
+        marker_path.write_text(
+            json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(marker_path, 0o600)
+        with self.assertRaisesRegex(WaitError, "carried wait is missing or terminal"):
+            self.ledger.continued_to()
+
+    def test_continued_to_reads_a_legacy_v1_marker(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.signal("run-1", "step-1", "go", now=110)
+        self.ledger.continue_as_new(Path(self.tmp.name) / "next", now=120)
+        marker_path = self.root / "waits.continued"
+        document = json.loads(marker_path.read_text(encoding="utf-8"))
+        document["schema_version"] = "northstar.durable-wait-continuation.v1"
+        del document["carried_wait_ids"]
+        del document["destination_head_digest"]
+        marker_path.write_text(
+            json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(marker_path, 0o600)
+        marker = self.ledger.continued_to()
+        self.assertEqual(marker["carried_wait_ids"], [])
+        self.assertIsNone(marker["destination_head_digest"])

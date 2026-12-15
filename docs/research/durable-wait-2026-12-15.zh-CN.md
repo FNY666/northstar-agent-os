@@ -119,7 +119,21 @@ Temporal 的 Continue-As-New 会完成当前 Workflow Execution，并在同一�
 
 这不是跨目录原子事务。目标写成功但 marker 未发布时，源仍然是权威账本，目标是一个带 manifest 的 orphan；调用方可以重试到另一个空目标，或先检查 `continued_to()`。marker 一旦发布（即使目录 `fsync` 结果不确定），源账本永久关闭：`_locked()` 检测到 marker 就抛 `WaitLedgerContinued`，所有变更操作都不能再写源；`health()`、`budget()`、`continued_to()` 保持只读。`continued_to()` 还会校验 marker 的 `source_head_digest`、`source_records`、`source_bytes` 与当前源 head 完全一致。marker 缺失、损坏、未知字段、非绝对目标、非法 digest、非法计数或 head 不匹配均 fail-closed；`_locked()` 只检查 marker 是否存在，所以 marker 损坏时源也不会被重新打开。
 
-目标 manifest 本身不是新的 wait 记录，也不自动创建 `waits.jsonl` 或 `waits.head`；`WaitLedger(destination)` 第一次写 wait 时才建立这些文件。这样目标从一开始就是一个正常的空账本，而不是复制源历史的半成品。当前不验证 marker 指向的目标内容，也不把 marker 当作签名；它是本地可信文件系统上的提交证据，不是跨主机证明。
+默认模式下目标 manifest 本身不是新的 wait 记录，也不创建 `waits.jsonl` 或 `waits.head`；`WaitLedger(destination)` 第一次写 wait 时才建立这些文件。`carry_active=True` 时目标会在 manifest 之前 seed `waits.jsonl`/`waits.head`，但仍然是一个正常的 `WaitLedger`，不是复制源历史的半成品。当前不验证 marker 指向的目标内容，也不把 marker 当作签名；它是本地可信文件系统上的提交证据，不是跨主机证明。
+
+### Continue-As-New 第二阶段：携带 waiting/signalled 等待
+
+Temporal 的 Continue-As-New 要求先排空 signal，且信号在 continue 期间到达时服务端会拒绝本次完成或把信号带到下一个 run；iWF 的实践进一步强调“在一个 workflow task 内排空 signal、先 join 子线程再排空 signal”。Northstar 的单机账本用显式重定向实现类似边界：源锁覆盖快照、目标 seed、manifest 和 marker，所有 signal 调用都必须先拿源锁，因此它们要么在快照前完成，要么在 marker 发布后看到 `WaitLedgerContinued`。
+
+`continue_as_new(..., carry_active=True)` 的行为：
+
+- 从源状态中取最新 `waiting`/`signalled` 记录，最多 `MAX_CARRIED_WAITS=64` 个；`timed_out`/`cancelled` 不复制，避免把已完成历史重新带回新账本。
+- 每个 `signalled` 记录先重建一条空 payload 的 `waiting` 前置记录，再写原 `signalled` 记录；这样目标 `_derive()` 仍按“第一条 waiting、终态只能从 waiting 转移”的状态机重建，且保留原 payload、generation、deadline 和 source。
+- 目标先 seed `waits.jsonl` 与 `waits.head`，再写 manifest；manifest 和源 marker 都绑定排序后的 `carried_wait_ids` 与 `destination_head_digest`。schema 升为 `northstar.durable-wait-continuation.v2`，读取器仍接受不带 carried 字段的 v1 marker。
+- `continued_to()` 除校验源 head 外，还确认每个 carried wait 在源中仍存在且状态为 `waiting`/`signalled`；篡改列表或 digest 会 fail-closed。
+- marker 发布后，源的所有变更操作抛 `WaitLedgerContinued`，异常携带目标绝对路径；调用方可用 `WaitLedger(error.destination)` 对目标重试 signal/poll/wait。一个 wait 仍只保留一次 observation，不构成多信号队列。
+
+这不等于完整的 Temporal 语义：没有服务端信号重放、没有跨主机路由、没有自动 join 子任务/线程，也没有跨目录原子事务。它只保证单机本地账本在显式调用方协作下的源关闭与目标重定向。
 
 ### 边界
 
@@ -129,12 +143,12 @@ Temporal 的 Continue-As-New 会完成当前 Workflow Execution，并在同一�
 - 不自动恢复 run；恢复器读取 `list_active()` 后仍需结合 lease、transcript 和 checkpoint 决定是否继续。
 - 单机、受信任本地 POSIX 文件系统；代码不主动识别或拒绝 NFS/CIFS/FUSE，跨主机需要数据库或真正的分布式协调层。
 - 不提供跨文件事务、分布式锁、跨主机 fencing、调度器或 exactly-once；`waits.head` 与 `waits.jsonl` 的提交顺序只界定“哪些字节算已提交”。
-- Continue-As-New 第一阶段不携带 active waits、不搬运 signal backlog、不保证跨目录原子性；源 marker 与目标 manifest 是两个独立提交。
+- Continue-As-New 默认模式不携带 active waits；`carry_active=True` 只携带最多 64 个 waiting/signalled 记录，不搬运多信号队列、子任务线程或未处理外部事件，也不保证跨目录原子性；源 marker、目标 manifest 与目标 seed 是独立提交。
 - 同 UID 且能持续改写私有目录的对手不在威胁模型内；ledger 根必须放在 agent 不可写的位置。
 
 ## 测试与验证
 
-`components/northstar-durable-run/tests/test_durable_wait.py` 86 项，覆盖：
+`components/northstar-durable-run/tests/test_durable_wait.py` 91 项，覆盖：
 
 - 信号创建/轮询/幂等、错误 signal、重复创建与冲突、timer 到期、deadline 后 signal 拒绝、取消、未知 wait、重开恢复、active 排序、批量 expire、时钟回拨、非法形状。
 - 权限、组可读、symlink 目录/文件/锁、FIFO、硬链接、缺失 POSIX 原语、有界锁超时。
@@ -144,6 +158,7 @@ Temporal 的 Continue-As-New 会完成当前 Workflow Execution，并在同一�
 - 真实多进程 create/signal 竞争；signal-with-start 早到信号、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败重试；cancel_run 批量取消、到期优先级和时钟回拨；health 的空账本/正常/未提交后缀/无 head 历史分类与不修改断言；generation 的多轮身份、跨 generation 活动冲突、按 generation 定位 signal-with-start、边界校验和旧记录兼容。
 - budget 的空账本、20% 预警、80% continue-as-new 建议、硬上限、未提交后缀阻断建议和不写账本断言。
 - continue-as-new 的成功轮转、源写拒绝、目标新账本可写、active wait 拒绝、未提交历史拒绝、空源拒绝、同目录/子目录拒绝、非空目标拒绝、marker 篡改/head 不匹配 fail-closed、marker 预发布失败后源仍可用、目标 manifest 目录 `fsync` 不确定时成为 orphan、marker 目录 `fsync` 不确定时源仍关闭、已轮转预算不再建议轮转。
+- continue-as-new 的 waiting/signalled 携带、目标状态重建、异常目标重定向、64 个等待上限、非布尔 `carry_active` 拒绝、marker 中未知 carried wait 拒绝、旧 v1 marker 兼容。
 - 两个恢复者并发只能执行一次高风险 action（在 `test_awaiting_approval.py`）。
 - `test_wait_journal.py` 10 项：WaitRef 往返与篡改拒绝、preview 只读、journal 记录/读回、turn/attempt 不匹配拒绝、checkpoint 引用验证、bridge 的 begin/resume、journal 失败不创建 wait、marker 无账本记录 fail-closed、过期 deadline 不写 marker、提交不确定恢复重试、checkpoint 缺失 wait 拒绝。
 
@@ -153,10 +168,10 @@ Temporal 的 Continue-As-New 会完成当前 Workflow Execution，并在同一�
 cd components/northstar-durable-run
 PYTHONPATH=. python3 -m unittest \
   tests.test_durable_wait tests.test_awaiting_approval tests.test_agent_loop -v
-Ran 115 tests ... OK
+Ran 120 tests ... OK
 
 PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py'
-Ran 653 tests ... OK
+Ran 658 tests ... OK
 OK (skipped=11)
 
 cd ../northstar-agent-runtime

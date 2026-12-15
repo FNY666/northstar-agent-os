@@ -50,7 +50,8 @@ except ImportError:  # pragma: no cover - platform dependent
 SCHEMA_VERSION = "northstar.durable-wait.v1"
 WAIT_REF_SCHEMA = "northstar.durable-wait-ref.v1"
 HEAD_SCHEMA_VERSION = "northstar.durable-wait-head.v1"
-CONTINUATION_SCHEMA_VERSION = "northstar.durable-wait-continuation.v1"
+CONTINUATION_SCHEMA_VERSION = "northstar.durable-wait-continuation.v2"
+_CONTINUATION_SCHEMA_V1 = "northstar.durable-wait-continuation.v1"
 _LEDGER_FILE = "waits.jsonl"
 _LOCK_FILE = ".waits.lock"
 _HEAD_FILE = "waits.head"
@@ -69,6 +70,7 @@ MAX_RECORDS = 10_000
 MAX_LEDGER_BYTES = 64 * 1024 * 1024
 MAX_HEAD_BYTES = 4096
 MAX_CONTINUATION_BYTES = 8192
+MAX_CARRIED_WAITS = 64
 DEFAULT_LOCK_TIMEOUT_SECONDS = 5.0
 # Temporal warns at 20% of its event-history ceiling and limits an execution
 # at 51,200 events / 50 MB.  Northstar keeps smaller local ceilings, but the
@@ -135,6 +137,10 @@ class WaitUncommittedHistory(WaitError):
 
 class WaitLedgerContinued(WaitError):
     """The source ledger was closed by an explicit continue-as-new rollover."""
+
+    def __init__(self, message: str, *, destination: str | None = None) -> None:
+        super().__init__(message)
+        self.destination = destination
 
 
 class _PartialWriteError(OSError):
@@ -782,6 +788,8 @@ class WaitContinuation:
     created_at: int
     reason: str
     manifest_digest: str
+    carried_wait_ids: tuple[str, ...] = ()
+    destination_head_digest: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -793,6 +801,8 @@ class WaitContinuation:
             "created_at": self.created_at,
             "reason": self.reason,
             "manifest_digest": self.manifest_digest,
+            "carried_wait_ids": list(self.carried_wait_ids),
+            "destination_head_digest": self.destination_head_digest,
         }
 
 
@@ -1167,15 +1177,25 @@ class WaitLedger:
             )
             self._verify_lock_token(lock_fd, directory_fd)
             if not allow_continued:
-                marker = self._read_private_file_locked(
+                marker_raw = self._read_private_file_locked(
                     directory_fd,
                     _CONTINUED_FILE,
                     "wait ledger continuation marker",
                     max_bytes=MAX_CONTINUATION_BYTES,
                 )
-                if marker is not None:
+                if marker_raw is not None:
+                    destination = None
+                    try:
+                        marker = self._load_continuation_marker_locked(
+                            directory_fd
+                        )
+                    except WaitError:
+                        marker = None
+                    if marker is not None:
+                        destination = marker["destination"]
                     raise WaitLedgerContinued(
-                        "wait ledger was continued to a new destination"
+                        "wait ledger was continued to a new destination",
+                        destination=destination,
                     )
             yield directory_fd
         finally:
@@ -1504,7 +1524,7 @@ class WaitLedger:
             raise WaitError(
                 "wait ledger continuation marker is not valid JSON"
             ) from error
-        expected = {
+        base_expected = {
             "schema_version",
             "destination",
             "source_head_digest",
@@ -1514,12 +1534,26 @@ class WaitLedger:
             "reason",
             "manifest_digest",
         }
-        if not isinstance(value, dict) or set(value) != expected:
+        if not isinstance(value, dict):
             raise WaitError(
                 "wait ledger continuation marker has unknown or missing fields"
             )
-        if value["schema_version"] != CONTINUATION_SCHEMA_VERSION:
+        schema = value.get("schema_version")
+        if schema == _CONTINUATION_SCHEMA_V1:
+            expected = base_expected
+            legacy = True
+        elif schema == CONTINUATION_SCHEMA_VERSION:
+            expected = base_expected | {
+                "carried_wait_ids",
+                "destination_head_digest",
+            }
+            legacy = False
+        else:
             raise WaitError("wait ledger continuation schema is unsupported")
+        if set(value) != expected:
+            raise WaitError(
+                "wait ledger continuation marker has unknown or missing fields"
+            )
         destination = value["destination"]
         if (
             not isinstance(destination, str)
@@ -1552,9 +1586,79 @@ class WaitLedger:
             or value["source_bytes"] < 1
         ):
             raise WaitError("wait ledger continuation byte/record counts are invalid")
+        if legacy:
+            value["carried_wait_ids"] = []
+            value["destination_head_digest"] = None
+        else:
+            carried = value["carried_wait_ids"]
+            if not isinstance(carried, list) or len(carried) > MAX_CARRIED_WAITS:
+                raise WaitError(
+                    "wait ledger continuation carried wait ids are invalid"
+                )
+            if any(
+                not isinstance(wait_id, str) or not _DIGEST_RE.fullmatch(wait_id)
+                for wait_id in carried
+            ):
+                raise WaitError(
+                    "wait ledger continuation carried wait ids are invalid"
+                )
+            if len(set(carried)) != len(carried) or carried != sorted(carried):
+                raise WaitError(
+                    "wait ledger continuation carried wait ids are not canonical"
+                )
+            destination_head_digest = value["destination_head_digest"]
+            if carried:
+                if (
+                    not isinstance(destination_head_digest, str)
+                    or not _DIGEST_RE.fullmatch(destination_head_digest)
+                ):
+                    raise WaitError(
+                        "wait ledger continuation destination head digest is invalid"
+                    )
+            elif destination_head_digest is not None:
+                raise WaitError(
+                    "wait ledger continuation without carried waits has a destination head"
+                )
         _require_time(value["created_at"], "created_at")
         _require_reason(value["reason"])
         return value
+
+    def _seed_history_locked(
+        self, directory_fd: int, records: list[WaitRecord]
+    ) -> dict[str, Any]:
+        """Publish an initial committed prefix into a fresh ledger directory."""
+        if not records:
+            raise WaitError("wait ledger seed requires at least one record")
+        if len(records) > MAX_RECORDS:
+            raise WaitError(
+                f"wait ledger seed exceeds the {MAX_RECORDS}-record history budget"
+            )
+        lines = b""
+        for record in records:
+            validated = WaitRecord.from_dict(record.to_dict())
+            lines += _canonical_json(validated.to_dict()) + b"\n"
+        self._derive(list(records))
+        if len(lines) > MAX_LEDGER_BYTES:
+            raise WaitError(
+                f"wait ledger seed exceeds the {MAX_LEDGER_BYTES}-byte history budget"
+            )
+        for name in (_LEDGER_FILE, _HEAD_FILE):
+            if self._stat_optional(directory_fd, name) is not None:
+                raise WaitError(
+                    "continuation destination already contains wait history"
+                )
+        self._write_private_file_locked(
+            directory_fd,
+            _LEDGER_FILE,
+            lines,
+            max_bytes=MAX_LEDGER_BYTES,
+            label="wait ledger",
+        )
+        self._commit_head_locked(directory_fd, lines, len(records))
+        head = self._load_head_locked(directory_fd)
+        if head is None:
+            raise WaitError("wait ledger seed did not publish a committed head")
+        return head
 
     def _validate_history_head_locked(
         self,
@@ -2512,6 +2616,24 @@ class WaitLedger:
                 raise WaitError(
                     "wait ledger continuation marker does not match the source head"
                 )
+            carried = marker["carried_wait_ids"]
+            if carried:
+                raw = self._read_bytes_locked(directory_fd)
+                if raw is None or len(raw) != head["ledger_bytes"]:
+                    raise WaitError(
+                        "wait ledger continuation source history is incomplete"
+                    )
+                state = self._derive(self._parse_history_raw(raw))
+                by_id = {record.wait_id: record for record in state.values()}
+                for wait_id in carried:
+                    record = by_id.get(wait_id)
+                    if record is None or record.status not in {
+                        WAIT_WAITING,
+                        WAIT_SIGNALLED,
+                    }:
+                        raise WaitError(
+                            "wait ledger continuation carried wait is missing or terminal"
+                        )
             return marker
 
     def continue_as_new(
@@ -2520,28 +2642,33 @@ class WaitLedger:
         *,
         now: int,
         reason: str = "",
+        carry_active: bool = False,
     ) -> WaitContinuation:
-        """Close this ledger and create a fresh, empty continuation destination.
+        """Close this ledger and hand its observable waits to a fresh ledger.
 
-        This first slice deliberately refuses to continue while any wait is
-        active.  A caller must signal, cancel or expire every wait first, so
-        the hand-off has no live wake-up state to lose.  The destination is a
-        new private directory containing only a ``continuation.json`` manifest;
-        the source receives a ``waits.continued`` marker.  Once that marker is
-        durable, every mutating source operation raises
-        :class:`WaitLedgerContinued`; :meth:`health`, :meth:`budget` and
-        :meth:`continued_to` remain readable.
+        The default mode requires every wait to be terminal, so the hand-off
+        has no live wake-up state to lose.  ``carry_active=True`` additionally
+        copies up to ``MAX_CARRIED_WAITS`` latest ``waiting`` and ``signalled``
+        records into the destination, preserving wait id, generation, deadline
+        and payload.  Timed-out and cancelled history is intentionally dropped;
+        a signalled record is copied because it is still an observation that a
+        later waiter may consume.  The source lock is held across the copy and
+        marker commit, so a concurrent signal either completes before the
+        snapshot or observes :class:`WaitLedgerContinued` with the destination
+        and can retry there.
 
-        Ordering is destination manifest (fsync + rename + directory sync),
-        then source marker (fsync + rename + directory sync).  A crash before
-        the source marker leaves the source authoritative and the destination
-        an orphan.  A crash after the source marker leaves the destination
-        authoritative.  The two files are not one cross-directory transaction;
-        callers must inspect ``continued_to()`` after an uncertain failure
-        instead of blindly retrying into the same destination.
+        Ordering is destination seed (if any), destination manifest, then
+        source marker.  A crash before the source marker leaves the source
+        authoritative and the destination an orphan.  A crash after the source
+        marker leaves the destination authoritative.  These are separate
+        fsync/rename commits, not one cross-directory transaction; callers must
+        inspect ``continued_to()`` after an uncertain failure instead of blindly
+        retrying into the same destination.
         """
         now = _require_time(now, "now")
         reason = _require_reason(reason)
+        if type(carry_active) is not bool:
+            raise WaitError("carry_active must be a boolean")
         destination_path = Path(
             os.path.abspath(
                 os.path.expanduser(os.fsdecode(os.fspath(destination)))
@@ -2567,13 +2694,56 @@ class WaitLedger:
             if self._head_payload(raw, len(records)) != head:
                 raise WaitError("wait ledger committed prefix does not match its head")
             state = self._derive(records)
-            active = [
+            waiting = [
                 record for record in state.values() if record.status == WAIT_WAITING
             ]
-            if active:
+            if waiting and not carry_active:
                 raise WaitError(
                     "cannot continue-as-new while durable waits are active"
                 )
+            carried_records = (
+                sorted(
+                    (
+                        record
+                        for record in state.values()
+                        if record.status in {WAIT_WAITING, WAIT_SIGNALLED}
+                    ),
+                    key=lambda record: record.wait_id,
+                )
+                if carry_active
+                else []
+            )
+            if len(carried_records) > MAX_CARRIED_WAITS:
+                raise WaitError(
+                    f"cannot carry more than {MAX_CARRIED_WAITS} waits "
+                    "across continue-as-new"
+                )
+            carried_wait_ids = tuple(
+                record.wait_id for record in carried_records
+            )
+            seed_records: list[WaitRecord] = []
+            for record in carried_records:
+                if record.status == WAIT_SIGNALLED:
+                    empty_body, empty_digest = _payload({})
+                    seed_records.append(
+                        WaitRecord(
+                            wait_id=record.wait_id,
+                            run_id=record.run_id,
+                            step_id=record.step_id,
+                            kind=record.kind,
+                            signal_name=record.signal_name,
+                            created_at=record.created_at,
+                            deadline_at=record.deadline_at,
+                            status=WAIT_WAITING,
+                            resolved_at=None,
+                            payload=empty_body,
+                            payload_digest=empty_digest,
+                            reason="",
+                            source=record.source,
+                            generation=record.generation,
+                        )
+                    )
+                seed_records.append(record)
 
             destination_ledger = WaitLedger(destination_path)
             destination_fd = -1
@@ -2583,6 +2753,13 @@ class WaitLedger:
                     raise WaitError(
                         "continuation destination must be an empty directory"
                     )
+                destination_head = (
+                    destination_ledger._seed_history_locked(
+                        destination_fd, seed_records
+                    )
+                    if seed_records
+                    else None
+                )
                 manifest_body = {
                     "schema_version": CONTINUATION_SCHEMA_VERSION,
                     "source_head_digest": head["ledger_digest"],
@@ -2590,6 +2767,12 @@ class WaitLedger:
                     "source_bytes": len(raw),
                     "created_at": now,
                     "reason": reason,
+                    "carried_wait_ids": list(carried_wait_ids),
+                    "destination_head_digest": (
+                        destination_head["ledger_digest"]
+                        if destination_head is not None
+                        else None
+                    ),
                 }
                 manifest_digest = "sha256:" + hashlib.sha256(
                     _canonical_json(manifest_body)
@@ -2618,6 +2801,12 @@ class WaitLedger:
                 "created_at": now,
                 "reason": reason,
                 "manifest_digest": manifest_digest,
+                "carried_wait_ids": list(carried_wait_ids),
+                "destination_head_digest": (
+                    destination_head["ledger_digest"]
+                    if destination_head is not None
+                    else None
+                ),
             }
             self._write_private_file_locked(
                 directory_fd,
@@ -2634,6 +2823,12 @@ class WaitLedger:
                 created_at=now,
                 reason=reason,
                 manifest_digest=manifest_digest,
+                carried_wait_ids=carried_wait_ids,
+                destination_head_digest=(
+                    destination_head["ledger_digest"]
+                    if destination_head is not None
+                    else None
+                ),
             )
 
     def recover(self, *, allow_uncommitted_reset: bool = False) -> WaitRecovery:
@@ -2809,6 +3004,7 @@ __all__ = [
     "HEAD_SCHEMA_VERSION",
     "MAX_LEDGER_BYTES",
     "MAX_CONTINUATION_BYTES",
+    "MAX_CARRIED_WAITS",
     "MAX_GENERATION",
     "MAX_PAYLOAD_BYTES",
     "SCHEMA_VERSION",

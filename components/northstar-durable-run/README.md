@@ -186,24 +186,38 @@ continue-as-new suggestion. `continued_to` is the destination path once a
 rollover has committed, and a continued ledger no longer suggests another
 rollover. The budget does not perform that rollover.
 
-`continue_as_new(destination, now, reason="")` is the first explicit rollover
-slice. It requires a non-empty committed source with no active waits and no
-uncommitted tail, creates a new 0700 destination containing only a
-`continuation.json` manifest (`northstar.durable-wait-continuation.v1`), and
-then writes a `waits.continued` marker in the source. The marker binds the
-source head digest, record/byte counts, destination and manifest digest. Once
-that marker is published (even if the following directory fsync reports an
-uncertain result), every mutating source operation raises
-`WaitLedgerContinued`; `health()`, `budget()` and `continued_to()` stay
-readable, and `continued_to()` checks the marker against the source head. The
-destination is a fresh empty `WaitLedger` that can accept new
-waits immediately. Active waits must be drained first, so this slice does not
-yet carry live waits or their signal backlog across the boundary. The
-manifest and marker are two fsync/rename commits, not one cross-directory
-transaction: a crash before the marker leaves the source authoritative and
-the destination an orphan; a crash after the marker leaves the destination
-authoritative. Callers must inspect `continued_to()` after an uncertain
-failure rather than blindly retrying into the same destination.
+`continue_as_new(destination, now, reason="", carry_active=False)` is the
+explicit rollover slice. It requires a non-empty committed source with no
+uncommitted tail and creates a new 0700 destination with a
+`continuation.json` manifest (`northstar.durable-wait-continuation.v2`; the
+reader still accepts a v1 marker with no carried waits), then
+writes a `waits.continued` marker in the source. The marker binds the source
+head digest, record/byte counts, destination, manifest digest and the carried
+wait ids/destination head. Once that marker is published (even if the
+following directory fsync reports an uncertain result), every mutating source
+operation raises `WaitLedgerContinued`; `health()`, `budget()` and
+`continued_to()` stay readable, and `continued_to()` checks the marker
+against the source head and carried records.
+
+By default the source must have no `waiting` waits. `carry_active=True`
+instead copies up to `MAX_CARRIED_WAITS` (64) latest `waiting` and
+`signalled` records into the destination, preserving wait id, generation,
+deadline, source and payload. A signalled record is seeded with its preceding
+`waiting` record, so the destination can rebuild the same observation;
+`timed_out` and `cancelled` history is intentionally dropped. The source lock
+is held across the snapshot and marker commit, so a concurrent signal either
+completes before the snapshot or sees `WaitLedgerContinued` with the
+destination path and can retry against the new ledger. This carries one
+observation per wait, not a multi-signal queue; duplicate signals still follow
+the ordinary idempotency/conflict rules.
+
+The destination is a fresh `WaitLedger`, empty by default or seeded with the
+carried records, and can accept new waits immediately. The manifest and marker
+are separate fsync/rename commits, not one cross-directory transaction: a
+crash before the marker leaves the source authoritative and the destination
+an orphan; a crash after the marker leaves the destination authoritative.
+Callers must inspect `continued_to()` after an uncertain failure rather than
+blindly retrying into the same destination.
 
 Storage is deliberately narrower than "a directory path": every ancestor must
 be owned by root or the current user and must not be renameable by another
