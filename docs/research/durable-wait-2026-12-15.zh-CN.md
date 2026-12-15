@@ -2,7 +2,7 @@
 
 ## 结论
 
-Agent runtime 的等待不能实现为进程内 `sleep` 或轮询循环。崩溃后必须能回答：这个 run/step 在等什么、是否已经收到信号、定时器是否到期、重复信号是否与第一次相同。Northstar 的 `durable_wait.py` 把等待做成 append-only 的本地账本，提供 `create_wait()`、`wait_for_signal()`、`sleep_until()`、`signal()`、`cancel()`、`poll()`、`expire()`、`list_active()`、`reconcile()` 和 `recover()`；调用方释放 worker，由 supervisor 或下一次请求重新检查。
+Agent runtime 的等待不能实现为进程内 `sleep` 或轮询循环。崩溃后必须能回答：这个 run/step 在等什么、是否已经收到信号、定时器是否到期、重复信号是否与第一次相同。Northstar 的 `durable_wait.py` 把等待做成 append-only 的本地账本，提供 `create_wait()`、`wait_for_signal()`、`sleep_until()`、`signal()`（含 signal-with-start）、`cancel()`、`poll()`、`expire()`、`list_active()`、`reconcile()` 和 `recover()`；调用方释放 worker，由 supervisor 或下一次请求重新检查。
 
 这一层刻意不实现调度器、分布式队列或 exactly-once 信号投递。它是单机、显式、可恢复的等待状态，和 `durable-run` 的其余部分保持相同边界。信号只是“某件事发生了”的证据；是否允许继续仍由调用方的授权与策略决定。
 
@@ -78,6 +78,12 @@ head 是恢复承诺：格式合法但被截短到旧 JSONL 前缀的历史会 f
 
 `AgentLoop.run()`/`resume()` 在完整执行期间持有 `<evidence>.execution.lock` 的 `flock`，防止两个恢复者同时消费同一个已 signal 的审批等待并重复执行高风险 action。证据 append 仍使用短锁 `<evidence>.lock`。这是协作式本机串行化，不是外部效果幂等保证；宿主绕过 `AgentLoop` 直接调用 action 时，锁不提供保护。
 
+### 早到信号与 signal-with-start
+
+Restate 的 external events 文档明确说，signal 可以在 invocation 开始等待之前或之后到达，并把每个 resolution 持久化到被接收；Temporal 的 Signal-With-Start 也把“启动/定位目标 + 投递信号”做成一个操作。当前 Northstar 的 `signal()` 对不存在的 wait 抛 `WaitNotFound`，因此审批 webhook 在 loop 创建 wait 之前到达时会丢失唤醒；如果 wait 没有 deadline，最坏情况是永久等待。
+
+本切片已增加 `signal(..., deadline_at=..., create_if_missing=True)`：在锁内先写空 payload 的 waiting 记录，再写 signalled 转移；之后的 `wait_for_signal()` 用同一 identity 读取已 signalled 的 wait。`deadline_at` 参与 identity，因此调用方必须与 waiter 使用同一个 deadline；已有终态 wait 的 step 拒绝隐式重建，避免一个早到信号重置已经超时或取消的历史。它仍不授予执行权限：ActionGateway 仍要校验 approval token、审批人、input digest 和到期时间。当前 `AgentLoop` 仍要求创建时 `waiting`，已 signalled 的 wait 会以 `approval_wait_already_resolved` fail-closed；要把它接入审批路径，必须把 wait 绑定到 attempt 或显式 generation，防止上一轮的早到信号被下一轮复用。需要补的测试包括早到信号后 waiter 直接返回 signalled、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败后重试。
+
 ### 边界
 
 - 不做信号投递保证；信号是账本事实，不是消息队列。
@@ -90,14 +96,15 @@ head 是恢复承诺：格式合法但被截短到旧 JSONL 前缀的历史会 f
 
 ## 测试与验证
 
-`components/northstar-durable-run/tests/test_durable_wait.py` 51 项，覆盖：
+`components/northstar-durable-run/tests/test_durable_wait.py` 59 项，覆盖：
 
 - 信号创建/轮询/幂等、错误 signal、重复创建与冲突、timer 到期、deadline 后 signal 拒绝、取消、未知 wait、重开恢复、active 排序、批量 expire、时钟回拨、非法形状。
 - 权限、组可读、symlink 目录/文件/锁、FIFO、硬链接、缺失 POSIX 原语、有界锁超时。
 - 短写、零进度、部分写、ledger/head/directory `fsync` 成功后报错、head rename 成功后报错、目录层级 fsync、密封 head、记录/字节预算。
 - `recover()` 的未提交后缀截断、空账本清理、无 head 历史拒绝与显式重置、损坏/不匹配 head 拒绝、完全匹配不变。
 - 共享可写父目录拒绝、sticky 共享目录允许、目录替换检测、锁 token 替换检测。
-- 真实多进程 create/signal 竞争；两个恢复者并发只能执行一次高风险 action（在 `test_awaiting_approval.py`）。
+- 真实多进程 create/signal 竞争；signal-with-start 早到信号、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败重试。
+- 两个恢复者并发只能执行一次高风险 action（在 `test_awaiting_approval.py`）。
 
 验证命令与结果：
 
@@ -105,10 +112,10 @@ head 是恢复承诺：格式合法但被截短到旧 JSONL 前缀的历史会 f
 cd components/northstar-durable-run
 PYTHONPATH=. python3 -m unittest \
   tests.test_durable_wait tests.test_awaiting_approval tests.test_agent_loop -v
-Ran 77 tests ... OK
+Ran 86 tests ... OK
 
 PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py'
-Ran 605 tests in 15.927s
+Ran 614 tests in 15.845s
 OK (skipped=11)
 ```
 

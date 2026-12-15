@@ -271,6 +271,29 @@ class AwaitingApprovalTests(unittest.TestCase):
         self.assertEqual((wait.kind, wait.signal_name, wait.status),
                          ("signal", "approval", "waiting"))
 
+    def test_early_signal_with_start_is_not_adopted_by_the_loop(self):
+        ledger = self._ledger()
+        early = ledger.signal(
+            RUN.run_id,
+            "write",
+            "approval",
+            now=1_001,
+            payload={},
+            deadline_at=1_900,
+            create_if_missing=True,
+        )
+        self.assertEqual(early.status, "signalled")
+
+        # The loop still requires a waiting wait at creation. An already
+        # signalled wait may belong to an earlier attempt, so adopting it
+        # would replay an old wake-up into a new high-risk execution.
+        state, _ = self._run(lambda call: None, now=1_001, wait_ledger=ledger)
+        self.assertEqual(state.status, "failed")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(
+            self._events()[-1]["reason_code"], "approval_wait_already_resolved"
+        )
+
     def test_signal_is_not_an_approval_token(self):
         ledger = self._ledger()
         state, _ = self._run(lambda call: None, wait_ledger=ledger)

@@ -111,6 +111,182 @@ class WaitLedgerTests(unittest.TestCase):
             self.ledger.poll("run-1", "step-1", now=120).status, "waiting"
         )
 
+    def test_signal_with_start_is_observed_by_a_later_waiter(self) -> None:
+        early = self.ledger.signal(
+            "run-1",
+            "step-1",
+            "approval",
+            now=100,
+            payload={"approved": True, "by": "operator"},
+            deadline_at=200,
+            create_if_missing=True,
+        )
+        self.assertEqual(early.status, "signalled")
+        self.assertEqual(early.created_at, 100)
+        self.assertEqual(early.resolved_at, 100)
+        self.assertEqual(early.payload["by"], "operator")
+
+        late = self.ledger.wait_for_signal(
+            "run-1", "step-1", "approval", now=105, deadline_at=200
+        )
+        self.assertEqual(late, early)
+        self.assertEqual(self.ledger.poll("run-1", "step-1", now=106), early)
+
+    def test_signal_with_start_is_idempotent_only_with_the_same_payload(self) -> None:
+        first = self.ledger.signal(
+            "run-1",
+            "step-1",
+            "approval",
+            now=100,
+            payload={"n": 1},
+            deadline_at=200,
+            create_if_missing=True,
+        )
+        second = self.ledger.signal(
+            "run-1",
+            "step-1",
+            "approval",
+            now=101,
+            payload={"n": 1},
+            deadline_at=200,
+            create_if_missing=True,
+        )
+        self.assertEqual(first, second)
+        with self.assertRaises(WaitConflict):
+            self.ledger.signal(
+                "run-1",
+                "step-1",
+                "approval",
+                now=102,
+                payload={"n": 2},
+                deadline_at=200,
+                create_if_missing=True,
+            )
+
+    def test_signal_with_start_requires_the_waiters_deadline(self) -> None:
+        early = self.ledger.signal(
+            "run-1",
+            "step-1",
+            "approval",
+            now=100,
+            deadline_at=200,
+            create_if_missing=True,
+        )
+        with self.assertRaises(WaitMismatch):
+            self.ledger.wait_for_signal(
+                "run-1", "step-1", "approval", now=105, deadline_at=300
+            )
+        self.assertEqual(
+            self.ledger.wait_for_signal(
+                "run-1", "step-1", "approval", now=106, deadline_at=200
+            ),
+            early,
+        )
+
+    def test_signal_with_start_requires_the_active_waits_deadline(self) -> None:
+        self.ledger.wait_for_signal(
+            "run-1", "step-1", "approval", now=100, deadline_at=200
+        )
+        with self.assertRaises(WaitMismatch):
+            self.ledger.signal(
+                "run-1",
+                "step-1",
+                "approval",
+                now=105,
+                deadline_at=300,
+                create_if_missing=True,
+            )
+        with self.assertRaises(WaitMismatch):
+            self.ledger.signal(
+                "run-1",
+                "step-1",
+                "approval",
+                now=106,
+                create_if_missing=True,
+            )
+        self.assertEqual(
+            self.ledger.signal(
+                "run-1",
+                "step-1",
+                "approval",
+                now=107,
+                deadline_at=200,
+                create_if_missing=True,
+            ).status,
+            "signalled",
+        )
+
+    def test_signal_with_start_refuses_to_replace_terminal_history(self) -> None:
+        self.ledger.wait_for_signal(
+            "run-1", "step-1", "approval", now=100, deadline_at=150
+        )
+        self.assertEqual(
+            self.ledger.poll("run-1", "step-1", now=150).status, "timed_out"
+        )
+        with self.assertRaises(WaitConflict):
+            self.ledger.signal(
+                "run-1",
+                "step-1",
+                "approval",
+                now=160,
+                deadline_at=200,
+                create_if_missing=True,
+            )
+
+    def test_signal_with_start_deadline_requires_create_if_missing(self) -> None:
+        with self.assertRaisesRegex(WaitError, "create_if_missing"):
+            self.ledger.signal(
+                "run-1", "step-1", "approval", now=100, deadline_at=200
+            )
+
+    def test_signal_with_start_retries_after_a_failed_resolution_append(self) -> None:
+        original = self.ledger._append_locked
+        calls = 0
+
+        def flaky(directory_fd, record):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise WaitCommitUncertain("simulated resolution failure")
+            return original(directory_fd, record)
+
+        with mock.patch.object(self.ledger, "_append_locked", side_effect=flaky):
+            with self.assertRaises(WaitCommitUncertain):
+                self.ledger.signal(
+                    "run-1",
+                    "step-1",
+                    "approval",
+                    now=100,
+                    payload={"approved": True},
+                    deadline_at=200,
+                    create_if_missing=True,
+                )
+        self.assertEqual(calls, 2)
+        # The waiting record committed before the resolution append failed;
+        # a retry against a fresh instance resolves it instead of losing the
+        # early approval.
+        retried = WaitLedger(self.root).signal(
+            "run-1",
+            "step-1",
+            "approval",
+            now=101,
+            payload={"approved": True},
+            deadline_at=200,
+            create_if_missing=True,
+        )
+        self.assertEqual(retried.status, "signalled")
+        self.assertTrue(retried.signalled)
+
+    def test_records_without_source_remain_backward_compatible(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        document = json.loads(self.ledger.path.read_text(encoding="utf-8"))
+        self.assertNotIn("source", document)
+        reopened = WaitLedger(self.root)
+        self.assertEqual(reopened.poll("run-1", "step-1", now=101).status, "waiting")
+        document["source"] = "unknown"
+        with self.assertRaisesRegex(WaitError, "source"):
+            durable_wait.WaitRecord.from_dict(document)
+
     def test_timer_expires_at_its_deadline_and_is_idempotent(self) -> None:
         created = self.ledger.sleep_until("run-1", "step-1", 150, now=100)
         self.assertEqual(created.kind, "timer")

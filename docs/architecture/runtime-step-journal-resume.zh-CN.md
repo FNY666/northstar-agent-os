@@ -1049,6 +1049,6 @@ Queue/Dispatcher    投递层：谁在何时拿到可执行工作
 
 ### 当前实现状态
 
-`components/northstar-durable-run/durable_wait.py` 已实现等待账本、sealed head、显式 `recover()`、祖先目录校验和锁 token；`AgentLoop(..., wait_ledger=...)` 已实现 `step.awaiting_approval` marker、恢复前 wait gate、`WaitCommitUncertain` 后的一次恢复重试，以及跨进程执行锁。该路径属于 durable-run 的 AgentLoop，不是 runtime 的 `step_journal.py`。
+`components/northstar-durable-run/durable_wait.py` 已实现等待账本、sealed head、显式 `recover()`、祖先目录校验、锁 token 和 signal-with-start（早到信号在 waiter 创建 wait 前落账，但尚未绑定到 AgentLoop 的 attempt）；`AgentLoop(..., wait_ledger=...)` 已实现 `step.awaiting_approval` marker、恢复前 wait gate、`WaitCommitUncertain` 后的一次恢复重试，以及跨进程执行锁。该路径属于 durable-run 的 AgentLoop，不是 runtime 的 `step_journal.py`。
 
 `components/northstar-agent-runtime/step_journal.py` 仍是 runtime durable journal 的 Protocol，尚未增加 `wait_ref`；runtime 的审批等待跨进程恢复、`step.waiting` 到 WaitLedger 的正式映射、checkpoint 的 wait binding 都留待后续切片。因此当前不能宣称 runtime 层已经具备 durable approval wait，也不能宣称跨主机等待或分布式唤醒。

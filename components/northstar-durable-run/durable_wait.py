@@ -263,13 +263,18 @@ class WaitRecord:
     payload: dict[str, Any]
     payload_digest: str
     reason: str
+    # ``create`` is the ordinary waiter path.  ``signal_with_start`` marks a
+    # wait that an early signal created before its waiter arrived; keeping the
+    # source lets create_wait reject a waiter with a different deadline
+    # instead of silently starting a second, unsignalled wait.
+    source: str = "create"
 
     @property
     def terminal(self) -> bool:
         return self.status in TERMINAL_STATUSES
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "schema_version": SCHEMA_VERSION,
             "wait_id": self.wait_id,
             "run_id": self.run_id,
@@ -284,6 +289,9 @@ class WaitRecord:
             "payload_digest": self.payload_digest,
             "reason": self.reason,
         }
+        if self.source != "create":
+            result["source"] = self.source
+        return result
 
     @classmethod
     def from_dict(cls, value: Any) -> "WaitRecord":
@@ -304,7 +312,7 @@ class WaitRecord:
             "payload_digest",
             "reason",
         }
-        if set(value) != expected:
+        if set(value) - {"source"} != expected or expected - set(value):
             raise WaitError("wait record has unknown or missing fields")
         if value["schema_version"] != SCHEMA_VERSION:
             raise WaitError("wait record schema_version is unsupported")
@@ -343,6 +351,9 @@ class WaitRecord:
         if value["payload_digest"] != digest:
             raise WaitError("payload_digest does not match payload")
         reason = _require_reason(value["reason"])
+        source = value.get("source", "create")
+        if source not in {"create", "signal_with_start"}:
+            raise WaitError("source is invalid")
         if wait_id != _wait_id(run_id, step_id, kind, signal_name, deadline_at):
             raise WaitError("wait_id does not match its record")
 
@@ -379,6 +390,7 @@ class WaitRecord:
             payload=body,
             payload_digest=digest,
             reason=reason,
+            source=source,
         )
 
 
@@ -1489,6 +1501,21 @@ class WaitLedger:
                 if initial.payload_digest != digest:
                     raise WaitConflict("identical wait has a different creation payload")
                 return _decision(current)
+            for record in state.values():
+                if (
+                    record.run_id == run_id
+                    and record.step_id == step_id
+                    and record.kind == "signal"
+                    and record.signal_name == signal_name
+                    and record.status == WAIT_SIGNALLED
+                    and record.source == "signal_with_start"
+                ):
+                    # An early signal already resolved this step's wait.  A
+                    # waiter with a different deadline must not silently
+                    # create a second, unsignalled wait and lose the signal.
+                    raise WaitMismatch(
+                        "a signal-with-start wait exists with a different deadline"
+                    )
             active = self._active_for_step(state, run_id, step_id)
             if active is not None:
                 raise WaitConflict("step already has an active wait")
@@ -1560,6 +1587,8 @@ class WaitLedger:
         now: int,
         payload: Mapping[str, Any] | None = None,
         reason: str = "",
+        deadline_at: int | None = None,
+        create_if_missing: bool = False,
     ) -> WaitDecision:
         """Resolve a waiting step with a matching signal.
 
@@ -1567,17 +1596,66 @@ class WaitLedger:
         payload matches the first signal.  A deadline has strict precedence at
         its exact second: an arriving signal at or after the deadline records a
         timeout and is refused instead of silently winning a race.
+
+        ``create_if_missing`` is the signal-with-start form: if no wait exists
+        for the step, the ledger first records an empty-payload waiting wait
+        with the same identity a later :meth:`wait_for_signal` would use, then
+        resolves it with this signal.  A waiter that arrives later therefore
+        observes ``signalled`` instead of losing an early approval webhook.
+        ``deadline_at`` participates in the identity and must match the
+        waiter's deadline.  The signal still does not authorize an action;
+        only the caller's normal approval gate may do that.
         """
         run_id = _require_id(run_id, "run_id")
         step_id = _require_id(step_id, "step_id")
         signal_name = _require_signal(signal_name)
         now = _require_time(now, "now")
+        deadline_at = _optional_time(deadline_at, "deadline_at")
+        if deadline_at is not None and not create_if_missing:
+            raise WaitError("deadline_at requires create_if_missing=True")
+        if create_if_missing and deadline_at is not None and deadline_at <= now:
+            raise WaitError("deadline_at must be later than now")
         body, digest = _payload(payload)
         reason = _require_reason(reason)
         with self._locked() as directory_fd:
             state = self._state_locked(directory_fd)
             active = self._active_for_step(state, run_id, step_id)
             if active is None:
+                if create_if_missing:
+                    wait_id = _wait_id(
+                        run_id, step_id, "signal", signal_name, deadline_at
+                    )
+                    current = state.get(wait_id)
+                    if current is not None:
+                        if current.status == WAIT_SIGNALLED and current.payload_digest == digest:
+                            return _decision(current)
+                        raise WaitConflict("wait is already resolved")
+                    if self._latest_for_step(state, run_id, step_id) is not None:
+                        raise WaitConflict("step already has a resolved wait")
+                    watermark = self._step_watermark(state, run_id, step_id)
+                    if watermark is not None and now < watermark:
+                        raise WaitError("clock moved backwards while creating a wait")
+                    empty_body, empty_digest = _payload(None)
+                    record = WaitRecord(
+                        wait_id=wait_id,
+                        run_id=run_id,
+                        step_id=step_id,
+                        kind="signal",
+                        signal_name=signal_name,
+                        created_at=now,
+                        deadline_at=deadline_at,
+                        status=WAIT_WAITING,
+                        resolved_at=None,
+                        payload=empty_body,
+                        payload_digest=empty_digest,
+                        reason="",
+                        source="signal_with_start",
+                    )
+                    created = self._append_locked(directory_fd, record)
+                    resolved = self._transition(
+                        created, WAIT_SIGNALLED, now, body, reason=reason
+                    )
+                    return _decision(self._append_locked(directory_fd, resolved))
                 resolved = [
                     record
                     for record in state.values()
@@ -1601,6 +1679,8 @@ class WaitLedger:
                 raise WaitConflict("wait is already resolved")
             if active.kind != "signal" or active.signal_name != signal_name:
                 raise WaitMismatch("signal does not match the active wait")
+            if create_if_missing and active.deadline_at != deadline_at:
+                raise WaitMismatch("signal deadline does not match the active wait")
             if active.deadline_at is not None and now >= active.deadline_at:
                 expired = self._transition(
                     active, WAIT_TIMED_OUT, now, {}, reason="deadline elapsed"
@@ -1817,6 +1897,7 @@ class WaitLedger:
             payload=body,
             payload_digest=digest,
             reason=reason,
+            source=current.source,
         )
         # Use schema parsing as the single source of truth for terminal rules.
         return WaitRecord.from_dict(record.to_dict())

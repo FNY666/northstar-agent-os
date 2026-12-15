@@ -117,6 +117,20 @@ duplicate signal is idempotent only with the same payload digest. The ledger
 does not schedule anything: a caller or supervisor looks again after the
 deadline or when a signal arrives.
 
+`signal(..., deadline_at=..., create_if_missing=True)` is the
+signal-with-start form. If no wait exists, the ledger first records an
+empty-payload waiting wait with the same identity a later `wait_for_signal`
+would use, then resolves it with the signal. An approval webhook that arrives
+before a waiter creates its wait is therefore observed as `signalled`, not
+lost. The `AgentLoop` approval path is narrower: it still requires a
+`waiting` wait at creation and treats an already-signalled wait as
+`approval_wait_already_resolved`; binding signal-with-start to an attempt or
+explicit wait generation is future work. `deadline_at` participates in the
+identity and must match both the waiter and any active wait; a signalled
+signal-with-start wait with a different deadline is rejected instead of
+starting a second, unsignalled wait. The signal remains a wake-up, never an
+authorization.
+
 Every append is bound by a sealed `waits.head`
 (`northstar.durable-wait-head.v1`) carrying the committed byte count, record
 count and SHA-256. A syntactically valid JSONL prefix without that exact head

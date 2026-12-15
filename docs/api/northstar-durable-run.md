@@ -100,7 +100,7 @@ Append-only wait records under one private, local directory.
   - Convenience wrapper around :meth:`create_wait`.
 - `sleep_until(run_id: str, step_id: str, deadline_at: int, *, now: int, payload: Mapping[str, Any] | None=None)`
   - Create a timer wait; the caller releases its worker until the deadline.
-- `signal(run_id: str, step_id: str, signal_name: str, *, now: int, payload: Mapping[str, Any] | None=None, reason: str='')`
+- `signal(run_id: str, step_id: str, signal_name: str, *, now: int, payload: Mapping[str, Any] | None=None, reason: str='', deadline_at: int | None=None, create_if_missing: bool=False)`
   - Resolve a waiting step with a matching signal.
 - `cancel(run_id: str, step_id: str, *, now: int, reason: str='')`
   - Resolve a waiting step without a signal (operator cancellation).
