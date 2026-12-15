@@ -48,6 +48,7 @@ py-modules = [
     "repo_read",
     "runner",
     "runtime_journal",
+    "wait_journal",
     "tool_ledger",
     "tool_allowlist",
     "tool_receipt",

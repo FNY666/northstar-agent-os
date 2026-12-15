@@ -90,6 +90,14 @@ Restate 的 external events 文档明确说，signal 可以在 invocation 开始
 
 本切片已增加 `signal(..., deadline_at=..., create_if_missing=True)`：在锁内先写空 payload 的 waiting 记录，再写 signalled 转移；之后的 `wait_for_signal()` 用同一 identity 读取已 signalled 的 wait。`deadline_at` 参与 identity，因此调用方必须与 waiter 使用同一个 deadline；已有终态 wait 的 step 拒绝隐式重建，避免一个早到信号重置已经超时或取消的历史。它仍不授予执行权限：ActionGateway 仍要校验 approval token、审批人、input digest 和到期时间。当前 `AgentLoop` 仍要求创建时 `waiting`，已 signalled 的同 generation wait 会以 `approval_wait_already_resolved` fail-closed；generation 让不同轮次不会互相复用，但“在 waiter 创建前到达的当前轮信号”尚未接入 loop。要安全接入，需要宿主提供明确的轮次/attempt 选择，而不是让 loop 猜测早到信号属于哪一轮。需要补的测试包括早到信号后 waiter 直接返回 signalled、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败后重试。
 
+### WaitRef 与 runtime journal 绑定
+
+`WaitRef`（`northstar.durable-wait-ref.v1`）是等待账本面向 journal 的不可变引用，包含 run、step、`wait_id`、generation、kind、signal name、deadline、`deadline_digest`、turn 和 attempt。它不复制 `WaitDecision` 的可变 status/payload，因此不能被当作“等待已经 signalled”或“允许执行”的证据；恢复仍要 `reconcile()` 后逐字段比较。`preview_wait()` 只派生引用，不写账本；`reference()` 只读最新记录，不触发 timeout 转移。
+
+`WaitJournalBridge` 把顺序写死为：先追加 `step.waiting`（带 `wait_ref`），再创建同 identity 的 wait。journal 追加失败时账本完全不写；wait 创建失败时 marker 保留为证据，后续恢复必须 fail-closed，不能重新派发 action。只有可证明的 `WaitCommitUncertain` 才允许 `recover()` 后用同一 identity 重试一次。`RuntimeJournal.wait_ref()` 读回 marker，`resume_wait()` 用 `reconcile()` 做只读比较，缺失、step/generation/signal/deadline 任一不匹配都拒绝。checkpoint 可以携带同一引用，`verify_checkpoint_binding(..., expected_wait_ref=...)` 会拒绝被替换或伪造的引用。
+
+这仍是单机绑定，不提供 dispatcher、租约协议、跨主机 fencing 或 exactly-once；也不把 runtime 的 retry `step.waiting` 自动变成 durable approval wait。runtime 的 `StepJournal` 协议只增加了可选 `wait_ref`，现有 retry/compaction 路径不传它，旧事件字节不变。
+
 ### 边界
 
 - 不做信号投递保证；信号是账本事实，不是消息队列。
@@ -111,6 +119,7 @@ Restate 的 external events 文档明确说，signal 可以在 invocation 开始
 - 共享可写父目录拒绝、sticky 共享目录允许、目录替换检测、锁 token 替换检测。
 - 真实多进程 create/signal 竞争；signal-with-start 早到信号、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败重试；cancel_run 批量取消、到期优先级和时钟回拨；health 的空账本/正常/未提交后缀/无 head 历史分类与不修改断言；generation 的多轮身份、跨 generation 活动冲突、按 generation 定位 signal-with-start、边界校验和旧记录兼容。
 - 两个恢复者并发只能执行一次高风险 action（在 `test_awaiting_approval.py`）。
+- `test_wait_journal.py` 10 项：WaitRef 往返与篡改拒绝、preview 只读、journal 记录/读回、turn/attempt 不匹配拒绝、checkpoint 引用验证、bridge 的 begin/resume、journal 失败不创建 wait、marker 无账本记录 fail-closed、过期 deadline 不写 marker、提交不确定恢复重试、checkpoint 缺失 wait 拒绝。
 
 验证命令与结果：
 
@@ -118,11 +127,15 @@ Restate 的 external events 文档明确说，signal 可以在 invocation 开始
 cd components/northstar-durable-run
 PYTHONPATH=. python3 -m unittest \
   tests.test_durable_wait tests.test_awaiting_approval tests.test_agent_loop -v
-Ran 98 tests ... OK
+Ran 100 tests ... OK
 
 PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py'
-Ran 626 tests in 15.928s
+Ran 638 tests in 16.089s
 OK (skipped=11)
+
+cd ../northstar-agent-runtime
+PYTHONPATH=.:tests:../northstar-durable-run python3 -m unittest tests.test_runtime_step_journal
+Ran 41 tests ... OK
 ```
 
 `python3 tests/docbuild.py build` 与 `verify` 通过，`durable_wait` 已加入 durable-run 的公开 API manifest；`git diff --check` 无输出。

@@ -28,6 +28,7 @@ from durable_contract import (
     EventContract,
     RunContract,
 )
+from durable_wait import WaitError, WaitRef
 from event_store import EventStore
 from runner import LeaseManager
 from tool_ledger import ToolEffectLedger
@@ -52,6 +53,28 @@ def _digest(value: Any) -> str:
     return "sha256:" + hashlib.sha256(_canonical_json(value)).hexdigest()
 
 
+def _require_wait_ref(
+    value: Any,
+    *,
+    run_id: str,
+    turn: int | None = None,
+    attempt: int | None = None,
+) -> dict[str, Any]:
+    """Validate a journal wait reference and return its canonical form."""
+    if not isinstance(value, Mapping):
+        raise RuntimeJournalError("wait_ref must be a mapping")
+    try:
+        ref = WaitRef.from_dict(
+            dict(value),
+            expected_run_id=run_id,
+            expected_turn=turn,
+            expected_attempt=attempt,
+        )
+    except WaitError as error:
+        raise RuntimeJournalError(f"wait_ref is invalid: {error}") from error
+    return ref.to_dict()
+
+
 def _require_positive_int(value: Any, field: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise RuntimeJournalError(f"{field} must be a positive integer")
@@ -64,6 +87,7 @@ def verify_checkpoint_binding(
     run_id: str,
     sequence: int,
     head_digest: str,
+    expected_wait_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify a checkpoint's durable binding without opening a writer.
 
@@ -89,7 +113,8 @@ def verify_checkpoint_binding(
     path = Path(directory).absolute() / run_id / "events.jsonl"
     if not path.is_file():
         raise RuntimeJournalError("parent journal does not exist")
-    history = EventStore(path).read_history(run_id)
+    store = EventStore(path)
+    history = store.read_history(run_id)
     for event in history:
         if event.sequence != sequence:
             continue
@@ -98,12 +123,41 @@ def verify_checkpoint_binding(
             raise RuntimeJournalError(
                 "checkpoint durable binding digest does not match the parent journal"
             )
-        return {
+        result = {
             "run_id": run_id,
             "sequence": event.sequence,
             "head_digest": actual,
             "event_type": event.event_type,
         }
+        try:
+            raw_payload = store.read_blob(event)
+        except ValueError as error:
+            raise RuntimeJournalError(
+                "checkpoint durable binding payload cannot be read"
+            ) from error
+        payload: dict[str, Any] | None = None
+        if raw_payload is not None:
+            try:
+                decoded = json.loads(raw_payload.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise RuntimeJournalError(
+                    "checkpoint durable binding payload is not valid JSON"
+                ) from error
+            if not isinstance(decoded, dict):
+                raise RuntimeJournalError(
+                    "checkpoint durable binding payload must be an object"
+                )
+            payload = decoded
+        wait_ref = payload.get("wait_ref") if payload is not None else None
+        if wait_ref is not None:
+            result["wait_ref"] = _require_wait_ref(wait_ref, run_id=run_id)
+        if expected_wait_ref is not None:
+            expected = _require_wait_ref(expected_wait_ref, run_id=run_id)
+            if result.get("wait_ref") != expected:
+                raise RuntimeJournalError(
+                    "checkpoint durable binding wait_ref does not match"
+                )
+        return result
     raise RuntimeJournalError(
         "checkpoint durable binding sequence is missing from the parent journal"
     )
@@ -536,19 +590,60 @@ class RuntimeJournal:
             )
 
     def turn_waiting(
-        self, *, turn: int, attempt: int, payload: Mapping[str, Any]
+        self,
+        *,
+        turn: int,
+        attempt: int,
+        payload: Mapping[str, Any],
+        wait_ref: Mapping[str, Any] | None = None,
     ) -> None:
         self._require_turn(turn, attempt)
         with self._lock:
             self._require_run_started()
+            body = self._turn_payload(turn, attempt, payload)
+            if wait_ref is not None:
+                body["wait_ref"] = _require_wait_ref(
+                    wait_ref,
+                    run_id=self.run.run_id,
+                    turn=turn,
+                    attempt=attempt,
+                )
             self._append(
                 "step.waiting",
                 "waiting",
                 "waiting",
                 f"turn:{turn}",
                 self._turn_key(turn, attempt, "waiting"),
-                self._turn_payload(turn, attempt, payload),
+                body,
             )
+
+    def wait_ref(self, *, turn: int, attempt: int) -> dict[str, Any] | None:
+        """Return the latest durable wait reference for one turn attempt.
+
+        The lookup is read-only and ignores retry ``step.waiting`` events that
+        do not carry a ``wait_ref``.  A malformed reference fails closed
+        instead of being treated as absent.
+        """
+        self._require_turn(turn, attempt)
+        with self._lock:
+            for event in reversed(self._history()):
+                if event.event_type != "step.waiting":
+                    continue
+                if event.step_id != f"turn:{turn}":
+                    continue
+                payload = self._event_payload(event)
+                if payload.get("attempt") != attempt:
+                    continue
+                raw_ref = payload.get("wait_ref")
+                if raw_ref is None:
+                    continue
+                return _require_wait_ref(
+                    raw_ref,
+                    run_id=self.run.run_id,
+                    turn=turn,
+                    attempt=attempt,
+                )
+        return None
 
     def turn_finished(
         self, *, turn: int, attempt: int, payload: Mapping[str, Any]
@@ -1069,6 +1164,7 @@ class RuntimeJournal:
         transcript_digest: str,
         sequence_before: int | None = None,
         payload: Mapping[str, Any],
+        wait_ref: Mapping[str, Any] | None = None,
     ) -> None:
         if not isinstance(checkpoint_id, str) or not checkpoint_id:
             raise RuntimeJournalError("checkpoint_id must be a non-empty string")
@@ -1097,6 +1193,10 @@ class RuntimeJournal:
                 "transcript_digest": transcript_digest,
                 "sequence_before": sequence_before,
             }
+            if wait_ref is not None:
+                body["wait_ref"] = _require_wait_ref(
+                    wait_ref, run_id=self.run.run_id
+                )
             self._append(
                 "checkpoint.created",
                 "running",

@@ -84,6 +84,16 @@ The caller's next move: continue, or release the worker and look later.
 
 - `resolved` (property)
 - `signalled` (property)
+#### `WaitRef`
+
+A journal-facing, immutable reference to one durable wait.
+
+- `digest` (property)
+- `to_dict()`
+- `from_decision(decision: WaitDecision, *, turn: int, attempt: int)`
+- `from_dict(value: Any, *, expected_run_id: str | None=None, expected_turn: int | None=None, expected_attempt: int | None=None)`
+- `matches(decision: WaitDecision)`
+  - Return whether a reconciled decision is the wait this ref names.
 #### `WaitRecovery`
 
 What an explicit :meth:`WaitLedger.recover` changed, if anything.
@@ -105,6 +115,10 @@ Append-only wait records under one private, local directory.
   - Convenience wrapper around :meth:`create_wait`.
 - `sleep_until(run_id: str, step_id: str, deadline_at: int, *, now: int, payload: Mapping[str, Any] | None=None, generation: int=0)`
   - Create a timer wait; the caller releases its worker until the deadline.
+- `preview_wait(run_id: str, step_id: str, *, kind: str, turn: int, attempt: int, signal_name: str | None=None, deadline_at: int | None=None, generation: int=0, now: int | None=None)`
+  - Derive a journal reference without writing to the ledger.
+- `reference(run_id: str, step_id: str, *, turn: int, attempt: int, generation: int=0)`
+  - Return a reference for the latest persisted wait, without mutation.
 - `signal(run_id: str, step_id: str, signal_name: str, *, now: int, payload: Mapping[str, Any] | None=None, reason: str='', deadline_at: int | None=None, create_if_missing: bool=False, generation: int=0)`
   - Resolve a waiting step with a matching signal.
 - `cancel(run_id: str, step_id: str, *, now: int, reason: str='', generation: int=0)`
@@ -264,7 +278,7 @@ Direct (host-side) durable journal for the runtime's turn/tool lifecycle.
 
 The runtime journal could not be opened or updated safely.
 
-#### `verify_checkpoint_binding(directory: str | Path, *, run_id: str, sequence: int, head_digest: str)`
+#### `verify_checkpoint_binding(directory: str | Path, *, run_id: str, sequence: int, head_digest: str, expected_wait_ref: Mapping[str, Any] | None=None)`
 
 Verify a checkpoint's durable binding without opening a writer.
 
@@ -285,7 +299,9 @@ Write one fresh runtime run's events under ``directory/<run_id>``.
   - Create and start a fresh run in one call.
 - `run_started(*, payload: Mapping[str, Any] | None=None)`
 - `turn_started(*, turn: int, attempt: int, payload: Mapping[str, Any])`
-- `turn_waiting(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_waiting(*, turn: int, attempt: int, payload: Mapping[str, Any], wait_ref: Mapping[str, Any] | None=None)`
+- `wait_ref(*, turn: int, attempt: int)`
+  - Return the latest durable wait reference for one turn attempt.
 - `turn_finished(*, turn: int, attempt: int, payload: Mapping[str, Any])`
 - `turn_failed(*, turn: int, attempt: int, payload: Mapping[str, Any])`
 - `tool_planned(*, step: Any, input_digest: str, payload: Mapping[str, Any])`
@@ -305,12 +321,39 @@ Write one fresh runtime run's events under ``directory/<run_id>``.
 - `replay_tool_result(*, tool_call_id: str)`
   - Read a completed result from the effect ledger's replay cache.
 - `tool_failed(*, step: Any, attempt: int, error_class: str, ambiguous: bool, payload: Mapping[str, Any])`
-- `checkpoint_created(*, checkpoint_id: str, record_index: int, transcript_digest: str, sequence_before: int | None=None, payload: Mapping[str, Any])`
+- `checkpoint_created(*, checkpoint_id: str, record_index: int, transcript_digest: str, sequence_before: int | None=None, payload: Mapping[str, Any], wait_ref: Mapping[str, Any] | None=None)`
 - `finish_run(*, payload: Mapping[str, Any])`
 - `fail_run(*, payload: Mapping[str, Any])`
 - `cancel_run(*, payload: Mapping[str, Any])`
 - `close()`
   - Stop heartbeating and release this owner's lease, if held.
+### `wait_journal`
+
+Source: `components/northstar-durable-run/wait_journal.py`
+
+Bridge a durable wait ledger to the runtime's turn journal.
+
+#### `WaitJournalError`
+
+A wait and its runtime-journal marker could not be bound safely.
+
+#### `WaitJournalBinding`
+
+The journal head and wait reference written by :meth:`begin_wait`.
+
+- `to_dict()`
+#### `WaitJournalBridge`
+
+Bind one local ``WaitLedger`` to one ``RuntimeJournal`` run.
+
+- `begin_wait(run_id: str, step_id: str, *, turn: int, attempt: int, now: int, kind: str='signal', signal_name: str | None=None, deadline_at: int | None=None, generation: int=0, payload: Mapping[str, Any] | None=None)`
+  - Write the journal marker first, then create the matching wait.
+- `begin_approval(run_id: str, step_id: str, *, turn: int, attempt: int, now: int, deadline_at: int | None=None, generation: int=0, payload: Mapping[str, Any] | None=None)`
+  - Convenience wrapper for the fixed ``approval`` signal name.
+- `resume_wait(run_id: str, step_id: str, *, turn: int, attempt: int)`
+  - Read the marker, reconcile the ledger, and compare identities.
+- `record_checkpoint(ref: WaitRef | Mapping[str, Any], *, checkpoint_id: str, record_index: int, transcript_digest: str, sequence_before: int | None=None, payload: Mapping[str, Any] | None=None)`
+  - Bind a checkpoint to a wait that still reconciles to the same identity.
 ### `verifier`
 
 Source: `components/northstar-durable-run/verifier.py`

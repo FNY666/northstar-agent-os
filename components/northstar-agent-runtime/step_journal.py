@@ -135,7 +135,12 @@ class StepJournal(Protocol):
     ) -> None: ...
 
     def turn_waiting(
-        self, *, turn: int, attempt: int, payload: Mapping[str, Any]
+        self,
+        *,
+        turn: int,
+        attempt: int,
+        payload: Mapping[str, Any],
+        wait_ref: Mapping[str, Any] | None = None,
     ) -> None: ...
 
     def turn_finished(
@@ -264,7 +269,14 @@ class NullStepJournal:
     def turn_started(self, *, turn: int, attempt: int, payload: Mapping[str, Any]) -> None:
         return None
 
-    def turn_waiting(self, *, turn: int, attempt: int, payload: Mapping[str, Any]) -> None:
+    def turn_waiting(
+        self,
+        *,
+        turn: int,
+        attempt: int,
+        payload: Mapping[str, Any],
+        wait_ref: Mapping[str, Any] | None = None,
+    ) -> None:
         return None
 
     def turn_finished(self, *, turn: int, attempt: int, payload: Mapping[str, Any]) -> None:

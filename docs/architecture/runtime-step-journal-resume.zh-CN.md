@@ -1037,9 +1037,9 @@ Queue/Dispatcher    投递层：谁在何时拿到可执行工作
 - `Supervisor` 只决定“现在该不该看这个等待”，不决定“这个等待是否允许执行”。
 - `Queue/Dispatcher` 只决定“谁来执行”，不能绕过 `ActionGateway` 的审批、策略和幂等校验。
 
-### `step.waiting` 的正式绑定设计（后续切片）
+### `step.waiting` 的正式绑定设计
 
-当前 runtime 的 `step.waiting` 只用于 provider retry/recovery，payload 是 `reason`、`attempt`、`next_attempt`，没有 durable wait 引用。正式接入时应采用以下顺序：
+当前 runtime 的 retry `step.waiting` 仍只用于 provider retry/recovery，payload 是 `reason`、`attempt`、`next_attempt`，没有 durable wait 引用。宿主侧桥接已经实现以下顺序：
 
 1. 高风险 action 返回“等待审批”时，先由 journal 写 `step.waiting`，payload 增加 `wait_ref`：`schema`、`wait_id`、`signal_name`、`deadline_digest`，并绑定当前 attempt。
 2. 再创建 `WaitLedger` 记录（空 payload，signal 名称固定为 `approval`）。两步不是跨文件事务；先写 journal marker、后创建 wait，崩溃在中间时恢复必须 fail-closed，而不是重新派发 action。
@@ -1049,6 +1049,8 @@ Queue/Dispatcher    投递层：谁在何时拿到可执行工作
 
 ### 当前实现状态
 
-`components/northstar-durable-run/durable_wait.py` 已实现等待账本、sealed head、显式 `recover()`、祖先目录校验、锁 token 和 signal-with-start（早到信号在 waiter 创建 wait 前落账，但尚未绑定到 AgentLoop 的 attempt）；`AgentLoop(..., wait_ledger=...)` 已实现 `step.awaiting_approval` marker、恢复前 wait gate、`WaitCommitUncertain` 后的一次恢复重试，以及跨进程执行锁。该路径属于 durable-run 的 AgentLoop，不是 runtime 的 `step_journal.py`。
+`components/northstar-durable-run/durable_wait.py` 已实现等待账本、sealed head、显式 `recover()`、祖先目录校验、锁 token、generation 和 signal-with-start（早到信号在 waiter 创建 wait 前落账，但尚未绑定到 AgentLoop 的 attempt）；`AgentLoop(..., wait_ledger=...)` 已实现 `step.awaiting_approval` marker、恢复前 wait gate、`WaitCommitUncertain` 后的一次恢复重试、多轮 approval generation 和跨进程执行锁。该路径属于 durable-run 的 AgentLoop，不是 runtime 的 `step_journal.py`。
 
-`components/northstar-agent-runtime/step_journal.py` 仍是 runtime durable journal 的 Protocol，尚未增加 `wait_ref`；runtime 的审批等待跨进程恢复、`step.waiting` 到 WaitLedger 的正式映射、checkpoint 的 wait binding 都留待后续切片。因此当前不能宣称 runtime 层已经具备 durable approval wait，也不能宣称跨主机等待或分布式唤醒。
+`components/northstar-durable-run/wait_journal.py` 新增 `WaitRef`（`northstar.durable-wait-ref.v1`）和 `WaitJournalBridge`：先写 `step.waiting` 的 `wait_ref`，再创建同 identity 的 wait；`RuntimeJournal.wait_ref()` 读回引用，`resume_wait()` 用 `reconcile()` 只读比较，`checkpoint_created(..., wait_ref=...)` 和 `verify_checkpoint_binding(..., expected_wait_ref=...)` 提供 checkpoint 绑定。journal 追加失败不会创建 wait；marker 存在但账本缺失时 fail-closed；可证明的 `WaitCommitUncertain` 才允许恢复后同一 identity 重试一次。
+
+`components/northstar-agent-runtime/step_journal.py` 的 Protocol 已增加可选 `wait_ref`，但 runtime 的 retry/compaction 路径不传它，审批等待跨进程恢复仍未接入 runtime loop。因此当前不能宣称 runtime 层已经具备端到端 durable approval wait，也不能宣称跨主机等待或分布式唤醒。

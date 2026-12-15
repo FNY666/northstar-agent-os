@@ -8034,7 +8034,7 @@ The loop-facing journal API. Implementations may be in-process or IPC.
 - `start_run(*, metadata: Mapping[str, Any])`
 - `run_started(*, payload: Mapping[str, Any])`
 - `turn_started(*, turn: int, attempt: int, payload: Mapping[str, Any])`
-- `turn_waiting(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_waiting(*, turn: int, attempt: int, payload: Mapping[str, Any], wait_ref: Mapping[str, Any] | None=None)`
 - `turn_finished(*, turn: int, attempt: int, payload: Mapping[str, Any])`
 - `turn_failed(*, turn: int, attempt: int, payload: Mapping[str, Any])`
 - `tool_planned(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`
@@ -8061,7 +8061,7 @@ The no-durable implementation: every operation is a no-op.
 - `start_run(*, metadata: Mapping[str, Any])`
 - `run_started(*, payload: Mapping[str, Any])`
 - `turn_started(*, turn: int, attempt: int, payload: Mapping[str, Any])`
-- `turn_waiting(*, turn: int, attempt: int, payload: Mapping[str, Any])`
+- `turn_waiting(*, turn: int, attempt: int, payload: Mapping[str, Any], wait_ref: Mapping[str, Any] | None=None)`
 - `turn_finished(*, turn: int, attempt: int, payload: Mapping[str, Any])`
 - `turn_failed(*, turn: int, attempt: int, payload: Mapping[str, Any])`
 - `tool_planned(*, step: ToolStep, input_digest: str, payload: Mapping[str, Any])`

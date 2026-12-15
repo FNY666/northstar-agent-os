@@ -187,6 +187,25 @@ trusted-filesystem boundary: it does not identify NFS/CIFS/FUSE, and a
 same-UID process that continuously rewrites a private directory is outside
 the threat model. Keep the ledger root outside the agent workspace.
 
+`WaitRef` (`northstar.durable-wait-ref.v1`) is the journal-facing identity of
+one wait: run, step, wait id, generation, kind, signal name, deadline,
+`deadline_digest`, and the runtime turn/attempt. It deliberately does not copy
+the mutable status or payload; recovery must call `reconcile()` and compare the
+returned decision. `preview_wait()` derives the reference without writing, and
+`reference()` reads the latest persisted wait without transitioning it.
+
+`WaitJournalBridge` (`wait_journal.py`) makes the ordering explicit. It first
+appends `step.waiting` with the reference, then creates the matching ledger
+wait. If the journal append fails, no wait is created. If wait creation fails
+after the marker, the marker stays as evidence and a later resume fails closed
+instead of redispatching the action; a provably uncertain append is recovered
+and retried once with the same identity. `RuntimeJournal.wait_ref()` reads the
+marker back, and `resume_wait()` reconciles the ledger read-only and rejects a
+missing wait, a different step, generation, signal or deadline. A checkpoint
+can carry the same reference, and `verify_checkpoint_binding(...,
+expected_wait_ref=...)` rejects a mismatch. The bridge does not add a
+dispatcher, lease protocol, cross-host fencing or exactly-once delivery.
+
 `AgentLoop(..., wait_ledger=...)` writes `step.awaiting_approval` with a
 `wait_signal_name` marker, then creates an empty-payload wait. On resume a
 marker requires the ledger: `waiting` returns without invoking the action;
@@ -274,6 +293,15 @@ appends `tool.completed`; `fail_effect()` never caches a result. A journal
 append failure before a handler runs aborts the batch instead of executing an
 unrecorded effect. `RuntimeJournal.binding()` exposes the checkpoint-facing
 head plus bounded `completed_tools`/`ambiguous_tools` summaries.
+
+`turn_waiting(..., wait_ref=...)` stores a validated `WaitRef` in the
+`step.waiting` payload and rejects a reference whose run, turn or attempt does
+not match the event. `wait_ref(turn, attempt)` reads it back; retry waits that
+do not carry a reference remain valid and are ignored by the lookup.
+`checkpoint_created(..., wait_ref=...)` records the same reference, and
+`verify_checkpoint_binding()` can require an expected reference when a fork or
+resume opens the parent journal. This is a binding to the wait identity, not a
+claim that the wait is authorized to execute.
 
 ### Crash benchmark
 

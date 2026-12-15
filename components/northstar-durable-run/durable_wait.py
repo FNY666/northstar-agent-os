@@ -48,6 +48,7 @@ except ImportError:  # pragma: no cover - platform dependent
     fcntl = None  # type: ignore[assignment]
 
 SCHEMA_VERSION = "northstar.durable-wait.v1"
+WAIT_REF_SCHEMA = "northstar.durable-wait-ref.v1"
 HEAD_SCHEMA_VERSION = "northstar.durable-wait-head.v1"
 _LEDGER_FILE = "waits.jsonl"
 _LOCK_FILE = ".waits.lock"
@@ -153,6 +154,12 @@ def _require_signal(value: Any) -> str:
 def _require_time(value: Any, field: str) -> int:
     if type(value) is not int or value < 0:
         raise WaitError(f"{field} must be a non-negative integer")
+    return value
+
+
+def _require_positive(value: Any, field: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise WaitError(f"{field} must be a positive integer")
     return value
 
 
@@ -447,6 +454,199 @@ class WaitDecision:
     @property
     def signalled(self) -> bool:
         return self.status == WAIT_SIGNALLED
+
+
+def _deadline_digest(
+    wait_id: str, generation: int, deadline_at: int | None
+) -> str:
+    """Bind a deadline to the exact wait identity without exposing a clock.
+
+    ``wait_id`` already includes the deadline, so this digest is redundant for
+    identity derivation.  It exists so a journal or checkpoint can carry a
+    compact value that is cheap to compare and cannot be changed to another
+    deadline while keeping the same wait id.
+    """
+    return "sha256:" + hashlib.sha256(
+        _canonical_json(
+            {
+                "wait_id": wait_id,
+                "generation": generation,
+                "deadline_at": deadline_at,
+            }
+        )
+    ).hexdigest()
+
+
+@dataclass(frozen=True)
+class WaitRef:
+    """A journal-facing, immutable reference to one durable wait.
+
+    The reference is deliberately smaller than a :class:`WaitDecision`: it
+    names the wait and binds its identity to a runtime turn/attempt, but it
+    does not copy the mutable status or payload.  Recovery must still call
+    :meth:`WaitLedger.reconcile` and compare the returned decision; a journal
+    reference is evidence of which wait was intended, never permission to
+    execute.
+
+    ``deadline_digest`` and ``ref_digest`` make accidental or hand-edited
+    mismatches fail closed.  ``ref_digest`` covers the complete reference
+    body, including ``deadline_digest``.
+    """
+
+    run_id: str
+    step_id: str
+    wait_id: str
+    generation: int
+    kind: str
+    signal_name: str | None
+    deadline_at: int | None
+    deadline_digest: str
+    turn: int
+    attempt: int
+    schema: str = WAIT_REF_SCHEMA
+
+    def _body(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "run_id": self.run_id,
+            "step_id": self.step_id,
+            "wait_id": self.wait_id,
+            "generation": self.generation,
+            "kind": self.kind,
+            "signal_name": self.signal_name,
+            "deadline_at": self.deadline_at,
+            "deadline_digest": self.deadline_digest,
+            "turn": self.turn,
+            "attempt": self.attempt,
+        }
+
+    @property
+    def digest(self) -> str:
+        return "sha256:" + hashlib.sha256(
+            _canonical_json(self._body())
+        ).hexdigest()
+
+    def to_dict(self) -> dict[str, Any]:
+        result = self._body()
+        result["ref_digest"] = self.digest
+        return result
+
+    @classmethod
+    def from_decision(
+        cls, decision: WaitDecision, *, turn: int, attempt: int
+    ) -> "WaitRef":
+        if not isinstance(decision, WaitDecision):
+            raise WaitError("decision must be a WaitDecision")
+        turn = _require_positive(turn, "turn")
+        attempt = _require_positive(attempt, "attempt")
+        return cls(
+            run_id=decision.run_id,
+            step_id=decision.step_id,
+            wait_id=decision.wait_id,
+            generation=decision.generation,
+            kind=decision.kind,
+            signal_name=decision.signal_name,
+            deadline_at=decision.deadline_at,
+            deadline_digest=_deadline_digest(
+                decision.wait_id, decision.generation, decision.deadline_at
+            ),
+            turn=turn,
+            attempt=attempt,
+        )
+
+    @classmethod
+    def from_dict(
+        cls,
+        value: Any,
+        *,
+        expected_run_id: str | None = None,
+        expected_turn: int | None = None,
+        expected_attempt: int | None = None,
+    ) -> "WaitRef":
+        if not isinstance(value, dict):
+            raise WaitError("wait reference must be an object")
+        expected = {
+            "schema",
+            "run_id",
+            "step_id",
+            "wait_id",
+            "generation",
+            "kind",
+            "signal_name",
+            "deadline_at",
+            "deadline_digest",
+            "turn",
+            "attempt",
+            "ref_digest",
+        }
+        if set(value) != expected:
+            raise WaitError("wait reference has unknown or missing fields")
+        if value["schema"] != WAIT_REF_SCHEMA:
+            raise WaitError("wait reference schema is unsupported")
+        run_id = _require_id(value["run_id"], "run_id")
+        step_id = _require_id(value["step_id"], "step_id")
+        wait_id = value["wait_id"]
+        if not isinstance(wait_id, str) or not _DIGEST_RE.fullmatch(wait_id):
+            raise WaitError("wait_id must be a lowercase sha256 digest")
+        generation = _require_generation(value["generation"])
+        kind = value["kind"]
+        if kind not in _KINDS:
+            raise WaitError("kind must be 'signal' or 'timer'")
+        raw_signal = value["signal_name"]
+        if kind == "signal":
+            signal_name = _require_signal(raw_signal)
+        else:
+            if raw_signal is not None:
+                raise WaitError("a timer wait cannot carry signal_name")
+            signal_name = None
+        deadline_at = _optional_time(value["deadline_at"], "deadline_at")
+        if kind == "timer" and deadline_at is None:
+            raise WaitError("a timer wait requires deadline_at")
+        if wait_id != _wait_id(
+            run_id, step_id, kind, signal_name, deadline_at, generation
+        ):
+            raise WaitError("wait_id does not match its reference identity")
+        deadline_digest = value["deadline_digest"]
+        if deadline_digest != _deadline_digest(wait_id, generation, deadline_at):
+            raise WaitError("deadline_digest does not match the referenced wait")
+        turn = _require_positive(value["turn"], "turn")
+        attempt = _require_positive(value["attempt"], "attempt")
+        ref = cls(
+            run_id=run_id,
+            step_id=step_id,
+            wait_id=wait_id,
+            generation=generation,
+            kind=kind,
+            signal_name=signal_name,
+            deadline_at=deadline_at,
+            deadline_digest=deadline_digest,
+            turn=turn,
+            attempt=attempt,
+        )
+        supplied = value["ref_digest"]
+        if not isinstance(supplied, str) or not _DIGEST_RE.fullmatch(supplied):
+            raise WaitError("ref_digest must be a lowercase sha256 digest")
+        if supplied != ref.digest:
+            raise WaitError("ref_digest does not match the wait reference")
+        if expected_run_id is not None and run_id != expected_run_id:
+            raise WaitError("wait reference belongs to a different run")
+        if expected_turn is not None and turn != expected_turn:
+            raise WaitError("wait reference belongs to a different turn")
+        if expected_attempt is not None and attempt != expected_attempt:
+            raise WaitError("wait reference belongs to a different attempt")
+        return ref
+
+    def matches(self, decision: WaitDecision) -> bool:
+        """Return whether a reconciled decision is the wait this ref names."""
+        return (
+            decision.run_id == self.run_id
+            and decision.step_id == self.step_id
+            and decision.wait_id == self.wait_id
+            and decision.generation == self.generation
+            and decision.kind == self.kind
+            and decision.signal_name == self.signal_name
+            and decision.deadline_at == self.deadline_at
+        )
 
 
 @dataclass(frozen=True)
@@ -1660,6 +1860,80 @@ class WaitLedger:
             generation=generation,
         )
 
+    def preview_wait(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        kind: str,
+        turn: int,
+        attempt: int,
+        signal_name: str | None = None,
+        deadline_at: int | None = None,
+        generation: int = 0,
+        now: int | None = None,
+    ) -> WaitRef:
+        """Derive a journal reference without writing to the ledger.
+
+        This is the first half of the journal-marker-then-wait ordering: a
+        host can persist ``step.waiting`` with a reference before calling
+        :meth:`create_wait`.  The reference is not evidence that the wait
+        exists; recovery must still reconcile it and fail closed when the
+        ledger has no matching record.
+        """
+        run_id = _require_id(run_id, "run_id")
+        step_id = _require_id(step_id, "step_id")
+        generation = _require_generation(generation)
+        turn = _require_positive(turn, "turn")
+        attempt = _require_positive(attempt, "attempt")
+        if now is not None:
+            now = _require_time(now, "now")
+        if kind not in _KINDS:
+            raise WaitError("kind must be 'signal' or 'timer'")
+        if kind == "signal":
+            signal_name = _require_signal(signal_name)
+            deadline_at = _optional_time(deadline_at, "deadline_at")
+        else:
+            if signal_name is not None:
+                raise WaitError("a timer wait cannot carry signal_name")
+            if deadline_at is None:
+                raise WaitError("a timer wait requires deadline_at")
+            deadline_at = _require_time(deadline_at, "deadline_at")
+        if deadline_at is not None and now is not None and deadline_at <= now:
+            raise WaitError("deadline_at must be later than now")
+        wait_id = _wait_id(
+            run_id, step_id, kind, signal_name, deadline_at, generation
+        )
+        return WaitRef(
+            run_id=run_id,
+            step_id=step_id,
+            wait_id=wait_id,
+            generation=generation,
+            kind=kind,
+            signal_name=signal_name,
+            deadline_at=deadline_at,
+            deadline_digest=_deadline_digest(wait_id, generation, deadline_at),
+            turn=turn,
+            attempt=attempt,
+        )
+
+    def reference(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        turn: int,
+        attempt: int,
+        generation: int = 0,
+    ) -> WaitRef:
+        """Return a reference for the latest persisted wait, without mutation.
+
+        This wraps :meth:`reconcile`; it never expires a timer or appends a
+        transition.  A missing or corrupt wait raises :class:`WaitError`.
+        """
+        decision = self.reconcile(run_id, step_id, generation=generation)
+        return WaitRef.from_decision(decision, turn=turn, attempt=attempt)
+
     def signal(
         self,
         run_id: str,
@@ -2112,6 +2386,7 @@ __all__ = [
     "MAX_PAYLOAD_BYTES",
     "SCHEMA_VERSION",
     "TERMINAL_STATUSES",
+    "WAIT_REF_SCHEMA",
     "WAIT_CANCELLED",
     "WAIT_SIGNALLED",
     "WAIT_TIMED_OUT",
@@ -2124,6 +2399,7 @@ __all__ = [
     "WaitLedgerHealth",
     "WaitMismatch",
     "WaitNotFound",
+    "WaitRef",
     "WaitRecovery",
     "WaitUncommittedHistory",
 ]

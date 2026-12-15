@@ -51,6 +51,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
         "action_gateway",
         "runner",
         "runtime_journal",
+        "wait_journal",
         "verifier",
         "trace_metrics",
         "evaluation",
