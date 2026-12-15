@@ -56,25 +56,113 @@ def _digest(value: Any) -> str:
     return "sha256:" + hashlib.sha256(_canonical_json(value)).hexdigest()
 
 
-def _read_lines(path: Path) -> list[EventContract]:
+def _read_lines(path: Path) -> tuple[list[EventContract], str | None, str | None]:
+    """Read the whole events of a history, tolerating a torn TAIL.
+
+    A line that does not parse is either a torn tail (the writer was
+    interrupted mid-write, or a reader caught the write in flight) or
+    corruption.  The two are told apart by the FILE'S OWN TERMINATION:
+    an append writes one whole line terminated by a newline, so a final
+    line with NO terminating newline is the remains of a write that did
+    not finish.  Only the last line can be such a remains -- anything
+    else is corruption and fails closed.
+
+    The final line is then classified further, because it is either of
+    two things and they need OPPOSITE repairs:
+
+    - a **fragment** (it does not parse): the write did not finish.  It
+      is not an event, so the repair DROPS it.
+    - a **whole event that lost its newline** (it parses): the event is
+      entirely present; only the terminator was lost.  The repair KEEPS
+      it and restores the newline, because dropping it would lose a
+      whole event that was successfully written.
+
+    The reader never blocks on a writer -- the writer's lock is on the
+    sidecar file, not on the history -- so a reader can legitimately
+    catch a write half-done.  Reporting that as corruption would be a
+    false alarm about a history that is perfectly fine once the writer
+    finishes.  This mirrors ``ledger_concurrency.ConcurrentLedger``,
+    which skips a torn tail on read and repairs it on the next append.
+
+    The tail is returned alongside the events so the caller (which
+    holds the lock) can repair it before appending.  The two return
+    values are the fragment to drop and the event to keep; they are
+    never both set.
+    """
     if not path.exists():
-        return []
+        return [], None, None
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
         raise ValueError("event history could not be read") from error
+    if not text:
+        return [], None, None
+    # The file ends with a newline exactly when the last write finished.
+    terminated = text.endswith("\n")
+    lines = text.split("\n")
+    if terminated:
+        # The split leaves a trailing "" for the final newline.
+        lines.pop()
     events: list[EventContract] = []
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    for index, line in enumerate(lines):
+        is_last = index == len(lines) - 1
         if not line.strip():
-            raise ValueError(f"event history contains blank line {line_number}")
+            raise ValueError(f"event history contains blank line {index + 1}")
         try:
             value = json.loads(line)
-            events.append(EventContract.from_dict(value))
+            parsed = EventContract.from_dict(value)
         except (json.JSONDecodeError, TypeError, ValueError) as error:
+            if is_last and not terminated:
+                # A torn fragment: the write did not finish.  It is not
+                # an event and not corruption; the next append drops it.
+                return events, line, None
             raise ValueError(
-                f"event history contains an invalid event at line {line_number}"
+                f"event history contains an invalid event at line {index + 1}"
             ) from error
-    return events
+        if is_last and not terminated:
+            # A whole event that lost its newline: keep it, and let the
+            # next append restore the terminator.
+            return events + [parsed], None, line
+        events.append(parsed)
+    return events, None, None
+
+
+def _repair_torn_tail(path: Path, fragment: str | None, unterminated: str | None) -> None:
+    """Repair the tail of a history so the next append starts clean.
+
+    The caller holds the append lock, so no writer is in flight and the
+    tail cannot grow.
+
+    - a **fragment** (the write did not finish) is truncated away.  It
+      is not an event and not a crash.  Without this the next event
+      would be appended ON TOP of the fragment and the two would MERGE
+      into a line that is neither event, wedging the history
+      permanently: every later read would fail closed, with no repair
+      path.
+    - a **whole event that lost its newline** keeps its bytes and gets
+      its terminator back, so the next append starts on a fresh line.
+
+    Either way the file ends with a newline, which is what makes the
+    next read able to tell a torn tail from corruption at all.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise ValueError("event history could not be read") from error
+    head, _, _tail = raw.rpartition(b"\n")
+    if fragment is not None:
+        # Drop the fragment and keep everything before it.
+        body = head + b"\n" if head else b""
+    else:
+        # Keep the unterminated event and restore its terminator.
+        body = raw if raw.endswith(b"\n") else raw + b"\n"
+    try:
+        with path.open("wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as error:
+        raise ValueError("event history could not be repaired") from error
 
 
 def _stream_identity(events: list[EventContract]) -> dict[str, str] | None:
@@ -274,7 +362,26 @@ class EventStore:
         self._file_lock = _EventFileLock(self._path)
 
     def _events(self) -> list[EventContract]:
-        events = _read_lines(self._path)
+        events, _fragment, _unterminated = _read_lines(self._path)
+        _derive(events) if events else None
+        return events
+
+    def _events_locked(self) -> list[EventContract]:
+        """The events of this history, repairing a torn tail first.
+
+        The caller holds the append lock, so no writer is in flight and a
+        torn trailing fragment cannot grow.  The fragment is dropped here
+        so the append that follows starts from a clean end of file --
+        otherwise the next event would be appended onto the fragment and
+        the two would MERGE into a line that is neither event, wedging
+        the history permanently.
+
+        The reader path does NOT repair: it is lock-free by design, and
+        it reports the tail as absent rather than as corruption.
+        """
+        events, fragment, unterminated = _read_lines(self._path)
+        if fragment is not None or unterminated is not None:
+            _repair_torn_tail(self._path, fragment, unterminated)
         _derive(events) if events else None
         return events
 
@@ -340,7 +447,7 @@ class EventStore:
         sequence itself.
         """
         with self._file_lock:
-            return len(self._events()) + 1
+            return len(self._events_locked()) + 1
 
     def append_next(self, event: EventContract) -> EventContract:
         """Append an event, deriving its sequence and event id.
@@ -356,7 +463,7 @@ class EventStore:
         if not isinstance(event, EventContract):
             raise ValueError("event must be an EventContract")
         with self._file_lock:
-            events = self._events()
+            events = self._events_locked()
             identity = _stream_identity(events)
             if identity is not None:
                 for field, expected in identity.items():
@@ -411,7 +518,7 @@ class EventStore:
         # closed ("event sequence is not contiguous") with no repair path.
         # The lock is taken on a sidecar, so a reader is never blocked.
         with self._file_lock:
-            events = self._events()
+            events = self._events_locked()
             identity = _stream_identity(events)
             if identity is not None:
                 for field, expected in identity.items():
