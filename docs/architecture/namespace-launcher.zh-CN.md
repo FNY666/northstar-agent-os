@@ -175,6 +175,7 @@ T():                               # PID 2
 8. **rootfs 的 I 必须在自己的嵌套 mount namespace 中 pivot**。如果 I 直接在 L 的 mount namespace 中 pivot，L 的根也会被替换，L 就找不到 `/tmp/northstar-rootfs-*` 做清理；嵌套后 L 保持宿主根，I 的挂载和 pivot 只影响 I/T。
 9. **rootfs 的 `chdir("/workspace")` 必须在 `umount2("/.oldroot")` 前**。目标需要一个仍然存在的 cwd；旧根 detach 后，`/workspace` 仍由 bind mount 提供。先 chdir 再 detach 也避免在旧根上留下 cwd 引用。
 10. **rootfs 的 `/tmp` 必须重新加入 Landlock**。继承的 ruleset 覆盖宿主 `/tmp` 的 inode，而 I 挂载的是新的 tmpfs；不追加可写规则，目标会在 `/tmp` 得到 `EACCES`。`/proc` 同理需要只读规则。
+11. **netns 的 loopback 必须在 fork I/T 前置 up**。L 创建 network namespace 后，`lo` 默认是 down；在 fork 前用 `SIOCSIFFLAGS` 打开，I/T 才继承一个可用但仅限本地的网络栈。置 up 失败必须终止启动，不能带着 down 的 loopback 继续。
 
 ### 3.2 退出码与状态传播
 
