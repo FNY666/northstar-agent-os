@@ -309,6 +309,7 @@ class ProcessTableTests(unittest.TestCase):
                 writable_paths=(str(extra),),
                 seccomp=True,
                 namespaces=True,
+                netns=True,
                 rootfs=True,
             )
             table = ProcessTable(database)
@@ -325,6 +326,7 @@ class ProcessTableTests(unittest.TestCase):
             )
             self.assertTrue(restored.spec.as_dict()["isolation"]["seccomp"])
             self.assertTrue(restored.spec.as_dict()["isolation"]["namespaces"])
+            self.assertTrue(restored.spec.as_dict()["isolation"]["netns"])
             self.assertTrue(restored.spec.as_dict()["isolation"]["rootfs"])
             reopened.close()
 
