@@ -221,6 +221,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-41 | The advisory table named only the packages the repository **DECLARES**, while the lock pins the packages it **INSTALLS** -- and the second set is the larger one. So the table could not be kept current by hand, and the packages it did NOT name were exactly the packages CI installs and nobody checks: `httpx2` (five advisories), `idna`, `anyio` and `h11` were pinned by the lock and in no table at all. Measured: with `httpx2==2.10.0` in the runtime's lock, the advisory gate printed its clearance line and **exiting 0**, and so did the drift gate and the build gate. Separately, a package name was normalised on **one side** of every comparison and not the other, so a lock that pins `opentelemetry_api` (which pip indexes as `opentelemetry-api`, PEP 503) was read as a DIFFERENT package -- one no table names -- and escaped every rule. Measured: `opentelemetry_api==1.45.0` in the runtime's lock, `setup_tools==70.0.0` in the build lock and `PyYAML==5.0` in the build input each left the advisory gate **exiting 0**. Third: a **version constraint on a sibling component** passed EVERY gate and CI FAILED, because the sibling is installed by local path at the tree's version `0.1.0.dev0`, which does not satisfy `>=0.1.0` | **P2** | **fixed** -- the table now names **every** package the two locks pin (29 + 4) and a rule refuses a pin the table does not name; every lookup normalises the name on **both** sides, each side by its own helper; a sibling constraint is checked against the version this tree declares; and the table is kept current by a **command** (`scripts/refresh-advisory-table.py`) rather than by hand |
 | CI-42 | The command that keeps the advisory table current could write a table the gate would still **clear**. Three holes, all measured on a crafted tree: (1) a **degraded answer** emptied a table entry -- the OSV API answers `{}` for a package with no advisory AND `{}` for a package that does not exist, byte-identical -- so a loss looked exactly like "no advisory", the refresh wrote it, and the gate then reported `[]` for a pin of `httpx2==2.10.0` and **exited 0**; (2) the **extras marker** is not part of a distribution's name -- pip installs `httpx2`, not `httpx2[http2]` -- so the gate's DECLARATION path stripped it and its LOCK path did not, and the refresh had a **third** copy of the rule: a lock pinning `httpx2[http2]==2.10.0` reported **nothing** while the same pin without the marker was reported three times; (3) a response that is **not an answer** -- a body that is not an object, or an object with no `vulns` key -- was read as "no advisory", recording a lookup that never happened | **P2** | **fixed** -- an advisory may leave the table only when the answer **explains** it (the answer says it is withdrawn, or a human names it with `--accept-removal`), so a loss is refused and nothing is written; the name rule lives in the **gate** and the refresh takes it from there; a non-answer is refused; and the empty object `{}` is still read as the legitimate "no advisory" answer |
 | CI-43 | The **build** surface's advisories were recorded **twice**, under **two** rules, and a drift between the two copies was invisible to **both** gates. `scripts/check-dependency-advisories.py` holds `BUILD_ADVISORIES` -- the copy a **command** writes (`scripts/refresh-advisory-table.py`) -- while `scripts/check-build-constraints.py` holds a **hand-maintained** `ADVISORIES` table of its own, checked by its own rule. Measured: changing the record of record's `setuptools` fix version from `84.1.0` to `84.2.0` while the hand-written copy stayed at `84.1.0` left **both** gates **exiting 0**; every component declares `setuptools>=84.1.0`, which **admits** the vulnerable `84.1.0`, and the advisory gate never reads a component's `build-system.requires` at all -- it reads `build-constraints.in`. Separately, the two rules gave **different counts** for the same pin (`setuptools==70.0.0`: the build gate said **5**, the advisory gate said **3**), because the build gate records the **PYSEC** identifier of an advisory the advisory gate records under its **GHSA** identifier -- the same advisory counted twice | **P2** | **fixed** -- the build gate now **reads the record of record** and compares it against its own copy, reporting a disagreement about a package, an advisory, or a **fix version**; a record that **cannot be read** is reported rather than treated as a clearance; and the **PYSEC** identifiers are dropped before the comparison, because a PYSEC id is the **same** advisory under its other name. The comparison is wired into the build gate's own problem assembly, so a drift is reported by **both** gates rather than resolved by whichever ran last |
+| CI-44 | The **component** surface -- every component's own `build-system.requires`, the build requirements pip actually resolves in the isolated build environment of every `pip install <component>` -- was governed by a **floor rule only**. A floor rule says nothing about a package it does not know, so a component could declare a build requirement on a package no advisory table names and the gate read **green**: the floor rule skipped it (`if not advisories: continue`), because a package with no advisories looks exactly like a package nobody checked. Second: a component that declares **NO** build system at all was read as "declares nothing" -- but pip's PEP 517 default for a project with no `[build-system]` section is `setuptools>=40.8.0` (read from pip's own `pip._internal.pyproject`), a floor below **every** published setuptools advisory. Measured: removing a component's `[build-system]` section left **BOTH** gates **exiting 0** | **P2** | **fixed** -- the build gate now reads the **component surface** and checks it against the **record of record**: a build requirement on a package the record does not name is reported, a component with no build system is reported (with pip's default floor checked against the record's fix versions, not merely against the record's package set -- the default's package IS named by the record, so a coverage check alone would pass it), a manifest that **cannot be read** is reported, and a record that **cannot be read** is reported rather than treated as a clearance |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -2389,7 +2390,170 @@ component's `build-system.requires` is now checked against a table
 that cannot silently drift, but the advisory gate still reads the
 build surface's requirements from `build-constraints.in` rather than
 from the components' own `build-system.requires`, so the two
-declaration surfaces are still two.
+declaration surfaces are still two. **CI-44 below** governs the
+component surface itself: every component's own build requirement is
+now checked against the record of record.
+
+## CI-44 — The component surface was governed by a floor rule only
+
+**The finding.** CI-43 closed the drift between the two copies of the
+build surface's advisories. This finding is about a **third**
+declaration surface, and it is the one pip itself resolves.
+
+Three surfaces declare what this repository installs:
+
+1. the runtime's **requirement files**, read by the advisory gate;
+2. **`build-constraints.in`**, read by the advisory gate's build
+   surface;
+3. every **component's own `build-system.requires`** -- which pip
+   resolves in the isolated build environment of every
+   `pip install <component>`. CI builds all six components that way
+   (`pip install . --build-constraint build-constraints.lock`).
+
+The third surface was governed by a **floor rule** only
+(`declaration_problems`): a declared range must not admit a version
+an advisory affects. A floor rule says nothing about a package it
+does not know. So:
+
+**Measured, before this fix.**
+
+**1. A build requirement on a package no table names was read green.**
+A component declaring `left-pad>=1.0.0` -- a package neither
+`build-constraints.in` nor the lock names -- was caught by the
+*lock* rule (it is not pinned), but the **advisory** rule skipped it:
+`if not advisories: continue`. A package with no advisories looks
+exactly like a package nobody checked.
+
+**2. A component that declares NO build system was read green.**
+Removing a component's `[build-system]` section left **both** gates
+**exiting 0**:
+
+```
+$ # northstar-host's [build-system] section removed
+$ python3 scripts/check-build-constraints.py ; echo "build gate: $?"
+every component's build environment is locked to a hashed version, and every CI step that installs one applies the lock
+build gate: 0
+$ python3 scripts/check-dependency-advisories.py ; echo "advisory gate: $?"
+every declared dependency's floor, and every lock pin, excludes the versions the recorded advisories affect
+advisory gate: 0
+```
+
+"Declares nothing" was read as an answer. It is not an answer: pip's
+PEP 517 default for a project with no `[build-system]` section is
+`setuptools>=40.8.0` -- read from pip's own
+`pip._internal.pyproject` source, quoted in the gate -- and that floor
+is below **every** published setuptools advisory (the newest fix is
+84.1.0). So the component that declared the least was the one that
+admitted the most.
+
+**3. A manifest that could not be read crashed the gate with a
+traceback** rather than reporting. The floor rule parsed
+`pyproject.toml` without a guard, so a malformed manifest produced a
+`TOMLDecodeError` stack trace instead of a report naming the
+component. A crash is loud, so it is not a fail-open -- but it is not
+a report either, and the report is what a reader needs.
+
+**The fix.** The build gate reads the **component surface** and
+checks it against the **record of record** -- the table the refresh
+command writes, so the rule cannot drift from it. Three rules:
+
+1. **A build requirement on a package the record does not name is a
+   problem.** The record is the table of what was looked up; a build
+   requirement that is not in it was never looked up, and pip
+   installs it in the isolated build environment of every install of
+   that component.
+2. **A component that declares no build system is a problem.** The
+   default's **floor** is checked against the record's **fix
+   versions** -- not merely against the record's *package set*. The
+   default's package (`setuptools`) **is** named by the record, so a
+   coverage check alone would pass it; only the floor catches it.
+3. **A manifest that cannot be read is a problem**, and a record that
+   **cannot be read** is a problem. Neither an unreadable
+   declaration nor an unreadable record is a clearance.
+
+The surface is read through one function, `_component_build_surfaces`,
+which returns `(component, specifier, source)`. The `source` is
+`None` for a component with no build system -- that `None` is the
+signal, and it is what makes pip's default visible to the rule
+instead of invisible.
+
+**The teeth.** `tests/test_component_build_surface.py` (19 tests) is
+**external** and **offline**. It drives the rule over crafted
+surfaces *and* over a **scratch tree** -- a temporary directory with
+a component in it -- so the rule's reading of the TREE is exercised,
+not only its reading of a parameter.
+
+| case | asserts |
+|---|---|
+| a requirement the record **names** is clean | the **control** |
+| a requirement the record does **not** name is reported | the report names the package and says what is missing |
+| a component with **no build system** is reported | the report says so, and names the version that fixes it |
+| a component with no build system and a **safe** default is clean | the rule is not "no build system is always wrong" |
+| a manifest that could **not be read** is reported | the report says so |
+| a **record** that could not be read is reported | the report says so -- not "no advisories" |
+| the **real** surface is clean | the **control** |
+| the real surface names **every** component with a manifest | the enumeration is not a hand-written list |
+| a component **outside** the hand-written list is checked | a **scratch tree** -- the CI-27 defect's shape |
+| a component with no build system is read **from the tree** | the surface supplies pip's default, read from the constant |
+| a manifest that could not be read is reported **from the tree** | the unreadable branch is reachable |
+| a **deleted** case is visible **to the gate** | the gate's own self-test refuses a short list |
+| pip's default is checked against **pip itself** | the constant is compared with `pip._internal.pyproject` |
+| the gate's self-test **passes** | exit 0 |
+| the gate **passes on the real tree** | exit 0 |
+
+**The mutants.** Thirteen mutants, each of which must turn the teeth
+red:
+
+| mutant | result |
+|---|---|
+| M1 the component-surface rule is **never called** | **fires** |
+| M2 a requirement the record does not name is not reported | **fires** |
+| M3 a component with **no build system** is not reported | **fires** |
+| M4 pip's default floor is not checked against the record | **fires** |
+| M5 a manifest that could **not be read** is not reported | **fires** |
+| M6 a record that could not be read is treated as an answer | **fires** |
+| M7 the surface does not read pip's default | **fires** |
+| M8 the surface enumerates only the components it already knows | **fires** |
+| M9 the **pinned** self-test list lengths are not checked | **fires** |
+| M10 the gate's own component-surface case is **deleted** | **fires** |
+| M11 the rule reads its **own** table instead of the record of record | **fires** |
+| M12 a **safe** default is reported as a problem | **fires** |
+| M13 the rule reports a requirement the record **does** name | **fires** |
+
+M7, M8 and M9 **survived the first run**, and each survivor was a real
+gap in the teeth:
+
+- **M7 and M8** survived because every case passed the surface in as
+  a **parameter**, so the rule's reading of the **tree** -- pip's
+  default, and the derived enumeration -- was never exercised. The
+  **scratch-tree** cases were added: a component in a temporary
+  directory, outside the hand-written list, with and without a build
+  system.
+- **M9** survived because the external file compared the list lengths
+  **itself**, so it never noticed that the gate had stopped comparing
+  them. The test now drives the gate's **own** self-test with a
+  shortened list and requires it to refuse.
+
+Writing the scratch-tree cases also found **two bugs in the rule
+itself**: `Path.relative_to(REPO)` **raised** on a manifest outside
+the repository (so the rule crashed exactly where a case needed it to
+work), and the unreadable-manifest branch was reachable only by the
+`try` in the wrong function.
+
+**What else was measured.** The build gate's self-test grew from 56
+to 63 cases. The external teeth add **one** file. The gate reads the
+same surfaces it always did, plus the advisory gate's source.
+
+**What is still open.** This slice does **not** close the
+`make release-check` promise in three documents, and does not touch
+CI-9 (branch protection, finding-only) or CI-34 (the TypeScript face
+is never type-checked -- a decision, not a mechanical fix). One gap
+remains **recorded, not closed**: the **lock** covers the build
+backend a component declares, but a component that declares a build
+requirement the **lock** does not pin is reported rather than
+prevented -- the lock cannot pin a package the component does not
+declare, so the two surfaces are still reconciled by a report rather
+than by construction.
 
 ## CI-1 — The Scorecard job could not start
 

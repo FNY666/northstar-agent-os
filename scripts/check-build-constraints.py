@@ -421,18 +421,99 @@ def _declared_build_requires() -> dict[str, list[tuple[str, str]]]:
 
     As ``package -> [(specifier, component)]``, so a package that six
     components all declare is reported once, with the components named.
+
+    A manifest that CANNOT BE READ is skipped here and reported by
+    ``_component_surface_problems_for``: this function answers "what is
+    declared", and a manifest it could not read has not declared
+    anything -- which is an absence, not an answer.  The two rules read
+    the same files, and each reports what it can actually see.
     """
     found: dict[str, list[tuple[str, str]]] = {}
     for component in _components():
         pyproject = COMPONENT_DIR / component / "pyproject.toml"
         if not pyproject.exists():
             continue
-        config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        try:
+            config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except Exception:
+            continue
         requires = config.get("build-system", {}).get("requires", [])
         for spec in requires:
             key = _normalise(_package_name(spec))
             found.setdefault(key, []).append((spec, component))
     return found
+
+
+def _component_build_surfaces() -> list[tuple[str, str, str | None]]:
+    """Every component's BUILD SURFACE, as
+    ``(component, specifier, source)``.
+
+    ``source`` is the file the requirement was read from, or None when
+    the component declares NO build system at all.
+
+    The None is the point of this function.  pip's PEP 517 default for a
+    project with no ``[build-system]`` section is
+    ``setuptools>=40.8.0`` -- measured, from pip's own
+    ``pip._internal.pyproject`` source -- so a component that declares
+    no build system DOES declare one: the oldest backend pip will
+    accept.  Reading that as "this component declares nothing" is
+    reading an ABSENCE as an answer, and the answer it gives is the
+    one that admits every published setuptools advisory.
+
+    Measured, before this rule: removing a component's
+    ``[build-system]`` section left BOTH gates exiting 0.
+    """
+    surfaces: list[tuple[str, str, str | None]] = []
+    for component in _components():
+        pyproject = COMPONENT_DIR / component / "pyproject.toml"
+        if not pyproject.exists():
+            continue
+        source = _source_label(pyproject)
+        try:
+            config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except Exception as error:
+            surfaces.append((
+                component,
+                "",
+                "%s (which could not be read: %s)" % (source, error),
+            ))
+            continue
+        build_system = config.get("build-system")
+        if not isinstance(build_system, dict) or not build_system.get("requires"):
+            surfaces.append((
+                component,
+                _PIP_DEFAULT_BUILD_REQUIRES[0],
+                None,
+            ))
+            continue
+        for spec in build_system["requires"]:
+            surfaces.append((component, spec, source))
+    return surfaces
+
+
+def _source_label(path: Path) -> str:
+    """A manifest's name, as the reader would recognise it.
+
+    The path is written relative to the repository when it is inside
+    it, and absolutely otherwise.  A manifest outside the repository
+    is not an error -- a case may drive the rule over a scratch tree
+    -- but `Path.relative_to` RAISES on such a path, so a rule that
+    used it directly would crash exactly where a case needed it to
+    work.
+    """
+    try:
+        return str(path.relative_to(REPO))
+    except ValueError:
+        return str(path)
+
+
+#: The build requirement pip itself uses when a project declares none.
+#:
+#: pip's PEP 517 default, read from pip's own source
+#: (``pip._internal.pyproject``): a project with no ``[build-system]``
+#: section gets ``setuptools>=40.8.0``.  A floor that admits every
+#: published setuptools advisory -- the newest fix is 84.1.0.
+_PIP_DEFAULT_BUILD_REQUIRES = ("setuptools>=40.8.0",)
 
 
 def _package_name(spec: str) -> str:
@@ -597,6 +678,117 @@ def _declared_floor(spec: str) -> Version | None:
 #: answer.  A sentinel that collides with a value is a sentinel that
 #: hides one of the two cases.
 _READ_FROM_TREE = object()
+
+
+def _component_surface_problems_for(
+    surfaces: list[tuple[str, str, str | None]] | None = None,
+    table: dict[str, list[tuple[str, str]]] | None = _READ_FROM_TREE,
+) -> list[str]:
+    """Every component whose build requirement is not covered.
+
+    The COMPONENT surface is a THIRD declaration surface, and it was
+    the one nothing governed:
+
+    - the runtime's requirement files, read by the advisory gate;
+    - ``build-constraints.in``, read by the advisory gate's build
+      surface;
+    - every component's own ``build-system.requires`` -- which pip
+      resolves in the isolated build environment of every
+      ``pip install`` of that component.
+
+    The third surface was governed by a FLOOR rule only, and a floor
+    rule says nothing about a package it does not know.  So a
+    component could declare a build requirement on a package that no
+    advisory table names, and the gate would read green: the floor
+    rule skipped it (``if not advisories: continue``), because a
+    package with no advisories looks exactly like a package nobody
+    checked.
+
+    Two rules close that.
+
+    1. **A build requirement on a package the record of record does
+       not name is a problem.** The record is the table of what was
+       looked up; a package that is not in it was never looked up.
+    2. **A component that declares NO build system is a problem.**
+       pip's own default for such a project is
+       ``setuptools>=40.8.0`` -- a floor below every published
+       setuptools advisory -- so "this component declares nothing" is
+       not an answer, it is the loosest answer there is.
+
+    The table is the RECORD OF RECORD, so this rule cannot drift from
+    the table the refresh command writes: a package the command adds
+    to the record is a package this rule stops complaining about, and
+    a package the command's record does not name is a package this
+    rule reports.
+    """
+    if surfaces is None:
+        surfaces = _component_build_surfaces()
+    if table is _READ_FROM_TREE:
+        table = _record_table()
+    if table is None:
+        return [
+            "the advisory gate (%s) could not be read, so the components' "
+            "declared build requirements could not be checked against the "
+            "record of record. A record that cannot be read is not a "
+            "clearance." % ADVISORY_GATE
+        ]
+    named = {_normalise(name) for name in table}
+    reduced = _ghsa_only(table)
+    found: list[str] = []
+    for component, spec, source in surfaces:
+        if not spec:
+            found.append(
+                "%s's build requirements could not be read (%s), so no "
+                "advisory could be checked against them. A requirement "
+                "that could not be read is not a requirement that is "
+                "safe." % (component, source)
+            )
+            continue
+        key = _normalise(_package_name(spec))
+        if source is None:
+            # This component declares NO build system, so pip builds it
+            # with its own default.  The default is the defect here, and
+            # it is checked against the record's fix versions -- NOT
+            # merely against the record's package set, because the
+            # default's package (setuptools) IS named by the record, so
+            # a coverage check alone would pass it.
+            advisories = reduced.get(key, {})
+            fixes = sorted(advisories.values())
+            newest = fixes[-1] if fixes else None
+            floor = _declared_floor(spec)
+            if floor is None:
+                found.append(
+                    "%s declares no build system, so pip builds it with "
+                    "its own default backend requirement %r, whose lower "
+                    "bound this check could not read. A component that "
+                    "declares no build system is a component whose build "
+                    "environment is resolved from the index, unchecked."
+                    % (component, spec)
+                )
+                continue
+            if newest is not None and floor < Version(newest):
+                found.append(
+                    "%s declares no build system, so pip builds it with "
+                    "its own default backend requirement %r. That default's "
+                    "floor is %s, which is below %s -- the version that "
+                    "fixes the newest recorded %s advisory. A component "
+                    "that declares no build system is a component whose "
+                    "build environment is resolved from the index, "
+                    "unchecked." % (component, spec, floor, newest, key)
+                )
+            continue
+        if key in named:
+            continue
+        found.append(
+            "%s declares the build requirement %r, which is not named by "
+            "the record of record (%s). The record is the table of what "
+            "was looked up, so a build requirement that is not in it is "
+            "a build requirement nobody checked -- and pip installs it "
+            "in the isolated build environment of every install of this "
+            "component. (declared by: %s)"
+            % (component, spec, ADVISORY_GATE.name, source)
+        )
+    return found
 
 
 def _table_agreement_problems_for(
@@ -1408,6 +1600,68 @@ _TABLE_COVERAGE_SELF_TEST_CASES = [
 #: Each case is ``(name, mine, record, expected problems)``, and the
 #: expected count is a COUNT -- so a rule that stopped comparing, or a
 #: rule that started comparing things it should not, is visible.
+_COMPONENT_SURFACE_SELF_TEST_CASES = [
+    (
+        "a component whose build requirement the record names is clean",
+        [("northstar-host", "setuptools>=84.1.0", "components/host/pyproject.toml")],
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        0,
+        None,
+    ),
+    (
+        "a component whose build requirement the record does NOT name is a problem",
+        [("northstar-host", "left-pad>=1.0.0", "components/host/pyproject.toml")],
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        1,
+        "which is not named by the record of record",
+    ),
+    (
+        "a component that declares NO build system is a problem",
+        # pip's own default, whose floor is below every published
+        # setuptools advisory.  The package (setuptools) IS named by
+        # the record, so a coverage check alone would pass it -- the
+        # FLOOR is what has to be checked.
+        #
+        # The default is taken from the CONSTANT, not spelled out here:
+        # a fact written twice is a fact that can drift, and a case
+        # that spells out a value the rule also spells out would keep
+        # passing if the constant were changed to a safe value.
+[("northstar-host", _PIP_DEFAULT_BUILD_REQUIRES[0], None)],
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        1,
+        "declares no build system",
+    ),
+    (
+        "a component that declares NO build system, with a SAFE default, is clean",
+        [("northstar-host", "setuptools>=84.1.0", None)],
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        0,
+        None,
+    ),
+    (
+        "a component whose manifest could not be READ is a problem",
+        [("northstar-host", "", "components/host/pyproject.toml (which could not be read: bad toml)")],
+        {"setuptools": [("GHSA-xmj3-9gf7-h52w", "84.1.0")]},
+        1,
+        "could not be read",
+    ),
+    (
+        "a record that cannot be read is a problem",
+        [("northstar-host", "setuptools>=84.1.0", "components/host/pyproject.toml")],
+        None,
+        1,
+        "could not be read",
+    ),
+    (
+        "the REAL component surface is clean",
+        None,
+        None,
+        0,
+        None,
+    ),
+]
+
+
 _TABLE_AGREEMENT_SELF_TEST_CASES = [
     (
         "two records that agree are clean",
@@ -1951,6 +2205,7 @@ _DECLARATION_SELF_TEST_CASE_COUNT = 7
 _WORKFLOW_SELF_TEST_CASE_COUNT = 24
 _TABLE_COVERAGE_SELF_TEST_CASE_COUNT = 4
 _TABLE_AGREEMENT_SELF_TEST_CASE_COUNT = 10
+_COMPONENT_SURFACE_SELF_TEST_CASE_COUNT = 7
 
 #: The lists and their pinned counts, so the check is one loop rather
 #: than five.
@@ -1975,6 +2230,11 @@ _SELF_TEST_LIST_COUNTS = [
         "_TABLE_AGREEMENT_SELF_TEST_CASES",
         _TABLE_AGREEMENT_SELF_TEST_CASES,
         _TABLE_AGREEMENT_SELF_TEST_CASE_COUNT,
+    ),
+    (
+        "_COMPONENT_SURFACE_SELF_TEST_CASES",
+        _COMPONENT_SURFACE_SELF_TEST_CASES,
+        _COMPONENT_SURFACE_SELF_TEST_CASE_COUNT,
     ),
 ]
 
@@ -2099,6 +2359,23 @@ def self_test() -> int:
                 "%s: expected %d problem(s), the gate found %d: %s"
                 % (name, expected, len(found), "; ".join(found) or "(none)")
             )
+    for name, surfaces, table, expected, direction in _COMPONENT_SURFACE_SELF_TEST_CASES:
+        if surfaces is None and table is None:
+            # The REAL surface and the REAL record, read from the tree.
+            found = _component_surface_problems_for()
+        else:
+            found = _component_surface_problems_for(surfaces, table)
+        if len(found) != expected:
+            failures.append(
+                "%s: expected %d problem(s), the gate found %d: %s"
+                % (name, expected, len(found), "; ".join(found) or "(none)")
+            )
+        if direction is not None:
+            if not any(direction in problem for problem in found):
+                failures.append(
+                    "%s: expected a report naming %r, the gate reported: %s"
+                    % (name, direction, "; ".join(found) or "(none)")
+                )
     for name, mine, record, expected, direction in _TABLE_AGREEMENT_SELF_TEST_CASES:
         if mine is None and record is None:
             # The REAL tables, read from the tree.
@@ -2159,7 +2436,8 @@ def self_test() -> int:
                 len(failures),
                 len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES)
                 + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES)
-                + len(_TABLE_AGREEMENT_SELF_TEST_CASES),
+                + len(_TABLE_AGREEMENT_SELF_TEST_CASES)
+                + len(_COMPONENT_SURFACE_SELF_TEST_CASES),
             ),
             file=sys.stderr,
         )
@@ -2168,7 +2446,8 @@ def self_test() -> int:
         "build-constraint self-test: %d case(s) passed"
         % (len(_LOCK_SELF_TEST_CASES) + len(_DECLARATION_SELF_TEST_CASES)
            + len(_WORKFLOW_SELF_TEST_CASES) + len(_TABLE_COVERAGE_SELF_TEST_CASES)
-           + len(_TABLE_AGREEMENT_SELF_TEST_CASES))
+           + len(_TABLE_AGREEMENT_SELF_TEST_CASES)
+           + len(_COMPONENT_SURFACE_SELF_TEST_CASES))
     )
     return 0
 
@@ -2200,6 +2479,11 @@ def main(argv: list[str] | None = None) -> int:
     # here, so a drift between them is reported by BOTH gates rather
     # than resolved by whoever ran last.
     problems.extend(_table_agreement_problems_for())
+    # Every COMPONENT's own build requirement is checked against the
+    # record of record.  This is the third declaration surface, and the
+    # one that was governed by a floor rule only -- so a build
+    # requirement on a package no table names was read as green.
+    problems.extend(_component_surface_problems_for())
     workflow_paths = _workflow_paths()
     if not workflow_paths:
         problems.append(
