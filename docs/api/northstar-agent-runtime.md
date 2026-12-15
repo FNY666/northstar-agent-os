@@ -8623,7 +8623,9 @@ One validated task snapshot from ``CreateTaskResult`` or ``tasks/get``.
 - `from_create_result(result: Mapping[str, Any])`
   - Validate a ``resultType: "task"`` answer to an ordinary request.
 - `from_poll_result(result: Mapping[str, Any])`
-  - Validate a ``tasks/get`` answer (``resultType: "complete"``).
+  - Validate a ``tasks/get`` answer (``resultType="complete"``).
+- `from_notification(params: Mapping[str, Any])`
+  - Validate a ``notifications/tasks`` payload.
 - `from_handle(record: Mapping[str, Any])`
   - Rebuild a polling cursor from a persisted handle.
 #### `task_handle_key(server: str, tool: str, idempotency_key: str)`

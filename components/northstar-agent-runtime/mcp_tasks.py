@@ -143,8 +143,19 @@ class TaskState:
 
     @classmethod
     def from_poll_result(cls, result: Mapping[str, Any]) -> "TaskState":
-        """Validate a ``tasks/get`` answer (``resultType: "complete"``)."""
+        """Validate a ``tasks/get`` answer (``resultType="complete"``)."""
         return _parse(result, expected_result_type="complete", create=False)
+
+    @classmethod
+    def from_notification(cls, params: Mapping[str, Any]) -> "TaskState":
+        """Validate a ``notifications/tasks`` payload.
+
+        The notification carries the same ``DetailedTask`` object as
+        ``tasks/get`` but has no JSON-RPC ``resultType`` envelope.  Keeping
+        the parser here means the client cannot accidentally accept a
+        notification that would fail the polling schema.
+        """
+        return _parse(params, expected_result_type=None, create=False)
 
     @classmethod
     def from_handle(cls, record: Mapping[str, Any]) -> "TaskState":
@@ -177,12 +188,12 @@ class TaskState:
 def _parse(
     result: Mapping[str, Any],
     *,
-    expected_result_type: str,
+    expected_result_type: str | None,
     create: bool,
 ) -> TaskState:
     if not isinstance(result, Mapping):
         raise TaskError("task result must be an object")
-    if result.get("resultType") != expected_result_type:
+    if expected_result_type is not None and result.get("resultType") != expected_result_type:
         raise TaskError(f"resultType must be {expected_result_type!r}")
     task_id = _require_string(
         result.get("taskId"), "taskId", max_chars=MAX_TASK_ID_CHARS

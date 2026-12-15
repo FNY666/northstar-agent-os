@@ -364,6 +364,30 @@ class ParsingTests(unittest.TestCase):
                 }
             )
 
+    def test_notification_accepts_a_full_task_snapshot(self):
+        task = TaskState.from_notification(
+            {
+                "taskId": "task-notification",
+                "status": "completed",
+                "createdAt": "2026-12-15T00:00:00Z",
+                "lastUpdatedAt": "2026-12-15T00:00:01Z",
+                "ttlMs": 60000,
+                "result": {"content": [{"type": "text", "text": "done"}]},
+            }
+        )
+        self.assertEqual(task.task_id, "task-notification")
+        self.assertTrue(task.terminal)
+        with self.assertRaises(TaskError):
+            TaskState.from_notification(
+                {
+                    "taskId": "task-notification",
+                    "status": "completed",
+                    "createdAt": "2026-12-15T00:00:00Z",
+                    "lastUpdatedAt": "2026-12-15T00:00:01Z",
+                    "ttlMs": 60000,
+                }
+            )
+
     def test_poll_interval_is_clamped(self):
         task = TaskState.from_create_result(
             {

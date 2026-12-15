@@ -1008,3 +1008,13 @@ CLI 的 `--mcp-oauth-dpop NAME` 必须匹配一个已有的 `--mcp-oauth NAME=CL
 持久化只保存“还能继续问服务器”的最小游标，不保存结果、错误或输入请求。`TaskHandleStore` 用 `server + tool + idempotency key` 的 SHA-256 作为键，原文幂等键不落盘；目录 0700，`handles.json` 0600，同目录临时文件 + `fchmod` + `fsync` + `os.replace` 原子替换。只保存非终态且 `ttlMs` 非零的任务；终态在返回结果前删除。后续同一幂等键的调用先加载句柄，直接轮询 `tasks/get`，不再发送 `tools/call`，这是客户端崩溃或有界轮询窗口之后可以恢复的关键。损坏的句柄文件、组/其他可读的文件或目录、symlink 目录在产生第二次副作用之前 fail closed；空 `inputRequests` 直接取消任务，避免轮询空转。限制：进程若在服务器创建任务之后、句柄写入之前崩溃，重试仍可能重复执行；持久句柄缩小窗口，但不能替代接收端按幂等键去重。
 
 CLI 新增 `--mcp-tasks`、`--mcp-task-store PATH`（绝对路径，默认 `$XDG_STATE_HOME/northstar/mcp-tasks`）、`--mcp-task-poll-timeout-ms`、`--mcp-task-max-polls`；dry-run 只打印 `tasks=on/off` 和轮询上限，不创建目录。SDK 的 `mcp.tasks`、`mcp.taskStore`、`mcp.taskPollTimeoutMs`、`mcp.taskMaxPolls` 与 CLI 同名校验：后三者必须显式配合 `tasks: true`，相对路径和 legacy 组合在进程启动前拒绝。测试使用真实 stdio 夹具，覆盖能力声明、两次轮询完成、立即完成、`input_required` 接受/拒绝/重复、失败/取消、畸形结果隔离、轮询错误保留句柄、跨进程恢复跳过 `tools/call`、不同幂等键创建不同任务、0600/0700 权限、损坏存储 fail closed、CLI dry-run 与边界校验。研究来源与完整规范链接见 [`docs/research/mcp-tasks-2026-12-13.zh-CN.md`](../research/mcp-tasks-2026-12-13.zh-CN.md)。
+
+**v1i MCP Tasks 通知与 HTTP 任务路由切片（2026-12-15）：** v1h 只做了轮询，留下两个可验证的协议缺口。第一个是 Streamable HTTP 的任务路由：`tasks/get`、`tasks/update`、`tasks/cancel` 必须把 `params.taskId` 镜像到 `Mcp-Name`，否则网关只能解析 body 才能把同一任务的后续请求送回持有状态的实例。`mcp_http._NAME_HEADER_SOURCES` 现在覆盖这三个方法，`mirror_headers()` 继续在 source 缺失、空值或非字符串时失败；测试同时断言 `Mcp-Method` 仍是方法名。
+
+第二个是 `notifications/tasks`。规范要求客户端用 `subscriptions/listen` 的 `notifications.taskIds` 订阅，服务器在 `notifications/subscriptions/acknowledged` 的同一字段返回接受的子集；每个任务通知必须带 `_meta.io.modelcontextprotocol/subscriptionId`，并与订阅和 taskId 同时匹配。`TaskState.from_notification()` 接受完整 `DetailedTask` 快照但不要求 `resultType`，复用 `tasks/get` 的状态专属字段校验。
+
+实现刻意没有把任务通知塞进现有的单订阅状态机。`McpHttpClient` 为任务维护第二组独立字段：stream、thread、stop event、subscription id 和 task id；工具列表订阅仍使用原来的 `_subscription_*`。一个客户端同时最多订阅一个任务，避免在未实现 multiplexer 的情况下把多个 taskId 和 toolsListChanged 混进同一条流；并发任务中未订阅的那些继续走 `tasks/get`。stdio 客户端没有后台 stdout reader，因此本切片不为它伪造通知支持，轮询仍是唯一路径。
+
+`_poll_task()` 在每次循环开头和睡眠之后各消费一次通知。只有 `lastUpdatedAt` 不倒退、且不会用旧快照覆盖终态的通知才进入缓存；收到终态后直接返回，跳过下一次 `tasks/get`。非终态通知不会结束轮询，因为服务器仍是任务状态的权威，通知只是延迟优化。服务器拒绝 taskIds、确认缺失、错误订阅 ID、错误 taskId、畸形通知或流异常都只记录 `mcp.task_subscription_declined` / `mcp.task_subscription_lost` 审计事件并回退轮询，不隔离主服务器；任务通知是 Beta 扩展的可选能力，不能让它把一条本来可用的同步连接变成不可用。
+
+测试用真实 loopback HTTP 夹具：`tools/call` 返回 `resultType=task`，第二条 `subscriptions/listen` 流确认 `taskIds=["task-1"]` 后推送完整 `notifications/tasks`，断言结果直接完成且请求日志里没有 `tasks/get`；第二个用例让服务器返回空 taskIds，断言客户端回退到 `tasks/get` 并仍完成。限制：不实现服务端 Tasks 参考实现、通知重连、`Last-Event-ID`、跨版本 wire 兼容承诺或多任务并发订阅；任务通知不改变句柄 TTL、审批和取消语义。

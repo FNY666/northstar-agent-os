@@ -1,11 +1,11 @@
 # Northstar Agent OS 当前状态
 
-> 状态快照：2026-12-13。本文汇总当前工作区状态；代码、配置和测试输出是最终依据；历史批次、对标报告和设计草案保留原始时间点，不代表今天的实现状态。
+> 状态快照：2026-12-15。本文汇总当前工作区状态；代码、配置和测试输出是最终依据；历史批次、对标报告和设计草案保留原始时间点，不代表今天的实现状态。
 
 ## 现在能用什么
 
 - 产品入口：`bin/northstar` 和安装后的 `northstar`，提供 `agent`、`resume`、`sessions`、`doctor`、`bench`、`skills`、`plugin`、`mcp` 等命令。
-- 治理 runtime：权限门、hooks、预算上限、子代理、会话与 checkpoint、fork resume、流式输出、重试预算、MCP stdio 与现代 Streamable HTTP（含 `server/discover` 与长连接 `subscriptions/listen` 工具列表通知）、Skills 审查、插件 bundle、workspace memory、并行只读工具和审计导出。
+- 治理 runtime：权限门、hooks、预算上限、子代理、会话与 checkpoint、fork resume、流式输出、重试预算、MCP stdio 与现代 Streamable HTTP（含 `server/discover`、长连接 `subscriptions/listen` 工具列表通知，以及可回退轮询的 Tasks `taskIds` 通知）、Skills 审查、插件 bundle、workspace memory、并行只读工具和审计导出。
 - 执行边界：`Shell` 默认拒绝；`--sandbox auto|bwrap|process` 支持 bubblewrap 优先和显式 process 回退。Codex Sidecar 只通过 Unix socket 工作，并使用 read-only、ephemeral 运行约束。
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
@@ -450,3 +450,14 @@ python3 tests/docbuild.py verify
 - CLI 新增 `--mcp-tasks`、`--mcp-task-store PATH`（绝对路径，默认 `$XDG_STATE_HOME/northstar/mcp-tasks`）、`--mcp-task-poll-timeout-ms`（默认 300000，100–3600000）、`--mcp-task-max-polls`（默认 600，1–10000）；dry-run 打印 `tasks=on/off` 和 `task_polls=N`，legacy、越界参数、相对路径在 dry-run 阶段拒绝。TypeScript SDK 新增 `mcp.tasks`、`mcp.taskStore`、`mcp.taskPollTimeoutMs`、`mcp.taskMaxPolls`，后三者必须配合 `tasks: true`。
 - 测试：新增 `tests/test_mcp_tasks.py` **31 项**，使用真实 stdio 夹具覆盖能力声明、两次轮询完成、立即完成、`structuredContent`、`input_required` 接受/拒绝/重复/空请求、失败/取消、畸形结果隔离、轮询错误保留句柄、跨进程恢复跳过 `tools/call`、不同幂等键、零 TTL 不落盘、0600/0700 权限、组可读与 symlink 目录、键与记录不匹配、损坏存储 fail closed、CLI dry-run 与边界校验；MCP 定向 **425 passed**；runtime 全量 **20,111 passed（25 skipped）**；TypeScript SDK **62 passed**；docbuild 8 个组件、1,921 个模块、194 个 Markdown 文件通过。
 - 限制：本切片只实现轮询，不实现 `notifications/tasks` + `subscriptions/listen` 的任务状态推送；不实现服务端 Tasks 参考服务器；句柄持久化不保存结果，服务器 TTL 过期后客户端只能得到错误；进程在服务器创建任务之后、句柄写入之前崩溃仍可能重复执行，接收端仍需按幂等键去重。
+
+## 2026-12-15 v1i MCP Tasks 通知与 HTTP 任务路由切片：taskIds 订阅、快照校验与轮询回退
+
+- 用户要求“继续扩大搜索、研究、学习、深度开发”。生态调研确认 MCP 2026-07-28 的核心已无握手和协议级会话，Tasks 仍是官方 Beta 扩展；因此本切片只做线协议明确要求的 MUST 项和可回退的通知增强，不把 Beta 扩展升级为稳定依赖。研究笔记见 [`docs/research/mcp-tasks-notifications-2026-12-15.zh-CN.md`](research/mcp-tasks-notifications-2026-12-15.zh-CN.md)。
+- Streamable HTTP 路由头：`tasks/get`、`tasks/update`、`tasks/cancel` 现在把 `params.taskId` 镜像到 `Mcp-Name`，`Mcp-Method` 保持方法名。规范要求负载均衡器能按任务 ID 把同一任务的轮询、输入和取消送回持有状态的实例；空或非字符串 taskId 在构造请求前失败。
+- 新增 `TaskState.from_notification()`：`notifications/tasks` 携带完整 `DetailedTask`，没有 `resultType` 外层；解析器与 `tasks/get` 共用五个状态、时间戳、`ttlMs` 和状态专属字段校验，避免通知路径接受轮询路径会拒绝的形状。
+- HTTP 任务通知：`McpHttpClient` 在创建或恢复非终态任务后，用独立的 `subscriptions/listen` 流申请 `{"notifications":{"taskIds":[taskId]}}`。服务器确认必须带正确 `_meta.io.modelcontextprotocol/subscriptionId`，并在 `notifications.taskIds` 中接受该 ID；拒绝、错误或传输失败只记录审计事件并回退轮询，不影响主 MCP 连接。
+- 通知消费：`notifications/tasks` 必须来自同一订阅、同一 taskId；`lastUpdatedAt` 倒退或终态被旧快照覆盖时丢弃。`_poll_task()` 在睡眠前后各消费一次通知，收到终态后直接返回，不再发 `tasks/get`；非终态通知仍会继续轮询，保持服务器为权威。
+- 隔离边界：任务通知流与既有 `toolsListChanged` 流使用不同的请求 ID、线程和停止事件，避免把两个长连接复用成未实现的 multiplexer；stdio 客户端仍只轮询。任务通知是可选加速，不是完成证明；句柄持久化、TTL、审批和取消语义保持不变。
+- 测试：`tests/test_mcp_http.py` 新增 2 项真实 loopback 测试（通知直接完成且零 `tasks/get`；服务器拒绝 taskIds 后回退轮询），`tests/test_mcp_tasks.py` 新增 1 项通知解析测试；MCP 定向 **428 passed**。新增路由头测试同时覆盖三个方法与非空 taskId 拒绝。runtime 全量 **20,115 passed（25 skipped）**，TypeScript SDK **62 passed**，docbuild **8 个组件、1,921 个模块、195 个 Markdown 文件**通过。
+- 限制：当前只支持一个 HTTP 任务通知流；并发多个任务时只加速最近订阅的任务，其余继续轮询。不实现服务端 Tasks 参考实现、通知重连、`Last-Event-ID` 断点续传或跨版本 wire 兼容承诺。下一步转向调研报告排序最高的 durable execution 原语，而不是继续加 Beta 协议表面。

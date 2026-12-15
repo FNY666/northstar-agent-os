@@ -1539,6 +1539,26 @@ class McpStdioClient:
             # it by TTL or poll it once more, which is still safe.
             pass
 
+    # -- optional task notifications -----------------------------------------
+
+    def _subscribe_task_notifications(self, task: TaskState) -> None:
+        """Best-effort hook for transports that can carry task notifications.
+
+        Polling remains the authority and the fallback: a transport that does
+        not implement this hook simply keeps calling ``tasks/get``.  A
+        transport that does implement it must never let a malformed
+        notification turn a pending task into a completed one.
+        """
+        return
+
+    def _unsubscribe_task_notifications(self, task_id: str) -> None:
+        """Best-effort hook; transports without a task stream do nothing."""
+        return
+
+    def _consume_task_update(self, task_id: str) -> TaskState | None:
+        """Return a validated newer notification snapshot, if one arrived."""
+        return None
+
     def _safe_task_message(self, message: str) -> str:
         if not message:
             return ""
@@ -1605,6 +1625,11 @@ class McpStdioClient:
         polls = 0
         answered: set[str] = set()
         while True:
+            update = self._consume_task_update(task.task_id)
+            if update is not None:
+                task = update
+            if task.terminal:
+                self._unsubscribe_task_notifications(task.task_id)
             if task.status == "completed":
                 self._forget_task(tool_name, idempotency_key)
                 return dict(task.result or {}), ""
@@ -1700,6 +1725,13 @@ class McpStdioClient:
             interval = min(task.poll_interval_ms / 1000, remaining)
             if interval > 0:
                 self._sleep(interval)
+            update = self._consume_task_update(task.task_id)
+            if update is not None:
+                task = update
+                if task.terminal:
+                    # The notification is a complete snapshot; do not spend a
+                    # second round-trip asking the server what it just sent.
+                    continue
             polls += 1
             try:
                 raw = self._request("tasks/get", {"taskId": task.task_id})
@@ -1800,6 +1832,7 @@ class McpStdioClient:
         if task is not None:
             notes.append("resumed a persisted server task")
             persisted = True
+            self._subscribe_task_notifications(task)
             if not self.modern:
                 return ToolResult.error(
                     f"mcp {self.name}/{tool_name}: a persisted task handle exists, "
@@ -1882,6 +1915,7 @@ class McpStdioClient:
                     return ToolResult.error(
                         f"mcp {self.name}/{tool_name}: the server reported the task as cancelled"
                     )
+                self._subscribe_task_notifications(task)
                 persisted = self._remember_task(tool_name, idempotency_key, task)
                 if persisted:
                     notes.append("server accepted the call as a durable task")
@@ -2551,6 +2585,17 @@ class McpHttpClient(McpStdioClient):
         self._subscription_stream: HttpPostStream | None = None
         self._subscription_thread: threading.Thread | None = None
         self._subscription_stop = threading.Event()
+        # Tasks use a second, independent subscriptions/listen stream.  The
+        # tools-list subscription predates Tasks and owns its own request id;
+        # keeping the streams separate avoids turning either one into a
+        # multiplexed protocol implementation.
+        self._task_subscription_stream: HttpPostStream | None = None
+        self._task_subscription_thread: threading.Thread | None = None
+        self._task_subscription_stop = threading.Event()
+        self._task_subscription_id: int | None = None
+        self._task_subscription_task_id = ""
+        self._task_updates: dict[str, TaskState] = {}
+        self._task_updates_lock = threading.Lock()
 
     @property
     def connected(self) -> bool:
@@ -2565,7 +2610,9 @@ class McpHttpClient(McpStdioClient):
         if self._connected:
             raise McpError(f"mcp server {self.name!r} is already connected")
         self._stop_subscription()
+        self._stop_task_subscription()
         self._subscription_stop.clear()
+        self._task_subscription_stop.clear()
         self._tools.clear()
         self._tool_digests.clear()
         self.header_rejections.clear()
@@ -2633,6 +2680,7 @@ class McpHttpClient(McpStdioClient):
     def close(self) -> None:
         """Close the subscription stream and drop the HTTP client state."""
         self._stop_subscription()
+        self._stop_task_subscription()
         self._connected = False
 
     def _request_headers(
@@ -2898,6 +2946,307 @@ class McpHttpClient(McpStdioClient):
         raise McpError(
             f"mcp server {self.name!r}: DPoP subscription nonce retry failed"
         )
+
+    # -- task notifications -------------------------------------------------
+
+    def _task_subscription_ack(
+        self, raw: str, subscription_id: int, task_id: str
+    ) -> bool:
+        """Validate a task-stream acknowledgment.
+
+        The server may accept only a subset of the requested task ids.  A
+        missing id is a decline, not a protocol failure: the caller falls back
+        to polling.  A wrong subscription id or a malformed envelope is a
+        protocol failure for this optional stream, but it still must not
+        invalidate the main MCP connection.
+        """
+        message = _strict_json_loads(raw, server=self.name)
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            raise McpError(
+                f"mcp server {self.name!r}: task subscription acknowledgment "
+                "is not a JSON-RPC 2.0 object"
+            )
+        if message.get("method") != "notifications/subscriptions/acknowledged":
+            if message.get("id") == subscription_id and isinstance(
+                message.get("error"), Mapping
+            ):
+                detail = message["error"].get("message", "unknown error")
+                raise McpError(
+                    f"mcp server {self.name!r}: task subscription: {str(detail)[:400]}"
+                )
+            raise McpError(
+                f"mcp server {self.name!r}: task subscription did not acknowledge "
+                "before the first notification"
+            )
+        params = message.get("params")
+        meta = params.get("_meta") if isinstance(params, Mapping) else None
+        acknowledged_id = (
+            meta.get(_SUBSCRIPTION_ID_META) if isinstance(meta, Mapping) else None
+        )
+        if type(acknowledged_id) is not int or acknowledged_id != subscription_id:
+            raise McpError(
+                f"mcp server {self.name!r}: task subscription acknowledgment "
+                "carries the wrong subscription id"
+            )
+        notifications = params.get("notifications") if isinstance(params, Mapping) else None
+        if not isinstance(notifications, Mapping):
+            raise McpError(
+                f"mcp server {self.name!r}: task subscription acknowledgment "
+                "has no notifications filter"
+            )
+        task_ids = notifications.get("taskIds")
+        if task_ids is None:
+            return False
+        if not isinstance(task_ids, list) or any(
+            not isinstance(item, str) for item in task_ids
+        ):
+            raise McpError(
+                f"mcp server {self.name!r}: task subscription acknowledgment "
+                "has a malformed taskIds filter"
+            )
+        return task_id in task_ids
+
+    def _store_task_update(self, task_id: str, candidate: TaskState) -> None:
+        """Keep only a schema-valid, non-regressing snapshot."""
+        with self._task_updates_lock:
+            current = self._task_updates.get(task_id)
+            if current is not None:
+                if candidate.last_updated_at < current.last_updated_at:
+                    return
+                if (
+                    candidate.last_updated_at == current.last_updated_at
+                    and current.terminal
+                ):
+                    return
+            self._task_updates[task_id] = candidate
+
+    def _task_subscription_event(
+        self, raw: str, subscription_id: int, task_id: str
+    ) -> bool:
+        """Handle one task-stream frame; false ends this optional stream."""
+        message = _strict_json_loads(raw, server=self.name)
+        if not isinstance(message, dict):
+            raise McpError(
+                f"mcp server {self.name!r}: task subscription frame is not an object"
+            )
+        if message.get("jsonrpc") != "2.0":
+            raise McpError(
+                f"mcp server {self.name!r}: task subscription frame is missing "
+                "jsonrpc 2.0"
+            )
+        method = message.get("method")
+        if method == "notifications/tasks":
+            params = message.get("params")
+            meta = params.get("_meta") if isinstance(params, Mapping) else None
+            received_id = (
+                meta.get(_SUBSCRIPTION_ID_META) if isinstance(meta, Mapping) else None
+            )
+            if type(received_id) is not int or received_id != subscription_id:
+                raise McpError(
+                    f"mcp server {self.name!r}: notifications/tasks carries the "
+                    "wrong subscription id"
+                )
+            try:
+                candidate = TaskState.from_notification(params)
+            except TaskError as error:
+                raise McpError(
+                    f"mcp server {self.name!r}: malformed notifications/tasks: {error}"
+                ) from error
+            if candidate.task_id != task_id:
+                raise McpError(
+                    f"mcp server {self.name!r}: notifications/tasks carries a "
+                    "different task id"
+                )
+            self._store_task_update(task_id, candidate)
+            return True
+        if method == "notifications/subscriptions/acknowledged":
+            self._task_subscription_ack(raw, subscription_id, task_id)
+            self._record_untrusted_notification(raw)
+            return True
+        if method == "notifications/cancelled":
+            params = message.get("params")
+            request_id = params.get("requestId") if isinstance(params, Mapping) else None
+            if type(request_id) is not int or request_id != subscription_id:
+                raise McpError(
+                    f"mcp server {self.name!r}: task subscription cancellation "
+                    "has the wrong request id"
+                )
+            if callable(self.audit):
+                self.audit(
+                    {
+                        "type": "mcp.task_subscription_cancelled",
+                        "server": self.name,
+                        "subscription_id": subscription_id,
+                    }
+                )
+            return False
+        if message.get("id") == subscription_id:
+            error = message.get("error")
+            if isinstance(error, Mapping):
+                detail = error.get("message", "unknown error")
+                raise McpError(
+                    f"mcp server {self.name!r}: task subscription: {str(detail)[:400]}"
+                )
+            result = message.get("result")
+            result_meta = result.get("_meta") if isinstance(result, Mapping) else None
+            closed_id = (
+                result_meta.get(_SUBSCRIPTION_ID_META)
+                if isinstance(result_meta, Mapping)
+                else None
+            )
+            if (
+                not isinstance(result, Mapping)
+                or result.get("resultType") != RESULT_COMPLETE
+                or type(closed_id) is not int
+                or closed_id != subscription_id
+            ):
+                raise McpError(
+                    f"mcp server {self.name!r}: task subscription ended without "
+                    "a valid completion result"
+                )
+            return False
+        raise McpError(
+            f"mcp server {self.name!r}: unrequested message on task subscription stream"
+        )
+
+    def _task_subscription_loop(
+        self, stream: HttpPostStream, subscription_id: int, task_id: str
+    ) -> None:
+        try:
+            while not self._task_subscription_stop.is_set():
+                raw = stream.read_event()
+                if raw is None:
+                    if not self._task_subscription_stop.is_set():
+                        self._task_subscription_failed(
+                            "task subscription stream ended without a completion result"
+                        )
+                    return
+                if not self._task_subscription_event(raw, subscription_id, task_id):
+                    return
+        except (HttpTransportError, McpError, OSError) as error:
+            if not self._task_subscription_stop.is_set():
+                self._task_subscription_failed(str(error))
+        finally:
+            stream.close()
+            with self._task_updates_lock:
+                if self._task_subscription_stream is stream:
+                    self._task_subscription_stream = None
+                    self._task_subscription_thread = None
+                    self._task_subscription_id = None
+                    self._task_subscription_task_id = ""
+
+    def _task_subscription_failed(self, reason: str) -> None:
+        """Record a lost optional stream; polling remains the safe fallback."""
+        if callable(self.audit):
+            self.audit(
+                {
+                    "type": "mcp.task_subscription_lost",
+                    "server": self.name,
+                    "reason": reason[:400],
+                }
+            )
+
+    def _stop_task_subscription(self) -> None:
+        self._task_subscription_stop.set()
+        with self._task_updates_lock:
+            stream = self._task_subscription_stream
+            thread = self._task_subscription_thread
+            self._task_subscription_stream = None
+            self._task_subscription_thread = None
+            self._task_subscription_id = None
+            self._task_subscription_task_id = ""
+            self._task_updates.clear()
+        if stream is not None:
+            stream.close()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _subscribe_task_notifications(self, task: TaskState) -> None:
+        """Open one optional HTTP task stream, falling back to polling."""
+        if (
+            not self.connected
+            or not self.allow_tasks
+            or not self.modern
+            or task.terminal
+        ):
+            return
+        if (
+            self._task_subscription_task_id == task.task_id
+            and self._task_subscription_id is not None
+        ):
+            return
+        self._stop_task_subscription()
+        self._task_subscription_stop.clear()
+        self._request_id += 1
+        subscription_id = self._request_id
+        request_params = self._params(
+            {"notifications": {"taskIds": [task.task_id]}}
+        )
+        message = {
+            "jsonrpc": "2.0",
+            "id": subscription_id,
+            "method": "subscriptions/listen",
+            "params": request_params,
+        }
+        stream: HttpPostStream | None = None
+        try:
+            stream = self._open_subscription_stream(message, request_params)
+            if not stream.is_stream:
+                raise self._subscription_open_failure(stream)
+            first = stream.read_event(timeout=self.timeout_ms / 1000)
+            if first is None:
+                raise McpError(
+                    f"mcp server {self.name!r}: task subscription closed before "
+                    "acknowledgment"
+                )
+            accepted = self._task_subscription_ack(
+                first, subscription_id, task.task_id
+            )
+        except (HttpTransportError, McpError, OSError) as error:
+            if stream is not None:
+                stream.close()
+            if callable(self.audit):
+                self.audit(
+                    {
+                        "type": "mcp.task_subscription_declined",
+                        "server": self.name,
+                        "reason": str(error)[:400],
+                    }
+                )
+            return
+        if not accepted:
+            stream.close()
+            if callable(self.audit):
+                self.audit(
+                    {
+                        "type": "mcp.task_subscription_declined",
+                        "server": self.name,
+                        "reason": "server did not accept the task id",
+                    }
+                )
+            return
+        if not self._connected or self._task_subscription_stop.is_set():
+            stream.close()
+            return
+        self._task_subscription_stream = stream
+        self._task_subscription_id = subscription_id
+        self._task_subscription_task_id = task.task_id
+        thread = threading.Thread(
+            target=self._task_subscription_loop,
+            args=(stream, subscription_id, task.task_id),
+            name=f"mcp-http-task-subscription-{self.name}",
+            daemon=True,
+        )
+        self._task_subscription_thread = thread
+        thread.start()
+
+    def _unsubscribe_task_notifications(self, task_id: str) -> None:
+        if self._task_subscription_task_id == task_id:
+            self._stop_task_subscription()
+
+    def _consume_task_update(self, task_id: str) -> TaskState | None:
+        with self._task_updates_lock:
+            return self._task_updates.pop(task_id, None)
 
     def subscribe_list_changed(self) -> None:
         """Open the modern long-lived tools-list change stream.

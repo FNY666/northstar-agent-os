@@ -88,7 +88,7 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         override = getattr(self.server, "tools_override", None)  # type: ignore[attr-defined]
         if override is not None:
             return override
-        return [
+        tools = [
             _tool("echo", {"type": "object", "properties": {"text": {"type": "string"}}}),
             _tool(
                 "regional",
@@ -119,6 +119,11 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
                 },
             ),
         ]
+        if getattr(self.server, "tasks_enabled", False):  # type: ignore[attr-defined]
+            tools.append(
+                _tool("slow_task", {"type": "object", "properties": {}})
+            )
+        return tools
 
     def do_POST(self) -> None:  # noqa: N802
         if self.path != "/mcp":
@@ -167,7 +172,7 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             )
             return
         if method == "subscriptions/listen":
-            self._subscription(request_id)
+            self._subscription(request_id, body)
             return
         if method == "tools/list":
             if self.server.redirect:  # type: ignore[attr-defined]
@@ -177,12 +182,50 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
                 return
             self._json(200, {"jsonrpc": "2.0", "id": request_id, "result": {"tools": self._tools()}})
             return
+        if method == "tasks/get":
+            self._json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "resultType": "complete",
+                        "taskId": "task-1",
+                        "status": "completed",
+                        "createdAt": "2026-12-15T00:00:00Z",
+                        "lastUpdatedAt": "2026-12-15T00:00:02Z",
+                        "ttlMs": 60000,
+                        "result": {
+                            "content": [{"type": "text", "text": "task-done"}]
+                        },
+                    },
+                },
+            )
+            return
         if method != "tools/call":
             self._error(404, -32601, "method not found", request_id)
             return
         params = body.get("params") or {}
         name = params.get("name")
         arguments = params.get("arguments") or {}
+        if name == "slow_task" and getattr(self.server, "tasks_enabled", False):  # type: ignore[attr-defined]
+            self._json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "resultType": "task",
+                        "taskId": "task-1",
+                        "status": "working",
+                        "createdAt": "2026-12-15T00:00:00Z",
+                        "lastUpdatedAt": "2026-12-15T00:00:00Z",
+                        "ttlMs": 60000,
+                        "pollIntervalMs": 1000,
+                    },
+                },
+            )
+            return
         if self.server.fail_500:  # type: ignore[attr-defined]
             self._json(500, {"error": "upstream exploded"})
             return
@@ -248,8 +291,14 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: " + data + b"\n\n")
         self.wfile.flush()
 
-    def _subscription(self, request_id: Any) -> None:
+    def _subscription(self, request_id: Any, body: dict[str, Any]) -> None:
         """Open one long-lived SSE stream with a controllable test lifecycle."""
+        params = body.get("params") or {}
+        notifications = params.get("notifications") or {}
+        task_ids = notifications.get("taskIds")
+        if isinstance(task_ids, list):
+            self._task_subscription(request_id, task_ids)
+            return
         mode = getattr(self.server, "subscription_mode", "hold")  # type: ignore[attr-defined]
         if mode == "error":
             self._error(400, -32601, "subscriptions/listen is not supported", request_id)
@@ -309,6 +358,55 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             pass
         finally:
             self.server.subscription_closed.set()  # type: ignore[attr-defined]
+
+    def _task_subscription(self, request_id: Any, task_ids: list[Any]) -> None:
+        """Accept or decline one task id, then optionally push a terminal state."""
+        mode = getattr(self.server, "task_subscription_mode", "hold")  # type: ignore[attr-defined]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        accepted = [] if mode == "decline" else task_ids
+        try:
+            self._write_sse(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/subscriptionId": request_id
+                        },
+                        "notifications": {"taskIds": accepted},
+                    },
+                }
+            )
+            if mode == "decline":
+                return
+            if mode == "complete":
+                self._write_sse(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/tasks",
+                        "params": {
+                            "_meta": {
+                                "io.modelcontextprotocol/subscriptionId": request_id
+                            },
+                            "taskId": "task-1",
+                            "status": "completed",
+                            "createdAt": "2026-12-15T00:00:00Z",
+                            "lastUpdatedAt": "2026-12-15T00:00:01Z",
+                            "ttlMs": 60000,
+                            "result": {
+                                "content": [{"type": "text", "text": "task-done"}]
+                            },
+                        },
+                    }
+                )
+                return
+            self.server.subscription_release.wait(3)  # type: ignore[attr-defined]
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
 
 class HttpEndpointTests(unittest.TestCase):
@@ -467,6 +565,8 @@ class McpHttpClientTests(unittest.TestCase):
         self.server.subscription_release = threading.Event()  # type: ignore[attr-defined]
         self.server.subscription_closed = threading.Event()  # type: ignore[attr-defined]
         self.server.subscription_complete = False  # type: ignore[attr-defined]
+        self.server.tasks_enabled = False  # type: ignore[attr-defined]
+        self.server.task_subscription_mode = "hold"  # type: ignore[attr-defined]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/mcp"
@@ -484,6 +584,22 @@ class McpHttpClientTests(unittest.TestCase):
 
     def _connect(self) -> None:
         self.client.connect()
+
+    def _task_client(self) -> McpHttpClient:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        client = McpHttpClient(
+            "tasks",
+            self.url,
+            network="allowed",
+            timeout_ms=1000,
+            allow_tasks=True,
+            task_store_path=directory.name,
+            task_poll_timeout_ms=5000,
+            task_max_polls=3,
+        )
+        self.addCleanup(client.close)
+        return client
 
     def test_connect_sends_modern_wire_headers_and_admits_tools(self):
         self._connect()
@@ -596,6 +712,40 @@ class McpHttpClientTests(unittest.TestCase):
         self.assertFalse(self.client._list_changed_subscribed)
         methods = [item["body"].get("method") for item in self.server.requests]
         self.assertNotIn("notifications/cancelled", methods)
+
+    def test_task_notification_completes_without_a_tasks_get(self):
+        self.server.tasks_enabled = True
+        self.server.task_subscription_mode = "complete"
+        client = self._task_client()
+        client.connect()
+        result = client.call_tool("slow_task", {}, idempotency_key="task:test")
+        self.assertFalse(result.is_error, result.text())
+        self.assertIn("task-done", result.text())
+        task_listens = [
+            item
+            for item in self.server.requests
+            if item["body"].get("method") == "subscriptions/listen"
+            and "taskIds"
+            in (item["body"].get("params", {}).get("notifications") or {})
+        ]
+        self.assertEqual(len(task_listens), 1)
+        self.assertEqual(
+            task_listens[0]["body"]["params"]["notifications"]["taskIds"],
+            ["task-1"],
+        )
+        methods = [item["body"].get("method") for item in self.server.requests]
+        self.assertNotIn("tasks/get", methods)
+
+    def test_declined_task_subscription_falls_back_to_polling(self):
+        self.server.tasks_enabled = True
+        self.server.task_subscription_mode = "decline"
+        client = self._task_client()
+        client.connect()
+        result = client.call_tool("slow_task", {}, idempotency_key="task:test")
+        self.assertFalse(result.is_error, result.text())
+        self.assertIn("task-done", result.text())
+        methods = [item["body"].get("method") for item in self.server.requests]
+        self.assertIn("tasks/get", methods)
 
     def test_json_tools_call(self):
         self._connect()

@@ -74,3 +74,11 @@ MCP 2026-07-28 的 Tasks 扩展在轮询之外定义了 `notifications/tasks` �
 1. **Tasks HTTP 路由头 + 通知订阅最小实现**：先补 MUST 级路由头；通知先支持“任务创建后打开/合并一个任务订阅流”，对不支持/拒绝的服务器回退轮询，并保留超时与持久句柄语义。
 2. **服务端 Tasks 参考实现**：用现有幂等账本做持久任务、`tasks/get/update/cancel` 和 `subscriptions/listen taskIds`，作为互操作夹具与参考实现。
 3. **MCP Apps 的 host 侧安全桥**：iframe 沙箱、CSP、postMessage 权限模型；价值高但超出当前 runtime 的 CLI 形态。
+
+## 实施状态（2026-12-15，v1i）
+
+- `mcp_http._NAME_HEADER_SOURCES` 已覆盖 `tasks/get`、`tasks/update`、`tasks/cancel`，空或非字符串 taskId 在 `mirror_headers()` 中拒绝；`tests/test_mcp_http.py` 覆盖三个方法与拒绝路径。
+- `TaskState.from_notification()` 已实现，通知快照不要求 `resultType`，但复用五状态、时间戳、`ttlMs` 和状态专属字段校验。
+- `McpHttpClient` 已实现单任务、独立 HTTP `subscriptions/listen` 流：申请 `notifications.taskIds`，校验 ack 的订阅 ID 与接受子集，消费 `notifications/tasks`，按 `lastUpdatedAt` 防倒退、终态防旧快照覆盖；终态直接完成，不再发 `tasks/get`。拒绝、畸形或断流只审计并回退轮询。
+- stdio 仍只轮询；不伪造后台 stdout reader。并发多个任务时只加速最近一个，其余回退轮询。
+- 测试：`test_mcp_http` 2 项真实 loopback 通知/回退用例，`test_mcp_tasks` 1 项解析用例；MCP 定向 428 passed。
