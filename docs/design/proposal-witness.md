@@ -206,6 +206,34 @@ Ran 52 tests — OK
 Each failure names the hole it exposes: three drift cases, three replay
 cases, one retry-after-revocation, one state-change case.
 
+### The component suite, before and after
+
+The runtime component suite is the whole slice's blast radius, because
+the slice ships a module into the installed surface and the runtime
+keeps ratchets on that surface's size.
+
+| | Count | Failures |
+|---|---|---|
+| baseline (before the change) | `Ran 21709 tests` | **15** |
+| after (fresh worktree at the final HEAD) | `Ran 21709 tests` | **3** |
+
+The **12** failures the baseline had and the after-run does not are this
+slice's own doing, and they are all of one kind: a module that is on
+disk but not in `runtime_registration.py` is a gap the
+`registration_closure` gate exists to report, and the installed-surface
+ratchets in three separate test files pin a number that the new module
+moved. The slice registered the module and re-measured the ratchets
+(1614 → 1615 flat, 1637 → 1638 installed).
+
+The **3** failures that remain are the r8 referee-attribution tests, and
+they are **not** this slice's: the same three fail at the pre-slice HEAD
+`519d7ce3` in a clean tree. They are about other slices' manifests
+(`agent-authorization-boundary`, `bughunter-finding-gate`,
+`compaction-loss-bench`, `completion-proof`,
+`constraint-survival-registry`, `memory-provenance-axis`,
+`northstar-expand-search`, `refusal-hold-chain-close`,
+`state-transfer-audit`) whose commits live on other branches.
+
 ### Mutants
 
 23 named mutants, each a seeded defect in the module. **21 live mutants:
