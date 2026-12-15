@@ -68,6 +68,7 @@ Persist one durable run's validated, append-only event history.
 - `derive_state(run_id: str)`
 - `replay(run_id: str)`
 - `create_checkpoint(run_id: str)`
+  - Checkpoint the current state of a run.
 - `restore(run_id: str, *, checkpoint: dict[str, Any] | None=None)`
 ### `action_gateway`
 

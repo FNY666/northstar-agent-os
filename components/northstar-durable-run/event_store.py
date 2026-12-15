@@ -574,33 +574,47 @@ class EventStore:
         return self.derive_state(run_id)
 
     def create_checkpoint(self, run_id: str) -> dict[str, Any]:
-        state = self.derive_state(run_id)
-        checkpoint = {
-            "schema_version": CHECKPOINT_SCHEMA_VERSION,
-            "run_id": run_id,
-            "sequence": state["sequence"],
-            "state": state,
-            "state_digest": _digest(state),
-        }
-        self._checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(
-            prefix=self._checkpoint_path.name + ".",
-            dir=str(self._checkpoint_path.parent),
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(checkpoint, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self._checkpoint_path)
-        except OSError as error:
+        """Checkpoint the current state of a run.
+
+        The state is derived and the checkpoint is written INSIDE the
+        append lock, so the checkpoint can never be STALE: a checkpoint
+        whose sequence is older than the history it describes is
+        worthless by the store's own rule (``restore`` refuses a
+        checkpoint that is not equal to the replayed history), and it
+        would leave the file on disk describing a history that no longer
+        exists.
+
+        The write itself is atomic (temp file, fsync, rename), so a
+        reader never sees a half-written checkpoint.
+        """
+        with self._file_lock:
+            state = self.derive_state(run_id)
+            checkpoint = {
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
+                "run_id": run_id,
+                "sequence": state["sequence"],
+                "state": state,
+                "state_digest": _digest(state),
+            }
+            self._checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temporary = tempfile.mkstemp(
+                prefix=self._checkpoint_path.name + ".",
+                dir=str(self._checkpoint_path.parent),
+            )
             try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-            raise ValueError("checkpoint could not be persisted") from error
-        return checkpoint
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(checkpoint, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, self._checkpoint_path)
+            except OSError as error:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                raise ValueError("checkpoint could not be persisted") from error
+            return checkpoint
 
     def _validate_checkpoint(
         self, run_id: str, checkpoint: Any, current: dict[str, Any]
