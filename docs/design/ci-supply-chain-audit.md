@@ -223,6 +223,7 @@ protects nothing if the lock pins the vulnerable one.
 | CI-43 | The **build** surface's advisories were recorded **twice**, under **two** rules, and a drift between the two copies was invisible to **both** gates. `scripts/check-dependency-advisories.py` holds `BUILD_ADVISORIES` -- the copy a **command** writes (`scripts/refresh-advisory-table.py`) -- while `scripts/check-build-constraints.py` holds a **hand-maintained** `ADVISORIES` table of its own, checked by its own rule. Measured: changing the record of record's `setuptools` fix version from `84.1.0` to `84.2.0` while the hand-written copy stayed at `84.1.0` left **both** gates **exiting 0**; every component declares `setuptools>=84.1.0`, which **admits** the vulnerable `84.1.0`, and the advisory gate never reads a component's `build-system.requires` at all -- it reads `build-constraints.in`. Separately, the two rules gave **different counts** for the same pin (`setuptools==70.0.0`: the build gate said **5**, the advisory gate said **3**), because the build gate records the **PYSEC** identifier of an advisory the advisory gate records under its **GHSA** identifier -- the same advisory counted twice | **P2** | **fixed** -- the build gate now **reads the record of record** and compares it against its own copy, reporting a disagreement about a package, an advisory, or a **fix version**; a record that **cannot be read** is reported rather than treated as a clearance; and the **PYSEC** identifiers are dropped before the comparison, because a PYSEC id is the **same** advisory under its other name. The comparison is wired into the build gate's own problem assembly, so a drift is reported by **both** gates rather than resolved by whichever ran last |
 | CI-44 | The **component** surface -- every component's own `build-system.requires`, the build requirements pip actually resolves in the isolated build environment of every `pip install <component>` -- was governed by a **floor rule only**. A floor rule says nothing about a package it does not know, so a component could declare a build requirement on a package no advisory table names and the gate read **green**: the floor rule skipped it (`if not advisories: continue`), because a package with no advisories looks exactly like a package nobody checked. Second: a component that declares **NO** build system at all was read as "declares nothing" -- but pip's PEP 517 default for a project with no `[build-system]` section is `setuptools>=40.8.0` (read from pip's own `pip._internal.pyproject`), a floor below **every** published setuptools advisory. Measured: removing a component's `[build-system]` section left **BOTH** gates **exiting 0** | **P2** | **fixed** -- the build gate now reads the **component surface** and checks it against the **record of record**: a build requirement on a package the record does not name is reported, a component with no build system is reported (with pip's default floor checked against the record's fix versions, not merely against the record's package set -- the default's package IS named by the record, so a coverage check alone would pass it), a manifest that **cannot be read** is reported, and a record that **cannot be read** is reported rather than treated as a clearance |
 | CI-45 | The build gate held a **declaration set** -- six components declare `setuptools`, so six declarations collapse into one list -- and the rule took `declarations[0]`, the **alphabetically first** component's specifier, and compared the lock's pinned version against **that one**, while the report named **all six** components. Two defects follow: a **stricter** floor declared by any component other than the first is **invisible** (the first declaration's looser floor is satisfied, so the lock passes and the stricter declaration is never read), and a **looser** floor is **attributed to every component**, including the components that declared a floor the lock *does* satisfy -- so the report says "does NOT satisfy every declaration of it" and then quotes one component's specifier while naming six culprits. Measured: `northstar-run-contract` (the fifth of six) declaring `setuptools>=90.0.0` against a lock pinning `84.2.1` left **both** gates **exiting 0**; making `northstar-agent-interop` (the first) the strict one exited 1, but the report named **all six** components | **P2** | **fixed** -- the declaration set is a **parameter**, **every** declaration of a package is compared against the lock's pinned version, and one report per package names **each failing component with the specifier it declares** -- the satisfied components are no longer named |
+| CI-46 | The workflow-contract gate's `ACTION_INPUTS` table is **hand-enumerated** -- one row per third-party action -- and the rule that reads it said **nothing** about an action it did not know (`if table is None: return []`). The workflows used **thirteen** third-party actions and the table named **twelve**: `actions/setup-node` was missing. Measured: a step setting `node-verison: '22'` (a misspelling) on that action left **every gate in the repository exiting 0** -- the runner ignores an input the action does not declare, so the step installed the runner's default Node instead of 22, and the TypeScript face ran on the wrong version. Second: the table records the SHA it was **read at**, and nothing tied that to the SHA the workflow **pins**, so a workflow that moved to a different commit was checked against a table describing a different version of the action | **P2** | **fixed** -- the missing row is added (read from the action's own `action.yml` at the pinned SHA); an action the table does not name is now **reported**, with the set of actions derived from the workflows; and an action pinned at a SHA the table was not read at is **reported** |
 
 ## CI-30 — The gate read one lock, and the parser came from the index unhashed
 
@@ -2702,6 +2703,165 @@ may legitimately declare a package the input does not name; a
 disagreement, which is what the report already does. That item stays
 **recorded, not closed**, and this slice does not claim otherwise.
 
+## CI-46 — The action-input table was hand-enumerated, and an action it did not name was governed by no rule
+
+**The finding.** `scripts/check-ci-workflow-contracts.py` holds
+`ACTION_INPUTS`: one row per third-party action, giving the inputs
+that action declares and which of them are **required**. The row was
+read from that action's own `action.yml` at the SHA the workflow pins
+-- which is the only way to know an action's inputs offline, and the
+reason the table is a table and not a guess.
+
+The table was, however, **hand-enumerated**. A hand-enumerated list
+covers what was there when it was written and nothing else, and the
+rule that reads it says **nothing at all** about an action it does not
+know:
+
+```python
+table = ACTION_INPUTS.get(action)
+if table is None:
+    return []          # <- silence, not a report
+```
+
+**Measured, before this fix.** The workflows used **thirteen**
+third-party actions. The table named **twelve**. `actions/setup-node`
+was missing.
+
+**1. A misspelled input on the missing action was read green by every
+gate.** The runner ignores an input the action does not declare, so a
+typo is not a warning -- it is a line that does nothing, and the step
+installs the runner's default instead of what it asked for:
+
+```
+$ # .github/workflows/test.yml: node-version -> node-verison
+$ python3 scripts/check-ci-workflow-contracts.py ; echo "workflow gate: $?"
+every workflow's declared action inputs are the ones the actions declare, ...
+workflow gate: 0
+$ python3 scripts/check-ci-action-pins.py ; echo "pin gate: $?"
+(pin gate: 0)
+$ python3 scripts/check-typescript-face.py ; echo "typescript gate: $?"
+(typescript gate: 0)
+```
+
+**Every gate in the repository exited 0** over a step that silently
+did not do what it says. The `node-version` the step asked for was
+ignored, and the TypeScript face ran on the runner's default Node
+instead of 22 -- a version difference, not a typo on a label.
+
+**2. The table recorded the SHA it was read at, and nothing tied that
+to the SHA the workflow pins.** So a workflow that moved to a
+different commit was checked against a table describing a **different
+version** of the action -- its inputs, and which of them are
+**required**, were the ones of the commit the table was read at:
+
+```
+$ # actions/setup-python pinned at a different commit
+$ python3 scripts/check-ci-workflow-contracts.py ; echo "workflow gate: $?"
+(every workflow's declared action inputs are the ones the actions declare, ...)
+workflow gate: 0
+```
+
+**The fix.** Three rules.
+
+1. **The missing row is added.** `actions/setup-node` now has a row,
+   read from its own `action.yml` at the SHA the workflow pins
+   (`49933ea5...`): the twelve inputs that file declares, none of them
+   required. The row was read from the upstream file during this
+   slice; the gate itself remains **offline**.
+2. **A missing row is a PROBLEM, not silence.** `action_table_problems`
+   derives the set of third-party actions the workflow uses and reports
+   every one the table does not name. The set is derived from the
+   tree, so an action added later is covered without anyone editing
+   the table.
+3. **The table's recorded SHA is CHECKED.** `action_sha_problems`
+   reports an action the workflow pins at a SHA the table was not read
+   at, because the table then describes a different version of that
+   action.
+
+A **local** reusable workflow (`./.github/workflows/x.yml`) and a
+**container** reference (`docker://image@sha256:...`) are not
+third-party actions and have no input table, so neither is reported.
+The container form is the one that makes the guard load-bearing: it
+carries an `@`, so a rule that only tested for "no `@`" would read it
+as an action.
+
+**The teeth.** `tests/test_workflow_action_input_table.py` (20 tests)
+is **external** and **offline**. It compares the table against the
+set of actions **derived from the workflows**, so the coverage check
+is not a hand-written list of its own.
+
+| case | asserts |
+|---|---|
+| every action the workflows use is in the table | the **control** -- the table covers the tree |
+| the `actions/setup-node` row is present | the specific row whose absence was measured |
+| the row declares the inputs upstream declares | the row is not a stub |
+| the table's read-at SHA matches the SHA the workflows pin | the second drift class |
+| every row names an action the tree uses | a row nobody uses is a row checked against nothing |
+| a local reusable workflow is not a missing row | the `./` shape |
+| a container reference is not a missing row | the `docker://` shape |
+| an action the table does not name is reported | the **report** names the action |
+| an action the table names is not reported | the rule is not "any action is a problem" |
+| an action pinned at another SHA is reported | the **report** names both SHAs |
+| an action pinned at the read-at SHA is not reported | the **control** |
+| an uncovered action is not reported **twice** | one defect, one report |
+| a misspelled input on `setup-node` is reported | the measured defect, with the row present |
+| a legitimate `setup-node` input is clean | the rule is not "any input is wrong" |
+| the gate carries the coverage case | the gate tests the rule |
+| the gate carries the SHA case | the gate tests the rule |
+| the gate's self-test **passes** | exit 0 |
+| the gate **passes on the real tree** | exit 0 |
+
+The gate's **own** self-test gained **5** cases (26 -> **31**), and its
+coverage check now drives `all_problems()` over a crafted tree that
+uses an action the table does **not** name -- so the CALLER cannot
+stop calling the rule, which is the CI-30 finding for the sixth time.
+
+**The mutants.** Nine mutants, each of which must turn the teeth red:
+
+| mutant | result |
+|---|---|
+| M1 the coverage rule is **never called** | **fires** |
+| M2 the SHA-agreement rule is **never called** | **fires** |
+| M3 the `setup-node` table row is **removed** | **fires** |
+| M4 the coverage rule accepts **any** action | **fires** |
+| M5 the SHA-agreement rule accepts **any** ref | **fires** |
+| M6 the SHA rule does not read the SHA the table records | **fires** |
+| M7 a local reusable workflow is read as a third-party action | **fires** |
+| M8 the gate's own coverage self-test case is **deleted** | **fires** |
+| M9 the gate's own SHA self-test case is **deleted** | **fires** |
+
+M1 and M7 **survived the first run**, and each survivor was a real
+gap in the teeth:
+
+- **M1** survived because the crafted coverage tree used
+  `actions/setup-node` with a **misspelled** input, so the marker
+  matched the *input* rule's message rather than the coverage rule's
+  -- the coverage check was satisfied by the wrong rule. The crafted
+  tree now uses an action the table does **not** name, so only the
+  coverage rule can report it.
+- **M7** survived because it was a **no-op mutant**: with the prefix
+  guard disabled, a local reusable workflow still returned `None` via
+  the "no `@`" guard, so the mutant changed nothing. The prefix guard
+  is now **first** in the function -- so it is reachable -- and the
+  teeth exercise the shape that makes it load-bearing: a
+  **digest-pinned** container (`docker://image@sha256:...`), which
+  does carry an `@`.
+
+**What else was measured.** The workflow-contract gate's self-test
+grew from 26 to **31** cases. The external teeth add **one** file.
+The gate reads the same surfaces it always did, plus the tree's own
+workflows.
+
+**What is still open.** This slice does not close the `make
+release-check` promise in three documents, and does not touch CI-9
+(finding-only) or CI-34 (a decision, not a mechanical fix). The
+slice-24/25 item -- a component declaring a build requirement the
+lock does not pin is **reported**, not **prevented** -- stays
+**recorded, not closed**: the lock is compiled from
+`build-constraints.in`, and a component may legitimately declare a
+package the input does not name, so the two surfaces cannot be
+reconciled by construction.
+
 ## CI-1 — The Scorecard job could not start
 
 **The finding.** `.github/workflows/scorecard.yml` used
@@ -4452,6 +4612,8 @@ diffing the two failing sets — **identical**.
 
 | **The command that keeps the advisory table current could write a table the gate would still clear** | **fixed** (CI-42) | CI-41 shipped the advisory table's keeper as a **command**, `scripts/refresh-advisory-table.py`, and the command had three ways to write a table the gate clears. (1) A **degraded answer**: the OSV API answers `{}` for a package with no advisory AND `{}` for a package that does not exist -- byte-identical -- so a loss was indistinguishable from "no advisory"; the refresh wrote it, and the gate then reported `[]` for `httpx2==2.10.0` and **exited 0** on a pin below five fixes. (2) The **extras marker** is not part of a distribution's name -- pip installs `httpx2`, not `httpx2[http2]` -- so the gate's DECLARATION path stripped it and its LOCK path did not, and the refresh had a **third** copy of the rule: a lock pinning `httpx2[http2]==2.10.0` reported **nothing** while the same pin without the marker was reported three times. (3) A response that is **not an answer** was read as "no advisory", recording a lookup that never happened. An advisory may now leave the table only when the answer **explains** it (withdrawn, or `--accept-removal`), the name rule lives in the **gate** and the refresh takes it from there, and a non-answer is refused while the empty object `{}` is still read as the legitimate "no advisory" answer. Twelve mutants, all fire. **Recorded, not closed:** the advisory gate's table-coverage rule covers the **runtime** lock only; the build lock is covered by `scripts/check-build-constraints.py`, which has its own table and its own coverage rule, so no pin is unchecked -- but the two tables are maintained by two different rules |
 | **The build gate checked only the FIRST declaration of each package** | **fixed** (CI-45) | The build gate holds a **declaration set** -- six components declare `setuptools`, so six declarations collapse into one list -- and the rule took `declarations[0]`, the **alphabetically first** component's specifier, and compared the lock's pinned version against **that one**, while the report named **all six** components. Two defects followed, in opposite directions: a **stricter** floor declared by a component other than the first was **invisible**, and a **looser** floor was **attributed to every component**, including the ones whose floor the lock *does* satisfy -- so the report quoted one component's specifier while naming six culprits, and a reader could not tell which declaration it was about. Measured: `northstar-run-contract` (the fifth of six) declaring `setuptools>=90.0.0` against a lock pinning `84.2.1` left **both** gates **exiting 0**; making `northstar-agent-interop` (the first) the strict one exited 1 with the false attribution intact. The declaration set is now a **parameter**, **every** declaration is compared against the lock's version, and the report names **each failing component with the specifier it declares**. Nine mutants, all fire |
+
+| **The action-input table was hand-enumerated, and an action it did not name was governed by no rule** | **fixed** (CI-46) | `scripts/check-ci-workflow-contracts.py` holds `ACTION_INPUTS`: one row per third-party action, giving the inputs it declares and which are **required**, read from its own `action.yml` at the SHA the workflow pins. The table was **hand-enumerated**, and the rule that reads it said **nothing** about an action it did not know. The workflows used **thirteen** third-party actions and the table named **twelve** -- `actions/setup-node` was missing -- so a step setting `node-verison: '22'` on it left **every gate in the repository exiting 0**: the runner ignores an input the action does not declare, so the step installed the runner's default Node instead of 22 and the TypeScript face ran on the wrong version. Separately, the table's recorded read-at SHA was tied to nothing, so a workflow that moved to a different commit was checked against a table describing a **different version** of the action. The missing row is added, an action the table does not name is now **reported** (with the set derived from the workflows), and an action pinned at a SHA the table was not read at is **reported**. The gate's self-test grew 26 -> 31 and its coverage check now drives the gate's own entry point over a crafted tree. Nine mutants, all fire |
 
 | **The `make release-check` promise in three documents** | **open, blocked** | `CONTRIBUTING.md`, `docs/current-status.md` and `docs/guides/packaging-and-ci.md` promise a `make release-check` target that **does not exist** (`make: *** No rule to make target 'release-check'`). The rule it would run exists -- `tests/release_check.py` -- and CI runs it on every push; the release workflow runs it with `--tag`. The promise is unfulfilled because the fix touches `Makefile`, and `Makefile` is **not** among the top-level areas W1's `diff_scope_drift` check names, nor is it named in W1's report scope claim -- so committing a Makefile edit adds exactly one new failing line to another window's report (measured, in a scratch clone, against the committed report). `CONTRIBUTING.md` is outside that map the same way. This needs W1's report to name the area, or a decision to route the promise to the command that already exists |
 | **Dependency pinning** | **every component that installs in CI is locked** | the runtime's dependencies are compiled into a hashed lock and CI installs from it with `--require-hashes` (CI-26). The **build** environment of all six wheel components is compiled into `build-constraints.lock` and applied through the `--build-constraint` flag, with the locked pip installed first — the `PIP_BUILD_CONSTRAINT` variable alone is **silently ignored** by the pip CI starts with, so it is not the mechanism (CI-27). The **other** components — `northstar-egress-sidecar`, `northstar-codex-sidecar` — have **no lock**, and the TypeScript face (`sdk-ts`) has **no `package-lock.json`**, because the evidence says they install **nothing**: they have no `pyproject.toml` and no dependencies, and their CI steps are `py_compile` and `unittest`. A lock for a component that installs nothing would lock nothing. That evidence is now **enforced** for `sdk-ts` by CI-33: a gate refuses a declared dependency, a bare import, or a `package-lock.json` the CI step does not install from -- so "installs nothing" is a rule rather than a sentence in this table. For the six components that *do* ship wheels, the equivalent evidence is enforced by CI-32: it reads **every** component's `project.dependencies`, so a component that gains an index dependency is reported by a gate |

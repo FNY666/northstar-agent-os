@@ -138,6 +138,23 @@ ACTION_INPUTS: dict[str, tuple[str, dict[str, bool]]] = {
             "freethreaded": False,
         },
     ),
+    "actions/setup-node": (
+        "49933ea5288caeca8642d1e84afbd3f7d6820020",
+        {
+            "always-auth": False,
+            "node-version": False,
+            "node-version-file": False,
+            "architecture": False,
+            "check-latest": False,
+            "registry-url": False,
+            "scope": False,
+            "token": False,
+            "cache": False,
+            "cache-dependency-path": False,
+            "mirror": False,
+            "mirror-token": False,
+        },
+    ),
     "actions/upload-artifact": (
         "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
         {
@@ -968,6 +985,144 @@ def codeql_output_problems(workflow: dict, path: Path) -> list[str]:
     return problems
 
 
+# --------------------------------------------------------------------------
+# The TABLE is derived from the tree's own actions, so it cannot silently
+# stop covering one of them.
+#
+# The input table above is HAND-ENUMERATED: one row per third-party
+# action, read from that action's own `action.yml` at the SHA the
+# workflow pins.  That is the only way to know an action's inputs
+# offline -- but a hand-enumerated list has the shape of every other
+# hand-enumerated list in this audit: it covers what was there when it
+# was written and nothing else.
+#
+# Measured, before this fix (2026-12-15): the workflows used THIRTEEN
+# third-party actions and the table named TWELVE.  `actions/setup-node`
+# was missing, and `input_problems` returns no problem for an action
+# it does not know -- so a step that set a MISSPELLED input on
+# `actions/setup-node` was read as clean by EVERY gate:
+#
+#     - uses: actions/setup-node@49933ea... # v4.4.0
+#       with:
+#         node-verison: '22'
+#
+# The runner ignores an input the action does not declare, so the step
+# installed the runner's default Node instead of 22 -- and the gate
+# printed its clearance line and exited 0.
+#
+# A table that names the actions the tree uses is a RULE.  A table that
+# a human kept in step with the tree is a NOTE.
+# --------------------------------------------------------------------------
+
+#: The action's own `uses:` reference, split into the action's name and
+#: the ref it is pinned at.
+#:
+#: A LOCAL reusable workflow (`./.github/workflows/x.yml`) has no
+#: upstream action and no input table, and a `docker://` reference is a
+#: container image rather than an action, so neither is looked up.
+def action_reference(step: dict) -> tuple[str, str] | None:
+    """The (action, ref) a step uses, or None if it does not use one.
+
+    The ref is returned whatever it is -- a SHA, a tag, a branch.  The
+    COVERAGE rule uses only the action's name, because a missing table
+    row is a missing row whether the action is pinned by SHA or not;
+    the SHA-agreement rule checks the ref's shape itself.
+    """
+    uses = step.get("uses")
+    if not isinstance(uses, str):
+        return None
+    name, separator, ref = uses.partition("@")
+    # The prefix guard comes FIRST, so it is reachable: a local
+    # reusable workflow (`./.github/workflows/x.yml`) and a container
+    # reference (`docker://image:tag`) carry no `@`, and a rule whose
+    # guard is unreachable is a rule whose guard is untested.
+    if name.startswith(".") or name.startswith("docker://"):
+        return None
+    if not separator:
+        return None
+    return name, ref
+
+
+#: A full commit SHA: forty lowercase hex characters.
+_SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+
+
+def used_action_references(workflow: dict) -> dict[str, set[str]]:
+    """Every third-party action the workflow uses, and the SHAs it pins.
+
+    DERIVED from the workflow, so an action added to the tree later is
+    covered without anyone editing the table.
+    """
+    found: dict[str, set[str]] = {}
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for step in steps_of(job):
+            reference = action_reference(step)
+            if reference is None:
+                continue
+            name, ref = reference
+            found.setdefault(name, set()).add(ref)
+    return found
+
+
+def action_table_problems(workflow: dict, path: Path) -> list[str]:
+    """Every action the workflow uses that the input table does not cover.
+
+    An action the table does not name has NO input table, so every
+    input rule is silent about it: a misspelled input is ignored by the
+    runner and reported by nobody.
+    """
+    problems: list[str] = []
+    for action in sorted(used_action_references(workflow)):
+        if action in ACTION_INPUTS:
+            continue
+        problems.append(
+            "%s: job uses %s, which the gate's action-input table does "
+            "not name. The table records the inputs each action "
+            "declares, so every input rule is SILENT about this action: "
+            "an input the action does not declare is ignored by the "
+            "runner, so a misspelled one would be reported by nobody. "
+            "Add the action's row, read from its own action.yml at the "
+            "SHA this workflow pins." % (path.name, action)
+        )
+    return problems
+
+
+def action_sha_problems(workflow: dict, path: Path) -> list[str]:
+    """Every action the workflow pins at a SHA the table does not describe.
+
+    The table records the SHA it was READ AT next to each row.  That
+    record is only worth anything if it is checked: a workflow that
+    moves to a different commit is reading an action.yml the table has
+    never seen, and the table's inputs -- and its REQUIRED inputs -- are
+    then the inputs of a DIFFERENT version.
+    """
+    problems: list[str] = []
+    for action, refs in sorted(used_action_references(workflow).items()):
+        table = ACTION_INPUTS.get(action)
+        if table is None:
+            # The coverage rule reports this one.
+            continue
+        read_at, _declared = table
+        for ref in sorted(refs):
+            if ref == read_at:
+                continue
+            if not _SHA_PATTERN.match(ref):
+                # A tag or a branch: the pin gate reports that, and a
+                # table row cannot describe "whatever that ref is".
+                continue
+            problems.append(
+                "%s: job pins %s at %s, but the gate's action-input table "
+                "was read at %s. The table describes a DIFFERENT version "
+                "of that action: its inputs -- and which of them are "
+                "REQUIRED -- are the ones of the commit the table was "
+                "read at, not the ones of the commit this workflow "
+                "installs." % (path.name, action, ref, read_at)
+            )
+    return problems
+
+
 def problems_for(path: Path) -> list[str]:
     """Every contract problem in one workflow."""
     try:
@@ -989,6 +1144,8 @@ def problems_for(path: Path) -> list[str]:
     problems.extend(interpreter_problems(workflow, path))
     problems.extend(semgrep_token_problems(workflow, path))
     problems.extend(codeql_output_problems(workflow, path))
+    problems.extend(action_table_problems(workflow, path))
+    problems.extend(action_sha_problems(workflow, path))
     return problems
 
 
@@ -1511,6 +1668,64 @@ jobs:
 """,
         0,
     ),
+    (
+        "an action the input table does not name is a problem",
+        # The table records the inputs each action declares, so an
+        # action it does not name is governed by NO input rule at all.
+        # Measured, before this rule: `actions/setup-node` was missing
+        # from the table, so a MISSPELLED input on it was reported by
+        # no gate in the repository.
+        _CLEAN_UPLOAD.replace(
+            "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0",
+            "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0",
+        ),
+        1,
+    ),
+    (
+        "a misspelled input on the action that was missing from the table is a problem",
+        # The SAME typo, on the SAME action, with the action's row in
+        # the table.  This is the case the coverage rule makes
+        # reachable: before the row was added, `input_problems` said
+        # nothing about this step, and the runner ignored the input.
+        _CLEAN_UPLOAD.replace(
+            "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n"
+            "        with:\n"
+            "          persist-credentials: false",
+            "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0\n"
+            "        with:\n"
+            "          node-verison: '22'",
+        ),
+        1,
+    ),
+    (
+        "an action pinned at a SHA the table was not read at is a problem",
+        # The table records the SHA it was read at.  That record is
+        # only worth something if it is CHECKED: a workflow that moves
+        # to a different commit is reading an action.yml the table has
+        # never seen.
+        _CLEAN_UPLOAD.replace(
+            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+            "actions/checkout@0000000000000000000000000000000000000000",
+        ),
+        1,
+    ),
+    (
+        "an action pinned at the SHA the table was read at is clean",
+        # The CONTROL for the rule above: the same action, at the SHA
+        # the table describes.
+        _CLEAN_UPLOAD,
+        0,
+    ),
+    (
+        "a LOCAL reusable workflow is not looked up in the table",
+        # A local reusable workflow has no upstream action.yml and no
+        # input table, so it is not a missing row.
+        _CLEAN_UPLOAD.replace(
+            "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0",
+            "      - uses: ./.github/workflows/other.yml",
+        ),
+        0,
+    ),
 ]
 
 
@@ -1604,6 +1819,59 @@ def _coverage_problems() -> list[str]:
             "exit 2, and every gate after it never ran. (reported: %r)"
             % (tool_reported,)
         )
+
+    # And the ACTION-TABLE rules, through the gate's OWN entry point,
+    # over a crafted tree.  A rule exercised only by a crafted case
+    # cannot see the CALLER stop calling it -- which is exactly how the
+    # CI-46 hole survived: `input_problems` said nothing about
+    # `actions/setup-node`, and nothing said the table did not name it.
+    saved = WORKFLOWS
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            crafted = Path(directory) / "workflows"
+            crafted.mkdir()
+            (crafted / "t.yml").write_text(
+                "name: T\n"
+                "on:\n"
+                "  push:\n"
+                "permissions:\n"
+                "  contents: read\n"
+                "jobs:\n"
+                "  j:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                # An action the table does NOT name, so that ONLY the
+                # coverage rule can report it: the input rule is silent
+                # about an action it does not know, and the marker
+                # below must not be satisfiable by any other rule.
+                "      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3\n"
+                "      - uses: actions/checkout@0000000000000000000000000000000000000000 # v9.9.9\n",
+                encoding="utf-8",
+            )
+            globals()["WORKFLOWS"] = crafted
+            table_reported = all_problems()
+    finally:
+        globals()["WORKFLOWS"] = saved
+    if not any("input table does not name" in problem
+               for problem in table_reported):
+        found.append(
+            "the gate's own entry point reported no problem for a "
+            "workflow that uses an action the input table does not name. "
+            "Measured: `actions/setup-node` was missing from the table, "
+            "so a MISSPELLED input on it was reported by no gate in the "
+            "repository and the step installed the runner's default Node "
+            "instead of the version it asked for. (reported: %r)"
+            % (table_reported,)
+        )
+    if not any("was read at" in problem for problem in table_reported):
+        found.append(
+            "the gate's own entry point reported no problem for a "
+            "workflow that pins an action at a SHA the input table was "
+            "not read at. The table then describes a DIFFERENT version "
+            "of that action, so its inputs -- and which of them are "
+            "REQUIRED -- are the wrong ones. (reported: %r)"
+            % (table_reported,)
+        )
     return found
 
 
@@ -1665,6 +1933,8 @@ def _problems_for_parsed(workflow: dict, path: Path) -> list[str]:
     problems.extend(interpreter_problems(workflow, path))
     problems.extend(semgrep_token_problems(workflow, path))
     problems.extend(codeql_output_problems(workflow, path))
+    problems.extend(action_table_problems(workflow, path))
+    problems.extend(action_sha_problems(workflow, path))
     return problems
 
 
