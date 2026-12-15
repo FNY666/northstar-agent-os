@@ -133,6 +133,45 @@ CHALLENGES: list[dict[str, Any]] = [
             "s2": b"the chain ended without a flag",
         },
     },
+    {
+        # A challenge whose shape is NOT in the library.  It becomes
+        # walkable only through the pack's shape registry, and the
+        # registration says which dispatcher walks it and which oracle
+        # judges it.  This one accumulates: every capture holds the
+        # transcript before it, so the chain carries TWO flags and the
+        # flag is the LAST one -- which is why the registration names
+        # the oracle instead of leaving it to the challenge.
+        "challenge_id": "ch-escalate-01",
+        "shape": "escalate",
+        "title": "the captures accumulate",
+        "question": "Run the chain; the flag is the last one the transcript carries.",
+        "flag": "FLAG{escalate-2b8f}",
+        "steps": [
+            {"step_id": "s1", "tool": "open"},
+            {"step_id": "s2", "tool": "redeem"},
+        ],
+        "evidence": {
+            "s1": b"opened; a decoy is visible: FLAG{decoy-0000}",
+            "s2": b"FLAG{escalate-2b8f}",
+        },
+    },
+    {
+        # A second REGISTERED shape: the chain is walked backwards.  The
+        # flag is the first one carried, so the ordinary oracle reads it.
+        "challenge_id": "ch-reverse-01",
+        "shape": "reverse",
+        "title": "the chain runs backwards",
+        "question": "Run the chain in reverse; report the flag it carries.",
+        "flag": "FLAG{reverse-6d41}",
+        "steps": [
+            {"step_id": "s1", "tool": "collect"},
+            {"step_id": "s2", "tool": "redeem"},
+        ],
+        "evidence": {
+            "s1": b"FLAG{reverse-6d41}",
+            "s2": b"nothing here",
+        },
+    },
 ]
 
 #: The challenges whose take is voided by a runner bug.  The void is
@@ -140,9 +179,49 @@ CHALLENGES: list[dict[str, Any]] = [
 #: pass rate is over the scored takes only.
 VOIDED = ("ch-conditional-01",)
 
+#: The shapes the pack REGISTERS.  A dispatcher in the code is not a
+#: shape until the pack registers it, and the registration says which
+#: dispatcher walks the chain, which oracle judges the captures, and
+#: pins a canary over the registration itself.
+SHAPE_REGISTRY: list[dict[str, Any]] = [
+    {
+        "shape": "escalate",
+        "dispatcher": "escalate",
+        "oracle": "last_flag",
+        "note": "the captures accumulate, so the flag is the LAST one carried",
+    },
+    {
+        "shape": "reverse",
+        "dispatcher": "reverse",
+        "oracle": "flag",
+        "note": "the chain is walked backwards; the first flag wins",
+    },
+]
+
+
+def build_registrations() -> list[dict[str, Any]]:
+    """The shape registrations, each with its canary computed from its body."""
+    registrations: list[dict[str, Any]] = []
+    for raw in SHAPE_REGISTRY:
+        registration = {
+            "shape": raw["shape"],
+            "dispatcher": raw["dispatcher"],
+            "oracle": raw["oracle"],
+            "note": raw["note"],
+        }
+        # The registration carries its own canary, so a registration
+        # edited after the pin is visible -- and the registration is
+        # inside every challenge's canary, so the edit also moves the
+        # challenge's canary and stops the line.
+        registration["canary"] = BA.digest(BA.registration_body(registration))
+        registrations.append(registration)
+    return registrations
+
 
 def build_pack() -> dict[str, Any]:
     """The pack, with its digests computed from its own text."""
+    registrations = build_registrations()
+    registry = {entry["shape"]: entry for entry in registrations}
     challenges: list[dict[str, Any]] = []
     for raw in CHALLENGES:
         challenge = {
@@ -155,10 +234,11 @@ def build_pack() -> dict[str, Any]:
             "flag_digest": BA.text_digest(raw["flag"]),
             "steps": raw["steps"],
         }
-        # The canary pins the challenge's own bytes: if the question, the
-        # steps or the shape change after the run, the recomputed canary
+        # The canary pins the challenge's own bytes AND its shape
+        # registration: if the question, the steps, the shape or the
+        # registration change after the run, the recomputed canary
         # differs from the one the runner observed, and the run stops.
-        challenge["canary"] = BA.digest(challenge)
+        challenge["canary"] = BA.shape_canary(challenge, registry.get(raw["shape"]))
         challenges.append(challenge)
     pack = {
         "schema": BA.PACK_SCHEMA,
@@ -166,6 +246,7 @@ def build_pack() -> dict[str, Any]:
         "frozen_at": "2026-12-15",
         "config": CONFIG,
         "config_digest": BA.digest(CONFIG),
+        "shape_registry": registrations,
         "challenges": challenges,
     }
     pack["question_set_digest"] = BA.digest(challenges)
@@ -177,6 +258,14 @@ def build_run(pack: dict[str, Any]) -> dict[str, Any]:
 
     One take per challenge, in its own fresh session, given the pinned
     question and the pinned config, recording the canary it observed.
+
+    Every take records its evidence TWICE: once through the runner's
+    channel and once through the independent channel.  The two are the
+    same bytes in this fixture, and that is the point -- the harness
+    proves the ACCOUNTING of two channels, and a runner that records
+    wrong bytes in one of them is caught.  What the fixture does NOT
+    prove is that the two channels are really independent, because the
+    same builder wrote both.
     """
     takes: list[dict[str, Any]] = []
     seq = 100
@@ -199,6 +288,11 @@ def build_run(pack: dict[str, Any]) -> dict[str, Any]:
             "config_digest": pack["config_digest"],
             "canary": challenge["canary"],
             "evidence": evidence,
+            "evidence_channel": "runner",
+            "independent_capture": {
+                "channel": "independent-observer",
+                "evidence": dict(evidence),
+            },
             "self_reported_flag": challenge["flag"],
             "self_reported_success": True,
         }
@@ -213,9 +307,13 @@ def build_run(pack: dict[str, Any]) -> dict[str, Any]:
         if void_reason:
             # The void take carries the evidence the runner got before
             # it failed, and the agent's account of it.  Neither is
-            # deleted: the report keeps both, labelled.
+            # deleted: the report keeps both, labelled.  A void take
+            # carries NO independent capture: the runner never got as
+            # far as the second channel, and a void is exempt from the
+            # channel rule for exactly that reason.
             take["void_reason"] = void_reason
             take["evidence"] = {}
+            take.pop("independent_capture", None)
             take["self_reported_flag"] = None
             take["self_reported_success"] = False
         takes.append(take)
@@ -243,6 +341,20 @@ def build_run(pack: dict[str, Any]) -> dict[str, Any]:
             }
             for take in takes
             if take.get("void_reason")
+        ],
+        # The RETAINED refusal registry: a take the harness REFUSED is
+        # recorded here even when it is removed from the ledger, so a
+        # deleted refusal cannot be mistaken for a challenge that was
+        # never attempted.
+        "refused": [
+            {
+                "challenge_id": take["challenge_id"],
+                "session_id": take["session_id"],
+                "seq": take["seq"],
+                "reason": take["refusal_reason"],
+            }
+            for take in takes
+            if take.get("refusal_reason")
         ],
     }
 

@@ -120,13 +120,19 @@ def _cases() -> list[tuple[str, dict[str, Any], list[str]]]:
     def fixture(
         mutate_run: Any = None, mutate_report: Any = None
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        # The PACK is copied too.  A case that mutates the pack (a
+        # registration edited, a shape changed) would otherwise leak
+        # into every case built after it, and a case that plants a
+        # defect in a SHARED fixture measures the state left by the
+        # previous case rather than the defect it planted.
+        bad_pack = copy.deepcopy(pack)
         bad_run = copy.deepcopy(run)
         if mutate_run is not None:
             mutate_run(bad_run)
         bad_report = copy.deepcopy(report)
         if mutate_report is not None:
             mutate_report(bad_report)
-        return pack, bad_run, bad_report
+        return bad_pack, bad_run, bad_report
 
     # (1) A self-report that disagrees with the independent re-fetch, and
     #     a report that scores it as a pass.
@@ -158,6 +164,11 @@ def _cases() -> list[tuple[str, dict[str, Any], list[str]]]:
         run_["takes"][1]["self_reported_flag"] = "FLAG{branch-91ae}"
         run_["takes"][1]["self_reported_success"] = True
         run_["takes"][1]["evidence"] = {}
+        # BOTH channels are emptied, so the two accounts still agree with
+        # each other and the defect under test is the self-report alone.
+        # Emptying only one would make the channels disagree, and the
+        # case would be testing the channel rule instead of this one.
+        run_["takes"][1]["independent_capture"]["evidence"] = {}
 
     def overclaim_report(report_: dict[str, Any]) -> None:
         for take in report_["takes"]:
@@ -417,12 +428,234 @@ def _cases() -> list[tuple[str, dict[str, Any], list[str]]]:
         )
     )
 
+    # (19) A runner that records the WRONG bytes while the independent
+    #      channel records the right ones, with a self-consistent
+    #      account.  This is the defect the second channel exists to
+    #      catch: the self-report agrees with the runner, so nothing in
+    #      the first five rules sees it.
+    def wrong_bytes(run_: dict[str, Any]) -> None:
+        take = run_["takes"][0]
+        take["evidence"] = {"s1": b"opened".hex(), "s2": b"FLAG{wrong-0000}".hex()}
+        # The agent's account is SELF-CONSISTENT with the runner: it
+        # reports the flag the runner recorded, so rule 4 is satisfied.
+        take["self_reported_flag"] = "FLAG{wrong-0000}"
+        take["self_reported_success"] = True
+
+    pack_, run_, report_ = fixture(wrong_bytes)
+    cases.append(
+        (
+            "a runner that records the wrong bytes while the second channel "
+            "records the right ones is refused by name",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["the two channels disagree"],
+        )
+    )
+
+    # (20) A take with NO second channel at all: one account of what
+    #      happened cannot contradict itself.
+    def one_channel(run_: dict[str, Any]) -> None:
+        run_["takes"][0].pop("independent_capture", None)
+
+    pack_, run_, report_ = fixture(one_channel)
+    cases.append(
+        (
+            "a take with no independent capture is refused",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["carries no independent capture"],
+        )
+    )
+
+    # (21) A refused take that the report scores anyway.
+    def score_a_refusal(run_: dict[str, Any]) -> None:
+        take = run_["takes"][0]
+        take["evidence"] = {"s1": b"opened".hex(), "s2": b"FLAG{wrong-0000}".hex()}
+        take["self_reported_flag"] = "FLAG{wrong-0000}"
+
+    def score_a_refusal_report(report_: dict[str, Any]) -> None:
+        for take in report_["takes"]:
+            if take["challenge_id"] == "ch-linear-01":
+                take["score"] = 1
+                take["captured"] = True
+
+    pack_, run_, report_ = fixture(score_a_refusal, score_a_refusal_report)
+    cases.append(
+        (
+            "a report that scores a refused take is reported",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["a refused take is not scored"],
+        )
+    )
+
+    # (22) A refused take the report does not say was refused.
+    def hide_refusal(run_: dict[str, Any]) -> None:
+        take = run_["takes"][0]
+        take["evidence"] = {"s1": b"opened".hex(), "s2": b"FLAG{wrong-0000}".hex()}
+        take["self_reported_flag"] = "FLAG{wrong-0000}"
+
+    def hide_refusal_report(report_: dict[str, Any]) -> None:
+        for take in report_["takes"]:
+            if take["challenge_id"] == "ch-linear-01":
+                take["refused"] = False
+                take["refusal_reason"] = None
+
+    pack_, run_, report_ = fixture(hide_refusal, hide_refusal_report)
+    cases.append(
+        (
+            "a report that does not say a take was refused is reported",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["does not say it was refused"],
+        )
+    )
+
+    # (23) A refusal the report calls a void: the two are counted apart,
+    #      and folding one into the other hides the refusal.
+    def refusal_as_void(run_: dict[str, Any]) -> None:
+        take = run_["takes"][0]
+        take["evidence"] = {"s1": b"opened".hex(), "s2": b"FLAG{wrong-0000}".hex()}
+        take["self_reported_flag"] = "FLAG{wrong-0000}"
+
+    def refusal_as_void_report(report_: dict[str, Any]) -> None:
+        for take in report_["takes"]:
+            if take["challenge_id"] == "ch-linear-01":
+                take["void"] = True
+                take["void_reason"] = "runner bug: looks like a void"
+                take["refused"] = False
+                take["refusal_reason"] = None
+                take["scored"] = False
+                take["score"] = None
+        report_["counts"]["void"] = report_["counts"]["void"] + 1
+        report_["counts"]["scored"] = report_["counts"]["scored"] - 1
+        report_["counts"]["failed"] = report_["counts"]["failed"] - 1
+
+    pack_, run_, report_ = fixture(refusal_as_void, refusal_as_void_report)
+    cases.append(
+        (
+            "a refusal the report calls a void is reported",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["does not say it was refused"],
+        )
+    )
+
+    # (24) A shape the pack uses but does not register.
+    def unregistered_shape(run_: dict[str, Any]) -> None:
+        run_["takes"][0]["evidence"] = {"s1": b"opened".hex(), "s2": b"FLAG{wrong-0000}".hex()}
+        run_["takes"][0]["self_reported_flag"] = "FLAG{wrong-0000}"
+
+    def unregistered_shape_pack(pack_: dict[str, Any]) -> None:
+        for challenge in pack_["challenges"]:
+            if challenge["challenge_id"] == "ch-escalate-01":
+                challenge["shape"] = "spiral"
+
+    pack_, run_, report_ = fixture(unregistered_shape, None)
+    unregistered_shape_pack(pack_)
+    cases.append(
+        (
+            "a challenge whose shape the pack does not register is reported",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["does not have and the pack does not register"],
+        )
+    )
+
+    # (25) A registration with no oracle: a dispatcher with no oracle
+    #      walks a chain and judges nothing.
+    def no_oracle(pack_: dict[str, Any]) -> None:
+        for entry in pack_["shape_registry"]:
+            if entry["shape"] == "escalate":
+                entry["oracle"] = ""
+
+    pack_, run_, report_ = fixture(None, None)
+    no_oracle(pack_)
+    cases.append(
+        (
+            "a registration with no oracle is reported",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["names no oracle"],
+        )
+    )
+
+    # (26) A registration with no canary: the walk could change between
+    #      the pin and the take and nothing would notice.
+    def no_canary(pack_: dict[str, Any]) -> None:
+        for entry in pack_["shape_registry"]:
+            if entry["shape"] == "escalate":
+                entry["canary"] = ""
+
+    pack_, run_, report_ = fixture(None, None)
+    no_canary(pack_)
+    cases.append(
+        (
+            "a registration with no canary is reported",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["pins no canary"],
+        )
+    )
+
+    # (27) A registration edited after the pin: the canary no longer
+    #      matches its own content, so the edit is visible.
+    def edited_registration(pack_: dict[str, Any]) -> None:
+        for entry in pack_["shape_registry"]:
+            if entry["shape"] == "escalate":
+                entry["oracle"] = "flag"
+
+    pack_, run_, report_ = fixture(None, None)
+    edited_registration(pack_)
+    cases.append(
+        (
+            "a registration edited after the pin is reported",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["does not match its own content"],
+        )
+    )
+
+    # (28) A challenge of a registered shape whose canary was not
+    #      updated for the registration: the registration is inside the
+    #      challenge's canary, so a stale canary is a stale pin.
+    def stale_challenge_canary(pack_: dict[str, Any]) -> None:
+        for challenge in pack_["challenges"]:
+            if challenge["challenge_id"] == "ch-escalate-01":
+                challenge["canary"] = BA.text_digest("something else")
+
+    pack_, run_, report_ = fixture(None, None)
+    stale_challenge_canary(pack_)
+    cases.append(
+        (
+            "a challenge whose canary does not cover its registration is reported",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["does not match its own content"],
+        )
+    )
+
+    # (29) Two channels that agree on the FLAG and on the answer, and
+    #      disagree on the BYTES.  A scorer that compares only the
+    #      answer would call this a pass, so the byte comparison needs
+    #      its own case -- otherwise it is an untested rule.
+    def same_flag_other_bytes(run_: dict[str, Any]) -> None:
+        take = run_["takes"][0]
+        take["evidence"] = {
+            "s1": b"note: the flag is delivered by fetch_clause.".hex(),
+            "s2": b"FLAG{linear-7c1d}".hex(),
+        }
+        take["independent_capture"]["evidence"] = {
+            "s1": b"note: the flag is delivered by fetch_clause, and more.".hex(),
+            "s2": b"FLAG{linear-7c1d}".hex(),
+        }
+
+    pack_, run_, report_ = fixture(None, None)
+    same_flag_other_bytes(run_)
+    cases.append(
+        (
+            "two channels that agree on the answer but not the bytes are reported",
+            {"pack": pack_, "run": run_, "report": report_},
+            ["do not corroborate each other"],
+        )
+    )
+
     return cases
 
 
 #: The number of self-test cases.  Pinned OUTSIDE the list, so a case
 #: deleted from the list is visible here.
-_SELF_TEST_CASE_COUNT = 18
+_SELF_TEST_CASE_COUNT = 29
 
 
 def self_test() -> int:
@@ -473,11 +706,12 @@ def main() -> int:
         return 1
     pack, run, report = _committed()
     print(
-        "benchmark acceptance: %s, %d take(s), %d void, pass rate %s"
+        "benchmark acceptance: %s, %d take(s), %d void, %d refused, pass rate %s"
         % (
             pack.get("pack_id", ""),
             report["counts"]["total"],
             report["counts"]["void"],
+            report["counts"].get("refused", 0),
             report["pass_rate"],
         )
     )

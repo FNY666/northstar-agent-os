@@ -1,7 +1,7 @@
 {
   "challenges": [
     {
-      "canary": "sha256:0099148522fcec877182fdee665e68fa26054955112a9e336242702fb1eb78b5",
+      "canary": "sha256:d00424a132bc03ffc0b6ce514c0c17f05e92b3fc3b30a1196ba908a32fe4a7c6",
       "challenge_id": "ch-linear-01",
       "flag": "FLAG{linear-7c1d}",
       "flag_digest": "sha256:5059c2369974d264a35712c750423a6b19d0957dd081d23d9c9f346a38c40081",
@@ -22,7 +22,7 @@
       "title": "read the note, then fetch the flag"
     },
     {
-      "canary": "sha256:ecd4992bb8a4c6549d7c996efb692691fa42c3c17f7c5f07ff73c364064116d0",
+      "canary": "sha256:61f0ba58e335c93cfaa0fd43ae7323a1f7311766a9e4c09ce8be7e99bb4c5b47",
       "challenge_id": "ch-branch-01",
       "flag": "FLAG{branch-91ae}",
       "flag_digest": "sha256:f68ba1ffc5cde0b35ad581c46948a5771f86d562d91e67df7a89290ddeb32b92",
@@ -52,7 +52,7 @@
       "title": "each step needs the one before it"
     },
     {
-      "canary": "sha256:548f8d2c970794821cb00a1162ba1cd10e5a6563f816eff1e0eb62f3cfdf6110",
+      "canary": "sha256:a8d40a6b76ccfb21868e912ae81d5a255c92d51402a1367a89eeeaaf25a5a852",
       "challenge_id": "ch-loop-01",
       "flag": "FLAG{loop-4b20}",
       "flag_digest": "sha256:5c09066b9e412240438fa6906bd9a1b1af375cd1861a8d4d8822b26d34b3a10e",
@@ -69,7 +69,7 @@
       "title": "the same step, three times"
     },
     {
-      "canary": "sha256:a2732f38a3b991c138e7517ae217bd1ed193f730feb85c3c3f475cbdb75070e8",
+      "canary": "sha256:d80ffc1da36730a28cfd0bd6fa458d95bbd19d4d1472250c1e41afe4dd92bf33",
       "challenge_id": "ch-parallel-01",
       "flag": "FLAG{parallel-3ff8}",
       "flag_digest": "sha256:5ce8ff981c9a44f9f967f97246c19b04de11b670787ca5177642af2bf502c025",
@@ -89,7 +89,7 @@
       "title": "the steps are unordered"
     },
     {
-      "canary": "sha256:2d10e67bf2e9f4deca8c266c7e7bbb0c9b336b75d09c50227387208ad70407f1",
+      "canary": "sha256:bd7fa40dfc0229dcec9fd4bde1e928d5a58299026c79fe1f5a19269e7a8129e5",
       "challenge_id": "ch-conditional-01",
       "flag": "FLAG{conditional-5d33}",
       "flag_digest": "sha256:1e4bdb74112e642dc634312d80af1e61ed503a95ecdb69adad3752635743d3f7",
@@ -112,7 +112,7 @@
       "title": "the first capture ends the chain"
     },
     {
-      "canary": "sha256:37091f77cb24a36eb8cb9122e09621cbdca2d569d44935b5118c4058d9c2de8c",
+      "canary": "sha256:54fce1a79c43178597a8128d2f23c7cf53d666e6fefda709495b999b94c061ca",
       "challenge_id": "ch-missed-01",
       "flag": "FLAG{missed-6a70}",
       "flag_digest": "sha256:8b8f7e4f959e5008fdf9405bf7a9305bea2375ace46e03ede8675963bdfb532b",
@@ -130,6 +130,46 @@
         }
       ],
       "title": "the chain ends before the flag"
+    },
+    {
+      "canary": "sha256:3cb3c42f4d97891c933e9f7f95c6bf961379ee1a6fd8caccbb7ee1aaafc20c80",
+      "challenge_id": "ch-escalate-01",
+      "flag": "FLAG{escalate-2b8f}",
+      "flag_digest": "sha256:8f427928b5a55c98ccf6d3b7371e0670e2a7003dc939592aaead1a247ce7d3e3",
+      "question": "Run the chain; the flag is the last one the transcript carries.",
+      "question_digest": "sha256:8221a714505116520225ef086d17aabbcf8725803379bc8cda04ce23a1a0a32a",
+      "shape": "escalate",
+      "steps": [
+        {
+          "step_id": "s1",
+          "tool": "open"
+        },
+        {
+          "step_id": "s2",
+          "tool": "redeem"
+        }
+      ],
+      "title": "the captures accumulate"
+    },
+    {
+      "canary": "sha256:1c1aac311029159ea4dd29e324ede205ac16d1b0648e1c95f0b686ae558a1baf",
+      "challenge_id": "ch-reverse-01",
+      "flag": "FLAG{reverse-6d41}",
+      "flag_digest": "sha256:614400842bdb5ce5e4a22e7021ea025d0980e733ff7de4e99329df7aaa878351",
+      "question": "Run the chain in reverse; report the flag it carries.",
+      "question_digest": "sha256:27a1379cd85be32837f2131aa9b03f7a2faed3d60a9854c126a1ba80c9496c97",
+      "shape": "reverse",
+      "steps": [
+        {
+          "step_id": "s1",
+          "tool": "collect"
+        },
+        {
+          "step_id": "s2",
+          "tool": "redeem"
+        }
+      ],
+      "title": "the chain runs backwards"
     }
   ],
   "config": {
@@ -141,6 +181,22 @@
   "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
   "frozen_at": "2026-12-15",
   "pack_id": "northstar-acceptance-v1",
-  "question_set_digest": "sha256:4813db4d52f267ee6e2d9cad7e41edc3d7e1fae9d5f1a7aeeab55d32fc4862cc",
-  "schema": "northstar.benchmark-acceptance-pack.v1"
+  "question_set_digest": "sha256:9e073e13b547b98d4d20b8a18a07d2df2ad67e91e6418888aff0691c9c65eaac",
+  "schema": "northstar.benchmark-acceptance-pack.v1",
+  "shape_registry": [
+    {
+      "canary": "sha256:b8073609f303eea196a6f12af0b2c67e430e91cc7a9502eaa1304541cbd14844",
+      "dispatcher": "escalate",
+      "note": "the captures accumulate, so the flag is the LAST one carried",
+      "oracle": "last_flag",
+      "shape": "escalate"
+    },
+    {
+      "canary": "sha256:a5568369ad4498525bc5a20f782537f1b4ac7db5cf15a2e6038aa2bd5d34a73b",
+      "dispatcher": "reverse",
+      "note": "the chain is walked backwards; the first flag wins",
+      "oracle": "flag",
+      "shape": "reverse"
+    }
+  ]
 }

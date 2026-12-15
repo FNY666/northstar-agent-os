@@ -126,6 +126,11 @@ class SelfReportDisagreementTests(unittest.TestCase):
             run["takes"][1]["self_reported_flag"] = "FLAG{branch-91ae}"
             run["takes"][1]["self_reported_success"] = True
             run["takes"][1]["evidence"] = {}
+            # BOTH channels are emptied, so the two accounts still agree
+            # with each other.  Emptying only one would make the CHANNELS
+            # disagree, and the take would be REFUSED rather than
+            # scored zero -- a different defect, and a different rule.
+            run["takes"][1]["independent_capture"]["evidence"] = {}
 
         pack, run, report = _planted(plant)
         derived = BA.score_run(pack, run)
@@ -134,6 +139,9 @@ class SelfReportDisagreementTests(unittest.TestCase):
         )
         self.assertEqual(entry["score"], 0)
         self.assertTrue(entry["disagreement"])
+        # The channels agree, so the take is scored -- not refused.
+        self.assertTrue(entry["channels_agree"])
+        self.assertFalse(entry["refused"])
 
     def test_the_report_cannot_score_a_disagreement_above_zero(self):
         def plant(pack, run, report):
@@ -168,10 +176,16 @@ class VoidTakeTests(unittest.TestCase):
         # The void take is in the report, and the denominator is the
         # SCORED takes -- so the void take is out of the denominator and
         # the honest miss is in it.
-        self.assertEqual(report["pass_rate"], "4/5")
+        self.assertEqual(report["pass_rate"], "6/7")
         self.assertEqual(counts["void"], 1)
-        self.assertEqual(counts["scored"], 5)
+        self.assertEqual(counts["scored"], 7)
         self.assertEqual(counts["failed"], 1)
+        # A refusal is counted APART from a void: the two are different
+        # claims about the run, and folding one into the other hides it.
+        self.assertEqual(counts["refused"], 0)
+        self.assertEqual(
+            counts["total"], counts["scored"] + counts["void"] + counts["refused"]
+        )
 
     def test_the_honest_miss_is_scored_zero_and_is_in_the_denominator(self):
         pack, run, report = GATE._committed()
@@ -606,6 +620,410 @@ class ReportIntegrityTests(unittest.TestCase):
             any("was never attempted" in problem for problem in problems),
             problems,
         )
+
+
+class SecondChannelTests(unittest.TestCase):
+    """The two channels must agree, and a refusal must be named.
+
+    The gap this closes: the re-fetch in the first slice re-reads the
+    bytes the RUNNER recorded, so a runner that records the wrong bytes
+    and reports a self-consistent story passed every earlier rule.  A
+    second channel catches it.
+    """
+
+    def test_every_take_carries_a_second_channel(self):
+        pack, run, report = GATE._committed()
+        for take in run["takes"]:
+            if take.get("void_reason"):
+                # A void take never got as far as the second channel.
+                continue
+            self.assertTrue(
+                take.get("independent_capture"),
+                "the take of %s carries no second channel" % take["challenge_id"],
+            )
+
+    def test_the_two_channels_agree_on_the_clean_run(self):
+        pack, run, report = GATE._committed()
+        for take in report["takes"]:
+            self.assertTrue(
+                take["channels_agree"],
+                "the take of %s has channels that disagree" % take["challenge_id"],
+            )
+            self.assertFalse(take["refused"])
+
+    def test_a_runner_that_records_the_wrong_bytes_is_refused(self):
+        # The runner records the wrong bytes and the agent's account is
+        # SELF-CONSISTENT with the runner -- so rule 4 is satisfied and
+        # nothing but the second channel can see it.
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            take["evidence"] = {
+                "s1": b"opened".hex(),
+                "s2": b"FLAG{wrong-0000}".hex(),
+            }
+            take["self_reported_flag"] = "FLAG{wrong-0000}"
+            take["self_reported_success"] = True
+
+        pack, run, report = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report)
+        self.assertTrue(
+            any("the two channels disagree" in problem for problem in problems),
+            problems,
+        )
+
+    def test_a_refused_take_is_not_scored(self):
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            take["evidence"] = {
+                "s1": b"opened".hex(),
+                "s2": b"FLAG{wrong-0000}".hex(),
+            }
+            take["self_reported_flag"] = "FLAG{wrong-0000}"
+
+        pack, run, _ = _planted(plant)
+        derived = BA.score_run(pack, run)
+        entry = next(
+            item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
+        )
+        self.assertTrue(entry["refused"])
+        # NOT zero: a zero is a statement about the agent, and a refusal
+        # is a statement about the RUN's integrity.
+        self.assertIsNone(entry["score"])
+        self.assertFalse(entry["scored"])
+        self.assertFalse(entry["void"])
+
+    def test_a_refusal_names_the_channels_that_disagreed(self):
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            take["evidence"] = {
+                "s1": b"opened".hex(),
+                "s2": b"FLAG{wrong-0000}".hex(),
+            }
+            take["self_reported_flag"] = "FLAG{wrong-0000}"
+
+        pack, run, _ = _planted(plant)
+        derived = BA.score_run(pack, run)
+        entry = next(
+            item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
+        )
+        self.assertIn("runner", entry["refusal_reason"])
+        self.assertIn("independent-observer", entry["refusal_reason"])
+
+    def test_a_take_with_no_second_channel_is_refused(self):
+        def plant(pack, run, report):
+            run["takes"][0].pop("independent_capture", None)
+
+        pack, run, report = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report)
+        self.assertTrue(
+            any("carries no independent capture" in problem for problem in problems),
+            problems,
+        )
+
+    def test_two_channels_with_the_same_flag_but_different_bytes_are_refused(self):
+        # The FLAG agrees and the answer is the same, but the two
+        # channels saw different bytes.  A take whose two accounts of
+        # what happened differ in any byte has not been corroborated,
+        # even when the answer it gives is the same -- and a scorer that
+        # only compares the answer cannot see this.
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            take["evidence"] = {
+                "s1": b"opened".hex(),
+                "s2": b"FLAG{linear-7c1d}".hex(),
+            }
+            take["independent_capture"]["evidence"] = {
+                "s1": b"opened, but with an extra line".hex(),
+                "s2": b"FLAG{linear-7c1d}".hex(),
+            }
+            # The agent's account agrees with BOTH, so the flag is not
+            # the thing that differs.
+            take["self_reported_flag"] = "FLAG{linear-7c1d}"
+            take["self_reported_success"] = True
+
+        pack, run, _ = _planted(plant)
+        derived = BA.score_run(pack, run)
+        entry = next(
+            item for item in derived["takes"] if item["challenge_id"] == "ch-linear-01"
+        )
+        self.assertTrue(entry["refused"])
+        self.assertIn("do not corroborate each other", entry["refusal_reason"])
+        self.assertIsNone(entry["score"])
+
+    def test_the_bytes_of_two_channels_are_compared_and_not_only_the_flag(self):
+        pack, run, report = GATE._committed()
+        for take in report["takes"]:
+            if take["void"]:
+                continue
+            # The committed run's two channels carry the same bytes, so
+            # the byte comparison is satisfied -- and the flag
+            # comparison alone would have said the same thing, which is
+            # why the byte comparison needs its OWN case.
+            self.assertTrue(take["channels_agree"])
+
+    def test_a_refusal_is_not_folded_into_a_void(self):
+        # A refusal counted as a void would hide the refusal inside a
+        # denominator the reader trusts.
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            take["evidence"] = {
+                "s1": b"opened".hex(),
+                "s2": b"FLAG{wrong-0000}".hex(),
+            }
+            take["self_reported_flag"] = "FLAG{wrong-0000}"
+
+        pack, run, _ = _planted(plant)
+        derived = BA.score_run(pack, run)
+        counts = derived["counts"]
+        self.assertEqual(
+            counts["total"],
+            counts["scored"] + counts["void"] + counts["refused"],
+        )
+        self.assertEqual(counts["refused"], 1)
+        self.assertEqual(counts["void"], 1)
+        # The void take is still the one the pack voided; the refusal is
+        # a DIFFERENT take.
+        self.assertEqual(counts["scored"], 6)
+
+    def test_a_refusal_the_report_hides_is_refused(self):
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            take["evidence"] = {
+                "s1": b"opened".hex(),
+                "s2": b"FLAG{wrong-0000}".hex(),
+            }
+            take["self_reported_flag"] = "FLAG{wrong-0000}"
+            for item in report["takes"]:
+                if item["challenge_id"] == "ch-linear-01":
+                    item["refused"] = False
+                    item["refusal_reason"] = None
+
+        pack, run, report = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report)
+        self.assertTrue(
+            any("does not say it was refused" in problem for problem in problems),
+            problems,
+        )
+
+    def test_a_refused_take_the_report_scores_is_refused(self):
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            take["evidence"] = {
+                "s1": b"opened".hex(),
+                "s2": b"FLAG{wrong-0000}".hex(),
+            }
+            take["self_reported_flag"] = "FLAG{wrong-0000}"
+            for item in report["takes"]:
+                if item["challenge_id"] == "ch-linear-01":
+                    item["score"] = 1
+
+        pack, run, report = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report)
+        self.assertTrue(
+            any("a refused take is not scored" in problem for problem in problems),
+            problems,
+        )
+
+    def test_a_refusal_without_a_cause_is_a_cover_up(self):
+        # A report that refuses a take whose channels AGREE is refusing
+        # a take it has no reason to refuse.
+        def plant(pack, run, report):
+            for item in report["takes"]:
+                if item["challenge_id"] == "ch-linear-01":
+                    item["refused"] = True
+                    item["refusal_reason"] = "because I said so"
+                    item["score"] = None
+                    item["scored"] = False
+
+        pack, run, report = _planted(plant)
+        problems = BA.discipline_problems(pack, run, report)
+        self.assertTrue(
+            any("a refusal without a cause is a cover-up" in problem for problem in problems),
+            problems,
+        )
+
+    def test_the_refusal_registry_retains_the_refused_take(self):
+        pack, run, report = GATE._committed()
+        # The committed run is clean, so the registry is empty -- but it
+        # EXISTS, so a refusal that arrives later has somewhere to go.
+        self.assertIn("refusal_registry", report)
+        self.assertEqual(report["refusal_registry"], [])
+
+    def test_a_deleted_refused_take_is_refused(self):
+        # The take is refused by the harness, recorded in the ledger's
+        # refusal registry, and then DELETED from the ledger.  The
+        # registry is what makes the deletion visible -- without it the
+        # refusal reads like a challenge that was never attempted.
+        def plant(pack, run, report):
+            take = run["takes"][0]
+            take["evidence"] = {
+                "s1": b"opened".hex(),
+                "s2": b"FLAG{wrong-0000}".hex(),
+            }
+            take["self_reported_flag"] = "FLAG{wrong-0000}"
+
+        pack, run, report = _planted(plant)
+        # The registry entry the harness would have written.
+        run["refused"] = [
+            {
+                "challenge_id": "ch-linear-01",
+                "session_id": "sess-ch-linear-01-01",
+                "seq": 100,
+                "reason": "the two channels disagree",
+            }
+        ]
+        # And now the take is deleted from the ledger.
+        run["takes"] = [
+            take for take in run["takes"] if take["challenge_id"] != "ch-linear-01"
+        ]
+        problems = BA.discipline_problems(pack, run, report)
+        self.assertTrue(
+            any("the refused take was dropped" in problem for problem in problems),
+            problems,
+        )
+
+
+class ShapeRegistryTests(unittest.TestCase):
+    """A shape the library does not have becomes walkable only through
+    a registration, and a registration without an oracle or a canary is
+    refused."""
+
+    def test_the_library_still_has_the_five_shapes(self):
+        self.assertEqual(
+            sorted(BA.SHAPES),
+            ["branch", "conditional", "linear", "loop", "parallel"],
+        )
+
+    def test_the_pack_registers_the_shapes_it_uses(self):
+        pack, run, report = GATE._committed()
+        registry = BA.registration_by_shape(pack)
+        for challenge in pack["challenges"]:
+            shape = challenge["shape"]
+            if shape in BA.SHAPES:
+                continue
+            self.assertIn(shape, registry)
+
+    def test_a_registered_shape_is_walkable(self):
+        pack, run, report = GATE._committed()
+        registry = BA.registration_by_shape(pack)
+        challenge = next(
+            item for item in pack["challenges"] if item["challenge_id"] == "ch-escalate-01"
+        )
+        captures = BA.run_shape(
+            challenge, {"s1": b"a".hex(), "s2": b"b".hex()}, registry
+        )
+        self.assertEqual(len(captures), 2)
+
+    def test_an_unregistered_shape_is_refused(self):
+        with self.assertRaises(ValueError):
+            BA.run_shape({"shape": "spiral", "steps": []}, {}, {})
+
+    def test_a_registered_shape_with_no_oracle_is_refused(self):
+        pack, run, report = GATE._committed()
+        for entry in pack["shape_registry"]:
+            entry["oracle"] = ""
+        problems = BA.pack_selfcheck(pack)
+        self.assertTrue(
+            any("names no oracle" in problem for problem in problems), problems
+        )
+
+    def test_a_registered_shape_with_no_canary_is_refused(self):
+        pack, run, report = GATE._committed()
+        for entry in pack["shape_registry"]:
+            entry["canary"] = ""
+        problems = BA.pack_selfcheck(pack)
+        self.assertTrue(
+            any("pins no canary" in problem for problem in problems), problems
+        )
+
+    def test_a_registration_edited_after_the_pin_is_refused(self):
+        pack, run, report = GATE._committed()
+        for entry in pack["shape_registry"]:
+            if entry["shape"] == "escalate":
+                entry["oracle"] = "flag"
+        problems = BA.pack_selfcheck(pack)
+        self.assertTrue(
+            any("does not match its own content" in problem for problem in problems),
+            problems,
+        )
+
+    def test_a_registration_for_a_built_in_shape_is_refused(self):
+        pack, run, report = GATE._committed()
+        pack["shape_registry"].append(
+            {
+                "shape": "linear",
+                "dispatcher": "escalate",
+                "oracle": "flag",
+                "canary": "sha256:" + "0" * 64,
+            }
+        )
+        problems = BA.pack_selfcheck(pack)
+        self.assertTrue(
+            any("a second definition of it" in problem for problem in problems),
+            problems,
+        )
+
+    def test_the_registration_is_inside_the_challenge_s_canary(self):
+        # A registration edited after the pin must move the challenge's
+        # canary, or the edit would be invisible to the drift check.
+        pack, run, report = GATE._committed()
+        registry = BA.registration_by_shape(pack)
+        challenge = next(
+            item for item in pack["challenges"] if item["challenge_id"] == "ch-escalate-01"
+        )
+        before = BA.shape_canary(challenge, registry.get("escalate"))
+        # The committed canary IS the one the registration produces --
+        # that is what makes the registration part of the pin.
+        self.assertEqual(before, challenge["canary"])
+        edited = copy.deepcopy(registry["escalate"])
+        edited["oracle"] = "flag"
+        after = BA.shape_canary(challenge, edited)
+        self.assertNotEqual(before, after)
+
+    def test_a_challenge_of_an_unregistered_shape_is_refused(self):
+        pack, run, report = GATE._committed()
+        for challenge in pack["challenges"]:
+            if challenge["challenge_id"] == "ch-escalate-01":
+                challenge["shape"] = "spiral"
+        problems = BA.pack_selfcheck(pack)
+        self.assertTrue(
+            any(
+                "does not have and the pack does not register" in problem
+                for problem in problems
+            ),
+            problems,
+        )
+
+    def test_the_registration_names_the_oracle_the_shape_is_judged_by(self):
+        # The escalate shape accumulates, so its captures carry two
+        # flags; the registration says which one is THE flag.
+        pack, run, report = GATE._committed()
+        registry = BA.registration_by_shape(pack)
+        challenge = next(
+            item for item in pack["challenges"] if item["challenge_id"] == "ch-escalate-01"
+        )
+        captures = BA.run_shape(
+            challenge,
+            {"s1": b"decoy FLAG{decoy-0000}".hex(), "s2": b"FLAG{escalate-2b8f}".hex()},
+            registry,
+        )
+        oracle = BA.oracle_for(challenge, registry)
+        self.assertEqual(BA.extract_flag(captures, oracle), "FLAG{escalate-2b8f}")
+
+    def test_a_shape_that_cannot_be_walked_is_refused_not_raised(self):
+        # An unwalkable chain must not take the whole report down: the
+        # take is refused, and the rest of the run is still reported.
+        pack, run, report = GATE._committed()
+        for challenge in pack["challenges"]:
+            if challenge["challenge_id"] == "ch-escalate-01":
+                challenge["shape"] = "spiral"
+        derived = BA.score_run(pack, run)
+        entry = next(
+            item for item in derived["takes"] if item["challenge_id"] == "ch-escalate-01"
+        )
+        self.assertTrue(entry["refused"])
+        self.assertIsNone(entry["score"])
+        self.assertEqual(len(derived["takes"]), 8)
 
 
 if __name__ == "__main__":

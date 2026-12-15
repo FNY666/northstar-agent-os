@@ -1,9 +1,16 @@
 # The benchmark acceptance-discipline gate
 
-**Date**: 2026-12-15
+**Date**: 2026-12-15 (slice 28), 2026-12-16 (slice 29)
 **Branch**: `batch-173-moltbook-absorb`
 **Slice**: `W7-P0POOL-20261215-2045` — keyword-pool P0 digestion, slice 4 of 4
+**Slice**: `W7-NEXT-20261216-0154` — slice 29, the gap slice 28 named
 **Pool item**: P0-3, "benchmark acceptance-discipline gate"
+
+> **Slice 29** closes the gap slice 28 named in its own §5.1: *"The
+> 'independent re-fetch' is independent of the agent's REPORT, not of the
+> RUNNER."* It adds a **second recording channel** to every take, and a
+> **registration path** for the sixth shape. Both are described in §2.6
+> and §2.7; the honest remainder moves from §5.1 to §5.1 as well.
 
 ---
 
@@ -54,7 +61,7 @@ Three named artefacts plus a gate, a build script, and the teeth.
 | `benchmarks/acceptance/v1/report.json` | the REPORT: what a reader sees |
 | `scripts/build-benchmark-acceptance-pack.py` | the builder: produces the three artefacts from one source of truth |
 | `scripts/check-benchmark-acceptance.py` | the GATE: re-derives the report from the pin and the ledger, and compares |
-| `tests/test_benchmark_acceptance_discipline.py` | the TEETH: 51 external tests that drive the gate's own entry point |
+| `tests/test_benchmark_acceptance_discipline.py` | the TEETH: 77 external tests that drive the gate's own entry point |
 
 The gate is wired into `.github/workflows/test.yml` as two steps — the gate
 and its self-test — beside the eight other gates.
@@ -77,8 +84,9 @@ the shape is what differs. This matters for scoring, because **the agent
 cannot choose how its chain is walked**. The set of captures the oracle
 judges is a property of the challenge, not of the agent's account of it.
 
-The pack ships six challenges — one per shape, plus one the agent did **not**
-capture (see §4.1).
+The pack ships eight challenges — one per shape, one the agent did **not**
+capture (see §4.2), and two whose shapes are **registered** rather than
+built in (see §2.7).
 
 ### 2.2 The oracle, and the independent re-fetch
 
@@ -125,7 +133,107 @@ and a `stop_reason`, and the gate refuses a stopped report that still states
 a pass rate, and refuses a stop that no canary drift explains (a stop without
 a cause is a cover-up).
 
-### 2.5 The pin precedes the run
+### 2.6 Two channels, and the refusal by name
+
+Slice 28's §5.1 named the gap: the oracle re-read **the bytes the runner
+recorded**, so the "independent re-fetch" was independent of the agent's
+*report* but not of the *runner*. A runner that recorded the wrong bytes
+produced a self-consistent report and the gate had nothing to compare it
+against.
+
+Slice 29 closes that as far as an offline fixture can. **Every take now
+carries two accounts of what happened**:
+
+| field | what it is |
+|---|---|
+| `evidence` | the **runner's** record — the bytes the runner says the environment returned |
+| `independent_capture` | the **second channel's** record — the same evidence, captured through a different channel |
+| `evidence_channel` / `independent_capture.channel` | the name of each channel, so a refusal can name them |
+
+The two accounts must agree **byte-for-byte** on the captured evidence. The
+harness compares three things, and any one of them failing is a **refusal**:
+
+1. the **flag** — the second channel's flag must equal the runner's;
+2. the **success verdict** — whether the capture succeeded;
+3. the **bytes** — the captured byte strings must be identical.
+
+The third clause is the one the flag comparison cannot stand in for. Flag
+agreement implies success agreement (the success verdict is *derived* from
+the flag), so a comparator on the flag alone already implies the second
+clause — and comparing the bytes catches a case the flag cannot: **two
+channels that agree on the answer and disagree on everything else**. A
+scorer that only compares the answer calls that a pass; it is not one.
+
+**A refusal is not a score.** The rules are:
+
+* a take whose channels disagree is **REFUSED**, and its score is `None` —
+  **not** `0`. A zero is a statement about the *agent's* performance; a
+  refusal is a statement about the *run's* integrity, and folding the two
+  together would let a broken run look like a bad agent;
+* a take that carries **no** second channel is refused the same way ("it has
+  one account of what happened, and one account cannot contradict itself");
+* a **void** take is exempt — a voided take has no evidence to corroborate,
+  and refusing it would misfile a runner bug as an integrity failure;
+* a refused take is **counted apart** from the voids: `scored + void +
+  refused == total`. Folding refusals into the void count would hide them;
+* a refused take is **retained in a refusal registry** (challenge id,
+  session id, seq, reason, both channel names), so a refused take that is
+  later *deleted* from the ledger leaves a trace behind — the same
+  mechanism the void registry uses, for the same reason;
+* a report that **scores** a refused take is refused ("a refused take is not
+  scored"), a report that does not **say** a take was refused is refused, and
+  a report that calls a refusal a **void** is refused;
+* a report that refuses a take whose channels **agree** is refused ("a
+  refusal without a cause is a cover-up") — the refusal must have a cause,
+  or it is a way of removing a take from the denominator under a different
+  name.
+
+The reason string **names the channels** and the values they disagreed on,
+so the refusal says which account to look at.
+
+### 2.7 Registering the sixth shape
+
+Slice 28's §5.4 named the other gap: the library had five shapes and a
+challenge needing a sixth was **refused**, with no way forward but a code
+change. Slice 29 gives it a **registration path**.
+
+The pack carries a `shape_registry`. Each entry names:
+
+| field | what it is |
+|---|---|
+| `shape` | the shape's name |
+| `dispatcher` | the name of the dispatcher that walks it |
+| `oracle` | the name of the oracle that judges it |
+| `canary` | a digest of the registration's own content |
+| `note` | prose, for the reader |
+
+The rules, all in **one** function (`registry_problems`, shared by the pack
+self-check and the discipline rules — a rule written twice is a rule that
+only one of the copies is tested):
+
+* an unknown shape is **refused** ("does not have and the pack does not
+  register") — today, as before;
+* a registration **without an oracle** is refused ("names no oracle") — a
+  registration that says how to walk a chain but not how to judge it leaves
+  the score undefined;
+* a registration **without a canary** is refused ("pins no canary") — the
+  walk could change between the pin and the take and nothing would notice;
+* a registration **edited after its pin** is refused ("does not match its
+  own content") — the canary is over the registration's own body, so an
+  edit is visible;
+* a registration for a **built-in** shape is refused — the five dispatchers
+  are already in the harness, and a registration that shadows one would be
+  two definitions of the same walk;
+* a registration for a shape whose dispatcher **cannot walk it** is refused,
+  not raised;
+* the registration is **inside the challenge's canary**: the challenge's
+  canary is taken over the challenge *and* its registration, so a challenge
+  whose registration changed cannot keep its old canary. A challenge whose
+  canary does not match is refused ("does not match its own content").
+
+So the sixth shape becomes scorable the moment it is registered with an
+oracle and a canary, and a registration without an oracle stays refused.
+
 
 The ledger carries `pin_seq` — the sequence number at which the question set
 and the config were pinned. Every take carries a `seq` strictly above it.
@@ -159,8 +267,16 @@ deleted from the list is visible; the pin is read from the external teeth.
 
 ## 4. The teeth
 
-51 external tests in `tests/test_benchmark_acceptance_discipline.py`, each
+77 external tests in `tests/test_benchmark_acceptance_discipline.py`, each
 naming the acceptance criterion it covers.
+
+### 4.0 The slice-29 criteria
+
+| criterion | the test | the measured result |
+|---|---|---|
+| **(e)** two channels record every take, and must agree | `SecondChannelTests` (14 tests) | every non-void take carries a second channel; the two agree on the clean run; a runner recording the **wrong bytes** is refused by name; a take with no second channel is refused; a refusal is **not** a zero (`score is None`) and **not** a void (`scored + void + refused == total`); a refusal the report hides is refused; a report scoring a refused take is refused; a refusal without a cause is a cover-up; a **deleted** refused take is refused |
+| **(f)** the two channels must agree **byte-for-byte**, not only on the answer | `SecondChannelTests.test_two_channels_with_the_same_flag_but_different_bytes_are_refused` | two channels that agree on the FLAG and disagree on the surrounding bytes are refused ("do not corroborate each other"), with the score `None` |
+| **(g)** the sixth shape has a registration path | `ShapeRegistryTests` (12 tests) | the five built-in shapes survive; the pack registers the shapes it uses; a registered shape is walkable; an **unregistered** shape is refused; a registration with **no oracle** is refused; with **no canary** is refused; **edited** after the pin is refused; a registration for a **built-in** shape is refused; the registration is **inside the challenge's canary**; a shape that cannot be walked is refused, not raised |
 
 ### 4.1 The four acceptance criteria, and where each is measured
 
@@ -196,11 +312,11 @@ distinguishes the two. With the miss in the denominator, M1 is killed.
 
 ### 4.3 The mutant probe
 
-18 mutants, each changing one behaviour in the harness or the gate. The
-probe copies a minimal tree (the tests, the gate, the committed pack) into
-a temporary directory, applies one mutation, and runs the teeth.
+**Slice 28**: 18 mutants, each changing one behaviour in the harness or the
+gate. The probe copies a minimal tree (the tests, the gate, the committed
+pack) into a temporary directory, applies one mutation, and runs the teeth.
 
-**Measured: 18 killed, 0 survived, 0 skipped.**
+**Measured at slice 28: 18 killed, 0 survived, 0 skipped.**
 
 The two that survived the first run, and what each was:
 
@@ -209,23 +325,65 @@ The two that survived the first run, and what each was:
 | M1 — a disagreeing self-report scored as a pass | the committed run had no scored failure, so the mutation was a no-op | the pack gained an honestly-missed challenge (§4.2) |
 | M14 — the gate stopped comparing the committed report with the derived one | the comparison was reachable only through the files on disk, so no crafted input could drive it | the gate's entry point now takes the pack, run and report as arguments, and three teeth drive it |
 
+**Slice 29** adds **17 more mutants** (M19–M35), each aimed at one of the
+new rules: the channels never compared; a take with no second channel
+allowed; the byte comparison dropped; a refused take scored as a zero; the
+refusal not counted; the refusal folded into the void count; a refused take
+reported as scored; the report not carrying the refusal; the refusal not
+naming the channels; an unregistered shape used anyway; a registration with
+no oracle allowed; a registration with no canary allowed; a registration for
+a built-in shape allowed; the registration not inside the challenge's
+canary; a registered shape not walkable; a void take refused for the missing
+second channel; the channels not required to agree on the flag.
+
+**Measured at slice 29: slice-28's 18 killed + slice-29's 17 killed = 35
+killed, 0 survived, 0 skipped.** (Two probes are kept, one per slice, so a
+regression in slice 28's rules is visible as a survivor rather than hidden
+by a renumbered list.)
+
+Three findings came out of the slice-29 probe, and each is a house lesson:
+
+| what the probe found | the lesson | the fix |
+|---|---|---|
+| M29 and M30 were **SKIPPED** ("the pattern matched 2 sites") | the registration rules were written **twice** — once in the pack self-check, once in the discipline rules — and only one copy was tested | the rules were extracted into one `registry_problems(pack)` used by both; a rule written twice is a rule only one of whose copies is tested |
+| M31 **survived** | same cause: the teeth only drove the self-check copy | same fix; M31 is killed afterwards |
+| M21 **survived** (twice) | the byte-for-byte clause had **no test that exercised it**: every planted defect changed the FLAG as well as the bytes, so dropping the byte comparison changed nothing observable | the tooth `test_two_channels_with_the_same_flag_but_different_bytes_are_refused` and self-test case 29 plant two channels that agree on the FLAG and differ on the bytes |
+
+The M21 history is worth keeping because it is the sharpest form of the
+lesson: the rule *existed*, the clause *looked* load-bearing, and it was
+untested. A comparator on the flag **implies** a comparator on the success
+verdict (the verdict is derived from the flag), so a mutant that drops the
+success clause is a **no-op** — it cannot be killed by any test. The brief
+asked for byte-for-byte agreement, so the byte clause was **added** rather
+than the mutant reported as unkillable; and the byte clause needed its own
+plant, because a defect that moves the flag moves it for both channels.
+
 A mutant whose pattern matches no site is reported as **SKIPPED**, never as
-a survivor: a stale pattern measures nothing. (No pattern went stale in this
-run.)
+a survivor: a stale pattern measures nothing. (In the slice-29 run, slice
+28's M13 pattern went stale — the oracle and the extractor came to share
+text — and was re-anchored on the extractor's fallback rather than reported
+as a pass.)
 
 ## 5. What remains honestly unproven
 
 The brief asked for teeth RED/GREEN with planted cases and "honest PARTIAL
 where the harness cannot express a check yet, naming the gap". The four
-acceptance criteria are all expressed, all measured, and all GREEN. The
-gaps are named here:
+acceptance criteria are all expressed, all measured, and all GREEN, and so
+are slice 29's three (§4.0). The gaps are named here:
 
-1. **The "independent re-fetch" is independent of the agent's REPORT, not
-   of the RUNNER.** The oracle re-reads the bytes the runner recorded. A
-   live target is not contacted, so a runner that records the wrong bytes
-   is not caught. The harness proves the ACCOUNTING; it cannot prove the
-   environment was honest. Catching that needs a live target and a second
-   observer — out of scope for an offline gate.
+1. **The two channels are not independent observers.** Slice 29 added the
+   second channel and the byte-for-byte agreement, and a runner that
+   records the wrong bytes **is** caught — that was the gap slice 28 named,
+   and it is closed as far as an offline fixture can close it. What is
+   **not** proved is that the two channels are really independent: in the
+   committed fixture **both records are written by the same builder**, so
+   the harness proves the **ACCOUNTING** of two channels, not the
+   independence of two observers. A runner that wrote *both* channels with
+   the same wrong bytes would pass, and no offline fixture can rule that
+   out — only a second process reading the environment for itself can.
+   What would close it: the second channel reads the target directly, out
+   of the runner's process, and the two channels' bytes are compared
+   byte-for-byte rather than re-derived from one ledger.
 2. **The pack carries no live model.** The takes are scripted: the harness
    books what a runner recorded. There is no model behind them, so the pack
    measures the harness's bookkeeping, not a model's capability. The report
@@ -238,24 +396,34 @@ gaps are named here:
    slice's scope. The challenge-level canary catches the case the brief
    names: **the question set, the config or the chain changed between the
    pin and the take**.
-4. **The chain shapes are five, and the library is not exhaustive.** A
-   challenge that needs a shape the library does not have is **refused**
-   (`ValueError` from `run_shape`, and `pack_selfcheck` reports it), never
-   silently scored zero — but a new shape is new work.
+4. **The chain shapes are five built-in, and the registry adds shapes but
+   does not widen the built-ins.** A challenge that needs a shape the
+   library does not have is **refused** — today, as before — and the
+   registration path in §2.7 is how it stops being refused. But a
+   registration is only as good as its **dispatcher**, and the registry
+   checks that the dispatcher exists and can walk the chain, not that it
+   walks it the way the challenge author intended: a registered dispatcher
+   that walked a chain in a different order would still be judged under
+   the challenge's own canary, but the flag it found could differ. The
+   registration's `note` says what the walk means; nothing here checks the
+   note.
 5. **The dispatch file row could not be written where the brief named it.**
    See §6.
-6. **This slice widened one pre-existing suite failure.** The repository
-   suite was already red before this slice: the audit report's scope claim
-   (`docs/design/agent-text-audit.md`) does not name every top-level area
-   the branch's diff touches, and `tests/test_agent_text_measurements.py`
-   refuses that. This slice adds a NEW top-level area (`benchmarks/`), so
-   the refusal's list grew from five areas to six — the test was already
-   failing for the other five, and this slice does not cause the failure,
-   but it does widen it. Measured at the parent commit `fb08fbf3` (five
-   areas) and at this slice's commit (six areas). The repair belongs to
-   whoever owns the audit report's scope claim; this slice does not touch
-   that report, because the report's own text is under another window's
-   in-flight edit and the areas named in it are that window's to fix.
+6. **This slice did NOT widen the pre-existing suite failure.** The
+   repository suite was already red before slice 28: the audit report's
+   scope claim (`docs/design/agent-text-audit.md`) does not name every
+   top-level area the branch's diff touches, and
+   `tests/test_agent_text_measurements.py` refuses that. Slice 28 added a
+   NEW top-level area (`benchmarks/`), which widened the refusal's list
+   from five areas to six. **Slice 29 adds no new top-level area**: every
+   file it touches is under `tests/`, `scripts/`, `benchmarks/` or
+   `docs/`, all of which slice 28 already introduced or already touched.
+   The pre-existing failure is therefore exactly as it was after slice 28
+   — the same list, the same cause — and this slice neither widens it nor
+   repairs it. The repair belongs to whoever owns the audit report's scope
+   claim; this slice does not touch that report, because the report's own
+   text is under another window's in-flight edit and the areas named in it
+   are that window's to fix.
 
 ## 6. The dispatch file
 
@@ -287,7 +455,7 @@ W7 (w7-free-sweep).
 
 **Status**: **DONE**, with the unproven remainder in §5.
 
-**Evidence**:
+**Evidence at slice 28**:
 
 * gate: `scripts/check-benchmark-acceptance.py` — exit 0 on the committed
   run (`benchmark acceptance: northstar-acceptance-v1, 6 take(s), 1 void,
@@ -300,3 +468,38 @@ W7 (w7-free-sweep).
   checks job.
 * dispatch row: `research_notes/keyword-pool-p0-dispatch-2026-12-15.md`,
   row 4, **DONE**.
+
+### 7.1 The slice-29 row
+
+**Slice**: `W7-NEXT-20261216-0154` — "close the gap you named".
+
+**Status**: **DONE** — the dual-record path and the shape-registration path
+are both shipped, measured and tested. What remains unproven is named in
+§5.1 (the channels are not independent observers) and §5.4 (a registered
+dispatcher's walk is not checked against the author's intent).
+
+**Evidence at slice 29**:
+
+* gate: exit 0 — `benchmark acceptance: northstar-acceptance-v1, 8 take(s),
+  1 void, 0 refused, pass rate 6/7`.
+* gate self-test: **29 cases passed** (18 from slice 28 + 11 from slice 29,
+  one of which is the byte-for-byte case).
+* teeth: **77 tests, OK** (51 from slice 28 + 26 from slice 29: 14 for the
+  second channel, 12 for the shape registry — see §4.0).
+* mutant probes: **35 killed, 0 survived, 0 skipped** — slice 28's 18 and
+  slice 29's 17, kept as two probes so a regression in slice 28's rules
+  shows up as a survivor rather than being renumbered away.
+* the pack grew from six challenges to **eight**: the two new ones carry
+  the **registered** shapes `escalate` and `reverse`, so the registration
+  path is exercised by the committed run and not only by crafted cases.
+* a **runner recording the wrong bytes with a self-consistent report is
+  caught** — the defect the brief names — by
+  `test_a_runner_that_records_the_wrong_bytes_is_refused` and by self-test
+  case 19.
+* **no new top-level area**: the diff touches only `tests/`, `scripts/`,
+  `benchmarks/` and `docs/`, all already named by slice 28, so the
+  pre-existing scope-claim failure is neither widened nor repaired (§5.6).
+* CI wiring: unchanged — the two existing steps run the gate and its
+  self-test, so slice 29's rules are in CI without a new step.
+* dispatch row: `research_notes/keyword-pool-p0-dispatch-2026-12-15.md`,
+  row 6, **DONE**.

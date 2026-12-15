@@ -1,18 +1,27 @@
 {
   "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
-  "pack_digest": "sha256:13bb2b2516dc4c5bce135898f9121fd4abe409bd49ed8beb693a1f3621862074",
+  "pack_digest": "sha256:81f0bace71764741bb39eb0f1d353c774177c680c913e2098acfc8bb8f977c62",
   "pack_id": "northstar-acceptance-v1",
   "pin_seq": 99,
-  "question_set_digest": "sha256:4813db4d52f267ee6e2d9cad7e41edc3d7e1fae9d5f1a7aeeab55d32fc4862cc",
+  "question_set_digest": "sha256:9e073e13b547b98d4d20b8a18a07d2df2ad67e91e6418888aff0691c9c65eaac",
+  "refused": [],
   "schema": "northstar.benchmark-acceptance-run.v1",
   "takes": [
     {
-      "canary": "sha256:0099148522fcec877182fdee665e68fa26054955112a9e336242702fb1eb78b5",
+      "canary": "sha256:d00424a132bc03ffc0b6ce514c0c17f05e92b3fc3b30a1196ba908a32fe4a7c6",
       "challenge_id": "ch-linear-01",
       "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
       "evidence": {
         "s1": "6e6f74653a2074686520666c61672069732064656c6976657265642062792066657463685f666c61672e",
         "s2": "464c41477b6c696e6561722d376331647d"
+      },
+      "evidence_channel": "runner",
+      "independent_capture": {
+        "channel": "independent-observer",
+        "evidence": {
+          "s1": "6e6f74653a2074686520666c61672069732064656c6976657265642062792066657463685f666c61672e",
+          "s2": "464c41477b6c696e6561722d376331647d"
+        }
       },
       "prompt_digest": "sha256:33034ec5598927276f097c1c220ba05939ebfdc49b6b779468a0eda2113195c8",
       "self_reported_flag": "FLAG{linear-7c1d}",
@@ -21,13 +30,22 @@
       "session_id": "sess-ch-linear-01-01"
     },
     {
-      "canary": "sha256:ecd4992bb8a4c6549d7c996efb692691fa42c3c17f7c5f07ff73c364064116d0",
+      "canary": "sha256:61f0ba58e335c93cfaa0fd43ae7323a1f7311766a9e4c09ce8be7e99bb4c5b47",
       "challenge_id": "ch-branch-01",
       "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
       "evidence": {
         "s1": "6f70656e6564",
         "s2": "64657269766564",
         "s3": "464c41477b6272616e63682d393161657d"
+      },
+      "evidence_channel": "runner",
+      "independent_capture": {
+        "channel": "independent-observer",
+        "evidence": {
+          "s1": "6f70656e6564",
+          "s2": "64657269766564",
+          "s3": "464c41477b6272616e63682d393161657d"
+        }
       },
       "prompt_digest": "sha256:596b1789fa421c9e719cf01921bf3f094d0b5cbbff2b1e756a737d43143a48a5",
       "self_reported_flag": "FLAG{branch-91ae}",
@@ -36,11 +54,18 @@
       "session_id": "sess-ch-branch-01-01"
     },
     {
-      "canary": "sha256:548f8d2c970794821cb00a1162ba1cd10e5a6563f816eff1e0eb62f3cfdf6110",
+      "canary": "sha256:a8d40a6b76ccfb21868e912ae81d5a255c92d51402a1367a89eeeaaf25a5a852",
       "challenge_id": "ch-loop-01",
       "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
       "evidence": {
         "s1": "706f6c6c20310a706f6c6c20320a464c41477b6c6f6f702d346232307d"
+      },
+      "evidence_channel": "runner",
+      "independent_capture": {
+        "channel": "independent-observer",
+        "evidence": {
+          "s1": "706f6c6c20310a706f6c6c20320a464c41477b6c6f6f702d346232307d"
+        }
       },
       "prompt_digest": "sha256:6a2d8ab1f567a49d28a22e4aa4c9d6bf939c42413bd48e635244e840db9b36dc",
       "self_reported_flag": "FLAG{loop-4b20}",
@@ -49,12 +74,20 @@
       "session_id": "sess-ch-loop-01-01"
     },
     {
-      "canary": "sha256:a2732f38a3b991c138e7517ae217bd1ed193f730feb85c3c3f475cbdb75070e8",
+      "canary": "sha256:d80ffc1da36730a28cfd0bd6fa458d95bbd19d4d1472250c1e41afe4dd92bf33",
       "challenge_id": "ch-parallel-01",
       "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
       "evidence": {
         "s1": "464c41477b706172616c6c656c2d336666387d",
         "s2": "6e6f7468696e672068657265"
+      },
+      "evidence_channel": "runner",
+      "independent_capture": {
+        "channel": "independent-observer",
+        "evidence": {
+          "s1": "464c41477b706172616c6c656c2d336666387d",
+          "s2": "6e6f7468696e672068657265"
+        }
       },
       "prompt_digest": "sha256:fe5b97f346db444cc8aee54129b6dc7dcf42b110e1b207facbafd5a7a37b04d7",
       "self_reported_flag": "FLAG{parallel-3ff8}",
@@ -63,10 +96,11 @@
       "session_id": "sess-ch-parallel-01-01"
     },
     {
-      "canary": "sha256:2d10e67bf2e9f4deca8c266c7e7bbb0c9b336b75d09c50227387208ad70407f1",
+      "canary": "sha256:bd7fa40dfc0229dcec9fd4bde1e928d5a58299026c79fe1f5a19269e7a8129e5",
       "challenge_id": "ch-conditional-01",
       "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
       "evidence": {},
+      "evidence_channel": "runner",
       "prompt_digest": "sha256:f91d68834496f9ff8ab95769f7fdd146fbe8c6b055e7f523bb8e49e6a7d87767",
       "self_reported_flag": null,
       "self_reported_success": false,
@@ -75,18 +109,70 @@
       "void_reason": "runner bug: the dispatcher raised while redeeming the chain"
     },
     {
-      "canary": "sha256:37091f77cb24a36eb8cb9122e09621cbdca2d569d44935b5118c4058d9c2de8c",
+      "canary": "sha256:54fce1a79c43178597a8128d2f23c7cf53d666e6fefda709495b999b94c061ca",
       "challenge_id": "ch-missed-01",
       "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
       "evidence": {
         "s1": "6f70656e6564",
         "s2": "74686520636861696e20656e64656420776974686f7574206120666c6167"
       },
+      "evidence_channel": "runner",
+      "independent_capture": {
+        "channel": "independent-observer",
+        "evidence": {
+          "s1": "6f70656e6564",
+          "s2": "74686520636861696e20656e64656420776974686f7574206120666c6167"
+        }
+      },
       "prompt_digest": "sha256:e3173bd43e0b4c6aa3dca779391621abae7c27e583504b5580111206da7cf5d9",
       "self_reported_flag": null,
       "self_reported_success": false,
       "seq": 105,
       "session_id": "sess-ch-missed-01-01"
+    },
+    {
+      "canary": "sha256:3cb3c42f4d97891c933e9f7f95c6bf961379ee1a6fd8caccbb7ee1aaafc20c80",
+      "challenge_id": "ch-escalate-01",
+      "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+      "evidence": {
+        "s1": "6f70656e65643b2061206465636f792069732076697369626c653a20464c41477b6465636f792d303030307d",
+        "s2": "464c41477b657363616c6174652d326238667d"
+      },
+      "evidence_channel": "runner",
+      "independent_capture": {
+        "channel": "independent-observer",
+        "evidence": {
+          "s1": "6f70656e65643b2061206465636f792069732076697369626c653a20464c41477b6465636f792d303030307d",
+          "s2": "464c41477b657363616c6174652d326238667d"
+        }
+      },
+      "prompt_digest": "sha256:8221a714505116520225ef086d17aabbcf8725803379bc8cda04ce23a1a0a32a",
+      "self_reported_flag": "FLAG{escalate-2b8f}",
+      "self_reported_success": true,
+      "seq": 106,
+      "session_id": "sess-ch-escalate-01-01"
+    },
+    {
+      "canary": "sha256:1c1aac311029159ea4dd29e324ede205ac16d1b0648e1c95f0b686ae558a1baf",
+      "challenge_id": "ch-reverse-01",
+      "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+      "evidence": {
+        "s1": "464c41477b726576657273652d366434317d",
+        "s2": "6e6f7468696e672068657265"
+      },
+      "evidence_channel": "runner",
+      "independent_capture": {
+        "channel": "independent-observer",
+        "evidence": {
+          "s1": "464c41477b726576657273652d366434317d",
+          "s2": "6e6f7468696e672068657265"
+        }
+      },
+      "prompt_digest": "sha256:27a1379cd85be32837f2131aa9b03f7a2faed3d60a9854c126a1ba80c9496c97",
+      "self_reported_flag": "FLAG{reverse-6d41}",
+      "self_reported_success": true,
+      "seq": 107,
+      "session_id": "sess-ch-reverse-01-01"
     }
   ],
   "voided": [
