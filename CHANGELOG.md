@@ -26,6 +26,18 @@ be sampled as if it were, which is how a busy host turned the probe's verdict
 into noise; such a sample is now retried and, if it never lands, reported as
 a failure instead of a timing.
 
+
+## Unreleased — review unresolved mcp-server-git selectors
+
+The MCP Servers v2.8.0 release (2026.12.11) says the published
+`mcp-server-git` line now follows Git's trusted-repository model and removes
+hardening against hostile repositories. Northstar's admission scanner now
+gives a high-severity review finding to unpinned, ranged, and otherwise
+unresolved PyPI selectors as well as exact pins newer than the last reviewed
+release. The finding requires the existing audited per-tool approval path; it
+does not label those releases as published vulnerabilities.
+
+
 ## Unreleased — review future mcp-server-git trust-model pins
 
 Upstream's `v2/main` has merged changes from [the trusted-repository
