@@ -53,6 +53,24 @@ after a refusal must qualify again.  The cost is that a caller who
 mistypes the action burns the witness; the benefit is that "consumed
 exactly once" has one unambiguous meaning.
 
+Durable consumption
+-------------------
+A witness that is consumed in memory is consumed only until the process
+exits.  :class:`DurableWitnessLedger` closes that hole: it is a
+file-backed, append-only ledger whose **consumption survives a process
+restart**, so a replay after the restart is refused.  The log carries a
+hash chain, its last record may be torn, and a torn record is **named**
+rather than silently forgiven -- the loss is written into the log as a
+``tail-repaired`` record that names the witness the fragment claimed.
+
+An injected clock, and a clock that goes backwards
+--------------------------------------------------
+Every instant in this module is either a caller-supplied integer or the
+reading of an **injected clock** (:class:`WitnessClock`).  The ledger
+records the highest instant it has seen, so a clock that moves backwards
+is refused **by name** (``clock moved backwards``) instead of being
+silently accepted as an older instant.
+
 Honest scope
 ------------
 * This module is a **model**.  It proves that a witness is bound to a
@@ -62,13 +80,17 @@ Honest scope
   callable that raises after performing the effect is a callable whose
   effect happened.  "At most once per witness" is what is proved; "exactly
   once across a crash" is not, and is not claimed.
+* The durable ledger is **tamper-evident, not tamper-proof**.  Its chain
+  is unkeyed: a writer that recomputes every hash can rewrite the log.
+  The chain catches a torn tail, a truncated log and an edited record; it
+  does not stop an attacker who rewrites the whole chain.
 * The closure graph is supplied by the caller.  Recomputing it at commit
   time re-reads what the caller gave the trusted sink; if the caller's
   graph is itself stale, the recomputation faithfully reports the stale
   graph.  The gate proves the *binding*, not the honesty of the graph.
 * No provider, no network, no model call, no wall-clock: every time
-  value is a caller-supplied integer, and every digest is
-  ``sha256:``-prefixed hex over canonical JSON.
+  value is a caller-supplied integer or an injected clock's reading, and
+  every digest is ``sha256:``-prefixed hex over canonical JSON.
 
 House style: frozen dataclasses, no wall-clock (caller-supplied ints),
 fail-closed taxonomy, stdlib-only, ``sha256:`` digest pins, version/schema
@@ -82,7 +104,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import threading
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 #: Module version pin.
@@ -132,6 +157,10 @@ REASON_ACTION_MISMATCH = "action does not match the witness"
 REASON_CLOSURE_UNREADABLE = "closure could not be computed"
 #: The caller presented something that is not a witness / not an action.
 REASON_MALFORMED = "malformed witness or action"
+#: The clock moved backwards: an instant older than one already recorded.
+REASON_CLOCK_BACKWARDS = "clock moved backwards"
+#: The durable ledger's last record was torn and was repaired by name.
+REASON_TORN_TAIL = "witness ledger tail was torn"
 
 #: Every refusal reason this module can produce.
 REFUSAL_REASONS: frozenset[str] = frozenset(
@@ -153,6 +182,8 @@ REFUSAL_REASONS: frozenset[str] = frozenset(
         REASON_ACTION_MISMATCH,
         REASON_CLOSURE_UNREADABLE,
         REASON_MALFORMED,
+        REASON_CLOCK_BACKWARDS,
+        REASON_TORN_TAIL,
     }
 )
 
@@ -712,6 +743,72 @@ class Witness:
         if not isinstance(self.grant_id, str) or not self.grant_id:
             raise ProposalWitnessError("a witness must name a grant")
 
+    def as_dict(self) -> dict[str, Any]:
+        """The witness as a plain mapping.
+
+        The durable ledger stores the whole witness, not just its id, so
+        that after a restart the ledger can still answer "what did this
+        witness bind?".  Without the body, a replay after the restart
+        would be refused as "no such witness" rather than as "witness
+        already consumed" -- the right refusal, for the wrong reason.
+        """
+        return {
+            "witness_id": self.witness_id,
+            "grant_id": self.grant_id,
+            "action_digest": self.action_digest,
+            "projection_digest": self.projection_digest,
+            "closure_digest": self.closure_digest,
+            "effect_ceiling": list(self.effect_ceiling),
+            "purpose": self.purpose,
+            "valid_from": self.valid_from,
+            "valid_until": self.valid_until,
+            "grant_epoch": self.grant_epoch,
+            "policy_epoch": self.policy_epoch,
+            "policy_digest": self.policy_digest,
+            "issued_at": self.issued_at,
+            "expires_at": self.expires_at,
+            "constraints": [list(pair) for pair in self.constraints],
+            "revoked": self.revoked,
+        }
+
+    @staticmethod
+    def from_dict(obj: Mapping[str, Any]) -> "Witness | None":
+        """Read a witness from a mapping, or ``None`` when it is not one.
+
+        A witness that cannot be read back is ``None``, not a
+        half-populated object: a witness with a missing field would bind
+        to nothing, and a witness that binds to nothing must not be
+        offered to a sink.
+        """
+        if not isinstance(obj, Mapping):
+            return None
+        try:
+            ceiling = obj["effect_ceiling"]
+            constraints = obj["constraints"]
+            witness = Witness(
+                witness_id=str(obj["witness_id"]),
+                grant_id=str(obj["grant_id"]),
+                action_digest=str(obj["action_digest"]),
+                projection_digest=str(obj["projection_digest"]),
+                closure_digest=str(obj["closure_digest"]),
+                effect_ceiling=tuple(str(item) for item in ceiling),
+                purpose=str(obj["purpose"]),
+                valid_from=int(obj["valid_from"]),
+                valid_until=int(obj["valid_until"]),
+                grant_epoch=int(obj["grant_epoch"]),
+                policy_epoch=int(obj["policy_epoch"]),
+                policy_digest=str(obj["policy_digest"]),
+                issued_at=int(obj["issued_at"]),
+                expires_at=int(obj["expires_at"]),
+                constraints=tuple(
+                    (str(pair[0]), str(pair[1])) for pair in constraints
+                ),
+                revoked=bool(obj["revoked"]),
+            )
+        except (KeyError, TypeError, ValueError, IndexError):
+            return None
+        return witness
+
 
 class WitnessLedger:
     """The issued witnesses, and the ones already consumed.
@@ -765,6 +862,658 @@ class WitnessLedger:
         return frozenset(self._consumed)
 
 
+# -- the injected clock ------------------------------------------------------
+
+
+class ClockMovedBackwards(ProposalWitnessError):
+    """An instant older than one already recorded was offered.
+
+    Named separately from every policy reason on purpose.  A refusal that
+    says "the state changed" cannot be acted on; a refusal that says "the
+    clock moved backwards" names a fault in the *measurement*, and that is
+    a different repair from a state change.
+    """
+
+    def __init__(self, offered: int, highest: int) -> None:
+        self.offered = offered
+        self.highest = highest
+        super().__init__(f"clock moved backwards: {offered} is older than {highest}")
+
+
+class WitnessClock:
+    """An injected clock: a monotonic source of instants.
+
+    The clock holds the **highest** instant it has ever reported.  Reading
+    it gives that instant; asking it to accept an older one raises
+    :class:`ClockMovedBackwards`.
+
+    The monotonicity is *the clock's own*, not the caller's.  A caller that
+    hands the clock a stale instant is refused **by name**
+    (``clock moved backwards``), and a caller that uses the clock cannot
+    move it backwards even by accident.
+    """
+
+    def __init__(self, instant: int = 0) -> None:
+        if isinstance(instant, bool) or not isinstance(instant, int):
+            raise ProposalWitnessError("an instant must be an int")
+        self._instant = instant
+        self._started = False
+        self._lock = threading.Lock()
+
+    def read(self) -> int:
+        """The current instant."""
+        with self._lock:
+            self._started = True
+            return self._instant
+
+    def observe(self, instant: int) -> int:
+        """Accept ``instant``; refuse one older than the highest seen.
+
+        This is the check a caller-supplied ``now`` goes through when a
+        clock is injected.  Returns the accepted instant.
+        """
+        if isinstance(instant, bool) or not isinstance(instant, int):
+            raise ProposalWitnessError("an instant must be an int")
+        with self._lock:
+            if self._started and instant < self._instant:
+                raise ClockMovedBackwards(instant, self._instant)
+            self._started = True
+            self._instant = instant
+            return instant
+
+    def set(self, instant: int) -> int:
+        """Move the clock to ``instant``; refuse to move it backwards."""
+        return self.observe(instant)
+
+    def advance(self, seconds: int) -> int:
+        """Move the clock forward by ``seconds``; never backwards."""
+        if isinstance(seconds, bool) or not isinstance(seconds, int):
+            raise ProposalWitnessError("seconds must be an int")
+        if seconds < 0:
+            raise ProposalWitnessError("a clock does not advance backwards")
+        with self._lock:
+            self._started = True
+            self._instant += seconds
+            return self._instant
+
+    @property
+    def highest(self) -> int:
+        """The highest instant the clock has reported."""
+        with self._lock:
+            return self._instant
+
+
+def _resolve_now(
+    now: int | None, clock: WitnessClock | None
+) -> tuple[int | None, str, str]:
+    """The instant to use, and the refusal reason if there is one.
+
+    With a clock injected, ``now`` may be ``None`` -- the clock's reading
+    is the instant.  An explicit ``now`` is checked against the clock's
+    high-water mark, and an instant that moves the clock backwards is
+    refused by name rather than accepted as an older moment.
+    """
+    if clock is None:
+        if now is None:
+            return None, REASON_MALFORMED, "now must be an int"
+        return now, "", ""
+    try:
+        if now is None:
+            return clock.read(), "", ""
+        return clock.observe(now), "", ""
+    except ClockMovedBackwards as error:
+        return None, REASON_CLOCK_BACKWARDS, str(error)
+
+
+# -- the durable consumed-witness ledger -------------------------------------
+
+#: The schema pin carried by every durable-ledger record.
+DURABLE_LEDGER_SCHEMA = "northstar.witness-ledger.v1"
+
+#: The record kinds the durable ledger writes.
+RECORD_ISSUE = "issue"
+RECORD_CONSUME = "consume"
+RECORD_REPAIR = "tail-repaired"
+
+#: The genesis pin: the chain starts here, and it is a fixed public value.
+DURABLE_LEDGER_GENESIS = "sha256:" + "0" * 64
+
+
+@dataclass(frozen=True)
+class LedgerRecord:
+    """One record in the durable ledger."""
+
+    seq: int
+    kind: str
+    witness_id: str
+    instant: int
+    number: int
+    body: Mapping[str, Any] | None
+    prev_hash: str
+    record_hash: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": DURABLE_LEDGER_SCHEMA,
+            "seq": self.seq,
+            "kind": self.kind,
+            "witness_id": self.witness_id,
+            "instant": self.instant,
+            "number": self.number,
+            "body": self.body,
+            "prev_hash": self.prev_hash,
+            "record_hash": self.record_hash,
+        }
+
+    def as_line(self) -> str:
+        """The line as it is written to the log.
+
+        ``witness_id`` is written **first**, before the body, so a line
+        that was cut short half way through still names the witness the
+        fragment was about.  A torn tail that names nothing is still
+        named -- by the empty id -- so the repair is never silent.
+        """
+        return json.dumps(
+            {
+                "schema": DURABLE_LEDGER_SCHEMA,
+                "witness_id": self.witness_id,
+                "seq": self.seq,
+                "kind": self.kind,
+                "instant": self.instant,
+                "number": self.number,
+                "body": self.body,
+                "prev_hash": self.prev_hash,
+                "record_hash": self.record_hash,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+
+    @staticmethod
+    def from_dict(obj: Mapping[str, Any]) -> "LedgerRecord | None":
+        """Read one record, or ``None`` when the object is not one."""
+        if not isinstance(obj, Mapping):
+            return None
+        if obj.get("schema") != DURABLE_LEDGER_SCHEMA:
+            return None
+        seq = obj.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            return None
+        kind = obj.get("kind")
+        if kind not in (RECORD_ISSUE, RECORD_CONSUME, RECORD_REPAIR):
+            return None
+        witness_id = obj.get("witness_id")
+        if not isinstance(witness_id, str):
+            return None
+        instant = obj.get("instant")
+        if isinstance(instant, bool) or not isinstance(instant, int):
+            return None
+        number = obj.get("number")
+        if isinstance(number, bool) or not isinstance(number, int):
+            return None
+        body = obj.get("body")
+        if body is not None and not isinstance(body, Mapping):
+            return None
+        prev_hash = obj.get("prev_hash")
+        record_hash = obj.get("record_hash")
+        if not isinstance(prev_hash, str) or not isinstance(record_hash, str):
+            return None
+        return LedgerRecord(
+            seq=seq,
+            kind=kind,
+            witness_id=witness_id,
+            instant=instant,
+            number=number,
+            body=dict(body) if isinstance(body, Mapping) else None,
+            prev_hash=prev_hash,
+            record_hash=record_hash,
+        )
+
+
+def _ledger_record_hash(record: LedgerRecord, prev_hash: str) -> str:
+    """The chain link of one record.
+
+    The predecessor's hash is **inside** the digest, so a record that
+    names a different predecessor hashes differently: editing one record
+    breaks every link after it.
+    """
+    return _digest_of(
+        {
+            "schema": DURABLE_LEDGER_SCHEMA,
+            "seq": record.seq,
+            "kind": record.kind,
+            "witness_id": record.witness_id,
+            "instant": record.instant,
+            "number": record.number,
+            "body": record.body,
+            "prev_hash": prev_hash,
+        }
+    )
+
+
+class DurableLedgerError(ProposalWitnessError):
+    """The durable ledger is damaged in a way that must not be forgiven."""
+
+
+def _witness_id_from_fragment(fragment: str) -> str:
+    """The witness id a torn fragment claimed, or ``""`` when it claims none.
+
+    A torn line is not valid JSON, so the id is recovered by looking for
+    the field the writer put **first**.  A fragment cut inside the id is
+    still read as far as it goes, and a fragment that cannot be read is
+    named by the empty id -- so the repair record always exists and the
+    loss is never silent.
+    """
+    marker = '"witness_id":"'
+    start = fragment.find(marker)
+    if start < 0:
+        return ""
+    start += len(marker)
+    tail = fragment[start:]
+    for stop in ('"', ",", "}"):
+        end = tail.find(stop)
+        if end >= 0:
+            tail = tail[:end]
+    return tail.strip()
+
+
+class DurableWitnessLedger:
+    """A file-backed ledger whose consumption survives a process restart.
+
+    The in-memory :class:`WitnessLedger` forgets its consumed set when the
+    process exits, so a witness consumed before the restart is *alive*
+    after it, and the replay succeeds.  This ledger closes that hole: the
+    consumption is a record on disk, and a replay after the restart finds
+    it and is refused.
+
+    The log is append-only and hash-chained:
+
+    * each record carries ``prev_hash``, the previous record's hash, and
+      the genesis pin for the first one;
+    * ``record_hash`` covers the record's own fields **and** its
+      predecessor, so an edited record breaks the chain after it;
+    * the sequence numbers are gapless, one-based.
+
+    **The witness body is on disk.**  An issue record carries the whole
+    witness, so after a restart the ledger can still answer "what did
+    this witness bind?".  Without that, a replay after the restart would
+    be refused as "no such witness" rather than as "witness already
+    consumed" -- the right refusal, for the wrong reason.
+
+    **A torn tail is named, not forgiven.**  The last record may be a
+    half-written line, because a writer can die mid-append.  A torn tail
+    is *not* silently dropped: reading the ledger repairs it by writing a
+    ``tail-repaired`` record that **names** the witness the fragment
+    claimed, and the repair is itself in the chain.  A consumer therefore
+    learns that a witness's consumption may have been lost, rather than
+    being told nothing happened.
+
+    **The clock is part of the record.**  Every record carries the instant
+    it was written, the instants never decrease down the log, and a record
+    whose instant moves backwards is refused rather than reordered: a log
+    whose ordering cannot be trusted cannot say which came first.
+    """
+
+    #: The suffix of the sidecar lock file.  The lock is on the *sidecar*,
+    #: never on the log itself, so a reader never blocks on a writer.
+    LOCK_SUFFIX = ".lock"
+
+    _process_locks: dict[str, threading.Lock] = {}
+    _process_locks_guard = threading.Lock()
+
+    def __init__(self, path: os.PathLike | str) -> None:
+        self.path = Path(str(path))
+        self.lock_path = Path(str(path) + self.LOCK_SUFFIX)
+        with self._process_locks_guard:
+            self._thread_lock = self._process_locks.setdefault(
+                str(self.lock_path), threading.Lock()
+            )
+        self._fd: int | None = None
+        self._witnesses: dict[str, Witness] = {}
+        self._consumed: set[str] = set()
+        self._sequence = 0
+        self._issue_number = 0
+        self._highest_instant = 0
+        self._chain_head = DURABLE_LEDGER_GENESIS
+        self._repaired: list[str] = []
+        self._load()
+
+    # -- locking --------------------------------------------------------
+
+    @staticmethod
+    def _fcntl() -> Any:
+        try:
+            import fcntl  # type: ignore
+
+            return fcntl
+        except Exception:  # pragma: no cover - non-POSIX fallback
+            return None
+
+    def _acquire(self) -> None:
+        polls = 0
+        while not self._thread_lock.acquire(timeout=0.01):
+            polls += 1
+            if polls > 3000:
+                raise DurableLedgerError(
+                    f"timed out waiting for the sidecar lock {self.lock_path}"
+                )
+        fcntl = self._fcntl()
+        if fcntl is None:  # pragma: no cover - fallback path
+            self._fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            return
+        while True:
+            fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                polls += 1
+                if polls > 3000:
+                    self._thread_lock.release()
+                    raise DurableLedgerError(
+                        f"timed out waiting for the sidecar lock {self.lock_path}"
+                    )
+                continue
+            self._fd = fd
+            return
+
+    def _release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            fcntl = self._fcntl()
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        try:
+            self._thread_lock.release()
+        except RuntimeError:  # pragma: no cover - released twice
+            pass
+
+    def _lock(self) -> "_LedgerHold":
+        return _LedgerHold(self)
+
+    # -- reading --------------------------------------------------------
+
+    def _load(self) -> None:
+        """Read the log, repair a torn tail, and rebuild the state.
+
+        A torn tail is repaired **by name**: the fragment is examined for
+        the witness it claimed, and a ``tail-repaired`` record naming that
+        witness is written into the chain.  The repair is written *after*
+        the good records have been replayed, so it chains to the last
+        intact record rather than to the genesis.
+
+        The torn fragment is **truncated** before the repair is written.
+        Without that, the repair would land on the same line as the
+        fragment, and the line would be unreadable -- the repair would
+        destroy the very record it was meant to preserve.
+        """
+        if not self.path.exists():
+            return
+        with open(self.path, "rb") as handle:
+            raw = handle.read()
+        if not raw:
+            return
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.split("\n")
+        last_content = -1
+        for index, line in enumerate(lines):
+            if line.strip():
+                last_content = index
+        records: list[LedgerRecord] = []
+        torn: str | None = None
+        torn_offset: int | None = None
+        offset = 0
+        for index, line in enumerate(lines):
+            start = offset
+            offset += len(line.encode("utf-8")) + 1
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                obj = None
+            record = LedgerRecord.from_dict(obj) if isinstance(obj, Mapping) else None
+            if record is None:
+                if index == last_content:
+                    torn = line
+                    torn_offset = start
+                    break
+                raise DurableLedgerError(
+                    f"line {index + 1} of {self.path} is neither a whole record "
+                    "nor a tail; the log is damaged"
+                )
+            records.append(record)
+        self._replay(records)
+        if torn is not None:
+            self._truncate(torn_offset)
+            self._write_repair(_witness_id_from_fragment(torn))
+
+    def _truncate(self, offset: int | None) -> None:
+        """Cut the file back to ``offset``, dropping a torn tail."""
+        if offset is None:
+            return
+        with open(self.path, "r+b") as handle:
+            handle.truncate(offset)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def _replay(self, records: Sequence[LedgerRecord]) -> None:
+        """Rebuild the in-memory state from the records, checking the chain."""
+        previous = DURABLE_LEDGER_GENESIS
+        expected_seq = 1
+        highest = 0
+        issue_number = 0
+        for record in records:
+            if record.seq != expected_seq:
+                raise DurableLedgerError(
+                    f"record {record.seq} breaks the gapless sequence "
+                    f"(expected {expected_seq})"
+                )
+            if record.prev_hash != previous:
+                raise DurableLedgerError(
+                    f"record {record.seq} does not chain to its predecessor"
+                )
+            computed = _ledger_record_hash(record, record.prev_hash)
+            if computed != record.record_hash:
+                raise DurableLedgerError(
+                    f"record {record.seq} does not match its own hash"
+                )
+            if record.instant < highest:
+                raise DurableLedgerError(
+                    f"record {record.seq} carries an instant older than the "
+                    "record before it"
+                )
+            highest = record.instant
+            previous = record.record_hash
+            expected_seq += 1
+            if record.kind == RECORD_CONSUME:
+                self._consumed.add(record.witness_id)
+            elif record.kind == RECORD_ISSUE:
+                issue_number = max(issue_number, record.number)
+                body = record.body
+                if isinstance(body, Mapping):
+                    witness = Witness.from_dict(body)
+                    if witness is not None:
+                        self._witnesses[witness.witness_id] = witness
+        self._chain_head = previous
+        self._highest_instant = highest
+        self._sequence = len(records)
+        self._issue_number = issue_number
+
+    def records(self) -> tuple[LedgerRecord, ...]:
+        """Every whole record, in order."""
+        return tuple(self._read_records())
+
+    def _read_records(self) -> list[LedgerRecord]:
+        if not self.path.exists():
+            return []
+        text = self.path.read_text(encoding="utf-8", errors="replace")
+        lines = text.split("\n")
+        last_content = -1
+        for index, line in enumerate(lines):
+            if line.strip():
+                last_content = index
+        out: list[LedgerRecord] = []
+        for index, line in enumerate(lines):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                obj = None
+            record = LedgerRecord.from_dict(obj) if isinstance(obj, Mapping) else None
+            if record is None:
+                if index == last_content:
+                    continue
+                raise DurableLedgerError(
+                    f"line {index + 1} of {self.path} is neither a whole record "
+                    "nor a tail"
+                )
+            out.append(record)
+        return out
+
+    # -- writing --------------------------------------------------------
+
+    def _append_locked(self, kind: str, witness_id: str, instant: int,
+                       number: int, body: Mapping[str, Any] | None) -> LedgerRecord:
+        seq = self._sequence + 1
+        record = LedgerRecord(
+            seq=seq,
+            kind=kind,
+            witness_id=witness_id,
+            instant=instant,
+            number=number,
+            body=dict(body) if body is not None else None,
+            prev_hash=self._chain_head,
+            record_hash="",
+        )
+        record_hash = _ledger_record_hash(record, self._chain_head)
+        record = LedgerRecord(
+            seq=record.seq,
+            kind=record.kind,
+            witness_id=record.witness_id,
+            instant=record.instant,
+            number=record.number,
+            body=record.body,
+            prev_hash=record.prev_hash,
+            record_hash=record_hash,
+        )
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write(record.as_line() + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        self._sequence = seq
+        self._chain_head = record_hash
+        self._highest_instant = max(self._highest_instant, instant)
+        return record
+
+    def _write_repair(self, claimed_witness_id: str) -> None:
+        """Write the ``tail-repaired`` record that names a torn tail."""
+        with self._lock():
+            self._append_locked(
+                RECORD_REPAIR, claimed_witness_id, self._highest_instant, 0, None
+            )
+        self._repaired.append(claimed_witness_id)
+
+    # -- the ledger's own surface ----------------------------------------
+
+    def next_sequence(self) -> int:
+        """The next issuance number (part of the witness id).
+
+        The number is **durable**: it is derived from the issue records on
+        disk, so a restart does not reissue a number a witness id already
+        carries.  A number that was taken but never issued (the
+        qualification was refused) is not on disk, and re-taking it is
+        safe: no witness id carries it.
+        """
+        with self._lock():
+            self._issue_number += 1
+            return self._issue_number
+
+    def issue(
+        self, witness: Witness, *, now: int | None = None, number: int = 0
+    ) -> Witness:
+        """Record a newly issued witness, durably."""
+        if not isinstance(witness, Witness):
+            raise ProposalWitnessError("only a Witness can be issued")
+        instant = witness.issued_at if now is None else now
+        with self._lock():
+            if witness.witness_id in self._witnesses:
+                raise ProposalWitnessError("witness id collision")
+            self._append_locked(
+                RECORD_ISSUE, witness.witness_id, instant, number, witness.as_dict()
+            )
+            self._witnesses[witness.witness_id] = witness
+            self._issue_number = max(self._issue_number, number)
+            return witness
+
+    def get(self, witness_id: str) -> Witness | None:
+        """The witness with this id, or ``None``."""
+        return self._witnesses.get(witness_id)
+
+    def consume(self, witness_id: str, *, now: int | None = None) -> bool:
+        """Consume a witness.  Returns whether this call was the one.
+
+        The consumption is written to disk **before** the call returns
+        True, so a process that dies after this call cannot lose the
+        consumption and re-offer the witness.
+        """
+        with self._lock():
+            if witness_id not in self._witnesses:
+                return False
+            if witness_id in self._consumed:
+                return False
+            instant = self._highest_instant if now is None else now
+            self._append_locked(RECORD_CONSUME, witness_id, instant, 0, None)
+            self._consumed.add(witness_id)
+            return True
+
+    def is_consumed(self, witness_id: str) -> bool:
+        """Whether this witness has been consumed."""
+        return witness_id in self._consumed
+
+    def issued(self) -> tuple[str, ...]:
+        """The ids of every issued witness, sorted."""
+        return tuple(sorted(self._witnesses))
+
+    def consumed(self) -> frozenset[str]:
+        """The ids of every consumed witness."""
+        return frozenset(self._consumed)
+
+    def repaired(self) -> tuple[str, ...]:
+        """The witness ids a torn tail claimed, one per repair.
+
+        A repair names the witness the fragment claimed, so a consumer can
+        ask "whose consumption might have been lost?" and get an answer
+        rather than a shrug.
+        """
+        return tuple(self._repaired)
+
+    @property
+    def chain_head(self) -> str:
+        """The hash of the last record."""
+        return self._chain_head
+
+
+class _LedgerHold:
+    """``with ledger._lock():`` -- take the sidecar lock once."""
+
+    def __init__(self, ledger: DurableWitnessLedger) -> None:
+        self._ledger = ledger
+
+    def __enter__(self) -> DurableWitnessLedger:
+        self._ledger._acquire()
+        return self._ledger
+
+    def __exit__(self, *exc: Any) -> None:
+        self._ledger._release()
+
+
 # -- qualification and commit ----------------------------------------------
 
 
@@ -814,8 +1563,9 @@ def qualify(
     authority: Authority,
     registry: ClosureRegistry,
     ledger: WitnessLedger,
-    now: int,
+    now: int | None = None,
     ttl_seconds: int = 60,
+    clock: WitnessClock | None = None,
 ) -> Witness | Refusal:
     """Qualify an action into a single-use witness.
 
@@ -828,6 +1578,20 @@ def qualify(
     The witness binds the canonical action's digest and the live
     authorisation-state projection's digest.
 
+    **The validity window is bound into the witness.**  The witness
+    carries ``valid_from`` and ``valid_until`` -- the window the grant was
+    in force when the witness was issued -- and its own ``expires_at``,
+    the end of its own TTL.  A witness is therefore good only inside a
+    window that is written down, and a commit is checked against the
+    window the witness carries, not against a window recomputed from the
+    grant at commit time.
+
+    **The clock.**  With a clock injected, ``now`` may be ``None`` and the
+    clock's reading is the instant.  An explicit ``now`` is checked
+    against the clock's high-water mark, and an instant that moves the
+    clock backwards is refused by name
+    (:data:`REASON_CLOCK_BACKWARDS`).
+
     Returns:
         A :class:`Witness` on success, a :class:`Refusal` otherwise.  This
         function never raises for a policy outcome.
@@ -836,19 +1600,23 @@ def qualify(
         return Refusal(REASON_MALFORMED, "action must be an Action")
     if not isinstance(grant_id, str) or not grant_id:
         return Refusal(REASON_MALFORMED, "grant_id must be a non-empty str")
-    if not isinstance(now, int):
-        return Refusal(REASON_MALFORMED, "now must be an int")
     if not isinstance(ttl_seconds, int) or ttl_seconds <= 0:
         return Refusal(REASON_MALFORMED, "ttl_seconds must be a positive int")
+    if clock is None and not isinstance(now, int):
+        return Refusal(REASON_MALFORMED, "now must be an int")
+
+    instant, clock_reason, clock_detail = _resolve_now(now, clock)
+    if instant is None:
+        return Refusal(clock_reason, clock_detail)
 
     grant = authority.grant(grant_id)
     if grant is None:
         return Refusal(REASON_NO_GRANT, grant_id)
     if grant_id in authority.revoked():
         return Refusal(REASON_REVOKED, grant_id)
-    if now < grant.valid_from:
+    if instant < grant.valid_from:
         return Refusal(REASON_NOT_YET_VALID, f"valid from {grant.valid_from}")
-    if now > grant.valid_until:
+    if instant > grant.valid_until:
         return Refusal(REASON_EXPIRED_GRANT, f"valid until {grant.valid_until}")
 
     graph = registry.current()
@@ -884,7 +1652,7 @@ def qualify(
         {
             "action": action_digest,
             "projection": projection.digest(),
-            "issued_at": now,
+            "issued_at": instant,
             "sequence": sequence,
         }
     )
@@ -901,12 +1669,15 @@ def qualify(
         grant_epoch=projection.grant_epoch,
         policy_epoch=projection.policy_epoch,
         policy_digest=projection.policy_digest,
-        issued_at=now,
-        expires_at=now + ttl_seconds,
+        issued_at=instant,
+        expires_at=instant + ttl_seconds,
         constraints=projection.constraints,
         revoked=projection.revoked,
     )
-    ledger.issue(witness)
+    if isinstance(ledger, DurableWitnessLedger):
+        ledger.issue(witness, now=instant, number=sequence)
+    else:
+        ledger.issue(witness)
     return witness
 
 
@@ -925,6 +1696,7 @@ class TrustedSink:
         authority: Authority,
         registry: ClosureRegistry,
         ledger: WitnessLedger,
+        clock: WitnessClock | None = None,
     ) -> None:
         if not callable(sink):
             raise ProposalWitnessError("the effect sink must be callable")
@@ -932,30 +1704,39 @@ class TrustedSink:
         self._authority = authority
         self._registry = registry
         self._ledger = ledger
+        self._clock = clock
 
     def commit(
-        self, witness: Witness, action: Action, *, now: int, payload: Any = None
+        self,
+        witness: Witness,
+        action: Action,
+        *,
+        now: int | None = None,
+        payload: Any = None,
     ) -> CommitOutcome:
         """Commit a witnessed action.
 
         The order of the checks is the order of the refusals that matter:
 
-        1. the witness must exist and must not have been consumed;
-        2. the witness is **consumed** -- this attempt is the one;
-        3. the action must be the action the witness was issued for;
-        4. the witness must still be inside its own validity window;
-        5. the closure must not have drifted;
-        6. the authority state must be exactly the state the witness was
-           issued against;
-        7. the effect must be inside the ceiling, the purpose must match,
-           and the grant must be valid now.
+        1. the clock must not have moved backwards;
+        2. the witness must exist and must not have been consumed;
+        3. the witness is **consumed** -- this attempt is the one;
+        4. the action must be the action the witness was issued for;
+        5. the witness must still be inside its own validity window;
+        6. the closure must not have drifted;
+        7. the authority state must be exactly the state the witness was
+           issued against.
 
         A refusal at any step means the sink was **not** called.
         """
         if not isinstance(witness, Witness) or not isinstance(action, Action):
             return CommitOutcome(False, False, REASON_MALFORMED)
-        if not isinstance(now, int):
+        if self._clock is None and not isinstance(now, int):
             return CommitOutcome(False, False, REASON_MALFORMED)
+
+        instant, clock_reason, clock_detail = _resolve_now(now, self._clock)
+        if instant is None:
+            return CommitOutcome(False, False, clock_reason, clock_detail)
 
         known = self._ledger.get(witness.witness_id)
         if known is None:
@@ -967,13 +1748,16 @@ class TrustedSink:
                 False, False, REASON_ALREADY_CONSUMED, witness.witness_id
             )
         # Consumed now: this attempt is the one, whatever it decides.
-        self._ledger.consume(witness.witness_id)
+        if isinstance(self._ledger, DurableWitnessLedger):
+            self._ledger.consume(witness.witness_id, now=instant)
+        else:
+            self._ledger.consume(witness.witness_id)
 
         if known.action_digest != action.digest():
             return CommitOutcome(
                 False, False, REASON_ACTION_MISMATCH, action.tool
             )
-        if now > known.expires_at:
+        if instant > known.expires_at:
             return CommitOutcome(
                 False, False, REASON_WITNESS_EXPIRED, str(known.expires_at)
             )
@@ -1035,11 +1819,11 @@ class TrustedSink:
                 REASON_PURPOSE_MISMATCH,
                 f"{known.purpose} -> {projection.purpose}",
             )
-        if now < projection.valid_from:
+        if instant < projection.valid_from:
             return CommitOutcome(
                 False, False, REASON_NOT_YET_VALID, str(projection.valid_from)
             )
-        if now > projection.valid_until:
+        if instant > projection.valid_until:
             return CommitOutcome(
                 False, False, REASON_EXPIRED_GRANT, str(projection.valid_until)
             )
@@ -1147,6 +1931,7 @@ class WitnessGate:
         ledger: WitnessLedger,
         action_of: Callable[[Any], Action],
         ttl_seconds: int = 60,
+        clock: WitnessClock | None = None,
     ) -> None:
         if not callable(action_of):
             raise ProposalWitnessError("action_of must be callable")
@@ -1155,12 +1940,19 @@ class WitnessGate:
         self._ledger = ledger
         self._action_of = action_of
         self._ttl = ttl_seconds
+        self._clock = clock
         self._pending: dict[str, Witness | Refusal] = {}
         self._trusted = TrustedSink(
-            self._execute, authority=authority, registry=registry, ledger=ledger
+            self._execute,
+            authority=authority,
+            registry=registry,
+            ledger=ledger,
+            clock=clock,
         )
 
-    def qualify(self, key: str, action: Action, grant_id: str, *, now: int):
+    def qualify(
+        self, key: str, action: Action, grant_id: str, *, now: int | None = None
+    ):
         """Qualify an action for a pipeline key.
 
         Returns the :class:`Witness`, or the :class:`Refusal`.
@@ -1176,11 +1968,14 @@ class WitnessGate:
             ledger=self._ledger,
             now=now,
             ttl_seconds=self._ttl,
+            clock=self._clock,
         )
         self._pending[key] = outcome
         return outcome
 
-    def commit(self, key: str, action: Action, *, now: int) -> CommitOutcome:
+    def commit(
+        self, key: str, action: Action, *, now: int | None = None
+    ) -> CommitOutcome:
         """Commit a qualified action."""
         witness = self._pending.pop(key, None)
         if witness is None:
@@ -1191,7 +1986,7 @@ class WitnessGate:
             return CommitOutcome(False, False, witness.reason, witness.detail)
         return self._trusted.commit(witness, action, now=now)
 
-    def sink(self, key: str, action: Action, *, now: int) -> Any:
+    def sink(self, key: str, action: Action, *, now: int | None = None) -> Any:
         """The effect-sink callable: commit, or raise :class:`WitnessRefused`.
 
         The raise is deliberate.  A pipeline that treats a returned value as
@@ -1217,9 +2012,12 @@ def stdlib_only() -> bool:
         "__future__",
         "ast",
         "dataclasses",
+        "fcntl",
         "hashlib",
         "json",
+        "os",
         "pathlib",
+        "threading",
         "typing",
     }
     for node in ast.walk(tree):
