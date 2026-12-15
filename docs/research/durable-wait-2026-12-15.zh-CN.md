@@ -66,7 +66,7 @@ head 是恢复承诺：格式合法但被截短到旧 JSONL 前缀的历史会 f
 
 `health()` 是给 supervisor 的只读边界诊断，不是 `recover()` 的替代品。它返回 `WaitLedgerHealth`：状态为 `empty`（没有账本或空的无 head 文件）、`ok`（账本与 head 完全匹配）、`uncommitted_tail`（head 已提交但尾部有未提交字节）或 `uncommitted_history`（非空但无 head，含义无法证明）；同时给出 ledger/committed 字节数、已提交记录数、当前 active wait 数、未提交后缀字节数和 head digest。它不追加、不截断、不删除、不发布 head；损坏、短于 head 或与 head 不匹配的历史继续抛 `WaitError`。`uncommitted_history` 只是“需要独立证据”的警告，不能据此自动重置。
 
-`budget()` 把同一 committed boundary 转成 continue-as-new 的预警信号。Temporal 在 51,200 事件/50 MB 上限的 20%（10,240 事件/10 MB）开始警告；Northstar 使用更小的本地上限 10,000 条/64 MiB，但保留同样的两阶段信号：20% 为 `warning`，80% 为 `continue_as_new_suggested`，任一硬上限耗尽为 `at_limit`。`uncommitted_tail`/`uncommitted_history` 不算可继续状态，必须先显式恢复。预算只读，不执行 rollover；真正的 continue-as-new 仍需排空或显式携带 active waits、选择目标并绑定新旧历史。
+`budget()` 把同一 committed boundary 转成 continue-as-new 的预警信号。Temporal 在 51,200 事件/50 MB 上限的 20%（10,240 事件/10 MB）开始警告；Northstar 使用更小的本地上限 10,000 条/64 MiB，但保留同样的两阶段信号：20% 为 `warning`，80% 为 `continue_as_new_suggested`，任一硬上限耗尽为 `at_limit`。`uncommitted_tail`/`uncommitted_history` 不算可继续状态，必须先显式恢复。预算只读，不执行 rollover；本切片另实现了第一阶段的 `continue_as_new()`，但它要求先排空 active waits，尚不携带 live wait 或 signal backlog。
 
 ### Generation：重复等待的显式身份
 
@@ -100,6 +100,27 @@ Restate 的 external events 文档明确说，signal 可以在 invocation 开始
 
 这仍是单机绑定，不提供 dispatcher、租约协议、跨主机 fencing 或 exactly-once；也不把 runtime 的 retry `step.waiting` 自动变成 durable approval wait。runtime 的 `StepJournal` 协议只增加了可选 `wait_ref`，现有 retry/compaction 路径不传它，旧事件字节不变。
 
+### Continue-As-New 第一阶段：关闭源账本，建立空目标
+
+Temporal 的 Continue-As-New 会完成当前 Workflow Execution，并在同一个 Workflow ID 上原子启动一个新 execution；新 execution 从空历史开始，调用方必须显式传递最小状态，且应先排空未处理 signal。Northstar 的第一阶段刻意更窄：不启动调度器、不复制 live wait、不搬运 signal，只做“源账本关闭 + 目标空账本 + 双向 digest 绑定”。
+
+`continue_as_new(destination, now, reason="")` 的前置条件是：
+
+- 源 ledger 非空、head 存在且与 committed prefix 完全匹配；
+- `len(raw) == head["ledger_bytes"]`，没有未提交后缀；
+- 没有任何 `waiting` 记录，即 active wait 必须已经 signal、cancel 或 timeout；
+- 目标必须是绝对路径，不能等于源目录，也不能位于源目录内；
+- 目标必须是当前用户所有的 0700 空目录；不存在时逐组件用 `O_NOFOLLOW` 创建。
+
+提交顺序：
+
+1. 在目标目录写 `continuation.json`（`northstar.durable-wait-continuation.v1`），绑定 `source_head_digest`、`source_records`、`source_bytes`、`created_at`、`reason` 和 `manifest_digest`。写入使用临时文件 + `fsync` + `renameat` + 目录 `fsync` + 重读验证。
+2. 在源目录写 `waits.continued`，额外绑定目标绝对路径，使用同样的原子写入协议。
+
+这不是跨目录原子事务。目标写成功但 marker 未发布时，源仍然是权威账本，目标是一个带 manifest 的 orphan；调用方可以重试到另一个空目标，或先检查 `continued_to()`。marker 一旦发布（即使目录 `fsync` 结果不确定），源账本永久关闭：`_locked()` 检测到 marker 就抛 `WaitLedgerContinued`，所有变更操作都不能再写源；`health()`、`budget()`、`continued_to()` 保持只读。`continued_to()` 还会校验 marker 的 `source_head_digest`、`source_records`、`source_bytes` 与当前源 head 完全一致。marker 缺失、损坏、未知字段、非绝对目标、非法 digest、非法计数或 head 不匹配均 fail-closed；`_locked()` 只检查 marker 是否存在，所以 marker 损坏时源也不会被重新打开。
+
+目标 manifest 本身不是新的 wait 记录，也不自动创建 `waits.jsonl` 或 `waits.head`；`WaitLedger(destination)` 第一次写 wait 时才建立这些文件。这样目标从一开始就是一个正常的空账本，而不是复制源历史的半成品。当前不验证 marker 指向的目标内容，也不把 marker 当作签名；它是本地可信文件系统上的提交证据，不是跨主机证明。
+
 ### 边界
 
 - 不做信号投递保证；信号是账本事实，不是消息队列。
@@ -108,11 +129,12 @@ Restate 的 external events 文档明确说，signal 可以在 invocation 开始
 - 不自动恢复 run；恢复器读取 `list_active()` 后仍需结合 lease、transcript 和 checkpoint 决定是否继续。
 - 单机、受信任本地 POSIX 文件系统；代码不主动识别或拒绝 NFS/CIFS/FUSE，跨主机需要数据库或真正的分布式协调层。
 - 不提供跨文件事务、分布式锁、跨主机 fencing、调度器或 exactly-once；`waits.head` 与 `waits.jsonl` 的提交顺序只界定“哪些字节算已提交”。
+- Continue-As-New 第一阶段不携带 active waits、不搬运 signal backlog、不保证跨目录原子性；源 marker 与目标 manifest 是两个独立提交。
 - 同 UID 且能持续改写私有目录的对手不在威胁模型内；ledger 根必须放在 agent 不可写的位置。
 
 ## 测试与验证
 
-`components/northstar-durable-run/tests/test_durable_wait.py` 75 项，覆盖：
+`components/northstar-durable-run/tests/test_durable_wait.py` 86 项，覆盖：
 
 - 信号创建/轮询/幂等、错误 signal、重复创建与冲突、timer 到期、deadline 后 signal 拒绝、取消、未知 wait、重开恢复、active 排序、批量 expire、时钟回拨、非法形状。
 - 权限、组可读、symlink 目录/文件/锁、FIFO、硬链接、缺失 POSIX 原语、有界锁超时。
@@ -121,6 +143,7 @@ Restate 的 external events 文档明确说，signal 可以在 invocation 开始
 - 共享可写父目录拒绝、sticky 共享目录允许、目录替换检测、锁 token 替换检测。
 - 真实多进程 create/signal 竞争；signal-with-start 早到信号、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败重试；cancel_run 批量取消、到期优先级和时钟回拨；health 的空账本/正常/未提交后缀/无 head 历史分类与不修改断言；generation 的多轮身份、跨 generation 活动冲突、按 generation 定位 signal-with-start、边界校验和旧记录兼容。
 - budget 的空账本、20% 预警、80% continue-as-new 建议、硬上限、未提交后缀阻断建议和不写账本断言。
+- continue-as-new 的成功轮转、源写拒绝、目标新账本可写、active wait 拒绝、未提交历史拒绝、空源拒绝、同目录/子目录拒绝、非空目标拒绝、marker 篡改/head 不匹配 fail-closed、marker 预发布失败后源仍可用、目标 manifest 目录 `fsync` 不确定时成为 orphan、marker 目录 `fsync` 不确定时源仍关闭、已轮转预算不再建议轮转。
 - 两个恢复者并发只能执行一次高风险 action（在 `test_awaiting_approval.py`）。
 - `test_wait_journal.py` 10 项：WaitRef 往返与篡改拒绝、preview 只读、journal 记录/读回、turn/attempt 不匹配拒绝、checkpoint 引用验证、bridge 的 begin/resume、journal 失败不创建 wait、marker 无账本记录 fail-closed、过期 deadline 不写 marker、提交不确定恢复重试、checkpoint 缺失 wait 拒绝。
 
@@ -130,10 +153,10 @@ Restate 的 external events 文档明确说，signal 可以在 invocation 开始
 cd components/northstar-durable-run
 PYTHONPATH=. python3 -m unittest \
   tests.test_durable_wait tests.test_awaiting_approval tests.test_agent_loop -v
-Ran 104 tests ... OK
+Ran 115 tests ... OK
 
 PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py'
-Ran 642 tests ... OK
+Ran 653 tests ... OK
 OK (skipped=11)
 
 cd ../northstar-agent-runtime

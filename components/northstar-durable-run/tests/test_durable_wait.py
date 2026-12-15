@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import multiprocessing
 import os
 import stat
@@ -21,6 +22,7 @@ from durable_wait import (
     WaitCommitUncertain,
     WaitError,
     WaitLedger,
+    WaitLedgerContinued,
     WaitMismatch,
     WaitNotFound,
     WaitRecord,
@@ -1294,3 +1296,296 @@ class WaitLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(WaitError, "invalid wait status transition"):
             self.ledger._transition(record, "signalled", 111, {}, reason="")
         self.assertEqual(SCHEMA_VERSION, "northstar.durable-wait.v1")
+
+    def test_continue_as_new_closes_source_and_opens_an_empty_destination(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.signal("run-1", "step-1", "go", now=110)
+        destination = Path(self.tmp.name) / "next"
+        continuation = self.ledger.continue_as_new(
+            destination, now=120, reason="history budget"
+        )
+
+        self.assertEqual(continuation.destination, str(destination.absolute()))
+        self.assertEqual(continuation.source_records, 2)
+        self.assertGreater(continuation.source_bytes, 0)
+        self.assertEqual(continuation.created_at, 120)
+        self.assertEqual(continuation.reason, "history budget")
+
+        marker = json.loads(
+            (self.root / "waits.continued").read_text(encoding="utf-8")
+        )
+        manifest = json.loads(
+            (destination / "continuation.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(marker["schema_version"], continuation.to_dict()["schema_version"])
+        self.assertEqual(marker["destination"], continuation.destination)
+        self.assertEqual(marker["source_head_digest"], continuation.source_head_digest)
+        self.assertEqual(marker["manifest_digest"], continuation.manifest_digest)
+        self.assertEqual(
+            marker["manifest_digest"],
+            "sha256:"
+            + hashlib.sha256(
+                durable_wait._canonical_json(
+                    {key: value for key, value in manifest.items() if key != "manifest_digest"}
+                )
+            ).hexdigest(),
+        )
+        self.assertEqual(self.ledger.continued_to(), marker)
+
+        with self.assertRaises(WaitLedgerContinued):
+            self.ledger.wait_for_signal("run-2", "step-2", "go", now=130)
+        with self.assertRaises(WaitLedgerContinued):
+            self.ledger.continue_as_new(Path(self.tmp.name) / "again", now=131)
+
+        next_ledger = WaitLedger(destination)
+        opened = next_ledger.wait_for_signal("run-3", "step-3", "go", now=140)
+        self.assertEqual(opened.status, "waiting")
+        self.assertIsNone(next_ledger.continued_to())
+
+    def test_continue_as_new_refuses_active_waits_without_creating_a_destination(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "approval", now=100)
+        destination = Path(self.tmp.name) / "next"
+        with self.assertRaisesRegex(WaitError, "active"):
+            self.ledger.continue_as_new(destination, now=110)
+        self.assertFalse(destination.exists())
+        self.assertFalse((self.root / "waits.continued").exists())
+        self.assertEqual(
+            self.ledger.signal("run-1", "step-1", "approval", now=120).status,
+            "signalled",
+        )
+
+    def test_continue_as_new_refuses_uncommitted_history(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        with mock.patch.object(
+            durable_wait.WaitLedger,
+            "_commit_head_locked",
+            side_effect=WaitCommitUncertain("injected stale head"),
+        ):
+            with self.assertRaises(WaitCommitUncertain):
+                self.ledger.signal("run-1", "step-1", "go", now=110)
+        with self.assertRaisesRegex(WaitError, "uncommitted wait history"):
+            self.ledger.continue_as_new(Path(self.tmp.name) / "next", now=120)
+        self.assertEqual(self.ledger.budget().state, "uncommitted_tail")
+
+    def test_continue_as_new_requires_a_nonempty_committed_source(self) -> None:
+        with self.assertRaisesRegex(WaitError, "empty"):
+            self.ledger.continue_as_new(Path(self.tmp.name) / "next", now=100)
+        self.assertFalse((Path(self.tmp.name) / "next").exists())
+
+    def test_continue_as_new_rejects_the_source_or_its_descendant(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        with self.assertRaisesRegex(WaitError, "differ"):
+            self.ledger.continue_as_new(self.root, now=110)
+        with self.assertRaisesRegex(WaitError, "inside"):
+            self.ledger.continue_as_new(self.root / "next", now=110)
+
+    def test_continue_as_new_requires_an_empty_destination(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.signal("run-1", "step-1", "go", now=101)
+        destination = Path(self.tmp.name) / "next"
+        destination.mkdir(mode=0o700)
+        (destination / "occupied").write_text("not empty", encoding="utf-8")
+        os.chmod(destination / "occupied", 0o600)
+        with self.assertRaisesRegex(WaitError, "empty"):
+            self.ledger.continue_as_new(destination, now=110)
+        self.assertFalse((self.root / "waits.continued").exists())
+        self.assertEqual(
+            self.ledger.signal("run-1", "step-1", "go", now=120).status,
+            "signalled",
+        )
+
+    def test_continue_as_new_marker_is_validated_and_closes_writes(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.signal("run-1", "step-1", "go", now=101)
+        self.ledger.continue_as_new(Path(self.tmp.name) / "next", now=110)
+        marker_path = self.root / "waits.continued"
+        original = marker_path.read_bytes()
+        document = json.loads(original)
+        document["destination"] = "relative"
+        marker_path.write_text(
+            json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(marker_path, 0o600)
+        with self.assertRaisesRegex(WaitError, "absolute"):
+            self.ledger.continued_to()
+        with self.assertRaises(WaitLedgerContinued):
+            self.ledger.wait_for_signal("run-2", "step-2", "go", now=120)
+        self.assertEqual(self.ledger.health().state, "ok")
+
+        marker_path.write_bytes(original)
+        os.chmod(marker_path, 0o600)
+        self.assertEqual(self.ledger.continued_to()["destination"], str(Path(self.tmp.name) / "next"))
+
+        document = json.loads(original)
+        document["source_head_digest"] = "sha256:" + "0" * 64
+        marker_path.write_text(
+            json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(marker_path, 0o600)
+        with self.assertRaisesRegex(WaitError, "does not match the source head"):
+            self.ledger.continued_to()
+
+    def test_continue_as_new_marker_failure_leaves_the_source_writable(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.signal("run-1", "step-1", "go", now=101)
+        destination = Path(self.tmp.name) / "next"
+        original_write = durable_wait.WaitLedger._write_private_file_locked
+
+        def fail_marker(
+            ledger: durable_wait.WaitLedger,
+            directory_fd: int,
+            name: str,
+            payload: bytes,
+            *,
+            max_bytes: int,
+            label: str,
+        ) -> None:
+            if name == "waits.continued":
+                raise WaitError("injected marker failure")
+            original_write(
+                ledger,
+                directory_fd,
+                name,
+                payload,
+                max_bytes=max_bytes,
+                label=label,
+            )
+
+        with mock.patch.object(
+            durable_wait.WaitLedger,
+            "_write_private_file_locked",
+            new=fail_marker,
+        ):
+            with self.assertRaisesRegex(WaitError, "injected marker failure"):
+                self.ledger.continue_as_new(destination, now=110)
+
+        self.assertFalse((self.root / "waits.continued").exists())
+        self.assertIsNone(self.ledger.continued_to())
+        self.assertTrue((destination / "continuation.json").exists())
+        self.assertEqual(
+            self.ledger.signal("run-1", "step-1", "go", now=120).status,
+            "signalled",
+        )
+
+    def test_continue_as_new_manifest_fsync_failure_is_an_orphan(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.signal("run-1", "step-1", "go", now=101)
+        destination = Path(self.tmp.name) / "next"
+        real_fsync = durable_wait.os.fsync
+        original_write = durable_wait.WaitLedger._write_private_file_locked
+        state = {"name": None}
+
+        def record_write(
+            ledger: durable_wait.WaitLedger,
+            directory_fd: int,
+            name: str,
+            payload: bytes,
+            *,
+            max_bytes: int,
+            label: str,
+        ) -> None:
+            state["name"] = name
+            original_write(
+                ledger,
+                directory_fd,
+                name,
+                payload,
+                max_bytes=max_bytes,
+                label=label,
+            )
+
+        def fsync(descriptor: int) -> None:
+            result = real_fsync(descriptor)
+            if state["name"] == "continuation.json" and stat.S_ISDIR(
+                os.fstat(descriptor).st_mode
+            ):
+                state["name"] = None
+                raise OSError("injected manifest directory fsync loss")
+            return result
+
+        with mock.patch.object(
+            durable_wait.WaitLedger,
+            "_write_private_file_locked",
+            new=record_write,
+        ):
+            with mock.patch.object(durable_wait.os, "fsync", side_effect=fsync):
+                with self.assertRaises(WaitCommitUncertain):
+                    self.ledger.continue_as_new(destination, now=110)
+
+        self.assertFalse((self.root / "waits.continued").exists())
+        self.assertTrue((destination / "continuation.json").exists())
+        self.assertIsNone(self.ledger.continued_to())
+        self.assertEqual(
+            self.ledger.signal("run-1", "step-1", "go", now=120).status,
+            "signalled",
+        )
+
+    def test_continue_as_new_marker_fsync_failure_still_closes_the_source(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.signal("run-1", "step-1", "go", now=101)
+        destination = Path(self.tmp.name) / "next"
+        real_fsync = durable_wait.os.fsync
+        original_write = durable_wait.WaitLedger._write_private_file_locked
+        state = {"name": None}
+
+        def record_write(
+            ledger: durable_wait.WaitLedger,
+            directory_fd: int,
+            name: str,
+            payload: bytes,
+            *,
+            max_bytes: int,
+            label: str,
+        ) -> None:
+            state["name"] = name
+            original_write(
+                ledger,
+                directory_fd,
+                name,
+                payload,
+                max_bytes=max_bytes,
+                label=label,
+            )
+
+        def fsync(descriptor: int) -> None:
+            result = real_fsync(descriptor)
+            if state["name"] == "waits.continued" and stat.S_ISDIR(
+                os.fstat(descriptor).st_mode
+            ):
+                state["name"] = None
+                raise OSError("injected marker directory fsync loss")
+            return result
+
+        with mock.patch.object(
+            durable_wait.WaitLedger,
+            "_write_private_file_locked",
+            new=record_write,
+        ):
+            with mock.patch.object(durable_wait.os, "fsync", side_effect=fsync):
+                with self.assertRaises(WaitCommitUncertain):
+                    self.ledger.continue_as_new(destination, now=110)
+
+        self.assertTrue((self.root / "waits.continued").exists())
+        self.assertEqual(
+            self.ledger.continued_to()["destination"],
+            str(destination.absolute()),
+        )
+        with self.assertRaises(WaitLedgerContinued):
+            self.ledger.wait_for_signal("run-2", "step-2", "go", now=120)
+        self.assertEqual(self.ledger.health().state, "ok")
+
+    def test_continued_budget_no_longer_suggests_another_rollover(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.signal("run-1", "step-1", "go", now=110)
+        with mock.patch.object(durable_wait, "MAX_RECORDS", 2):
+            before = self.ledger.budget()
+            self.assertTrue(before.continue_as_new_suggested)
+            self.assertIsNone(before.continued_to)
+        self.ledger.continue_as_new(Path(self.tmp.name) / "next", now=120)
+        with mock.patch.object(durable_wait, "MAX_RECORDS", 2):
+            after = self.ledger.budget()
+        self.assertEqual(after.continued_to, str(Path(self.tmp.name) / "next"))
+        self.assertFalse(after.continue_as_new_suggested)
+        self.assertTrue(after.at_limit)

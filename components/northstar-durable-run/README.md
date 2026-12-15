@@ -110,7 +110,8 @@ supervision is single-host by design.
 plane for waits that must outlive a worker: an approval webhook, a human
 reply, a child run, or a wall-clock deadline. The API is `create_wait`,
 `wait_for_signal`, `sleep_until`, `signal`, `cancel`, `cancel_run`, `poll`,
-`expire`, `list_active`, `reconcile`, `health` and `recover`. A wait identity is
+`expire`, `list_active`, `reconcile`, `health`, `recover`, `continue_as_new`
+and `continued_to`. A wait identity is
 `sha256(run_id, step_id, kind, signal_name, deadline_at)` for generation 0;
 an optional non-zero `generation` adds a distinct identity suffix. Generation
 0 keeps the original bytes so records written before the field existed remain
@@ -181,10 +182,28 @@ ratios: `warning` at 20% of either hard ceiling and
 `continue_as_new_suggested` at 80%. `at_limit` is true when either writer
 ceiling is exhausted. Like `health()`, it never appends, truncates or
 repairs; an uncommitted tail is reported separately and blocks the
-continue-as-new suggestion. A suggested continuation still needs a separate
-rollover protocol: drain or explicitly carry active waits, choose a
-destination, and bind the old and new histories. The budget does not perform
-that rollover.
+continue-as-new suggestion. `continued_to` is the destination path once a
+rollover has committed, and a continued ledger no longer suggests another
+rollover. The budget does not perform that rollover.
+
+`continue_as_new(destination, now, reason="")` is the first explicit rollover
+slice. It requires a non-empty committed source with no active waits and no
+uncommitted tail, creates a new 0700 destination containing only a
+`continuation.json` manifest (`northstar.durable-wait-continuation.v1`), and
+then writes a `waits.continued` marker in the source. The marker binds the
+source head digest, record/byte counts, destination and manifest digest. Once
+that marker is published (even if the following directory fsync reports an
+uncertain result), every mutating source operation raises
+`WaitLedgerContinued`; `health()`, `budget()` and `continued_to()` stay
+readable, and `continued_to()` checks the marker against the source head. The
+destination is a fresh empty `WaitLedger` that can accept new
+waits immediately. Active waits must be drained first, so this slice does not
+yet carry live waits or their signal backlog across the boundary. The
+manifest and marker are two fsync/rename commits, not one cross-directory
+transaction: a crash before the marker leaves the source authoritative and
+the destination an orphan; a crash after the marker leaves the destination
+authoritative. Callers must inspect `continued_to()` after an uncertain
+failure rather than blindly retrying into the same destination.
 
 Storage is deliberately narrower than "a directory path": every ancestor must
 be owned by root or the current user and must not be renameable by another

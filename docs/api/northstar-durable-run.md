@@ -71,6 +71,10 @@ The signal name or kind does not match the active wait.
 
 Non-empty ledger bytes exist without a head that commits them.
 
+#### `WaitLedgerContinued`
+
+The source ledger was closed by an explicit continue-as-new rollover.
+
 #### `WaitRecord`
 
 One immutable ledger entry, not the derived wait state.
@@ -111,6 +115,11 @@ Read-only history budget for a wait ledger.
 - `continue_as_new_suggested` (property)
 - `at_limit` (property)
 - `needs_recovery` (property)
+#### `WaitContinuation`
+
+The committed hand-off from one wait ledger to a fresh destination.
+
+- `to_dict()`
 #### `WaitLedger`
 
 Append-only wait records under one private, local directory.
@@ -139,6 +148,10 @@ Append-only wait records under one private, local directory.
   - Inspect the committed boundary without repairing or appending.
 - `budget()`
   - Report committed history usage against the hard writer ceilings.
+- `continued_to()`
+  - Return the committed continuation marker, if this ledger was closed.
+- `continue_as_new(destination: str | Path, *, now: int, reason: str='')`
+  - Close this ledger and create a fresh, empty continuation destination.
 - `recover(*, allow_uncommitted_reset: bool=False)`
   - Repair the provable crash window after an uncertain append.
 - `reconcile(run_id: str, step_id: str, *, generation: int=0)`

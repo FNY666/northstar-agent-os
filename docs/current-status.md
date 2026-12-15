@@ -489,5 +489,13 @@ python3 tests/docbuild.py verify
 
 - Temporal 在 51,200 事件/50 MB 上限的 20%（10,240 事件/10 MB）开始警告，并在接近上限时建议 continue-as-new。Northstar 的本地账本硬上限是 10,000 条/64 MiB；本切片新增只读 `WaitBudget`，保留同样的两阶段信号：`warning` 在任一硬上限的 20%，`continue_as_new_suggested` 在 80%，`at_limit` 在任一上限耗尽时为真。
 - `WaitLedger.budget()` 复用 `health()` 的 committed boundary，报告已提交记录/字节、剩余容量、active wait 数、未提交后缀和 head digest；不追加、不截断、不修复。`uncommitted_tail`/`uncommitted_history` 不算可继续状态，`needs_recovery` 为真时不会给出 continue-as-new 建议；`uncommitted_history` 仍不能被自动重置。
-- 预算只是 rollover 的前置信号，不执行 continue-as-new。真正的切片仍需排空或显式携带 active waits、选择目标、绑定新旧历史，并处理源账本关闭后的写入拒绝；本切片不宣称已经具备历史轮转。
+- 该切片只提供 rollover 的前置信号，不执行 continue-as-new；下一节实现“源关闭 + 目标空账本 + manifest/marker 绑定”的第一阶段，仍不携带 active waits。
 - 测试：`tests/test_durable_wait.py` 从 71 项增至 **75 项**，新增空账本、20% 预警、80% 建议、硬上限、未提交后缀阻断与不写账本断言。durable-run 全量 **642 passed（11 skipped）**；`make install-smoke`、docbuild、`git diff --check` 复跑通过。
+
+## 2026-12-15 durable wait continue-as-new 第一阶段：源账本关闭与目标 manifest
+
+- 用户要求继续 durable execution 主线。本切片新增 `WaitLedger.continue_as_new(destination, now, reason="")`：源账本必须非空、有匹配的 committed head、没有 active waits、没有未提交后缀；目标必须是绝对路径、不得等于源目录或位于源目录内、必须是 0700 当前用户所有的空目录。目标不存在时按逐组件 `O_NOFOLLOW` 方式创建，已有目录必须已经是 0700。
+- 提交顺序是先目标 `continuation.json`（`northstar.durable-wait-continuation.v1`，绑定 `source_head_digest`、`source_records`、`source_bytes`、`created_at`、`reason` 和 `manifest_digest`），再源 `waits.continued` marker（额外绑定目标绝对路径）。两个文件都用临时文件 + `fsync` + `renameat` + 目录 `fsync` + 重读验证。它们不是跨目录原子事务：目标写成功但 marker 未发布时，源仍可写、目标是 orphan；marker 一旦发布（即使目录 `fsync` 结果不确定），源关闭、目标成为新权威。`continued_to()` 会校验 marker 与当前源 head 的 digest/记录数/字节数绑定。调用方在不确定失败后必须读 `continued_to()`，不能盲目重试同一个目标。
+- 源关闭后，所有变更操作经 `_locked()` 检测到 marker 即抛 `WaitLedgerContinued`；`health()`、`budget()`、`continued_to()` 保持只读可用。`WaitBudget` 新增 `continued_to`，已轮转账本不再给出 `continue_as_new_suggested`。marker 缺失、损坏、未知字段、非绝对目标、非法 digest 或非法计数均 fail-closed；`_locked()` 只检查 marker 存在，因此即使 marker 损坏也不会重新打开源写入。
+- 边界：本阶段只支持“排空 active waits 后轮转”，不复制 live wait、不搬运 signal backlog、不提供跨目录事务、分布式锁、跨主机 fencing 或 exactly-once。Temporal 的 Continue-As-New 会原子启动同 Workflow ID 的新 execution 并显式携带最小状态；Northstar 本阶段只实现本地源关闭和目标空账本，携带 active waits 是后续切片。
+- 测试：`tests/test_durable_wait.py` 从 75 项增至 **86 项**，新增成功轮转、源写拒绝、目标新账本可写、active wait 拒绝、未提交历史拒绝、空源拒绝、同目录/子目录拒绝、非空目标拒绝、marker 篡改/head 不匹配 fail-closed、marker 预发布失败后源仍可用、目标 manifest 目录 `fsync` 不确定时成为 orphan、marker 目录 `fsync` 不确定时源仍关闭、已轮转预算不再建议轮转。核心三组 **115 passed**；durable-run 全量 **653 passed（11 skipped）**；runtime `test_runtime_step_journal` **41 passed**；`make install-smoke`、docbuild、`git diff --check` 复跑通过。

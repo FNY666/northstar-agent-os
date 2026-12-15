@@ -1053,4 +1053,6 @@ Queue/Dispatcher    投递层：谁在何时拿到可执行工作
 
 `components/northstar-durable-run/wait_journal.py` 新增 `WaitRef`（`northstar.durable-wait-ref.v1`）和 `WaitJournalBridge`：先写 `step.waiting` 的 `wait_ref`，再创建同 identity 的 wait；`RuntimeJournal.wait_ref()` 读回引用，`resume_wait()` 用 `reconcile()` 只读比较，`checkpoint_created(..., wait_ref=...)` 和 `verify_checkpoint_binding(..., expected_wait_ref=...)` 提供 checkpoint 绑定。journal 追加失败不会创建 wait；marker 存在但账本缺失时 fail-closed；可证明的 `WaitCommitUncertain` 才允许恢复后同一 identity 重试一次。
 
+`WaitLedger.continue_as_new()` 增加了第一阶段的账本生命周期边界：源账本必须已排空 active waits、没有未提交后缀，目标必须是另一个空的 0700 目录。先写目标 `continuation.json`，再写源 `waits.continued`；marker 一旦提交，源的所有变更操作都抛 `WaitLedgerContinued`，只读的 `health()`、`budget()`、`continued_to()` 仍可用。目标 manifest 只绑定源 head、记录/字节数、时间和 digest，不复制 wait、不搬运 signal；因此新的 `WaitLedger(destination)` 仍是空账本，第一次创建 wait 时才建立 `waits.jsonl`/`waits.head`。这两个提交不是跨目录事务，不能把“目标已有 manifest”误当成“源已经关闭”。
+
 `components/northstar-agent-runtime/step_journal.py` 的 Protocol 已增加可选 `wait_ref`，但 runtime 的 retry/compaction 路径不传它，审批等待跨进程恢复仍未接入 runtime loop。因此当前不能宣称 runtime 层已经具备端到端 durable approval wait，也不能宣称跨主机等待或分布式唤醒。

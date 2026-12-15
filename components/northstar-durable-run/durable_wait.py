@@ -50,9 +50,12 @@ except ImportError:  # pragma: no cover - platform dependent
 SCHEMA_VERSION = "northstar.durable-wait.v1"
 WAIT_REF_SCHEMA = "northstar.durable-wait-ref.v1"
 HEAD_SCHEMA_VERSION = "northstar.durable-wait-head.v1"
+CONTINUATION_SCHEMA_VERSION = "northstar.durable-wait-continuation.v1"
 _LEDGER_FILE = "waits.jsonl"
 _LOCK_FILE = ".waits.lock"
 _HEAD_FILE = "waits.head"
+_CONTINUED_FILE = "waits.continued"
+_CONTINUATION_FILE = "continuation.json"
 _LOCK_TOKEN_SIZE = 33
 _LOCK_TOKEN_RE = re.compile(r"[0-9a-f]{32}\n")
 
@@ -65,6 +68,7 @@ MAX_REASON_CHARS = 2000
 MAX_RECORDS = 10_000
 MAX_LEDGER_BYTES = 64 * 1024 * 1024
 MAX_HEAD_BYTES = 4096
+MAX_CONTINUATION_BYTES = 8192
 DEFAULT_LOCK_TIMEOUT_SECONDS = 5.0
 # Temporal warns at 20% of its event-history ceiling and limits an execution
 # at 51,200 events / 50 MB.  Northstar keeps smaller local ceilings, but the
@@ -127,6 +131,10 @@ class WaitUncommittedHistory(WaitError):
     first append failed may explicitly allow a reset; otherwise the history
     must be recovered from an independently retained copy.
     """
+
+
+class WaitLedgerContinued(WaitError):
+    """The source ledger was closed by an explicit continue-as-new rollover."""
 
 
 class _PartialWriteError(OSError):
@@ -719,7 +727,9 @@ class WaitBudget:
 
     ``committed_records`` and ``committed_bytes`` describe the exact head
     boundary.  Uncommitted tail bytes are reported separately and do not make
-    a continuation safe; recover them explicitly first.
+    a continuation safe; recover them explicitly first.  ``continued_to`` is
+    set after a successful rollover, and a continued ledger never suggests
+    another rollover.
     """
 
     state: str
@@ -734,6 +744,7 @@ class WaitBudget:
     active_waits: int
     uncommitted_bytes: int
     head_digest: str | None
+    continued_to: str | None = None
 
     @property
     def warning(self) -> bool:
@@ -744,7 +755,7 @@ class WaitBudget:
 
     @property
     def continue_as_new_suggested(self) -> bool:
-        if self.state != "ok":
+        if self.state != "ok" or self.continued_to is not None:
             return False
         return (
             self.record_utilization >= BUDGET_CONTINUE_AS_NEW_RATIO
@@ -758,6 +769,31 @@ class WaitBudget:
     @property
     def needs_recovery(self) -> bool:
         return self.state in {"uncommitted_tail", "uncommitted_history"}
+
+
+@dataclass(frozen=True)
+class WaitContinuation:
+    """The committed hand-off from one wait ledger to a fresh destination."""
+
+    destination: str
+    source_head_digest: str
+    source_records: int
+    source_bytes: int
+    created_at: int
+    reason: str
+    manifest_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": CONTINUATION_SCHEMA_VERSION,
+            "destination": self.destination,
+            "source_head_digest": self.source_head_digest,
+            "source_records": self.source_records,
+            "source_bytes": self.source_bytes,
+            "created_at": self.created_at,
+            "reason": self.reason,
+            "manifest_digest": self.manifest_digest,
+        }
 
 
 def _decision(record: WaitRecord) -> WaitDecision:
@@ -1074,7 +1110,7 @@ class WaitLedger:
             raise WaitError("wait ledger lock was replaced while in use")
 
     @contextmanager
-    def _locked(self) -> Iterator[int]:
+    def _locked(self, *, allow_continued: bool = False) -> Iterator[int]:
         """Hold the permanent lock and yield a pinned ledger-directory fd."""
         directory_fd = -1
         lock_fd = -1
@@ -1130,6 +1166,17 @@ class WaitLedger:
                 directory_fd, _LOCK_FILE, lock_fd, "wait ledger lock"
             )
             self._verify_lock_token(lock_fd, directory_fd)
+            if not allow_continued:
+                marker = self._read_private_file_locked(
+                    directory_fd,
+                    _CONTINUED_FILE,
+                    "wait ledger continuation marker",
+                    max_bytes=MAX_CONTINUATION_BYTES,
+                )
+                if marker is not None:
+                    raise WaitLedgerContinued(
+                        "wait ledger was continued to a new destination"
+                    )
             yield directory_fd
         finally:
             try:
@@ -1373,6 +1420,141 @@ class WaitLedger:
                     os.unlink(temporary, dir_fd=directory_fd)
                 except OSError:
                     pass
+
+    def _write_private_file_locked(
+        self,
+        directory_fd: int,
+        name: str,
+        payload: bytes,
+        *,
+        max_bytes: int,
+        label: str,
+    ) -> None:
+        """Write one 0600 single-link file with temp+rename and a directory sync."""
+        if len(payload) > max_bytes:
+            raise WaitError(f"{label} exceeds its size limit")
+        temporary = f".{name}.{uuid.uuid4().hex}.tmp"
+        descriptor = -1
+        renamed = False
+        try:
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | os.O_NONBLOCK
+                | os.O_NOFOLLOW
+                | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+                dir_fd=directory_fd,
+            )
+            os.fchmod(descriptor, 0o600)
+            self._write_all(descriptor, payload)
+            os.fsync(descriptor)
+            self._private_regular(os.fstat(descriptor), label)
+            os.rename(
+                temporary,
+                name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+            )
+            renamed = True
+            os.fsync(directory_fd)
+            reread = self._read_private_file_locked(
+                directory_fd, name, label, max_bytes=max_bytes
+            )
+            if reread != payload:
+                raise WaitError(f"{label} does not match the written bytes")
+        except WaitError:
+            raise
+        except _PartialWriteError as error:
+            raise WaitCommitUncertain(f"{label} commit is uncertain") from error
+        except OSError as error:
+            if renamed:
+                raise WaitCommitUncertain(f"{label} commit is uncertain") from error
+            raise WaitError(f"{label} could not be written") from error
+        finally:
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            if not renamed:
+                try:
+                    os.unlink(temporary, dir_fd=directory_fd)
+                except OSError:
+                    pass
+
+    def _load_continuation_marker_locked(
+        self, directory_fd: int
+    ) -> dict[str, Any] | None:
+        raw = self._read_private_file_locked(
+            directory_fd,
+            _CONTINUED_FILE,
+            "wait ledger continuation marker",
+            max_bytes=MAX_CONTINUATION_BYTES,
+        )
+        if raw is None:
+            return None
+        if not raw.endswith(b"\n"):
+            raise WaitError("wait ledger continuation marker is incomplete")
+        try:
+            value = _strict_json_loads(raw[:-1].decode("utf-8"))
+        except (UnicodeDecodeError, WaitError) as error:
+            raise WaitError(
+                "wait ledger continuation marker is not valid JSON"
+            ) from error
+        expected = {
+            "schema_version",
+            "destination",
+            "source_head_digest",
+            "source_records",
+            "source_bytes",
+            "created_at",
+            "reason",
+            "manifest_digest",
+        }
+        if not isinstance(value, dict) or set(value) != expected:
+            raise WaitError(
+                "wait ledger continuation marker has unknown or missing fields"
+            )
+        if value["schema_version"] != CONTINUATION_SCHEMA_VERSION:
+            raise WaitError("wait ledger continuation schema is unsupported")
+        destination = value["destination"]
+        if (
+            not isinstance(destination, str)
+            or not destination
+            or "\x00" in destination
+            or any(character in "\r\n" for character in destination)
+        ):
+            raise WaitError("wait ledger continuation destination is invalid")
+        destination_path = Path(destination)
+        if not destination_path.is_absolute():
+            raise WaitError("wait ledger continuation destination must be absolute")
+        if str(destination_path) != destination:
+            raise WaitError(
+                "wait ledger continuation destination must be canonical"
+            )
+        if (
+            not isinstance(value["source_head_digest"], str)
+            or not _DIGEST_RE.fullmatch(value["source_head_digest"])
+        ):
+            raise WaitError("wait ledger continuation head digest is invalid")
+        if (
+            not isinstance(value["manifest_digest"], str)
+            or not _DIGEST_RE.fullmatch(value["manifest_digest"])
+        ):
+            raise WaitError("wait ledger continuation manifest digest is invalid")
+        if (
+            type(value["source_records"]) is not int
+            or value["source_records"] < 1
+            or type(value["source_bytes"]) is not int
+            or value["source_bytes"] < 1
+        ):
+            raise WaitError("wait ledger continuation byte/record counts are invalid")
+        _require_time(value["created_at"], "created_at")
+        _require_reason(value["reason"])
+        return value
 
     def _validate_history_head_locked(
         self,
@@ -2228,7 +2410,7 @@ class WaitLedger:
         bytes, or inconsistent with its prefix raises :class:`WaitError`;
         health never guesses that such a history is safe to discard.
         """
-        with self._locked() as directory_fd:
+        with self._locked(allow_continued=True) as directory_fd:
             head = self._load_head_locked(directory_fd)
             raw = self._read_bytes_locked(directory_fd)
             if raw is None:
@@ -2283,6 +2465,7 @@ class WaitLedger:
         reason to reset history; call :meth:`recover` only with independent
         evidence, as with :meth:`health`.
         """
+        continued_to = self.continued_to()
         health = self.health()
         records = health.committed_records
         committed_bytes = health.committed_bytes
@@ -2305,7 +2488,153 @@ class WaitLedger:
             active_waits=health.active_waits,
             uncommitted_bytes=health.uncommitted_bytes,
             head_digest=health.ledger_digest,
+            continued_to=(
+                continued_to["destination"] if continued_to is not None else None
+            ),
         )
+
+    def continued_to(self) -> dict[str, Any] | None:
+        """Return the committed continuation marker, if this ledger was closed."""
+        with self._locked(allow_continued=True) as directory_fd:
+            marker = self._load_continuation_marker_locked(directory_fd)
+            if marker is None:
+                return None
+            head = self._load_head_locked(directory_fd)
+            if head is None:
+                raise WaitError(
+                    "wait ledger continuation marker has no committed source head"
+                )
+            if (
+                marker["source_head_digest"] != head["ledger_digest"]
+                or marker["source_records"] != head["record_count"]
+                or marker["source_bytes"] != head["ledger_bytes"]
+            ):
+                raise WaitError(
+                    "wait ledger continuation marker does not match the source head"
+                )
+            return marker
+
+    def continue_as_new(
+        self,
+        destination: str | Path,
+        *,
+        now: int,
+        reason: str = "",
+    ) -> WaitContinuation:
+        """Close this ledger and create a fresh, empty continuation destination.
+
+        This first slice deliberately refuses to continue while any wait is
+        active.  A caller must signal, cancel or expire every wait first, so
+        the hand-off has no live wake-up state to lose.  The destination is a
+        new private directory containing only a ``continuation.json`` manifest;
+        the source receives a ``waits.continued`` marker.  Once that marker is
+        durable, every mutating source operation raises
+        :class:`WaitLedgerContinued`; :meth:`health`, :meth:`budget` and
+        :meth:`continued_to` remain readable.
+
+        Ordering is destination manifest (fsync + rename + directory sync),
+        then source marker (fsync + rename + directory sync).  A crash before
+        the source marker leaves the source authoritative and the destination
+        an orphan.  A crash after the source marker leaves the destination
+        authoritative.  The two files are not one cross-directory transaction;
+        callers must inspect ``continued_to()`` after an uncertain failure
+        instead of blindly retrying into the same destination.
+        """
+        now = _require_time(now, "now")
+        reason = _require_reason(reason)
+        destination_path = Path(
+            os.path.abspath(
+                os.path.expanduser(os.fsdecode(os.fspath(destination)))
+            )
+        )
+        if destination_path == self.directory:
+            raise WaitError("continuation destination must differ from the source")
+        if destination_path.is_relative_to(self.directory):
+            raise WaitError("continuation destination must not be inside the source")
+
+        with self._locked() as directory_fd:
+            raw = self._read_bytes_locked(directory_fd)
+            if not raw:
+                raise WaitError("cannot continue an empty wait ledger")
+            head = self._load_head_locked(directory_fd)
+            if head is None:
+                raise WaitError("cannot continue a ledger without a committed head")
+            if len(raw) != head["ledger_bytes"]:
+                raise WaitError(
+                    "cannot continue-as-new with uncommitted wait history"
+                )
+            records = self._parse_history_raw(raw)
+            if self._head_payload(raw, len(records)) != head:
+                raise WaitError("wait ledger committed prefix does not match its head")
+            state = self._derive(records)
+            active = [
+                record for record in state.values() if record.status == WAIT_WAITING
+            ]
+            if active:
+                raise WaitError(
+                    "cannot continue-as-new while durable waits are active"
+                )
+
+            destination_ledger = WaitLedger(destination_path)
+            destination_fd = -1
+            try:
+                destination_fd = destination_ledger._open_directory()
+                if os.listdir(destination_fd):
+                    raise WaitError(
+                        "continuation destination must be an empty directory"
+                    )
+                manifest_body = {
+                    "schema_version": CONTINUATION_SCHEMA_VERSION,
+                    "source_head_digest": head["ledger_digest"],
+                    "source_records": len(records),
+                    "source_bytes": len(raw),
+                    "created_at": now,
+                    "reason": reason,
+                }
+                manifest_digest = "sha256:" + hashlib.sha256(
+                    _canonical_json(manifest_body)
+                ).hexdigest()
+                manifest = {
+                    **manifest_body,
+                    "manifest_digest": manifest_digest,
+                }
+                self._write_private_file_locked(
+                    destination_fd,
+                    _CONTINUATION_FILE,
+                    _canonical_json(manifest) + b"\n",
+                    max_bytes=MAX_CONTINUATION_BYTES,
+                    label="wait continuation manifest",
+                )
+            finally:
+                if destination_fd >= 0:
+                    os.close(destination_fd)
+
+            marker = {
+                "schema_version": CONTINUATION_SCHEMA_VERSION,
+                "destination": str(destination_path),
+                "source_head_digest": head["ledger_digest"],
+                "source_records": len(records),
+                "source_bytes": len(raw),
+                "created_at": now,
+                "reason": reason,
+                "manifest_digest": manifest_digest,
+            }
+            self._write_private_file_locked(
+                directory_fd,
+                _CONTINUED_FILE,
+                _canonical_json(marker) + b"\n",
+                max_bytes=MAX_CONTINUATION_BYTES,
+                label="wait ledger continuation marker",
+            )
+            return WaitContinuation(
+                destination=str(destination_path),
+                source_head_digest=head["ledger_digest"],
+                source_records=len(records),
+                source_bytes=len(raw),
+                created_at=now,
+                reason=reason,
+                manifest_digest=manifest_digest,
+            )
 
     def recover(self, *, allow_uncommitted_reset: bool = False) -> WaitRecovery:
         """Repair the provable crash window after an uncertain append.
@@ -2473,11 +2802,13 @@ class WaitLedger:
 
 
 __all__ = [
+    "CONTINUATION_SCHEMA_VERSION",
     "DEFAULT_LOCK_TIMEOUT_SECONDS",
     "BUDGET_CONTINUE_AS_NEW_RATIO",
     "BUDGET_WARNING_RATIO",
     "HEAD_SCHEMA_VERSION",
     "MAX_LEDGER_BYTES",
+    "MAX_CONTINUATION_BYTES",
     "MAX_GENERATION",
     "MAX_PAYLOAD_BYTES",
     "SCHEMA_VERSION",
@@ -2490,9 +2821,11 @@ __all__ = [
     "WaitConflict",
     "WaitBudget",
     "WaitCommitUncertain",
+    "WaitContinuation",
     "WaitDecision",
     "WaitError",
     "WaitLedger",
+    "WaitLedgerContinued",
     "WaitLedgerHealth",
     "WaitMismatch",
     "WaitNotFound",
