@@ -1,10 +1,10 @@
-# v0.5c namespace launcher：L/I/T 与可选 rootfs（2026-12-11）
+# v0.5c/v0.5d namespace launcher：L/I/T、可选 rootfs 与 network namespace（2026-12-11）
 
-> 状态：v0.5b 的 L/I/T 已实现；v0.5c 增加可选的 rootfs 视图与 rootless `pivot_root`，并通过真实进程测试。本文描述 `northstar-ns-v1` 的启动协议、失败边界和平台策略；它不是“完整容器”或“跨平台沙箱”的完成声明。
+> 状态：v0.5b 的 L/I/T 已实现；v0.5c 增加可选的 rootfs 视图与 rootless `pivot_root`；v0.5d 增加可选的 network namespace 与 loopback 初始化，并通过真实进程测试。本文描述 `northstar-ns-v1` 的启动协议、失败边界和平台策略；它不是“完整容器”或“跨平台沙箱”的完成声明。
 
 ## 1. 目标与边界
 
-v0.5c 的目标是在 v0.5b 的 rootless user + mount + PID namespace 组合上，增加一个**显式请求、默认关闭**的 rootfs 视图：I 在嵌套 mount namespace 中挂载 tmpfs 根、bind 系统目录和 workspace、挂载私有 `/proc` 与 `/tmp`，然后 `pivot_root`；T 仍然先应用 Landlock、再安装 seccomp、最后 exec。
+v0.5c 的目标是在 v0.5b 的 rootless user + mount + PID namespace 组合上，增加一个**显式请求、默认关闭**的 rootfs 视图：I 在嵌套 mount namespace 中挂载 tmpfs 根、bind 系统目录和 workspace、挂载私有 `/proc` 与 `/tmp`，然后 `pivot_root`；T 仍然先应用 Landlock、再安装 seccomp、最后 exec。v0.5d 在同一 L 侧 unshare 中增加可选的 network namespace，目标只能看到 up 的 loopback，不能访问宿主网络。
 
 它保证：
 
@@ -14,16 +14,17 @@ v0.5c 的目标是在 v0.5b 的 rootless user + mount + PID namespace 组合上�
 - mount namespace 的传播被设为 private；宿主挂载变化不会传播进来，命名空间内的挂载也不会传播出去。
 - 目标在 exec 前已经应用 Landlock；请求 seccomp 时，seccomp 最后安装。
 - 请求 `rootfs=True`（CLI：`--rootfs`）时，目标看到的是新的根视图：`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/etc` 来自宿主只读 bind mount，`/proc` 是私有 procfs，`/tmp` 是私有 tmpfs，`/workspace` 是目标 cwd 的 bind mount；宿主根的其他目录不可见。
+- 请求 `netns=True`（CLI：`--netns`）时，L 在 user namespace 中同时创建 network namespace，并在 fork 前把唯一的 `lo` 接口置为 up；目标看不到宿主网卡，也不能访问宿主网络。该选项要求同时请求 namespace，默认关闭。
 - rootfs 与 namespace、Landlock 必须同时显式请求；任何挂载、bind、`pivot_root`、`umount2` 或清理失败都在目标 exec 前终止。
 - 任何一步失败都在目标 exec 前终止：launcher 写 stderr，L 以 126 退出；exec 失败以 127 退出。不会出现“namespace 没建成但目标照常运行”的静默降级。
 - cgroup 请求存在时，L 在 fork 前把自己写入 `cgroup.procs`，I/T 通过 fork 继承；目标不会先在没有 cgroup 的情况下运行。
 
 它不保证：
 
-- 不是完整容器或 VM；rootfs 是可选的宿主系统树视图，不是独立 OS 镜像；没有 network/UTS/IPC/cgroup/time namespace。
+- 不是完整容器或 VM；rootfs 是可选的宿主系统树视图，不是独立 OS 镜像；network namespace 是可选的隔离层，默认没有 UTS/IPC/cgroup/time namespace。
 - rootfs 不包含 `/dev`、`/sys`、`/run`、`/home`、`/root`、`/var`；依赖这些路径的程序可能失败，失败是显式的，不是静默回退到宿主根。
 - rootfs 的系统目录来自宿主 bind mount，不是 Northstar 自己的包管理或镜像层；没有 overlay、快照、持久化根文件系统或 rootfs 大小配额。
-- 不提供网络隔离、设备隔离、内核漏洞防护或对恶意内核代码的防护。
+- 可选的 network namespace 只移除外部接口并提供 loopback；它不是包过滤、代理、DNS 策略或带宽控制，也不提供设备隔离、内核漏洞防护或对恶意内核代码的防护。
 - 不改变目标程序自身的权限模型；目标在命名空间内是 root，但仍受 Landlock/seccomp 和宿主内核策略约束。
 - 不是“所有平台已经可用”。当前只有 Linux 后端；其他平台必须实现自己的原语，缺失时拒绝启动。
 
@@ -50,7 +51,7 @@ v0.5c 的目标是在 v0.5b 的 rootless user + mount + PID namespace 组合上�
 下面是实际实现的等价伪代码。错误路径全部落到 `_exit(126)` 或 `_exit(127)`，`preexec_fn` 永不返回。
 
 ```text
-NamespaceLauncher(argv, landlock, seccomp, cgroup_path, rootfs=False):
+NamespaceLauncher(argv, landlock, seccomp, cgroup_path, netns=False, rootfs=False):
     require Linux
     require argv non-empty
     if rootfs: require landlock is not None
@@ -76,11 +77,14 @@ L():
         write cgroup.procs = getpid()   # L 的宿主 PID，不是 supervisor 的 PID
         # 必须在 fork I/T 前完成；I/T 继承 cgroup 成员关系
 
-    unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)
+    flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID
+    if netns: flags |= CLONE_NEWNET
+    unshare(flags)
     write /proc/self/setgroups = "deny"
     write /proc/self/uid_map = "0 <outer_uid> 1"
     write /proc/self/gid_map = "0 <outer_gid> 1"
     require getuid()==0 and getgid()==0
+    if netns: bring lo up with SIOCGIFFLAGS/SIOCSIFFLAGS
 
     mount(NULL, "/", NULL, MS_REC|MS_PRIVATE, NULL)
 
@@ -195,10 +199,13 @@ I 以 T 的状态退出，L 以 I 的状态退出；因此 supervisor 观察到�
 | `--isolation landlock --seccomp` | 否 | 是 | 是 | 可选 | 原有组合 preexec 路径 |
 | `--isolation landlock --namespaces` | 是 | 是 | 否 | 可选 | L/I/T；T 强制 Landlock |
 | `--isolation landlock --namespaces --seccomp` | 是 | 是 | 是 | 可选 | L/I/T；T 按 Landlock→seccomp 顺序 |
+| `--isolation landlock --namespaces --netns` | 是 | 是 | 否 | 可选 | L/I/T + 私有 network namespace；只有 `lo`，L 在 fork 前置 up |
+| `--isolation landlock --namespaces --netns --seccomp` | 是 | 是 | 是 | 可选 | 同上；目标不能再 unshare，seccomp 最后安装 |
 | `--isolation landlock --namespaces --rootfs` | 是 | 是 | 否 | 可选 | L/I/T + 私有 rootfs；T 额外允许 `/tmp` 可写 |
 | `--isolation landlock --namespaces --rootfs --seccomp` | 是 | 是 | 是 | 可选 | 同上，seccomp 最后安装 |
 | 只给 `--namespaces` | 拒绝 64 | — | — | — | 不静默创建无文件系统隔离的 namespace |
 | 只给 `--rootfs`，或 `--rootfs` 不带 `--namespaces` | 拒绝 64 | — | — | — | rootfs 依赖 namespace 与 Landlock |
+| 只给 `--netns`，或 `--netns` 不带 `--namespaces` | 拒绝 64 | — | — | — | 网络 namespace 依赖 namespace 策略 |
 | 非 Linux / 缺 user namespace / 缺映射 / 挂载失败 | 拒绝 | — | — | — | 启动失败，目标不 exec |
 
 `IsolationPolicy.__post_init__` 也拒绝 `namespaces=True` 与不兼容 backend 的组合；CLI 的 64 退出码只是更早的用户错误提示，不是唯一防线。
@@ -222,7 +229,7 @@ v0.5c 的 Linux 实现是 Northstar 的第一个可运行隔离后端，不是 N
 
 | 平台 | 候选原语 | 状态 |
 | --- | --- | --- |
-| Linux | user/mount/PID namespace、Landlock、seccomp、cgroup v2、rootfs/pivot_root | v0.5c 已实现（rootfs 为可选视图） |
+| Linux | user/mount/PID/network namespace、Landlock、seccomp、cgroup v2、rootfs/pivot_root | v0.5c/v0.5d 已实现（rootfs、network namespace 为可选视图） |
 | Windows | Job Objects、AppContainer、restricted token、mitigation policies | 未实现；需要独立后端 |
 | macOS | App Sandbox、seatbelt profiles、launchd 进程边界 | 未实现；需要独立后端 |
 | FreeBSD | jails、Capsicum、rctl | 未实现；需要独立后端 |
@@ -277,7 +284,7 @@ v0.6 把 rootfs 从“可单独调用的内核能力”接到产品入口。`nor
 - 子进程带 `NORTHSTAR_KERNEL_CHILD=1`，防止递归创建内核；内核日志实时转发，`exited`/`failed` 按退出码返回，`timed_out` 返回 124，`killed` 返回 137，`lost` 返回 70。
 - 临时 kernel 状态目录位于 workspace 之外；rootfs 暂存目录优先用 `/tmp`，workspace 恰好是 `/tmp` 时改用 `/var/tmp` 或 `XDG_RUNTIME_DIR`。运行结束清理；L 被 `SIGKILL` 时仍可能留下空暂存目录。
 
-实现边界：`--kernel` 只支持 `run`（以及由 `agent` 产品动词改写出的 `run`），不支持 `code`/`code-resume`；需要 Linux rootless user/mount/PID namespace 和 Landlock ABI ≥ 3，任一不可用即拒绝，不降级为无隔离运行。`--kernel-seccomp` 在 runtime 子进程上再叠加固定 seccomp denylist。`--mcp-server`、workspace 外的 sidecar/egress socket、workspace 外的脚本/提示/证据目录暂不支持。rootfs 仍没有 network/UTS/IPC/cgroup namespace，也没有持久化镜像或大小配额。
+实现边界：`--kernel` 只支持 `run`（以及由 `agent` 产品动词改写出的 `run`），不支持 `code`/`code-resume`；需要 Linux rootless user/mount/PID namespace 和 Landlock ABI ≥ 3，任一不可用即拒绝，不降级为无隔离运行。`--kernel-seccomp` 在 runtime 子进程上再叠加固定 seccomp denylist。`--mcp-server`、workspace 外的 sidecar/egress socket、workspace 外的脚本/提示/证据目录暂不支持。`northstar run --kernel` 当前没有暴露 `--netns`，因此 runtime 仍使用宿主网络；内核原语已支持该选项，但接入 runtime 需要单独评估 provider、MCP 和 sidecar 的网络需求。rootfs 仍没有 UTS/IPC/cgroup namespace，也没有持久化镜像或大小配额。
 
 ## 6. 已知限制与后续
 
@@ -289,16 +296,18 @@ v0.6 把 rootfs 从“可单独调用的内核能力”接到产品入口。`nor
 - **目标不能修改挂载拓扑**：Landlock 的文件系统限制明确拒绝 `mount(2)`/`pivot_root(2)`；这是纵深防御，不是 bug。私有 `/proc` 由 I 在 Landlock 前挂载。
 - **PID 1 退出即清理**：I 只等到 T 退出就退出；T 的后台后代会被内核杀死。这是有意的 containment 语义，不是通用 init 的“等所有后代自然结束”。
 - **cgroup 仍需宿主委托**：rootless user namespace 不会自动获得 cgroupfs 写权限；请求限额时，宿主必须提供可写的 delegated cgroup。失败即拒绝启动。
-- **没有 network/UTS/IPC/cgroup/time namespace**：这些需要单独评估，不能因为“已经用了 namespace”就默认安全。
+- **network namespace 只提供隔离，不提供联网策略**：`--netns` 移除外部接口，只保留 up 的 loopback；没有 veth、NAT、DNS、代理、防火墙或带宽控制。需要联网的 agent 必须显式接入受控网络后端，不能把“有 netns”误认为“网络已安全”。
+- **没有 UTS/IPC/cgroup/time namespace**：这些需要单独评估，不能因为“已经用了 user/mount/PID/network namespace”就默认安全。
 - **Landlock ABI 与 seccomp 架构限制**：Landlock 需要 ABI ≥ 3；seccomp 只支持 x86_64/aarch64；不满足即拒绝。
 - **双架构验证待补**：aarch64 已实测；x86_64 需要 CI 或真实主机复跑。
 
 ## 7. 测试与验证
 
-当前内核测试为 74 项（1 项在非 x86_64 上跳过），其中 namespace 真实测试覆盖：
+当前内核测试为 76 项（1 项在非 x86_64 上跳过），其中 namespace 真实测试覆盖：
 
 - T 是 PID 2，父进程是 PID 1，UID/GID 为 0；
 - 私有 `/proc` 只显示 PID 1/2；
+- 可选 network namespace 只显示 `lo`，loopback 连接可用；
 - Landlock 在 T 中生效（cwd 可写、外部路径拒绝）；
 - I 退出会清理 T 留下的后代；
 - Landlock 拒绝 T 的 `mount(2)`，证明目标不能修改挂载拓扑；

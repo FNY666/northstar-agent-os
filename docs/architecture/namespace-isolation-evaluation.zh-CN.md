@@ -1,6 +1,6 @@
 # v0.5 namespace 隔离评估：PID 与 mount（2026-12-11）
 
-> 状态：评估完成；v0.5b 的 L/I/T launcher 和 v0.5c 的可选 rootfs/pivot_root 已实现并通过真实进程测试。本文保留为设计输入和权限矩阵记录；实现细节、伪代码与平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)。
+> 状态：评估完成；v0.5b 的 L/I/T launcher、v0.5c 的可选 rootfs/pivot_root 和 v0.5d 的可选 network namespace 已实现并通过真实进程测试。本文保留为设计输入和权限矩阵记录；实现细节、伪代码与平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)。
 > 结论先行：在当前无特权运行环境中，**rootless user namespace 是 PID/mount namespace 的前置条件**；单独的 PID 或 mount namespace 都会因缺少 `CAP_SYS_ADMIN` 失败。可行方案是 user + mount + PID 三层一起启用，由一个专用 init 进程承担 PID 1，目标进程作为 PID 2。v0.5b 第一版只做私有 mount 传播和私有 `/proc`；v0.5c 已把 `pivot_root` 和受控 rootfs 视图做成显式可选层，默认仍关闭。
 
 ## 1. 评估范围
@@ -13,7 +13,7 @@
 | PID | 进程 ID 空间与进程可见性 | 让目标进程只看到自己和后代，形成可回收的进程树 |
 | mount | 挂载点视图与传播 | 为 PID namespace 提供独立的 `/proc`，阻止挂载事件传播回宿主 |
 
-不在本文范围内：network、UTS、IPC、cgroup、time namespace；也不把 namespace 当作完整安全沙箱。
+不在本文评估范围内：network、UTS、IPC、cgroup、time namespace；也不把 namespace 当作完整安全沙箱。v0.5d 已另行实现 network namespace（只有 loopback），UTS/IPC/cgroup/time 仍未实现。
 
 ## 2. 调研结论
 

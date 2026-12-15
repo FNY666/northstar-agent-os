@@ -1,6 +1,6 @@
 # northstar-kernel
 
-Northstar Agent OS 的本地内核 v0.8（runtime 接入 v0.6，资源预算 v0.7）：**进程表 + 调度器 + POSIX 子进程监督器 + 可选 cgroup v2 资源治理 + 可选 Landlock 文件系统隔离 + 可选 seccomp 系统调用拒绝列表 + 可选 user/mount/PID namespace + 可选 rootfs/pivot_root + 递归只读 rootfs bind + 常驻 watch**。
+Northstar Agent OS 的本地内核 v0.8（runtime 接入 v0.6，资源预算 v0.7）：**进程表 + 调度器 + POSIX 子进程监督器 + 可选 cgroup v2 资源治理 + 可选 Landlock 文件系统隔离 + 可选 seccomp 系统调用拒绝列表 + 可选 user/mount/PID/network namespace + 可选 rootfs/pivot_root + 递归只读 rootfs bind + 常驻 watch**。
 
 它回答的是操作系统最基础的问题，而不是“模型该说什么”：
 
@@ -11,7 +11,7 @@ Northstar Agent OS 的本地内核 v0.8（runtime 接入 v0.6，资源预算 v0.
 
 ## 不是什么
 
-这不是容器运行时，也不是完整沙箱。它管理**本机 POSIX 子进程**；cgroup v2 是可选限额与记账，Landlock 是可选的文件系统限制，seccomp 是可选的高风险系统调用拒绝列表，namespace 是可选的三层进程/挂载隔离，rootfs 是可选的新根视图。它们组合起来仍不提供网络、UTS、IPC namespace，rootfs 也不是独立 OS 镜像，不能替代容器或 VM：
+这不是容器运行时，也不是完整沙箱。它管理**本机 POSIX 子进程**；cgroup v2 是可选限额与记账，Landlock 是可选的文件系统限制，seccomp 是可选的高风险系统调用拒绝列表，namespace 是可选的三层进程/挂载隔离，外加可选的 network namespace；rootfs 是可选的新根视图。它们组合起来仍不提供 UTS、IPC、cgroup、time namespace，network namespace 只提供隔离而不是联网策略，rootfs 也不是独立 OS 镜像，不能替代容器或 VM：
 
 - 默认**不启用**隔离；只有显式传入 `--isolation landlock` 时才创建 Landlock 规则集，`--seccomp` 还必须在 Landlock 基础上显式开启。
 - Landlock 后端只约束文件系统访问，不创建 namespace、不隔离网络；seccomp 只减少系统调用攻击面，不约束文件路径、网络或进程身份。两者都不能替代容器或 VM。
@@ -99,6 +99,19 @@ python3 -m northstar_kernel --root /tmp/ns-kernel submit \
 
 目标在新 PID namespace 中是 PID 2，父进程是 PID 1；`/proc` 是私有 procfs。L/I/T 的启动协议、失败边界和跨平台策略见 [namespace launcher](../../docs/architecture/namespace-launcher.zh-CN.md)。
 
+只给目标一个私有网络栈（仍必须同时有 Landlock 和 namespace；`--seccomp` 可选）：
+
+```sh
+python3 -m northstar_kernel --root /tmp/ns-kernel submit \
+  --argv '["python3","-c","import pathlib; print(pathlib.Path(\"/proc/net/dev\").read_text())"]' \
+  --cwd /tmp/ns-kernel/work \
+  --isolation landlock \
+  --namespaces \
+  --netns
+```
+
+目标只能看到 `lo`，且 L 在 fork 前已把它置为 up；宿主网卡不可见。`--netns` 不提供 veth、NAT、DNS、代理或防火墙，需要联网的 workload 必须显式接入受控网络后端。`northstar run --kernel` 当前没有暴露这个选项，runtime 仍使用宿主网络。
+
 在 namespace 基础上请求 rootfs（仍必须同时有 Landlock；`--seccomp` 可选）：
 
 ```sh
@@ -183,7 +196,7 @@ queued --spawn failure-----------------------> failed (exit_code = NULL)
 - **cgroup v2 是可选治理层**：每个进程一个 `northstar-kernel/p-000001` 子目录，写入 `memory.max`、`pids.max`、`cpu.max`，结束后读取 `memory.peak`、`cpu.stat`、`pids.peak`；请求限额时任何创建/写入失败都 fail-closed。
 - **Landlock 是可选文件系统层**：父进程在 fork 前创建 ruleset 和 path-beneath 规则；子进程在 exec 前设置 `PR_SET_NO_NEW_PRIVS` 并调用 `landlock_restrict_self`。ABI < 3 拒绝启用（ABI 3 才能控制 `truncate`）；子进程强制失败写 stderr 并以 126 退出，进程表记录 `failed`，不会静默无策略运行。
 - **seccomp 是可选系统调用层**：父进程在 fork 前编译固定 profile 的 BPF 程序；子进程在 exec 前设置 `PR_SET_NO_NEW_PRIVS` 并调用 `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)`。仅支持 x86_64/aarch64；未知架构或未知系统调用直接拒绝启动。它是 denylist，不是完整沙箱，也不能证明进程安全。
-- **namespace 是可选进程/挂载层**：L 创建 user+mount+PID namespace、写 UID/GID 映射、把根挂载设为 private、预迁移 cgroup；I（PID 1）挂载私有 `/proc`、fork T（PID 2）并回收；T 在 exec 前追加新 `/proc` 的 Landlock 只读规则，再安装 seccomp。任一步失败都以 126/127 在目标 exec 前退出，不静默降级。
+- **namespace 是可选进程/挂载层**：L 创建 user+mount+PID namespace（可选再叠加 network namespace）、写 UID/GID 映射、把根挂载设为 private、预迁移 cgroup；请求 netns 时在 fork 前把唯一的 `lo` 置为 up。I（PID 1）挂载私有 `/proc`、fork T（PID 2）并回收；T 在 exec 前追加新 `/proc` 的 Landlock 只读规则，再安装 seccomp。任一步失败都以 126/127 在目标 exec 前退出，不静默降级。
 - **rootfs 是可选根视图**：L 在 `/tmp`（若 workspace 就是 `/tmp`，改用 `/var/tmp` 或 `XDG_RUNTIME_DIR`）创建暂存目录；I 在自己的嵌套 mount namespace 中挂 tmpfs 根、只读 bind 系统目录、可选只读 bind 额外目录、最小 `/dev`、bind cwd 到 `/workspace`、挂私有 `/proc` 和 `/tmp`，`pivot_root` 后 detach 旧根；L 在 I 退出后删除暂存目录。T 额外把 `/tmp` 和 `/dev/null` 加入 Landlock 可写规则，并给私有根目录、`/dev`、`/proc` 添加最小遍历/只读规则。rootfs 不是独立镜像，不含 `/sys`/`/run`/`/home`/`/root`/`/var`，没有大小配额。
 - **忙碌 cgroup 不静默清理**：正常退出后如果 cgroup 里仍有后代进程，删除目录会失败；内核记录 `cgroup-busy` 事件并保留目录，不自动杀死可能有意留下的后台进程。超时和内核关闭仍按进程组 TERM→KILL。
 
@@ -194,7 +207,7 @@ cd components/northstar-kernel
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-当前 74 个测试（1 项 x86_64 专用测试在 aarch64 上跳过），覆盖：契约校验、状态迁移、成功/非零退出/启动失败（含 `SubprocessError`）、超时进程组击杀、信号、并发上限、单例锁、重开持久化、cgroup 限额写入/统计解析/fail-closed、状态文件原子写/校验、常驻 watch 的提交/空闲/超时/优雅停机、Landlock 契约/持久化/损坏记录/真实允许与拒绝/非 Linux 与旧 ABI fail-closed、seccomp 默认 profile/非 Linux/未知架构/未知系统调用 fail-closed/真实子进程拒绝/与 Landlock 组合/不可用启动失败、namespace 真实 L/I/T 身份/私有 `/proc`/Landlock 组合/seccomp 组合/I 退出清理/目标 mount 被拒绝/cgroup 预迁移/不可用启动失败/非 Linux fail-closed、rootfs 真实视图/宿主根不可见/私有 tmp/Landlock 拒绝/暂存目录清理/额外只读 bind/最小 `/dev`/组合校验、mountinfo 只读断言（`/usr`、`/etc`、额外 bind 为 `ro`，`/workspace` 为 `rw`）、CLI 端到端（含资源、隔离、namespace、rootfs 与 rootfs-bind 参数）。
+当前 76 个测试（1 项 x86_64 专用测试在 aarch64 上跳过），覆盖：契约校验、状态迁移、成功/非零退出/启动失败（含 `SubprocessError`）、超时进程组击杀、信号、并发上限、单例锁、重开持久化、cgroup 限额写入/统计解析/fail-closed、状态文件原子写/校验、常驻 watch 的提交/空闲/超时/优雅停机、Landlock 契约/持久化/损坏记录/真实允许与拒绝/非 Linux 与旧 ABI fail-closed、seccomp 默认 profile/非 Linux/未知架构/未知系统调用 fail-closed/真实子进程拒绝/与 Landlock 组合/不可用启动失败、namespace 真实 L/I/T 身份/私有 `/proc`/Landlock 组合/seccomp 组合/I 退出清理/目标 mount 被拒绝/cgroup 预迁移/不可用启动失败/非 Linux fail-closed、network namespace 只有 `lo` 且 loopback 可用、rootfs 真实视图/宿主根不可见/私有 tmp/Landlock 拒绝/暂存目录清理/额外只读 bind/最小 `/dev`/组合校验、mountinfo 只读断言（`/usr`、`/etc`、额外 bind 为 `ro`，`/workspace` 为 `rw`）、CLI 端到端（含资源、隔离、namespace、netns、rootfs 与 rootfs-bind 参数）。
 
 ## 路线
 
@@ -204,6 +217,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 - v0.4：在 Landlock 基础上增加可选的 seccomp-BPF 系统调用拒绝列表；默认关闭，仅支持 x86_64/aarch64，未知架构/系统调用和安装失败均 fail-closed；不把 denylist 宣传成完整沙箱。
 - v0.5b：实现 L（launcher）/I（PID 1 init）/T（PID 2 target）三层，组合 user + mount + PID namespace、私有 `/proc`、Landlock 和 seccomp；cgroup 在 fork 前预迁移；默认关闭，显式请求，失败即拒绝。
 - v0.5c（已完成）：在 namespace 之上增加可选 rootfs：I 在嵌套 mount namespace 中挂 tmpfs 根、只读 bind 系统目录、bind cwd 到 `/workspace`、挂私有 `/proc` 和 `/tmp`，`pivot_root` 后 detach 旧根；T 在 Landlock 中追加 `/tmp` 可写规则；L 清理暂存目录。rootfs 是宿主系统树的受控视图，不是独立镜像，不含 `/dev`/`/sys`/`/run`，没有大小配额。设计、伪代码和平台策略见 [namespace launcher](../../docs/architecture/namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](../../docs/architecture/namespace-isolation-evaluation.zh-CN.md)。
+- v0.5d（已完成）：在 L 的 unshare 中增加可选 `CLONE_NEWNET`，写 ID 映射后用 `SIOCGIFFLAGS`/`SIOCSIFFLAGS` 把唯一 `lo` 置为 up；目标看不到宿主网卡，loopback 连接可用。`--netns` 要求 `--namespaces`，默认关闭；它只提供隔离，不提供 veth/NAT/DNS/代理/防火墙，`northstar run --kernel` 尚未暴露该选项。
 - v0.6（已完成）：把 rootfs 接入 `northstar run --kernel`；增加只读 rootfs 额外 bind、最小 `/dev`、rootfs 根目录/设备 Landlock 遍历规则、runtime checkout 自动 bind、guest 路径改写、子进程环境翻译和真实外部 workspace 集成测试。内核测试 74 项；runtime 包装测试 16 项。
 - v0.7（已完成）：runtime 把内存/PID/CPU 预算传入内核 `ResourceLimits`，覆盖整个 L/I/T 进程树；cgroup 不可写即拒绝；host 能力不足统一返回配置错误 64。
 - v0.8（已完成）：rootfs 系统目录与额外 bind 在 `MS_BIND|MS_REC` 后用 `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` 递归只读；旧 libc/内核回退 `MS_REMOUNT|MS_RDONLY`，顶层仍只读；测试接受 `EROFS` 并用 mountinfo 断言 `ro`/`rw`。

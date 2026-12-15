@@ -1,6 +1,6 @@
 # Northstar 平台战略：多芯片、多平台与多应用生态（2026-12-11）
 
-> 状态：方向文档，不是已交付能力。v0.5b 只实现了 Linux 上的 namespace 隔离后端；本文说明“任何芯片、任何平台、任何平台的软件 App”这个目标需要哪些层，以及哪些事情现在还不能声称已经做到。
+> 状态：方向文档，不是已交付能力。Linux 上已实现 v0.5b/v0.5c/v0.5d 的 namespace、rootfs 与 network namespace 后端；本文说明“任何芯片、任何平台、任何平台的软件 App”这个目标需要哪些层，以及哪些事情现在还不能声称已经做到。
 
 ## 1. 目标拆解
 
@@ -58,7 +58,7 @@ RISC-V、LoongArch、ARM32 等是否支持，取决于内核移植、工具链�
 
 | 平台 | 进程/资源原语 | 文件系统边界 | 系统调用/行为边界 | 状态 |
 | --- | --- | --- | --- | --- |
-| Linux | clone/fork、PID/user/mount namespace、cgroup v2 | Landlock、mount namespace | seccomp-BPF | v0.5b 已实现 |
+| Linux | clone/fork、PID/user/mount/network namespace、cgroup v2 | Landlock、mount namespace | seccomp-BPF | v0.5b/v0.5d 已实现（network 仅 loopback） |
 | Windows | CreateProcess、Job Objects、restricted token | AppContainer、文件系统虚拟化 | Win32/NT 过滤、mitigation policies | 未实现 |
 | macOS | posix_spawn、launchd、process groups | App Sandbox/seatbelt、sandbox profiles | seatbelt、代码签名与 entitlement | 未实现 |
 | FreeBSD | fork、jails、rctl | jails、Capsicum | Capsicum capability mode | 未实现 |
@@ -117,10 +117,10 @@ Northstar 策略（能力/资源/审计）
 
 | 阶段 | 目标 | 验收 |
 | --- | --- | --- |
-| v0.5b（当前） | Linux L/I/T namespace、私有 `/proc`、Landlock/seccomp 组合 | 真实测试通过；失败即拒绝 |
-| v0.5c | rootfs 构建、只读系统树、`pivot_root` | 目标不再直接看到宿主根文件系统 |
-| v0.6 | 把 Linux 后端抽象为 `PlatformLauncher` 接口 | 上层不依赖 `unshare` 标志；后端能力可查询 |
-| v0.7 | Northstar 原生 ABI 最小原型 | 能启动一个不依赖 Linux syscall 的最小进程 |
+| v0.5b/v0.5c/v0.5d（已完成） | Linux L/I/T namespace、私有 `/proc`、rootfs/pivot_root、可选 network namespace | 真实测试通过；失败即拒绝；netns 只有 loopback |
+| v0.6-v0.9（已完成） | `northstar run --kernel`、资源预算、递归只读 rootfs、kernel durable journal | 真实 scripted run、cgroup 预算和 durable 事件测试通过 |
+| v1（进行中） | runtime turn/tool step journal 与 `--resume` | step 级 `lost` 可解释；重复提交有幂等键 |
+| v2（下一阶段） | UTS/IPC/cgroup/time namespace、受控联网后端、持久化 rootfs | 多 run 并发、网络策略与审计端到端 |
 | 后续 | Windows/macOS/BSD 后端、ELF/PE/Mach-O/APK/WASM 适配器 | 每个后端有独立 CI、支持矩阵和安全评估 |
 
 路线顺序的理由：先把进程/挂载/系统调用边界和失败语义做对，再替换宿主后端；否则“跨平台”只会变成在不同平台上重复同样的静默降级。

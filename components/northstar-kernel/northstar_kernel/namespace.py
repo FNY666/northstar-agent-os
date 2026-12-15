@@ -20,8 +20,9 @@ the namespace.
 This is Linux-only and fail-closed.  A missing user namespace, PID/mount
 namespace support, UID/GID mapping, private mount propagation, procfs mount or
 cgroup migration raises :class:`NamespaceUnavailable` or exits 126 before the
-target execs.  It is not a network, UTS, IPC, cgroup or time namespace, and it
-is not a full container or VM.
+target execs.  An optional network namespace contains only a loopback
+interface; it is not a UTS, IPC, cgroup or time namespace, and it is not a
+full container or VM.
 """
 
 from __future__ import annotations
@@ -45,6 +46,11 @@ PROFILE = "northstar-ns-v1"
 _CLONE_NEWNS = 0x00020000
 _CLONE_NEWPID = 0x20000000
 _CLONE_NEWUSER = 0x10000000
+_CLONE_NEWNET = 0x40000000
+
+_SIOCGIFFLAGS = 0x8913
+_SIOCSIFFLAGS = 0x8914
+_IFF_UP = 0x1
 
 _MS_REC = 0x4000
 _MS_BIND = 0x1000
@@ -123,6 +129,33 @@ def _errno_message(operation: str, error: int) -> str:
 def _check(result: int, operation: str) -> None:
     if result != 0:
         raise NamespaceUnavailable(_errno_message(operation, ctypes.get_errno()))
+
+
+def _bring_loopback_up() -> None:
+    """Enable ``lo`` in the caller's private network namespace."""
+
+    import fcntl
+    import socket
+    import struct
+
+    # Linux ``struct ifreq`` is 40 bytes on x86_64/aarch64: a 16-byte
+    # interface name, a 16-bit flags field, and padding.  The padding matters:
+    # the kernel copies sizeof(struct ifreq), not just the named fields.
+    request = struct.pack("16sH22x", b"lo", 0)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        flags = struct.unpack(
+            "16sH22x", fcntl.ioctl(sock.fileno(), _SIOCGIFFLAGS, request)
+        )[1]
+        fcntl.ioctl(
+            sock.fileno(),
+            _SIOCSIFFLAGS,
+            struct.pack("16sH22x", b"lo", flags | _IFF_UP),
+        )
+    except OSError as error:
+        raise NamespaceUnavailable(f"cannot bring loopback up: {error}") from error
+    finally:
+        sock.close()
 
 
 def _mount(
@@ -241,6 +274,7 @@ class NamespaceLauncher:
         landlock: LandlockRuleset | None = None,
         seccomp: SeccompFilter | None = None,
         cgroup_path: str | Path | None = None,
+        netns: bool = False,
         rootfs: bool = False,
         rootfs_binds: Iterable[tuple[str, str]] = (),
     ):
@@ -251,6 +285,8 @@ class NamespaceLauncher:
             raise NamespaceUnavailable("namespace target argv is empty")
         if rootfs and landlock is None:
             raise NamespaceUnavailable("rootfs requires a Landlock ruleset")
+        if not isinstance(netns, bool):
+            raise NamespaceUnavailable("netns must be a boolean")
         binds = tuple((str(source), str(destination)) for source, destination in rootfs_binds)
         if binds and not rootfs:
             raise NamespaceUnavailable("rootfs_binds requires rootfs")
@@ -259,6 +295,7 @@ class NamespaceLauncher:
         self.landlock = landlock
         self.seccomp = seccomp
         self.cgroup_path = None if cgroup_path is None else str(cgroup_path)
+        self.netns = netns
         self.rootfs = bool(rootfs)
         self.rootfs_binds = binds
         self.rootfs_path: str | None = None
@@ -295,6 +332,7 @@ class NamespaceLauncher:
             "gid_map": f"0:{self.outer_gid}:1",
             "pid_init": 1,
             "target_pid": 2,
+            "netns": self.netns,
             "rootfs": self.rootfs,
             "rootfs_binds": [
                 {"source": source, "destination": destination}
@@ -313,11 +351,18 @@ class NamespaceLauncher:
             # The supervisor must not attach the leader afterwards, because by
             # then I/T may already exist in the old cgroup.
             _write_text(Path(self.cgroup_path) / "cgroup.procs", f"{os.getpid()}\n")
+        namespace_flags = _CLONE_NEWUSER | _CLONE_NEWNS | _CLONE_NEWPID
+        namespace_names = ["CLONE_NEWUSER", "CLONE_NEWNS", "CLONE_NEWPID"]
+        if self.netns:
+            namespace_flags |= _CLONE_NEWNET
+            namespace_names.append("CLONE_NEWNET")
         _check(
-            _libc().unshare(_CLONE_NEWUSER | _CLONE_NEWNS | _CLONE_NEWPID),
-            "unshare(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWPID)",
+            _libc().unshare(namespace_flags),
+            f"unshare({'|'.join(namespace_names)})",
         )
         self._write_id_maps()
+        if self.netns:
+            _bring_loopback_up()
         _check(
             _libc().mount(None, b"/", None, _MS_REC | _MS_PRIVATE, None),
             "mount(MS_PRIVATE)",

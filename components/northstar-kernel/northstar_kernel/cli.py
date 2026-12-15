@@ -78,6 +78,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
         or args.writable_path
         or args.seccomp
         or args.namespaces
+        or args.netns
         or args.rootfs
         or args.rootfs_bind
     ):
@@ -85,6 +86,9 @@ def cmd_submit(args: argparse.Namespace) -> int:
         return 64
     if args.rootfs and not args.namespaces:
         print("kernel: --rootfs requires --namespaces", file=sys.stderr)
+        return 64
+    if args.netns and not args.namespaces:
+        print("kernel: --netns requires --namespaces", file=sys.stderr)
         return 64
     try:
         resources = None
@@ -103,6 +107,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 writable_paths=tuple(args.writable_path or ()),
                 seccomp=args.seccomp,
                 namespaces=args.namespaces,
+                netns=args.netns,
                 rootfs=args.rootfs,
                 rootfs_binds=tuple(rootfs_binds),
             )
@@ -370,6 +375,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--namespaces",
         action="store_true",
         help="add rootless user + mount + PID namespaces to --isolation landlock",
+    )
+    submit.add_argument(
+        "--netns",
+        action="store_true",
+        help="add a private network namespace with only a loopback interface (requires --namespaces)",
     )
     submit.add_argument(
         "--rootfs",

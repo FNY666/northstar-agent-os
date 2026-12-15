@@ -10,7 +10,7 @@
 - Provider：离线 scripted provider；Anthropic provider；OpenAI Chat Completions 兼容 provider。真实 provider 的凭据、网络和服务质量属于宿主环境，不由仓库测试代替。
 - 程序化入口：Python SDK 已可用；runtime 还提供源代码 TypeScript SDK，Node 22.6 以上可直接运行，不构建、不发布 npm 包。
 - 组件：`northstar-run-contract`、`northstar-host`、`northstar-durable-run`、`northstar-agent-interop`、`northstar-agent-runtime`、`northstar-kernel` 有 `pyproject.toml`；`northstar-codex-sidecar` 是 shell/systemd 服务组件，不是 pip 包。
-- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表、可选 user + mount + PID namespace 和可选 rootfs/pivot_root（所有隔离默认关闭，显式请求失败即拒绝）；v0.5c 已实现 L/I/T 三层、私有 `/proc`、最小 `/dev`、只读额外 bind 与受控 rootfs 视图，v0.6 已通过 `northstar run --kernel` 接入 runtime，v0.7 已把内存/PID/CPU 预算传入整个内核 run。
+- 进程内核：`components/northstar-kernel/`（`bin/northstar-kernel`）提供 SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机，以及可选 cgroup v2 限额/记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表、可选 user + mount + PID/network namespace 和可选 rootfs/pivot_root（所有隔离默认关闭，显式请求失败即拒绝）；v0.5c 已实现 L/I/T 三层、私有 `/proc`、最小 `/dev`、只读额外 bind 与受控 rootfs 视图，v0.5d 增加只含 loopback 的私有网络栈，v0.6 已通过 `northstar run --kernel` 接入 runtime，v0.7 已把内存/PID/CPU 预算传入整个内核 run。
 - Durable execution：`northstar-durable-run` 的 `WaitLedger` 提供 sealed head、显式 `recover()`、generation、signal-with-start、只读 `health()`/`budget()`、`WaitRef` 与 runtime journal/checkpoint 绑定，以及 `continue_as_new()` 的源关闭、目标 manifest 和 `carry_active` 携带最多 64 个 waiting/signalled 等待；源关闭后的 `WaitLedgerContinued` 携带目标路径，调用方可以显式重定向。它仍是单机、受信任本地 POSIX 文件系统上的控制面，不是分布式锁、跨主机 fencing 或 exactly-once。
 
 ## 当前验证结果

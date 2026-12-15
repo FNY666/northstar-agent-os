@@ -121,6 +121,7 @@ class ContractTests(unittest.TestCase):
                     "writable_paths": [],
                     "seccomp": False,
                     "namespaces": False,
+                    "netns": False,
                     "rootfs": False,
                     "rootfs_binds": [],
                 },
@@ -144,6 +145,10 @@ class ContractTests(unittest.TestCase):
                 IsolationPolicy(seccomp="yes")
             with self.assertRaises(KernelContractError):
                 IsolationPolicy(namespaces="yes")
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(netns=True)
+            with self.assertRaises(KernelContractError):
+                IsolationPolicy(netns="yes", namespaces=True)
             with self.assertRaises(KernelContractError):
                 IsolationPolicy(namespaces=True, rootfs="yes")
             with self.assertRaises(KernelContractError):
@@ -823,6 +828,41 @@ print('target-exits', flush=True)
                 time.sleep(1.2)
                 self.assertFalse((Path(directory) / "late.txt").exists())
 
+    def test_network_namespace_has_only_a_working_loopback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+import pathlib, socket
+lines = pathlib.Path('/proc/net/dev').read_text().splitlines()[2:]
+interfaces = [line.split(':', 1)[0].strip() for line in lines if ':' in line]
+print('interfaces=' + ','.join(interfaces))
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.bind(('127.0.0.1', 0))
+server.listen(1)
+client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+client.connect(server.getsockname())
+peer, _ = server.accept()
+client.sendall(b'loopback-ok')
+print('loopback=' + peer.recv(32).decode())
+client.close()
+peer.close()
+server.close()
+"""
+            policy = IsolationPolicy(namespaces=True, netns=True)
+            with KernelService(directory) as service:
+                record = service.submit(spec(script, cwd=directory, isolation=policy))
+                service.run(poll_interval=0.02)
+                done = service.show(record.pid)
+                self.assertEqual(done.state, "exited", done.error)
+                log = service.read_log(record.pid)
+                self.assertIn("interfaces=lo", log)
+                self.assertIn("loopback=loopback-ok", log)
+                detail = [
+                    event["detail"]
+                    for event in service.table.events(record.pid)
+                    if event["kind"] == "isolation"
+                ][0]
+                self.assertTrue(detail["netns"])
+
     def test_landlock_denies_target_mounts_inside_namespace(self):
         # Landlock's documented "filesystem topology modification" limit
         # denies mount(2) and pivot_root(2) to a sandboxed target.  The mount
@@ -1051,6 +1091,8 @@ except OSError:
                 )
 
     def test_rootfs_requires_landlock_and_linux(self):
+        with self.assertRaisesRegex(NamespaceUnavailable, "netns must be a boolean"):
+            NamespaceLauncher((sys.executable, "-c", "pass"), netns="yes")
         with self.assertRaisesRegex(NamespaceUnavailable, "rootfs requires a Landlock"):
             NamespaceLauncher((sys.executable, "-c", "pass"), rootfs=True)
         with self.assertRaisesRegex(NamespaceUnavailable, "rootfs_binds requires rootfs"):
@@ -1751,6 +1793,47 @@ class KernelServiceTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             record = json.loads(result.stdout)
+            self.assertTrue(record["process"]["isolation"]["namespaces"])
+
+    def test_cli_netns_requires_namespaces_and_is_persisted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            base = [
+                sys.executable,
+                "-m",
+                "northstar_kernel",
+                "--root",
+                directory,
+                "submit",
+                "--argv",
+                json.dumps([sys.executable, "-c", "print(1)"]),
+                "--cwd",
+                directory,
+                "--isolation",
+                "landlock",
+                "--netns",
+            ]
+            missing_namespaces = subprocess.run(
+                base,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(missing_namespaces.returncode, 64)
+            self.assertIn("--netns requires --namespaces", missing_namespaces.stderr)
+
+            result = subprocess.run(
+                base + ["--namespaces", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads(result.stdout)
+            self.assertTrue(record["process"]["isolation"]["netns"])
             self.assertTrue(record["process"]["isolation"]["namespaces"])
 
     def test_cli_rootfs_requires_namespaces(self):

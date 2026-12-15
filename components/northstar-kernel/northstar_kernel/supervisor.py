@@ -139,6 +139,7 @@ class Supervisor:
                     # leader afterwards: by then I/T may already exist in the
                     # old cgroup.
                     cgroup_path=None if scope is None else scope.path,
+                    netns=isolation.netns,
                     rootfs=isolation.rootfs,
                     rootfs_binds=isolation.rootfs_binds,
                 )

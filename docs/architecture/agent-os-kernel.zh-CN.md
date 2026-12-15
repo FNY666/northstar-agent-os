@@ -1,6 +1,6 @@
-# Agent OS 内核：进程、调度与监督（v0.5c + v0.6 runtime 接入 + v0.8 rootfs 加固 + v0.9 durable journal）
+# Agent OS 内核：进程、调度与监督（v0.5d + v0.6 runtime 接入 + v0.8 rootfs 加固 + v0.9 durable journal）
 
-> 状态：2026-12-11 实现 v0.5c，并在 v0.6 接入 `northstar run --kernel`，v0.7 增加 runtime 资源预算，v0.8 把 rootfs 系统目录与额外 bind 升级为递归只读挂载，v0.9 把 kernel run 接入 durable-run 的事件历史与租约。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 74 项（1 项 x86_64 专用测试在 aarch64 上跳过）；runtime 包装测试 24 项，durable-run 全量 508 项。v0.5c 的 L/I/T 启动协议、rootfs/pivot_root 与跨平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
+> 状态：2026-12-11 实现 v0.5c，并在 v0.6 接入 `northstar run --kernel`，v0.7 增加 runtime 资源预算，v0.8 把 rootfs 系统目录与额外 bind 升级为递归只读挂载，v0.9 把 kernel run 接入 durable-run 的事件历史与租约；v0.5d 增加可选的 network namespace。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 76 项（1 项 x86_64 专用测试在 aarch64 上跳过）；runtime 包装测试 25 项，durable-run 全量 508 项。v0.5c/v0.5d 的 L/I/T 启动协议、rootfs/pivot_root、network namespace 与跨平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
 
 ## 1. 为什么 Agent OS 需要内核层
 
@@ -54,7 +54,7 @@ running -> lost（内核重启，无法重新接管）
 
 ## 4. 安全边界
 
-内核 v0.5c **默认只做进程生命周期，不提供隔离**。只有调用方显式请求 `isolation=landlock` 时，才额外施加文件系统限制；`seccomp=True`、`namespaces=True` 和 `rootfs=True` 还必须在 Landlock 基础上显式开启。即使全部开启，它仍不是容器或 VM。它明确拒绝以下“安全剧场”：
+内核 v0.5d **默认只做进程生命周期，不提供隔离**。只有调用方显式请求 `isolation=landlock` 时，才额外施加文件系统限制；`seccomp=True`、`namespaces=True`、`netns=True` 和 `rootfs=True` 还必须在 Landlock 基础上显式开启。即使全部开启，它仍不是容器或 VM。它明确拒绝以下“安全剧场”：
 
 - **不把 argv 拼成 shell 字符串**：`shell=False`，需要 shell 的调用方显式写 `/bin/sh -c`。
 - **不按数据库 pid 发信号**：`os_pid` 可能被复用；只信号本内核 `fork` 出来、仍在内存 live 表里的子进程。
@@ -63,7 +63,7 @@ running -> lost（内核重启，无法重新接管）
 - **默认不做隔离**：不传 `isolation` 时，子进程的权限与直接 `fork/exec` 相同；内核不偷偷套一层“大概安全”的沙箱。
 - **Landlock 只约束文件系统**：它本身不创建 namespace、不隔离网络，也不阻止同 UID 进程间的信号；namespace 是独立的可选层。
 - **seccomp 只减少系统调用攻击面**：固定 denylist 不覆盖所有危险系统调用，不约束文件路径、网络或进程身份，也不能证明进程安全；可与 namespace 组合，但仍不是完整沙箱。
-- **namespace 不是完整隔离**：只创建 user/mount/PID namespace 和私有 `/proc`；`rootfs=True` 时额外建立 tmpfs 根和 `pivot_root`，但不创建 network/UTS/IPC/cgroup/time namespace，也不是容器或 VM。Landlock 还会拒绝目标自行 `mount`/`pivot_root`。
+- **namespace 不是完整隔离**：默认只创建 user/mount/PID namespace 和私有 `/proc`；`netns=True` 时额外创建 network namespace 并把唯一 `lo` 置 up；`rootfs=True` 时额外建立 tmpfs 根和 `pivot_root`。它仍不创建 UTS/IPC/cgroup/time namespace，也不是容器或 VM。Landlock 还会拒绝目标自行 `mount`/`pivot_root`。
 - **cgroup 限额不静默降级**：调用方请求 `memory_bytes`/`pids_max`/`cpu_quota_us` 后，如果 cgroup 目录无法创建或限额文件无法写入，子进程不会被启动，记录为 `failed` 且 `exit_code=NULL`。
 - **Landlock 不可用不静默降级**：宿主不支持、ABI < 3、规则创建失败或子进程强制失败时，进程不会以无策略方式运行；启动失败记录为 `failed`，子进程强制失败以 126 退出并被观察为 `failed`。
 - **seccomp 不可用不静默降级**：宿主不是 Linux、架构不是 x86_64/aarch64、系统调用表未知、BPF 构建失败或子进程安装失败时，进程不会以无策略方式运行；启动失败记录为 `failed`，子进程安装失败以 126 退出并被观察为 `failed`。
@@ -90,7 +90,7 @@ Landlock 是 Linux 的非特权 LSM：进程可以给自己施加不可逆的文
 这是一层**文件系统**限制，边界必须说清楚：
 
 - Landlock 本身不提供 PID、mount、user、network namespace；namespace 是独立的可选层。cgroup 之外的 CPU/内存硬限额仍由 cgroup 层负责。
-- 不阻止同一 UID 进程之间发信号，也不阻止通过 socket 访问网络。需要这些边界时，应使用 runtime 的隔离执行后端或容器/VM。
+- 不阻止同一 UID 进程之间发信号；默认路径也不阻止通过 socket 访问网络。显式 `netns=True` 可移除外部接口，但它不是联网策略；需要这些边界时，应使用 runtime 的隔离执行后端或容器/VM。
 - 进程在限制生效后无法自行撤销策略；但策略只覆盖 Landlock 处理的文件系统权限，不覆盖其他内核攻击面。
 - 失败必须可见：父进程创建 ruleset/规则失败会关闭 cgroup 并标记 `failed`，不会启动子进程；子进程强制失败会写 stderr 并以 126 退出，父进程记录 `failed`，不会静默无策略运行。
 - 启动成功会写一条 `isolation` 事件，包含 backend、ABI 和 cwd；策略本身也随 `ProcessSpec` 持久化，可在 `ps --json`/`show` 中审计。
@@ -116,7 +116,7 @@ seccomp-BPF 是 Linux 的系统调用过滤器。v0.4 把它作为 Landlock 之�
 
 测试覆盖：默认 profile 的确定性与摘要；非 Linux、未知架构、未知系统调用均 fail-closed；自定义 denylist 在真实子进程中拒绝 `kill` 而允许 `getpid`；Landlock 与 seccomp 组合后 cwd 仍可写、正常 Python 子进程可启动；模拟 `SeccompUnavailable` 时记录启动失败；CLI 的 `--seccomp` 组合与参数校验。
 
-## 8. 可选 user + mount + PID namespace 与 rootfs（v0.5c）
+## 8. 可选 user + mount + PID/network namespace 与 rootfs（v0.5c/v0.5d）
 
 namespace 是 Landlock/seccomp 之上的**可选进程与挂载层**，默认关闭，必须显式 `--isolation landlock --namespaces`。实现采用 L/I/T 三进程：
 
@@ -140,7 +140,7 @@ supervisor
 - 任一步失败都写 stderr 并以 126 退出；exec 失败 127；不会让目标在无 namespace/无 Landlock/无 seccomp 的情况下运行。
 - I 退出时内核清理该 PID namespace 的剩余进程；这提供了比普通进程组更强的后代回收边界，但也意味着目标留下的后台进程会被杀死。
 
-这不是完整容器：rootfs 是宿主系统树的只读视图，不是独立镜像；只含最小 `/dev`，没有 `/sys`/`/run`/`/home`/`/root`/`/var`、network/UTS/IPC/cgroup/time namespace，也没有 rootfs 大小配额。额外 bind 最多 8 条，source 不能是宿主根或 `/proc`/`/sys`/`/dev`，destination 不能占用保留路径。目标在 Landlock 生效后不能自行修改挂载拓扑。完整伪代码、失败矩阵、x86_64/aarch64 架构无关性和多平台后端路线见 [namespace launcher](namespace-launcher.zh-CN.md)。
+这不是完整容器：rootfs 是宿主系统树的只读视图，不是独立镜像；只含最小 `/dev`，没有 `/sys`/`/run`/`/home`/`/root`/`/var`，也没有 rootfs 大小配额。network namespace 是可选的隔离层，只保留 loopback，不提供 veth/NAT/DNS/代理/防火墙；UTS/IPC/cgroup/time namespace 仍未实现。额外 bind 最多 8 条，source 不能是宿主根或 `/proc`/`/sys`/`/dev`，destination 不能占用保留路径。目标在 Landlock 生效后不能自行修改挂载拓扑。完整伪代码、失败矩阵、x86_64/aarch64 架构无关性和多平台后端路线见 [namespace launcher](namespace-launcher.zh-CN.md)。
 
 ## 9. 常驻 watch 与心跳状态
 
@@ -190,12 +190,13 @@ v0.9 在这个边界上再加一层可选的 durable-run 桥接：`kernel_run.py
 | v0.4 | Landlock 之上可选 seccomp-BPF 系统调用拒绝列表；58 项测试 | 默认无 seccomp；x86_64/aarch64 架构门控；真实子进程拒绝；未知架构/系统调用与安装失败均 fail-closed |
 | v0.5b | L/I/T launcher、user+mount+PID namespace、私有 `/proc`、Landlock/seccomp 组合、cgroup 预迁移；67 项测试 | 真实 PID 2/PPID 1/私有 proc；失败即拒绝；目标 mount 被 Landlock 拒绝；双架构语义一致 |
 | v0.5c（已完成） | 可选 rootfs + rootless `pivot_root`：tmpfs 根、只读系统目录 bind、`/workspace`、私有 `/tmp`、嵌套 mount namespace、Landlock `/tmp` 规则、L 侧清理；71 项测试 | 目标 cwd `/workspace`、宿主根不可见、私有 proc/tmp、`/etc` 可读、workspace/tmp 可写、Landlock 拒绝 `/etc` 写与 mount、暂存目录清理 |
+| v0.5d（已完成） | 可选 network namespace：`--netns` 要求 `--namespaces`；L 在 user namespace 中 `CLONE_NEWNET`，写 ID 映射后用 ioctl 把唯一 `lo` 置 up；目标看不到宿主网卡，loopback 连接可用 | 真实子进程只看到 `lo`；loopback 可连接；`--netns` 无 namespace 时 CLI/策略均拒绝；76 项内核测试 |
 | v0.6（已完成） | `northstar run --kernel`：runtime 包装、guest 路径改写、runtime checkout 自动只读 bind、最小 `/dev`、rootfs 根/设备 Landlock 规则、额外 rootfs bind；74 项内核测试 + 16 项 runtime 包装测试 | 真实 scripted run 在 checkout 外 workspace 中 `pwd=/workspace`、Write 落盘、session 持久化；宿主路径不可见；不可用即拒绝 |
 | v0.7（已完成） | runtime 资源预算：`--kernel-memory-mb`/`--kernel-pids-max`/`--kernel-cpu-quota-us` 传入 cgroup v2 `ResourceLimits`，覆盖 L/I/T 进程树；`--kernel-cgroup-root` 支持委托挂载点；能力不足返回 64 | 真实内核 run 写入 `memory.max`/`pids.max`/`cpu.max`；cgroup 不可写即拒绝；预算不影响 rootfs 与 Landlock |
 | v0.8（已完成） | rootfs 只读加固：系统目录与额外 bind 在 `MS_BIND|MS_REC` 后用 `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` 递归只读；旧内核回退 `MS_REMOUNT|MS_RDONLY` | mountinfo 显示 `/usr`、`/etc` 与额外 bind 为 `ro`，`/workspace` 为 `rw`；写入返回 `EROFS`；74 项内核测试通过 |
-| v0.9（本轮） | kernel run durable journal：`--kernel-durable-dir DIR` + `--run-id` 把 kernel 进程映射为 `run.created`/`run.started`/`run.finished|failed`；`LeaseManager` 租约、后台心跳、逐次 fencing；终态重复提交直接返回记录结果；过期未完成记录 `lost` | 真实 scripted kernel run 写出 3 条事件且租约释放；重复提交不重跑；workspace 内 journal 被拒绝；24 项 runtime 测试、508 项 durable-run 测试 |
+| v0.9（已完成） | kernel run durable journal：`--kernel-durable-dir DIR` + `--run-id` 把 kernel 进程映射为 `run.created`/`run.started`/`run.finished|failed`；`LeaseManager` 租约、后台心跳、逐次 fencing；终态重复提交直接返回记录结果；过期未完成记录 `lost` | 真实 scripted kernel run 写出 3 条事件且租约释放；重复提交不重跑；workspace 内 journal 被拒绝；24 项 runtime 测试、508 项 durable-run 测试 |
 | v1（下一阶段） | 把 runtime 的 turn/tool 步骤接入同一 step journal，并让 `--resume` 从事件/检查点恢复；详细设计见 [runtime step journal 与 resume 架构](runtime-step-journal-resume.zh-CN.md) | 崩溃后 step 级 `lost` 可解释；重复提交有幂等键 |
-| v2 | 成为 agent run 的默认进程管理层，补 network/UTS/IPC/cgroup namespace 与持久化 rootfs | 多 run 并发、信号、审计端到端 |
+| v2 | 成为 agent run 的默认进程管理层，补 UTS/IPC/cgroup/time namespace、受控联网后端与持久化 rootfs | 多 run 并发、信号、审计端到端 |
 
 ## 12. 复现
 
