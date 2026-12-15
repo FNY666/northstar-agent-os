@@ -103,7 +103,7 @@ class McpLineReaderTests(unittest.TestCase):
 
         with patch.object(mcp_client, "MAX_LINE_BYTES", 16):
             os.write(self.write_fd, b"x" * 16 + b"\n")
-            with self.assertRaisesRegex(McpError, "line larger than 16 bytes"):
+            with self.assertRaisesRegex(mcp_client._McpResponseTooLarge, "line larger than 16 bytes"):
                 self.client._read_line(time.monotonic() + 1)
 
     def test_eof_mid_line_is_reported(self):
@@ -488,6 +488,48 @@ class ClientTests(unittest.TestCase):
         finally:
             os.environ.clear()
             os.environ.update(saved)
+            client.close()
+
+    def test_oversized_call_response_is_unknown_and_stops_server(self):
+        from unittest.mock import patch
+
+        audit_records = []
+        client = McpStdioClient(
+            "demo",
+            ["python3", str(FIXTURE)],
+            timeout_ms=FAST_TIMEOUT_MS,
+            protocol="legacy",
+            env={},
+            audit=audit_records.append,
+            seccomp="off",
+            network="allowed",
+        )
+        client.connect()
+        try:
+            oversized = mcp_client._McpResponseTooLarge(
+                f"mcp server 'demo' sent a line larger than {mcp_client.MAX_LINE_BYTES} bytes"
+            )
+            # The first read drains unsolicited notifications; the second is
+            # the response to a dispatched tools/call.
+            with patch.object(client, "_read_line", side_effect=[None, oversized]):
+                result = client.call_tool("echo", {"text": "maybe committed"})
+
+            self.assertTrue(result.is_error)
+            self.assertIn("response exceeded", result.text())
+            self.assertIn("external outcome is unknown", result.text())
+            self.assertTrue(client.quarantined)
+            self.assertTrue(client.distrusted)
+            self.assertFalse(client.connected, "an oversized response must stop the server process")
+
+            retry = client.call_tool("echo", {"text": "maybe committed"})
+            self.assertTrue(retry.is_error)
+            self.assertIn("distrusted", retry.text())
+            events = [event for event in audit_records if event.get("type") == "mcp.call_outcome_unknown"]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["tool"], "echo")
+            self.assertEqual(events[0]["outcome"], "unknown")
+            self.assertEqual(events[0]["at"], "call_response_oversized")
+        finally:
             client.close()
 
     def test_committed_effect_timeout_blocks_replay_until_explicit_readmission(self):
