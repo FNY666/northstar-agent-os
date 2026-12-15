@@ -259,12 +259,20 @@ class McpError(ValueError):
     """MCP transport, protocol, or configuration error. Operator-facing."""
 
 
+class _McpResponseTooLarge(McpError):
+    """The server sent a JSON-RPC line larger than the client's response budget."""
+
+
 class _McpToolListError(McpError):
     """The server returned an invalid or over-budget tools/list pagination chain."""
 
 
 class _McpCallOutcomeUnknown(McpError):
-    """A tools/call timed out after dispatch; its external effect may have committed."""
+    """A dispatched tools/call has no complete response, so its effect may have committed."""
+
+    def __init__(self, message: str, *, at: str = "call_timeout") -> None:
+        super().__init__(message)
+        self.at = at
 
 
 def _strict_json_loads(raw: str, *, server: str) -> Any:
@@ -1853,15 +1861,15 @@ class McpStdioClient:
                 break
             try:
                 result = self._request("tools/call", params)
-            except _McpCallOutcomeUnknown:
+            except _McpCallOutcomeUnknown as error:
                 reason = (
-                    f"tools/call for {tool_name!r} timed out; its external outcome is unknown, "
-                    "so re-admission requires downstream state reconciliation"
+                    f"tools/call for {tool_name!r} has an unknown external outcome: {error}; "
+                    "re-admission requires downstream state reconciliation"
                 )
                 self._cancel_in_flight(reason)
                 self._quarantine(
                     reason,
-                    at="call_timeout",
+                    at=error.at,
                     event_type="mcp.call_outcome_unknown",
                     distrust_immediately=True,
                     tool_name=tool_name,
@@ -1869,7 +1877,7 @@ class McpStdioClient:
                 )
                 self.close()
                 return ToolResult.error(
-                    f"mcp {self.name}/{tool_name}: external outcome is unknown after timeout. "
+                    f"mcp {self.name}/{tool_name}: external outcome is unknown. {error}. "
                     "The server was stopped and blocked until explicit re-admission; reconcile "
                     "downstream state before re-admitting it."
                 )
@@ -2207,7 +2215,16 @@ class McpStdioClient:
         )
         deadline = time.monotonic() + self.timeout_ms / 1000
         while True:
-            line = self._read_line(deadline)
+            try:
+                line = self._read_line(deadline)
+            except _McpResponseTooLarge as error:
+                if method == "tools/call":
+                    raise _McpCallOutcomeUnknown(
+                        f"tools/call response exceeded the {MAX_LINE_BYTES}-byte MCP line limit; "
+                        "the external outcome is unknown",
+                        at="call_response_oversized",
+                    ) from error
+                raise
             if line is None:
                 return None, None, True
             message = _strict_json_loads(line, server=self.name)
@@ -2381,7 +2398,7 @@ class McpStdioClient:
                 line_size = newline + 1
                 if line_size > MAX_LINE_BYTES:
                     del buffer[:line_size]
-                    raise McpError(
+                    raise _McpResponseTooLarge(
                         f"mcp server {self.name!r} sent a line larger than {MAX_LINE_BYTES} bytes"
                     )
                 line = bytes(buffer[:line_size])
@@ -2389,7 +2406,7 @@ class McpStdioClient:
                 return line.decode("utf-8", errors="replace").strip()
             if len(buffer) > MAX_LINE_BYTES:
                 buffer.clear()
-                raise McpError(
+                raise _McpResponseTooLarge(
                     f"mcp server {self.name!r} sent a line larger than {MAX_LINE_BYTES} bytes"
                 )
             # ``deadline == now`` is a deliberate non-blocking readiness poll
