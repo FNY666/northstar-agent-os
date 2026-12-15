@@ -68,7 +68,7 @@ head 是恢复承诺：格式合法但被截短到旧 JSONL 前缀的历史会 f
 
 ### Generation：重复等待的显式身份
 
-Restate 的 signal 可以被多次 resolve，每次 `await` 接收下一次 resolution；awakeable 则是一次性唯一 token。Northstar 的账本不实现信号队列，而是把每一轮等待做成独立记录。`generation` 字段让同一 run/step/signal 的第二轮等待拥有不同的 `wait_id`，避免第一轮已 signalled 的终态记录把第二轮误判为“已解决”。`signal`、`cancel`、`poll`、`reconcile` 都按 generation 精确匹配；`list_active` 和 `cancel_run` 覆盖所有 generation。当前 `AgentLoop` 仍默认每步一轮审批；把 generation 绑定到 attempt/审批轮次、并设置轮次上限，是下一项集成工作。
+Restate 的 signal 可以被多次 resolve，每次 `await` 接收下一次 resolution；awakeable 则是一次性唯一 token。Northstar 的账本不实现信号队列，而是把每一轮等待做成独立记录。`generation` 字段让同一 run/step/signal 的第二轮等待拥有不同的 `wait_id`，避免第一轮已 signalled 的终态记录把第二轮误判为“已解决”。`signal`、`cancel`、`poll`、`reconcile` 都按 generation 精确匹配；`list_active` 和 `cancel_run` 覆盖所有 generation。`AgentLoop` 现在把 generation 绑定到该 step 已持久化的 durable wait 数（第一轮 0，第二轮 1），并把 `max_approval_rounds` 作为显式上限；默认仍为 1，多轮必须由宿主显式开启。
 
 ### 与 AgentLoop 的审批等待集成
 
@@ -80,7 +80,7 @@ Restate 的 signal 可以被多次 resolve，每次 `await` 接收下一次 reso
 - `signalled`：允许重新调用原 `ActionGateway`；gateway 仍要完整校验 approval token、审批人、input digest、policy revision 和到期时间。
 - `timed_out`/`cancelled`/`missing`/`corrupt`/`mismatch`：fail-closed 写 `loop.failed`。
 
-创建 wait 时若遇到 `WaitCommitUncertain`，loop 调用一次 `recover()`，然后对同一 run/step/signal 做一次幂等重试；仍失败则写 `approval_wait_unavailable`。signal 不携带、不存储、也不代替 approval token。已 signal 后再次得到 `ActionAwaitingApproval` 时以 `approval_wait_already_resolved` 终止：本切片每步只支持一轮审批，多轮审批需要后续显式的 generation 字段。
+创建 wait 时若遇到 `WaitCommitUncertain`，loop 调用一次 `recover()`，然后对同一 run/step/signal 做一次幂等重试；仍失败则写 `approval_wait_unavailable`。signal 不携带、不存储、也不代替 approval token。已 signal 后再次得到 `ActionAwaitingApproval` 时，如果 `max_approval_rounds` 允许，loop 用 generation=1 创建下一轮等待；否则在创建新 wait 之前写 `approval_rounds_exhausted`。默认 `max_approval_rounds=1`，保持“不确定的 provider 不能无限等待”的边界。
 
 `AgentLoop.run()`/`resume()` 在完整执行期间持有 `<evidence>.execution.lock` 的 `flock`，防止两个恢复者同时消费同一个已 signal 的审批等待并重复执行高风险 action。证据 append 仍使用短锁 `<evidence>.lock`。这是协作式本机串行化，不是外部效果幂等保证；宿主绕过 `AgentLoop` 直接调用 action 时，锁不提供保护。
 
@@ -88,7 +88,7 @@ Restate 的 signal 可以被多次 resolve，每次 `await` 接收下一次 reso
 
 Restate 的 external events 文档明确说，signal 可以在 invocation 开始等待之前或之后到达，并把每个 resolution 持久化到被接收；Temporal 的 Signal-With-Start 也把“启动/定位目标 + 投递信号”做成一个操作。当前 Northstar 的 `signal()` 对不存在的 wait 抛 `WaitNotFound`，因此审批 webhook 在 loop 创建 wait 之前到达时会丢失唤醒；如果 wait 没有 deadline，最坏情况是永久等待。
 
-本切片已增加 `signal(..., deadline_at=..., create_if_missing=True)`：在锁内先写空 payload 的 waiting 记录，再写 signalled 转移；之后的 `wait_for_signal()` 用同一 identity 读取已 signalled 的 wait。`deadline_at` 参与 identity，因此调用方必须与 waiter 使用同一个 deadline；已有终态 wait 的 step 拒绝隐式重建，避免一个早到信号重置已经超时或取消的历史。它仍不授予执行权限：ActionGateway 仍要校验 approval token、审批人、input digest 和到期时间。当前 `AgentLoop` 仍要求创建时 `waiting`，已 signalled 的 wait 会以 `approval_wait_already_resolved` fail-closed；要把它接入审批路径，必须把 wait 绑定到 attempt 或显式 generation，防止上一轮的早到信号被下一轮复用。需要补的测试包括早到信号后 waiter 直接返回 signalled、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败后重试。
+本切片已增加 `signal(..., deadline_at=..., create_if_missing=True)`：在锁内先写空 payload 的 waiting 记录，再写 signalled 转移；之后的 `wait_for_signal()` 用同一 identity 读取已 signalled 的 wait。`deadline_at` 参与 identity，因此调用方必须与 waiter 使用同一个 deadline；已有终态 wait 的 step 拒绝隐式重建，避免一个早到信号重置已经超时或取消的历史。它仍不授予执行权限：ActionGateway 仍要校验 approval token、审批人、input digest 和到期时间。当前 `AgentLoop` 仍要求创建时 `waiting`，已 signalled 的同 generation wait 会以 `approval_wait_already_resolved` fail-closed；generation 让不同轮次不会互相复用，但“在 waiter 创建前到达的当前轮信号”尚未接入 loop。要安全接入，需要宿主提供明确的轮次/attempt 选择，而不是让 loop 猜测早到信号属于哪一轮。需要补的测试包括早到信号后 waiter 直接返回 signalled、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败后重试。
 
 ### 边界
 

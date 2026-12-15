@@ -404,6 +404,9 @@ class LoopEvent:
     # is set only when an injected WaitLedger owns the approval wait, so a
     # later process cannot silently remove the ledger and redispatch an action.
     wait_signal_name: str | None = None
+    # Repeated approval waits for one step get explicit generations.  Zero is
+    # omitted so journals written before this field existed stay byte-identical.
+    wait_generation: int | None = None
 
     @classmethod
     def create(
@@ -426,6 +429,7 @@ class LoopEvent:
         recorded_at: int,
         detail: str | None = None,
         wait_signal_name: str | None = None,
+        wait_generation: int | None = None,
     ) -> "LoopEvent":
         if sequence <= 0:
             raise ValueError("sequence must be positive")
@@ -452,6 +456,12 @@ class LoopEvent:
                 raise ValueError("wait signal marker is only valid for approval waits")
             if wait_signal_name != _APPROVAL_WAIT_SIGNAL:
                 raise ValueError("wait signal marker is invalid")
+        if wait_generation is not None:
+            if event_type != "step.awaiting_approval":
+                raise ValueError("wait generation is only valid for approval waits")
+            if wait_signal_name is None:
+                raise ValueError("wait generation requires a wait signal marker")
+            wait_generation = _nonnegative(wait_generation, "wait_generation")
         _id(step_id, "step_id")
         execution_id = _optional_id(execution_id, "execution_id")
         attempt_id = _optional_id(attempt_id, "attempt_id")
@@ -497,6 +507,8 @@ class LoopEvent:
             unsigned["detail"] = detail
         if wait_signal_name is not None:
             unsigned["wait_signal_name"] = wait_signal_name
+        if wait_generation is not None:
+            unsigned["wait_generation"] = wait_generation
         return cls(
             schema_version=_LOOP_SCHEMA,
             sequence=sequence,
@@ -517,6 +529,7 @@ class LoopEvent:
             recorded_at=recorded_at,
             detail=detail,
             wait_signal_name=wait_signal_name,
+            wait_generation=wait_generation,
         )
 
     @classmethod
@@ -527,11 +540,16 @@ class LoopEvent:
             "attempt", "status", "reason_code", "observed_digest", "output_digest",
             "plan_step_manifest", "idempotency_key", "recorded_at",
         }
-        # ``detail`` and ``wait_signal_name`` are optional so journals written
+        # ``detail``, ``wait_signal_name`` and ``wait_generation`` are optional
+        # so journals written
         # before these additions still verify byte-for-byte.
         if not isinstance(value, dict):
             raise ValueError("loop event has unknown or missing fields")
-        unknown = set(value) - fields - {"detail", "wait_signal_name"}
+        unknown = set(value) - fields - {
+            "detail",
+            "wait_signal_name",
+            "wait_generation",
+        }
         if unknown or (fields - set(value)):
             raise ValueError("loop event has unknown or missing fields")
         if value["schema_version"] != _LOOP_SCHEMA:
@@ -554,6 +572,7 @@ class LoopEvent:
             recorded_at=value["recorded_at"],
             detail=value.get("detail"),
             wait_signal_name=value.get("wait_signal_name"),
+            wait_generation=value.get("wait_generation"),
         )
         supplied = _digest_field(value["event_digest"], "event_digest")
         if supplied != event.event_digest:
@@ -586,6 +605,8 @@ class LoopEvent:
             result["detail"] = self.detail
         if self.wait_signal_name is not None:
             result["wait_signal_name"] = self.wait_signal_name
+        if self.wait_generation is not None:
+            result["wait_generation"] = self.wait_generation
         return result
 
 
@@ -620,6 +641,7 @@ class AgentLoop:
         actions: dict[str, Callable[..., Any]],
         observer: Callable[..., Any],
         wait_ledger: "WaitLedger | None" = None,
+        max_approval_rounds: int = 1,
     ):
         if not isinstance(run, RunContract):
             raise ValueError("run must be a RunContract")
@@ -630,6 +652,9 @@ class AgentLoop:
             raise ValueError("actions must be a mapping of IDs to callables")
         if not callable(observer):
             raise ValueError("observer must be callable")
+        self.max_approval_rounds = _positive(
+            max_approval_rounds, "max_approval_rounds"
+        )
         if wait_ledger is not None:
             # Avoid a runtime import cycle while retaining a narrow, concrete
             # interface.  The ledger remains host-owned and must not live in
@@ -860,9 +885,17 @@ class AgentLoop:
                 old["reason_code"] = event.reason_code
                 # Waiting does not consume the attempt budget: count the waits so
                 # the budget can keep counting executions only.
+                wait_generation = event.wait_generation or 0
+                if event.wait_signal_name is not None and wait_generation != old.get(
+                    "waits", 0
+                ):
+                    raise ValueError(
+                        "step.awaiting_approval generation does not match wait count"
+                    )
                 old["waits"] = old.get("waits", 0) + 1
                 if event.wait_signal_name is not None:
                     old["wait_signal_name"] = event.wait_signal_name
+                    old["wait_generation"] = wait_generation
                 steps[event.step_id] = old
                 status = "awaiting_approval"
                 current_step_id = event.step_id
@@ -965,6 +998,7 @@ class AgentLoop:
         recorded_at: int,
         detail: str | None = None,
         wait_signal_name: str | None = None,
+        wait_generation: int | None = None,
     ) -> LoopEvent:
         with self._locked():
             events = self._read_locked()
@@ -988,6 +1022,7 @@ class AgentLoop:
                         recorded_at=recorded_at,
                         detail=detail,
                         wait_signal_name=wait_signal_name,
+                        wait_generation=wait_generation,
                     )
                     if candidate.to_dict() == existing.to_dict():
                         return existing
@@ -1010,6 +1045,7 @@ class AgentLoop:
                 recorded_at=recorded_at,
                 detail=detail,
                 wait_signal_name=wait_signal_name,
+                wait_generation=wait_generation,
             )
             events.append(event)
             self._derive(events)
@@ -1142,6 +1178,7 @@ class AgentLoop:
         now: int,
         observe_only: bool = False,
         existing_attempt_id: str | None = None,
+        approval_generation: int = 0,
     ) -> PostconditionResult:
         execution_id = self._execution_id(step)
         attempt_id = existing_attempt_id or f"{execution_id}:attempt-{attempt}"
@@ -1165,6 +1202,25 @@ class AgentLoop:
             except KeyboardInterrupt:
                 raise
             except ActionAwaitingApproval as error:
+                if (
+                    self.wait_ledger is not None
+                    and approval_generation >= self.max_approval_rounds
+                ):
+                    # The action still needs a decision, but this step has
+                    # exhausted its explicit durable approval rounds.  Fail
+                    # before creating another wait so a provider that never
+                    # observes a valid token cannot keep the run waiting
+                    # forever.
+                    self._append_event(
+                        plan_digest=plan.plan_digest,
+                        event_type="loop.failed",
+                        step_id=step.step_id,
+                        status="failed",
+                        reason_code="approval_rounds_exhausted",
+                        idempotency_key=f"{attempt_id}:approval-rounds-exhausted",
+                        recorded_at=now,
+                    )
+                    return PostconditionResult("unknown", "approval_rounds_exhausted")
                 # Waiting is not an execution: record it and stop, without
                 # observing a postcondition the step never produced.  When a
                 # host injected a WaitLedger, the evidence marker is written
@@ -1185,6 +1241,11 @@ class AgentLoop:
                     wait_signal_name=(
                         _APPROVAL_WAIT_SIGNAL if self.wait_ledger is not None else None
                     ),
+                    wait_generation=(
+                        approval_generation
+                        if self.wait_ledger is not None and approval_generation
+                        else None
+                    ),
                 )
                 if self.wait_ledger is not None:
                     from durable_wait import WaitCommitUncertain
@@ -1197,6 +1258,7 @@ class AgentLoop:
                                 _APPROVAL_WAIT_SIGNAL,
                                 now=now,
                                 deadline_at=step.deadline_at,
+                                generation=approval_generation,
                             )
                         except WaitCommitUncertain:
                             # The append may have committed the record without
@@ -1211,6 +1273,7 @@ class AgentLoop:
                                 _APPROVAL_WAIT_SIGNAL,
                                 now=now,
                                 deadline_at=step.deadline_at,
+                                generation=approval_generation,
                             )
                     except Exception:
                         # Do not copy an external/storage exception into the
@@ -1229,10 +1292,9 @@ class AgentLoop:
                         return PostconditionResult("unknown", "approval_wait_unavailable")
                     if wait.status != "waiting":
                         # This can only happen when a previous durable wait
-                        # for the same step was already terminal (normally
-                        # signalled).  Reusing it would make every resume
-                        # redispatch the gateway forever.  Multiple approval
-                        # rounds need an explicit future generation field.
+                        # with this exact generation was already terminal
+                        # (normally signalled).  Reusing it would make every
+                        # resume redispatch the gateway forever.
                         self._append_event(
                             plan_digest=plan.plan_digest,
                             event_type="loop.failed",
@@ -1376,12 +1438,16 @@ class AgentLoop:
                 # digest, policy revision, and expiry for the new ToolCall.
                 decision = None
                 failure_reason = "approval_wait_unavailable"
+                wait_generation = waiting_details.get("wait_generation", 0)
                 if self.wait_ledger is None:
                     failure_reason = "approval_wait_ledger_missing"
                 else:
                     try:
                         decision = self.wait_ledger.poll(
-                            plan.run_id, waiting_step_id, now=now
+                            plan.run_id,
+                            waiting_step_id,
+                            now=now,
+                            generation=wait_generation,
                         )
                     except Exception:
                         decision = None
@@ -1405,7 +1471,8 @@ class AgentLoop:
                 if (
                     waiting_step is None
                     or decision.kind != "signal"
-                    or decision.signal_name != _APPROVAL_WAIT_SIGNAL
+                    or decision.signal_name != waiting_details["wait_signal_name"]
+                    or decision.generation != wait_generation
                     or decision.deadline_at != waiting_step.deadline_at
                 ):
                     self._append_event(
@@ -1511,7 +1578,13 @@ class AgentLoop:
                         recorded_at=now,
                     )
                     return self._load_state(plan.plan_digest)  # type: ignore[return-value]
-                result = self._run_attempt(plan, step, attempt, now=now)
+                result = self._run_attempt(
+                    plan,
+                    step,
+                    attempt,
+                    now=now,
+                    approval_generation=waited,
+                )
                 if result.verdict == "verified":
                     break
                 if result.verdict == "unknown":

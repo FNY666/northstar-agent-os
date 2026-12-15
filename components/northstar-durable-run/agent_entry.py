@@ -200,6 +200,7 @@ class AgentHarness:
         faults: dict[str, Callable[..., None]] | None = None,
         observer_hook: Callable[..., Any] | None = None,
         wait_ledger: "WaitLedger | None" = None,
+        max_approval_rounds: int = 1,
     ):
         if not isinstance(run, RunContract):
             raise ValueError("run must be a RunContract")
@@ -304,6 +305,7 @@ class AgentHarness:
             },
             observer=self.observe,
             wait_ledger=wait_ledger,
+            max_approval_rounds=max_approval_rounds,
         )
 
     # ------------------------------------------------------------------ host

@@ -623,7 +623,7 @@ Contract: the action is waiting for an external condition (e.g. approval).
 
 #### `LoopEvent`
 
-- `create(*, sequence: int, prev_event_digest: str | None, plan_digest: str, event_type: str, step_id: str, execution_id: str | None, attempt_id: str | None, attempt: int, status: str, reason_code: str | None, observed_digest: str | None, output_digest: str | None, plan_step_manifest: tuple[dict[str, Any], ...] | None=None, idempotency_key: str, recorded_at: int, detail: str | None=None, wait_signal_name: str | None=None)`
+- `create(*, sequence: int, prev_event_digest: str | None, plan_digest: str, event_type: str, step_id: str, execution_id: str | None, attempt_id: str | None, attempt: int, status: str, reason_code: str | None, observed_digest: str | None, output_digest: str | None, plan_step_manifest: tuple[dict[str, Any], ...] | None=None, idempotency_key: str, recorded_at: int, detail: str | None=None, wait_signal_name: str | None=None, wait_generation: int | None=None)`
 - `from_dict(value: Any)`
 - `to_dict()`
 #### `LoopState`

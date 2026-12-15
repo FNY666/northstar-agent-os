@@ -129,8 +129,9 @@ would use, then resolves it with the signal. An approval webhook that arrives
 before a waiter creates its wait is therefore observed as `signalled`, not
 lost. The `AgentLoop` approval path is narrower: it still requires a
 `waiting` wait at creation and treats an already-signalled wait as
-`approval_wait_already_resolved`; binding signal-with-start to an attempt or
-explicit wait generation is future work. `deadline_at` participates in the
+`approval_wait_already_resolved`. It uses generations to keep rounds
+separate, but does not yet adopt a signal that arrived before the current
+round created its wait. `deadline_at` participates in the
 identity and must match both the waiter and any active wait; a signalled
 signal-with-start wait with a different deadline is rejected instead of
 starting a second, unsignalled wait. The signal remains a wake-up, never an
@@ -142,9 +143,12 @@ accept it; `signal`, `cancel`, `poll` and `reconcile` target exactly one
 generation, while `list_active` and `cancel_run` cover every generation of a
 run. A first approval wait can use generation 0 and a later round generation
 1, so the second wait has its own identity instead of colliding with the
-already-signalled first wait. The `AgentLoop` approval path still defaults to
-one round; wiring generations into its attempt state is the next integration
-step, not a claim that multi-round approval already works end to end.
+already-signalled first wait. `AgentLoop(..., max_approval_rounds=N)` binds
+each durable wait to the number of prior waits for that step and defaults to
+`N=1`; an explicit higher value enables multiple rounds. When the action
+still needs a decision after the last permitted round, the loop writes
+`approval_rounds_exhausted` before creating another wait. Each round still
+requires a fresh gateway validation; a signal never becomes an approval token.
 
 Every append is bound by a sealed `waits.head`
 (`northstar.durable-wait-head.v1`) carrying the committed byte count, record
@@ -190,9 +194,10 @@ only `signalled` permits another call to the ordinary `ActionGateway`, which
 must still validate the approval token, actor, input digest, policy revision
 and expiry. The signal is a wake-up, not an authorization, and it is never
 stored in or substituted for an approval token. A second
-`ActionAwaitingApproval` after a signal terminates with
-`approval_wait_already_resolved`: this slice supports one approval round per
-step; multiple rounds need an explicit future generation field.
+`ActionAwaitingApproval` after a signal uses generation 1 when
+`max_approval_rounds` allows it; otherwise the loop terminates with
+`approval_rounds_exhausted` before creating another wait. The default remains
+one round so an indefinitely pending provider cannot keep a run waiting.
 
 ### Kernel run journal
 

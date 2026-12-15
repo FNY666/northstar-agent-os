@@ -30,7 +30,7 @@ from agent_loop import AgentLoop, AgentPlan, PostconditionResult  # noqa: E402
 from authorization import HostPolicy, authorize_run  # noqa: E402
 from binding import sign_binding, verify_binding  # noqa: E402
 from durable_contract import RunContract  # noqa: E402
-from durable_wait import WaitCommitUncertain, WaitLedger  # noqa: E402
+from durable_wait import WaitCommitUncertain, WaitLedger, WaitNotFound  # noqa: E402
 from governed_dispatch import GovernedActionDispatcher  # noqa: E402
 
 BINDING_SECRET = b"await-binding"
@@ -116,6 +116,7 @@ class AwaitingApprovalTests(unittest.TestCase):
         max_attempts=1,
         deadline_at=1_900,
         wait_ledger=None,
+        max_approval_rounds=1,
     ):
         gateway = ActionGateway(approval_secret=APPROVAL_SECRET)
         gateway.register(ToolSpec(
@@ -138,7 +139,8 @@ class AwaitingApprovalTests(unittest.TestCase):
 
         loop = AgentLoop(RUN, self.evidence, actor_id=ACTOR, workspace_id=WORKSPACE,
                          actions={"workspace.write_file": dispatcher.bind("workspace.write_file")},
-                         observer=observer, wait_ledger=wait_ledger)
+                         observer=observer, wait_ledger=wait_ledger,
+                         max_approval_rounds=max_approval_rounds)
         loop.admit(plan, current_policy_revision=POLICY)
         return loop.run(plan, owner_id=ACTOR, now=now, current_policy_revision=POLICY), plan
 
@@ -305,7 +307,69 @@ class AwaitingApprovalTests(unittest.TestCase):
         state, _ = self._run(lambda call: None, now=1_011, wait_ledger=WaitLedger(ledger.directory))
         self.assertEqual(state.status, "failed")
         self.assertEqual(self.calls, [])
-        self.assertEqual(self._events()[-1]["reason_code"], "approval_wait_already_resolved")
+        self.assertEqual(self._events()[-1]["reason_code"], "approval_rounds_exhausted")
+
+    def test_explicit_generations_allow_two_approval_rounds(self):
+        ready = {"round": 0}
+        provider = lambda call: approval(call) if ready["round"] >= 2 else None
+        ledger = self._ledger()
+
+        state, _ = self._run(
+            provider, wait_ledger=ledger, max_approval_rounds=2
+        )
+        self.assertEqual(state.status, "awaiting_approval")
+        self.assertEqual(
+            ledger.poll(RUN.run_id, "write", now=1_002, generation=0).status,
+            "waiting",
+        )
+        ledger.signal(RUN.run_id, "write", "approval", now=1_010, generation=0)
+
+        state, _ = self._run(
+            provider, now=1_011, wait_ledger=WaitLedger(ledger.directory),
+            max_approval_rounds=2,
+        )
+        self.assertEqual(state.status, "awaiting_approval")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(
+            ledger.poll(RUN.run_id, "write", now=1_012, generation=1).status,
+            "waiting",
+        )
+        self.assertEqual(
+            [wait.generation for wait in ledger.list_active()], [1]
+        )
+        ledger.signal(RUN.run_id, "write", "approval", now=1_020, generation=1)
+
+        ready["round"] = 2
+        state, _ = self._run(
+            provider, now=1_021, wait_ledger=WaitLedger(ledger.directory),
+            max_approval_rounds=2,
+        )
+        self.assertEqual(state.status, "finished")
+        self.assertEqual(len(self.calls), 1)
+        awaiting = [
+            event for event in self._events()
+            if event["event_type"] == "step.awaiting_approval"
+        ]
+        self.assertEqual(
+            [event.get("wait_generation") for event in awaiting], [None, 1]
+        )
+
+    def test_approval_round_limit_fails_before_creating_another_wait(self):
+        ledger = self._ledger()
+        state, _ = self._run(
+            lambda call: None, wait_ledger=ledger, max_approval_rounds=1
+        )
+        self.assertEqual(state.status, "awaiting_approval")
+        ledger.signal(RUN.run_id, "write", "approval", now=1_010)
+        state, _ = self._run(
+            lambda call: None, now=1_011, wait_ledger=WaitLedger(ledger.directory),
+            max_approval_rounds=1,
+        )
+        self.assertEqual(state.status, "failed")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self._events()[-1]["reason_code"], "approval_rounds_exhausted")
+        with self.assertRaises(WaitNotFound):
+            ledger.poll(RUN.run_id, "write", now=1_012, generation=1)
 
     def test_two_recoverers_cannot_execute_one_signalled_action(self):
         ledger = self._ledger()
