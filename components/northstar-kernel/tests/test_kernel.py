@@ -1801,23 +1801,22 @@ class KernelServiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ)
             env["PYTHONPATH"] = str(COMPONENT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-            base = [
-                sys.executable,
-                "-m",
-                "northstar_kernel",
-                "--root",
-                directory,
-                "submit",
-                "--argv",
-                json.dumps([sys.executable, "-c", "print(1)"]),
-                "--cwd",
-                directory,
-                "--isolation",
-                "landlock",
-                "--netns",
-            ]
             missing_namespaces = subprocess.run(
-                base,
+                [
+                    sys.executable,
+                    "-m",
+                    "northstar_kernel",
+                    "--root",
+                    directory,
+                    "submit",
+                    "--argv",
+                    json.dumps([sys.executable, "-c", "print(1)"]),
+                    "--cwd",
+                    directory,
+                    "--isolation",
+                    "landlock",
+                    "--netns",
+                ],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -1827,7 +1826,23 @@ class KernelServiceTests(unittest.TestCase):
             self.assertIn("--netns requires --namespaces", missing_namespaces.stderr)
 
             result = subprocess.run(
-                base + ["--namespaces", "--json"],
+                [
+                    sys.executable,
+                    "-m",
+                    "northstar_kernel",
+                    "--root",
+                    directory,
+                    "submit",
+                    "--argv",
+                    json.dumps([sys.executable, "-c", "print(1)"]),
+                    "--cwd",
+                    directory,
+                    "--isolation",
+                    "landlock",
+                    "--netns",
+                    "--namespaces",
+                    "--json",
+                ],
                 capture_output=True,
                 text=True,
                 env=env,
