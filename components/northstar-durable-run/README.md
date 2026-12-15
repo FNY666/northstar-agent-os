@@ -128,7 +128,10 @@ only truncates bytes beyond the committed head or removes an empty ledger. It
 refuses to guess about a non-empty ledger without a head unless the caller
 explicitly passes `allow_uncommitted_reset=True` after confirming the first
 append failed. A corrupt or mismatched head is never repaired automatically.
-Reads (`poll`, `reconcile`, `list_active`) never mutate history.
+Reads never repair the commit protocol. `poll` may append a normal
+timeout transition when a deadline elapses; `reconcile` and
+`list_active` do not transition state. None of them truncates bytes,
+removes a ledger, or publishes a head.
 
 Storage is deliberately narrower than "a directory path": every ancestor must
 be owned by root or the current user and must not be renameable by another

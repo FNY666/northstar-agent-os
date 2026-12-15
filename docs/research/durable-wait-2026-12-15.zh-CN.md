@@ -62,7 +62,7 @@ head 是恢复承诺：格式合法但被截短到旧 JSONL 前缀的历史会 f
 - head 损坏、前缀与 head 不匹配、ledger 比 head 短：继续 fail-closed，不自动修复，必须从独立保留的副本恢复。
 - 已完全匹配：返回 `unchanged`，不写任何字节。
 
-`poll()`、`reconcile()`、`list_active()` 永远不修改历史。`reconcile()` 是 `WaitCommitUncertain` 之后的严格比较操作：需要修复时先 `recover()`，再比较返回的 wait identity、payload 和状态与调用方原本意图是否一致。
+`poll()` 在到期时会追加正常的 `timed_out` 转移；`reconcile()`、`list_active()` 不做状态转移。三者都不修复提交协议：不截断字节、不删除账本、不发布 head。`reconcile()` 是 `WaitCommitUncertain` 之后的严格比较操作：需要修复时先 `recover()`，再比较返回的 wait identity、payload 和状态与调用方原本意图是否一致。
 
 ### 与 AgentLoop 的审批等待集成
 

@@ -1677,8 +1677,8 @@ class WaitLedger:
         A corrupt head, a head that does not match its prefix, or a ledger
         shorter than its head is never repaired.  Those cases require an
         independently retained copy.  This method is not called implicitly by
-        reads: ``poll``, ``reconcile`` and ``list_active`` never mutate
-        history.
+        reads: ``poll`` may append a normal timeout transition, but no
+        read truncates bytes, removes a ledger, or publishes a head.
         """
         if not isinstance(allow_uncommitted_reset, bool):
             raise WaitError("allow_uncommitted_reset must be a boolean")
