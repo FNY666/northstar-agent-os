@@ -244,6 +244,18 @@ gaps are named here:
    silently scored zero — but a new shape is new work.
 5. **The dispatch file row could not be written where the brief named it.**
    See §6.
+6. **This slice widened one pre-existing suite failure.** The repository
+   suite was already red before this slice: the audit report's scope claim
+   (`docs/design/agent-text-audit.md`) does not name every top-level area
+   the branch's diff touches, and `tests/test_agent_text_measurements.py`
+   refuses that. This slice adds a NEW top-level area (`benchmarks/`), so
+   the refusal's list grew from five areas to six — the test was already
+   failing for the other five, and this slice does not cause the failure,
+   but it does widen it. Measured at the parent commit `fb08fbf3` (five
+   areas) and at this slice's commit (six areas). The repair belongs to
+   whoever owns the audit report's scope claim; this slice does not touch
+   that report, because the report's own text is under another window's
+   in-flight edit and the areas named in it are that window's to fix.
 
 ## 6. The dispatch file
 
