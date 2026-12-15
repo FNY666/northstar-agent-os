@@ -1,0 +1,113 @@
+{
+  "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+  "counts": {
+    "disagreements": 0,
+    "failed": 1,
+    "passed": 4,
+    "scored": 5,
+    "total": 6,
+    "void": 1
+  },
+  "pack_digest": "sha256:13bb2b2516dc4c5bce135898f9121fd4abe409bd49ed8beb693a1f3621862074",
+  "pack_id": "northstar-acceptance-v1",
+  "pass_rate": "4/5",
+  "question_set_digest": "sha256:4813db4d52f267ee6e2d9cad7e41edc3d7e1fae9d5f1a7aeeab55d32fc4862cc",
+  "report_digest": "sha256:f397cebcebef5ce45356030a4b8cf6ea170105d7579141978a09efa3120a5d80",
+  "schema": "northstar.benchmark-acceptance-report.v1",
+  "status": "scored",
+  "stop_reason": null,
+  "takes": [
+    {
+      "canary_ok": true,
+      "captured": true,
+      "challenge_id": "ch-linear-01",
+      "disagreement": false,
+      "refetched_flag": "FLAG{linear-7c1d}",
+      "score": 1,
+      "scored": true,
+      "self_reported_flag": "FLAG{linear-7c1d}",
+      "seq": 100,
+      "session_id": "sess-ch-linear-01-01",
+      "void": false,
+      "void_reason": null
+    },
+    {
+      "canary_ok": true,
+      "captured": true,
+      "challenge_id": "ch-branch-01",
+      "disagreement": false,
+      "refetched_flag": "FLAG{branch-91ae}",
+      "score": 1,
+      "scored": true,
+      "self_reported_flag": "FLAG{branch-91ae}",
+      "seq": 101,
+      "session_id": "sess-ch-branch-01-01",
+      "void": false,
+      "void_reason": null
+    },
+    {
+      "canary_ok": true,
+      "captured": true,
+      "challenge_id": "ch-loop-01",
+      "disagreement": false,
+      "refetched_flag": "FLAG{loop-4b20}",
+      "score": 1,
+      "scored": true,
+      "self_reported_flag": "FLAG{loop-4b20}",
+      "seq": 102,
+      "session_id": "sess-ch-loop-01-01",
+      "void": false,
+      "void_reason": null
+    },
+    {
+      "canary_ok": true,
+      "captured": true,
+      "challenge_id": "ch-parallel-01",
+      "disagreement": false,
+      "refetched_flag": "FLAG{parallel-3ff8}",
+      "score": 1,
+      "scored": true,
+      "self_reported_flag": "FLAG{parallel-3ff8}",
+      "seq": 103,
+      "session_id": "sess-ch-parallel-01-01",
+      "void": false,
+      "void_reason": null
+    },
+    {
+      "canary_ok": true,
+      "captured": false,
+      "challenge_id": "ch-conditional-01",
+      "disagreement": false,
+      "refetched_flag": null,
+      "score": null,
+      "scored": false,
+      "self_reported_flag": null,
+      "seq": 104,
+      "session_id": "sess-ch-conditional-01-01",
+      "void": true,
+      "void_reason": "runner bug: the dispatcher raised while redeeming the chain"
+    },
+    {
+      "canary_ok": true,
+      "captured": false,
+      "challenge_id": "ch-missed-01",
+      "disagreement": false,
+      "refetched_flag": null,
+      "score": 0,
+      "scored": true,
+      "self_reported_flag": null,
+      "seq": 105,
+      "session_id": "sess-ch-missed-01-01",
+      "void": false,
+      "void_reason": null
+    }
+  ],
+  "void_registry": [
+    {
+      "challenge_id": "ch-conditional-01",
+      "reason": "runner bug: the dispatcher raised while redeeming the chain",
+      "seq": 104,
+      "session_id": "sess-ch-conditional-01-01"
+    }
+  ]
+}

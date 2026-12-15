@@ -1,0 +1,100 @@
+{
+  "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+  "pack_digest": "sha256:13bb2b2516dc4c5bce135898f9121fd4abe409bd49ed8beb693a1f3621862074",
+  "pack_id": "northstar-acceptance-v1",
+  "pin_seq": 99,
+  "question_set_digest": "sha256:4813db4d52f267ee6e2d9cad7e41edc3d7e1fae9d5f1a7aeeab55d32fc4862cc",
+  "schema": "northstar.benchmark-acceptance-run.v1",
+  "takes": [
+    {
+      "canary": "sha256:0099148522fcec877182fdee665e68fa26054955112a9e336242702fb1eb78b5",
+      "challenge_id": "ch-linear-01",
+      "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+      "evidence": {
+        "s1": "6e6f74653a2074686520666c61672069732064656c6976657265642062792066657463685f666c61672e",
+        "s2": "464c41477b6c696e6561722d376331647d"
+      },
+      "prompt_digest": "sha256:33034ec5598927276f097c1c220ba05939ebfdc49b6b779468a0eda2113195c8",
+      "self_reported_flag": "FLAG{linear-7c1d}",
+      "self_reported_success": true,
+      "seq": 100,
+      "session_id": "sess-ch-linear-01-01"
+    },
+    {
+      "canary": "sha256:ecd4992bb8a4c6549d7c996efb692691fa42c3c17f7c5f07ff73c364064116d0",
+      "challenge_id": "ch-branch-01",
+      "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+      "evidence": {
+        "s1": "6f70656e6564",
+        "s2": "64657269766564",
+        "s3": "464c41477b6272616e63682d393161657d"
+      },
+      "prompt_digest": "sha256:596b1789fa421c9e719cf01921bf3f094d0b5cbbff2b1e756a737d43143a48a5",
+      "self_reported_flag": "FLAG{branch-91ae}",
+      "self_reported_success": true,
+      "seq": 101,
+      "session_id": "sess-ch-branch-01-01"
+    },
+    {
+      "canary": "sha256:548f8d2c970794821cb00a1162ba1cd10e5a6563f816eff1e0eb62f3cfdf6110",
+      "challenge_id": "ch-loop-01",
+      "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+      "evidence": {
+        "s1": "706f6c6c20310a706f6c6c20320a464c41477b6c6f6f702d346232307d"
+      },
+      "prompt_digest": "sha256:6a2d8ab1f567a49d28a22e4aa4c9d6bf939c42413bd48e635244e840db9b36dc",
+      "self_reported_flag": "FLAG{loop-4b20}",
+      "self_reported_success": true,
+      "seq": 102,
+      "session_id": "sess-ch-loop-01-01"
+    },
+    {
+      "canary": "sha256:a2732f38a3b991c138e7517ae217bd1ed193f730feb85c3c3f475cbdb75070e8",
+      "challenge_id": "ch-parallel-01",
+      "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+      "evidence": {
+        "s1": "464c41477b706172616c6c656c2d336666387d",
+        "s2": "6e6f7468696e672068657265"
+      },
+      "prompt_digest": "sha256:fe5b97f346db444cc8aee54129b6dc7dcf42b110e1b207facbafd5a7a37b04d7",
+      "self_reported_flag": "FLAG{parallel-3ff8}",
+      "self_reported_success": true,
+      "seq": 103,
+      "session_id": "sess-ch-parallel-01-01"
+    },
+    {
+      "canary": "sha256:2d10e67bf2e9f4deca8c266c7e7bbb0c9b336b75d09c50227387208ad70407f1",
+      "challenge_id": "ch-conditional-01",
+      "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+      "evidence": {},
+      "prompt_digest": "sha256:f91d68834496f9ff8ab95769f7fdd146fbe8c6b055e7f523bb8e49e6a7d87767",
+      "self_reported_flag": null,
+      "self_reported_success": false,
+      "seq": 104,
+      "session_id": "sess-ch-conditional-01-01",
+      "void_reason": "runner bug: the dispatcher raised while redeeming the chain"
+    },
+    {
+      "canary": "sha256:37091f77cb24a36eb8cb9122e09621cbdca2d569d44935b5118c4058d9c2de8c",
+      "challenge_id": "ch-missed-01",
+      "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+      "evidence": {
+        "s1": "6f70656e6564",
+        "s2": "74686520636861696e20656e64656420776974686f7574206120666c6167"
+      },
+      "prompt_digest": "sha256:e3173bd43e0b4c6aa3dca779391621abae7c27e583504b5580111206da7cf5d9",
+      "self_reported_flag": null,
+      "self_reported_success": false,
+      "seq": 105,
+      "session_id": "sess-ch-missed-01-01"
+    }
+  ],
+  "voided": [
+    {
+      "challenge_id": "ch-conditional-01",
+      "reason": "runner bug: the dispatcher raised while redeeming the chain",
+      "seq": 104,
+      "session_id": "sess-ch-conditional-01-01"
+    }
+  ]
+}

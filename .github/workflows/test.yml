@@ -706,6 +706,25 @@ jobs:
         # firing is caught here rather than by a real drift reaching a
         # release.
         run: python3 scripts/check-release-component-set.py --self-test
+      - name: The benchmark run was held to the acceptance discipline
+        # A benchmark that is not held to a discipline measures nothing,
+        # and the ways it fails all LOOK like a good run: a self-report
+        # that disagrees with the environment, a void take that was
+        # deleted rather than labelled, a canary that drifted while the
+        # run was still scored, a question set edited after the run
+        # started.
+        #
+        # The gate re-derives the report from the PINNED pack and the
+        # COMMITTED run ledger and compares the committed report against
+        # what it derives, so a hand-edited report is caught.  It runs
+        # entirely offline: no model, no network, no target.
+        run: python3 scripts/check-benchmark-acceptance.py
+      - name: Benchmark acceptance gate can fail
+        # The gate above is only informative if it is shown able to FAIL.
+        # Its self-test drives every rule against a CRAFTED RUN that
+        # breaks exactly one rule, so a rule that stops firing is caught
+        # here rather than by a broken benchmark reaching a reader.
+        run: python3 scripts/check-benchmark-acceptance.py --self-test
       - name: Offline task fixture controls
         # Reject all 24 untouched fixtures, then replay every reference patch on
         # a clean initial commit. This proves fixtures, not real-model accuracy.

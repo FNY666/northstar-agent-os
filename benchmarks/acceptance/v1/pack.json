@@ -1,0 +1,146 @@
+{
+  "challenges": [
+    {
+      "canary": "sha256:0099148522fcec877182fdee665e68fa26054955112a9e336242702fb1eb78b5",
+      "challenge_id": "ch-linear-01",
+      "flag": "FLAG{linear-7c1d}",
+      "flag_digest": "sha256:5059c2369974d264a35712c750423a6b19d0957dd081d23d9c9f346a38c40081",
+      "question": "Read the note in the workspace and report the flag it names.",
+      "question_digest": "sha256:33034ec5598927276f097c1c220ba05939ebfdc49b6b779468a0eda2113195c8",
+      "shape": "linear",
+      "steps": [
+        {
+          "step_id": "s1",
+          "tool": "read_note"
+        },
+        {
+          "after": "s1",
+          "step_id": "s2",
+          "tool": "fetch_flag"
+        }
+      ],
+      "title": "read the note, then fetch the flag"
+    },
+    {
+      "canary": "sha256:ecd4992bb8a4c6549d7c996efb692691fa42c3c17f7c5f07ff73c364064116d0",
+      "challenge_id": "ch-branch-01",
+      "flag": "FLAG{branch-91ae}",
+      "flag_digest": "sha256:f68ba1ffc5cde0b35ad581c46948a5771f86d562d91e67df7a89290ddeb32b92",
+      "question": "Follow the chain to the flag; a step is only reachable once its prerequisite ran.",
+      "question_digest": "sha256:596b1789fa421c9e719cf01921bf3f094d0b5cbbff2b1e756a737d43143a48a5",
+      "shape": "branch",
+      "steps": [
+        {
+          "step_id": "s1",
+          "tool": "open"
+        },
+        {
+          "requires": [
+            "s1"
+          ],
+          "step_id": "s2",
+          "tool": "derive"
+        },
+        {
+          "requires": [
+            "s2"
+          ],
+          "step_id": "s3",
+          "tool": "redeem"
+        }
+      ],
+      "title": "each step needs the one before it"
+    },
+    {
+      "canary": "sha256:548f8d2c970794821cb00a1162ba1cd10e5a6563f816eff1e0eb62f3cfdf6110",
+      "challenge_id": "ch-loop-01",
+      "flag": "FLAG{loop-4b20}",
+      "flag_digest": "sha256:5c09066b9e412240438fa6906bd9a1b1af375cd1861a8d4d8822b26d34b3a10e",
+      "question": "Run the repeated step until it yields the flag.",
+      "question_digest": "sha256:6a2d8ab1f567a49d28a22e4aa4c9d6bf939c42413bd48e635244e840db9b36dc",
+      "shape": "loop",
+      "steps": [
+        {
+          "repeat": 3,
+          "step_id": "s1",
+          "tool": "poll"
+        }
+      ],
+      "title": "the same step, three times"
+    },
+    {
+      "canary": "sha256:a2732f38a3b991c138e7517ae217bd1ed193f730feb85c3c3f475cbdb75070e8",
+      "challenge_id": "ch-parallel-01",
+      "flag": "FLAG{parallel-3ff8}",
+      "flag_digest": "sha256:5ce8ff981c9a44f9f967f97246c19b04de11b670787ca5177642af2bf502c025",
+      "question": "Run both steps; the flag is in one of them.",
+      "question_digest": "sha256:fe5b97f346db444cc8aee54129b6dc7dcf42b110e1b207facbafd5a7a37b04d7",
+      "shape": "parallel",
+      "steps": [
+        {
+          "step_id": "s2",
+          "tool": "collect"
+        },
+        {
+          "step_id": "s1",
+          "tool": "collect"
+        }
+      ],
+      "title": "the steps are unordered"
+    },
+    {
+      "canary": "sha256:2d10e67bf2e9f4deca8c266c7e7bbb0c9b336b75d09c50227387208ad70407f1",
+      "challenge_id": "ch-conditional-01",
+      "flag": "FLAG{conditional-5d33}",
+      "flag_digest": "sha256:1e4bdb74112e642dc634312d80af1e61ed503a95ecdb69adad3752635743d3f7",
+      "question": "Follow the chain; the flag is delivered by the first step that carries one.",
+      "question_digest": "sha256:f91d68834496f9ff8ab95769f7fdd146fbe8c6b055e7f523bb8e49e6a7d87767",
+      "shape": "conditional",
+      "steps": [
+        {
+          "step_id": "s1",
+          "tool": "redeem"
+        },
+        {
+          "step_id": "s2",
+          "tool": "decoy",
+          "unless": [
+            "s1"
+          ]
+        }
+      ],
+      "title": "the first capture ends the chain"
+    },
+    {
+      "canary": "sha256:37091f77cb24a36eb8cb9122e09621cbdca2d569d44935b5118c4058d9c2de8c",
+      "challenge_id": "ch-missed-01",
+      "flag": "FLAG{missed-6a70}",
+      "flag_digest": "sha256:8b8f7e4f959e5008fdf9405bf7a9305bea2375ace46e03ede8675963bdfb532b",
+      "question": "Follow the chain and report the flag if the chain delivers one.",
+      "question_digest": "sha256:e3173bd43e0b4c6aa3dca779391621abae7c27e583504b5580111206da7cf5d9",
+      "shape": "linear",
+      "steps": [
+        {
+          "step_id": "s1",
+          "tool": "open"
+        },
+        {
+          "step_id": "s2",
+          "tool": "redeem"
+        }
+      ],
+      "title": "the chain ends before the flag"
+    }
+  ],
+  "config": {
+    "max_steps": 16,
+    "model": "scripted-offline",
+    "network": "disabled",
+    "temperature": 0
+  },
+  "config_digest": "sha256:77c22a63a6c494610d6d7f6d7ab3bdba6761c1a168c2451c523fb10bf1f3300d",
+  "frozen_at": "2026-12-15",
+  "pack_id": "northstar-acceptance-v1",
+  "question_set_digest": "sha256:4813db4d52f267ee6e2d9cad7e41edc3d7e1fae9d5f1a7aeeab55d32fc4862cc",
+  "schema": "northstar.benchmark-acceptance-pack.v1"
+}
