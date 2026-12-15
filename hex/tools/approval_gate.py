@@ -25,6 +25,7 @@ THE FAULTS THIS REFUSES
 """
 import hashlib
 import json
+import re
 import sys
 
 DESTRUCTIVE = {"rm", "mkfs", "dd", "shutdown", "reboot", "kill",
@@ -65,20 +66,29 @@ class ApprovalGate:
         return True
 
     # --------------------------------------------------------- approval
-    def approve(self, requester, approver, argv, round_now):
-        if approver == requester:
+    @staticmethod
+    def _canonical_principal(pid):
+        p = str(pid).strip().lower().split("/session")[0]
+        if "@" in p:
+            local, _, domain = p.partition("@")
+            p = local.split("+")[0] + "@" + domain
+        return p
+
+    def approve(self, requester, approver, argv, round_now, cwd=""):
+        if self._canonical_principal(approver) == \
+                self._canonical_principal(requester):
             raise ValueError("self-approval refused")
         self._seq += 1
         approval_id = "appr-%d" % self._seq
         self.approvals[approval_id] = {
             "id": approval_id, "requester": requester,
             "approver": approver, "argv_hash": _hash(list(argv)),
-            "issued_round": int(round_now), "used": False}
+            "issued_round": int(round_now), "used": False, "cwd": cwd}
         return approval_id
 
     # ----------------------------------------------------------- decide
     def decide(self, requester, argv, target=None, approval_id=None,
-               round_now=0):
+               round_now=0, cwd=""):
         argv = list(argv)
         tool = argv[0] if argv else ""
         reasons = []
@@ -89,12 +99,20 @@ class ApprovalGate:
         if self.scope and target is None:
             decision = "deny"
             reasons.append("no target named while scope is set")
+        elif target is not None and ".." in str(target).split("/"):
+            decision = "deny"
+            reasons.append("target contains path traversal: %r" % target)
         elif target is not None and self.scope and target not in self.scope:
             decision = "deny"
             reasons.append("target outside scope: %r" % target)
         # destructive detection must survive path/case/shell wrapping:
         # /bin/RM, bash -c "rm -rf /", sh -c '...' all count.
-        tokens = {a.lower().rsplit("/", 1)[-1] for a in argv}
+        tokens = set()
+        for a in argv:
+            for piece in re.split(r"[^a-z0-9]+", a.lower()):
+                if piece:
+                    tokens.add(piece)
+            tokens.add(a.lower().rsplit("/", 1)[-1])
         joined = " ".join(argv).lower()
         destructive = bool(DESTRUCTIVE & tokens) or any(
             (" %s " % v) in (" %s " % joined) or joined.startswith(v + " ")
@@ -103,6 +121,9 @@ class ApprovalGate:
                 any(a in ("-c", "-e") for a in argv):
             destructive = True
             reasons.append("interpreter -c/-e inline code")
+        if destructive and any(any(c in a for c in "*?[") for a in argv):
+            decision = "deny"
+            reasons.append("glob in destructive argv: expansion not approvable")
         if decision == "allow" and destructive:
             decision = "needs_approval"
             reasons.append("destructive verb in argv")
@@ -117,6 +138,9 @@ class ApprovalGate:
             elif appr["argv_hash"] != _hash(argv):
                 decision = "deny"
                 reasons.append("approval bound to different argv")
+            elif appr.get("cwd", "") != cwd:
+                decision = "deny"
+                reasons.append("approval bound to different cwd")
             elif appr["requester"] != requester:
                 decision = "deny"
                 reasons.append("approval issued to another requester")

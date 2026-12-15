@@ -43,7 +43,7 @@ class RetestError(ValueError):
 
 class Finding:
     def __init__(self, finding_id, finder_id, evidence_hash,
-                 disposition="open"):
+                 disposition="open", env_fingerprint="", trigger=""):
         if not _SHA256.match(evidence_hash or ""):
             raise RetestError("original evidence is not a sha256 hash")
         self.id = finding_id
@@ -51,6 +51,8 @@ class Finding:
         self.evidence_hash = evidence_hash
         self.disposition = disposition
         self.history = []
+        self.env_fingerprint = env_fingerprint
+        self.trigger = trigger
 
     def to_dict(self):
         return {"id": self.id, "finder_id": self.finder_id,
@@ -70,10 +72,19 @@ def _check_evidence(evidence_hash, evidence_content):
     return None
 
 
+def _canonical_principal(pid):
+    p = str(pid).strip().lower()
+    p = p.split("/session")[0]
+    if "@" in p:
+        local, _, domain = p.partition("@")
+        p = local.split("+")[0] + "@" + domain
+    return p
+
+
 def retest(finding, retester_id, verdict, evidence_hash="",
            evidence_content=None, negative_control=None,
            comparable_env=False, trigger_still_works=None,
-           blocked_reason=""):
+           blocked_reason="", env_fingerprint=""):
     """Record one independent retest.  Returns the recorded entry.
 
     The claimed verdict is never taken at face value: a "fixed" claim
@@ -82,7 +93,8 @@ def retest(finding, retester_id, verdict, evidence_hash="",
     """
     if verdict not in VERDICTS:
         raise RetestError("unknown verdict: %r" % (verdict,))
-    if retester_id == finding.finder_id:
+    if _canonical_principal(retester_id) == _canonical_principal(
+            finding.finder_id):
         raise RetestError(
             "self-certification refused: retester == finder (%s)"
             % retester_id)
@@ -96,6 +108,17 @@ def retest(finding, retester_id, verdict, evidence_hash="",
         if not nc.get("request") or not nc.get("observed"):
             reasons.append("negative control missing request/observed")
     if verdict == "fixed":
+        if evidence_content is None:
+            reasons.append("fixed requires recomputable evidence content")
+        if finding.env_fingerprint and \
+                env_fingerprint != finding.env_fingerprint:
+            reasons.append("environment fingerprint mismatch")
+        if finding.trigger and negative_control:
+            trig_path = finding.trigger.split()[1] if len(
+                finding.trigger.split()) > 1 else finding.trigger
+            if trig_path not in str(negative_control.get("request", "")):
+                reasons.append(
+                    "negative control does not exercise the trigger path")
         if not comparable_env:
             reasons.append("comparable environment not confirmed")
         if trigger_still_works is not False:

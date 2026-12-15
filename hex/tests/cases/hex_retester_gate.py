@@ -46,11 +46,27 @@ def retester_three_state():
                    trigger_still_works=True)
     ok = ok and e2["verdict"] == "reproduced" and f.disposition == "open"
     ok = ok and f.evidence_hash == EV
+    # fixed without recomputable content downgrades (pojia A6)
+    e2b = rt.retest(f, "retester-c", "fixed", EV, negative_control=NC,
+                    comparable_env=True, trigger_still_works=False)
+    ok = ok and e2b["verdict"] == "inconclusive"
+    # alias identity is still self-certification (pojia A1)
+    f2 = rt.Finding("find2", "alice@x", EV)
+    try:
+        rt.retest(f2, "alice+retest@x", "inconclusive",
+                  blocked_reason="x")
+        ok = False
+    except rt.RetestError:
+        pass
     # real fixed: comparable env + trigger fails + negative control works
-    e3 = rt.retest(f, "retester-c", "fixed", EV, negative_control=NC,
+    import hashlib as _h
+    ev_hash = _h.sha256(b"raw evidence").hexdigest()
+    e3 = rt.retest(f, "retester-c", "fixed", ev_hash,
+                   evidence_content="raw evidence",
+                   negative_control=NC,
                    comparable_env=True, trigger_still_works=False)
     ok = ok and e3["verdict"] == "fixed" and f.disposition == "fixed"
-    ok = ok and len(f.history) == 3 and f.evidence_hash == EV
+    ok = ok and len(f.history) == 4 and f.evidence_hash == EV
     return ok, "self_cert_refused=%s downgraded=%s disposition=%s hist=%d" % (
         self_cert, e1["downgraded"], f.disposition, len(f.history))
 
@@ -89,6 +105,13 @@ def approval_gate_teeth():
     ok = ok and gate2.decide("w1", ["bash", "-c", "rm -rf /"],
                              "host-a")["decision"] == "needs_approval"
     ok = ok and gate2.decide("w1", ["nmap", "-sV"])["decision"] == "deny"
+    # pojia B2/B4/B6: equals-form verb, traversal, glob
+    gate3 = ag.ApprovalGate(["tool", "rm"], scope=["host-a"])
+    ok = ok and gate3.decide("w1", ["tool", "--action=delete", "/data"],
+                             "host-a")["decision"] == "needs_approval"
+    ok = ok and gate3.decide("w1", ["tool", "x"], "../etc")["decision"] == "deny"
+    ok = ok and gate3.decide("w1", ["rm", "-rf", "/tmp/*"],
+                             "host-a")["decision"] == "deny"
     # audit chain verifies, and tampering breaks it
     ok = ok and gate.verify_audit()
     gate.audit[0]["decision"] = "deny"
