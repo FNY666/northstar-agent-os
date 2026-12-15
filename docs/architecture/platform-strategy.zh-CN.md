@@ -8,7 +8,7 @@
 
 | 目标 | 真正需要的能力 | 当前状态 |
 | --- | --- | --- |
-| 任何芯片 | 架构无关的源码、明确的 ABI、启动固件、驱动、移植与 CI | 代码不写死 x86_64/aarch64；仅 aarch64 实测，x86_64 已加入 CI 矩阵 |
+| 任何芯片 | 架构无关的源码、明确的 ABI、启动固件、驱动、移植与 CI | 代码不写死 x86_64/aarch64；aarch64 真实 namespace 已实测，x86_64 已加入 CI 矩阵但真实 namespace 测试在 runner 上被跳过 |
 | 任何平台 | 每个平台自己的进程、内存、文件系统、设备、网络原语 | 只有 Linux 后端；Windows/macOS/BSD 未实现 |
 | 任何平台的软件 App | 各平台的加载器、ABI/系统调用翻译、框架与系统服务桥 | 未实现；不能把 Linux ELF 支持等同于 Windows/macOS/Android 支持 |
 | 自研 OS | Northstar 自己的内核 ABI、调度器、地址空间、IPC、文件系统和能力模型 | 长期方向；当前是运行在 Linux 宿主上的内核组件，不是完整自研内核 |
@@ -39,8 +39,8 @@
 
 | 架构 | 当前状态 | 说明 |
 | --- | --- | --- |
-| aarch64/arm64 | 已实测 | 本机 Linux 6.18.38+，namespace、Landlock、seccomp 测试通过 |
-| x86_64/amd64 | 代码支持，CI 待远端验证 | seccomp 有 x86_64 syscall 表；Landlock 通用 syscall；namespace 常量共用；`ubuntu-latest` CI 覆盖 |
+| aarch64/arm64 | 真实 namespace 已实测 | 本机 Linux 6.18.38+，namespace、Landlock、seccomp 测试通过；CI 的 aarch64 runner 可能跳过 namespace 测试 |
+| x86_64/amd64 | 代码支持；CI 非 namespace 测试已通过，真实 namespace 验证待补 | 2026-12-16 核对 36fb550b 的 CI：76 项中 namespace 测试因 runner 缺少 user namespace 被跳过；seccomp x32 测试通过；真实 namespace/rootfs 需要特权 runner 或真实 x86_64 主机 |
 | 其他 64 位架构 | 未验证 | 需要 syscall 表、ABI、页大小、启动和工具链移植；不能仅靠“Python 能跑”宣称支持 |
 
 架构无关的做法：

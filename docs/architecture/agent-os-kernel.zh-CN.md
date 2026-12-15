@@ -188,7 +188,7 @@ v0.9 在这个边界上再加一层可选的 durable-run 桥接：`kernel_run.py
 | v0.2 | 常驻 `up --watch`、原子心跳状态、优雅停机；34 项测试 | `status` 可观测；SIGTERM/SIGINT 有确定退出码；stale 心跳可识别 |
 | v0.3 | 可选 Landlock 文件系统隔离；46 项测试 | 默认无隔离；显式请求时真实允许/拒绝；ABI < 3 与规则失败均 fail-closed |
 | v0.4 | Landlock 之上可选 seccomp-BPF 系统调用拒绝列表；58 项测试 | 默认无 seccomp；x86_64/aarch64 架构门控；真实子进程拒绝；未知架构/系统调用与安装失败均 fail-closed |
-| v0.5b | L/I/T launcher、user+mount+PID namespace、私有 `/proc`、Landlock/seccomp 组合、cgroup 预迁移；67 项测试 | 真实 PID 2/PPID 1/私有 proc；失败即拒绝；目标 mount 被 Landlock 拒绝；双架构语义一致 |
+| v0.5b | L/I/T launcher、user+mount+PID namespace、私有 `/proc`、Landlock/seccomp 组合、cgroup 预迁移；67 项测试 | 真实 PID 2/PPID 1/私有 proc；失败即拒绝；目标 mount 被 Landlock 拒绝；代码路径跨架构，真实双架构验证待补（x86_64 CI 的 namespace 测试可能跳过） |
 | v0.5c（已完成） | 可选 rootfs + rootless `pivot_root`：tmpfs 根、只读系统目录 bind、`/workspace`、私有 `/tmp`、嵌套 mount namespace、Landlock `/tmp` 规则、L 侧清理；71 项测试 | 目标 cwd `/workspace`、宿主根不可见、私有 proc/tmp、`/etc` 可读、workspace/tmp 可写、Landlock 拒绝 `/etc` 写与 mount、暂存目录清理 |
 | v0.5d（已完成） | 可选 network namespace：`--netns` 要求 `--namespaces`；L 在 user namespace 中 `CLONE_NEWNET`，写 ID 映射后用 ioctl 把唯一 `lo` 置 up；目标看不到宿主网卡，loopback 连接可用 | 真实子进程只看到 `lo`；loopback 可连接；`--netns` 无 namespace 时 CLI/策略均拒绝；76 项内核测试 |
 | v0.6（已完成） | `northstar run --kernel`：runtime 包装、guest 路径改写、runtime checkout 自动只读 bind、最小 `/dev`、rootfs 根/设备 Landlock 规则、额外 rootfs bind；74 项内核测试 + 16 项 runtime 包装测试 | 真实 scripted run 在 checkout 外 workspace 中 `pwd=/workspace`、Write 落盘、session 持久化；宿主路径不可见；不可用即拒绝 |

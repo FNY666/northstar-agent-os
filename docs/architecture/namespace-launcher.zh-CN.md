@@ -222,7 +222,7 @@ v0.5c 的 Linux 实现是 Northstar 的第一个可运行隔离后端，不是 N
 - seccomp 的 syscall 表显式覆盖 `x86_64/amd64` 与 `aarch64/arm64`；未知架构在父进程构建阶段就拒绝。
 - namespace launcher 本身不包含架构相关指令、寄存器或页表操作。
 
-因此“x86 和 ARM 都可以”在当前 Linux 后端上是同一套语义；测试矩阵仍需要在真实 x86_64 主机上跑一遍，不能只凭 aarch64 通过就宣称双架构已验证。
+因此“x86 和 ARM 都可以”在当前 Linux 后端上是同一套语义；但双架构实现不等同于双架构验证。2026-12-16 核对的 x86_64 CI 已跑通 76 项测试，但真实 namespace/rootfs 测试因 runner 缺少 user namespace 被跳过；aarch64 本地真实测试已通过。仍需特权 runner 或真实 x86_64 主机复跑，不能宣称双架构的真实隔离行为已验证。
 
 ### 5.2 未来：多平台后端，不是假装可移植
 
@@ -300,7 +300,7 @@ v0.6 把 rootfs 从“可单独调用的内核能力”接到产品入口。`nor
 - **network namespace 只提供隔离，不提供联网策略**：`--netns` 移除外部接口，只保留 up 的 loopback；没有 veth、NAT、DNS、代理、防火墙或带宽控制。需要联网的 agent 必须显式接入受控网络后端，不能把“有 netns”误认为“网络已安全”。
 - **没有 UTS/IPC/cgroup/time namespace**：这些需要单独评估，不能因为“已经用了 user/mount/PID/network namespace”就默认安全。
 - **Landlock ABI 与 seccomp 架构限制**：Landlock 需要 ABI ≥ 3；seccomp 只支持 x86_64/aarch64；不满足即拒绝。
-- **双架构验证待补**：aarch64 已实测；x86_64 需要 CI 或真实主机复跑。
+- **双架构真实隔离验证待补**：aarch64 本地 namespace/rootfs/netns 已实测；x86_64 CI 已跑通非 namespace 单元测试，真实 namespace/rootfs 测试被跳过，需要特权 runner 或真实主机复跑。
 
 ## 7. 测试与验证
 
