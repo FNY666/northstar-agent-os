@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
 
+import sidecar
 from sidecar import classify_request, parse_codex_event, redact_error
+from unittest.mock import Mock, patch
 
 
 class SidecarProtocolTests(unittest.TestCase):
@@ -558,3 +560,30 @@ class InstallScriptTests(unittest.TestCase):
     def test_rollback_preserves_codex_login_state(self):
         self.assertNotIn("rm -rf /var/lib/northstar-codex", self.rollback)
         self.assertIn("preserved", self.rollback)
+
+
+class SidecarProcessCleanupTests(unittest.TestCase):
+    def _run_with_communication_error(self, error):
+        process = Mock()
+        process.pid = 4242
+        process.communicate.side_effect = error
+
+        with patch.object(sidecar.subprocess, "Popen", return_value=process), patch.object(
+            sidecar.os, "killpg"
+        ) as killpg:
+            try:
+                return sidecar.run_one(
+                    {"request_id": "cleanup", "prompt": "OK", "timeout_ms": 1000}
+                )
+            finally:
+                killpg.assert_called_once_with(process.pid, sidecar.signal.SIGTERM)
+                process.wait.assert_called_once_with(timeout=2)
+
+    def test_communication_error_cleans_up_the_process_group(self):
+        result = self._run_with_communication_error(BrokenPipeError("closed stdin"))
+        self.assertEqual(result["status"], "internal_error")
+        self.assertEqual(result["request_id"], "cleanup")
+
+    def test_cancellation_cleans_up_the_process_group_and_propagates(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self._run_with_communication_error(KeyboardInterrupt())

@@ -1,3 +1,14 @@
+## Unreleased — clean up Codex sidecar processes on every exit
+
+OpenAI Agents SDK issue [#6577](https://github.com/openai/openai-agents-python/issues/6577)
+reports that cancellation or an input-pipe error before cleanup begins can
+leave a Codex subprocess and its stderr reader alive. Northstar's Codex
+sidecar had a related gap: an I/O error during `communicate()` returned an
+error without terminating the owned process group, and cancellation could
+bypass cleanup. The sidecar now terminates the process tree in a `finally`
+block after every spawned run. Request validation and the configured timeout
+remain in force. Regression tests cover communication errors and cancellation.
+
 ## Unreleased — the A07 timing probe measures the work the target did
 
 The user-enumeration probe was measuring the wrong thing. It compared the

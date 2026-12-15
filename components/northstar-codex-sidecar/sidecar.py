@@ -112,13 +112,19 @@ def run_one(request:object)->dict:
  checked=classify_request(request)
  if not checked.ok: return {"request_id":request.get("request_id") if isinstance(request,dict) else None,"status":"rejected","errors":list(checked.errors)}
  assert isinstance(request,dict)
+ proc = None
  try:
   proc=subprocess.Popen([CODEX_BIN,"exec","--json","--ephemeral","--sandbox","read-only","--skip-git-repo-check","--cd",CODEX_WORKSPACE,"-"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,cwd=CODEX_WORKSPACE,env={"HOME":CODEX_HOME,"CODEX_HOME":CODEX_HOME,"PATH":os.environ.get("PATH","/usr/bin:/bin")},text=True,start_new_session=True)
   out,err=proc.communicate(request["prompt"],timeout=request["timeout_ms"]/1000)
  except subprocess.TimeoutExpired:
-  _terminate_process_tree(proc); return {"request_id":request["request_id"],"status":"timeout"}
+  return {"request_id":request["request_id"],"status":"timeout"}
  except (OSError, ValueError) as error:
   return {"request_id":request["request_id"],"status":"internal_error","error":redact_error(str(error))}
+ finally:
+  # The subprocess owns a session. Always close that process tree on errors,
+  # cancellation, and normal completion, not only when the timeout expires.
+  if proc is not None:
+   _terminate_process_tree(proc)
  if proc.returncode!=0: return {"request_id":request["request_id"],"status":"codex_error","error":redact_error(err.strip() or f"exit {proc.returncode}")}
  text="".join(e["text"] for line in out.splitlines() if (e:=parse_codex_event(line)))
  if not text: return {"request_id":request["request_id"],"status":"protocol_error","error":"Codex completed without an agent message"}
