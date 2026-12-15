@@ -231,6 +231,28 @@ inverts a result if it is not watched:
   defect**, found by the teeth: the repair record landed on the same
   line as the torn fragment. The fix is the truncation described above.
 
+### The installed-surface ratchet this slice's own module moved
+
+Shipping `proposal_witness` into the runtime's installed surface moved
+the module count by one. The prior slice (`94ab6b55`) re-measured four
+of the five ratchets that pin that count — three inside the runtime
+component and one in `tests/test_component_packaging_closure.py` — and
+**missed the fifth**, in the repository's own test tree:
+`tests/test_package_member_publication.py`, which pins the *flat* module
+count (1614) and the *installed* count (1637).
+
+It was not missed silently: W3's dispatch row flagged it by name
+("packaging 33/34 with the one failure W12's runtime module-count pin
+(1615 vs 1614, from `proposal_witness`)"), and the failure reproduced
+identically in a clean worktree at the pre-slice HEAD. It is this
+slice's own omission from the prior slice, so this slice fixes it:
+1614 -> 1615 flat, 1637 -> 1638 installed.
+
+The lesson is the one the ratchets exist to enforce: a count that a
+slice moves must be re-measured in **every** place that pins it, and
+the count is pinned in the repository's test tree as well as in the
+component.
+
 ### The component suite, before and after
 
 | | Count | Failures |
@@ -299,6 +321,7 @@ prior slice's items 2 and 7 are now closed; the rest stand.
 |---|---|
 | `components/northstar-agent-runtime/proposal_witness.py` | EXTENDED — the clock, the durable ledger, the two new reasons, the wiring |
 | `components/northstar-agent-runtime/tests/test_witness_durability.py` | NEW — 36 teeth |
+| `tests/test_package_member_publication.py` | the installed-surface ratchet this slice's own module moved (see below) |
 | `docs/api/northstar-agent-runtime.md` | REGENERATED — the new public surface |
 | `docs/design/proposal-witness-durability.md` | NEW — this document |
 | `research_notes/keyword-pool-p0-dispatch-2026-12-15.md` | the dispatch row, updated with the evidence |
