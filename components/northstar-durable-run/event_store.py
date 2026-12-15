@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -25,10 +26,21 @@ from durable_contract import (
     can_transition,
 )
 
+try:  # POSIX only; without it the append is thread-serial, not process-serial
+    import fcntl
+except ImportError:  # pragma: no cover - platform dependent
+    fcntl = None  # type: ignore[assignment]
+
 CHECKPOINT_SCHEMA_VERSION = "northstar.checkpoint.v1"
 _CHECKPOINT_FIELDS = {"schema_version", "run_id", "sequence", "state", "state_digest"}
 _RUN_EVENT_PREFIX = "run."
 _STEP_EVENT_PREFIX = "step."
+
+#: Suffix of the sidecar lock file that serializes appends to one history.
+#: The lock is taken on the SIDECAR, never on the history itself: a reader
+#: of the history is never blocked by a writer, and the history's inode is
+#: never replaced under a reader.
+EVENT_LOCK_SUFFIX = ".lock"
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -177,6 +189,77 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     return value
 
 
+def _with_identity(
+    event: EventContract, *, sequence: int, event_id: str
+) -> EventContract:
+    """A copy of ``event`` carrying a given sequence and event id.
+
+    The event's identity is stamped by the store rather than by the
+    caller, so a caller that cannot know the next sequence (because
+    another writer may commit first) is not forced to guess one.
+    """
+    value = event.to_dict()
+    value["sequence"] = sequence
+    value["event_id"] = event_id
+    return EventContract.from_dict(value)
+
+
+class _EventFileLock:
+    """Serialize appends to one event history on this host.
+
+    The lock file (``<history path>.lock``) is opened — never renamed and
+    never deleted.  Deleting or renaming it would reopen the
+    inode-replacement race the lock exists to close: two writers could then
+    hold locks on different inodes while believing they serialize the same
+    history.  The lock file is never written, so there is nothing to
+    corrupt; if a holder crashes, the kernel releases its ``flock`` and the
+    next contender proceeds.
+
+    Two layers, held only for the duration of the critical section (never
+    across an action, a heartbeat interval, or any caller code):
+
+    - ``threading.Lock``: always held — serializes threads of this process.
+    - ``fcntl.flock(LOCK_EX)``: held only where ``fcntl`` exists (POSIX) —
+      serializes cooperating processes on the same host.  Where ``fcntl``
+      is unavailable the append degrades honestly to thread-serial; see
+      :meth:`EventStore.cross_process_serialized`.
+    """
+
+    def __init__(self, history_path: Path):
+        self._lock_path = Path(str(history_path) + EVENT_LOCK_SUFFIX)
+        self._thread_lock = threading.Lock()
+        self._fd: int | None = None
+
+    def __enter__(self) -> "_EventFileLock":
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._thread_lock.acquire()
+        try:
+            self._fd = os.open(str(self._lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            self._thread_lock.release()
+            raise
+        if fcntl is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_EX)
+            except OSError:
+                os.close(self._fd)
+                self._fd = None
+                self._thread_lock.release()
+                raise
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        try:
+            if fcntl is not None and self._fd is not None:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+            self._thread_lock.release()
+        return False
+
+
 class EventStore:
     """Persist one durable run's validated, append-only event history."""
 
@@ -188,6 +271,7 @@ class EventStore:
         self._blob_store = BlobStore(
             self._path.with_name(self._path.name + ".blobs")
         )
+        self._file_lock = _EventFileLock(self._path)
 
     def _events(self) -> list[EventContract]:
         events = _read_lines(self._path)
@@ -198,6 +282,19 @@ class EventStore:
     def path(self) -> Path:
         """Absolute path of the JSONL event history file."""
         return self._path
+
+    @property
+    def cross_process_serialized(self) -> bool:
+        """Whether appends to this history are serialized across processes.
+
+        True on POSIX (``fcntl.flock`` on the ``<history>.lock`` sidecar).
+        False where ``fcntl`` is unavailable: the critical section is then
+        only serialized across threads of this process, and two processes
+        racing an append can still both believe they committed.  Never
+        silently stronger than this — check it before relying on the
+        append across processes.
+        """
+        return fcntl is not None
 
     @property
     def blob_store(self) -> BlobStore:
@@ -230,27 +327,119 @@ class EventStore:
                 f"event {event.event_id} references an unreadable blob: {error}"
             ) from error
 
+    def next_sequence(self, run_id: str) -> int:
+        """The sequence the NEXT event of this stream must carry.
+
+        Read under the same lock an append takes, so the answer is the
+        sequence the next append will actually get.  A caller that
+        derives the sequence from an UNLOCKED read (``len(events) + 1``)
+        can compute a stale sequence when another writer commits in
+        between, and its own append is then refused -- a spurious
+        rejection, not a corrupted history.  Prefer
+        :meth:`append_next` when the caller has no reason to pin the
+        sequence itself.
+        """
+        with self._file_lock:
+            return len(self._events()) + 1
+
+    def append_next(self, event: EventContract) -> EventContract:
+        """Append an event, deriving its sequence and event id.
+
+        The sequence and the event id are derived INSIDE the append's
+        critical section, so they are never stale: a caller that cannot
+        know the next sequence (because another writer may commit first)
+        is not forced to guess one and then be refused for guessing.
+
+        The returned event is the one that was persisted, which carries a
+        different sequence and event id than the caller's draft.
+        """
+        if not isinstance(event, EventContract):
+            raise ValueError("event must be an EventContract")
+        with self._file_lock:
+            events = self._events()
+            identity = _stream_identity(events)
+            if identity is not None:
+                for field, expected in identity.items():
+                    if getattr(event, field) != expected:
+                        raise ValueError(
+                            f"event {field} does not match event stream"
+                        )
+            next_sequence = len(events) + 1
+            next_event_id = f"event-{next_sequence:06d}"
+            for existing in events:
+                if existing.idempotency_key == event.idempotency_key:
+                    # Compare the draft against the persisted event with
+                    # the DERIVED fields stamped out, so a repeat of the
+                    # same decision is recognised as the same event
+                    # rather than as a conflict on the placeholder.
+                    stamped = _with_identity(
+                        event,
+                        sequence=existing.sequence,
+                        event_id=existing.event_id,
+                    )
+                    if existing.canonical_json() == stamped.canonical_json():
+                        return existing
+                    raise ValueError(
+                        "idempotency key conflicts with existing event"
+                    )
+            # The DRAFT's event id is a placeholder: the store derives the
+            # real one.  A stale draft id (a caller that read the history
+            # before another writer committed) must therefore NOT be read
+            # as a conflict -- refusing it would discard a legitimate
+            # event in exactly the race the derived id exists to survive.
+            #
+            # What must be unique is the DERIVED id.  It is derived from
+            # the sequence, which is unique among the events, but the ids
+            # of already-persisted events were chosen by their callers and
+            # may collide with the derived one.  A collision is refused
+            # rather than papered over: writing it would put two events
+            # with the same id into the history.
+            if any(existing.event_id == next_event_id for existing in events):
+                raise ValueError("derived event id conflicts with existing event")
+            stamped = _with_identity(
+                event, sequence=next_sequence, event_id=next_event_id
+            )
+            return self._append_locked(stamped, events)
+
     def append_event(self, event: EventContract) -> EventContract:
         if not isinstance(event, EventContract):
             raise ValueError("event must be an EventContract")
-        events = self._events()
-        identity = _stream_identity(events)
-        if identity is not None:
-            for field, expected in identity.items():
-                if getattr(event, field) != expected:
-                    raise ValueError(f"event {field} does not match event stream")
+        # The whole read-decide-write is ONE critical section.  Without it
+        # two writers both read a history of length N, both compute
+        # sequence N+1, and both append it: the history then holds two
+        # events with the same sequence, and EVERY later read of it fails
+        # closed ("event sequence is not contiguous") with no repair path.
+        # The lock is taken on a sidecar, so a reader is never blocked.
+        with self._file_lock:
+            events = self._events()
+            identity = _stream_identity(events)
+            if identity is not None:
+                for field, expected in identity.items():
+                    if getattr(event, field) != expected:
+                        raise ValueError(f"event {field} does not match event stream")
 
-        for existing in events:
-            if existing.idempotency_key == event.idempotency_key:
-                if existing.canonical_json() == event.canonical_json():
-                    return existing
-                raise ValueError("idempotency key conflicts with existing event")
-            if existing.event_id == event.event_id:
-                raise ValueError("event_id conflicts with existing event")
+            for existing in events:
+                if existing.idempotency_key == event.idempotency_key:
+                    if existing.canonical_json() == event.canonical_json():
+                        return existing
+                    raise ValueError("idempotency key conflicts with existing event")
+                if existing.event_id == event.event_id:
+                    raise ValueError("event_id conflicts with existing event")
 
-        expected_sequence = len(events) + 1
-        if event.sequence != expected_sequence:
-            raise ValueError("event sequence must be the next contiguous sequence")
+            expected_sequence = len(events) + 1
+            if event.sequence != expected_sequence:
+                raise ValueError("event sequence must be the next contiguous sequence")
+            return self._append_locked(event, events)
+
+    def _append_locked(
+        self, event: EventContract, events: list[EventContract]
+    ) -> EventContract:
+        """Write one event to the history.  The caller holds the lock.
+
+        The event is validated against the history it will extend BEFORE
+        it is written, so a rejected event never lands and a landed event
+        never breaks the stream.
+        """
         candidate = events + [event]
         _derive(candidate)
         self._path.parent.mkdir(parents=True, exist_ok=True)

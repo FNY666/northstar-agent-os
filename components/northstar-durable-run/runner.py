@@ -750,7 +750,12 @@ class DurableRunner:
             payload_digest=_digest(payload),
             blob_ref=blob_ref,
         )
-        persisted = self.store.append_event(event)
+        # The sequence and event id are derived INSIDE the store's append
+        # critical section.  Deriving them here from an unlocked read
+        # would make this append carry a stale sequence whenever another
+        # writer commits in between -- which the store then refuses,
+        # losing a legitimate event to a race it cannot see.
+        persisted = self.store.append_next(event)
         if self.evidence_sink is not None:
             payload_bytes = self.store.read_blob(persisted)
             self.evidence_sink.append_event(persisted, payload_bytes=payload_bytes)

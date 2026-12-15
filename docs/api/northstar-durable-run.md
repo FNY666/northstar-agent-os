@@ -53,10 +53,16 @@ Persist one durable run's validated, append-only event history.
 
 - `path` (property)
   - Absolute path of the JSONL event history file.
+- `cross_process_serialized` (property)
+  - Whether appends to this history are serialized across processes.
 - `blob_store` (property)
   - Content-addressed blob area next to the event history file.
 - `read_blob(event: EventContract)`
   - Fetch an event's out-of-band payload, or ``None``.
+- `next_sequence(run_id: str)`
+  - The sequence the NEXT event of this stream must carry.
+- `append_next(event: EventContract)`
+  - Append an event, deriving its sequence and event id.
 - `append_event(event: EventContract)`
 - `read_history(run_id: str)`
 - `derive_state(run_id: str)`
