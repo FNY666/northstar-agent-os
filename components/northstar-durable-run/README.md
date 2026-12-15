@@ -110,7 +110,7 @@ supervision is single-host by design.
 plane for waits that must outlive a worker: an approval webhook, a human
 reply, a child run, or a wall-clock deadline. The API is `create_wait`,
 `wait_for_signal`, `sleep_until`, `signal`, `cancel`, `cancel_run`, `poll`,
-`expire`, `list_active`, `reconcile` and `recover`. A wait identity is
+`expire`, `list_active`, `reconcile`, `health` and `recover`. A wait identity is
 `sha256(run_id, step_id, kind, signal_name, deadline_at)`; duplicate creates
 are idempotent, a second active wait for the same step conflicts, and a
 duplicate signal is idempotent only with the same payload digest. The ledger
@@ -148,6 +148,15 @@ Reads never repair the commit protocol. `poll` may append a normal
 timeout transition when a deadline elapses; `reconcile` and
 `list_active` do not transition state. None of them truncates bytes,
 removes a ledger, or publishes a head.
+
+`health()` is the read-only supervisor diagnostic for that boundary. It
+reports `empty`, `ok`, `uncommitted_tail` or `uncommitted_history`, together
+with the ledger and committed byte counts, committed record count, current
+active-wait count and uncommitted suffix size. It never appends, truncates,
+removes a ledger or publishes a head, and it refuses to classify a corrupt
+or mismatched head as healthy. An `uncommitted_history` result is a warning,
+not permission to reset: the caller still needs independent evidence before
+calling `recover(allow_uncommitted_reset=True)`.
 
 Storage is deliberately narrower than "a directory path": every ancestor must
 be owned by root or the current user and must not be renameable by another

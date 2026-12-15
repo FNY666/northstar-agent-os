@@ -770,6 +770,100 @@ class WaitLedgerTests(unittest.TestCase):
         self.assertFalse(self.ledger.path.exists())
         self.assertEqual(self.ledger.list_active(), [])
 
+    def test_health_reports_empty_ledger_without_creating_a_ledger_file(self) -> None:
+        health = self.ledger.health()
+        self.assertEqual(health.state, "empty")
+        self.assertFalse(health.head_present)
+        self.assertFalse(health.needs_recovery)
+        self.assertEqual(
+            (health.ledger_bytes, health.committed_bytes, health.committed_records),
+            (0, 0, 0),
+        )
+        self.assertFalse(self.ledger.path.exists())
+
+    def test_health_reports_committed_records_and_active_waits(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.ledger.wait_for_signal("run-2", "step-2", "go", now=101)
+        self.ledger.signal("run-1", "step-1", "go", now=110, payload={"n": 1})
+
+        health = self.ledger.health()
+        self.assertEqual(health.state, "ok")
+        self.assertTrue(health.head_present)
+        self.assertFalse(health.needs_recovery)
+        self.assertEqual(health.ledger_bytes, len(self.ledger.path.read_bytes()))
+        self.assertEqual(health.committed_bytes, health.ledger_bytes)
+        self.assertEqual(health.committed_records, 3)
+        self.assertEqual(health.active_waits, 1)
+        self.assertEqual(health.uncommitted_bytes, 0)
+        self.assertRegex(health.ledger_digest or "", r"^sha256:[0-9a-f]{64}$")
+
+    def test_health_reports_an_uncommitted_tail_without_truncating_it(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        committed = self.ledger.path.read_bytes()
+        with mock.patch.object(
+            durable_wait.WaitLedger,
+            "_commit_head_locked",
+            side_effect=WaitCommitUncertain("injected stale head"),
+        ):
+            with self.assertRaises(WaitCommitUncertain):
+                self.ledger.signal("run-1", "step-1", "go", now=110, payload={"n": 1})
+        uncommitted_size = self.ledger.path.stat().st_size
+        self.assertGreater(uncommitted_size, len(committed))
+        before = self.ledger.path.read_bytes()
+
+        health = self.ledger.health()
+        self.assertEqual(health.state, "uncommitted_tail")
+        self.assertTrue(health.needs_recovery)
+        self.assertEqual(health.ledger_bytes, uncommitted_size)
+        self.assertEqual(health.committed_bytes, len(committed))
+        self.assertEqual(health.committed_records, 1)
+        self.assertEqual(health.active_waits, 1)
+        self.assertEqual(health.uncommitted_bytes, uncommitted_size - len(committed))
+        self.assertEqual(self.ledger.path.read_bytes(), before)
+        self.assertEqual(
+            self.ledger.recover().action, "truncated_uncommitted"
+        )
+        self.assertEqual(self.ledger.health().state, "ok")
+
+    def test_health_reports_unheaded_history_without_resetting_it(self) -> None:
+        source = WaitLedger(Path(self.tmp.name) / "source")
+        source.wait_for_signal("run-1", "step-1", "go", now=100)
+        self.root.mkdir(mode=0o700)
+        self.ledger.path.write_bytes(source.path.read_bytes())
+        os.chmod(self.ledger.path, 0o600)
+        before = self.ledger.path.read_bytes()
+
+        health = self.ledger.health()
+        self.assertEqual(health.state, "uncommitted_history")
+        self.assertTrue(health.needs_recovery)
+        self.assertFalse(health.head_present)
+        self.assertEqual(health.committed_records, 0)
+        self.assertEqual(health.uncommitted_bytes, len(before))
+        with self.assertRaises(WaitUncommittedHistory):
+            self.ledger.recover()
+        self.assertEqual(self.ledger.path.read_bytes(), before)
+
+    def test_health_refuses_a_corrupt_or_mismatched_head(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        head_path = self.root / "waits.head"
+        original = head_path.read_bytes()
+        head_path.write_bytes(b'{"schema_version":"northstar.durable-wait-head.v1"}\n')
+        os.chmod(head_path, 0o600)
+        with self.assertRaisesRegex(WaitError, "unknown or missing fields"):
+            self.ledger.health()
+
+        document = json.loads(original)
+        document["ledger_digest"] = "sha256:" + "0" * 64
+        head_path.write_bytes(json.dumps(document).encode("utf-8") + b"\n")
+        os.chmod(head_path, 0o600)
+        with self.assertRaisesRegex(WaitError, "committed prefix"):
+            self.ledger.health()
+
+        self.ledger.path.write_bytes(b"")
+        os.chmod(self.ledger.path, 0o600)
+        with self.assertRaisesRegex(WaitError, "missing its committed history"):
+            self.ledger.health()
+
     def test_recover_refuses_unheaded_history_unless_explicitly_reset(self) -> None:
         source = WaitLedger(Path(self.tmp.name) / "source")
         source.wait_for_signal("run-1", "step-1", "go", now=100)

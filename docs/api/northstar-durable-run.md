@@ -88,6 +88,11 @@ The caller's next move: continue, or release the worker and look later.
 
 What an explicit :meth:`WaitLedger.recover` changed, if anything.
 
+#### `WaitLedgerHealth`
+
+Read-only diagnosis of the committed boundary.
+
+- `needs_recovery` (property)
 #### `WaitLedger`
 
 Append-only wait records under one private, local directory.
@@ -108,6 +113,8 @@ Append-only wait records under one private, local directory.
   - Cancel every active wait for one run in a single locked sweep.
 - `poll(run_id: str, step_id: str, *, now: int)`
   - Return the latest wait state, expiring a due timer first.
+- `health()`
+  - Inspect the committed boundary without repairing or appending.
 - `recover(*, allow_uncommitted_reset: bool=False)`
   - Repair the provable crash window after an uncertain append.
 - `reconcile(run_id: str, step_id: str)`

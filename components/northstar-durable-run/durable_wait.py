@@ -437,6 +437,39 @@ class WaitRecovery:
     ledger_digest: str | None
 
 
+@dataclass(frozen=True)
+class WaitLedgerHealth:
+    """Read-only diagnosis of the committed boundary.
+
+    ``state`` is ``empty`` (no ledger file or an empty uncommitted file),
+    ``ok`` (the ledger matches its head exactly), ``uncommitted_tail`` (a
+    committed head exists and bytes beyond it were never committed), or
+    ``uncommitted_history`` (non-empty bytes exist without a head, so their
+    meaning cannot be proven).  Corrupt or mismatched heads raise
+    :class:`WaitError` instead of being classified.
+
+    This is a supervisor hint, not a repair.  It never appends, truncates,
+    removes, or publishes a head.  It may create the private directory and
+    lock when they are missing, like :meth:`WaitLedger.list_active`.  A
+    caller must not treat ``needs_recovery`` as permission to reset an
+    unheaded history; that still requires independent evidence and an
+    explicit ``recover(allow_uncommitted_reset=True)``.
+    """
+
+    state: str
+    ledger_bytes: int
+    committed_bytes: int
+    committed_records: int
+    active_waits: int
+    uncommitted_bytes: int
+    head_present: bool
+    ledger_digest: str | None
+
+    @property
+    def needs_recovery(self) -> bool:
+        return self.state in {"uncommitted_tail", "uncommitted_history"}
+
+
 def _decision(record: WaitRecord) -> WaitDecision:
     return WaitDecision(
         status=record.status,
@@ -1781,6 +1814,59 @@ class WaitLedger:
                 )
                 return _decision(self._append_locked(directory_fd, record))
             return _decision(active)
+
+    def health(self) -> WaitLedgerHealth:
+        """Inspect the committed boundary without repairing or appending.
+
+        The result tells a supervisor whether :meth:`recover` has provable
+        work to do.  A head that is corrupt, shorter than its committed
+        bytes, or inconsistent with its prefix raises :class:`WaitError`;
+        health never guesses that such a history is safe to discard.
+        """
+        with self._locked() as directory_fd:
+            head = self._load_head_locked(directory_fd)
+            raw = self._read_bytes_locked(directory_fd)
+            if raw is None:
+                if head is not None:
+                    raise WaitError("wait ledger is missing its committed history")
+                return WaitLedgerHealth("empty", 0, 0, 0, 0, 0, False, None)
+            if not raw:
+                if head is not None:
+                    raise WaitError("wait ledger is missing its committed history")
+                return WaitLedgerHealth("empty", 0, 0, 0, 0, 0, False, None)
+            if head is None:
+                # The first append may have reached the ledger without its
+                # head.  Parsing those bytes would be a guess, so report only
+                # their size and leave the reset decision to an explicit
+                # recover(allow_uncommitted_reset=True) with external evidence.
+                return WaitLedgerHealth(
+                    "uncommitted_history",
+                    len(raw),
+                    0,
+                    0,
+                    0,
+                    len(raw),
+                    False,
+                    None,
+                )
+            committed_bytes = head["ledger_bytes"]
+            if committed_bytes > len(raw):
+                raise WaitError("wait ledger is shorter than its committed head")
+            prefix = raw[:committed_bytes]
+            records = self._parse_history_raw(prefix)
+            if self._head_payload(prefix, len(records)) != head:
+                raise WaitError("wait ledger committed prefix does not match its head")
+            state = self._derive(records)
+            return WaitLedgerHealth(
+                "ok" if len(raw) == committed_bytes else "uncommitted_tail",
+                len(raw),
+                committed_bytes,
+                len(records),
+                sum(1 for record in state.values() if record.status == WAIT_WAITING),
+                len(raw) - committed_bytes,
+                True,
+                head["ledger_digest"],
+            )
 
     def recover(self, *, allow_uncommitted_reset: bool = False) -> WaitRecovery:
         """Repair the provable crash window after an uncertain append.

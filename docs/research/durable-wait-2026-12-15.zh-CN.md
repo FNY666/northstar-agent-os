@@ -2,7 +2,7 @@
 
 ## 结论
 
-Agent runtime 的等待不能实现为进程内 `sleep` 或轮询循环。崩溃后必须能回答：这个 run/step 在等什么、是否已经收到信号、定时器是否到期、重复信号是否与第一次相同。Northstar 的 `durable_wait.py` 把等待做成 append-only 的本地账本，提供 `create_wait()`、`wait_for_signal()`、`sleep_until()`、`signal()`（含 signal-with-start）、`cancel()`、`cancel_run()`、`poll()`、`expire()`、`list_active()`、`reconcile()` 和 `recover()`；调用方释放 worker，由 supervisor 或下一次请求重新检查。
+Agent runtime 的等待不能实现为进程内 `sleep` 或轮询循环。崩溃后必须能回答：这个 run/step 在等什么、是否已经收到信号、定时器是否到期、重复信号是否与第一次相同。Northstar 的 `durable_wait.py` 把等待做成 append-only 的本地账本，提供 `create_wait()`、`wait_for_signal()`、`sleep_until()`、`signal()`（含 signal-with-start）、`cancel()`、`cancel_run()`、`poll()`、`expire()`、`list_active()`、`reconcile()`、`health()` 和 `recover()`；调用方释放 worker，由 supervisor 或下一次请求重新检查。
 
 这一层刻意不实现调度器、分布式队列或 exactly-once 信号投递。它是单机、显式、可恢复的等待状态，和 `durable-run` 的其余部分保持相同边界。信号只是“某件事发生了”的证据；是否允许继续仍由调用方的授权与策略决定。
 
@@ -64,6 +64,8 @@ head 是恢复承诺：格式合法但被截短到旧 JSONL 前缀的历史会 f
 
 `poll()` 在到期时会追加正常的 `timed_out` 转移；`reconcile()`、`list_active()` 不做状态转移。三者都不修复提交协议：不截断字节、不删除账本、不发布 head。`reconcile()` 是 `WaitCommitUncertain` 之后的严格比较操作：需要修复时先 `recover()`，再比较返回的 wait identity、payload 和状态与调用方原本意图是否一致。
 
+`health()` 是给 supervisor 的只读边界诊断，不是 `recover()` 的替代品。它返回 `WaitLedgerHealth`：状态为 `empty`（没有账本或空的无 head 文件）、`ok`（账本与 head 完全匹配）、`uncommitted_tail`（head 已提交但尾部有未提交字节）或 `uncommitted_history`（非空但无 head，含义无法证明）；同时给出 ledger/committed 字节数、已提交记录数、当前 active wait 数、未提交后缀字节数和 head digest。它不追加、不截断、不删除、不发布 head；损坏、短于 head 或与 head 不匹配的历史继续抛 `WaitError`。`uncommitted_history` 只是“需要独立证据”的警告，不能据此自动重置。
+
 ### 与 AgentLoop 的审批等待集成
 
 `AgentLoop(..., wait_ledger=None)` 和 `AgentHarness(..., wait_ledger=None)` 保持向后兼容。高风险 action 抛 `ActionAwaitingApproval` 时，loop 先写 `step.awaiting_approval`，带可验证的 `wait_signal_name="approval"` marker，再创建空 payload 的 wait。
@@ -96,14 +98,14 @@ Restate 的 external events 文档明确说，signal 可以在 invocation 开始
 
 ## 测试与验证
 
-`components/northstar-durable-run/tests/test_durable_wait.py` 62 项，覆盖：
+`components/northstar-durable-run/tests/test_durable_wait.py` 67 项，覆盖：
 
 - 信号创建/轮询/幂等、错误 signal、重复创建与冲突、timer 到期、deadline 后 signal 拒绝、取消、未知 wait、重开恢复、active 排序、批量 expire、时钟回拨、非法形状。
 - 权限、组可读、symlink 目录/文件/锁、FIFO、硬链接、缺失 POSIX 原语、有界锁超时。
 - 短写、零进度、部分写、ledger/head/directory `fsync` 成功后报错、head rename 成功后报错、目录层级 fsync、密封 head、记录/字节预算。
 - `recover()` 的未提交后缀截断、空账本清理、无 head 历史拒绝与显式重置、损坏/不匹配 head 拒绝、完全匹配不变。
 - 共享可写父目录拒绝、sticky 共享目录允许、目录替换检测、锁 token 替换检测。
-- 真实多进程 create/signal 竞争；signal-with-start 早到信号、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败重试；cancel_run 批量取消、到期优先级和时钟回拨。
+- 真实多进程 create/signal 竞争；signal-with-start 早到信号、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败重试；cancel_run 批量取消、到期优先级和时钟回拨；health 的空账本/正常/未提交后缀/无 head 历史分类与不修改断言。
 - 两个恢复者并发只能执行一次高风险 action（在 `test_awaiting_approval.py`）。
 
 验证命令与结果：
@@ -112,10 +114,10 @@ Restate 的 external events 文档明确说，signal 可以在 invocation 开始
 cd components/northstar-durable-run
 PYTHONPATH=. python3 -m unittest \
   tests.test_durable_wait tests.test_awaiting_approval tests.test_agent_loop -v
-Ran 89 tests ... OK
+Ran 94 tests ... OK
 
 PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py'
-Ran 617 tests in 15.733s
+Ran 622 tests in 15.806s
 OK (skipped=11)
 ```
 
