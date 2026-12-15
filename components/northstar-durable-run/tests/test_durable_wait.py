@@ -1472,6 +1472,54 @@ class WaitLedgerTests(unittest.TestCase):
             "signalled",
         )
 
+    def test_continue_as_new_carry_manifest_failure_leaves_a_seeded_orphan(self) -> None:
+        self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
+        destination = Path(self.tmp.name) / "next"
+        original_write = durable_wait.WaitLedger._write_private_file_locked
+
+        def fail_manifest(
+            ledger: durable_wait.WaitLedger,
+            directory_fd: int,
+            name: str,
+            payload: bytes,
+            *,
+            max_bytes: int,
+            label: str,
+        ) -> None:
+            if name == "continuation.json":
+                raise WaitError("injected carry manifest failure")
+            original_write(
+                ledger,
+                directory_fd,
+                name,
+                payload,
+                max_bytes=max_bytes,
+                label=label,
+            )
+
+        with mock.patch.object(
+            durable_wait.WaitLedger,
+            "_write_private_file_locked",
+            new=fail_manifest,
+        ):
+            with self.assertRaisesRegex(WaitError, "injected carry manifest failure"):
+                self.ledger.continue_as_new(
+                    destination, now=110, carry_active=True
+                )
+
+        self.assertFalse((self.root / "waits.continued").exists())
+        self.assertIsNone(self.ledger.continued_to())
+        seeded = WaitLedger(destination)
+        self.assertEqual(seeded.health().committed_records, 1)
+        self.assertEqual(
+            seeded.signal("run-1", "step-1", "go", now=120).status,
+            "signalled",
+        )
+        self.assertEqual(
+            self.ledger.signal("run-1", "step-1", "go", now=120).status,
+            "signalled",
+        )
+
     def test_continue_as_new_manifest_fsync_failure_is_an_orphan(self) -> None:
         self.ledger.wait_for_signal("run-1", "step-1", "go", now=100)
         self.ledger.signal("run-1", "step-1", "go", now=101)

@@ -160,7 +160,7 @@ Temporal 的 Continue-As-New 要求先排空 signal，且信号在 continue 期�
 - 真实多进程 create/signal 竞争；signal-with-start 早到信号、重复 signal 幂等、deadline 不匹配拒绝、已有终态历史拒绝、第二次追加失败重试；cancel_run 批量取消、到期优先级和时钟回拨；health 的空账本/正常/未提交后缀/无 head 历史分类与不修改断言；generation 的多轮身份、跨 generation 活动冲突、按 generation 定位 signal-with-start、边界校验和旧记录兼容。
 - budget 的空账本、20% 预警、80% continue-as-new 建议、硬上限、未提交后缀阻断建议和不写账本断言。
 - continue-as-new 的成功轮转、源写拒绝、目标新账本可写、active wait 拒绝、未提交历史拒绝、空源拒绝、同目录/子目录拒绝、非空目标拒绝、marker 篡改/head 不匹配 fail-closed、marker 预发布失败后源仍可用、目标 manifest 目录 `fsync` 不确定时成为 orphan、marker 目录 `fsync` 不确定时源仍关闭、已轮转预算不再建议轮转。
-- continue-as-new 的 waiting/signalled 携带、目标状态重建、异常目标重定向、64 个等待上限、非布尔 `carry_active` 拒绝、marker 中未知 carried wait 拒绝、旧 v1 marker 兼容。
+- continue-as-new 的 waiting/signalled 携带、目标状态重建、异常目标重定向、64 个等待上限、非布尔 `carry_active` 拒绝、marker 中未知 carried wait 拒绝、旧 v1 marker 兼容、携带模式 manifest 失败后目标成为 seeded orphan 且源仍可写。
 - 两个恢复者并发只能执行一次高风险 action（在 `test_awaiting_approval.py`）。
 - `test_wait_journal.py` 10 项：WaitRef 往返与篡改拒绝、preview 只读、journal 记录/读回、turn/attempt 不匹配拒绝、checkpoint 引用验证、bridge 的 begin/resume、journal 失败不创建 wait、marker 无账本记录 fail-closed、过期 deadline 不写 marker、提交不确定恢复重试、checkpoint 缺失 wait 拒绝。
 
@@ -170,10 +170,10 @@ Temporal 的 Continue-As-New 要求先排空 signal，且信号在 continue 期�
 cd components/northstar-durable-run
 PYTHONPATH=. python3 -m unittest \
   tests.test_durable_wait tests.test_awaiting_approval tests.test_agent_loop -v
-Ran 120 tests ... OK
+Ran 121 tests ... OK
 
 PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py'
-Ran 658 tests ... OK
+Ran 659 tests ... OK
 OK (skipped=11)
 
 cd ../northstar-agent-runtime
