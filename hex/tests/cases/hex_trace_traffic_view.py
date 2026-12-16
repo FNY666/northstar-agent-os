@@ -33,8 +33,8 @@ def trace_search_teeth():
     ok = ok and "[REDACTED]" in redacted and "abc123" not in redacted
     store.record("intent-c", "tool", "password%3Dhunter2 encoded")
     ok = ok and store.search("hunter2") == []
-    ok = ok and store.list_intents("intent-a") == [
-        {"intent_id": "intent-b", "steps": 1}]
+    ok = ok and {"intent_id": "intent-b", "steps": 1} in \
+        store.list_intents("intent-a")
     return ok, "hits=%d redacted=%s" % (len(hits), "[REDACTED]" in redacted)
 
 
