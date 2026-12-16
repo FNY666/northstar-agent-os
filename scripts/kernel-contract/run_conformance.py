@@ -56,7 +56,7 @@ SURFACES: dict[str, list[str]] = {
             / "crates"
             / "northstar-authz"
             / "target"
-            / "debug"
+            / "release"
             / "examples"
             / "conformance"
         ),
@@ -144,13 +144,21 @@ def ensure_rust_binary() -> Path | None:
     runner builds the binary itself rather than reporting the surface as
     absent.  A surface that cannot be built is reported as absent, which
     the comparison counts as UNDECIDED -- never as agreement.
+
+    The build is a RELEASE build, and that is not a detail.  A debug
+    build has overflow checks on, so an arithmetic overflow in the crate
+    PANICS the surface: the process dies before it can answer, and the
+    runner reports a surface failure rather than a mismatch against the
+    case that should have caught the overflow.  A release build is also
+    the configuration the crate ships in, so the release build is the
+    one worth measuring.
     """
     binary = (
         ROOT
         / "crates"
         / "northstar-authz"
         / "target"
-        / "debug"
+        / "release"
         / "examples"
         / "conformance"
     )
@@ -164,6 +172,7 @@ def ensure_rust_binary() -> Path | None:
             "cargo",
             "build",
             "--offline",
+            "--release",
             "--manifest-path",
             str(manifest),
             "--example",

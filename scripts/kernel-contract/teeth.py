@@ -163,6 +163,97 @@ TEETH: list[Tooth] = [
         expect_case="contract-version.unsupported",
         expect_code="contract_version_unsupported",
     ),
+    # The SEAM teeth.  The seam is the boundary's own admission path, so
+    # a break there is the break that matters: a surface that accepts an
+    # unknown contract version AT THE SEAM is one that would admit a
+    # future payload it does not understand.
+    Tooth(
+        name="seam-accepted-unknown-version",
+        surface="python-host",
+        description=(
+            "the Python host-admission SEAM accepts an unsupported contract "
+            "version instead of refusing it by name"
+        ),
+        relative_path="scripts/kernel-contract/python_surface.py",
+        old="""    version_codes = check_contract_version(payload.get("document"))
+    if version_codes:
+        return {"kind": "refuse", "codes": version_codes}""",
+        new="""    version_codes = check_contract_version(payload.get("document"))
+    if False and version_codes:
+        return {"kind": "refuse", "codes": version_codes}""",
+        expect_case="seam.host-admission-refuses-an-unknown-version",
+        expect_code="contract_version_unsupported",
+    ),
+    Tooth(
+        name="seam-mutated-reason-code",
+        surface="python-host",
+        description=(
+            "the Python host-admission SEAM answers a binding refusal with "
+            "a different (plausible) code"
+        ),
+        relative_path="scripts/kernel-contract/python_surface.py",
+        old='_register("binding payload is not valid JSON", "json_invalid")',
+        new='_register("binding payload is not valid JSON", "token_malformed")',
+        expect_case="seam.host-admission-refuses-a-binding-without-json-payload",
+        expect_code="json_invalid",
+    ),
+    Tooth(
+        name="seam-accepted-unknown-version-rust",
+        surface="rust-authz",
+        description=(
+            "the Rust host-admission SEAM accepts an unsupported contract "
+            "version instead of refusing it by name"
+        ),
+        relative_path="crates/northstar-authz/examples/conformance.rs",
+        old="""    let version_codes = check_contract_version(&document);
+    if !version_codes.is_empty() {
+        return result("refuse", version_codes);
+    }""",
+        new="""    let version_codes = check_contract_version(&document);
+    if false && !version_codes.is_empty() {
+        return result("refuse", version_codes);
+    }""",
+        expect_case="seam.host-admission-refuses-an-unknown-version",
+        expect_code="contract_version_unsupported",
+    ),
+    # The identifier-exhaustion mapping.  The refusal is only reachable
+    # through the harness's TEST-ONLY seeded construction, so this tooth
+    # is what proves the seeded path is load-bearing and not decorative.
+    Tooth(
+        name="mutated-reason-code-kernel-identifier",
+        surface="native-kernel",
+        description=(
+            "the native-kernel surface answers the identifier-exhaustion "
+            "refusal with a different (plausible) code"
+        ),
+        relative_path="scripts/kernel-contract/native_kernel_surface.py",
+        old='KernelError::IdentifierExhausted => "identifier_exhausted",',
+        new='KernelError::IdentifierExhausted => "task_table_full",',
+        expect_case="kernel.identifier-exhausted-task-id",
+        expect_code="identifier_exhausted",
+    ),
+    # The grant's TTL horizon must NOT wrap.  A non-saturating add makes
+    # the Rust surface refuse `grant_expired` -- a code the contract no
+    # longer carries -- while the Python side accepts, so the two
+    # surfaces disagree.
+    Tooth(
+        name="grant-ttl-overflow-wraps",
+        surface="rust-authz",
+        description=(
+            "the Rust surface computes the grant's TTL horizon with a "
+            "wrapping add, so it refuses where the Python side accepts"
+        ),
+        relative_path="crates/northstar-authz/src/authz.rs",
+        old="let expires_at = binding_expires_at.min(now.saturating_add(grant_ttl_seconds));",
+        new="let expires_at = binding_expires_at.min(now + grant_ttl_seconds);",
+        expect_case="operation.authorize-run-ttl-overflow-is-capped-by-the-binding",
+        # The mutant makes the Rust surface refuse with the prose the
+        # contract NO LONGER carries, so the surface's answer is an
+        # UNMAPPED code and the case -- which expects acceptance --
+        # mismatches.  The code named here is what the mutant produces,
+        # not a code the contract defines.
+        expect_code="unmapped:authorization grant would be expired",
+    ),
 ]
 
 
@@ -267,6 +358,7 @@ def main() -> int:
                     "cargo",
                     "build",
                     "--offline",
+                    "--release",
                     "--manifest-path",
                     str(tree / "crates" / "northstar-authz" / "Cargo.toml"),
                     "--example",
@@ -305,6 +397,7 @@ def main() -> int:
                     "cargo",
                     "build",
                     "--offline",
+                    "--release",
                     "--manifest-path",
                     str(tree / "crates" / "northstar-authz" / "Cargo.toml"),
                     "--example",
