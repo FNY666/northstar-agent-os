@@ -390,8 +390,11 @@ fn evaluate(case: &BTreeMap<String, PyValue>) -> Json {
         "verify_authorization" => {
             let token = payload.get("token").and_then(PyValue::as_str).unwrap_or_default();
             let secret = secret_bytes(payload.get("secret"));
-            let now = payload.get("now").and_then(PyValue::as_int).unwrap_or_default();
-            let validation = verify_authorization(token, &secret, now);
+            // The RAW value, not a coerced one: the crate's `now`
+            // type check must fire on a bool, a float, a string or a
+            // missing value, exactly as the Python side's does.
+            let now = payload.get("now").cloned().unwrap_or(PyValue::None);
+            let validation = verify_authorization(token, &secret, &now);
             if validation.ok {
                 result("accept", Vec::new())
             } else {
@@ -406,8 +409,8 @@ fn evaluate(case: &BTreeMap<String, PyValue>) -> Json {
         "verify_binding" => {
             let token = payload.get("token").and_then(PyValue::as_str).unwrap_or_default();
             let secret = secret_bytes(payload.get("secret"));
-            let now = payload.get("now").and_then(PyValue::as_int).unwrap_or_default();
-            let validation = verify_binding(token, &secret, now);
+            let now = payload.get("now").cloned().unwrap_or(PyValue::None);
+            let validation = verify_binding(token, &secret, &now);
             if validation.ok {
                 result("accept", Vec::new())
             } else {
@@ -479,28 +482,30 @@ fn authorize_run(payload: &PyValue, op: &str) -> Json {
         let secret = secret_bytes(binding_spec.get("secret"));
         let now = binding_spec
             .get("now")
-            .and_then(PyValue::as_int)
-            .unwrap_or_else(|| payload.get("now").and_then(PyValue::as_int).unwrap_or_default());
-        let validation = verify_binding(token, &secret, now);
+            .cloned()
+            .unwrap_or_else(|| payload.get("now").cloned().unwrap_or(PyValue::None));
+        let validation = verify_binding(token, &secret, &now);
         binding_verified = validation.ok;
         binding_claims = validation.document.unwrap_or(PyValue::None);
     }
 
-    let now = payload.get("now").and_then(PyValue::as_int).unwrap_or_default();
+    // The RAW values, not coerced ones, so the crate's type checks
+    // fire and the two surfaces answer the same way.
+    let now = payload.get("now").cloned().unwrap_or(PyValue::None);
     let secret = secret_bytes(payload.get("secret"));
     let ttl = payload
         .get("grant_ttl_seconds")
-        .and_then(PyValue::as_int)
-        .unwrap_or(300);
+        .cloned()
+        .unwrap_or(PyValue::Int(northstar_authz::pyvalue::PyInt::from_i64(300)));
 
     match northstar_authz::authz::authorize_run(
         &run,
         &binding_claims,
         binding_verified,
         &policy,
-        now,
+        &now,
         &secret,
-        ttl,
+        &ttl,
     ) {
         Ok(_) => result("accept", Vec::new()),
         Err(message) => {
@@ -542,7 +547,9 @@ fn host_admission(payload: &PyValue, op: &str) -> Json {
         return result("refuse", version_codes);
     }
 
-    let now = payload.get("now").and_then(PyValue::as_int).unwrap_or_default();
+    // The RAW values, not coerced ones: the crate's type checks must
+    // fire at the seam exactly as they do on the Python side.
+    let now = payload.get("now").cloned().unwrap_or(PyValue::None);
     let secret = secret_bytes(payload.get("secret"));
     let binding_secret = match payload.get("binding_secret") {
         Some(PyValue::Str(text)) => text.as_bytes().to_vec(),
@@ -550,15 +557,15 @@ fn host_admission(payload: &PyValue, op: &str) -> Json {
     };
     let ttl = payload
         .get("grant_ttl_seconds")
-        .and_then(PyValue::as_int)
-        .unwrap_or(300);
+        .cloned()
+        .unwrap_or(PyValue::Int(northstar_authz::pyvalue::PyInt::from_i64(300)));
 
     // The binding, verified by the crate itself.
     let binding_token = payload
         .get("binding_token")
         .and_then(PyValue::as_str)
         .unwrap_or_default();
-    let verification = verify_binding(binding_token, &binding_secret, now);
+    let verification = verify_binding(binding_token, &binding_secret, &now);
     if !verification.ok {
         let codes = verification
             .errors
@@ -596,9 +603,9 @@ fn host_admission(payload: &PyValue, op: &str) -> Json {
         &binding_claims,
         true,
         &policy,
-        now,
+        &now,
         &secret,
-        ttl,
+        &ttl,
     ) {
         Ok(token) => token,
         Err(message) => {
@@ -608,7 +615,7 @@ fn host_admission(payload: &PyValue, op: &str) -> Json {
     };
 
     // The reply surface: the grant, verified.
-    let grant = verify_authorization(&grant_token, &secret, now);
+    let grant = verify_authorization(&grant_token, &secret, &now);
     if !grant.ok {
         let codes = grant
             .errors

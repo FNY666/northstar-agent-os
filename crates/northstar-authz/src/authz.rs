@@ -20,7 +20,7 @@
 use crate::b64::{self, B64Error};
 use crate::json::Json;
 use crate::pyvalue::{
-    python_strip, valid_id, validate_revision, PyValue, AUTHORIZATION_SCHEMA_VERSION,
+    python_strip, valid_id, validate_revision, PyInt, PyValue, AUTHORIZATION_SCHEMA_VERSION,
     BINDING_SCHEMA_VERSION, MAX_CAPABILITIES, MAX_CAPABILITY_CHARS, SCHEMA_VERSION,
 };
 
@@ -262,7 +262,12 @@ pub fn validate_run_request(value: &PyValue) -> Validation {
 
     match value.get("timeout_ms").and_then(PyValue::as_int) {
         Some(timeout) => {
-            if !(1_000..=300_000).contains(&timeout) {
+            // The bounds are compared as UNBOUNDED integers, so a
+            // timeout_ms beyond i64 is out of range rather than a parse
+            // failure -- which is what the Python side says.
+            let low = crate::pyvalue::PyInt::from_i64(1_000);
+            let high = crate::pyvalue::PyInt::from_i64(300_000);
+            if timeout.compare(&low) == Some(-1) || timeout.compare(&high) == Some(1) {
                 errors.push("timeout_ms is outside the permitted range".to_string());
             }
         }
@@ -407,7 +412,8 @@ pub fn validate_authorization(value: &PyValue) -> Validation {
     match value.get("expires_at").and_then(PyValue::as_int) {
         None => errors.push("expires_at must be an integer".to_string()),
         Some(expires_at) => {
-            if expires_at <= 0 {
+            // `expires_at <= 0` in Python, on an UNBOUNDED integer.
+            if !expires_at.is_positive() {
                 errors.push("expires_at must be positive".to_string());
             }
         }
@@ -450,7 +456,8 @@ pub fn validate_binding(value: &PyValue) -> Validation {
     match value.get("expires_at").and_then(PyValue::as_int) {
         None => errors.push("expires_at must be an integer".to_string()),
         Some(expires_at) => {
-            if expires_at <= 0 {
+            // `expires_at <= 0` in Python, on an UNBOUNDED integer.
+            if !expires_at.is_positive() {
                 errors.push("expires_at must be positive".to_string());
             }
         }
@@ -480,7 +487,7 @@ fn py_to_json(value: &PyValue) -> Option<Json> {
     Some(match value {
         PyValue::None => Json::Null,
         PyValue::Bool(inner) => Json::Bool(*inner),
-        PyValue::Int(inner) => Json::Int(*inner),
+        PyValue::Int(inner) => Json::BigInt(inner.clone()),
         PyValue::Float(_) => return None,
         PyValue::Str(inner) => Json::string(inner.clone()),
         PyValue::List(items) => {
@@ -557,10 +564,19 @@ fn require_secret(secret: &[u8]) -> Result<(), String> {
 /// Verify an authorization grant without returning claims on failure.
 ///
 /// Mirrors `authorization.verify_authorization`.
-pub fn verify_authorization(token: &str, secret: &[u8], now: i64) -> TokenValidation {
+pub fn verify_authorization(token: &str, secret: &[u8], now: &PyValue) -> TokenValidation {
     if secret.is_empty() {
         return TokenValidation::failed(vec!["secret must be non-empty bytes".to_string()]);
     }
+    // The `now` TYPE check, in the Python side's order: the secret,
+    // then `now`, then the token's shape.  The order decides the
+    // message a reader sees when two things are wrong at once.
+    let now = match now.as_int() {
+        Some(value) => value,
+        None => {
+            return TokenValidation::failed(vec!["now must be an integer".to_string()]);
+        }
+    };
     if token.matches('.').count() != 1 {
         return TokenValidation::failed(vec!["authorization token format is invalid".to_string()]);
     }
@@ -595,8 +611,12 @@ pub fn verify_authorization(token: &str, secret: &[u8], now: i64) -> TokenValida
     let expires_at = authorization
         .get("expires_at")
         .and_then(PyValue::as_int)
-        .unwrap_or_default();
-    if now >= expires_at {
+        .cloned()
+        .unwrap_or_else(PyInt::zero);
+    // The comparison is EXACT and UNBOUNDED, exactly as Python's
+    // `now >= authorization["expires_at"]` is: both sides are Python
+    // integers of any width.
+    if now.compare(&expires_at) != Some(-1) {
         return TokenValidation::failed(vec!["authorization is expired".to_string()]);
     }
     TokenValidation::valid(authorization)
@@ -605,10 +625,16 @@ pub fn verify_authorization(token: &str, secret: &[u8], now: i64) -> TokenValida
 /// Verify a binding token.
 ///
 /// Mirrors `binding.verify_binding`.
-pub fn verify_binding(token: &str, secret: &[u8], now: i64) -> TokenValidation {
+pub fn verify_binding(token: &str, secret: &[u8], now: &PyValue) -> TokenValidation {
     if secret.is_empty() {
         return TokenValidation::failed(vec!["secret must be non-empty bytes".to_string()]);
     }
+    let now = match now.as_int() {
+        Some(value) => value,
+        None => {
+            return TokenValidation::failed(vec!["now must be an integer".to_string()]);
+        }
+    };
     if token.matches('.').count() != 1 {
         return TokenValidation::failed(vec!["binding token format is invalid".to_string()]);
     }
@@ -638,8 +664,12 @@ pub fn verify_binding(token: &str, secret: &[u8], now: i64) -> TokenValidation {
     if !validation.ok {
         return TokenValidation::failed(validation.errors);
     }
-    let expires_at = binding.get("expires_at").and_then(PyValue::as_int).unwrap_or_default();
-    if now >= expires_at {
+    let expires_at = binding
+        .get("expires_at")
+        .and_then(PyValue::as_int)
+        .cloned()
+        .unwrap_or_else(PyInt::zero);
+    if now.compare(&expires_at) != Some(-1) {
         return TokenValidation::failed(vec!["binding is expired".to_string()]);
     }
     TokenValidation::valid(binding)
@@ -685,9 +715,9 @@ pub fn authorize_run(
     binding: &PyValue,
     binding_verified: bool,
     policy: &HostPolicy,
-    now: i64,
+    now: &PyValue,
     secret: &[u8],
-    grant_ttl_seconds: i64,
+    grant_ttl_seconds: &PyValue,
 ) -> Result<String, String> {
     // The Python side's checks, in ITS order.  The order decides which
     // message a reader sees when two things are wrong at once, and the
@@ -698,7 +728,20 @@ pub fn authorize_run(
     if let Some(first) = validation.errors.first() {
         return Err(first.clone());
     }
-    if grant_ttl_seconds <= 0 {
+    // The `now` and TTL TYPE checks, in the Python side's order: the run
+    // request, then the policy, then `now`, then the TTL's type, then
+    // the TTL's sign, then the secret, then the binding.  The order
+    // decides the message a reader sees when two things are wrong at
+    // once, and the differential harness compares the messages.
+    let now = match now.as_int() {
+        Some(value) => value,
+        None => return Err("now must be an integer".to_string()),
+    };
+    let grant_ttl_seconds = match grant_ttl_seconds.as_int() {
+        Some(value) => value,
+        None => return Err("grant_ttl_seconds must be an integer".to_string()),
+    };
+    if grant_ttl_seconds.is_zero() || grant_ttl_seconds.is_negative() {
         return Err("grant_ttl_seconds must be positive".to_string());
     }
     require_secret(secret)?;
@@ -706,8 +749,9 @@ pub fn authorize_run(
     let binding_expires_at = binding_claims
         .get("expires_at")
         .and_then(PyValue::as_int)
-        .unwrap_or_default();
-    if now >= binding_expires_at {
+        .cloned()
+        .unwrap_or_else(PyInt::zero);
+    if now.compare(&binding_expires_at) != Some(-1) {
         return Err("binding is expired".to_string());
     }
 
@@ -750,19 +794,23 @@ pub fn authorize_run(
     }
 
     // The grant's expiry is the EARLIER of the binding's expiry and the
-    // TTL horizon.  The TTL horizon is computed with a SATURATING add:
-    // `now + grant_ttl_seconds` must not wrap, because a wrapped sum
-    // would produce an expiry in the past -- a grant that is already
-    // expired -- or, in a debug build, panic outright.  The Python side
-    // uses unbounded integers and never wraps, so the saturating add is
-    // what makes the two surfaces agree.
+    // TTL horizon.
     //
-    // With a saturating add the horizon is `>= now` (the TTL is positive
-    // and `now` is not `i64::MAX`), and the binding's expiry is `>
-    // now` (the binding-expiry guard above already returned otherwise),
-    // so their minimum is `> now`.  The grant therefore CANNOT already
-    // be expired, and there is no `grant_expired` refusal to make.
-    let expires_at = binding_expires_at.min(now.saturating_add(grant_ttl_seconds));
+    // The horizon is `now + grant_ttl_seconds`, computed on UNBOUNDED
+    // integers, exactly as the Python side computes it.  The earlier
+    // version of this line used `i64::saturating_add`, which was a
+    // correction for the wrapping bug but still a BOUND: at
+    // `now == i64::MAX` the saturated sum and Python's unbounded sum
+    // differ.  The exact sum is now the sum Python computes, so the two
+    // surfaces agree on every input, including the ones that overflow
+    // a 64-bit integer.
+    //
+    // With an exact add the horizon is `> now` (the TTL is positive),
+    // and the binding's expiry is `> now` (the binding-expiry guard
+    // above already returned otherwise), so their minimum is `> now`.
+    // The grant therefore CANNOT already be expired, and there is no
+    // `grant_expired` refusal to make.
+    let expires_at = PyInt::min_of(&binding_expires_at, &now.add(grant_ttl_seconds));
     requested_set.sort();
 
     let authorization = PyValue::Dict(vec![
@@ -839,7 +887,7 @@ fn verified_binding_claims(
         require_id(&member, field)?;
     }
     match binding.get("expires_at").and_then(PyValue::as_int) {
-        Some(expires_at) if expires_at > 0 => {}
+        Some(expires_at) if expires_at.is_positive() => {}
         _ => return Err("verified binding expiry is invalid".to_string()),
     }
     Ok(binding.clone())
@@ -1044,6 +1092,7 @@ fn parse_number(chars: &[char], position: &mut usize) -> Option<PyValue> {
     if chars.get(*position) == Some(&'-') {
         *position += 1;
     }
+    let integer_start = *position;
     while let Some(c) = chars.get(*position) {
         if c.is_ascii_digit() {
             *position += 1;
@@ -1051,11 +1100,58 @@ fn parse_number(chars: &[char], position: &mut usize) -> Option<PyValue> {
             break;
         }
     }
-    if *position == start {
+    if *position == integer_start && chars.get(*position) != Some(&'.') {
         return None;
     }
+    // A float is a distinct JSON number form.  CPython's `json.loads`
+    // parses one, and the contract's validators then refuse it by NAME
+    // ("expires_at must be an integer").  A parser that treated a float
+    // as "not a number" would fail the whole DOCUMENT, which would make
+    // the case a SILENT SKIP rather than the refusal the Python side
+    // reports.
+    let mut is_float = false;
+    if chars.get(*position) == Some(&'.') {
+        is_float = true;
+        *position += 1;
+        let fraction_start = *position;
+        while let Some(c) = chars.get(*position) {
+            if c.is_ascii_digit() {
+                *position += 1;
+            } else {
+                break;
+            }
+        }
+        if *position == fraction_start {
+            return None;
+        }
+    }
+    if matches!(chars.get(*position), Some('e') | Some('E')) {
+        is_float = true;
+        *position += 1;
+        if matches!(chars.get(*position), Some('+') | Some('-')) {
+            *position += 1;
+        }
+        let exponent_start = *position;
+        while let Some(c) = chars.get(*position) {
+            if c.is_ascii_digit() {
+                *position += 1;
+            } else {
+                break;
+            }
+        }
+        if *position == exponent_start {
+            return None;
+        }
+    }
     let text: String = chars[start..*position].iter().collect();
-    text.parse::<i64>().ok().map(PyValue::Int)
+    if is_float {
+        return text.parse::<f64>().ok().map(PyValue::Float);
+    }
+    // CPython's `int` is UNBOUNDED, so the crate's integer is too.  A
+    // bounded parse would fail on a 100-digit number, and this parser
+    // treats a failure as "not a number", which would make the whole
+    // document unparseable and the case a SILENT SKIP.
+    crate::pyvalue::PyInt::parse(&text).map(PyValue::Int)
 }
 
 #[cfg(test)]
@@ -1074,7 +1170,7 @@ mod tests {
             ("workspace_id".into(), s("workspace-001")),
             ("capabilities".into(), PyValue::List(vec![s("research")])),
             ("policy_revision".into(), s("2026-09-07.r1")),
-            ("expires_at".into(), PyValue::Int(1_500)),
+            ("expires_at".into(), PyValue::Int(1_500.into())),
         ])
     }
 
@@ -1087,7 +1183,7 @@ mod tests {
     fn an_unknown_field_is_named() {
         let mut value = valid_authorization();
         if let PyValue::Dict(pairs) = &mut value {
-            pairs.push(("extra".into(), PyValue::Int(1)));
+            pairs.push(("extra".into(), PyValue::Int(1.into())));
         }
         let validation = validate_authorization(&value);
         assert_eq!(
@@ -1119,7 +1215,7 @@ mod tests {
         if let PyValue::Dict(pairs) = &mut value {
             for pair in pairs.iter_mut() {
                 if pair.0 == "expires_at" {
-                    pair.1 = PyValue::Int(0);
+                    pair.1 = PyValue::Int(0.into());
                 }
             }
         }
@@ -1193,7 +1289,7 @@ mod tests {
     fn a_signed_authorization_verifies() {
         let secret = b"authorization-test-secret";
         let token = sign_authorization(&valid_authorization(), secret).unwrap();
-        let validation = verify_authorization(&token, secret, 1_000);
+        let validation = verify_authorization(&token, secret, &PyValue::Int(1_000.into()));
         assert!(validation.ok, "{:?}", validation.errors);
     }
 
@@ -1211,7 +1307,7 @@ mod tests {
             String::from_utf8(bytes).unwrap(),
             signature
         );
-        let validation = verify_authorization(&tampered, secret, 1_000);
+        let validation = verify_authorization(&tampered, secret, &PyValue::Int(1_000.into()));
         assert!(!validation.ok);
     }
 
@@ -1219,7 +1315,7 @@ mod tests {
     fn an_expired_authorization_is_refused() {
         let secret = b"authorization-test-secret";
         let token = sign_authorization(&valid_authorization(), secret).unwrap();
-        let validation = verify_authorization(&token, secret, 1_500);
+        let validation = verify_authorization(&token, secret, &PyValue::Int(1_500.into()));
         assert_eq!(validation.errors, vec!["authorization is expired".to_string()]);
     }
 

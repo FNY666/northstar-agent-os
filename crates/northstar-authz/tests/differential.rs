@@ -260,7 +260,11 @@ fn parse_number(chars: &[char], position: &mut usize) -> Option<PyValue> {
     if is_float {
         text.parse::<f64>().ok().map(PyValue::Float)
     } else {
-        text.parse::<i64>().ok().map(PyValue::Int)
+        // CPython's `int` is unbounded, so the harness's parser is too.
+        // A bounded parse would make a huge integer unparseable, and
+        // the differential harness would then compare NOTHING for that
+        // vector -- a silent skip that looks like agreement.
+        northstar_authz::pyvalue::PyInt::parse(&text).map(PyValue::Int)
     }
 }
 
@@ -398,9 +402,9 @@ fn evaluate(vector: &PyValue) -> Json {
         }
         "verify_authorization" => {
             let secret = vector.get("secret").and_then(PyValue::as_str).unwrap_or_default();
-            let now = vector.get("now").and_then(PyValue::as_int).unwrap_or_default();
+            let now = vector.get("now").cloned().unwrap_or(PyValue::None);
             let token = payload.as_str().unwrap_or_default();
-            let validation = authz::verify_authorization(token, secret.as_bytes(), now);
+            let validation = authz::verify_authorization(token, secret.as_bytes(), &now);
             Json::object([
                 ("kind", Json::string("ok")),
                 ("valid", Json::Bool(validation.ok)),
@@ -412,9 +416,9 @@ fn evaluate(vector: &PyValue) -> Json {
         }
         "verify_binding" => {
             let secret = vector.get("secret").and_then(PyValue::as_str).unwrap_or_default();
-            let now = vector.get("now").and_then(PyValue::as_int).unwrap_or_default();
+            let now = vector.get("now").cloned().unwrap_or(PyValue::None);
             let token = payload.as_str().unwrap_or_default();
-            let validation = authz::verify_binding(token, secret.as_bytes(), now);
+            let validation = authz::verify_binding(token, secret.as_bytes(), &now);
             Json::object([
                 ("kind", Json::string("ok")),
                 ("valid", Json::Bool(validation.ok)),
@@ -426,11 +430,11 @@ fn evaluate(vector: &PyValue) -> Json {
         }
         "authorize_run" => {
             let secret = vector.get("secret").and_then(PyValue::as_str).unwrap_or_default();
-            let now = vector.get("now").and_then(PyValue::as_int).unwrap_or_default();
+            let now = vector.get("now").cloned().unwrap_or(PyValue::None);
             let ttl = vector
                 .get("grant_ttl_seconds")
-                .and_then(PyValue::as_int)
-                .unwrap_or_default();
+                .cloned()
+                .unwrap_or(PyValue::Int(northstar_authz::pyvalue::PyInt::from_i64(300)));
             let policy_spec = vector.get("policy").cloned().unwrap_or(PyValue::None);
             let revision = policy_spec
                 .get("revision")
@@ -460,16 +464,16 @@ fn evaluate(vector: &PyValue) -> Json {
                     ])
                 }
             };
-            let binding = authz::verify_binding(&token, secret.as_bytes(), now);
+            let binding = authz::verify_binding(&token, secret.as_bytes(), &now);
             let claims = binding.document.clone().unwrap_or(PyValue::None);
             match authz::authorize_run(
                 &run,
                 &claims,
                 binding.ok,
                 &policy,
-                now,
+                &now,
                 secret.as_bytes(),
-                ttl,
+                &ttl,
             ) {
                 Err(message) => Json::object([
                     ("kind", Json::string("message")),
@@ -518,7 +522,7 @@ fn py_to_json(value: &PyValue) -> Option<Json> {
     Some(match value {
         PyValue::None => Json::Null,
         PyValue::Bool(inner) => Json::Bool(*inner),
-        PyValue::Int(inner) => Json::Int(*inner),
+        PyValue::Int(inner) => Json::BigInt(inner.clone()),
         // A float has no representation in the canonical writer: CPython's
         // `repr()` and Rust's float formatting disagree in places, and the
         // contract's payloads carry none.
