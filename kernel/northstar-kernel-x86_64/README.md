@@ -75,13 +75,15 @@ FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 
 
 `tests/run-demand-page-tests.sh` 覆盖允许/拒绝的 fault 分类；`tests/run-demand-paging-qemu.sh` 让 task 2 与 root 创建的 child task 4 分别触碰相同两个虚拟页，实际验证读到零、写入保持、各自 CR3 映射到不同物理帧、PTE 的 present/user/RW/NX 位，以及 child 退出后的帧清零与回收。`tests/run-brk-tests.sh` 覆盖 break 转换、非页对齐边界及批量释放计划；`tests/run-brk-qemu.sh` 实测查询、非法请求回滚、跨页读写、缩堆后重扩读零、task/child 的同虚拟地址隔离、child 帧回收，以及缩堆后访问被拒并作为用户 #PF 隔离。当前堆仍严格限于预留的 16 页和单层 2 MiB 用户映射窗口；没有通用堆分配器、`mmap`、按需文件映射、写时复制、换页或超出窗口的扩展。
 
-## PCI 与原始 Ethernet
+## PCI、Ethernet 与基础 IPv4 网络
 
 `src/pci.rs` 通过 x86 PCI configuration mechanism 1（CF8/CFC）读取配置空间，扫描全部 256 个 bus、每 bus 32 个 device，并只在 function 0 标记 multifunction 时继续探测 functions 1–7。`src/e1000.rs` 只支持 QEMU Intel 82540EM（`8086:100e`）及 32-bit memory BAR0；驱动为 BAR 建立 supervisor-only、PCD/PWT uncached identity mapping，启用 PCI memory/bus-master，初始化固定静态 DMA 区域中的 8-entry TX/RX descriptor rings 和有界 packet buffers。收发使用轮询与固定上限等待，不启用 NIC IRQ；无设备时默认 OS 启动继续，测试模式会单独验证设备缺失。
 
-当前协议层是 **Ethernet II 原始帧**：最大帧 1514 bytes（14-byte header + 1500-byte MTU，不含线上 FCS；RX 剥离、TX 由网卡生成 FCS）。帧边界校验、ring ownership、RX descriptor 错误/缓冲区不足和 TX 完成超时均返回有界错误。驱动是内核内部接口，不向 CPL3 暴露 syscall；目前没有 ARP、IPv4/IPv6、ICMP、UDP、TCP、VLAN、路由或通用网络栈，因此不等同于 IP/TCP 联网。
+`src/network.rs` 在 Ethernet II 上实现无动态分配的 ARP、静态 IPv4 和 ICMPv4 echo：ARP 邻居表固定 8 项，满时按轮替槽替换；有效 ARP 请求/定向回复才会学习地址。IPv4 检查 version、IHL、总长度与头校验和，拒绝保留/分片标志及非零分片偏移；只处理目的地址为本机的 IPv4，不转发、不分片。ICMP 校验整个消息的 checksum，支持 echo request/reply 并保留 identifier、sequence 与 payload。单个 Ethernet frame 上限 1514 bytes（14-byte header + 1500-byte MTU，不含 FCS）；最大 ICMP echo payload 为 1472 bytes，短帧按 60 bytes 补零。当前静态地址只覆盖同链路直连邻居，没有 DHCP、网关/路由、ARP 老化、IPv6、UDP、TCP 或 VLAN。
 
-`tests/run-pci-network-tests.sh` 用 host 测试验证 mechanism-1 地址字段与越界拒绝、多功能枚举、bus 255、短/超 MTU 帧、短输出缓冲区、ring 满/非法完成/回绕。`tests/run-e1000-qemu.sh` 运行 BIOS/QEMU 集成矩阵：无网卡时 PCI scan 明确报告 absent；两个隔离 QEMU 节点以 socket netdev 互连，交换 EtherType `0x88b5` 的 12 个确定性 payload（包含 60-byte 与 1514-byte 帧），双向逐字节匹配并验证 8-entry DMA rings 回绕；第三场景通过 QMP 将链路置 down，验证 `link=down` 与有界 RX timeout。两节点测试每节点至少收发 24 帧，串口记录精确匹配及 ring-wrap 计数。
+网络 stack 是内核内部 Rust 接口；目前由 e1000 双节点集成测试轮询调用，普通启动没有常驻网络轮询服务，也没有向 CPL3 暴露网络 syscall。它验证了通过 e1000 收发 ARP/IPv4/ICMPv4 帧，不代表应用程序已经具备通用 IP/TCP 联网能力。e1000 仍只支持 QEMU Intel 82540EM（`8086:100e`）及已述 32-bit memory BAR0；DMA rings 和轮询等待保持固定容量/上限。
+
+`tests/run-pci-network-tests.sh` 的 host cases 覆盖 mechanism-1、多功能枚举、bus 255、Ethernet 边界、IPv4 version/IHL/总长/头 checksum/分片、ICMP checksum、ARP 字段、8 项邻居缓存上限/替换、echo payload 与输出缓冲区/MTU 上限。`tests/run-e1000-qemu.sh` 运行 BIOS/QEMU 集成矩阵：无网卡 absent；两个 Northstar OS 实例以 socket netdev 互连，先交换 EtherType `0x88b5` 的确定性 raw frame 并验证 DMA rings 回绕，再通过 ARP request/reply 学习各自静态 `192.0.2.1`、`192.0.2.2`，双向发送 ICMPv4 echo 并逐项核验 payload、IPv4/ICMP checksum；两端还把错误 IPv4 header checksum、错误 ICMP checksum 与分片帧实际发给 peer 并验证丢弃，并对不存在的 `192.0.2.99` 验证 40,000 次轮询、4 次 ARP 请求后的有界未解析状态；第三场景通过 QMP 将链路置 down 并验证有界 RX timeout。测试协议明确为 Ethernet II、ARP、IPv4（未分片）与 ICMPv4 echo，不含 UDP/TCP。
 
 ## 硬件加载与隔离路径
 

@@ -200,7 +200,11 @@ fn run_pair(info: DeviceInfo) -> ! {
     crate::serial_write(b" rx_errors=");
     crate::serial_write_u32(rx_errors as u32);
     crate::serial_write(b"\r\n");
-    crate::serial_write(b"NORTHSTAR_E1000_TWO_NODE_OK protocol=raw_ethernet ethertype=0x88b5 nodes=2 tx_rx=bidirectional payload_match=exact ip=0 tcp=0\r\n");
+    run_network_pair(info.mac, peer);
+    crate::serial_write(b"NORTHSTAR_E1000_TWO_NODE_OK protocol=raw_ethernet ethertype=0x88b5 nodes=2 tx_rx=bidirectional payload_match=exact\r\n");
+    crate::serial_write(
+        b"NORTHSTAR_NET_STACK_OK protocols=arp,ipv4,icmpv4 static_ipv4=1 udp=0 tcp=0\r\n",
+    );
     crate::serial_write(b"NORTHSTAR_E1000_TEST_OK scenario=pair\r\n");
     crate::exit_qemu(0x10)
 }
@@ -392,4 +396,346 @@ fn fail_message(reason: &[u8]) -> ! {
     crate::serial_write(reason);
     crate::serial_write(b"\r\n");
     crate::exit_qemu(0x11)
+}
+
+const NETWORK_ARP_POLL_LIMIT: usize = 500_000;
+const NETWORK_ARP_RETRY_POLLS: usize = 25_000;
+const NETWORK_PING_POLL_LIMIT: usize = 300_000;
+const NETWORK_MALFORMED_POLL_LIMIT: usize = 200_000;
+const NETWORK_ABSENT_POLL_LIMIT: usize = 40_000;
+const NETWORK_ABSENT_RETRY_POLLS: usize = 10_000;
+const NETWORK_ICMP_SEQUENCE: u16 = 7;
+const NETWORK_TEST_PAYLOAD_MAGIC: &[u8; 16] = b"NSTAR-ICMP-ECHO!";
+
+enum NetworkTestError {
+    Device(Error),
+    Protocol(crate::network::ProtocolError),
+}
+
+fn network_ip_for_mac(mac: [u8; 6]) -> Option<[u8; 4]> {
+    match mac[5] {
+        1 => Some([192, 0, 2, 1]),
+        2 => Some([192, 0, 2, 2]),
+        _ => None,
+    }
+}
+
+fn network_test_error(error: NetworkTestError) -> ! {
+    crate::serial_write(b"NORTHSTAR_NET_TEST_FAIL reason=");
+    match error {
+        NetworkTestError::Device(error) => write_error(error),
+        NetworkTestError::Protocol(error) => crate::serial_write(match error {
+            crate::network::ProtocolError::Ethernet(FrameError::TruncatedHeader) => {
+                b"ethernet_truncated"
+            }
+            crate::network::ProtocolError::Ethernet(FrameError::Oversize) => b"ethernet_oversize",
+            crate::network::ProtocolError::Ethernet(FrameError::DestinationBufferTooSmall) => {
+                b"ethernet_output_small"
+            }
+            crate::network::ProtocolError::ArpTruncated => b"arp_truncated",
+            crate::network::ProtocolError::ArpUnsupportedHardware => b"arp_hardware_type",
+            crate::network::ProtocolError::ArpUnsupportedProtocol => b"arp_protocol_type",
+            crate::network::ProtocolError::ArpInvalidAddressLengths => b"arp_address_lengths",
+            crate::network::ProtocolError::ArpUnsupportedOperation => b"arp_operation",
+            crate::network::ProtocolError::ArpInvalidSourceMac => b"arp_source_mac",
+            crate::network::ProtocolError::ArpInvalidSourceIp => b"arp_source_ip",
+            crate::network::ProtocolError::Ipv4Truncated => b"ipv4_truncated",
+            crate::network::ProtocolError::Ipv4InvalidVersion => b"ipv4_version",
+            crate::network::ProtocolError::Ipv4InvalidHeaderLength => b"ipv4_ihl",
+            crate::network::ProtocolError::Ipv4InvalidTotalLength => b"ipv4_total_length",
+            crate::network::ProtocolError::Ipv4HeaderChecksum => b"ipv4_checksum",
+            crate::network::ProtocolError::Ipv4FragmentsUnsupported => b"ipv4_fragment",
+            crate::network::ProtocolError::IcmpTruncated => b"icmp_truncated",
+            crate::network::ProtocolError::IcmpChecksum => b"icmp_checksum",
+            crate::network::ProtocolError::OutputBufferTooSmall => b"output_small",
+            crate::network::ProtocolError::ArpCacheMiss => b"arp_cache_miss",
+            crate::network::ProtocolError::PayloadTooLarge => b"payload_oversize",
+        }),
+    }
+    crate::serial_write(b"\r\n");
+    crate::exit_qemu(0x11)
+}
+
+fn poll_network_frame(
+    stack: &mut crate::network::NetworkStack,
+    receive: &mut [u8; MAX_ETHERNET_FRAME_BYTES],
+    transmit: &mut [u8; MAX_ETHERNET_FRAME_BYTES],
+) -> Result<Option<(usize, crate::network::FrameKind)>, NetworkTestError> {
+    let length = match e1000::receive_frame(receive) {
+        Ok(Some(length)) => length,
+        Ok(None) => return Ok(None),
+        Err(error) => return Err(NetworkTestError::Device(error)),
+    };
+    let outcome = stack
+        .process_frame(&receive[..length], transmit)
+        .map_err(NetworkTestError::Protocol)?;
+    if let Some(response_length) = outcome.response_len {
+        e1000::send_frame(&transmit[..response_length]).map_err(NetworkTestError::Device)?;
+    }
+    Ok(Some((length, outcome.kind)))
+}
+
+fn run_network_pair(local_mac: [u8; 6], peer_mac: [u8; 6]) {
+    let Some(local_ip) = network_ip_for_mac(local_mac) else {
+        fail_message(b"network_unexpected_local_mac");
+    };
+    let Some(peer_ip) = network_ip_for_mac(peer_mac) else {
+        fail_message(b"network_unexpected_peer_mac");
+    };
+    let mut stack = crate::network::NetworkStack::new(local_mac, local_ip);
+    let mut receive = [0u8; MAX_ETHERNET_FRAME_BYTES];
+    let mut transmit = [0u8; MAX_ETHERNET_FRAME_BYTES];
+    let mut saw_peer_request = false;
+    let mut saw_peer_reply = false;
+    for poll in 0..NETWORK_ARP_POLL_LIMIT {
+        if poll % NETWORK_ARP_RETRY_POLLS == 0 {
+            let length = stack
+                .build_arp_request(peer_ip, &mut transmit)
+                .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+            e1000::send_frame(&transmit[..length])
+                .unwrap_or_else(|error| network_test_error(NetworkTestError::Device(error)));
+        }
+        match poll_network_frame(&mut stack, &mut receive, &mut transmit) {
+            Ok(Some((_, crate::network::FrameKind::ArpRequest))) => saw_peer_request = true,
+            Ok(Some((_, crate::network::FrameKind::ArpReply))) => saw_peer_reply = true,
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => network_test_error(error),
+        }
+        if saw_peer_request && saw_peer_reply && stack.arp_lookup(peer_ip) == Some(peer_mac) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !saw_peer_request || !saw_peer_reply || stack.arp_lookup(peer_ip) != Some(peer_mac) {
+        crate::serial_write(b"NORTHSTAR_NET_ARP_TIMEOUT ip=");
+        crate::serial_write_u32(peer_ip[3] as u32);
+        crate::serial_write(b" request=");
+        crate::serial_write(if saw_peer_request { b"1" } else { b"0" });
+        crate::serial_write(b" reply=");
+        crate::serial_write(if saw_peer_reply { b"1" } else { b"0" });
+        crate::serial_write(b" polls=");
+        crate::serial_write_u32(NETWORK_ARP_POLL_LIMIT as u32);
+        crate::serial_write(b"\r\n");
+        crate::exit_qemu(0x11);
+    }
+    crate::serial_write(b"NORTHSTAR_NET_ARP_OK request_reply=1 cache_entries=");
+    crate::serial_write_u32(stack.arp_cache_len() as u32);
+    crate::serial_write(b" cache_capacity=");
+    crate::serial_write_u32(stack.arp_cache_capacity() as u32);
+    crate::serial_write(b"\r\n");
+
+    let identifier = 0x4e00 | local_mac[5] as u16;
+    let peer_identifier = 0x4e00 | peer_mac[5] as u16;
+    let payload = network_test_payload(local_ip);
+    let ping_length = stack
+        .build_echo_request(
+            peer_ip,
+            identifier,
+            NETWORK_ICMP_SEQUENCE,
+            &payload,
+            &mut transmit,
+        )
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+    e1000::send_frame(&transmit[..ping_length])
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Device(error)));
+    let peer_payload = network_test_payload(peer_ip);
+    let mut saw_peer_echo = false;
+    let mut saw_local_reply = false;
+    for _ in 0..NETWORK_PING_POLL_LIMIT {
+        match poll_network_frame(&mut stack, &mut receive, &mut transmit) {
+            Ok(Some((length, crate::network::FrameKind::IcmpEchoRequest))) => {
+                if !validate_echo_frame(
+                    &receive[..length],
+                    local_mac,
+                    peer_mac,
+                    peer_ip,
+                    local_ip,
+                    8,
+                    peer_identifier,
+                    NETWORK_ICMP_SEQUENCE,
+                    &peer_payload,
+                ) {
+                    fail_message(b"network_peer_echo_request_mismatch");
+                }
+                saw_peer_echo = true;
+            }
+            Ok(Some((length, crate::network::FrameKind::IcmpEchoReply))) => {
+                if !validate_echo_frame(
+                    &receive[..length],
+                    local_mac,
+                    peer_mac,
+                    peer_ip,
+                    local_ip,
+                    0,
+                    identifier,
+                    NETWORK_ICMP_SEQUENCE,
+                    &payload,
+                ) {
+                    fail_message(b"network_echo_reply_mismatch");
+                }
+                saw_local_reply = true;
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => network_test_error(error),
+        }
+        if saw_peer_echo && saw_local_reply {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !saw_peer_echo || !saw_local_reply {
+        crate::serial_write(b"NORTHSTAR_NET_ICMP_TIMEOUT peer_request=");
+        crate::serial_write(if saw_peer_echo { b"1" } else { b"0" });
+        crate::serial_write(b" reply=");
+        crate::serial_write(if saw_local_reply { b"1" } else { b"0" });
+        crate::serial_write(b" polls=");
+        crate::serial_write_u32(NETWORK_PING_POLL_LIMIT as u32);
+        crate::serial_write(b"\r\n");
+        crate::exit_qemu(0x11);
+    }
+    crate::serial_write(b"NORTHSTAR_NET_IPV4_ICMP_OK source=static payload=verified ip_checksum=valid icmp_checksum=valid udp=0 tcp=0\r\n");
+
+    send_malformed_network_frames(&mut stack, peer_ip, &mut transmit);
+    let mut malformed_mask = 0u8;
+    for _ in 0..NETWORK_MALFORMED_POLL_LIMIT {
+        match e1000::receive_frame(&mut receive) {
+            Ok(Some(length)) => match stack.process_frame(&receive[..length], &mut transmit) {
+                Err(crate::network::ProtocolError::Ipv4HeaderChecksum) => malformed_mask |= 1,
+                Err(crate::network::ProtocolError::IcmpChecksum) => malformed_mask |= 2,
+                Err(crate::network::ProtocolError::Ipv4FragmentsUnsupported) => malformed_mask |= 4,
+                Err(error) => network_test_error(NetworkTestError::Protocol(error)),
+                Ok(_) => fail_message(b"malformed_network_frame_accepted"),
+            },
+            Ok(None) => {}
+            Err(error) => network_test_error(NetworkTestError::Device(error)),
+        }
+        if malformed_mask == 7 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if malformed_mask != 7 {
+        crate::serial_write(b"NORTHSTAR_NET_MALFORMED_TIMEOUT mask=");
+        crate::serial_write_hex(malformed_mask as u64);
+        crate::serial_write(b"\r\n");
+        crate::exit_qemu(0x11);
+    }
+    crate::serial_write(
+        b"NORTHSTAR_NET_MALFORMED_OK ipv4_checksum=drop icmp_checksum=drop fragment=drop\r\n",
+    );
+
+    let absent_ip = [192, 0, 2, 99];
+    let mut unexpected_reply = false;
+    for poll in 0..NETWORK_ABSENT_POLL_LIMIT {
+        if poll % NETWORK_ABSENT_RETRY_POLLS == 0 {
+            let length = stack
+                .build_arp_request(absent_ip, &mut transmit)
+                .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+            e1000::send_frame(&transmit[..length])
+                .unwrap_or_else(|error| network_test_error(NetworkTestError::Device(error)));
+        }
+        match poll_network_frame(&mut stack, &mut receive, &mut transmit) {
+            Ok(Some((_, crate::network::FrameKind::ArpReply))) => unexpected_reply = true,
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => network_test_error(error),
+        }
+        if unexpected_reply {
+            fail_message(b"absent_peer_unexpected_arp_reply");
+        }
+        if stack.arp_lookup(absent_ip).is_some() {
+            fail_message(b"absent_peer_entered_arp_cache");
+        }
+        core::hint::spin_loop();
+    }
+    e1000::drain_tx().unwrap_or_else(|error| network_test_error(NetworkTestError::Device(error)));
+    crate::serial_write(b"NORTHSTAR_NET_ABSENT_PEER_TIMEOUT polls=");
+    crate::serial_write_u32(NETWORK_ABSENT_POLL_LIMIT as u32);
+    crate::serial_write(b" retries=");
+    crate::serial_write_u32((NETWORK_ABSENT_POLL_LIMIT / NETWORK_ABSENT_RETRY_POLLS) as u32);
+    crate::serial_write(b" result=bounded_no_cache\r\n");
+}
+
+fn network_test_payload(source_ip: [u8; 4]) -> [u8; 32] {
+    let mut payload = [0u8; 32];
+    payload[..NETWORK_TEST_PAYLOAD_MAGIC.len()].copy_from_slice(NETWORK_TEST_PAYLOAD_MAGIC);
+    payload[16..20].copy_from_slice(&source_ip);
+    payload[20..22].copy_from_slice(&NETWORK_ICMP_SEQUENCE.to_be_bytes());
+    for (index, byte) in payload[22..].iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(17).wrapping_add(source_ip[3]);
+    }
+    payload
+}
+
+fn validate_echo_frame(
+    frame: &[u8],
+    local_mac: [u8; 6],
+    peer_mac: [u8; 6],
+    source_ip: [u8; 4],
+    destination_ip: [u8; 4],
+    kind: u8,
+    identifier: u16,
+    sequence: u16,
+    expected_payload: &[u8],
+) -> bool {
+    let Ok(ethernet) = crate::network::parse_ethernet_header(frame) else {
+        return false;
+    };
+    if ethernet.destination != local_mac
+        || ethernet.source != peer_mac
+        || ethernet.ether_type != crate::network::ETHERNET_TYPE_IPV4
+    {
+        return false;
+    }
+    let Ok(ip) = crate::network::parse_ipv4_packet(&frame[crate::network::ETHERNET_HEADER_BYTES..])
+    else {
+        return false;
+    };
+    if ip.source != source_ip
+        || ip.destination != destination_ip
+        || ip.protocol != 1
+        || crate::network::internet_checksum(&frame[14..34]) != 0
+    {
+        return false;
+    }
+    let Ok(icmp) = crate::network::parse_icmp_packet(ip.payload) else {
+        return false;
+    };
+    icmp.kind == kind
+        && icmp.code == 0
+        && icmp.identifier == identifier
+        && icmp.sequence == sequence
+        && icmp.payload == expected_payload
+        && crate::network::internet_checksum(ip.payload) == 0
+}
+
+fn send_malformed_network_frames(
+    stack: &crate::network::NetworkStack,
+    peer_ip: [u8; 4],
+    transmit: &mut [u8; MAX_ETHERNET_FRAME_BYTES],
+) {
+    let identifier = 0x7f00 | stack.local_mac()[5] as u16;
+    let length = stack
+        .build_echo_request(peer_ip, identifier, 31, b"bad-ipv4-checksum", transmit)
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+    transmit[24] ^= 1;
+    e1000::send_frame(&transmit[..length])
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Device(error)));
+
+    let length = stack
+        .build_echo_request(peer_ip, identifier, 32, b"bad-icmp-checksum", transmit)
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+    transmit[14 + crate::network::IPV4_HEADER_BYTES + 2] ^= 1;
+    e1000::send_frame(&transmit[..length])
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Device(error)));
+
+    let length = stack
+        .build_echo_request(peer_ip, identifier, 33, b"unsupported-fragment", transmit)
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+    let ip = &mut transmit[14..14 + crate::network::IPV4_HEADER_BYTES];
+    ip[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+    ip[10..12].fill(0);
+    let checksum = crate::network::internet_checksum(ip);
+    ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+    e1000::send_frame(&transmit[..length])
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Device(error)));
 }

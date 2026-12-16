@@ -203,3 +203,347 @@ fn tx_ring_wraps_repeatedly_without_losing_ownership() {
 
 #[allow(dead_code)]
 fn _device_type_remains_plain_data(_: PciDevice) {}
+
+fn valid_icmp(kind: u8, identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    let mut icmp = vec![0u8; network::ICMP_HEADER_BYTES + payload.len()];
+    icmp[0] = kind;
+    icmp[4..6].copy_from_slice(&identifier.to_be_bytes());
+    icmp[6..8].copy_from_slice(&sequence.to_be_bytes());
+    icmp[8..].copy_from_slice(payload);
+    let checksum = network::internet_checksum(&icmp);
+    icmp[2..4].copy_from_slice(&checksum.to_be_bytes());
+    icmp
+}
+
+fn valid_ipv4(source: [u8; 4], destination: [u8; 4], protocol: u8, payload: &[u8]) -> Vec<u8> {
+    let total = network::IPV4_HEADER_BYTES + payload.len();
+    let mut packet = vec![0u8; total];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    packet[4..6].copy_from_slice(&7u16.to_be_bytes());
+    packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = protocol;
+    packet[12..16].copy_from_slice(&source);
+    packet[16..20].copy_from_slice(&destination);
+    let checksum = network::internet_checksum(&packet[..network::IPV4_HEADER_BYTES]);
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    packet[network::IPV4_HEADER_BYTES..].copy_from_slice(payload);
+    packet
+}
+
+fn ethernet_frame(destination: [u8; 6], source: [u8; 6], ether_type: u16, body: &[u8]) -> Vec<u8> {
+    let length =
+        (network::ETHERNET_HEADER_BYTES + body.len()).max(network::MIN_ETHERNET_FRAME_BYTES);
+    let mut frame = vec![0u8; length];
+    frame[..6].copy_from_slice(&destination);
+    frame[6..12].copy_from_slice(&source);
+    frame[12..14].copy_from_slice(&ether_type.to_be_bytes());
+    frame[14..14 + body.len()].copy_from_slice(body);
+    frame
+}
+
+fn valid_arp(
+    operation: u16,
+    sender_mac: [u8; 6],
+    sender_ip: [u8; 4],
+    target_mac: [u8; 6],
+    target_ip: [u8; 4],
+) -> Vec<u8> {
+    let mut body = vec![0u8; network::ARP_PACKET_BYTES];
+    body[0..2].copy_from_slice(&1u16.to_be_bytes());
+    body[2..4].copy_from_slice(&network::ETHERNET_TYPE_IPV4.to_be_bytes());
+    body[4] = 6;
+    body[5] = 4;
+    body[6..8].copy_from_slice(&operation.to_be_bytes());
+    body[8..14].copy_from_slice(&sender_mac);
+    body[14..18].copy_from_slice(&sender_ip);
+    body[18..24].copy_from_slice(&target_mac);
+    body[24..28].copy_from_slice(&target_ip);
+    ethernet_frame(
+        if operation == 1 {
+            network::BROADCAST_MAC
+        } else {
+            target_mac
+        },
+        sender_mac,
+        network::ETHERNET_TYPE_ARP,
+        &body,
+    )
+}
+
+#[test]
+fn ipv4_parser_checks_version_ihl_total_length_checksum_and_fragments() {
+    let packet = valid_ipv4([192, 0, 2, 1], [192, 0, 2, 2], 1, &[1, 2, 3]);
+    let parsed = network::parse_ipv4_packet(&packet).unwrap();
+    assert_eq!(parsed.source, [192, 0, 2, 1]);
+    assert_eq!(parsed.destination, [192, 0, 2, 2]);
+    assert_eq!(parsed.payload, &[1, 2, 3]);
+    assert_eq!(network::internet_checksum(&packet[..20]), 0);
+    assert_eq!(
+        network::parse_ipv4_packet(&packet[..19]),
+        Err(network::ProtocolError::Ipv4Truncated)
+    );
+    let mut bad = packet.clone();
+    bad[0] = 0x65;
+    assert_eq!(
+        network::parse_ipv4_packet(&bad),
+        Err(network::ProtocolError::Ipv4InvalidVersion)
+    );
+    bad = packet.clone();
+    bad[0] = 0x44;
+    assert_eq!(
+        network::parse_ipv4_packet(&bad),
+        Err(network::ProtocolError::Ipv4InvalidHeaderLength)
+    );
+    bad = packet.clone();
+    bad[2..4].copy_from_slice(&19u16.to_be_bytes());
+    assert_eq!(
+        network::parse_ipv4_packet(&bad),
+        Err(network::ProtocolError::Ipv4InvalidTotalLength)
+    );
+    bad = packet.clone();
+    bad[2..4].copy_from_slice(&99u16.to_be_bytes());
+    assert_eq!(
+        network::parse_ipv4_packet(&bad),
+        Err(network::ProtocolError::Ipv4InvalidTotalLength)
+    );
+    bad = packet.clone();
+    bad[8] ^= 1;
+    assert_eq!(
+        network::parse_ipv4_packet(&bad),
+        Err(network::ProtocolError::Ipv4HeaderChecksum)
+    );
+    bad = packet.clone();
+    bad[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+    bad[10..12].fill(0);
+    let checksum = network::internet_checksum(&bad[..20]);
+    bad[10..12].copy_from_slice(&checksum.to_be_bytes());
+    assert_eq!(
+        network::parse_ipv4_packet(&bad),
+        Err(network::ProtocolError::Ipv4FragmentsUnsupported)
+    );
+}
+
+#[test]
+fn icmp_parser_checks_short_and_corrupt_messages_including_odd_payloads() {
+    let good = valid_icmp(8, 0x1234, 9, &[0xa1, 0xb2, 0xc3]);
+    let parsed = network::parse_icmp_packet(&good).unwrap();
+    assert_eq!(
+        (parsed.kind, parsed.code, parsed.identifier, parsed.sequence),
+        (8, 0, 0x1234, 9)
+    );
+    assert_eq!(parsed.payload, &[0xa1, 0xb2, 0xc3]);
+    assert_eq!(network::internet_checksum(&good), 0);
+    assert_eq!(
+        network::parse_icmp_packet(&good[..7]),
+        Err(network::ProtocolError::IcmpTruncated)
+    );
+    let mut bad = good;
+    bad[8] ^= 0x80;
+    assert_eq!(
+        network::parse_icmp_packet(&bad),
+        Err(network::ProtocolError::IcmpChecksum)
+    );
+}
+
+#[test]
+fn arp_parser_rejects_truncation_and_invalid_fields() {
+    let valid = valid_arp(
+        1,
+        [0x52, 0x54, 0, 1, 2, 3],
+        [192, 0, 2, 3],
+        [0; 6],
+        [192, 0, 2, 1],
+    );
+    assert!(network::parse_arp_packet(&valid[14..]).is_ok());
+    assert_eq!(
+        network::parse_arp_packet(&valid[14..20]),
+        Err(network::ProtocolError::ArpTruncated)
+    );
+    let mut bad = valid[14..].to_vec();
+    bad[1] = 2;
+    assert_eq!(
+        network::parse_arp_packet(&bad),
+        Err(network::ProtocolError::ArpUnsupportedHardware)
+    );
+    bad = valid[14..].to_vec();
+    bad[3] = 0x86;
+    assert_eq!(
+        network::parse_arp_packet(&bad),
+        Err(network::ProtocolError::ArpUnsupportedProtocol)
+    );
+    bad = valid[14..].to_vec();
+    bad[4] = 5;
+    assert_eq!(
+        network::parse_arp_packet(&bad),
+        Err(network::ProtocolError::ArpInvalidAddressLengths)
+    );
+    bad = valid[14..].to_vec();
+    bad[7] = 3;
+    assert_eq!(
+        network::parse_arp_packet(&bad),
+        Err(network::ProtocolError::ArpUnsupportedOperation)
+    );
+}
+
+#[test]
+fn arp_cache_is_fixed_capacity_and_replaces_entries_round_robin() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let local_ip = [192, 0, 2, 1];
+    let mut stack = network::NetworkStack::new(local_mac, local_ip);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    for index in 2..=(network::ARP_CACHE_CAPACITY as u8 + 1) {
+        let ip = [192, 0, 2, index];
+        let mac = [0x52, 0x54, 0, 0, 0, index];
+        let frame = valid_arp(1, mac, ip, [0; 6], local_ip);
+        stack.process_frame(&frame, &mut output).unwrap();
+    }
+    assert_eq!(stack.arp_cache_len(), network::ARP_CACHE_CAPACITY);
+    assert_eq!(
+        stack.arp_lookup([192, 0, 2, 2]),
+        Some([0x52, 0x54, 0, 0, 0, 2])
+    );
+    let ip = [192, 0, 2, 99];
+    let mac = [0x52, 0x54, 0, 0, 0, 99];
+    let frame = valid_arp(1, mac, ip, [0; 6], local_ip);
+    stack.process_frame(&frame, &mut output).unwrap();
+    assert_eq!(stack.arp_cache_len(), network::ARP_CACHE_CAPACITY);
+    assert_eq!(stack.arp_lookup([192, 0, 2, 2]), None);
+    assert_eq!(stack.arp_lookup(ip), Some(mac));
+}
+
+#[test]
+fn static_arp_and_icmp_echo_round_trip_validates_checksums_and_payload() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let mut local = network::NetworkStack::new(local_mac, local_ip);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    assert_eq!(
+        local.build_echo_request(peer_ip, 0x77, 3, b"pre-arp", &mut output),
+        Err(network::ProtocolError::ArpCacheMiss)
+    );
+    let request = valid_arp(1, peer_mac, peer_ip, [0; 6], local_ip);
+    let outcome = local.process_frame(&request, &mut output).unwrap();
+    assert_eq!(outcome.kind, network::FrameKind::ArpRequest);
+    let arp_reply = output[..outcome.response_len.unwrap()].to_vec();
+    let ethernet = network::parse_ethernet_header(&arp_reply).unwrap();
+    assert_eq!(
+        (ethernet.destination, ethernet.source, ethernet.ether_type),
+        (peer_mac, local_mac, network::ETHERNET_TYPE_ARP)
+    );
+    let arp = network::parse_arp_packet(&arp_reply[14..]).unwrap();
+    assert_eq!(
+        (arp.operation, arp.sender_ip, arp.target_ip),
+        (2, local_ip, peer_ip)
+    );
+    assert_eq!(local.arp_lookup(peer_ip), Some(peer_mac));
+
+    let payload = b"Northstar ICMP payload / checksum";
+    let request_len = local
+        .build_echo_request(peer_ip, 0x77, 3, payload, &mut output)
+        .unwrap();
+    let echo_request = output[..request_len].to_vec();
+    let ip = network::parse_ipv4_packet(&echo_request[14..]).unwrap();
+    assert_eq!(network::internet_checksum(&echo_request[14..34]), 0);
+    let icmp = network::parse_icmp_packet(ip.payload).unwrap();
+    assert_eq!(network::internet_checksum(ip.payload), 0);
+    assert_eq!(
+        (icmp.kind, icmp.identifier, icmp.sequence, icmp.payload),
+        (8, 0x77, 3, payload.as_slice())
+    );
+    let mut peer = network::NetworkStack::new(peer_mac, peer_ip);
+    let outcome = peer.process_frame(&echo_request, &mut output).unwrap();
+    assert_eq!(outcome.kind, network::FrameKind::IcmpEchoRequest);
+    let echo_reply = output[..outcome.response_len.unwrap()].to_vec();
+    let ethernet = network::parse_ethernet_header(&echo_reply).unwrap();
+    assert_eq!(
+        (ethernet.destination, ethernet.source),
+        (local_mac, peer_mac)
+    );
+    let ip = network::parse_ipv4_packet(&echo_reply[14..]).unwrap();
+    assert_eq!(
+        (ip.source, ip.destination, ip.protocol),
+        (peer_ip, local_ip, 1)
+    );
+    assert_eq!(network::internet_checksum(&echo_reply[14..34]), 0);
+    let icmp = network::parse_icmp_packet(ip.payload).unwrap();
+    assert_eq!(network::internet_checksum(ip.payload), 0);
+    assert_eq!(
+        (icmp.kind, icmp.code, icmp.identifier, icmp.sequence),
+        (0, 0, 0x77, 3)
+    );
+    assert_eq!(icmp.payload, payload);
+    assert_eq!(
+        local.process_frame(&echo_reply, &mut output).unwrap().kind,
+        network::FrameKind::IcmpEchoReply
+    );
+}
+
+#[test]
+fn process_frame_rejects_mismatched_arp_source_and_invalid_icmp_checksum() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let mut stack = network::NetworkStack::new(local_mac, local_ip);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    let mut arp = valid_arp(1, peer_mac, peer_ip, [0; 6], local_ip);
+    arp[6] ^= 2;
+    assert_eq!(
+        stack.process_frame(&arp, &mut output),
+        Err(network::ProtocolError::ArpInvalidSourceMac)
+    );
+    let mut icmp = valid_icmp(8, 1, 2, b"bad");
+    icmp[8] ^= 1;
+    let ip = valid_ipv4(peer_ip, local_ip, 1, &icmp);
+    let frame = ethernet_frame(local_mac, peer_mac, network::ETHERNET_TYPE_IPV4, &ip);
+    assert_eq!(
+        stack.process_frame(&frame, &mut output),
+        Err(network::ProtocolError::IcmpChecksum)
+    );
+}
+
+#[test]
+fn ipv4_and_ethernet_egress_reject_oversize_and_short_output_buffers() {
+    let mut oversized = vec![0u8; network::ETHERNET_MTU + 1];
+    oversized[0] = 0x45;
+    oversized[2..4].copy_from_slice(&((network::ETHERNET_MTU + 1) as u16).to_be_bytes());
+    oversized[8] = 64;
+    oversized[9] = 1;
+    let checksum = network::internet_checksum(&oversized[..network::IPV4_HEADER_BYTES]);
+    oversized[10..12].copy_from_slice(&checksum.to_be_bytes());
+    assert_eq!(
+        network::parse_ipv4_packet(&oversized),
+        Err(network::ProtocolError::Ipv4InvalidTotalLength)
+    );
+
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let mut stack = network::NetworkStack::new(local_mac, local_ip);
+    let mut short = [0xa5; network::MIN_ETHERNET_FRAME_BYTES - 1];
+    assert_eq!(
+        stack.build_arp_request(peer_ip, &mut short),
+        Err(network::ProtocolError::OutputBufferTooSmall)
+    );
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    let request = valid_arp(1, peer_mac, peer_ip, [0; 6], local_ip);
+    stack.process_frame(&request, &mut output).unwrap();
+    assert_eq!(
+        stack.build_echo_request(peer_ip, 1, 1, b"small", &mut short),
+        Err(network::ProtocolError::OutputBufferTooSmall)
+    );
+    let too_large_payload =
+        vec![
+            0u8;
+            network::ETHERNET_MTU - network::IPV4_HEADER_BYTES - network::ICMP_HEADER_BYTES + 1
+        ];
+    assert_eq!(
+        stack.build_echo_request(peer_ip, 1, 1, &too_large_payload, &mut output),
+        Err(network::ProtocolError::PayloadTooLarge)
+    );
+}
