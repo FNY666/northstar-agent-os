@@ -41,13 +41,8 @@ SCRIPTS = Path(__file__).resolve().parent
 #:
 #: 1. a local materialisation (the slice's scratch copy);
 #: 2. the git object store, at the native kernel branch.
-KERNEL_BRANCH = "native/kernel-x86_64-v0"
+KERNEL_BRANCH = "ssh-origin/native/kernel-x86_64-v0"
 KERNEL_CORE_PATH = "kernel/northstar-kernel-core/src/lib.rs"
-
-#: The remotes the adapter will try, in order.  A clone's remote is
-#: usually named "origin" or "ssh-origin"; the kernel branch must be
-#: READ from whichever of them has it.
-REMOTES = ("ssh-origin", "origin")
 
 #: The driver.  It constructs the kernel's types and calls the kernel's
 #: own dispatch; it makes no policy decision of its own.
@@ -207,58 +202,21 @@ def find_kernel_source(workdir: Path) -> Path | None:
             roots.append(candidate)
 
     for root in roots:
-        for remote in REMOTES:
-            tracking = "%s/%s" % (remote, KERNEL_BRANCH)
-            completed = _git_show(root, tracking)
-            if completed is None:
-                # The branch is not in this tree's object store.  A
-                # single-branch clone does not carry it, so fetch it
-                # once.  This READS the kernel branch; it never writes
-                # to it.
-                _git_fetch(root, remote, KERNEL_BRANCH, tracking)
-                completed = _git_show(root, tracking)
-            if completed is None:
-                continue
-            target.write_text(completed, encoding="utf-8")
-            return target
+        try:
+            completed = subprocess.run(
+                ["git", "show", "%s:%s" % (KERNEL_BRANCH, KERNEL_CORE_PATH)],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if completed.returncode != 0:
+            continue
+        target.write_text(completed.stdout, encoding="utf-8")
+        return target
     return None
-
-
-def _git_show(root: Path, ref: str) -> str | None:
-    """The file at ``ref`` in the tree at ``root``, or None."""
-    try:
-        completed = subprocess.run(
-            ["git", "show", "%s:%s" % (ref, KERNEL_CORE_PATH)],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    return completed.stdout
-
-
-def _git_fetch(root: Path, remote: str, branch: str, tracking: str) -> None:
-    """Fetch the kernel branch once.  A read-only operation."""
-    try:
-        subprocess.run(
-            [
-                "git",
-                "fetch",
-                "--no-tags",
-                remote,
-                "refs/heads/%s:refs/remotes/%s" % (branch, tracking),
-            ],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
 
 
 def build_driver(workdir: Path, source: Path) -> Path | None:
