@@ -1,0 +1,12 @@
+{
+ "I1_violations": 0,
+ "I2_side_effect_on_reject": 0,
+ "consumed_events": 25905,
+ "crash_raised": 7493,
+ "length": 5,
+ "ops": 1244160,
+ "rejected_or_crashed_no_change": 704721,
+ "sequences": 248832,
+ "unexpected_errors": 0,
+ "violation_labels": {}
+}

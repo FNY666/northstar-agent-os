@@ -1,0 +1,3 @@
+[workspace]
+members = ["core", "context", "isolation", "scheduler", "host"]
+resolver = "2"

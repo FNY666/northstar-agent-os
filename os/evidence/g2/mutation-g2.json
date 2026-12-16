@@ -1,0 +1,43 @@
+{
+ "killed": 4,
+ "mutants": 5,
+ "results": [
+  {
+   "failing": [],
+   "mutant": "M1_write_before_bad_mac_check",
+   "status": "SURVIVED"
+  },
+  {
+   "failing": [
+    "FAIL: test_all_cases",
+    "FAIL: test_each_of_ten_has_a_defect_test"
+   ],
+   "mutant": "M2_no_resource_preflight",
+   "status": "KILLED"
+  },
+  {
+   "failing": [
+    "ERROR: test_all_cases",
+    "FAIL: test_each_of_ten_has_a_defect_test"
+   ],
+   "mutant": "M3_no_effect_aborted_check",
+   "status": "KILLED"
+  },
+  {
+   "failing": [
+    "FAIL: test_all_cases",
+    "FAIL: test_each_of_ten_has_a_defect_test"
+   ],
+   "mutant": "M5_autocommit_external_write_before_reject",
+   "status": "KILLED"
+  },
+  {
+   "failing": [
+    "FAIL: test_all_cases",
+    "FAIL: test_each_of_ten_has_a_defect_test"
+   ],
+   "mutant": "M4_no_witness_behind_check",
+   "status": "KILLED"
+  }
+ ]
+}

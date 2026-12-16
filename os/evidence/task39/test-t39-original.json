@@ -1,0 +1,39 @@
+{
+ "errors": 0,
+ "evidence": {
+  "T39_03_distinct_outcomes_over_30_runs": 1,
+  "T39_04_fixed_schedule_rows_first": {
+   "X": "DONE",
+   "Y": "SQLITE_ERROR:database is locked",
+   "applied": 1,
+   "points": {
+    "X": [
+     "after_reads"
+    ],
+    "Y": []
+   }
+  },
+  "T39_04_pass_count": 30,
+  "T39_05_fixed_counterexample_rows_first": {
+   "X": "DONE",
+   "Y": "SQLITE_ERROR:database is locked",
+   "applied": 1
+  },
+  "T39_05_holder_commit_violation_examples": [],
+  "T39_05_holder_commit_violations": 0,
+  "T39_05_holder_committed_count": 30,
+  "T39_05_interleavings_total": 1680,
+  "T39_05s_safety_interleavings_total": 1680,
+  "T39_05s_safety_violations": 0,
+  "T39_06_legal_flow": {
+   "W1": "DONE",
+   "W1_replay": "WARRANT_ALREADY_CONSUMED",
+   "W2_same_effect": "EXISTING_DONE",
+   "W4_new_effect": "DONE"
+  },
+  "module_under_test": "/home/user/northstar-agent-os/os/scripts/t34"
+ },
+ "failures": 0,
+ "skipped": 0,
+ "tests_run": 6
+}

@@ -1,0 +1,20 @@
+[package]
+name = "northstar-os-host"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+northstar-os-core = { path = "../core" }
+northstar-os-isolation = { path = "../isolation" }
+northstar-os-scheduler = { path = "../scheduler" }
+sha2 = "0.10.9"
+hmac = "0.12.1"
+fs2 = "0.4.3"
+libc = "0.2"
+wasmi = { version = "=0.46.0", default-features = false, features = ["std"] }
+rustix = { version = "=1.1.4", features = ["fs", "event", "process", "net"] }
+
+[dev-dependencies]
+wat = { version = "=1.226.0", default-features = false }

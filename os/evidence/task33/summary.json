@@ -1,0 +1,111 @@
+{
+ "status": "REAL_WITNESS_BLOCKED",
+ "results_file": "results-RW01-RW02-RW03-RW04-RW05-RW06-RW07-RW08-RW09-RW10-RW11-RW12-.json",
+ "scenarios": {
+  "RW01": {
+   "checks": 6,
+   "passed": 6,
+   "failed": []
+  },
+  "RW02": {
+   "checks": 7,
+   "passed": 7,
+   "failed": []
+  },
+  "RW03": {
+   "checks": 8,
+   "passed": 8,
+   "failed": []
+  },
+  "RW04": {
+   "checks": 16,
+   "passed": 16,
+   "failed": []
+  },
+  "RW05": {
+   "checks": 10,
+   "passed": 10,
+   "failed": []
+  },
+  "RW06": {
+   "checks": 4,
+   "passed": 4,
+   "failed": []
+  },
+  "RW07": {
+   "checks": 8,
+   "passed": 8,
+   "failed": []
+  },
+  "RW08": {
+   "checks": 5,
+   "passed": 5,
+   "failed": []
+  },
+  "RW09": {
+   "checks": 5,
+   "passed": 5,
+   "failed": []
+  },
+  "RW10": {
+   "checks": 11,
+   "passed": 11,
+   "failed": []
+  },
+  "RW11": {
+   "checks": 18,
+   "passed": 18,
+   "failed": []
+  },
+  "RW12": {
+   "checks": 2,
+   "passed": 2,
+   "failed": []
+  }
+ },
+ "scen": {
+  "RW04_consumed_not_executed_halts_no_resend": true,
+  "LIMIT_resealed_state_accepted": "accepted",
+  "RW11_accepted_forgeries": 0,
+  "RW12_cases_run": 360,
+  "RW12_outcomes": {
+   "EXECUTED_ONCE": 270,
+   "CONSUMED_UNKNOWN_NOT_EXECUTED": 90
+  },
+  "RW12_duplicate_executions": 0,
+  "LIMIT_joint_rollback_fenced_owner_executed": "RESULT DONE 0ccaa66e1639bee5230f5540943725418340cdcfaa528f35402dc410ae785343",
+  "LIMIT_joint_rollback_sink_3001_exists": true,
+  "LIMIT_joint_rollback_sink_3002_still_exists_external": true
+ },
+ "topology": {
+  "host_ns": {
+   "pid": "pid:[4026531836]",
+   "net": "net:[4026531840]",
+   "user": "user:[4026531837]",
+   "mnt": "mnt:[4026531841]"
+  },
+  "witness": "ID role=witness pid=1 pidns=pid:[4026532109] netns=net:[4026532110] userns=user:[4026532107] mntns=mnt:[4026532108]",
+  "executor": "ID role=executor pid=1 pidns=pid:[4026532543] netns=net:[4026532544] userns=user:[4026532541] mntns=mnt:[4026532542]",
+  "witness_starts": 552,
+  "executor_starts": 728,
+  "controller_runs": 2941,
+  "rw12_cases": 360
+ },
+ "gates": {
+  "workspace_tests_x3": "519 pass / 0 fail / 0 ignored (509 regression + 10 new protocol tests)",
+  "fmt_check": "exit 0 (rustfmt 1.8.0, official toolchain)",
+  "clippy_D_warnings": "exit 0 (clippy 1.85.1)",
+  "cargo_check": "exit 0, 0 warnings",
+  "duplicate_execution": 0,
+  "old_authority_revival_in_RW_scenarios": 0,
+  "old_authority_revival_in_joint_rollback_probe": 1,
+  "invalid_receipts_accepted": 0
+ },
+ "git_baseline": {
+  "HEAD": "933cb078010d4c104171694741467ff3638f1c0a",
+  "cached_diff_sha256": "8364fa274ee836d1d3dbd834608a491a9c6f50b6fcb6058143b62bc3b92372f0",
+  "staged_files": 10,
+  "commit": "none",
+  "push": "none"
+ }
+}

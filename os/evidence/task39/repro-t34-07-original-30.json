@@ -1,0 +1,220 @@
+{
+ "details": [
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 1,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 2,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 3,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 4,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 5,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 6,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 7,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 8,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 9,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 10,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 11,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 12,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 13,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 14,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 15,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 16,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 17,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 18,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 19,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 20,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 21,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 22,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 23,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 24,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 25,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 26,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 27,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 28,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 29,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 30,
+   "status": "PASS",
+   "tail": []
+  }
+ ],
+ "killed": 0,
+ "module_dir": "/var/tmp/t39/orig",
+ "passed": 30,
+ "runs": 30,
+ "runs_with_lock_error": 0,
+ "test": "test_t34.T34_07 (unchanged)"
+}

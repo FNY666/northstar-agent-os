@@ -1,0 +1,754 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.24s
+     Running unittests src/lib.rs (/var/tmp/nstar-target/debug/deps/northstar_os_context-d1c6c3037899f4c2)
+
+running 3 tests
+test linux_x86_64::tests::armed_fiber_cannot_be_resumed_as_ordinary_work ... ok
+test linux_x86_64::tests::unwind_drops_task_locals_and_does_not_escape_the_switch ... ok
+test preempt::tests::blocked_timer_signal_and_driver_mask_are_restored_after_preemption_and_cleanup ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/var/tmp/nstar-target/debug/deps/northstar_os_core-78035ebc506e7f56)
+
+running 15 tests
+test process::tests::grants_cannot_cross_instances_or_authorize_stopped_processes ... ok
+test process::tests::default_denial_and_exact_file_network_and_peer_grants ... ok
+test process::tests::lifecycle_preserves_identity_across_suspend_resume_and_kill ... ok
+test process::tests::transition_table_rejects_every_other_command_without_mutation ... ok
+test process::tests::valid_capability_does_not_bypass_any_resource_limit ... ok
+test process_table::tests::deadline_overflow_leaves_process_untouched ... ok
+test process_table::tests::id_exhaustion_never_wraps_or_restarts ... ok
+test process_table::tests::ids_increase_across_tables_and_are_not_reused_after_reap ... ok
+test process_table::tests::kill_waits_for_authorized_stop_and_accounting_receipts ... ok
+test process_table::tests::lifecycle_is_default_deny_and_scope_and_table_bound ... ok
+test process_table::tests::timeout_emits_one_auditable_escalation_without_finishing_the_stop ... ok
+test revocation::tests::a_derivation_may_not_carry_more_than_its_parent ... ok
+test revocation::tests::a_revocation_reaches_down_the_tree_and_never_up ... ok
+test revocation::tests::a_set_is_a_subset_of_itself_and_of_a_larger_one ... ok
+test revocation::tests::the_manual_clock_only_moves_where_it_is_told ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/rw_controller.rs (/var/tmp/nstar-target/debug/deps/rw_controller-5c77cd564e8ea3a8)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/rw_executor.rs (/var/tmp/nstar-target/debug/deps/rw_executor-a4db745ebd705db0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/rw_witness.rs (/var/tmp/nstar-target/debug/deps/rw_witness-f650d8e76c30e928)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/audit_log_fail_closed.rs (/var/tmp/nstar-target/debug/deps/audit_log_fail_closed-8dbad5a114740bd7)
+
+running 50 tests
+test a_checkpoint_before_the_fork_point_accepts_both_histories ... ok
+test a_checkpoint_for_another_log_is_refused_even_when_authenticated ... ok
+test a_checkpoint_after_the_fork_point_accepts_only_one_history ... ok
+test a_checkpoint_issued_under_another_key_is_unauthenticated ... ok
+test a_checkpoint_longer_than_the_log_is_a_rollback ... ok
+test a_correct_record_appended_through_append_record_extends_the_log ... ok
+test a_checkpoint_with_a_forged_mac_is_unauthenticated ... ok
+test a_fork_that_does_not_extend_the_anchored_history_is_refused ... ok
+test a_failed_advance_leaves_the_anchor_unchanged ... ok
+test a_log_of_appended_records_verifies_and_reports_its_head ... ok
+test a_fully_rechained_rewrite_passes_the_chain_but_not_an_anchor ... ok
+test a_log_truncated_to_exactly_the_anchored_length_still_verifies ... ok
+test a_record_appended_to_an_empty_log_must_chain_from_its_genesis ... ok
+test a_rollback_cannot_be_repaired_by_appending_new_records ... ok
+test a_second_history_cannot_be_anchored_at_the_same_length ... ok
+test a_stale_checkpoint_is_refused_and_the_anchor_keeps_the_newer_one ... ok
+test a_wrong_prev_on_the_first_record_is_a_genesis_mismatch ... ok
+test an_anchor_accepts_a_forward_checkpoint_only_when_the_records_extend_it ... ok
+test an_anchor_only_moves_forward_and_re_advancing_is_idempotent ... ok
+test an_attacker_who_recomputes_one_hash_still_breaks_the_next_link ... ok
+test an_authenticated_checkpoint_with_the_wrong_head_is_a_mismatch ... ok
+test an_empty_log_verifies_and_its_head_is_the_genesis_hash ... ok
+test an_oversized_payload_is_refused_on_append_and_the_log_is_unchanged ... ok
+test a_maximum_size_payload_is_accepted ... ok
+test appending_a_duplicate_sequence_is_refused ... ok
+test appending_a_record_with_a_gap_is_refused_and_the_log_is_unchanged ... ok
+test appending_a_record_with_a_wrong_hash_is_refused ... ok
+test appending_a_record_with_a_wrong_prev_is_refused_and_the_log_is_unchanged ... ok
+test appending_an_older_sequence_is_a_regression_and_is_refused ... ok
+test an_oversized_stored_payload_is_refused_on_verification ... ok
+test deleting_a_middle_record_is_a_sequence_gap ... ok
+test checkpoints_track_the_log_and_later_records_extend_an_anchor ... ok
+test deleting_one_record_at_the_anchored_tail_is_a_rollback ... ok
+test deleting_the_tail_without_a_checkpoint_is_not_detected ... ok
+test deleting_the_tail_with_a_checkpoint_is_a_rollback ... ok
+test duplicating_the_last_record_is_a_sequence_duplicate ... ok
+test field_encoding_is_unambiguous_so_the_same_bytes_cannot_mean_two_records ... ok
+test opening_a_stored_log_with_a_gap_refuses_the_whole_log ... ok
+test records_of_another_log_fail_at_the_genesis ... ok
+test forking_two_histories_from_one_point_both_verify_as_chains ... ok
+test replaying_an_earlier_record_at_the_tail_is_a_sequence_regression ... ok
+test replaying_the_whole_history_is_a_sequence_regression ... ok
+test reversing_records_is_a_sequence_gap_at_the_first_out_of_order_record ... ok
+test swapping_two_adjacent_records_is_a_sequence_gap ... ok
+test tampering_a_middle_payload_is_a_record_hash_mismatch ... ok
+test tampering_a_middle_prev_link_is_a_chain_break ... ok
+test tampering_a_middle_stored_hash_is_a_record_hash_mismatch ... ok
+test the_record_hash_binds_sequence_previous_hash_and_payload ... ok
+test verifying_with_no_checkpoint_fails_closed ... ok
+test verifying_against_a_stale_checkpoint_after_a_rollback_is_refused ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/audit_store_crash_recovery.rs (/var/tmp/nstar-target/debug/deps/audit_store_crash_recovery-856a4f4c3def2d06)
+
+running 19 tests
+test a_consistent_older_pair_with_no_external_witness_is_accepted_documented_limit ... ok
+test a_checkpoint_newer_than_the_log_is_refused_and_the_anchor_is_unchanged ... ok
+test a_deleted_state_with_a_recorded_witness_is_refused_as_missing ... ok
+test a_fresh_log_with_no_state_and_no_witness_is_the_only_legitimate_no_checkpoint_case ... ok
+test a_log_longer_than_the_checkpoint_is_extension_and_is_accepted ... ok
+test a_healthy_restart_cycle_accepts_appends_and_keeps_the_witness_in_step ... ok
+test a_re_chained_tail_rewrite_is_refused_as_diverged ... ok
+test a_restart_over_a_corrupted_state_refuses_before_any_append_can_be_made ... ok
+test a_state_authenticated_under_another_key_is_refused_as_unauthenticated ... ok
+test a_state_for_another_log_is_refused_even_at_a_matching_length ... ok
+test a_state_with_trailing_bytes_from_an_overlapping_write_is_refused ... ok
+test a_torn_state_write_at_every_length_is_refused_as_truncated ... ok
+test a_torn_state_write_with_the_witness_recorded_is_refused_not_treated_as_fresh ... ok
+test a_truncated_log_with_a_valid_state_is_refused_before_an_append ... ok
+test a_verify_gate_refuses_every_truncated_tail_and_leaves_the_records_intact ... ok
+test an_older_state_against_the_recorded_witness_is_refused_as_behind ... ok
+test rolling_back_the_log_and_the_state_together_is_refused_by_the_witness ... ok
+test truncating_the_tail_to_every_shorter_length_is_detected_on_restart ... ok
+test every_byte_flip_of_the_state_refuses_the_restart_and_no_anchor_is_built ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/audit_store_fail_closed.rs (/var/tmp/nstar-target/debug/deps/audit_store_fail_closed-fbcee4f7ad84a87b)
+
+running 26 tests
+test a_deleted_state_with_a_witness_is_refused_and_is_not_a_fresh_log ... ok
+test a_log_exactly_at_the_checkpoint_is_exact_and_accepted ... ok
+test a_restored_anchor_refuses_an_older_authentic_checkpoint ... ok
+test a_restored_anchor_still_fails_closed_on_a_log_truncated_below_its_state ... ok
+test a_rewritten_tail_inside_the_checkpoint_is_divergence ... ok
+test a_restored_anchor_verifies_the_same_logs_as_the_original ... ok
+test a_state_authenticated_under_another_key_is_unauthenticated ... ok
+test a_rolled_back_anchor_and_log_pair_is_accepted_without_a_witness ... ok
+test a_state_behind_the_witness_is_refused ... ok
+test a_state_for_another_log_under_the_same_key_is_refused ... ok
+test a_state_exactly_at_the_witness_is_accepted ... ok
+test a_stored_state_has_the_fixed_layout ... ok
+test an_anchor_without_a_checkpoint_stores_nothing ... ok
+test a_structurally_broken_log_is_an_error_not_a_relation ... ok
+test an_empty_log_against_a_non_empty_checkpoint_is_truncation_to_nothing ... ok
+test deleting_one_record_at_the_anchored_tail_is_detected ... ok
+test every_truncation_of_the_stored_state_is_refused ... ok
+test extension_after_a_checkpoint_is_normal_growth_and_is_accepted ... ok
+test no_checkpoint_yet_is_its_own_relation_and_is_not_accepted ... ok
+test no_state_and_no_witness_is_a_fresh_log_that_still_fails_closed_on_verify ... ok
+test every_byte_flip_of_the_stored_state_is_refused_with_its_exact_reason ... ok
+test the_relation_agrees_with_verify_for_every_prefix_and_extension ... ok
+test trailing_bytes_on_the_stored_state_are_refused ... ok
+test the_same_rolled_back_pair_is_refused_once_the_witness_is_external ... ok
+test truncate_then_extend_with_different_records_is_divergence_not_growth ... ok
+test truncating_the_tail_below_the_checkpoint_is_detected ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/cross_domain_protocol.rs (/var/tmp/nstar-target/debug/deps/cross_domain_protocol-0b96bd02fa8f2e0f)
+
+running 10 tests
+test claim_gens_are_monotonic_and_lease_is_enforced ... ok
+test consume_needs_executor_key_and_happens_once ... ok
+test fields_parse_rejects_wrong_arity ... ok
+test done_digest_conflict_is_denied ... ok
+test forged_receipt_mac_is_denied_and_valid_grant_is_idempotent ... ok
+test seal_roundtrip_and_empty_body ... ok
+test old_receipt_is_denied_after_takeover ... ok
+test state_decode_refuses_tampered_body ... ok
+test unseal_rejects_body_edit_and_truncation ... ok
+test state_roundtrip_keeps_every_effect_state ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/evidence_anti_replay.rs (/var/tmp/nstar-target/debug/deps/evidence_anti_replay-5c7f6516a800c483)
+
+running 18 tests
+test acceptance_requires_a_consumed_challenge ... ok
+test an_unknown_signer_is_rejected ... ok
+test a_restore_is_allowed_once_per_generation ... ok
+test an_untrusted_producer_cannot_self_sign_final_acceptance ... ok
+test challenges_are_never_reused ... ok
+test cross_generation_replay_is_rejected ... ok
+test cross_verifier_replay_is_rejected ... ok
+test evidence_signed_with_the_verifier_key_is_not_producer_evidence ... ok
+test evidence_without_an_issued_challenge_is_rejected ... ok
+test genuine_evidence_is_accepted_once_and_the_effect_runs_once ... ok
+test model_status_is_labelled_honestly ... ok
+test old_baseline_evidence_cannot_verify_a_new_baseline ... ok
+test old_evidence_cannot_verify_a_new_task ... ok
+test old_receipt_cannot_restore_old_authority_after_a_generation_bump ... ok
+test rotation_must_move_forward ... ok
+test tampered_acceptance_binding_is_rejected ... ok
+test tampered_binding_fields_are_rejected ... ok
+test exhaustive_interleavings_accept_no_replay_and_no_self_signed_acceptance ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 47.46s
+
+     Running tests/fence_persistence_fail_closed.rs (/var/tmp/nstar-target/debug/deps/fence_persistence_fail_closed-fdac5c7a88c40520)
+
+running 22 tests
+test a_failed_persist_on_acquire_hands_out_nothing_and_poisons_the_resource ... ok
+test a_checksum_valid_record_that_violates_the_fence_invariants_is_refused ... ok
+test a_fresh_open_with_no_state_starts_at_zero_and_persists_it_at_once ... ok
+test a_failed_write_persist_accepts_nothing_and_poisons_the_resource ... ok
+test a_leftover_temp_file_from_a_crash_mid_write_is_ignored ... ok
+test a_lease_that_expired_before_the_restart_stays_expired ... ok
+test a_missing_state_is_refused_when_one_is_expected ... ok
+test a_live_lease_survives_a_restart_and_still_writes ... ok
+test a_non_canonical_record_is_refused_even_with_a_valid_checksum ... ok
+test a_poisoned_resource_refuses_everything_even_after_time_passes ... ok
+test a_pre_restart_stale_writer_is_superseded_after_the_restart ... ok
+test a_restart_does_not_reset_the_clock_high_water_mark ... ok
+test a_token_persisted_then_failed_is_skipped_after_reopen ... ok
+test a_token_superseded_before_the_restart_stays_superseded_after_it ... ok
+test after_a_persist_that_failed_before_writing_a_reopen_reissues_the_token ... ok
+test concurrent_writers_are_refused_unless_they_hold_the_current_grant ... ok
+test every_handed_out_token_was_persisted_first_across_a_mixed_run ... ok
+test concurrent_acquires_issue_exactly_one_unique_monotonic_token_per_round ... ok
+test every_truncation_of_the_state_is_refused_for_both_expectations_and_not_rewritten ... ok
+test fresh_open_over_an_existing_state_loads_it_and_never_resets ... ok
+test tokens_never_repeat_across_many_restarts ... ok
+test every_single_byte_flip_is_refused_and_the_magic_flips_are_classified_separately ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/hook_gate_fail_closed.rs (/var/tmp/nstar-target/debug/deps/hook_gate_fail_closed-91fc51343aaeabe3)
+
+running 33 tests
+test a_block_code_on_an_allow_is_refused ... ok
+test a_block_consumes_its_nonce_so_its_verdict_cannot_be_replayed_later ... ok
+test a_count_above_the_number_of_evidence_kinds_is_refused ... ok
+test a_duplicated_evidence_kind_is_refused ... ok
+test a_hook_block_verdict_blocks_with_its_code_and_the_tool_does_not_run ... ok
+test a_hook_thread_that_cannot_be_started_blocks_and_the_hook_never_runs ... ok
+test a_panic_does_not_poison_the_gate_and_the_next_fresh_request_is_allowed ... ok
+test a_panicking_hook_blocks_as_hook_panicked_and_the_tool_does_not_run ... ok
+test a_stale_verdict_replayed_with_a_fresh_request_is_still_refused ... ok
+test a_verdict_claiming_a_time_after_now_is_clock_skew ... ok
+test a_verdict_echoing_the_wrong_request_time_is_a_binding_mismatch ... ok
+test a_verdict_exactly_at_the_freshness_limit_is_still_fresh ... ok
+test a_verdict_for_a_different_request_digest_is_a_binding_mismatch ... ok
+test a_verdict_older_than_its_own_request_is_stale ... ok
+test a_verdict_replayed_from_an_earlier_request_is_replayed ... ok
+test a_verdict_that_outlives_the_freshness_window_is_stale ... ok
+test a_verdict_with_a_nonce_this_gate_never_issued_is_a_binding_mismatch ... ok
+test an_allow_that_carries_partial_evidence_is_refused ... ok
+test an_allow_with_a_wrong_evidence_digest_is_an_evidence_mismatch ... ok
+test an_empty_verdict_blocks_as_empty ... ok
+test an_unknown_decision_byte_is_bad_decision ... ok
+test an_unknown_evidence_kind_is_refused ... ok
+test complete_evidence_and_a_matching_fresh_verdict_allows_and_runs_the_tool ... ok
+test decode_accepts_exactly_the_canonical_shape ... ok
+test each_request_gets_its_own_nonce_and_the_grant_names_its_tool ... ok
+test every_failure_mode_blocks_and_none_runs_the_tool ... ok
+test every_truncation_of_a_valid_allow_is_refused_and_none_is_an_allow ... ok
+test garbage_output_is_bad_magic ... ok
+test partial_evidence_on_the_trusted_side_blocks_before_the_hook_runs ... ok
+test the_gate_recovers_after_a_block_and_allows_a_fresh_request ... ok
+test trailing_bytes_after_a_valid_verdict_are_refused ... ok
+test two_gates_with_the_same_seed_issue_the_same_first_nonce ... ok
+test a_hook_that_never_answers_times_out_and_blocks ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/lease_fence_fail_closed.rs (/var/tmp/nstar-target/debug/deps/lease_fence_fail_closed-f58304aa88ac50a2)
+
+running 25 tests
+test a_backward_clock_step_is_refused_and_does_not_revive_or_shorten_a_lease ... ok
+test a_backward_clock_step_cannot_open_a_second_grant_during_a_live_lease ... ok
+test a_deadline_that_would_overflow_is_refused ... ok
+test a_forged_holder_with_the_current_token_is_refused ... ok
+test a_forged_deadline_with_the_current_token_is_refused_before_expiry ... ok
+test a_forged_token_above_the_highest_grant_is_refused_as_unissued ... ok
+test a_forward_jump_past_the_deadline_expires_the_lease_without_any_reassignment ... ok
+test a_grant_is_refused_while_another_holders_lease_is_unexpired ... ok
+test a_holder_that_keeps_writing_long_after_expiry_is_refused_every_time ... ok
+test a_lower_token_than_the_current_grant_is_a_rollback_and_is_refused ... ok
+test a_reassigned_holder_is_refused_superseded_not_merely_expired ... ok
+test a_write_at_the_exact_deadline_is_refused_as_expired ... ok
+test a_write_before_any_grant_is_refused_as_unissued ... ok
+test a_write_inside_the_lease_is_accepted ... ok
+test a_writer_holding_a_still_valid_looking_copy_is_refused_once_the_resource_clock_passes ... ok
+test a_zero_ttl_grant_is_refused_because_it_could_never_be_valid ... ok
+test an_expired_holder_cannot_extend_its_own_lease_by_writing ... ok
+test an_expired_lease_is_renewed_only_by_a_new_grant_with_a_new_token ... ok
+test replaying_a_captured_lease_after_its_own_expiry_is_refused_as_expired ... ok
+test replaying_an_old_token_after_reassignment_is_refused ... ok
+test the_deadline_boundary_is_exact_on_both_sides ... ok
+test the_old_holder_cannot_write_once_the_new_holder_has_written ... ok
+test the_same_holder_cannot_re_grant_itself_while_its_lease_is_live ... ok
+test tokens_strictly_increase_across_every_regrant ... ok
+test every_interleaving_of_two_holders_keeps_the_fence_invariant ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/quota_fail_closed.rs (/var/tmp/nstar-target/debug/deps/quota_fail_closed-026fb3c5dff537a8)
+
+running 41 tests
+test a_call_above_the_per_call_token_cap_is_refused ... ok
+test a_call_above_the_per_call_money_cap_is_refused ... ok
+test a_call_at_exactly_every_per_call_cap_is_admitted ... ok
+test a_child_budget_larger_than_the_parent_remaining_is_refused ... ok
+test a_child_can_only_be_opened_under_a_live_parent ... ok
+test a_child_cannot_outlive_its_parent_deadline ... ok
+test a_child_cannot_use_the_last_ten_percent_of_its_budget ... ok
+test a_child_holds_its_allocation_away_from_the_parent_until_it_closes ... ok
+test a_child_cannot_widen_its_per_call_caps ... ok
+test a_child_overrun_taints_its_task ... ok
+test a_child_never_exceeds_the_parent_across_repeated_spawns ... ok
+test a_child_stops_at_ninety_percent_of_its_budget_and_reports ... ok
+test a_clock_going_backwards_poisons_the_ledger_and_refuses_everything ... ok
+test a_model_without_a_price_is_refused ... ok
+test a_fraction_of_a_minor_unit_is_never_free ... ok
+test a_provider_failure_before_execution_releases_the_reservation ... ok
+test a_request_above_the_context_cap_is_refused_before_execution ... ok
+test a_request_above_the_output_cap_is_refused_before_execution ... ok
+test a_request_above_the_reasoning_effort_cap_is_refused_before_execution ... ok
+test a_task_can_use_its_whole_allocation_and_no_more ... ok
+test a_sub_agent_cannot_reset_the_repeat_limit_by_spawning ... ok
+test an_admitted_call_is_reserved_then_settled_to_the_actual_usage ... ok
+test an_open_child_blocks_closing_its_parent ... ok
+test an_open_reservation_blocks_closing_the_task ... ok
+test an_overrun_is_refused_charged_at_the_reservation_and_taints_the_task ... ok
+test an_understated_input_estimate_is_an_overrun ... ok
+test an_unknown_outcome_charges_the_full_reservation ... ok
+test different_parameters_are_not_counted_as_identical ... ok
+test double_settle_is_refused_and_is_not_charged_twice ... ok
+test growing_context_is_refused_at_the_context_cap_before_the_budget_runs_out ... ok
+test identical_parameters_are_refused_after_the_repeat_limit ... ok
+test money_overflow_in_the_price_is_refused_not_wrapped ... ok
+test only_tasks_and_sub_agents_make_calls_and_the_tree_has_a_fixed_shape ... ok
+test refund_after_settle_is_refused ... ok
+test settle_after_release_is_refused ... ok
+test the_fixed_per_call_charge_makes_tiny_calls_cost_money ... ok
+test the_per_user_budget_bounds_all_tasks_of_that_user_together ... ok
+test the_step_limit_refuses_the_call_after_the_last_step ... ok
+test the_wall_clock_refuses_calls_from_the_deadline_onward ... ok
+test many_small_calls_drain_the_task_and_the_next_one_is_refused_before_execution ... ok
+test unused_allocation_returns_to_the_parent_when_a_child_closes ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/revocation_fail_closed.rs (/var/tmp/nstar-target/debug/deps/revocation_fail_closed-a208b345948bb094)
+
+running 29 tests
+test a_capability_that_is_not_in_the_tree_is_refused ... ok
+test a_deputy_that_acts_for_a_subject_is_bounded_by_what_that_subject_holds ... ok
+test a_derivation_from_a_revoked_capability_is_refused ... ok
+test a_derived_capability_may_not_outlive_the_lease_of_its_parent ... ok
+test a_lease_that_runs_out_before_the_request_is_admitted_refuses_the_request ... ok
+test a_lease_that_runs_out_while_a_request_is_in_flight_leaves_the_tree_consistent ... ok
+test a_lease_that_runs_out_while_a_request_is_in_flight_refuses_the_request ... ok
+test a_request_in_flight_across_a_revocation_is_refused_by_the_mediator ... ok
+test a_request_that_committed_before_the_revocation_stands_and_is_explainable ... ok
+test a_request_that_was_in_flight_when_the_revocation_landed_is_refused ... ok
+test a_request_the_mediator_admits_is_refused_when_a_revocation_lands_before_it_commits ... ok
+test a_revocation_does_not_reach_up_or_sideways ... ok
+test a_revocation_is_recorded_once_however_often_it_is_asked_for ... ok
+test a_sequence_number_is_ordered_and_printable ... ok
+test a_revoked_capability_is_refused_when_it_is_used_again ... ok
+test a_settled_request_carries_the_point_it_linearized_at ... ok
+test a_subject_cannot_act_with_the_capability_of_a_subject_that_has_more_rights ... ok
+test an_admission_of_another_tree_is_refused ... ok
+test every_capability_derived_from_a_revoked_capability_is_refused ... ok
+test only_the_subject_a_capability_was_issued_to_may_delegate_it ... ok
+test rights_may_only_shrink_along_the_derivation_tree ... ok
+test the_clock_of_the_tree_is_the_one_it_was_given ... ok
+test the_mediator_refuses_a_request_whose_capability_was_revoked ... ok
+test the_race_between_a_lease_and_an_in_flight_request_always_has_one_outcome ... ok
+test the_race_between_a_revocation_and_an_in_flight_request_always_has_one_outcome ... ok
+test the_race_between_a_lease_and_an_in_flight_request_is_reproduced_in_two_threads ... ok
+test the_same_sequence_of_operations_gives_the_same_sequence_numbers ... ok
+test the_sequence_numbers_of_the_tree_are_totally_ordered ... ok
+test the_race_between_a_revocation_and_an_in_flight_request_is_reproduced_in_two_threads ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/split_brain_control_plane.rs (/var/tmp/nstar-target/debug/deps/split_brain_control_plane-61e4fb3c302f3726)
+
+running 11 tests
+test both_sides_partitioned_nobody_acts_and_heal_restores_a_single_owner ... ok
+test execution_end_fence_rejects_a_cached_old_authority_and_leaves_the_effect_unknown ... ok
+test exhaustive_forced_mode_keeps_dual_authority_and_commits_at_zero ... ok
+test exhaustive_policy_mode_all_four_gates_hold_for_lease_one ... ok
+test forced_takeover_under_clock_skew_is_observable_as_a_residual_send ... ok
+test lock_model_one_owner_while_the_lease_is_live ... ok
+test model_status_is_labelled_honestly ... ok
+test old_controller_heartbeat_does_not_revive_authority ... ok
+test partition_minority_fails_closed_then_heal_reconciles_without_dual_authority ... ok
+test takeover_after_lease_expiry_bumps_generation_and_fences_the_old_owner ... ok
+test exhaustive_policy_mode_all_four_gates_hold_for_lease_two_longer_sequences ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.84s
+
+     Running tests/witness_anti_rollback.rs (/var/tmp/nstar-target/debug/deps/witness_anti_rollback-60b005a0ab986dfd)
+
+running 19 tests
+test a_cached_old_authority_is_rejected_at_the_write_boundary ... ok
+test a_copied_state_does_not_copy_the_authority_to_a_second_instance ... ok
+test a_crash_after_local_commit_before_confirm_leaves_the_authority_unconfirmed ... ok
+test a_crash_after_witness_update_before_local_commit_reconciles_without_a_blind_retry ... ok
+test a_deleted_local_directory_is_not_auto_initialized_as_trusted ... ok
+test a_joint_rollback_of_witness_and_local_is_accepted_and_labelled_not_guaranteed ... ok
+test a_legitimate_recovery_racing_an_old_authority_replay_does_not_revive_the_old_one ... ok
+test a_lost_receipt_after_an_external_effect_stays_unknown_and_is_never_resent ... ok
+test a_normal_restart_keeps_the_generation_and_the_authority ... ok
+test a_tampered_receipt_is_rejected ... ok
+test a_restored_old_state_file_rejects_the_old_authority ... ok
+test an_authentic_witness_receipt_is_the_only_thing_the_instance_accepts ... ok
+test an_old_receipt_replayed_after_a_takeover_is_rejected ... ok
+test an_unreachable_witness_fails_closed_everywhere_and_changes_nothing ... ok
+test every_byte_flip_of_the_local_authority_record_is_refused ... ok
+test every_fresh_contention_interleaving_keeps_dual_valid_authority_at_zero ... ok
+test two_contenders_for_the_same_generation_cannot_both_win_at_the_witness ... ok
+test two_instances_contending_at_once_leave_at_most_one_valid_authority ... ok
+test every_takeover_interleaving_keeps_all_four_gates_at_zero ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.02s
+
+     Running unittests src/lib.rs (/var/tmp/nstar-target/debug/deps/northstar_os_host-89895d1c19e3e267)
+
+running 18 tests
+test crash_recovery::kill_after_anchor_recovers_history_not_live_confirmation ... ok
+test crash_recovery::clean_restart_verifies_and_appends_new_receipts ... ok
+test crash_recovery::kill_after_append_before_anchor_refuses_complete_unanchored_suffix ... ok
+test crash_recovery::kill_after_receipt_before_anchor_refuses_the_unpublished_checkpoint ... ok
+test crash_recovery::kill_before_append_does_not_claim_or_replay_the_written_effect ... ok
+test crash_recovery::kill_mid_frame_rejects_the_persisted_torn_record ... ok
+test multi_ledger::tests::reopened_unmatched_dispatch_intent_does_not_restore_spendable_credit ... ok
+test multi_ledger::tests::replay_rejects_a_duplicate_sample_even_in_an_intact_anchored_chain ... ok
+test shutdown::bridge_must_match_the_pending_stop_ticket ... ok
+test shutdown::complete_blocked_stop_preserves_cancel_wake_unmap_kill_and_confirmation_order ... ok
+test shutdown::dropping_driver_directly_records_parked_stacks_and_counts_reclaimed_stacks ... ok
+test shutdown::each_phase_deadline_is_terminal_and_audits_the_exact_stalled_step ... ok
+test multi_host::tests::loss_of_anchor_at_final_seal_leaves_receipts_but_no_confirmation ... ok
+test shutdown::incomplete_bridge_receipts_cannot_confirm_or_advance ... ok
+test shutdown::late_complete_bridge_response_is_not_used_for_confirmation ... ok
+test shutdown::late_local_unwind_is_recorded_as_stalled_and_never_kills ... ok
+test shutdown::retention_report_has_holder_reason_time_and_survives_table_reap_and_driver_drop ... ok
+test shutdown::none_of_the_three_authorized_actions_can_be_substituted ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src/bin/northstar-wasm-worker.rs (/var/tmp/nstar-target/debug/deps/northstar_wasm_worker-165298ee7844be8d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/audit_anchor_fail_closed.rs (/var/tmp/nstar-target/debug/deps/audit_anchor_fail_closed-b33995c5f6014875)
+
+running 31 tests
+test a_different_key_cannot_open_the_anchor ... ok
+test a_failed_verification_poisons_the_audit_instead_of_partially_accepting ... ok
+test a_failed_verify_leaves_the_handle_poisoned ... ok
+test a_forged_anchor_that_matches_a_truncated_chain_is_refused ... ok
+test a_forged_anchor_cannot_be_used_to_issue_a_receipt ... ok
+test a_forged_anchor_without_any_signature_is_refused ... ok
+test a_forged_receipt_log_is_refused ... ok
+test a_fresh_chain_is_anchored_and_every_commit_appends_one_receipt ... ok
+test a_genuine_but_stale_anchor_is_refused ... ok
+test a_receipt_log_replaced_by_a_symlink_is_refused ... ok
+test a_receipt_log_that_is_not_a_file_is_refused ... ok
+test a_receipt_rewritten_in_place_is_refused ... ok
+test a_rehashed_journal_cannot_move_the_anchor ... ok
+test a_reordered_entry_is_refused ... ok
+test a_reordered_receipt_log_is_refused ... ok
+test a_tampered_anchor_is_refused ... ok
+test a_truncated_journal_is_not_accepted_by_an_unanchored_reopen ... ok
+test a_tail_truncated_by_several_records_is_refused ... ok
+test a_truncated_receipt_log_cannot_roll_the_receipt_count_back ... ok
+test a_truncated_tail_is_refused ... ok
+test an_anchor_key_replaced_by_a_symlink_is_refused ... ok
+test an_anchor_provisioned_out_of_band_authenticates_the_checkpoint ... ok
+test an_anchor_replaced_by_a_symlink_is_refused ... ok
+test the_anchor_cannot_be_written_by_the_journal_writer ... ok
+test an_anchor_that_names_a_longer_chain_is_refused ... ok
+test the_anchor_directory_is_not_shared_with_the_journal ... ok
+test the_append_only_receipt_log_refuses_a_shrunk_file ... ok
+test the_anchor_file_is_not_writable_by_others ... ok
+test the_journal_and_the_anchor_stay_in_the_same_directory_domain ... ok
+test the_receipt_log_is_only_appended_to_by_the_host ... ok
+test the_same_tampering_yields_the_same_classification_every_time ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/budget_enforcement.rs (/var/tmp/nstar-target/debug/deps/budget_enforcement-b8a6de3a08ad288e)
+
+running 10 tests
+test budget_entries_and_task6_receipts_can_share_one_persistent_chain ... ok
+test changes_require_exact_actor_bound_authority_and_audit_before_commit ... ok
+test cpu_exhaustion_at_a_mediation_boundary_defers_the_effect_until_authorized_resume ... ok
+test cpu_tightening_suspends_a_ready_task_and_live_buffers_cannot_be_underfunded ... ok
+test high_priority_does_not_bypass_cpu_budget_and_a_low_task_can_run_after_suspension ... ok
+test memory_failure_is_recoverable_and_a_task_can_branch_on_it ... ok
+test over_limit_tool_never_runs_and_refusal_survives_reopen ... ok
+test zero_cpu_cannot_run_and_governed_table_cannot_use_legacy_spawn_or_dispatch ... ok
+test zero_tool_cap_and_anchor_fault_fail_closed_before_the_effect ... ok
+test infinite_cpu_is_suspended_and_only_audited_more_budget_allows_resume ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/capability_fail_closed.rs (/var/tmp/nstar-target/debug/deps/capability_fail_closed-3bb6437be44fc65b)
+
+running 5 tests
+test a_worker_that_did_not_lock_its_privileges_is_refused ... ok
+test a_worker_that_lies_about_its_privileges_is_refused ... ok
+test a_worker_that_still_holds_a_capability_is_refused ... ok
+test the_ready_frame_carries_the_measured_state ... ok
+test the_worker_reports_the_privileges_it_dropped ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/landlock_fail_closed.rs (/var/tmp/nstar-target/debug/deps/landlock_fail_closed-974f217a00fe49ae)
+
+running 8 tests
+test a_ruleset_denies_every_path_outside_the_allowlist ... ok
+test a_worker_without_a_ruleset_is_refused_while_the_host_required_one ... ok
+test a_rule_that_cannot_be_granted_stops_the_workload ... ok
+test landlock_child_helper ... ok
+test only_the_named_opt_out_runs_without_a_ruleset ... ok
+test requested_isolation_applies_a_ruleset_and_the_workload_runs ... ok
+test requested_isolation_without_landlock_is_a_hard_error_and_nothing_runs ... ok
+test the_worker_names_the_reason_it_refused_to_run ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/local_bridge.rs (/var/tmp/nstar-target/debug/deps/local_bridge-df6d326c1bc9ab9d)
+
+running 12 tests
+test a_replaced_live_journal_is_not_used_to_issue_receipts ... ok
+test another_stop_request_cannot_use_the_same_executors_ledger ... ok
+test a_fully_rehashed_replacement_still_cannot_move_the_host_anchor ... ok
+test completed_work_has_a_natural_exit_receipt_not_a_false_cancellation ... ok
+test cancelled_receipts_describe_actual_writes_not_the_unexecuted_suffix ... ok
+test deleting_the_latest_complete_entry_is_an_anchor_mismatch_not_a_valid_prefix ... ok
+test failed_anchor_update_does_not_deliver_receipts_or_repair_the_suffix ... ok
+test either_missing_receipt_prevents_confirmation_even_with_both_ids ... ok
+test protected_anchor_rejects_nested_storage_and_a_second_host_writer ... ok
+test incorrect_effect_list_is_rejected_even_when_its_ids_match ... ok
+test shape_correct_forgery_signed_with_a_foreign_key_is_rejected ... ok
+test restart_replays_all_entries_then_can_append_to_the_same_chain ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/multi_host.rs (/var/tmp/nstar-target/debug/deps/multi_host-0004940a9dd08969)
+
+running 4 tests
+test an_increase_is_anchored_before_resume_and_a_failed_increase_changes_nothing ... ok
+test drain_drives_work_collects_individual_effects_and_confirms_only_after_seal ... ok
+test migrated_cpu_usage_appears_exactly_once_per_dispatch_in_the_anchored_chain ... ok
+test restart_replays_limit_cpu_and_tool_debt_without_reexecuting_an_effect ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/namespace_fail_closed.rs (/var/tmp/nstar-target/debug/deps/namespace_fail_closed-e5e9af7d14571813)
+
+running 11 tests
+test a_kernel_without_namespaces_is_a_hard_error_and_nothing_runs ... ok
+test a_worker_refuses_a_set_it_cannot_satisfy ... ok
+test a_worker_that_asks_for_the_maps_of_another_process_is_refused ... ok
+test a_worker_that_claims_the_set_but_shares_the_host_namespaces_is_refused ... ok
+test a_worker_that_skips_the_handshake_is_refused ... ok
+test a_worker_that_works_on_another_set_is_refused ... ok
+test an_unknown_namespace_in_the_request_is_refused ... ok
+test an_unsatisfiable_request_never_starts_a_worker ... ok
+test the_opt_out_and_a_named_set_cannot_stand_next_to_each_other ... ok
+test the_host_checks_the_namespaces_of_the_worker_itself ... ok
+test the_real_worker_runs_the_workload_in_the_requested_namespaces ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/seccomp_fail_closed.rs (/var/tmp/nstar-target/debug/deps/seccomp_fail_closed-4115410713057c5c)
+
+running 11 tests
+test a_kernel_without_seccomp_is_a_hard_error_and_nothing_runs ... ok
+test a_failed_installation_aborts_startup_before_the_workload_runs ... ok
+test a_worker_that_reports_an_unsupported_kernel_is_refused ... ok
+test a_worker_without_a_filter_is_refused_while_the_host_required_one ... ok
+test seccomp_child_helper ... ok
+test the_default_asks_for_both_isolations ... ok
+test the_filter_refuses_a_tcp_socket_and_an_outgoing_connection ... ok
+test the_host_accepts_a_disabled_filter_only_when_it_asked_for_it ... ok
+test only_the_named_opt_out_runs_without_a_filter ... ok
+test the_two_isolations_are_independent ... ok
+test the_worker_reports_the_filter_and_the_workload_runs_under_it ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/spawn_inheritance.rs (/var/tmp/nstar-target/debug/deps/spawn_inheritance-650a0a7794de510d)
+
+running 18 tests
+test a_child_that_changes_an_environment_variable_is_refused ... ok
+test a_child_in_another_working_directory_is_refused ... ok
+test a_child_that_holds_more_than_its_parent_is_refused ... ok
+test a_child_that_inherits_a_descriptor_is_refused ... ok
+test a_child_that_inherits_an_environment_variable_is_refused ... ok
+test a_child_that_may_gain_privileges_through_an_execve_is_refused ... ok
+test a_child_that_holds_less_than_its_parent_is_an_attenuation ... ok
+test a_child_with_another_identity_is_refused ... ok
+test a_descriptor_that_is_closed_on_exec_does_not_survive_it ... ok
+test a_real_child_that_inherits_a_descriptor_is_detected ... ok
+test a_real_child_that_inherits_an_environment_variable_is_detected ... ok
+test a_request_that_asks_for_more_than_the_parent_holds_is_refused ... ok
+test a_real_child_that_inherits_nothing_extra_is_accepted ... ok
+test the_authority_of_the_calling_process_can_be_measured ... ok
+test the_child_process_waits_for_the_parent ... ok
+test the_standard_descriptors_are_always_allowed ... ok
+test two_processes_of_the_same_user_namespace_share_the_capability_scope ... ok
+test the_audited_spawn_still_runs_a_workload ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/wasm_sandbox.rs (/var/tmp/nstar-target/debug/deps/wasm_sandbox-fd791da221776191)
+
+running 13 tests
+test fresh_integer_only_instances_reproduce_output_and_fuel ... ok
+test granted_read_and_write_use_only_the_preopened_scratch_and_persist ... ok
+test infinite_loop_exhausts_real_fuel_and_the_host_can_run_another_tool ... ok
+test invalid_guest_range_and_insufficient_host_fuel_cannot_create_a_file ... ok
+test lexical_absolute_symlink_and_hardlink_escapes_are_denied_and_audited ... ok
+test a_single_invocation_cannot_make_unbounded_audited_host_calls ... ok
+test real_worker_has_a_distinct_pid_and_kernel_sandbox_before_it_receives_the_module ... ok
+test presenting_scratch_or_a_foreign_wrong_operation_or_wrong_object_proof_is_not_enough ... ok
+test sigkill_during_broker_roundtrip_never_issues_completion_and_explicit_retry_matches ... ok
+test start_functions_are_not_executed_and_linear_memory_is_limited ... ok
+test unavailable_anchor_prevents_even_authorized_scratch_writes ... ok
+test ungranted_network_is_audited_and_unknown_wasi_clock_and_random_do_not_link ... ok
+test timeout_kills_and_reaps_a_stopped_worker_without_blocking_future_tools ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.23s
+
+     Running unittests src/lib.rs (/var/tmp/nstar-target/debug/deps/northstar_os_isolation-97a2d7886888dbdb)
+
+running 21 tests
+test capability::tests::a_state_without_capabilities_holds_nothing ... ok
+test capability::tests::a_process_without_cap_setpcap_cannot_empty_the_bounding_set ... ok
+test capability::tests::the_state_of_the_calling_process_can_be_read ... ok
+test landlock::tests::a_kernel_without_landlock_is_a_hard_error_and_nothing_is_applied ... ok
+test landlock::tests::handled_rights_never_claim_more_than_the_running_abi ... ok
+test landlock::tests::only_the_named_opt_out_skips_the_ruleset ... ok
+test landlock::tests::the_availability_probe_is_the_only_way_to_skip_the_kernel ... ok
+test namespace::tests::an_unknown_bit_is_not_a_set ... ok
+test namespace::tests::every_namespace_needs_a_user_namespace_to_exist ... ok
+test namespace::tests::the_set_survives_the_round_trip_through_a_bitmap ... ok
+test namespace::tests::the_host_namespaces_are_never_a_private_one ... ok
+test namespace::tests::the_set_survives_the_round_trip_through_a_token ... ok
+test seccomp::tests::an_empty_program_is_never_accepted_silently ... ok
+test seccomp::tests::the_worker_policy_allows_no_file_socket_or_process_call ... ok
+test spawn::tests::a_child_that_holds_less_than_its_parent_is_an_attenuation ... ok
+test spawn::tests::a_child_that_inherits_a_descriptor_is_refused ... ok
+test spawn::tests::a_child_that_holds_more_than_its_parent_is_refused ... ok
+test spawn::tests::a_child_that_may_gain_privileges_is_refused ... ok
+test spawn::tests::a_request_that_asks_for_more_than_the_parent_holds_is_refused ... ok
+test spawn::tests::a_child_that_inherits_an_environment_variable_is_refused ... ok
+test spawn::tests::the_standard_descriptors_are_always_allowed ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/var/tmp/nstar-target/debug/deps/northstar_os_scheduler-ad84cf00febba325)
+
+running 2 tests
+test multi::policy_tests::steal_policy_never_takes_last_pinned_resident_or_aged_entries ... ok
+test multi::policy_tests::every_local_age_bound_is_preserved_when_peers_steal ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cooperative.rs (/var/tmp/nstar-target/debug/deps/cooperative-e9cc7c52463a8a53)
+
+running 21 tests
+test a_stopping_core_process_is_skipped_not_resumed ... ok
+test blocking_task_is_parked_until_one_explicit_wake ... ok
+test cancelled_blocked_task_unwinds_only_when_woken ... ok
+test cancelling_a_yielded_task_unwinds_locals_and_unmaps_its_stack ... ok
+test cancelling_before_entry_drops_captures_without_running_the_task ... ok
+test empty_queue_invokes_the_idle_task ... ok
+test exited_task_leaves_queue_and_does_not_claim_a_core_stop ... ok
+test missing_foreign_and_wrong_scope_caps_cannot_cancel ... ok
+test a_task_that_never_yields_is_not_preempted ... ok
+test native_preemption::a_woken_tail_task_waits_no_more_than_three_of_four_ready_dispatches ... ok
+test native_preemption::logical_stopping_never_resumes_or_unmaps_a_live_signal_frame ... ok
+test native_preemption::disabling_after_a_preemption_restores_pure_cooperation ... ok
+test native_preemption::real_infinite_spin_and_cooperative_task_emit_abab ... ok
+test native_preemption::the_same_native_work_is_interrupted_or_finishes_according_to_its_slice ... ok
+test native_preemption::two_infinite_jobs_get_exactly_one_dispatch_in_each_pair ... ok
+test native_preemption::zero_slice_is_rejected_without_inserting_a_task ... ok
+test retired_stack_is_not_reclaimed_twice ... ok
+test stopping_is_detected_even_for_a_blocked_task_not_on_the_queue ... ok
+test stopping_with_live_frames_never_resumes_or_unmaps_even_after_host_ack ... ok
+test yielding_tasks_resume_live_frames_and_emit_abab ... ok
+test native_preemption::preempted_stack_survives_1024_switches_then_unwinds_and_unmaps_once ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.18s
+
+     Running tests/multi_cpu.rs (/var/tmp/nstar-target/debug/deps/multi_cpu-f4bc0ec6b87116cc)
+
+running 7 tests
+test competing_workers_never_execute_a_continuation_twice ... ok
+test cpu_already_charged_before_steal_is_counted_toward_suspension_after_steal ... ok
+test a_cpu_wakes_high_on_another_cpu_and_preempts_its_native_low_only ... ok
+test idle_cpu_steals_one_unpinned_job_leaves_one_and_routes_its_later_wake ... ok
+test stopping_discards_a_remote_wake_and_never_resumes_pinned_rust_frames ... ok
+test two_bound_native_workers_make_progress_with_overlapping_timer_sessions ... ok
+test cross_cpu_high_wake_does_not_shorten_an_aged_low_slice ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+
+     Running tests/priority.rs (/var/tmp/nstar-target/debug/deps/priority-b8853866d82741ff)
+
+running 6 tests
+test a_stopping_high_task_never_resumes_even_with_a_pending_wake ... ok
+test a_new_high_wake_interrupts_a_running_native_low_before_its_slice_expires ... ok
+test base_priority_precedes_insertion_order_with_fifo_for_the_same_class ... ok
+test changing_already_queued_priority_requires_an_exact_same_table_capability ... ok
+test aged_low_turn_keeps_its_slice_despite_a_new_high_notification ... ok
+test continuously_ready_low_runs_within_aging_plus_earlier_fifo_entries ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+   Doc-tests northstar_os_context
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests northstar_os_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests northstar_os_host
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests northstar_os_isolation
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests northstar_os_scheduler
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

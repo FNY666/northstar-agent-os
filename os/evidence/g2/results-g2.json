@@ -1,0 +1,251 @@
+{
+ "cases": [
+  {
+   "raised": "FENCED",
+   "reason": "FENCED",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "FENCED",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "WARRANT_BAD_MAC",
+   "reason": "WARRANT_BAD_MAC",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "WARRANT_BAD_MAC",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "WARRANT_EFFECT_MISMATCH",
+   "reason": "WARRANT_EFFECT_MISMATCH",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "WARRANT_EFFECT_MISMATCH",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "WARRANT_STALE_GEN",
+   "reason": "WARRANT_STALE_GEN",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "WARRANT_STALE_GEN",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "WARRANT_ALREADY_CONSUMED",
+   "reason": "WARRANT_ALREADY_CONSUMED",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "WARRANT_ALREADY_CONSUMED",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "EFFECT_HASH_MISMATCH",
+   "reason": "EFFECT_HASH_MISMATCH",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "EFFECT_HASH_MISMATCH",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "EFFECT_UNKNOWN_RECONCILE_FIRST",
+   "reason": "EFFECT_UNKNOWN_RECONCILE_FIRST",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "EFFECT_UNKNOWN_RECONCILE_FIRST",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "EFFECT_ABORTED",
+   "reason": "EFFECT_ABORTED",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "EFFECT_ABORTED",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "RESOURCE_STALE_TOKEN",
+   "reason": "RESOURCE_STALE_TOKEN",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "RESOURCE_STALE_TOKEN",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "WITNESS_BEHIND_LOCAL",
+   "reason": "WITNESS_BEHIND_LOCAL",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "WITNESS_BEHIND_LOCAL",
+   "result": "2",
+   "state_changed": false,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "WARRANT_UNKNOWN",
+   "reason": "WARRANT_UNKNOWN",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "WARRANT_UNKNOWN",
+   "result": {
+    "result": "applied:E9:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  },
+  {
+   "raised": "EFFECT_IN_PROGRESS",
+   "reason": "EFFECT_IN_PROGRESS",
+   "state_hash_unchanged": true,
+   "verdict": "PASS",
+   "world": "defect"
+  },
+  {
+   "accepted": true,
+   "reason": "EFFECT_IN_PROGRESS",
+   "result": {
+    "result": "applied:E1:1",
+    "status": "DONE"
+   },
+   "state_changed": true,
+   "verdict": "PASS",
+   "world": "clean"
+  }
+ ],
+ "covered_defect_runs": {
+  "EFFECT_ABORTED": 1,
+  "EFFECT_HASH_MISMATCH": 1,
+  "EFFECT_IN_PROGRESS": 1,
+  "EFFECT_UNKNOWN_RECONCILE_FIRST": 1,
+  "FENCED": 1,
+  "RESOURCE_STALE_TOKEN": 1,
+  "WARRANT_ALREADY_CONSUMED": 1,
+  "WARRANT_BAD_MAC": 1,
+  "WARRANT_EFFECT_MISMATCH": 1,
+  "WARRANT_STALE_GEN": 1,
+  "WARRANT_UNKNOWN": 1,
+  "WITNESS_BEHIND_LOCAL": 1
+ },
+ "errors": 0,
+ "extra": [
+  "WARRANT_UNKNOWN",
+  "EFFECT_IN_PROGRESS"
+ ],
+ "failures": 0,
+ "skipped": 0,
+ "ten": [
+  "FENCED",
+  "WARRANT_BAD_MAC",
+  "WARRANT_EFFECT_MISMATCH",
+  "WARRANT_STALE_GEN",
+  "WARRANT_ALREADY_CONSUMED",
+  "EFFECT_HASH_MISMATCH",
+  "EFFECT_UNKNOWN_RECONCILE_FIRST",
+  "EFFECT_ABORTED",
+  "RESOURCE_STALE_TOKEN",
+  "WITNESS_BEHIND_LOCAL"
+ ],
+ "tests_run": 4
+}

@@ -1,0 +1,310 @@
+--- /var/tmp/t40x/t34_before.py	2026-12-16 00:29:03.126199699 +0000
++++ scripts/t34/t34.py	2026-12-16 00:32:42.673404489 +0000
+@@ -30,9 +30,10 @@
+ 
+ 
+ class Reject(Exception):
+-    def __init__(self, code: str):
++    def __init__(self, code: str, **detail):
+         super().__init__(code)
+         self.code = code
++        self.detail = detail  # structured evidence (phase, stage, attempts, sqlite error); may be empty
+ 
+ 
+ class AckLost(Exception):
+@@ -60,6 +61,66 @@
+         c.execute("ROLLBACK")
+ 
+ 
++SQLITE_BUSY_PRIMARY = 5  # SQLITE_BUSY
++SQLITE_LOCKED_PRIMARY = 6  # SQLITE_LOCKED
++
++
++def is_contention(e: BaseException) -> bool:
++    """True only for lock contention (SQLITE_BUSY / SQLITE_LOCKED). Every other error is not retryable.
++    The message fallback is used only when the driver does not expose an error code."""
++    if not isinstance(e, sqlite3.OperationalError):
++        return False
++    code = getattr(e, "sqlite_errorcode", None)
++    if code is not None:
++        return (code & 0xFF) in (SQLITE_BUSY_PRIMARY, SQLITE_LOCKED_PRIMARY)
++    return str(e) in ("database is locked", "database table is locked")
++
++
++def _err_detail(e) -> dict:
++    if e is None:
++        return {}
++    return {
++        "sqlite_errorname": getattr(e, "sqlite_errorname", None),
++        "sqlite_errorcode": getattr(e, "sqlite_errorcode", None),
++        "cause": repr(e),
++    }
++
++
++class _TxnFault(Exception):
++    """Internal. Carries the phase and the stage where a transaction failed."""
++
++    def __init__(self, phase: str, stage: str, cause):
++        super().__init__(stage)
++        self.phase, self.stage, self.cause = phase, stage, cause
++
++
++class _Busy(_TxnFault):
++    """Lock contention. The transaction is confirmed NOT committed (never started or rolled back)."""
++
++
++class _Aborted(_TxnFault):
++    """Non-contention SQLite error. The transaction is confirmed rolled back."""
++
++
++class _Unknown(_TxnFault):
++    """COMMIT raised and SQLite ended the transaction without confirming the result. Reconcile first."""
++
++
++class _Unavailable(_TxnFault):
++    """The transaction state cannot be confirmed (rollback failed or left the transaction open)."""
++
++
++def _rollback_confirmed(c: sqlite3.Connection, phase: str) -> None:
++    if not c.in_transaction:
++        return
++    try:
++        c.execute("ROLLBACK")
++    except sqlite3.Error as e:
++        raise _Unavailable(phase, "ROLLBACK", e)
++    if c.in_transaction:
++        raise _Unavailable(phase, "ROLLBACK_STILL_OPEN", None)
++
++
+ def _scalar(c: sqlite3.Connection, sql: str, args=()):
+     return c.execute(sql, args).fetchone()[0]
+ 
+@@ -228,24 +289,79 @@
+         if cur.rowcount != 1:
+             raise Reject("WARRANT_ALREADY_CONSUMED")
+ 
+-    def _advance_to_sent(self, eid: str) -> None:
+-        _begin(self.c)
++    def _txn(self, phase: str, body):
++        """One atomic transaction: BEGIN IMMEDIATE, body, COMMIT. Every failure is classified.
++        - BEGIN or statement contention: rolled back (or never started) -> _Busy
++        - COMMIT contention with the transaction still open: rolled back -> _Busy
++        - any other error with the transaction still open: rolled back -> _Aborted
++        - COMMIT error with SQLite having ended the transaction: outcome not confirmed -> _Unknown
++        - rollback impossible or incomplete: _Unavailable (fail closed)
++        Reject raised by body is rolled back and re-raised unchanged."""
++        c = self.c
+         try:
+-            self._fence()
+-            cur = self.c.execute(
+-                "UPDATE effects SET state='SENT', gen=? WHERE effect_id=? AND state='INTENT'", (self.gen, eid)
+-            )
+-            if cur.rowcount != 1:
+-                raise Reject("STATE_CHANGED")
+-            self.c.execute("COMMIT")
+-        except Exception:
+-            _rollback(self.c)
++            _begin(c)
++        except sqlite3.OperationalError as e:
++            if is_contention(e):
++                raise _Busy(phase, "BEGIN", e)
++            raise _Aborted(phase, "BEGIN", e)
++        try:
++            out = body()
++        except BaseException as e:
++            _rollback_confirmed(c, phase)
++            if isinstance(e, sqlite3.OperationalError):
++                if is_contention(e):
++                    raise _Busy(phase, "STATEMENT", e) from e
++                raise _Aborted(phase, "STATEMENT", e) from e
+             raise
++        try:
++            c.execute("COMMIT")
++        except sqlite3.OperationalError as e:
++            if c.in_transaction:
++                _rollback_confirmed(c, phase)
++                if is_contention(e):
++                    raise _Busy(phase, "COMMIT", e) from e
++                raise _Aborted(phase, "COMMIT", e) from e
++            raise _Unknown(phase, "COMMIT", e) from e
++        return out
++
++    def _with_retry(self, phase: str, body, retries: int = 2, on_retry=None):
++        """Bounded retry of contention only. Each attempt is a fresh transaction whose body re-verifies
++        the fence, the warrant and the effect state. Other failures are never retried."""
++        attempt = 0
++        while True:
++            attempt += 1
++            try:
++                return self._txn(phase, body)
++            except _Busy as b:
++                if attempt > retries:
++                    raise Reject("RESOURCE_BUSY", phase=phase, stage=b.stage, attempts=attempt,
++                                 confirmed="NOT_COMMITTED", **_err_detail(b.cause))
++                if on_retry is not None:
++                    on_retry(phase, attempt)
++            except _Aborted as a:
++                raise Reject("TRANSACTION_ABORTED", phase=phase, stage=a.stage, attempts=attempt,
++                             confirmed="ROLLED_BACK", **_err_detail(a.cause))
++            except _Unknown as u:
++                raise Reject("UNKNOWN", phase=phase, stage=u.stage, attempts=attempt,
++                             confirmed="NOT_CONFIRMED", reconcile_required=True, **_err_detail(u.cause))
++            except _Unavailable as v:
++                raise Reject("AUTHORITY_UNAVAILABLE", phase=phase, stage=v.stage, attempts=attempt,
++                             **_err_detail(v.cause))
+ 
+-    def _finish(self, eid: str, state: str, result) -> None:
++    def _advance_body(self, eid: str) -> None:
++        self._fence()
++        cur = self.c.execute(
++            "UPDATE effects SET state='SENT', gen=? WHERE effect_id=? AND state='INTENT'", (self.gen, eid)
++        )
++        if cur.rowcount != 1:
++            raise Reject("STATE_CHANGED")
++
++    def _advance_to_sent(self, eid: str, busy_retries: int = 2, on_retry=None) -> None:
++        self._with_retry("advance", lambda: self._advance_body(eid), busy_retries, on_retry)
++
++    def _finish(self, eid: str, state: str, result, busy_retries: int = 2) -> None:
+         """Write DONE or UNKNOWN for a SENT effect. Fenced: a stale controller cannot write."""
+-        _begin(self.c)
+-        try:
++        def body():
+             self._fence()
+             cur = self.c.execute(
+                 "UPDATE effects SET state=?, result=? WHERE effect_id=? AND state IN ('SENT','UNKNOWN') AND gen=?",
+@@ -253,10 +369,7 @@
+             )
+             if cur.rowcount != 1:
+                 raise Reject("LATE_WRITE_REJECTED")
+-            self.c.execute("COMMIT")
+-        except Exception:
+-            _rollback(self.c)
+-            raise
++        self._with_retry("finish", body, busy_retries)
+ 
+     def _resource_preflight(self) -> None:
+         """Read-only check against the resource high-water mark. Writes nothing."""
+@@ -270,6 +383,16 @@
+         except AckLost:
+             self._finish(eid, "UNKNOWN", None)
+             return {"status": "UNKNOWN", "send": True}
++        except sqlite3.Error as e:
++            # The resource's outcome is not confirmed by this controller. The effect is marked UNKNOWN,
++            # and it is never resent. Reconcile against the resource before any retry.
++            try:
++                self._finish(eid, "UNKNOWN", None)
++            except Reject as f:
++                f.detail["resource_error"] = repr(e)
++                raise
++            raise Reject("UNKNOWN", phase="send", stage="RESOURCE_APPLY", attempts=1,
++                         confirmed="NOT_CONFIRMED", reconcile_required=True, **_err_detail(e))
+         except Reject as r:
+             if r.code == "RESOURCE_STALE_TOKEN":
+                 # Task 37, race path: the resource was fenced after the pre-flight, so the warrant
+@@ -298,9 +421,11 @@
+             _rollback(self.c)
+             raise
+ 
+-    def run(self, wid: str, eid: str, ehash: str, fault: str | None = None) -> dict:
+-        _begin(self.c)
+-        try:
++    def run(self, wid: str, eid: str, ehash: str, fault: str | None = None,
++            busy_retries: int = 2, on_retry=None) -> dict:
++        """Execute one warrant. Contention is retried a bounded number of times; each retry re-verifies
++        fence, warrant and effect state. Other failures return a structured Reject with evidence."""
++        def consume_body():
+             self._fence()
+             self._check_warrant(wid, eid, ehash)
+             e = self.c.execute("SELECT effect_hash, state, result FROM effects WHERE effect_id=?", (eid,)).fetchone()
+@@ -309,7 +434,6 @@
+                     raise Reject("EFFECT_HASH_MISMATCH")
+                 if e[1] == "DONE":
+                     self._consume(wid)
+-                    self.c.execute("COMMIT")
+                     return {"status": "EXISTING_DONE", "result": e[2]}
+                 if e[1] == "UNKNOWN":
+                     raise Reject("EFFECT_UNKNOWN_RECONCILE_FIRST")
+@@ -325,15 +449,13 @@
+                 "INSERT INTO effects(effect_id,effect_hash,state,warrant_id,gen,result) VALUES(?,?,'INTENT',?,?,NULL)",
+                 (eid, ehash, wid, self.gen),
+             )
+-            self.c.execute("COMMIT")
+-        except Reject:
+-            _rollback(self.c)
+-            raise
+-        except Exception:
+-            _rollback(self.c)
+-            raise
++            return None
++
++        early = self._with_retry("consume", consume_body, busy_retries, on_retry)
++        if early is not None:
++            return early
+         self._crash_at("after_consume")
+-        self._advance_to_sent(eid)
++        self._advance_to_sent(eid, busy_retries, on_retry)
+         self._crash_at("after_sent")
+         return self._send(eid, ehash, fault)
+ 
+@@ -411,6 +533,29 @@
+         return {"gen": store_gen(self.c), "effects": eff, "warrants": war}
+ 
+ 
++def reconcile(store_path: str, wid: str, eid: str) -> dict:
++    """Read-only resolution after an UNKNOWN commit. Opening the store lets SQLite complete any hot-journal
++    rollback first, so the state read here is the state SQLite keeps. Returns COMMITTED or NOT_COMMITTED.
++    Anything else, or any read failure, is AUTHORITY_UNAVAILABLE (fail closed)."""
++    try:
++        c = _conn(store_path)
++    except sqlite3.Error as ex:
++        raise Reject("AUTHORITY_UNAVAILABLE", stage="RECONCILE_OPEN", **_err_detail(ex))
++    try:
++        w = c.execute("SELECT state FROM warrants WHERE warrant_id=?", (wid,)).fetchone()
++        e = c.execute("SELECT state FROM effects WHERE effect_id=?", (eid,)).fetchone()
++    except sqlite3.Error as ex:
++        raise Reject("AUTHORITY_UNAVAILABLE", stage="RECONCILE_READ", **_err_detail(ex))
++    finally:
++        c.close()
++    if w is not None and w[0] == "CONSUMED" and e is not None:
++        return {"verdict": "COMMITTED", "warrant": w[0], "effect": e[0]}
++    if w is not None and w[0] == "ISSUED" and e is None:
++        return {"verdict": "NOT_COMMITTED", "warrant": w[0], "effect": None}
++    raise Reject("AUTHORITY_UNAVAILABLE", stage="RECONCILE_INCONSISTENT",
++                 warrant=(w[0] if w else None), effect=(e[0] if e else None))
++
++
+ def open_controller(store_path: str, wit: Witness | None, res: Resource, gen: int, crash: str | None = None) -> Controller:
+     """Open an existing controller generation. Fails closed on any disagreement with the witness."""
+     c = _conn(store_path)
+--- /var/tmp/t40x/controller_cli_before.py	2026-12-16 00:29:03.126199699 +0000
++++ scripts/t34/controller_cli.py	2026-12-16 00:29:27.995425531 +0000
+@@ -12,6 +12,7 @@
+   run --gen G --wid W --eid E --hash H [--resfault F] [--crash P]
+   recover --gen G [--crash P]
+   resolve --gen G --eid E
++  reconcile --wid W --eid E           read-only resolution after an UNKNOWN commit
+   status
+ Output: one JSON line on stdout. Injected crashes exit with code 77 and print nothing.
+ """
+@@ -56,6 +57,8 @@
+         if a.cmd == "init":
+             info = t34.bootstrap(d, with_witness=not a.nowit, dedupe=a.resdedupe == "1")
+             return out({"gen": info["ctl"].gen})
++        if a.cmd == "reconcile":
++            return out(t34.reconcile(store, a.wid, a.eid))
+         if a.cmd == "takeover":
+             ctl = t34.takeover(store, wit, res, crash=a.crash)
+             return out({"gen": ctl.gen})
+@@ -78,7 +81,10 @@
+             return out(ctl.resolve_absent(a.eid))
+         ap.error(f"unknown command {a.cmd}")
+     except t34.Reject as r:
+-        return out({"reject": r.code})
++        obj = {"reject": r.code}
++        if r.detail:
++            obj["detail"] = r.detail  # structured evidence; absent when there is none
++        return out(obj)
+ 
+ 
+ if __name__ == "__main__":

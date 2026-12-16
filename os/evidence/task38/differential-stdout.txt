@@ -1,0 +1,25 @@
+{"cases_total": 24, "agree": 24, "diverge": []}
+FENCED                           defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+FENCED                           clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+WARRANT_BAD_MAC                  defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+WARRANT_BAD_MAC                  clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+WARRANT_EFFECT_MISMATCH          defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+WARRANT_EFFECT_MISMATCH          clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+WARRANT_STALE_GEN                defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+WARRANT_STALE_GEN                clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+WARRANT_ALREADY_CONSUMED         defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+WARRANT_ALREADY_CONSUMED         clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+EFFECT_HASH_MISMATCH             defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+EFFECT_HASH_MISMATCH             clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+EFFECT_UNKNOWN_RECONCILE_FIRST   defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+EFFECT_UNKNOWN_RECONCILE_FIRST   clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+EFFECT_ABORTED                   defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+EFFECT_ABORTED                   clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+RESOURCE_STALE_TOKEN             defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+RESOURCE_STALE_TOKEN             clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+WITNESS_BEHIND_LOCAL             defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+WITNESS_BEHIND_LOCAL             clean  agree=True {'G3_T34': (True, None, False), 'G2_T35': (True, None, False)}
+WARRANT_UNKNOWN                  defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+WARRANT_UNKNOWN                  clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}
+EFFECT_IN_PROGRESS               defect agree=True {'G3_T34': (True, True, False), 'G2_T35': (True, True, False)}
+EFFECT_IN_PROGRESS               clean  agree=True {'G3_T34': (True, None, True), 'G2_T35': (True, None, True)}

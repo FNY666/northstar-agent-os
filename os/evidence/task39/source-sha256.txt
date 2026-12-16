@@ -1,0 +1,4 @@
+os/scripts/t34/t34.py                 c3f8c2b29c8de8cfa591579e970158a60a0a95898be986bb06a3c2e8503cfe95 (original, unchanged by Task 39)
+os/scripts/t34/test_t34.py            61971535de75fbf1d1ddaf098eefd7d6f62a95c69707d7f1620753b93f34e858 (original, unchanged)
+M9 mutant t34.py (make_m9.py)         6a542c21d16df5a08352ed7d2863075392964a2ef84dbb9c801f1a5b8f79df0b (one line: BEGIN IMMEDIATE -> BEGIN DEFERRED in _begin)
+os/evidence/task34/mutation-t34.json  (Task 34 record; M9 recorded as KILLED in its single post-Task-37 run)

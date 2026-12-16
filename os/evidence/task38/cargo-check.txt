@@ -1,0 +1,5 @@
+    Checking northstar-os-core v0.1.0 (/home/user/northstar-agent-os/os/core)
+    Checking northstar-os-scheduler v0.1.0 (/home/user/northstar-agent-os/os/scheduler)
+    Checking northstar-os-host v0.1.0 (/home/user/northstar-agent-os/os/host)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.33s
+rc=0

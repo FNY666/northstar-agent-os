@@ -1,0 +1,2 @@
+M9 stability (30 separate processes, each runs T38_10 design + variant tests), final test file:
+M9_STABILITY_PASS=30/30

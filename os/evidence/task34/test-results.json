@@ -1,0 +1,217 @@
+{
+ "errors": 0,
+ "failures": 0,
+ "invocations": 206,
+ "matrix": [
+  {
+   "applied": 1,
+   "crash": null,
+   "effect_after_recover": "DONE",
+   "recover": [],
+   "resfault": null
+  },
+  {
+   "applied": 1,
+   "crash": null,
+   "effect_after_recover": "DONE",
+   "recover": [
+    [
+     "E1",
+     {
+      "status": "DONE_FROM_RESOURCE"
+     }
+    ]
+   ],
+   "resfault": "ack_lost"
+  },
+  {
+   "applied": 0,
+   "crash": null,
+   "effect_after_recover": "UNKNOWN",
+   "recover": [
+    [
+     "E1",
+     {
+      "status": "UNKNOWN_KEPT_NOT_RESENT"
+     }
+    ]
+   ],
+   "resfault": "request_lost"
+  },
+  {
+   "applied": 0,
+   "crash": null,
+   "effect_after_recover": "UNKNOWN",
+   "recover": [
+    [
+     "E1",
+     {
+      "status": "UNKNOWN_KEPT_NOT_RESENT"
+     }
+    ]
+   ],
+   "resfault": "crash_before_commit"
+  },
+  {
+   "applied": 1,
+   "crash": null,
+   "effect_after_recover": "DONE",
+   "recover": [
+    [
+     "E1",
+     {
+      "status": "DONE_FROM_RESOURCE"
+     }
+    ]
+   ],
+   "resfault": "crash_after_commit"
+  },
+  {
+   "applied": 1,
+   "crash": "after_consume",
+   "effect_after_recover": "DONE",
+   "recover": [
+    [
+     "E1",
+     {
+      "result": "applied:E1:1",
+      "status": "DONE"
+     }
+    ]
+   ],
+   "resfault": null
+  },
+  {
+   "applied": 1,
+   "crash": "after_consume",
+   "effect_after_recover": "DONE",
+   "recover": [
+    [
+     "E1",
+     {
+      "result": "applied:E1:1",
+      "status": "DONE"
+     }
+    ]
+   ],
+   "resfault": "ack_lost"
+  },
+  {
+   "applied": 1,
+   "crash": "after_consume",
+   "effect_after_recover": "DONE",
+   "recover": [
+    [
+     "E1",
+     {
+      "result": "applied:E1:1",
+      "status": "DONE"
+     }
+    ]
+   ],
+   "resfault": "request_lost"
+  },
+  {
+   "applied": 1,
+   "crash": "after_consume",
+   "effect_after_recover": "DONE",
+   "recover": [
+    [
+     "E1",
+     {
+      "result": "applied:E1:1",
+      "status": "DONE"
+     }
+    ]
+   ],
+   "resfault": "crash_before_commit"
+  },
+  {
+   "applied": 1,
+   "crash": "after_consume",
+   "effect_after_recover": "DONE",
+   "recover": [
+    [
+     "E1",
+     {
+      "result": "applied:E1:1",
+      "status": "DONE"
+     }
+    ]
+   ],
+   "resfault": "crash_after_commit"
+  },
+  {
+   "applied": 0,
+   "crash": "after_sent",
+   "effect_after_recover": "UNKNOWN",
+   "recover": [
+    [
+     "E1",
+     {
+      "status": "UNKNOWN_NOT_RESENT"
+     }
+    ]
+   ],
+   "resfault": null
+  },
+  {
+   "applied": 0,
+   "crash": "after_sent",
+   "effect_after_recover": "UNKNOWN",
+   "recover": [
+    [
+     "E1",
+     {
+      "status": "UNKNOWN_NOT_RESENT"
+     }
+    ]
+   ],
+   "resfault": "ack_lost"
+  },
+  {
+   "applied": 0,
+   "crash": "after_sent",
+   "effect_after_recover": "UNKNOWN",
+   "recover": [
+    [
+     "E1",
+     {
+      "status": "UNKNOWN_NOT_RESENT"
+     }
+    ]
+   ],
+   "resfault": "request_lost"
+  },
+  {
+   "applied": 0,
+   "crash": "after_sent",
+   "effect_after_recover": "UNKNOWN",
+   "recover": [
+    [
+     "E1",
+     {
+      "status": "UNKNOWN_NOT_RESENT"
+     }
+    ]
+   ],
+   "resfault": "crash_before_commit"
+  },
+  {
+   "applied": 0,
+   "crash": "after_sent",
+   "effect_after_recover": "UNKNOWN",
+   "recover": [
+    [
+     "E1",
+     {
+      "status": "UNKNOWN_NOT_RESENT"
+     }
+    ]
+   ],
+   "resfault": "crash_after_commit"
+  }
+ ],
+ "skipped": 0,
+ "tests_run": 16
+}

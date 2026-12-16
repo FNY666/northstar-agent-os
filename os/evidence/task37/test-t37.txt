@@ -1,0 +1,10 @@
+test_rejection_leaves_no_trace (__main__.T37_A_PreflightZeroSideEffect.test_rejection_leaves_no_trace) ... ok
+test_warrant_is_not_burned_by_the_rejection (__main__.T37_A_PreflightZeroSideEffect.test_warrant_is_not_burned_by_the_rejection) ... ok
+test_no_fence_the_same_call_succeeds (__main__.T37_B_CleanControl.test_no_fence_the_same_call_succeeds) ... ok
+test_race_is_recorded_atomically_and_raised (__main__.T37_C_RacePathExplicitRecord.test_race_is_recorded_atomically_and_raised) ... ok
+test_retry_refused_and_recovery_does_not_resend (__main__.T37_D_AfterRaceNoResend.test_retry_refused_and_recovery_does_not_resend) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.137s
+
+OK

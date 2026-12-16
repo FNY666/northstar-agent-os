@@ -1,0 +1,260 @@
+{
+ "details": [
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 1,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  },
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 2,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 3,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 4,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 5,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 6,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 7,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 8,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 9,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 10,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 11,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 12,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 13,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 14,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 15,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 16,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 17,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  },
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 18,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 19,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 20,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 21,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 22,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 23,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 24,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  },
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 25,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 26,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 27,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 0,
+   "rc": 0,
+   "run": 28,
+   "status": "PASS",
+   "tail": []
+  },
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 29,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  },
+  {
+   "database_is_locked_lines": 1,
+   "rc": 1,
+   "run": 30,
+   "status": "KILLED",
+   "tail": [
+    "FAIL: test_concurrent_attempts_at_most_one_success (test_t34.T34_07.test_concurrent_attempts_at_most_one_success)",
+    "AssertionError: 1 != 0 : Traceback (most recent call last):",
+    "sqlite3.OperationalError: database is locked"
+   ]
+  }
+ ],
+ "killed": 10,
+ "module_dir": "/var/tmp/t39/m9",
+ "passed": 20,
+ "runs": 30,
+ "runs_with_lock_error": 10,
+ "test": "test_t34.T34_07 (unchanged)"
+}

@@ -1,0 +1,11 @@
+{
+  "task": "37",
+  "mutant": "M1_remove_resource_preflight_call",
+  "description": "Replaces the single call self._resource_preflight() in t34.py Controller.run with pass. Applied to a scratch copy under /var/tmp/t37mut; the original t34.py is never modified by the mutant.",
+  "test_suite": "os/scripts/t37/test_t37.py",
+  "mutant_test_rc": 1,
+  "mutant_result": "KILLED (FAILED, failures=2 of 5)",
+  "original_t34_sha256_before": "c3f8c2b29c8de8cfa591579e970158a60a0a95898be986bb06a3c2e8503cfe95",
+  "original_t34_sha256_after": "c3f8c2b29c8de8cfa591579e970158a60a0a95898be986bb06a3c2e8503cfe95",
+  "restored_bit_for_bit": true
+}

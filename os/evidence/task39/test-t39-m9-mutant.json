@@ -1,0 +1,69 @@
+{
+ "errors": 0,
+ "evidence": {
+  "T39_03_distinct_outcomes_over_30_runs": 1,
+  "T39_04_fixed_schedule_rows_first": {
+   "X": "SQLITE_ERROR:database is locked",
+   "Y": "DONE",
+   "applied": 1,
+   "points": {
+    "X": [
+     "after_reads"
+    ],
+    "Y": [
+     "after_reads"
+    ]
+   }
+  },
+  "T39_04_pass_count": 0,
+  "T39_05_fixed_counterexample_rows_first": {
+   "X": "SQLITE_ERROR:database is locked",
+   "Y": "DONE",
+   "applied": 1
+  },
+  "T39_05_holder_commit_violation_examples": [
+   {
+    "holder": "A",
+    "order": "AABABBCCC",
+    "outcomes": {
+     "A": "SQLITE_ERROR:database is locked",
+     "B": "DONE",
+     "C": "EXISTING_DONE"
+    }
+   },
+   {
+    "holder": "A",
+    "order": "AABABCBCC",
+    "outcomes": {
+     "A": "SQLITE_ERROR:database is locked",
+     "B": "SQLITE_ERROR:database is locked",
+     "C": "DONE"
+    }
+   },
+   {
+    "holder": "A",
+    "order": "AABABCCBC",
+    "outcomes": {
+     "A": "SQLITE_ERROR:database is locked",
+     "B": "DONE",
+     "C": "SQLITE_ERROR:database is locked"
+    }
+   }
+  ],
+  "T39_05_holder_commit_violations": 990,
+  "T39_05_holder_committed_count": 0,
+  "T39_05_interleavings_total": 1680,
+  "T39_05s_safety_interleavings_total": 1680,
+  "T39_05s_safety_violations": 0,
+  "T39_06_legal_flow": {
+   "W1": "DONE",
+   "W1_replay": "WARRANT_ALREADY_CONSUMED",
+   "W2_same_effect": "EXISTING_DONE",
+   "W4_new_effect": "DONE"
+  },
+  "module_under_test": "/var/tmp/t39/m9"
+ },
+ "failures": 3,
+ "skipped": 0,
+ "tests_run": 6
+}

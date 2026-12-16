@@ -1,0 +1,84 @@
+{
+ "killed": 9,
+ "mutants": 9,
+ "restored_bit_for_bit": true,
+ "results": [
+  {
+   "failing_tests": [
+    "FAIL: test_same_warrant_repeated_executes_once"
+   ],
+   "mutant": "M1_no_warrant_single_use_guard",
+   "status": "KILLED"
+  },
+  {
+   "failing_tests": [
+    "ERROR: test_two_warrants_same_effect_not_executed_twice",
+    "ERROR: test_lost_ack_leaves_unknown_and_not_resent",
+    "ERROR: test_resign_after_unknown_does_not_execute_again",
+    "ERROR: test_effect_id_bound_to_other_hash_rejected",
+    "FAIL: test_concurrent_attempts_at_most_one_success"
+   ],
+   "mutant": "M2_no_effect_table_guard",
+   "status": "KILLED"
+  },
+  {
+   "failing_tests": [
+    "ERROR: test_matrix",
+    "ERROR: test_matrix",
+    "ERROR: test_request_lost_unknown_then_reconcile_aborts_without_resend",
+    "FAIL: test_matrix",
+    "FAIL: test_matrix",
+    "FAIL: test_matrix",
+    "FAIL: test_matrix",
+    "FAIL: test_matrix"
+   ],
+   "mutant": "M3_resend_unknown_in_recover",
+   "status": "KILLED"
+  },
+  {
+   "failing_tests": [
+    "FAIL: test_stale_controller_cannot_finish_effect_after_takeover"
+   ],
+   "mutant": "M4_no_fence_on_finish",
+   "status": "KILLED"
+  },
+  {
+   "failing_tests": [
+    "ERROR: test_witness_rollback_reproduces_task33_boundary"
+   ],
+   "mutant": "M5_no_witness_behind_check_on_open",
+   "status": "KILLED"
+  },
+  {
+   "failing_tests": [
+    "FAIL: test_revived_old_controller_rejected",
+    "FAIL: test_witness_rollback_reproduces_task33_boundary"
+   ],
+   "mutant": "M6_takeover_does_not_fence_resource",
+   "status": "KILLED"
+  },
+  {
+   "failing_tests": [
+    "ERROR: test_effect_id_bound_to_other_hash_rejected"
+   ],
+   "mutant": "M7_no_effect_hash_check",
+   "status": "KILLED"
+  },
+  {
+   "failing_tests": [
+    "ERROR: test_warrant_with_tampered_mac_rejected"
+   ],
+   "mutant": "M8_no_warrant_mac_check",
+   "status": "KILLED"
+  },
+  {
+   "failing_tests": [
+    "FAIL: test_concurrent_attempts_at_most_one_success"
+   ],
+   "mutant": "M9_deferred_instead_of_immediate",
+   "status": "KILLED"
+  }
+ ],
+ "source_sha256_after": "c3f8c2b29c8de8cfa591579e970158a60a0a95898be986bb06a3c2e8503cfe95",
+ "source_sha256_before": "c3f8c2b29c8de8cfa591579e970158a60a0a95898be986bb06a3c2e8503cfe95"
+}

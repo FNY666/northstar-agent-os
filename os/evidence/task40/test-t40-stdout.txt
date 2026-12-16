@@ -1,0 +1,16 @@
+test_contention_returns_structured_reject_not_traceback (__main__.T40_01_LockContentionStructured.test_contention_returns_structured_reject_not_traceback) ... ok
+test_retry_after_release_completes_once (__main__.T40_02_RetryRevalidates.test_retry_after_release_completes_once) ... ok
+test_revocation_during_retry_rejects_stale_execution (__main__.T40_02_RetryRevalidates.test_revocation_during_retry_rejects_stale_execution) ... ok
+test_duplicate_consumption_is_consume_conflict_and_not_retried (__main__.T40_03_DuplicateConsumption.test_duplicate_consumption_is_consume_conflict_and_not_retried) ... ok
+test_exception_after_consume_rolls_back_and_propagates (__main__.T40_04_PreCommitExceptionNoPartialMutation.test_exception_after_consume_rolls_back_and_propagates) ... ok
+test_reconcile_inconsistent_state_is_authority_unavailable (__main__.T40_05_UnavailableFailClosed.test_reconcile_inconsistent_state_is_authority_unavailable) ... ok
+test_lost_report_with_commit_goes_unknown_and_no_duplicate_on_reconcile (__main__.T40_06_UncertainCommit.test_lost_report_with_commit_goes_unknown_and_no_duplicate_on_reconcile) ... ok
+test_lost_report_without_commit_goes_unknown_then_reconciles_not_committed (__main__.T40_06_UncertainCommit.test_lost_report_without_commit_goes_unknown_then_reconciles_not_committed) ... ok
+test_sustained_contention_gives_up_after_fixed_attempts (__main__.T40_07_BoundedContention.test_sustained_contention_gives_up_after_fixed_attempts) ... ok
+test_classifier_contention_is_only_busy_and_locked (__main__.T40_08_NonContentionNotRetryable.test_classifier_contention_is_only_busy_and_locked) ... ok
+test_non_contention_sqlite_error_is_aborted_once (__main__.T40_08_NonContentionNotRetryable.test_non_contention_sqlite_error_is_aborted_once) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.174s
+
+OK

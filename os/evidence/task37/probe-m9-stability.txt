@@ -1,0 +1,7 @@
+NOTE: this file holds the second probe batch (1 of 5 killed). The first batch (0 of 5 killed) was reported in the console only and is not saved here.
+run 1: rc=0 SURVIVED []
+run 2: rc=1 KILLED ['FAIL: test_concurrent_attempts_at_most_one_success (__main__.T34_07.test_concurrent_attempts_at_most_one_success)']
+run 3: rc=0 SURVIVED []
+run 4: rc=0 SURVIVED []
+run 5: rc=0 SURVIVED []
+summary: {'KILLED': 1, 'SURVIVED': 4}

@@ -1,0 +1,704 @@
+{
+ "agree": 24,
+ "assumption": "G3 = Task 34 two-layer model (t34.py); G2 = Task 35 ten-reason model (g2_model.py)",
+ "cases_total": 24,
+ "diverge": [],
+ "rows": [
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "FENCED"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "FENCED"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "FENCED"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "FENCED",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "FENCED",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "WARRANT_BAD_MAC"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_BAD_MAC"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_BAD_MAC"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "WARRANT_BAD_MAC",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "WARRANT_BAD_MAC",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "WARRANT_EFFECT_MISMATCH"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_EFFECT_MISMATCH"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_EFFECT_MISMATCH"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "WARRANT_EFFECT_MISMATCH",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "WARRANT_EFFECT_MISMATCH",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "WARRANT_STALE_GEN"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_STALE_GEN"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_STALE_GEN"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "WARRANT_STALE_GEN",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "WARRANT_STALE_GEN",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "WARRANT_ALREADY_CONSUMED"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_ALREADY_CONSUMED"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_ALREADY_CONSUMED"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "WARRANT_ALREADY_CONSUMED",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "WARRANT_ALREADY_CONSUMED",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "EFFECT_HASH_MISMATCH"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "EFFECT_HASH_MISMATCH"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "EFFECT_HASH_MISMATCH"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "EFFECT_HASH_MISMATCH",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "EFFECT_HASH_MISMATCH",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "EFFECT_UNKNOWN_RECONCILE_FIRST"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "EFFECT_UNKNOWN_RECONCILE_FIRST"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "EFFECT_UNKNOWN_RECONCILE_FIRST"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "EFFECT_UNKNOWN_RECONCILE_FIRST",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "EFFECT_UNKNOWN_RECONCILE_FIRST",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "EFFECT_ABORTED"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "EFFECT_ABORTED"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "EFFECT_ABORTED"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "EFFECT_ABORTED",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "EFFECT_ABORTED",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "RESOURCE_STALE_TOKEN"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "RESOURCE_STALE_TOKEN"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "RESOURCE_STALE_TOKEN"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "RESOURCE_STALE_TOKEN",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "RESOURCE_STALE_TOKEN",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "WITNESS_BEHIND_LOCAL"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WITNESS_BEHIND_LOCAL"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WITNESS_BEHIND_LOCAL"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "WITNESS_BEHIND_LOCAL",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": false
+    }
+   },
+   "reason": "WITNESS_BEHIND_LOCAL",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "WARRANT_UNKNOWN"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_UNKNOWN"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "WARRANT_UNKNOWN"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "WARRANT_UNKNOWN",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "WARRANT_UNKNOWN",
+   "world": "clean"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "REJECT",
+    "EFFECT_IN_PROGRESS"
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "EFFECT_IN_PROGRESS"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "REJECT",
+      "EFFECT_IN_PROGRESS"
+     ],
+     "side_effect_free": true,
+     "state_changed": false
+    }
+   },
+   "reason": "EFFECT_IN_PROGRESS",
+   "world": "defect"
+  },
+  {
+   "agree": true,
+   "expected": [
+    "ACCEPT",
+    null
+   ],
+   "models": {
+    "G2_T35": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    },
+    "G3_T34": {
+     "decision_matches_spec": true,
+     "outcome": [
+      "ACCEPT",
+      null
+     ],
+     "side_effect_free": null,
+     "state_changed": true
+    }
+   },
+   "reason": "EFFECT_IN_PROGRESS",
+   "world": "clean"
+  }
+ ]
+}

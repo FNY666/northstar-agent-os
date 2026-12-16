@@ -1,0 +1,48 @@
+{
+ "errors": 0,
+ "evidence": {
+  "M9_design_outcomes": {
+   "expected": {
+    "X": [
+     "CONSUMED",
+     null
+    ],
+    "Y": [
+     "REJECTED",
+     "CONTENTION"
+    ]
+   },
+   "matches": 30,
+   "runs": 30
+  },
+  "M9_variant_outcomes": {
+   "differs": 30,
+   "observed": {
+    "X": [
+     "REJECTED",
+     "CONTENTION"
+    ],
+    "Y": [
+     "CONSUMED",
+     null
+    ]
+   },
+   "runs": 30
+  },
+  "enumeration_len3": {
+   "I1_violations": 0,
+   "I2_side_effect_on_reject": 0,
+   "consumed_events": 85,
+   "crash_raised": 27,
+   "length": 3,
+   "ops": 5184,
+   "rejected_or_crashed_no_change": 2750,
+   "sequences": 1728,
+   "unexpected_errors": 0,
+   "violation_labels": {}
+  }
+ },
+ "failures": 0,
+ "skipped": 0,
+ "tests_run": 13
+}

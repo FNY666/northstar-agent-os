@@ -1,0 +1,10 @@
+[package]
+name = "northstar-os-scheduler"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+northstar-os-core = { path = "../core" }
+northstar-os-context = { path = "../context" }

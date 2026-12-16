@@ -1,0 +1,75 @@
+{
+ "original_rsv_sha256_before": "ff2d181e77efbc420971c7100066baeebc2d21c74a91d7dd5654ffec57646190",
+ "original_rsv_sha256_after": "ff2d181e77efbc420971c7100066baeebc2d21c74a91d7dd5654ffec57646190",
+ "original_restored_bit_for_bit": true,
+ "killed": 11,
+ "total": 11,
+ "results": [
+  {
+   "mutant": "M1_no_fence_recheck_at_consume",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=1)"
+  },
+  {
+   "mutant": "M2_no_fence_check_at_reserve",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=2)"
+  },
+  {
+   "mutant": "M3_advance_does_not_invalidate",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=2)"
+  },
+  {
+   "mutant": "M4_no_expiry_check_at_consume",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=2)"
+  },
+  {
+   "mutant": "M5_no_expiry_check_at_reclaim",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=1)"
+  },
+  {
+   "mutant": "M6_mutation_before_fence_read",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=1)"
+  },
+  {
+   "mutant": "M7_commit_before_mutation",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=2)"
+  },
+  {
+   "mutant": "M8_no_consumption_record",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=5)"
+  },
+  {
+   "mutant": "M9_begin_deferred",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=1)"
+  },
+  {
+   "mutant": "M10_replay_not_recognised",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (failures=3)"
+  },
+  {
+   "mutant": "M11_revoke_ignores_lock_contention",
+   "status": "KILLED",
+   "rc": 1,
+   "last_line": "FAILED (errors=1)"
+  }
+ ]
+}

@@ -1,0 +1,19 @@
+{
+ "errors": 0,
+ "failures": 0,
+ "results": {
+  "T40_01": {
+   "code": "RESOURCE_BUSY",
+   "detail": {
+    "attempts": 3,
+    "cause": "OperationalError('database is locked')",
+    "confirmed": "NOT_COMMITTED",
+    "phase": "consume",
+    "sqlite_errorcode": 5,
+    "sqlite_errorname": "SQLITE_BUSY",
+    "stage": "BEGIN"
+   }
+  }
+ },
+ "run": 11
+}
