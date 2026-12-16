@@ -237,9 +237,12 @@ class InstalledSurfaceRegistrationTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16: `memory_tool_gate` joined the flat
         # modules (the `memory-tool-gate` slice), so 1615 -> 1616 and
         # 1638 -> 1639.
-        self.assertEqual(len(flat), 1616)
+        # RE-MEASURED 2026-12-16: `cost_circuit_breaker` joined the flat
+        # modules (the `cost-amplification` slice), so 1616 -> 1617 and
+        # 1639 -> 1640.
+        self.assertEqual(len(flat), 1617)
         self.assertEqual(len(members), 23)
-        self.assertEqual(len(installed), 1639)
+        self.assertEqual(len(installed), 1640)
         registered = set(rr.registered_module_names())
         self.assertEqual(
             registered,

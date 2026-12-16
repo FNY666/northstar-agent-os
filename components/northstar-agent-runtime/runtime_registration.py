@@ -658,6 +658,7 @@ REGISTRY = (
     _registration("cooperative_irl", "runtime", "2026-10-08", "Cooperative IRL decision ledger for human-robot team alignment, Simulated."),
     _registration("coppa", "runtime", "2026-10-08", "COPPA: Children's Online Privacy Protection Act compliance decision ledger, Simulated."),
     _registration("corrigibility", "runtime", "2026-10-08", "Corrigibility: declared-agent corrigibility check / preservation bookkeeping ledger."),
+    _registration("cost_circuit_breaker", "keyword-pool p0 digestion", "2026-12-16", "Cost-amplification circuit breaker: a per-task and per-day hard budget, a tool-boundary rate limit and a repeated-call loop breaker, all fail-closed at the tool boundary."),
     _registration("cost_optimization", "runtime", "2026-10-08", "Cost optimization — CloudHealth-shaped spend analysis bookkeeping (thirty-fourth batch)."),
     _registration("cost_per_delivery", "cost-per-delivery", "2026-11-14", "Cost per delivery: quote a slice's budget per *verified delivery*."),
     _registration("count_min_sketch", "runtime", "2026-10-07", "Count-min sketch: compact frequency estimation for event streams."),

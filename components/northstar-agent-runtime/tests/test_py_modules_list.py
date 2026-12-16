@@ -250,7 +250,10 @@ class InstalledSurfaceTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16 by the `memory-tool-gate` slice: the
         # slice shipped `memory_tool_gate` into the flat list, so the
         # installed surface moved 1638 -> 1639.
-        self.assertEqual(len(entries), 1639, sorted(entries)[:5])
+        # RE-MEASURED 2026-12-16 by the `cost-amplification` slice: the
+        # slice shipped `cost_circuit_breaker` into the flat list, so the
+        # installed surface moved 1639 -> 1640.
+        self.assertEqual(len(entries), 1640, sorted(entries)[:5])
 
     def test_the_wheel_has_no_duplicated_entries(self):
         with tempfile.TemporaryDirectory(prefix="b173-pymod-dup-") as tmp:

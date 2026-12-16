@@ -364,6 +364,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
         "capability_ceiling_probe",
         "checkpoint_durability",
         "checkpoint_store",
+        "cost_circuit_breaker",
         "cost_per_delivery",
         "coverage_manifest",
         "deterministic_gate_score",

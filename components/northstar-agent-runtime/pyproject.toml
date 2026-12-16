@@ -549,6 +549,7 @@ py-modules = [
     "cooperative_irl",
     "coppa",
     "corrigibility",
+    "cost_circuit_breaker",
     "cost_optimization",
     "cost_per_delivery",
     "count_min_sketch",

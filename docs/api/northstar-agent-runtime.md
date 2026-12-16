@@ -89083,6 +89083,51 @@ Checkpoints on disk: one file per id, written atomically.
   - Read the payload stored under ``checkpoint_id``.
 - `list_ids()`
   - Every stored checkpoint id, sorted.
+### `cost_circuit_breaker`
+
+Source: `components/northstar-agent-runtime/cost_circuit_breaker.py`
+
+Cost-amplification circuit breaker: a budget-shaped ceiling at the tool boundary.
+
+#### `CostBreakerConfigurationError`
+
+An invalid configuration. Raised at construction, never mid-run.
+
+#### `call_signature(tool: str, arguments: Any=None, ignored_keys: tuple[str, ...] | None=None)`
+
+The signature of one call: the tool name and its arguments.
+
+#### `CostDecision`
+
+The verdict on one call, before it runs.
+
+- `as_dict()`
+#### `CostCircuitBreaker`
+
+The gate. One instance per host, shared by every task.
+
+- `check(tool: str, arguments: Any=None, *, cost_usd: float=0.0, task: str='', day: str | None=None, seq: int | None=None)`
+  - Decide whether one call may proceed. It runs BEFORE the call.
+- `refusals` (property)
+  - How many calls the breaker refused.
+- `allowed_calls` (property)
+  - How many calls the breaker let through.
+- `task_spent_usd` (property)
+  - The total booked against every task.
+- `day_spent_usd` (property)
+  - The total booked against every day.
+- `spent_for_task(task: str)`
+  - The spend booked against one task.
+- `spent_for_day(day: str)`
+  - The spend booked against one day.
+- `refusals_by_kind(kind: str)`
+  - How many refusals of one kind.
+- `as_dict()`
+  - The report a reader sees.
+#### `main()`
+
+The self-check: the gate must refuse the shapes and allow the work.
+
 ### `cost_per_delivery`
 
 Source: `components/northstar-agent-runtime/cost_per_delivery.py`
