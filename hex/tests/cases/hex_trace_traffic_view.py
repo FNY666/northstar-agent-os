@@ -31,6 +31,8 @@ def trace_search_teeth():
     ok = ok and secret_hits == []
     redacted = store.get_steps("intent-a", [2])[0]["content"]
     ok = ok and "[REDACTED]" in redacted and "abc123" not in redacted
+    store.record("intent-c", "tool", "password%3Dhunter2 encoded")
+    ok = ok and store.search("hunter2") == []
     ok = ok and store.list_intents("intent-a") == [
         {"intent_id": "intent-b", "steps": 1}]
     return ok, "hits=%d redacted=%s" % (len(hits), "[REDACTED]" in redacted)
@@ -53,6 +55,10 @@ def traffic_recorder_teeth():
     export["flows"][0]["status"] = 500
     ok = ok and not tr.TrafficRecorder.verify_export(export)
     ok = ok and len(rec.search("login")) == 1
+    # pojia: truncated export fails on count mismatch
+    exp2 = rec.export()
+    exp2["flows"] = exp2["flows"][:1]
+    ok = ok and not tr.TrafficRecorder.verify_export(exp2)
     return ok, "flows=%d" % len(rec.flows)
 
 

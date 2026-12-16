@@ -32,7 +32,8 @@ def _hash(obj):
 
 
 def redact_headers(headers):
-    return {k: ("[REDACTED]" if k.lower() in _SENSITIVE_HEADERS else v)
+    return {k.strip(): ("[REDACTED]" if k.strip().lower()
+                         in _SENSITIVE_HEADERS else v)
             for k, v in (headers or {}).items()}
 
 
@@ -68,12 +69,18 @@ class TrafficRecorder:
 
     def export(self):
         return {"flows": [dict(f) for f in self.flows],
+                "count": len(self.flows),
                 "head": self.flows[-1]["hash"] if self.flows else "0" * 64}
 
     @staticmethod
     def verify_export(export):
         prev = "0" * 64
-        for flow in export.get("flows", []):
+        flows = export.get("flows", [])
+        if export.get("count") != len(flows):
+            return False
+        for i, flow in enumerate(flows, 1):
+            if flow.get("seq") != i:
+                return False
             if flow.get("prev") != prev:
                 return False
             body = {k: v for k, v in flow.items() if k != "hash"}

@@ -11,18 +11,35 @@ Refusals: a search never returns the searcher's own intent steps
 and secret-looking step content is redacted before it can be retrieved
 by another worker.
 """
+import codecs
 import json
 import re
 import sys
+import urllib.parse
 
 _SECRET = re.compile(
     r"(?i)(authorization|cookie|api[_-]?key|password|token|secret)"
     r"(\s*[:=]\s*)((?:Bearer\s+)?\S+)")
 
 
+def _normalize(text):
+    t = str(text)
+    t = re.sub(r"[\u200b-\u200f\ufeff\u00ad]", "", t)
+    try:
+        t = urllib.parse.unquote(t)
+    except Exception:
+        pass
+    if "\\u" in t:
+        try:
+            t = codecs.decode(t, "unicode_escape")
+        except Exception:
+            pass
+    return t
+
+
 def redact(text):
     return _SECRET.sub(lambda m: m.group(1) + m.group(2) + "[REDACTED]",
-                       str(text))
+                       _normalize(text))
 
 
 class TraceStore:
@@ -48,7 +65,9 @@ class TraceStore:
                 continue
             for step in self.steps[intent_id]:
                 if q in step["content"].lower():
-                    hits.append(dict(step))
+                    hit = dict(step)
+                    hit["content"] = redact(hit["content"])
+                    hits.append(hit)
                     if len(hits) >= limit:
                         return hits
         return hits
