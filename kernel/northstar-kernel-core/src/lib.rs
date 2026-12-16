@@ -9,8 +9,10 @@
 //! [`SyscallContext`] from the kernel's current-task state and call
 //! [`Kernel::dispatch`]. The context constructor is crate private, so ordinary
 //! safe userspace code cannot supply an arbitrary caller ID via this API. This
-//! reference core is not a bootable kernel and does not schedule
-//! CPU time or kill host processes.
+//! reference core is not a bootable kernel and does not schedule CPU time or
+//! kill host processes.
+
+pub mod agent_contract;
 
 #[cfg(test)]
 extern crate std;
@@ -19,6 +21,10 @@ pub const MAX_TASKS: usize = 64;
 pub const MAX_PRINCIPALS: usize = 64;
 pub const MAX_AUDIT_RECORDS: usize = 256;
 pub const MAX_IPC_MESSAGES_PER_TASK: usize = 8;
+
+use agent_contract::{
+    AgentContract, BudgetRecord, CapabilityHandle, CapabilityRights, NamespaceId, ROOT_NAMESPACE_ID,
+};
 
 /// The built-in Northstar OS root principal, created only by [`Kernel::boot`].
 pub const ROOT_PRINCIPAL_ID: PrincipalId = PrincipalId(1);
@@ -65,6 +71,7 @@ impl Capabilities {
     const IPC_RECEIVE: Self = Self(1 << 9);
     const TASK_SLEEP_SELF: Self = Self(1 << 10);
     const TASK_REAP_ANY: Self = Self(1 << 11);
+    const AGENT_CONTRACT_ADMIN: Self = Self(1 << 12);
 
     const ROOT: Self = Self(
         Self::TASK_CREATE.0
@@ -72,6 +79,7 @@ impl Capabilities {
             | Self::TASK_INSPECT_ANY.0
             | Self::TASK_TERMINATE_ANY.0
             | Self::TASK_REAP_ANY.0
+            | Self::AGENT_CONTRACT_ADMIN.0
             | Self::TASK_INSPECT_SELF.0
             | Self::TASK_EXIT_SELF.0
             | Self::TASK_FAULT_SELF.0
@@ -227,6 +235,37 @@ pub enum Syscall {
     SleepSelf {
         ticks: u64,
     },
+    CreateNamespace {
+        parent: Option<NamespaceId>,
+    },
+    BindNamespace {
+        task_id: TaskId,
+        namespace: NamespaceId,
+    },
+    IssueCapability {
+        task_id: TaskId,
+        namespace: NamespaceId,
+        resource: u64,
+        rights: CapabilityRights,
+    },
+    RevokeCapability {
+        handle: CapabilityHandle,
+    },
+    ConsumeCapability {
+        handle: CapabilityHandle,
+        required: CapabilityRights,
+        io_bytes: u64,
+    },
+    SetBudget {
+        task_id: TaskId,
+        step_limit: u64,
+        io_limit: u64,
+    },
+    ChargeBudget {
+        steps: u64,
+        io_bytes: u64,
+    },
+    QueryContract,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,8 +279,20 @@ pub enum KernelReply {
     TaskYielded(TaskId),
     TaskFaulted(TaskId),
     TaskBlocked(TaskId),
-    MessageSent { recipient: TaskId, sequence: u64 },
+    MessageSent {
+        recipient: TaskId,
+        sequence: u64,
+    },
     MessageReceived(IpcMessage),
+    NamespaceCreated(NamespaceId),
+    CapabilityIssued(CapabilityHandle),
+    CapabilityRevoked(CapabilityHandle),
+    CapabilityConsumed(CapabilityHandle),
+    Budget(BudgetRecord),
+    Contract {
+        namespace: NamespaceId,
+        budget: BudgetRecord,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,6 +307,12 @@ pub enum KernelError {
     IdentifierExhausted,
     AuditFull,
     IpcQueueFull,
+    NamespaceTableFull,
+    NamespaceNotFound,
+    CapabilityTableFull,
+    CapabilityNotFound,
+    InvalidCapability,
+    BudgetExceeded,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -275,6 +332,14 @@ pub enum Operation {
     SendMessage,
     ReceiveMessage,
     SleepSelf,
+    CreateNamespace,
+    BindNamespace,
+    IssueCapability,
+    RevokeCapability,
+    ConsumeCapability,
+    SetBudget,
+    ChargeBudget,
+    QueryContract,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -365,6 +430,7 @@ pub struct Kernel {
     next_ipc_sequence: u64,
     next_audit_sequence: u64,
     audit_sealed: bool,
+    agent_contract: AgentContract,
 }
 
 impl Kernel {
@@ -423,6 +489,7 @@ impl Kernel {
             next_ipc_sequence: 1,
             next_audit_sequence: 1,
             audit_sealed: false,
+            agent_contract: AgentContract::boot(ROOT_PRINCIPAL_ID),
         }
     }
 
@@ -471,6 +538,15 @@ impl Kernel {
             Err(KernelError::IdentifierExhausted) => Outcome::IdentifierExhausted,
             Err(KernelError::AuditFull) => Outcome::CapacityExceeded,
             Err(KernelError::IpcQueueFull) => Outcome::QueueFull,
+            Err(KernelError::NamespaceTableFull | KernelError::CapabilityTableFull) => {
+                Outcome::CapacityExceeded
+            }
+            Err(KernelError::NamespaceNotFound | KernelError::CapabilityNotFound) => {
+                Outcome::NotFound
+            }
+            Err(KernelError::InvalidCapability | KernelError::BudgetExceeded) => {
+                Outcome::InvalidState
+            }
         };
         let final_target = match result {
             Ok(KernelReply::TaskBlocked(_)) if operation == Operation::WaitChild => {
@@ -489,6 +565,14 @@ impl Kernel {
             Ok(KernelReply::Task(task)) => Some(task.id),
             Ok(KernelReply::MessageSent { recipient, .. }) => Some(recipient),
             Ok(KernelReply::MessageReceived(message)) => Some(message.sender),
+            Ok(
+                KernelReply::Budget(_)
+                | KernelReply::NamespaceCreated(_)
+                | KernelReply::CapabilityIssued(_)
+                | KernelReply::CapabilityRevoked(_)
+                | KernelReply::CapabilityConsumed(_)
+                | KernelReply::Contract { .. },
+            ) => requested_target,
             Err(_) => requested_target,
         };
         let final_target_principal = final_target
@@ -645,6 +729,14 @@ impl Kernel {
             Syscall::SendMessage { target_task, .. } => (Operation::SendMessage, Some(target_task)),
             Syscall::ReceiveMessage => (Operation::ReceiveMessage, None),
             Syscall::SleepSelf { .. } => (Operation::SleepSelf, None),
+            Syscall::CreateNamespace { .. } => (Operation::CreateNamespace, None),
+            Syscall::BindNamespace { task_id, .. } => (Operation::BindNamespace, Some(task_id)),
+            Syscall::IssueCapability { task_id, .. } => (Operation::IssueCapability, Some(task_id)),
+            Syscall::RevokeCapability { .. } => (Operation::RevokeCapability, None),
+            Syscall::ConsumeCapability { .. } => (Operation::ConsumeCapability, None),
+            Syscall::SetBudget { task_id, .. } => (Operation::SetBudget, Some(task_id)),
+            Syscall::ChargeBudget { .. } => (Operation::ChargeBudget, None),
+            Syscall::QueryContract => (Operation::QueryContract, None),
         }
     }
 
@@ -691,6 +783,8 @@ impl Kernel {
                 });
                 self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
                 self.waiting_for_child[task_slot] = None;
+                self.agent_contract
+                    .initialize_task(task_slot, ROOT_NAMESPACE_ID);
                 self.task_count += 1;
                 self.next_task_id = following_task_id;
                 Ok(KernelReply::TaskCreated(task_id))
@@ -753,6 +847,8 @@ impl Kernel {
                 self.tasks[task_slot] = Some(child_task);
                 self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
                 self.waiting_for_child[task_slot] = None;
+                self.agent_contract
+                    .initialize_task(task_slot, ROOT_NAMESPACE_ID);
                 self.principal_count += 1;
                 self.task_count += 1;
                 self.next_principal_id = following_principal_id;
@@ -797,9 +893,117 @@ impl Kernel {
                 self.tasks[task_slot] = Some(child_task);
                 self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
                 self.waiting_for_child[task_slot] = None;
+                let parent_slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                let namespace = self.agent_contract.namespace_for(parent_slot);
+                self.agent_contract.initialize_task(task_slot, namespace);
                 self.task_count += 1;
                 self.next_task_id = following_task_id;
                 Ok(KernelReply::TaskCreated(task_id))
+            }
+            Syscall::CreateNamespace { parent } => {
+                if caller_task_id != ROOT_TASK_ID
+                    || !principal
+                        .capabilities
+                        .contains(Capabilities::AGENT_CONTRACT_ADMIN)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                let namespace = self.agent_contract.create_namespace(parent, principal.id)?;
+                Ok(KernelReply::NamespaceCreated(namespace))
+            }
+            Syscall::BindNamespace { task_id, namespace } => {
+                if caller_task_id != ROOT_TASK_ID
+                    || !principal
+                        .capabilities
+                        .contains(Capabilities::AGENT_CONTRACT_ADMIN)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                let slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                self.agent_contract.bind_namespace(slot, namespace)?;
+                Ok(KernelReply::Budget(self.agent_contract.budget_for(slot)))
+            }
+            Syscall::IssueCapability {
+                task_id,
+                namespace,
+                resource,
+                rights,
+            } => {
+                if caller_task_id != ROOT_TASK_ID
+                    || !principal
+                        .capabilities
+                        .contains(Capabilities::AGENT_CONTRACT_ADMIN)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                let handle = self
+                    .agent_contract
+                    .issue_capability(task_id, namespace, resource, rights)?;
+                Ok(KernelReply::CapabilityIssued(handle))
+            }
+            Syscall::RevokeCapability { handle } => {
+                if caller_task_id != ROOT_TASK_ID
+                    || !principal
+                        .capabilities
+                        .contains(Capabilities::AGENT_CONTRACT_ADMIN)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                self.agent_contract.revoke_capability(handle)?;
+                Ok(KernelReply::CapabilityRevoked(handle))
+            }
+            Syscall::ConsumeCapability {
+                handle,
+                required,
+                io_bytes,
+            } => {
+                let slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                let record = self.agent_contract.consume_capability(
+                    slot,
+                    caller_task_id,
+                    handle,
+                    required,
+                    io_bytes,
+                )?;
+                Ok(KernelReply::CapabilityConsumed(record.handle))
+            }
+            Syscall::SetBudget {
+                task_id,
+                step_limit,
+                io_limit,
+            } => {
+                if caller_task_id != ROOT_TASK_ID
+                    || !principal
+                        .capabilities
+                        .contains(Capabilities::AGENT_CONTRACT_ADMIN)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                let slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                self.agent_contract.set_budget(slot, step_limit, io_limit);
+                Ok(KernelReply::Budget(self.agent_contract.budget_for(slot)))
+            }
+            Syscall::ChargeBudget { steps, io_bytes } => {
+                let slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                Ok(KernelReply::Budget(
+                    self.agent_contract.charge_budget(slot, steps, io_bytes)?,
+                ))
+            }
+            Syscall::QueryContract => {
+                let slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                Ok(KernelReply::Contract {
+                    namespace: self.agent_contract.namespace_for(slot),
+                    budget: self.agent_contract.budget_for(slot),
+                })
             }
             Syscall::StartTask { task_id } => {
                 if !principal
@@ -889,6 +1093,7 @@ impl Kernel {
                 ) {
                     return Err(KernelError::InvalidTaskState);
                 }
+                self.agent_contract.clear_task(target_slot, task_id);
                 let principal_is_shared = self
                     .tasks
                     .iter()
@@ -1526,12 +1731,10 @@ mod tests {
         assert_eq!(kernel.task_record(skill).unwrap().state, TaskState::Faulted);
         assert_eq!(kernel.task_record(skill).unwrap().exit_code, Some(0x0e0004));
         assert_eq!(kernel.pending_message_count(skill), Some(0));
-        assert!(
-            kernel.mailboxes[kernel.task_slot(skill).unwrap()]
-                .messages
-                .iter()
-                .all(Option::is_none)
-        );
+        assert!(kernel.mailboxes[kernel.task_slot(skill).unwrap()]
+            .messages
+            .iter()
+            .all(Option::is_none));
 
         assert_eq!(
             dispatch_root(&mut kernel, Syscall::ReapTask { task_id: skill }),

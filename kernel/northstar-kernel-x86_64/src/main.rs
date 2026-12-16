@@ -8,6 +8,7 @@ use core::panic::PanicInfo;
 use core::ptr::read_volatile;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
+use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
 #[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
 use northstar_kernel_core::AuditRecord;
 use northstar_kernel_core::{
@@ -37,9 +38,9 @@ use demand_page::{candidate_page, MAX_DEMAND_PAGES};
 mod brk;
 mod page_table;
 use page_table::user_leaf_entry;
-mod host_wait;
 #[allow(dead_code)]
 mod ata_pio;
+mod host_wait;
 use ata_pio::{AtaError, DeviceInfo};
 #[allow(dead_code)]
 mod fat16;
@@ -99,6 +100,14 @@ const SYS_IPC_RECEIVE: u64 = 6;
 const SYS_SLEEP: u64 = 7;
 const SYS_CREATE: u64 = 8;
 const SYS_BRK: u64 = 9;
+const SYS_CREATE_NAMESPACE: u64 = 20;
+const SYS_BIND_NAMESPACE: u64 = 21;
+const SYS_ISSUE_CAPABILITY: u64 = 22;
+const SYS_REVOKE_CAPABILITY: u64 = 23;
+const SYS_CONSUME_CAPABILITY: u64 = 24;
+const SYS_SET_BUDGET: u64 = 25;
+const SYS_CHARGE_BUDGET: u64 = 26;
+const SYS_QUERY_CONTRACT: u64 = 27;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_OPEN: u64 = 10;
 #[cfg(northstar_fat16_boot)]
@@ -919,7 +928,11 @@ fn syscall_error(error: KernelError) -> i64 {
         KernelError::IpcQueueFull => ABI_IPC_QUEUE_FULL,
         KernelError::TaskTableFull
         | KernelError::PrincipalTableFull
-        | KernelError::IdentifierExhausted => ABI_INVALID_STATE,
+        | KernelError::IdentifierExhausted
+        | KernelError::NamespaceTableFull
+        | KernelError::CapabilityTableFull => ABI_INVALID_STATE,
+        KernelError::NamespaceNotFound | KernelError::CapabilityNotFound => ABI_TASK_NOT_FOUND,
+        KernelError::InvalidCapability | KernelError::BudgetExceeded => ABI_INVALID_STATE,
     }
 }
 
@@ -1577,19 +1590,34 @@ impl fat16::SectorDevice for AtaFatDisk {
 
     fn read_sectors(&mut self, lba: u32, sectors: &mut [u8]) -> Result<(), Self::Error> {
         let result = ata_pio::read_sectors(lba, sectors);
-        report_ata_failure(b"read_sectors", lba, sectors.len() / fat16::SECTOR_SIZE, &result);
+        report_ata_failure(
+            b"read_sectors",
+            lba,
+            sectors.len() / fat16::SECTOR_SIZE,
+            &result,
+        );
         result
     }
 
     fn write_sectors(&mut self, lba: u32, sectors: &[u8]) -> Result<(), Self::Error> {
         let result = ata_pio::write_sectors(lba, sectors);
-        report_ata_failure(b"write_sectors", lba, sectors.len() / fat16::SECTOR_SIZE, &result);
+        report_ata_failure(
+            b"write_sectors",
+            lba,
+            sectors.len() / fat16::SECTOR_SIZE,
+            &result,
+        );
         result
     }
 
     fn write_sectors_deferred(&mut self, lba: u32, sectors: &[u8]) -> Result<(), Self::Error> {
         let result = ata_pio::write_sectors_deferred(lba, sectors);
-        report_ata_failure(b"write_sectors_deferred", lba, sectors.len() / fat16::SECTOR_SIZE, &result);
+        report_ata_failure(
+            b"write_sectors_deferred",
+            lba,
+            sectors.len() / fat16::SECTOR_SIZE,
+            &result,
+        );
         result
     }
 
@@ -1979,8 +2007,7 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
             serial_write(b"NORTHSTAR_FS_CREATE_ERROR reason=");
             serial_write(error.as_str().as_bytes());
             match error {
-                fat16::Error::Device(device_error)
-                | fat16::Error::DeviceWrite(device_error) => {
+                fat16::Error::Device(device_error) | fat16::Error::DeviceWrite(device_error) => {
                     serial_write(b" ata=");
                     serial_write(device_error.as_str().as_bytes());
                 }
@@ -4235,6 +4262,223 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     serial_write(b"\r\n");
                     frame.rax = ABI_IPC_WOULD_BLOCK as u64;
                     schedule_after_current(frame)
+                }
+                Err(error) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                _ => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_CREATE_NAMESPACE => {
+            let parent = NamespaceId::from_raw(frame.rdi as u32);
+            let result = unsafe { kernel_mut() }.dispatch(
+                unsafe { SyscallContext::from_arch_current_task(task_id) },
+                Syscall::CreateNamespace { parent },
+            );
+            match result {
+                Ok(KernelReply::NamespaceCreated(namespace)) => {
+                    serial_write(b"NORTHSTAR_CONTRACT_NAMESPACE id=");
+                    serial_write_u32(namespace.get());
+                    serial_write(b"\r\n");
+                    frame.rax = namespace.get() as u64;
+                    frame as *mut TrapFrame
+                }
+                Err(error) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                _ => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_BIND_NAMESPACE => {
+            let result = unsafe { kernel_mut() }
+                .lookup_task_id(frame.rdi as u32)
+                .map(|target| {
+                    unsafe { kernel_mut() }.dispatch(
+                        unsafe { SyscallContext::from_arch_current_task(task_id) },
+                        Syscall::BindNamespace {
+                            task_id: target,
+                            namespace: NamespaceId::from_raw(frame.rsi as u32)
+                                .unwrap_or(NamespaceId::from_raw(1).unwrap()),
+                        },
+                    )
+                });
+            match result {
+                Some(Ok(_)) => {
+                    frame.rax = 0;
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                None => {
+                    frame.rax = ABI_TASK_NOT_FOUND as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_ISSUE_CAPABILITY => {
+            let result = unsafe { kernel_mut() }
+                .lookup_task_id(frame.rdi as u32)
+                .map(|target| {
+                    unsafe { kernel_mut() }.dispatch(
+                        unsafe { SyscallContext::from_arch_current_task(task_id) },
+                        Syscall::IssueCapability {
+                            task_id: target,
+                            namespace: NamespaceId::from_raw(frame.rsi as u32)
+                                .unwrap_or(NamespaceId::from_raw(1).unwrap()),
+                            resource: frame.rdx,
+                            rights: CapabilityRights::from_bits(frame.rcx as u16),
+                        },
+                    )
+                });
+            match result {
+                Some(Ok(KernelReply::CapabilityIssued(handle))) => {
+                    frame.rax = handle.get() as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                None => {
+                    frame.rax = ABI_TASK_NOT_FOUND as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(_)) => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_REVOKE_CAPABILITY => {
+            let result = CapabilityHandle::from_raw(frame.rdi as u32).map(|handle| {
+                unsafe { kernel_mut() }.dispatch(
+                    unsafe { SyscallContext::from_arch_current_task(task_id) },
+                    Syscall::RevokeCapability { handle },
+                )
+            });
+            match result {
+                Some(Ok(_)) => {
+                    frame.rax = 0;
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                None => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_CONSUME_CAPABILITY => {
+            let result = CapabilityHandle::from_raw(frame.rdi as u32).map(|handle| {
+                unsafe { kernel_mut() }.dispatch(
+                    unsafe { SyscallContext::from_arch_current_task(task_id) },
+                    Syscall::ConsumeCapability {
+                        handle,
+                        required: CapabilityRights::from_bits(frame.rsi as u16),
+                        io_bytes: frame.rdx,
+                    },
+                )
+            });
+            match result {
+                Some(Ok(KernelReply::CapabilityConsumed(handle))) => {
+                    frame.rax = handle.get() as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                None => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(_)) => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_SET_BUDGET => {
+            let result = unsafe { kernel_mut() }
+                .lookup_task_id(frame.rdi as u32)
+                .map(|target| {
+                    unsafe { kernel_mut() }.dispatch(
+                        unsafe { SyscallContext::from_arch_current_task(task_id) },
+                        Syscall::SetBudget {
+                            task_id: target,
+                            step_limit: frame.rsi,
+                            io_limit: frame.rcx,
+                        },
+                    )
+                });
+            match result {
+                Some(Ok(KernelReply::Budget(budget))) => {
+                    frame.rax = budget.remaining_steps();
+                    frame.rdx = budget.remaining_io();
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                None => {
+                    frame.rax = ABI_TASK_NOT_FOUND as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(_)) => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_CHARGE_BUDGET => {
+            let result = unsafe { kernel_mut() }.dispatch(
+                unsafe { SyscallContext::from_arch_current_task(task_id) },
+                Syscall::ChargeBudget {
+                    steps: frame.rdi,
+                    io_bytes: frame.rsi,
+                },
+            );
+            match result {
+                Ok(KernelReply::Budget(budget)) => {
+                    frame.rax = budget.remaining_steps();
+                    frame.rdx = budget.remaining_io();
+                    frame as *mut TrapFrame
+                }
+                Err(error) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                _ => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_QUERY_CONTRACT => {
+            let result = unsafe { kernel_mut() }.dispatch(
+                unsafe { SyscallContext::from_arch_current_task(task_id) },
+                Syscall::QueryContract,
+            );
+            match result {
+                Ok(KernelReply::Contract { namespace, budget }) => {
+                    frame.rax = namespace.get() as u64;
+                    frame.rdx = budget.remaining_steps();
+                    frame.rcx = budget.remaining_io();
+                    frame as *mut TrapFrame
                 }
                 Err(error) => {
                     frame.rax = syscall_error(error) as u64;
