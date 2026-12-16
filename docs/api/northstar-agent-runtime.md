@@ -55717,6 +55717,95 @@ Build both stores from the same corpus, run queries, score F1@k.
 
 #### `main()`
 
+### `memory_read_boundary`
+
+Source: `components/northstar-agent-runtime/memory_read_boundary.py`
+
+Memory read boundary, retrieval-poisoning check, and promotion negative records.
+
+#### `MemoryReadBoundaryError`
+
+Malformed input to a memory read-boundary gate.
+
+#### `digest_of(value: Any)`
+
+A canonical digest of *value*, for pinning a decision or a record.
+
+#### `source_trust_floor(source: str)`
+
+The minimum trust a record of *source* may carry.
+
+#### `Finding`
+
+One gate finding.
+
+- `as_dict()`
+- `key()`
+  - A stable identifier for the finding, for de-duplication.
+#### `ReadChunk`
+
+One retrieved chunk, as the read boundary sees it.
+
+- `effective_sources()`
+  - The provenance of the chunk: its own source plus its parts.
+- `effective_trust()`
+  - The chunk's trust: the lowest of its declared trust and its parts'.
+#### `ReadVerdict`
+
+The verdict for one chunk, or for one retrieval result.
+
+- `blocked` (property)
+- `as_dict()`
+#### `gate_read_boundary(chunk: ReadChunk)`
+
+Decide whether a retrieved chunk may sit in *tool-driving* context.
+
+#### `find_poison_markers(content: str)`
+
+The poison markers present in *content*, lower-cased, in order.
+
+#### `gate_retrieval(chunks: Sequence[ReadChunk])`
+
+Audit a **retrieval result** -- the set of chunks a retriever returned.
+
+#### `DistillationSeed`
+
+The provenance a distilled lesson was distilled *from*.
+
+#### `gate_distillation_seed(seeds: Sequence[DistillationSeed], *, required_trust: str=TRUST_MEDIUM)`
+
+Decide whether the material a lesson was distilled from may seed it.
+
+#### `PromotionRecord`
+
+One durable record of a promotion outcome.
+
+- `as_dict()`
+#### `PromotionVerdict`
+
+The verdict on a promotion attempt.
+
+- `blocked` (property)
+- `as_dict()`
+#### `content_digest_of(content: str)`
+
+The digest that identifies *content* for the promotion ledger.
+
+#### `PromotionLedger`
+
+The durable ledger of promotion outcomes.
+
+- `directory` (property)
+- `record_rejection(content_digest: str, reason: str, *, sequence: int=0)`
+  - Record a **rejected** promotion durably.
+- `lookup(content_digest: str)`
+  - The negative record for *content_digest*, or ``None``.
+- `check_promotion(content: str)`
+  - May *content* be promoted? **Reads** the ledger; writes nothing.
+- `record_promotion(content: str, outcome: str, *, reason: str='', sequence: int=0)`
+  - Record a promotion **outcome** durably.
+- `promote(content: str, *, reason: str='', sequence: int=0)`
+  - Attempt to promote *content*, honouring the negative records.
 ### `memory_safety`
 
 Source: `components/northstar-agent-runtime/memory_safety.py`

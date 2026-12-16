@@ -324,8 +324,11 @@ class EveryComponentPackagingTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16 by the `cost-amplification` slice (was
         # 1639 = 1616 + 23): that slice shipped `cost_circuit_breaker`
         # into the installed surface.
-        self.assertEqual(len(installed), 1640)
-        self.assertEqual(len(docbuild.flat_modules_on_disk(RUNTIME)), 1617)
+        # RE-MEASURED 2026-12-16 by the `memory-read-boundary` slice:
+        # the slice shipped `memory_read_boundary` into the flat list,
+        # so the installed surface moved 1640 -> 1641.
+        self.assertEqual(len(installed), 1641)
+        self.assertEqual(len(docbuild.flat_modules_on_disk(RUNTIME)), 1618)
 
     def test_the_interop_component_is_covered_by_the_sweep(self):
         # The sweep must actually reach the component the defect was in.

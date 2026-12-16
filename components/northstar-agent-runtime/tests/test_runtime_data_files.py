@@ -347,7 +347,10 @@ class WheelDataFileTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16 by the `cost-amplification` slice: the
         # slice shipped `cost_circuit_breaker` into the wheel's top-level
         # modules, so the count moved 1616 -> 1617.
-        self.assertEqual(len(top), 1617, sorted(top)[:5])
+        # RE-MEASURED 2026-12-16 by the `memory-read-boundary` slice:
+        # the slice shipped `memory_read_boundary` into the wheel's
+        # top-level modules, so the count moved 1617 -> 1618.
+        self.assertEqual(len(top), 1618, sorted(top)[:5])
 
 
 class InstalledSurfaceTests(unittest.TestCase):

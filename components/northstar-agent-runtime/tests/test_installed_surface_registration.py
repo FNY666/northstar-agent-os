@@ -240,9 +240,12 @@ class InstalledSurfaceRegistrationTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16: `cost_circuit_breaker` joined the flat
         # modules (the `cost-amplification` slice), so 1616 -> 1617 and
         # 1639 -> 1640.
-        self.assertEqual(len(flat), 1617)
+        # RE-MEASURED 2026-12-16 by the `memory-read-boundary` slice:
+        # the slice shipped `memory_read_boundary` into the flat list,
+        # so the installed surface moved 1640 -> 1641.
+        self.assertEqual(len(flat), 1618)
         self.assertEqual(len(members), 23)
-        self.assertEqual(len(installed), 1640)
+        self.assertEqual(len(installed), 1641)
         registered = set(rr.registered_module_names())
         self.assertEqual(
             registered,
