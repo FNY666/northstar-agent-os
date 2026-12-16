@@ -401,8 +401,10 @@ working tree unchanged (5 file(s) compared by md5)
 | `components/northstar-agent-interop` | **318 passed, 115 subtests passed** |
 | `components/northstar-durable-run` | **265 passed, 300 subtests passed** |
 | `components/northstar-run-evidence` | **227 passed, 85 subtests passed** |
+| `tests/test_duplicate_definitions.py` | **116 passed, 150 subtests passed** (1600 s) |
 | vector file regenerates identically | 185 cases, same order, same content (`bd709072d217dbedade147ac8c66b1f6`) |
 | `tests/agent_text_rules.py` | the six **pre-existing** failures only (`23f6081f`, `8b695396`, `40c28021`, `7895a269`, `b2897bf1`, `29b5f630`); no new one |
+| **fresh-clone verification** | the bundle cloned into a scratch tree: **185 cases, 3 surfaces, 0 mismatches** and **49/49** crate tests, both green |
 
 ### The pre-existing failures
 
@@ -501,3 +503,26 @@ Stated explicitly, as the brief asks.
 | `scripts/kernel-contract/parity_guard.py` | **new** — the debug/release parity proof |
 | `docs/contracts/kernel-boundary-contract.md` | §5.1's registry row; §8.2's counts; §8.3's teeth; §8.3.1 the parity guard; §8.4.1 the `principal_table_full` proof; §8.4.2 the arithmetic audit; §9's unproven list; §10's version row |
 | `crates/northstar-authz/REPORT-KERNEL-CONTRACT-04.md` | **new** — this report |
+
+### The commits
+
+Eight commits, all `B173 `-prefixed, on `batch-173-moltbook-absorb`:
+
+| Commit | Subject |
+|--------|---------|
+| `babef5fe` | the crate's integers are unbounded, as Python's are |
+| `069416e9` | the crate owns the `now` and TTL type checks |
+| `92aec8e4` | the extremes are measured, and the principal table's refusal is proved |
+| `47dc743f` | a test-only constructor for the kernel's table counts |
+| `578acdbe` | a surface that died is a named surface failure, not a gap |
+| `c32c3546` | two more teeth, and one that breaks the runner itself |
+| `31b53473` | the debug and release builds are told apart by a proof |
+| `3c444dd5` | the contract records the audit, the proof, and the guard |
+
+The bundle `b173-kernel-contract-04.bundle` was created at the repo root
+(`git bundle create b173-kernel-contract-04.bundle
+batch-173-moltbook-absorb`), verified with `git bundle verify`, and
+**cloned into a scratch tree** where the conformance suite and the
+crate's own tests were re-run green.  The branch was pushed to
+`backup-20261216-1290` as a fast-forward; `main` was not touched and
+remained at `27be96bb`.
