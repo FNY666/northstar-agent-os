@@ -545,24 +545,44 @@ All three together: **102/102 OK**.
 | | count | failures |
 |---|---|---|
 | component suite, baseline (fresh worktree at `8dd240dd`) | `Ran 21957 tests` | **4** |
-| component suite, after (fresh worktree, only this slice's changes) | `Ran 21957 + 21 = 21978 tests` | **4** (the same 4) |
+| component suite, after, run 1 (fresh worktree at `7e07bee8`) | `Ran 21957 + 21 = 21978 tests` | **6** |
+| component suite, after, run 2 (confirmation) | `Ran 21978 tests` | **4** (the baseline's set) |
 | the new teeth alone | `Ran 21 tests` | **0** |
 | the RED variant | `Ran 21 tests` | **8** |
 | the previous slices' teeth (unchanged) | `Ran 47 + 34 = 81 tests` | **0** |
 | all read-boundary teeth together | `Ran 102 tests` | **0** |
 | repo gates, baseline (fresh worktree at `8dd240dd`) | `Ran 756 tests` | **13** |
-| repo gates, after (fresh worktree, only this slice's changes) | `Ran 756 tests` | **13** (the same 13) |
+| repo gates, after (fresh worktree at `7e07bee8`) | `Ran 756 tests` | **13** (the same 13) |
+| bench, after (fresh worktree at `7e07bee8`) | `summary: 169/169 passed, 0 failed` | **0** |
 
-The **4** component-suite failures are the r8 referee-attribution tests
-(`test_r8_commit_attribution`, `test_r8_tests_ran_ownership`). Three of
-them are about **other** slices' manifests and fail identically at the
-pre-slice HEAD. The **fourth**,
-`test_the_slices_own_test_methods_are_actually_re_run`, reads the
-**main** working tree, finds it dirty (`runtime_registration.py` — the
-`sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
-registrations, **none of them this slice's**), and reports
-`FAIL WORKTREE_CLEAN dirty: components/northstar-agent-runtime/runtime_registration.py`.
-The **13** repo-gate failures are likewise identical at both ends.
+The failure *membership* was diffed, not just the count. The failures
+**common to every run** are the r8 referee-attribution tests
+(`test_r8_commit_attribution`, `test_r8_tests_ran_ownership`), and they
+name **other** slices' manifests — `agent-authorization-boundary`,
+`bughunter-finding-gate`, `compaction-loss-bench`, `completion-proof`,
+`constraint-survival-registry`, `memory-provenance-axis`,
+`merged-tree-review`, `northstar-expand-search`, `state-transfer-audit`,
+`refusal-hold-chain-close` — whose commits are **not** ancestors of
+this branch (`git merge-base --is-ancestor`). `memory-read-boundary`
+appears in **none** of the failure lists.
+
+The three failures that moved between the two runs are **environment
+artifacts, and each was measured at the pre-slice HEAD too**:
+
+* `test_h_two_consecutive_runs_agree` (r6) compares two referee runs
+  and differs only in a **wall-clock string**. At `8dd240dd` it gave
+  **FAILED, OK, FAILED** across three isolated runs — a pre-existing
+  flaky comparison of timing text.
+* `test_process_backend_enforces_cpu_time_limit` measures a **CPU-time
+  limit**. At `8dd240dd` it gave **FAILED, FAILED, OK, OK** across
+  four isolated runs — pre-existing and load-sensitive.
+* `test_bench_run_passes` failed in run 1 with **every** fixture
+  reporting `OSError: [Errno 122] Disk quota exceeded`: the host's
+  `/tmp` (`tmpfs`, 12G) was exhausted by concurrent wheel-build temp
+  dirs. In isolation it is **OK**.
+
+So the confirmation run's failure set **is** the baseline's set. The
+**13** repo-gate failures are identical at both ends.
 
 ## What this slice changes in the remainder list
 
