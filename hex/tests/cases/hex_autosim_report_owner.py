@@ -39,11 +39,14 @@ def report_gen_teeth():
     run = {"executed": ["s1"], "terminal": "complete", "blocked": [],
            "traffic_flows": 1, "traffic_verify": True,
            "audit_verify": True, "graph_ok": True,
-           "frontier": {"ratio": 0.5, "top_untested": ["endpoint:/admin"]},
+           "frontier": {"coverage_ratio": 0.5,
+                        "top_untested": [{"key": "k1", "kind": "endpoint",
+                                          "value": "/admin"}]},
            "retests": [{"finding_id": "f1", "verdict": "fixed",
                         "disposition": "fixed"}]}
     text = rg.generate(run)
     ok = "s1" in text and "0.5" in text and "owed" in text
+    ok = ok and "endpoint:/admin" in text
     empty = rg.generate({})
     ok = ok and "无复测记录（owed）" in empty
     return ok, "bytes=%d" % len(text.encode())

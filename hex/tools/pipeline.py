@@ -85,6 +85,7 @@ def run_case(case):
                               "trigger_still_works"),
                           blocked_reason=spec.get("blocked_reason", ""),
                           env_fingerprint=spec.get("env_fingerprint", ""))
+        entry["finding_id"] = spec["finding_id"]
         entry["disposition"] = finding.disposition
         retests.append(entry)
     return {"terminal": planner.terminal_reason(),

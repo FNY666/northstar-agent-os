@@ -29,9 +29,16 @@ def generate(run, title="Hex run report"):
     frontier = run.get("frontier", {})
     lines.append("")
     lines.append("## 覆盖")
-    lines.append("- 覆盖率：%s（分母含豁免）" % frontier.get("ratio", "owed"))
-    lines.append("- 未测优先：%s" % (", ".join(
-        frontier.get("top_untested", [])) or "无"))
+    ratio = frontier.get("coverage_ratio", frontier.get("ratio", "owed"))
+    lines.append("- 覆盖率：%s（分母含豁免）" % ratio)
+    untested = []
+    for item in frontier.get("top_untested", []):
+        if isinstance(item, dict):
+            untested.append("%s:%s" % (item.get("kind", "?"),
+                                       item.get("value", "?")))
+        else:
+            untested.append(str(item))
+    lines.append("- 未测优先：%s" % (", ".join(untested) or "无"))
     lines.append("")
     lines.append("## 复测")
     if not run.get("retests"):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""HEX -- CHAIN VERIFY: 17-slice whole-chain verification (2026-12-16).
+"""HEX -- CHAIN VERIFY: 20-slice whole-chain verification (2026-12-16).
 
-Advisor ruling P1 acceptance: capability matrix for all 17 slices;
+Advisor ruling P1 acceptance: capability matrix for all 20 slices;
 normal / failure / insufficient-evidence complete runs on a local
 authorized sample with known expected outcome; tool exit 0 is not
 analysis success; observed/validated/owed states accurate; conclusions
@@ -21,7 +21,8 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "planner", "trace_search", "traffic_recorder", "graph_view",
           "pipeline", "worker_pool", "mitm_proxy", "blackboard",
           "reflector", "source_map", "bas_playbook", "mobile_pipeline",
-          "sandbox_detonation"]
+          "sandbox_detonation", "autosim", "report_gen",
+          "ownership_gate"]
 
 
 def capability_matrix():
@@ -120,11 +121,58 @@ def verify():
     b = graph.add_asset("endpoint", "/login/", root)
     checks["dedup_no_duplicate"] = a == b and len(graph.assets) == 2
 
+    # 6. ownership gate (slice 20): unverified target stays out of
+    #    scope; proof admits it; token replay is refused.
+    import ownership_gate as og
+    gate = og.OwnershipGate(ttl_rounds=2)
+    challenge = gate.issue("127.0.0.1", round_now=0)
+    checks["ownership_unverified_out"] = not gate.in_scope("127.0.0.1")
+    checks["ownership_proof_admits"] = gate.verify(
+        "127.0.0.1", challenge["txt_value"], 1)["verified"] \
+        and gate.in_scope("127.0.0.1")
+    checks["ownership_replay_refused"] = not gate.verify(
+        "127.0.0.1", challenge["txt_value"], 1)["verified"]
+
+    # 7. autosim (slice 18): destructive step cannot enter a scenario;
+    #    detection counts only recomputable evidence, independent judge.
+    import autosim as sim
+    autosim = sim.AutoSim(["127.0.0.1"])
+    try:
+        autosim.add_scenario("bad", "T1486", [
+            {"id": "x", "target": "127.0.0.1", "destructive": True}],
+            source="chain-verify")
+        checks["autosim_destructive_refused"] = False
+    except ValueError:
+        checks["autosim_destructive_refused"] = True
+    autosim.add_scenario("sc", "T1059", [
+        {"id": "a", "target": "127.0.0.1"},
+        {"id": "b", "target": "127.0.0.1"}], source="chain-verify")
+    alert_ev = hashlib.sha256(b"alert").hexdigest()
+    judged = autosim.judge("sc", "operator", "judge", {
+        "a": {"detected": True, "evidence_content": "alert",
+              "evidence_hash": alert_ev},
+        "b": {"detected": True}})
+    checks["autosim_partial_honest"] = \
+        judged["detected"] == 1 and judged["total"] == 2
+    checks["autosim_self_judge_owed"] = \
+        autosim.judge("sc", "operator", "operator", {})["verdict"] == "owed"
+
+    # 8. report gen (slice 19): report comes from the normal run's own
+    #    data; the insufficient-evidence run must not claim fixed.
+    import report_gen as rg
+    report = rg.generate(out, title="Hex 20-slice chain verify")
+    checks["report_from_run_data"] = \
+        "s1" in report and "find1" in report and "owed" in report
+    weak_report = rg.generate(out3)
+    checks["report_no_invented_fixed"] = \
+        "inconclusive" in weak_report
+
     matrix = capability_matrix()
-    checks["all_17_available"] = all(v == "可用" for v in matrix.values())
+    checks["all_20_available"] = len(matrix) == 20 and \
+        all(v == "可用" for v in matrix.values())
     status = "validated" if all(checks.values()) else "owed"
     return {"matrix": matrix, "checks": checks, "status": status,
-            "pass": all(checks.values())}
+            "pass": all(checks.values()), "report": report}
 
 
 def main():
