@@ -75,7 +75,9 @@ impl Capabilities {
             | Self::TASK_INSPECT_SELF.0
             | Self::TASK_EXIT_SELF.0
             | Self::TASK_FAULT_SELF.0
-            | Self::TASK_YIELD_SELF.0,
+            | Self::TASK_YIELD_SELF.0
+            | Self::IPC_SEND.0
+            | Self::IPC_RECEIVE.0,
     );
     const NON_ROOT: Self = Self(
         Self::TASK_INSPECT_SELF.0

@@ -165,6 +165,8 @@ fn main() {
         "src/user_tasks_permissions.S"
     } else if timer_test {
         "src/user_tasks_timer.S"
+    } else if brk_test {
+        "src/user_tasks_brk.S"
     } else {
         "src/user_tasks.S"
     });

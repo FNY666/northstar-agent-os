@@ -31,11 +31,73 @@ user_entry:
     cmpq %rax, 4092(%r12)
     jne brk_child_fail
 
+    /* Map the parent's exact address range; this child must see independent zeros. */
+    movq $20, %rax
+    movabsq $0x40200000, %rdi
+    movq $8192, %rsi
+    int $0x80
+    movabsq $0x40200000, %r12
+    cmpq %r12, %rax
+    jne brk_child_fail
+    movq (%r12), %rax
+    testq %rax, %rax
+    jne brk_child_fail
+    movabsq $0x40201000, %r13
+    movq (%r13), %rax
+    testq %rax, %rax
+    jne brk_child_fail
+    movabsq $0x0ddcba4433bbaa22, %rax
+    movq %rax, (%r12)
+    cmpq %rax, (%r12)
+    jne brk_child_fail
+    movabsq $0x0099887766ffeedd, %rax
+    movq %rax, (%r13)
+    cmpq %rax, (%r13)
+    jne brk_child_fail
+
+    /* Keep a second committed mapping so task-exit cleanup must reclaim it. */
+    movq $20, %rax
+    movabsq $0x40204000, %rdi
+    movq $4096, %rsi
+    int $0x80
+    movabsq $0x40204000, %r14
+    cmpq %r14, %rax
+    jne brk_child_fail
+    movq (%r14), %rax
+    testq %rax, %rax
+    jne brk_child_fail
+    movabsq $0x7aa55aa5deadc0de, %rax
+    movq %rax, (%r14)
+    cmpq %rax, (%r14)
+    jne brk_child_fail
+
     movq $1, %rax
     movq $41, %rdi
     int $0x80
     testq %rax, %rax
     jne brk_child_fail
+
+    /* Only the exact first region can be removed; the adjacent region survives. */
+    movq $21, %rax
+    movq %r12, %rdi
+    movq $8192, %rsi
+    int $0x80
+    testq %rax, %rax
+    jne brk_child_fail
+    movq $21, %rax
+    movq %r12, %rdi
+    movq $8192, %rsi
+    int $0x80
+    cmpq $-22, %rax
+    jne brk_child_fail
+    movq $1, %rax
+    movq $42, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne brk_child_fail
+
+    /* This unmapped access faults only task 4; region 2 remains for task cleanup. */
+    movb $0x42, (%r12)
 
     movq $3, %rax
     xorq %rdi, %rdi
@@ -45,7 +107,7 @@ user_entry:
 
 brk_child_fail:
     movq $1, %rax
-    movq $42, %rdi
+    movq $99, %rdi
     int $0x80
     movq $3, %rax
     movq $99, %rdi
