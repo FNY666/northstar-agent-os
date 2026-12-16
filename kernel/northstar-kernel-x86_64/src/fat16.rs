@@ -9,6 +9,7 @@
 pub const SECTOR_SIZE: usize = 512;
 pub const MAX_FILE_BYTES: usize = 120 * SECTOR_SIZE;
 pub const MAX_WRITE_BYTES: usize = 4 * 1024;
+pub const MAX_TRANSFER_SECTORS: usize = MAX_WRITE_BYTES / SECTOR_SIZE;
 const FAT16_MIN_CLUSTERS: u32 = 4_085;
 const FAT16_MAX_CLUSTERS: u32 = 65_524;
 const MAX_ROOT_ENTRIES: u16 = 4_096;
@@ -25,6 +26,29 @@ pub trait SectorDevice {
     fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error>;
     fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error>;
 
+    /// An invalid range can only originate in a caller contract violation.
+    fn invalid_transfer_error(&mut self) -> Self::Error;
+
+    /// A bounded sequential transfer. Default devices retain scalar commands.
+    fn read_sectors(&mut self, lba: u32, sectors: &mut [u8]) -> Result<(), Self::Error> {
+        let Some(count) = valid_sector_transfer(lba, self.sector_count(), sectors.len()) else {
+            return Err(self.invalid_transfer_error());
+        };
+        for index in 0..count {
+            let offset = index * SECTOR_SIZE;
+            let sector: &mut [u8; SECTOR_SIZE] =
+                <&mut [u8; SECTOR_SIZE]>::try_from(&mut sectors[offset..offset + SECTOR_SIZE])
+                    .expect("validated sector-sized transfer");
+            self.read_sector(lba + index as u32, sector)?;
+        }
+        Ok(())
+    }
+
+    fn write_sectors(&mut self, lba: u32, sectors: &[u8]) -> Result<(), Self::Error> {
+        self.write_sectors_deferred(lba, sectors)?;
+        self.flush()
+    }
+
     /// Default preserves the original per-write durability contract. A device
     /// supporting batched commits can defer only until `flush` succeeds.
     fn write_sector_deferred(
@@ -35,8 +59,39 @@ pub trait SectorDevice {
         self.write_sector(lba, sector)
     }
 
+    fn write_sectors_deferred(&mut self, lba: u32, sectors: &[u8]) -> Result<(), Self::Error> {
+        let Some(count) = valid_sector_transfer(lba, self.sector_count(), sectors.len()) else {
+            return Err(self.invalid_transfer_error());
+        };
+        for index in 0..count {
+            let offset = index * SECTOR_SIZE;
+            let sector: &[u8; SECTOR_SIZE] = sectors[offset..offset + SECTOR_SIZE]
+                .try_into()
+                .expect("validated sector-sized transfer");
+            self.write_sector_deferred(lba + index as u32, sector)?;
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<(), Self::Error> {
         Ok(())
+    }
+}
+
+pub(crate) fn valid_sector_transfer(lba: u32, capacity: u32, bytes: usize) -> Option<usize> {
+    if bytes % SECTOR_SIZE != 0 {
+        return None;
+    }
+    let count = bytes / SECTOR_SIZE;
+    let end = lba.checked_add(u32::try_from(count).ok()?)?;
+    if !(1..=MAX_TRANSFER_SECTORS).contains(&count)
+        || lba >= capacity
+        || end > capacity
+        || end > LBA28_SECTOR_LIMIT
+    {
+        None
+    } else {
+        Some(count)
     }
 }
 
@@ -521,6 +576,9 @@ impl Volume {
         let mut remaining = file_len;
         let mut written = 0usize;
         let mut sector = [0u8; SECTOR_SIZE];
+        let mut run_lba = 0u32;
+        let mut run_start = 0usize;
+        let mut run_count = 0usize;
         for &cluster in &chain[..needed_clusters] {
             let cluster_index = u32::from(cluster) - 2;
             let cluster_lba = self
@@ -538,8 +596,37 @@ impl Volume {
                 let lba = cluster_lba
                     .checked_add(sector_in_cluster)
                     .ok_or(Error::InvalidGeometry)?;
-                cache.read(self, device, lba, &mut sector)?;
                 let amount = core::cmp::min(remaining, SECTOR_SIZE);
+                if amount == SECTOR_SIZE {
+                    if run_count != 0
+                        && (run_lba.checked_add(run_count as u32) != Some(lba)
+                            || run_count == MAX_TRANSFER_SECTORS)
+                    {
+                        self.read_data_sectors_checked(
+                            device,
+                            run_lba,
+                            &mut output[run_start..run_start + run_count * SECTOR_SIZE],
+                        )?;
+                        run_count = 0;
+                    }
+                    if run_count == 0 {
+                        run_lba = lba;
+                        run_start = written;
+                    }
+                    run_count += 1;
+                    written += amount;
+                    remaining -= amount;
+                    continue;
+                }
+                if run_count != 0 {
+                    self.read_data_sectors_checked(
+                        device,
+                        run_lba,
+                        &mut output[run_start..run_start + run_count * SECTOR_SIZE],
+                    )?;
+                    run_count = 0;
+                }
+                cache.read(self, device, lba, &mut sector)?;
                 output[written..written + amount].copy_from_slice(&sector[..amount]);
                 written += amount;
                 remaining -= amount;
@@ -547,6 +634,13 @@ impl Volume {
             if remaining == 0 {
                 break;
             }
+        }
+        if run_count != 0 {
+            self.read_data_sectors_checked(
+                device,
+                run_lba,
+                &mut output[run_start..run_start + run_count * SECTOR_SIZE],
+            )?;
         }
         if remaining != 0 {
             return Err(Error::ChainTooShort);
@@ -715,6 +809,9 @@ impl Volume {
             .ok_or(Error::InvalidGeometry)? as usize;
         let mut written = 0usize;
         let mut sector = [0u8; SECTOR_SIZE];
+        let mut run_lba = 0u32;
+        let mut run_start = 0usize;
+        let mut run_count = 0usize;
         for (cluster_index, &cluster) in chain.clusters[..chain.count].iter().enumerate() {
             let cluster_start = cluster_index
                 .checked_mul(cluster_bytes)
@@ -749,12 +846,48 @@ impl Volume {
                 let lba = cluster_lba
                     .checked_add(sector_index as u32)
                     .ok_or(Error::InvalidGeometry)?;
-                cache.read(self, device, lba, &mut sector)?;
                 let copied = source_end - source_start;
+                if source_start == 0 && copied == SECTOR_SIZE {
+                    if run_count != 0
+                        && (run_lba.checked_add(run_count as u32) != Some(lba)
+                            || written != run_start + run_count * SECTOR_SIZE
+                            || run_count == MAX_TRANSFER_SECTORS)
+                    {
+                        self.read_data_sectors_checked(
+                            device,
+                            run_lba,
+                            &mut output[run_start..run_start + run_count * SECTOR_SIZE],
+                        )?;
+                        run_count = 0;
+                    }
+                    if run_count == 0 {
+                        run_lba = lba;
+                        run_start = written;
+                    }
+                    run_count += 1;
+                    written += SECTOR_SIZE;
+                    continue;
+                }
+                if run_count != 0 {
+                    self.read_data_sectors_checked(
+                        device,
+                        run_lba,
+                        &mut output[run_start..run_start + run_count * SECTOR_SIZE],
+                    )?;
+                    run_count = 0;
+                }
+                cache.read(self, device, lba, &mut sector)?;
                 output[written..written + copied]
                     .copy_from_slice(&sector[source_start..source_end]);
                 written += copied;
             }
+        }
+        if run_count != 0 {
+            self.read_data_sectors_checked(
+                device,
+                run_lba,
+                &mut output[run_start..run_start + run_count * SECTOR_SIZE],
+            )?;
         }
         if written != amount {
             return Err(Error::ChainTooShort);
@@ -958,23 +1091,99 @@ impl Volume {
         )
         .map_err(|_| Error::InvalidGeometry)?;
         let mut consumed = 0usize;
-        while consumed < input.len() {
-            let file_position = offset.checked_add(consumed).ok_or(Error::FileTooLarge)?;
-            let cluster_index = file_position / cluster_bytes;
-            let offset_in_cluster = file_position % cluster_bytes;
-            let sector_index = offset_in_cluster / SECTOR_SIZE;
-            let offset_in_sector = offset_in_cluster % SECTOR_SIZE;
-            let amount = core::cmp::min(input.len() - consumed, SECTOR_SIZE - offset_in_sector);
-            let cluster = *clusters.get(cluster_index).ok_or(Error::NoSpace)?;
-            let lba = self.cluster_sector_lba(cluster, sector_index as u32)?;
+        let first_amount = core::cmp::min(input.len(), SECTOR_SIZE - offset % SECTOR_SIZE);
+        if first_amount != SECTOR_SIZE {
+            let lba = self.file_position_lba(clusters, cluster_bytes, offset)?;
             let mut sector = [0u8; SECTOR_SIZE];
-            if offset_in_sector != 0 || amount != SECTOR_SIZE {
-                self.read_checked(device, lba, &mut sector)?;
+            self.read_checked(device, lba, &mut sector)?;
+            let start = offset % SECTOR_SIZE;
+            sector[start..start + first_amount].copy_from_slice(&input[..first_amount]);
+            self.write_data_sectors_deferred_checked(device, lba, &sector)?;
+            consumed = first_amount;
+        }
+        let full_end = consumed
+            .checked_add((input.len() - consumed) / SECTOR_SIZE * SECTOR_SIZE)
+            .ok_or(Error::FileTooLarge)?;
+        while consumed < full_end {
+            let file_position = offset.checked_add(consumed).ok_or(Error::FileTooLarge)?;
+            let lba = self.file_position_lba(clusters, cluster_bytes, file_position)?;
+            let mut run_end = consumed + SECTOR_SIZE;
+            while run_end < full_end && run_end - consumed < MAX_WRITE_BYTES {
+                let next_position = offset.checked_add(run_end).ok_or(Error::FileTooLarge)?;
+                let next_lba = self.file_position_lba(clusters, cluster_bytes, next_position)?;
+                if next_lba
+                    != lba
+                        .checked_add(((run_end - consumed) / SECTOR_SIZE) as u32)
+                        .ok_or(Error::InvalidGeometry)?
+                {
+                    break;
+                }
+                run_end += SECTOR_SIZE;
             }
-            sector[offset_in_sector..offset_in_sector + amount]
-                .copy_from_slice(&input[consumed..consumed + amount]);
-            self.write_checked(device, lba, &sector)?;
-            consumed += amount;
+            self.write_data_sectors_deferred_checked(device, lba, &input[consumed..run_end])?;
+            consumed = run_end;
+        }
+        if consumed < input.len() {
+            let file_position = offset.checked_add(consumed).ok_or(Error::FileTooLarge)?;
+            let lba = self.file_position_lba(clusters, cluster_bytes, file_position)?;
+            let mut sector = [0u8; SECTOR_SIZE];
+            self.read_checked(device, lba, &mut sector)?;
+            let amount = input.len() - consumed;
+            sector[..amount].copy_from_slice(&input[consumed..]);
+            self.write_data_sectors_deferred_checked(device, lba, &sector)?;
+        }
+        device.flush().map_err(Error::DeviceWrite)
+    }
+
+    fn file_position_lba<E>(
+        &self,
+        clusters: &[u16],
+        cluster_bytes: usize,
+        file_position: usize,
+    ) -> Result<u32, Error<E>> {
+        let cluster_index = file_position / cluster_bytes;
+        let offset_in_cluster = file_position % cluster_bytes;
+        let sector_index = offset_in_cluster / SECTOR_SIZE;
+        let cluster = *clusters.get(cluster_index).ok_or(Error::NoSpace)?;
+        self.cluster_sector_lba(cluster, sector_index as u32)
+    }
+
+    fn read_data_sectors_checked<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        lba: u32,
+        sectors: &mut [u8],
+    ) -> Result<(), Error<D::Error>> {
+        self.check_sector_transfer(device.sector_count(), lba, sectors.len())?;
+        device.read_sectors(lba, sectors).map_err(Error::Device)
+    }
+
+    fn write_data_sectors_deferred_checked<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        lba: u32,
+        sectors: &[u8],
+    ) -> Result<(), Error<D::Error>> {
+        self.check_sector_transfer(device.sector_count(), lba, sectors.len())?;
+        device
+            .write_sectors_deferred(lba, sectors)
+            .map_err(Error::DeviceWrite)
+    }
+
+    fn check_sector_transfer<E>(
+        &self,
+        device_sectors: u32,
+        lba: u32,
+        bytes: usize,
+    ) -> Result<(), Error<E>> {
+        let count = u32::try_from(bytes / SECTOR_SIZE).map_err(|_| Error::VolumeOutOfRange)?;
+        let end = lba.checked_add(count).ok_or(Error::VolumeOutOfRange)?;
+        if valid_sector_transfer(lba, self.total_sectors, bytes).is_none()
+            || valid_sector_transfer(lba, self.device_sectors, bytes).is_none()
+            || valid_sector_transfer(lba, device_sectors, bytes).is_none()
+            || end > LBA28_SECTOR_LIMIT
+        {
+            return Err(Error::VolumeOutOfRange);
         }
         Ok(())
     }

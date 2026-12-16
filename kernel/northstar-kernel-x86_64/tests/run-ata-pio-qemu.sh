@@ -75,12 +75,14 @@ run_case() {
     write)
       required='NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio addressing=lba28 sectors=32768 sector_bytes=512
 NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0
+NORTHSTAR_ATA_MULTI_SECTOR_OK sectors=8 pio_words=2048 data_match=1
 NORTHSTAR_ATA_WRITE_READ_OK lba=42 sectors=32768 pio_words=256 flush_cache=1 verified=1
 NORTHSTAR_ATA_PIO_TEST_OK phase=write'
       ;;
     verify)
       required='NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio addressing=lba28 sectors=32768 sector_bytes=512
 NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0
+NORTHSTAR_ATA_MULTI_SECTOR_OK sectors=8 pio_words=2048 data_match=1
 NORTHSTAR_ATA_PERSISTENCE_OK phase=cold_restart lba=42 read_only=1 data_match=1
 NORTHSTAR_ATA_PIO_TEST_OK phase=verify'
       ;;

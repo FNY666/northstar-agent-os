@@ -1556,6 +1556,22 @@ impl fat16::SectorDevice for AtaFatDisk {
         self.sector_count
     }
 
+    fn invalid_transfer_error(&mut self) -> Self::Error {
+        AtaError::InvalidTransfer
+    }
+
+    fn read_sectors(&mut self, lba: u32, sectors: &mut [u8]) -> Result<(), Self::Error> {
+        ata_pio::read_sectors(lba, sectors)
+    }
+
+    fn write_sectors(&mut self, lba: u32, sectors: &[u8]) -> Result<(), Self::Error> {
+        ata_pio::write_sectors(lba, sectors)
+    }
+
+    fn write_sectors_deferred(&mut self, lba: u32, sectors: &[u8]) -> Result<(), Self::Error> {
+        ata_pio::write_sectors_deferred(lba, sectors)
+    }
+
     fn read_sector(
         &mut self,
         lba: u32,
@@ -5364,6 +5380,50 @@ fn initialize_ata_primary_master() -> Result<DeviceInfo, AtaError> {
 const ATA_TEST_LBA: u32 = 42;
 
 #[cfg(northstar_ata_pio_test)]
+static mut ATA_TEST_RANGE: [u8; fat16::MAX_TRANSFER_SECTORS * fat16::SECTOR_SIZE] =
+    [0; fat16::MAX_TRANSFER_SECTORS * fat16::SECTOR_SIZE];
+
+#[cfg(northstar_ata_pio_test)]
+fn ata_test_range_byte(index: usize) -> u8 {
+    if index < fat16::SECTOR_SIZE {
+        (index as u8).wrapping_mul(37).wrapping_add(0x5a) ^ (index >> 1) as u8
+    } else {
+        (index as u8).wrapping_mul(43).wrapping_add(0xa7)
+    }
+}
+
+#[cfg(northstar_ata_pio_test)]
+fn ata_test_multi_sector(phase: &'static str) {
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(ATA_TEST_RANGE) };
+    if phase == "write" {
+        for (index, byte) in scratch.iter_mut().enumerate() {
+            *byte = ata_test_range_byte(index);
+        }
+        if let Err(error) = ata_pio::write_sectors(ATA_TEST_LBA, scratch) {
+            serial_write(b"NORTHSTAR_ATA_TEST_FAIL range_write=");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+    }
+    scratch.fill(0);
+    if let Err(error) = ata_pio::read_sectors(ATA_TEST_LBA, scratch) {
+        serial_write(b"NORTHSTAR_ATA_TEST_FAIL range_read=");
+        serial_write(error.as_str().as_bytes());
+        serial_write(b"\r\n");
+        exit_qemu(0x11);
+    }
+    if scratch
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte != ata_test_range_byte(index))
+    {
+        ata_test_fail(b"multi_sector_range_mismatch");
+    }
+    serial_write(b"NORTHSTAR_ATA_MULTI_SECTOR_OK sectors=8 pio_words=2048 data_match=1\r\n");
+}
+
+#[cfg(northstar_ata_pio_test)]
 fn ata_test_pattern() -> [u8; 512] {
     core::array::from_fn(|index| {
         (index as u8).wrapping_mul(37).wrapping_add(0x5a) ^ (index >> 1) as u8
@@ -5434,6 +5494,7 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
             if actual != expected {
                 ata_test_fail(b"read_after_write_mismatch");
             }
+            ata_test_multi_sector("write");
             serial_write(b"NORTHSTAR_ATA_WRITE_READ_OK lba=42 sectors=");
             serial_write_u32(info.sector_count);
             serial_write(b" pio_words=256 flush_cache=1 verified=1\r\n");
@@ -5453,6 +5514,7 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
             if actual != ata_test_pattern() {
                 ata_test_fail(b"cold_restart_data_mismatch");
             }
+            ata_test_multi_sector("verify");
             serial_write(b"NORTHSTAR_ATA_PERSISTENCE_OK phase=cold_restart lba=42 read_only=1 data_match=1\r\n");
             serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=verify\r\n");
             exit_qemu(0x10)

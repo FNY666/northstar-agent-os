@@ -83,6 +83,7 @@ pub(crate) enum AtaError {
     DeviceFault { status: u8 },
     Lba28Range,
     OutOfRange { lba: u32, sector_count: u32 },
+    InvalidTransfer,
     LbaNotSupported,
     InvalidCapacity,
     FlushNotSupported,
@@ -98,6 +99,7 @@ impl AtaError {
             Self::DeviceFault { .. } => "device_fault",
             Self::Lba28Range => "lba28_range",
             Self::OutOfRange { .. } => "out_of_range",
+            Self::InvalidTransfer => "invalid_transfer",
             Self::LbaNotSupported => "lba_not_supported",
             Self::InvalidCapacity => "invalid_capacity",
             Self::FlushNotSupported => "flush_not_supported",
@@ -256,11 +258,22 @@ fn wait_status(phase: WaitPhase, condition: StatusCondition) -> Result<u8, AtaEr
 }
 
 fn validate_lba(lba: u32, sector_count: u32) -> Result<(), AtaError> {
+    validate_lba_range(lba, 1, sector_count)
+}
+
+fn validate_lba_range(lba: u32, count: usize, sector_count: u32) -> Result<(), AtaError> {
     if lba > LBA28_MAX {
         return Err(AtaError::Lba28Range);
     }
     if lba >= sector_count {
         return Err(AtaError::OutOfRange { lba, sector_count });
+    }
+    if !(1..=8).contains(&count)
+        || lba
+            .checked_add(count as u32)
+            .is_none_or(|end| end > sector_count || end > LBA28_SECTOR_LIMIT)
+    {
+        return Err(AtaError::InvalidTransfer);
     }
     Ok(())
 }
@@ -305,11 +318,11 @@ fn identify_locked() -> Result<(u32, bool), AtaError> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn prepare_lba28(lba: u32, phase: WaitPhase) -> Result<(), AtaError> {
+fn prepare_lba28(lba: u32, count: usize, phase: WaitPhase) -> Result<(), AtaError> {
     port_write_u8(DRIVE_HEAD_PORT, 0xe0 | ((lba >> 24) as u8 & 0x0f));
     io_delay_400ns();
     wait_status(phase, StatusCondition::Ready)?;
-    port_write_u8(SECTOR_COUNT_PORT, 1);
+    port_write_u8(SECTOR_COUNT_PORT, count as u8);
     port_write_u8(LBA_LOW_PORT, lba as u8);
     port_write_u8(LBA_MID_PORT, (lba >> 8) as u8);
     port_write_u8(LBA_HIGH_PORT, (lba >> 16) as u8);
@@ -317,15 +330,19 @@ fn prepare_lba28(lba: u32, phase: WaitPhase) -> Result<(), AtaError> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn read_sector_locked(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
-    prepare_lba28(lba, WaitPhase::CommandReady)?;
+fn read_sectors_locked(lba: u32, buffer: &mut [u8], count: usize) -> Result<(), AtaError> {
+    prepare_lba28(lba, count, WaitPhase::CommandReady)?;
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_READ_SECTORS);
     io_delay_400ns();
-    wait_status(WaitPhase::ReadData, StatusCondition::DataRequest)?;
-    for index in 0..WORDS_PER_SECTOR {
-        let bytes = port_read_u16(DATA_PORT).to_le_bytes();
-        buffer[index * 2] = bytes[0];
-        buffer[index * 2 + 1] = bytes[1];
+    for sector_index in 0..count {
+        wait_status(WaitPhase::ReadData, StatusCondition::DataRequest)?;
+        let offset = sector_index * 512;
+        for index in 0..WORDS_PER_SECTOR {
+            let bytes = port_read_u16(DATA_PORT).to_le_bytes();
+            buffer[offset + index * 2] = bytes[0];
+            buffer[offset + index * 2 + 1] = bytes[1];
+        }
+        io_delay_400ns();
     }
     wait_status(WaitPhase::ReadComplete, StatusCondition::CommandComplete)?;
     Ok(())
@@ -340,14 +357,19 @@ fn flush_cache_locked() -> Result<(), AtaError> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn write_sector_locked(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
-    prepare_lba28(lba, WaitPhase::CommandReady)?;
+fn write_sectors_locked(lba: u32, buffer: &[u8], count: usize) -> Result<(), AtaError> {
+    prepare_lba28(lba, count, WaitPhase::CommandReady)?;
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_WRITE_SECTORS);
     io_delay_400ns();
-    wait_status(WaitPhase::WriteData, StatusCondition::DataRequest)?;
-    for index in 0..WORDS_PER_SECTOR {
-        let word = u16::from_le_bytes([buffer[index * 2], buffer[index * 2 + 1]]);
-        port_write_u16(DATA_PORT, word);
+    for sector_index in 0..count {
+        wait_status(WaitPhase::WriteData, StatusCondition::DataRequest)?;
+        let offset = sector_index * 512;
+        for index in 0..WORDS_PER_SECTOR {
+            let word =
+                u16::from_le_bytes([buffer[offset + index * 2], buffer[offset + index * 2 + 1]]);
+            port_write_u16(DATA_PORT, word);
+        }
+        io_delay_400ns();
     }
     wait_status(WaitPhase::WriteComplete, StatusCondition::CommandComplete)?;
     Ok(())
@@ -372,45 +394,57 @@ pub(crate) fn probe_primary_master() -> Result<DeviceInfo, AtaError> {
 /// Read exactly one 512-byte sector from the initialized primary-master disk.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
+    read_sectors(lba, buffer)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn read_sectors(lba: u32, buffer: &mut [u8]) -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
     let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
     if sector_count == 0 {
         return Err(AtaError::NotInitialized);
     }
-    validate_lba(lba, sector_count)?;
-    read_sector_locked(lba, buffer)
+    validate_lba_range(lba, buffer.len() / 512, sector_count)?;
+    if buffer.len() % 512 != 0 {
+        return Err(AtaError::InvalidTransfer);
+    }
+    read_sectors_locked(lba, buffer, buffer.len() / 512)
 }
 
 /// Write one sector and issue ATA FLUSH CACHE before reporting durable success.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
-    let _guard = InterruptSpinGuard::acquire();
-    let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
-    if sector_count == 0 {
-        return Err(AtaError::NotInitialized);
-    }
-    validate_lba(lba, sector_count)?;
-    let flush_supported = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() };
-    if !flush_supported {
-        return Err(AtaError::FlushNotSupported);
-    }
-    write_sector_locked(lba, buffer)?;
-    flush_cache_locked()
+    write_sectors(lba, buffer)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn write_sectors(lba: u32, buffer: &[u8]) -> Result<(), AtaError> {
+    write_sectors_deferred(lba, buffer)?;
+    flush_cache()
 }
 
 /// Write without its own barrier. The caller must flush before durable success.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn write_sector_deferred(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
+    write_sectors_deferred(lba, buffer)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn write_sectors_deferred(lba: u32, buffer: &[u8]) -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
     let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
     if sector_count == 0 {
         return Err(AtaError::NotInitialized);
     }
-    validate_lba(lba, sector_count)?;
-    if !unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() } {
+    validate_lba_range(lba, buffer.len() / 512, sector_count)?;
+    if buffer.len() % 512 != 0 {
+        return Err(AtaError::InvalidTransfer);
+    }
+    let flush_supported = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() };
+    if !flush_supported {
         return Err(AtaError::FlushNotSupported);
     }
-    write_sector_locked(lba, buffer)
+    write_sectors_locked(lba, buffer, buffer.len() / 512)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -444,9 +478,29 @@ pub(crate) fn issue_invalid_command_for_test() -> Result<(), AtaError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_identify, validate_lba, wait_status_with, AtaError, StatusCondition, WaitPhase,
-        LBA28_MAX, LBA28_SECTOR_LIMIT, MAX_STATUS_POLLS,
+        decode_identify, validate_lba, validate_lba_range, wait_status_with, AtaError,
+        StatusCondition, WaitPhase, LBA28_MAX, LBA28_SECTOR_LIMIT, MAX_STATUS_POLLS,
     };
+
+    #[test]
+    fn multi_sector_lba28_bounds_and_overflow_are_rejected_before_io() {
+        assert_eq!(validate_lba_range(0, 8, 8), Ok(()));
+        assert_eq!(
+            validate_lba_range(LBA28_SECTOR_LIMIT - 8, 8, LBA28_SECTOR_LIMIT),
+            Ok(())
+        );
+        assert_eq!(validate_lba_range(0, 0, 8), Err(AtaError::InvalidTransfer));
+        assert_eq!(validate_lba_range(0, 9, 8), Err(AtaError::InvalidTransfer));
+        assert_eq!(validate_lba_range(1, 8, 8), Err(AtaError::InvalidTransfer));
+        assert_eq!(
+            validate_lba_range(LBA28_SECTOR_LIMIT - 7, 8, u32::MAX),
+            Err(AtaError::InvalidTransfer)
+        );
+        assert_eq!(
+            validate_lba_range(u32::MAX, 8, u32::MAX),
+            Err(AtaError::Lba28Range)
+        );
+    }
 
     #[test]
     fn lba28_capacity_and_end_boundaries_are_checked() {

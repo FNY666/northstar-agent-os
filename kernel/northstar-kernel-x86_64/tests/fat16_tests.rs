@@ -5,7 +5,9 @@ mod fat16;
 #[path = "../src/file_abi.rs"]
 mod file_abi;
 
-use fat16::{Error, SectorDevice, Volume, MAX_FILE_BYTES, MAX_WRITE_BYTES, SECTOR_SIZE};
+use fat16::{
+    Error, SectorDevice, Volume, MAX_FILE_BYTES, MAX_TRANSFER_SECTORS, MAX_WRITE_BYTES, SECTOR_SIZE,
+};
 use std::collections::BTreeMap;
 
 const DEVICE_SECTORS: u32 = 5_000;
@@ -33,7 +35,9 @@ struct MemoryDisk {
     fail_flush_from_nth: Option<usize>,
     write_counts: BTreeMap<u32, usize>,
     requests: Vec<u32>,
+    read_ranges: Vec<(u32, usize)>,
     writes: Vec<u32>,
+    write_ranges: Vec<(u32, usize)>,
 }
 
 impl MemoryDisk {
@@ -50,7 +54,9 @@ impl MemoryDisk {
             fail_flush_from_nth: None,
             write_counts: BTreeMap::new(),
             requests: Vec::new(),
+            read_ranges: Vec::new(),
             writes: Vec::new(),
+            write_ranges: Vec::new(),
         };
         let mut boot = [0u8; SECTOR_SIZE];
         boot[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
@@ -127,7 +133,9 @@ impl MemoryDisk {
 
     fn clear_requests(&mut self) {
         self.requests.clear();
+        self.read_ranges.clear();
         self.writes.clear();
+        self.write_ranges.clear();
         self.flush_count = 0;
         self.write_counts.clear();
     }
@@ -146,6 +154,32 @@ impl SectorDevice for MemoryDisk {
 
     fn sector_count(&self) -> u32 {
         self.count
+    }
+
+    fn invalid_transfer_error(&mut self) -> Self::Error {
+        DeviceError::OutOfRange
+    }
+
+    fn read_sectors(&mut self, lba: u32, sectors: &mut [u8]) -> Result<(), Self::Error> {
+        assert!(!sectors.is_empty());
+        assert_eq!(sectors.len() % SECTOR_SIZE, 0);
+        assert!(sectors.len() / SECTOR_SIZE <= fat16::MAX_TRANSFER_SECTORS);
+        self.read_ranges.push((lba, sectors.len() / SECTOR_SIZE));
+        for (index, sector) in sectors.chunks_exact_mut(SECTOR_SIZE).enumerate() {
+            self.read_sector(lba + index as u32, sector.try_into().unwrap())?;
+        }
+        Ok(())
+    }
+
+    fn write_sectors_deferred(&mut self, lba: u32, sectors: &[u8]) -> Result<(), Self::Error> {
+        assert!(!sectors.is_empty());
+        assert_eq!(sectors.len() % SECTOR_SIZE, 0);
+        assert!(sectors.len() / SECTOR_SIZE <= fat16::MAX_TRANSFER_SECTORS);
+        self.write_ranges.push((lba, sectors.len() / SECTOR_SIZE));
+        for (index, sector) in sectors.chunks_exact(SECTOR_SIZE).enumerate() {
+            self.write_record(lba + index as u32, sector.try_into().unwrap())?;
+        }
+        Ok(())
     }
 
     fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
@@ -959,8 +993,13 @@ fn appending_coalesces_fat_sectors_and_durably_updates_both_copies() {
         );
     }
     assert_eq!(
-        disk.flush_count, 10,
-        "eight data barriers, one FAT barrier and one directory barrier"
+        disk.write_ranges,
+        [(DATA_START + 2, MAX_TRANSFER_SECTORS)],
+        "the entire physically sequential body must use one bounded range"
+    );
+    assert_eq!(
+        disk.flush_count, 3,
+        "one body barrier, one FAT barrier and one directory barrier"
     );
     for cluster in 4..=11 {
         let next = if cluster == 11 { u16::MAX } else { cluster + 1 };
@@ -972,6 +1011,165 @@ fn appending_coalesces_fat_sectors_and_durably_updates_both_copies() {
     assert_eq!(
         volume.read_file_at(&mut disk, reopened, 0, &mut output),
         Ok(4096)
+    );
+    assert_eq!(output, input);
+}
+
+#[test]
+fn sector_transfer_limits_reject_empty_oversized_overflow_and_end_crossing() {
+    assert_eq!(fat16::valid_sector_transfer(0, 1, SECTOR_SIZE), Some(1));
+    assert_eq!(
+        fat16::valid_sector_transfer(0, 8, MAX_WRITE_BYTES),
+        Some(MAX_TRANSFER_SECTORS)
+    );
+    assert_eq!(fat16::valid_sector_transfer(0, 8, 0), None);
+    assert_eq!(fat16::valid_sector_transfer(0, 8, 1), None);
+    assert_eq!(
+        fat16::valid_sector_transfer(0, 9, MAX_WRITE_BYTES + SECTOR_SIZE),
+        None
+    );
+    assert_eq!(fat16::valid_sector_transfer(1, 8, MAX_WRITE_BYTES), None);
+    assert_eq!(fat16::valid_sector_transfer(8, 8, SECTOR_SIZE), None);
+    assert_eq!(
+        fat16::valid_sector_transfer(u32::MAX, u32::MAX, MAX_WRITE_BYTES),
+        None
+    );
+}
+
+#[test]
+fn contiguous_reads_and_unaligned_appends_stay_within_eight_sectors() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "RANGE.TXT").unwrap();
+    let first = [0x31; 511];
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &first),
+        Ok(first.len())
+    );
+    disk.clear_requests();
+    let mut input = [0u8; 1537];
+    for (index, byte) in input.iter_mut().enumerate() {
+        *byte = index.wrapping_mul(23) as u8;
+    }
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, first.len(), &input),
+        Ok(input.len())
+    );
+    assert_eq!(
+        disk.write_ranges,
+        [(DATA_START + 2, 1), (DATA_START + 3, 3)]
+    );
+    assert_eq!(disk.flush_count, 3, "body, FAT, and directory barriers");
+    disk.clear_requests();
+    let mut output = [0u8; 2048];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 0, &mut output),
+        Ok(output.len())
+    );
+    assert_eq!(&output[..first.len()], &first);
+    assert_eq!(&output[first.len()..], &input);
+    assert_eq!(disk.read_ranges, [(DATA_START + 2, 4)]);
+    assert!(disk
+        .read_ranges
+        .iter()
+        .all(|(_, count)| *count <= MAX_TRANSFER_SECTORS));
+}
+
+#[test]
+fn unaligned_append_keeps_the_unaligned_source_and_partial_tail_in_order() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "TAIL.TXT").unwrap();
+    let first = [0x31; 511];
+    let mut input = [0u8; 1500];
+    for (index, byte) in input.iter_mut().enumerate() {
+        *byte = index.wrapping_mul(29) as u8;
+    }
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &first),
+        Ok(first.len())
+    );
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, first.len(), &input),
+        Ok(input.len())
+    );
+    assert_eq!(
+        disk.write_ranges,
+        [
+            (DATA_START + 2, 1),
+            (DATA_START + 3, 2),
+            (DATA_START + 5, 1)
+        ]
+    );
+    let mut output = [0u8; 2011];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 0, &mut output),
+        Ok(output.len())
+    );
+    assert_eq!(&output[..first.len()], &first);
+    assert_eq!(&output[first.len()..], &input);
+}
+
+#[test]
+fn noncontiguous_allocated_clusters_split_body_ranges_without_reordering() {
+    let mut disk = MemoryDisk::new();
+    disk.set_fat_entry(4, 0xffff);
+    disk.set_fat_entry(6, 0xffff);
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "SPLIT.TXT").unwrap();
+    disk.clear_requests();
+    let mut input = [0u8; 4096];
+    for (index, byte) in input.iter_mut().enumerate() {
+        *byte = index.wrapping_mul(31) as u8;
+    }
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &input),
+        Ok(input.len())
+    );
+    assert_eq!(
+        disk.write_ranges,
+        [(DATA_START + 3, 1), (DATA_START + 5, 7)]
+    );
+    let mut output = [0u8; 4096];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 0, &mut output),
+        Ok(output.len())
+    );
+    assert_eq!(output, input);
+    assert_eq!(disk.read_ranges, [(DATA_START + 3, 1), (DATA_START + 5, 7)]);
+}
+
+#[test]
+fn failed_body_barrier_never_publishes_new_file_size_and_recovers() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "BODYFAIL.TXT").unwrap();
+    disk.clear_requests();
+    disk.fail_flush_once = true;
+    let input = [0x73; 4096];
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &input),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert!(file.is_empty());
+    for cluster in 4..=11 {
+        assert_eq!(disk.fat_value(0, cluster), 0);
+        assert_eq!(disk.fat_value(1, cluster), 0);
+    }
+    assert_eq!(disk.flush_count, 1);
+    assert_eq!(disk.write_ranges, [(DATA_START + 2, MAX_TRANSFER_SECTORS)]);
+    let reopened = volume.open_file(&mut disk, "BODYFAIL.TXT").unwrap();
+    assert!(reopened.is_empty());
+    assert_eq!(volume.open_file(&mut disk, "INIT.ELF").unwrap().len(), 600);
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &input),
+        Ok(input.len())
+    );
+    let mut output = [0u8; 4096];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 0, &mut output),
+        Ok(output.len())
     );
     assert_eq!(output, input);
 }
