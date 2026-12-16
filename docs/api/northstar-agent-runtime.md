@@ -64996,6 +64996,10 @@ The live authority state: grants, revocations, epochs, policy.
   - Un-revoke a grant (the authority changed its mind).
 - `revoked()`
   - The ids of every revoked grant.
+- `is_revoked(grant_id: str, witness_id: str | None=None)`
+  - Whether this grant -- or this witness -- is revoked.
+- `revoke_witness(witness_id: str)`
+  - Revoke one witness, durably. Returns what happened.
 - `epoch` (property)
   - The current policy epoch.
 - `set_epoch(epoch: int)`
@@ -65075,10 +65079,22 @@ A file-backed ledger whose consumption survives a process restart.
   - Record a newly issued witness, durably.
 - `get(witness_id: str)`
   - The witness with this id, or ``None``.
+- `refresh()`
+  - Re-read the log and rebuild the state.
 - `consume(witness_id: str, *, now: int | None=None)`
   - Consume a witness. Returns whether this call was the one.
 - `is_consumed(witness_id: str)`
   - Whether this witness has been consumed.
+- `revoke_grant(grant_id: str, *, now: int | None=None)`
+  - Revoke a grant, durably. Returns whether it was live.
+- `revoke_witness(witness_id: str, *, now: int | None=None)`
+  - Revoke one witness, durably. Returns what happened.
+- `revoked_grants()`
+  - The ids of every durably revoked grant.
+- `revoked_witnesses()`
+  - The ids of every durably revoked witness.
+- `is_revoked(witness_id: str)`
+  - Whether this witness is revoked, directly or through its grant.
 - `issued()`
   - The ids of every issued witness, sorted.
 - `consumed()`
