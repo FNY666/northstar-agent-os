@@ -4,9 +4,9 @@
 use core::arch::asm;
 use core::mem::{size_of, MaybeUninit};
 use core::panic::PanicInfo;
-use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 #[cfg(northstar_bios_large_kernel_test)]
 use core::ptr::read_volatile;
+use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
 #[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
 use northstar_kernel_core::AuditRecord;
@@ -287,6 +287,10 @@ static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
 static mut FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::empty();
 #[cfg(northstar_fat16_boot)]
 static mut FAT16_DEVICE_SECTORS: u32 = 0;
+#[cfg(northstar_fat16_boot)]
+static mut FAT16_SECTOR_CACHE: fat16::SectorCache = fat16::SectorCache::new();
+#[cfg(northstar_fat16_boot)]
+static mut FAT16_CACHE_CAPACITY: u32 = 0;
 #[cfg(northstar_fat16_boot)]
 static mut FAT16_READ_SCRATCH: [u8; MAX_READ_BYTES] = [0; MAX_READ_BYTES];
 #[cfg(northstar_fat16_boot)]
@@ -1567,6 +1571,18 @@ impl fat16::SectorDevice for AtaFatDisk {
     ) -> Result<(), Self::Error> {
         ata_pio::write_sector(lba, sector)
     }
+
+    fn write_sector_deferred(
+        &mut self,
+        lba: u32,
+        sector: &[u8; fat16::SECTOR_SIZE],
+    ) -> Result<(), Self::Error> {
+        ata_pio::write_sector_deferred(lba, sector)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        ata_pio::flush_cache()
+    }
 }
 
 #[cfg(northstar_fat16_test)]
@@ -1600,18 +1616,61 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 #[cfg(northstar_fat16_boot)]
+struct FatFsGuard {
+    flags: usize,
+}
+
+#[cfg(northstar_fat16_boot)]
+impl FatFsGuard {
+    fn acquire() -> Self {
+        let flags: usize;
+        unsafe {
+            // pushfq/popfq changes condition flags; do not tell the compiler
+            // they are preserved, even though IF is restored on guard drop.
+            asm!("pushfq", "pop {}", "cli", out(reg) flags);
+        }
+        Self { flags }
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+impl Drop for FatFsGuard {
+    fn drop(&mut self) {
+        unsafe { asm!("push {}", "popfq", in(reg) self.flags) };
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn fat16_sector_cache() -> &'static mut fat16::SectorCache {
+    let capacity = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    unsafe {
+        if addr_of!(FAT16_CACHE_CAPACITY).read() != capacity {
+            addr_of_mut!(FAT16_SECTOR_CACHE).read().clear();
+            addr_of_mut!(FAT16_CACHE_CAPACITY).write(capacity);
+        }
+        // SAFETY: FatFsGuard serializes operations and there is no FS IRQ.
+        // Errors clear dirty entries; capacity changes invalidate all entries.
+        &mut *addr_of_mut!(FAT16_SECTOR_CACHE)
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
 fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<AtaError>> {
+    let _guard = FatFsGuard::acquire();
     let info = initialize_ata_primary_master().map_err(fat16::Error::Device)?;
     unsafe { addr_of_mut!(FAT16_DEVICE_SECTORS).write(info.sector_count) };
     let mut device = AtaFatDisk {
         sector_count: info.sector_count,
     };
-    let volume = fat16::Volume::mount(&mut device)?;
+    let cache = fat16_sector_cache();
     let output = unsafe {
         core::slice::from_raw_parts_mut(USER_ELF_PHYS_BASE as *mut u8, USER_ELF_MAX_BYTES)
     };
     let path = fat16_boot_path();
-    let size = volume.read_file(&mut device, path, output)?;
+    let size = {
+        let mut volume = fat16::Volume::mount_cached(&mut device, cache)?;
+        volume.read_file(&mut device, path, output)?
+    };
     let elf_bytes = unsafe { from_raw_parts(USER_ELF_PHYS_BASE as *const u8, size) };
     serial_write(b"NORTHSTAR_FAT16_FILE_LOADED name=");
     serial_write(path.as_bytes());
@@ -1819,7 +1878,9 @@ fn handle_fs_open(index: usize, address: u64) -> i64 {
         return ABI_IO_ERROR;
     }
     let mut device = AtaFatDisk { sector_count };
-    let volume = match fat16::Volume::mount(&mut device) {
+    let _guard = FatFsGuard::acquire();
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
         Ok(volume) => volume,
         Err(error) => return fat16_error_code(error),
     };
@@ -1827,6 +1888,7 @@ fn handle_fs_open(index: usize, address: u64) -> i64 {
         Ok(file) => file,
         Err(error) => return fat16_error_code(error),
     };
+    drop(volume);
     match runtime.file_table.open(file, false) {
         Ok(descriptor) => {
             unsafe {
@@ -1863,7 +1925,9 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
         return ABI_IO_ERROR;
     }
     let mut device = AtaFatDisk { sector_count };
-    let volume = match fat16::Volume::mount(&mut device) {
+    let _guard = FatFsGuard::acquire();
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
         Ok(volume) => volume,
         Err(error) => return fat16_error_code(error),
     };
@@ -1871,6 +1935,7 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
         Ok(file) => file,
         Err(error) => return fat16_error_code(error),
     };
+    drop(volume);
     match runtime.file_table.open(file, true) {
         Ok(descriptor) => {
             unsafe {
@@ -1913,7 +1978,9 @@ fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -
         return ABI_IO_ERROR;
     }
     let mut device = AtaFatDisk { sector_count };
-    let volume = match fat16::Volume::mount(&mut device) {
+    let _guard = FatFsGuard::acquire();
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
         Ok(volume) => volume,
         Err(error) => return fat16_error_code(error),
     };
@@ -1927,6 +1994,7 @@ fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -
         Ok(amount) => amount,
         Err(error) => return fat16_error_code(error),
     };
+    drop(volume);
     if !copy_to_user(index, address, &scratch[..amount]) {
         return ABI_BAD_ADDRESS;
     }
@@ -1988,7 +2056,9 @@ fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) 
         return ABI_IO_ERROR;
     }
     let mut device = AtaFatDisk { sector_count };
-    let volume = match fat16::Volume::mount(&mut device) {
+    let _guard = FatFsGuard::acquire();
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
         Ok(volume) => volume,
         Err(error) => return fat16_error_code(error),
     };
@@ -2002,6 +2072,7 @@ fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) 
         Ok(amount) => amount,
         Err(error) => return fat16_error_code(error),
     };
+    drop(volume);
     let Some(next_offset) = descriptor_entry.offset.checked_add(amount) else {
         return ABI_IO_ERROR;
     };
@@ -2060,7 +2131,9 @@ fn handle_fs_list(index: usize, address: u64, requested_entries: u64) -> i64 {
         return ABI_IO_ERROR;
     }
     let mut device = AtaFatDisk { sector_count };
-    let volume = match fat16::Volume::mount(&mut device) {
+    let _guard = FatFsGuard::acquire();
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
         Ok(volume) => volume,
         Err(error) => return fat16_error_code(error),
     };
@@ -2070,6 +2143,7 @@ fn handle_fs_list(index: usize, address: u64, requested_entries: u64) -> i64 {
         Err(fat16::Error::RootDirectoryTooLarge) => return ABI_READ_TOO_LARGE,
         Err(error) => return fat16_error_code(error),
     };
+    drop(volume);
     let byte_length = count * 11;
     let bytes = unsafe { core::slice::from_raw_parts(names.as_ptr().cast::<u8>(), byte_length) };
     if !copy_to_user(index, address, bytes) {
@@ -2085,7 +2159,9 @@ fn load_fat16_child_image(path: &str) -> Result<LoadedImage, i64> {
         return Err(ABI_IO_ERROR);
     }
     let mut device = AtaFatDisk { sector_count };
-    let volume = fat16::Volume::mount(&mut device).map_err(fat16_error_code)?;
+    let _guard = FatFsGuard::acquire();
+    let cache = fat16_sector_cache();
+    let mut volume = fat16::Volume::mount_cached(&mut device, cache).map_err(fat16_error_code)?;
     let file = volume
         .open_file(&mut device, path)
         .map_err(fat16_error_code)?;
@@ -2102,6 +2178,7 @@ fn load_fat16_child_image(path: &str) -> Result<LoadedImage, i64> {
     let amount = volume
         .read_file_at(&mut device, file, 0, elf_bytes)
         .map_err(fat16_error_code)?;
+    drop(volume);
     if amount != length {
         return Err(ABI_IO_ERROR);
     }

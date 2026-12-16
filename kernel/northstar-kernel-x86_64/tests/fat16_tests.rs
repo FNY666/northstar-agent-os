@@ -28,6 +28,9 @@ struct MemoryDisk {
     fail_write_lba: Option<u32>,
     fail_write_once_lba: Option<u32>,
     fail_write_from_nth_lba: Option<(u32, usize)>,
+    flush_count: usize,
+    fail_flush_once: bool,
+    fail_flush_from_nth: Option<usize>,
     write_counts: BTreeMap<u32, usize>,
     requests: Vec<u32>,
     writes: Vec<u32>,
@@ -42,6 +45,9 @@ impl MemoryDisk {
             fail_write_lba: None,
             fail_write_once_lba: None,
             fail_write_from_nth_lba: None,
+            flush_count: 0,
+            fail_flush_once: false,
+            fail_flush_from_nth: None,
             write_counts: BTreeMap::new(),
             requests: Vec::new(),
             writes: Vec::new(),
@@ -122,6 +128,7 @@ impl MemoryDisk {
     fn clear_requests(&mut self) {
         self.requests.clear();
         self.writes.clear();
+        self.flush_count = 0;
         self.write_counts.clear();
     }
 
@@ -154,6 +161,36 @@ impl SectorDevice for MemoryDisk {
     }
 
     fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        self.write_record(lba, sector)?;
+        self.flush()
+    }
+
+    fn write_sector_deferred(
+        &mut self,
+        lba: u32,
+        sector: &[u8; SECTOR_SIZE],
+    ) -> Result<(), Self::Error> {
+        self.write_record(lba, sector)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.flush_count += 1;
+        if self.fail_flush_once {
+            self.fail_flush_once = false;
+            return Err(DeviceError::Io);
+        }
+        if self
+            .fail_flush_from_nth
+            .is_some_and(|first| self.flush_count >= first)
+        {
+            return Err(DeviceError::Io);
+        }
+        Ok(())
+    }
+}
+
+impl MemoryDisk {
+    fn write_record(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), DeviceError> {
         self.writes.push(lba);
         let attempt = self.write_counts.entry(lba).or_default();
         *attempt += 1;
@@ -793,7 +830,10 @@ fn persistent_tail_restore_failure_keeps_new_clusters_unavailable() {
         Ok(SECTOR_SIZE)
     );
     disk.clear_requests();
-    disk.fail_write_from_nth_lba = Some((FAT_START + u32::from(FAT_SECTORS), 2));
+    // Batched FAT updates make the old tail's second copy write disappear.
+    // Instead fail its durable restore barrier during rollback. The append's
+    // own FAT commit and failed directory write have already succeeded here.
+    disk.fail_flush_from_nth = Some(3);
 
     assert_eq!(
         volume.write_file_at(&mut disk, &mut file, SECTOR_SIZE, b"x"),
@@ -841,4 +881,97 @@ fn file_table_keeps_writer_permissions_and_offsets_per_descriptor() {
     assert_eq!(table.get(1).unwrap().offset, 0);
     assert_eq!(table.close(0), Ok(()));
     assert_eq!(table.get(1).unwrap().writable, true);
+}
+
+#[test]
+fn cached_tail_reads_validate_the_full_chain_once_and_preserve_bytes() {
+    let mut disk = MemoryDisk::new();
+    for cluster in 2..=121 {
+        disk.set_fat_entry(
+            cluster,
+            if cluster == 121 {
+                u16::MAX
+            } else {
+                cluster + 1
+            },
+        );
+    }
+    disk.set_root_entry(b"LARGE   BIN", 0x20, 2, MAX_FILE_BYTES as u32);
+    for index in 0..MAX_FILE_BYTES {
+        let lba = DATA_START + (index / SECTOR_SIZE) as u32;
+        disk.sectors.entry(lba).or_insert([0; SECTOR_SIZE])[index % SECTOR_SIZE] =
+            index.wrapping_mul(19) as u8;
+    }
+    let mut cache = fat16::SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).unwrap();
+    let file = volume.open_file(&mut disk, "LARGE.BIN").unwrap();
+    disk.clear_requests();
+    let mut output = [0u8; 4096];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, MAX_FILE_BYTES - output.len(), &mut output),
+        Ok(output.len())
+    );
+    for (index, byte) in output.iter().enumerate() {
+        assert_eq!(
+            *byte,
+            (index + MAX_FILE_BYTES - output.len()).wrapping_mul(19) as u8
+        );
+    }
+    assert_eq!(
+        disk.requests.len(),
+        8,
+        "only eight data sectors should be read"
+    );
+    assert!(disk.requests.iter().all(|lba| *lba >= DATA_START));
+
+    drop(volume);
+    let uncached = Volume::mount(&mut disk).unwrap();
+    disk.clear_requests();
+    // Every private single-entry lookup receives a fresh empty cache. This
+    // measures the old uncached access pattern without exposing test hooks
+    // in the production cache or retaining stale sectors across operations.
+    for cluster in 2..=121 {
+        uncached.fat_entry_test(&mut disk, cluster).unwrap();
+    }
+    assert_eq!(
+        disk.requests.len(),
+        120,
+        "the old scan rereads the FAT for every cluster"
+    );
+}
+
+#[test]
+fn appending_coalesces_fat_sectors_and_durably_updates_both_copies() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "BATCH.TXT").unwrap();
+    disk.clear_requests();
+    let input = [0x67; 4096];
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &input),
+        Ok(input.len())
+    );
+    for copy in 0..2 {
+        assert_eq!(
+            disk.write_counts[&(FAT_START + copy * u32::from(FAT_SECTORS))],
+            1,
+            "all eight FAT entries must share one write per copy"
+        );
+    }
+    assert_eq!(
+        disk.flush_count, 10,
+        "eight data barriers, one FAT barrier and one directory barrier"
+    );
+    for cluster in 4..=11 {
+        let next = if cluster == 11 { u16::MAX } else { cluster + 1 };
+        assert_eq!(disk.fat_value(0, cluster), next);
+        assert_eq!(disk.fat_value(1, cluster), next);
+    }
+    let reopened = volume.open_file(&mut disk, "BATCH.TXT").unwrap();
+    let mut output = [0; 4096];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut output),
+        Ok(4096)
+    );
+    assert_eq!(output, input);
 }

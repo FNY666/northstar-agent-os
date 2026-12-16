@@ -24,6 +24,194 @@ pub trait SectorDevice {
     fn sector_count(&self) -> u32;
     fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error>;
     fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error>;
+
+    /// Default preserves the original per-write durability contract. A device
+    /// supporting batched commits can defer only until `flush` succeeds.
+    fn write_sector_deferred(
+        &mut self,
+        lba: u32,
+        sector: &[u8; SECTOR_SIZE],
+    ) -> Result<(), Self::Error> {
+        self.write_sector(lba, sector)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    valid: bool,
+    dirty: bool,
+    lba: u32,
+    sector: [u8; SECTOR_SIZE],
+}
+
+impl CacheEntry {
+    const EMPTY: Self = Self {
+        valid: false,
+        dirty: false,
+        lba: 0,
+        sector: [0; SECTOR_SIZE],
+    };
+}
+
+/// A bounded, caller-owned cache. Never retain dirty entries after an error.
+/// Eight slots cover both FAT copies, the root directory and boot sector in
+/// the default 120-cluster file fixture. They also cover chains crossing a
+/// FAT-sector boundary without changing the on-disk format.
+pub struct SectorCache {
+    entries: [CacheEntry; 8],
+    next: usize,
+}
+
+impl SectorCache {
+    pub const fn new() -> Self {
+        Self {
+            entries: [CacheEntry::EMPTY; 8],
+            next: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries = [CacheEntry::EMPTY; 8];
+        self.next = 0;
+    }
+
+    fn copy(&self, lba: u32) -> Option<[u8; SECTOR_SIZE]> {
+        self.entries
+            .iter()
+            .find(|entry| entry.valid && entry.lba == lba)
+            .map(|entry| entry.sector)
+    }
+
+    fn insert(&mut self, lba: u32, sector: [u8; SECTOR_SIZE]) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.valid && entry.lba == lba)
+        {
+            entry.sector = sector;
+            return;
+        }
+        self.entries[self.next] = CacheEntry {
+            valid: true,
+            dirty: false,
+            lba,
+            sector,
+        };
+        self.next = (self.next + 1) % self.entries.len();
+    }
+
+    fn stage(&mut self, lba: u32, sector: [u8; SECTOR_SIZE]) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.valid && entry.lba == lba)
+        {
+            entry.sector = sector;
+            entry.dirty = true;
+            return;
+        }
+        self.entries[self.next] = CacheEntry {
+            valid: true,
+            dirty: true,
+            lba,
+            sector,
+        };
+        self.next = (self.next + 1) % self.entries.len();
+    }
+}
+
+/// Borrow a bounded cache alongside the mounted read-only geometry.
+/// The caller serializes filesystem operations; no cache is shared across CPUs.
+pub struct CachedVolume<'a> {
+    volume: Volume,
+    cache: &'a mut SectorCache,
+}
+
+impl SectorCache {
+    fn read<D: SectorDevice>(
+        &mut self,
+        volume: &Volume,
+        device: &mut D,
+        lba: u32,
+        sector: &mut [u8; SECTOR_SIZE],
+    ) -> Result<(), Error<D::Error>> {
+        volume.check_lba(device.sector_count(), lba)?;
+        if lba >= volume.data_start {
+            return device.read_sector(lba, sector).map_err(Error::Device);
+        }
+        if let Some(cached) = self.copy(lba) {
+            *sector = cached;
+            return Ok(());
+        }
+        device.read_sector(lba, sector).map_err(Error::Device)?;
+        self.insert(lba, *sector);
+        Ok(())
+    }
+}
+
+impl CachedVolume<'_> {
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    pub fn read_file<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        path: &str,
+        output: &mut [u8],
+    ) -> Result<usize, Error<D::Error>> {
+        self.volume.read_file_io(device, self.cache, path, output)
+    }
+
+    pub fn open_file<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<File, Error<D::Error>> {
+        self.volume.open_file_io(device, self.cache, path)
+    }
+
+    pub fn create_file<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<File, Error<D::Error>> {
+        self.volume.create_file_io(device, self.cache, path)
+    }
+
+    pub fn read_file_at<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        file: File,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<usize, Error<D::Error>> {
+        self.volume
+            .read_file_at_io(device, self.cache, file, offset, output)
+    }
+
+    pub fn write_file_at<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        file: &mut File,
+        offset: usize,
+        input: &[u8],
+    ) -> Result<usize, Error<D::Error>> {
+        self.volume
+            .write_file_at_io(device, self.cache, file, offset, input)
+    }
+
+    pub fn list_root_files<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        output: &mut [[u8; 11]],
+    ) -> Result<usize, Error<D::Error>> {
+        self.volume.list_root_files_io(device, self.cache, output)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,13 +331,21 @@ impl ClusterChain {
 }
 
 impl Volume {
-    pub fn mount<D: SectorDevice>(device: &mut D) -> Result<Self, Error<D::Error>> {
+    fn mount_io<D: SectorDevice>(
+        device: &mut D,
+        cache: &mut SectorCache,
+    ) -> Result<Self, Error<D::Error>> {
         let device_sectors = device.sector_count();
         if device_sectors == 0 {
             return Err(Error::DeviceTooSmall);
         }
         let mut boot = [0u8; SECTOR_SIZE];
-        device.read_sector(0, &mut boot).map_err(Error::Device)?;
+        if let Some(cached) = cache.copy(0) {
+            boot = cached;
+        } else {
+            device.read_sector(0, &mut boot).map_err(Error::Device)?;
+            cache.insert(0, boot);
+        }
         if boot[510] != 0x55 || boot[511] != 0xaa {
             return Err(Error::BadBootSector);
         }
@@ -243,6 +439,18 @@ impl Volume {
         Ok(volume)
     }
 
+    pub fn mount<D: SectorDevice>(device: &mut D) -> Result<Self, Error<D::Error>> {
+        Self::mount_io(device, &mut SectorCache::new())
+    }
+
+    pub fn mount_cached<'a, D: SectorDevice>(
+        device: &mut D,
+        cache: &'a mut SectorCache,
+    ) -> Result<CachedVolume<'a>, Error<D::Error>> {
+        let volume = Self::mount_io(device, cache)?;
+        Ok(CachedVolume { volume, cache })
+    }
+
     /// Read an ASCII 8.3 file from the fixed root directory into caller storage.
     /// The output is not modified until the complete FAT chain is validated.
     pub fn read_file<D: SectorDevice>(
@@ -251,8 +459,19 @@ impl Volume {
         path: &str,
         output: &mut [u8],
     ) -> Result<usize, Error<D::Error>> {
+        self.read_file_io(device, &mut SectorCache::new(), path, output)
+    }
+
+    fn read_file_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        path: &str,
+        output: &mut [u8],
+    ) -> Result<usize, Error<D::Error>> {
         let short_name = short_name(path)?;
-        let (start_cluster, file_size, _, _) = self.find_root_file(device, &short_name)?;
+        let (start_cluster, file_size, _, _) =
+            self.find_root_file_io(device, cache, &short_name)?;
         if file_size == 0 {
             return Err(Error::EmptyFile);
         }
@@ -290,7 +509,7 @@ impl Volume {
                 return Err(Error::ClusterLoop);
             }
             chain[index] = current;
-            let next = self.fat_entry(device, current)?;
+            let next = self.fat_entry_io(device, cache, current)?;
             if index + 1 < needed_clusters {
                 self.validate_next_cluster(next, max_cluster, &chain[..=index])?;
                 current = next;
@@ -319,7 +538,7 @@ impl Volume {
                 let lba = cluster_lba
                     .checked_add(sector_in_cluster)
                     .ok_or(Error::InvalidGeometry)?;
-                self.read_checked(device, lba, &mut sector)?;
+                cache.read(self, device, lba, &mut sector)?;
                 let amount = core::cmp::min(remaining, SECTOR_SIZE);
                 output[written..written + amount].copy_from_slice(&sector[..amount]);
                 written += amount;
@@ -341,9 +560,18 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
+        self.open_file_io(device, &mut SectorCache::new(), path)
+    }
+
+    fn open_file_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        path: &str,
+    ) -> Result<File, Error<D::Error>> {
         let short_name = short_name(path)?;
         let (start_cluster, size, directory_lba, directory_offset) =
-            self.find_root_file(device, &short_name)?;
+            self.find_root_file_io(device, cache, &short_name)?;
         let file = File {
             start_cluster,
             size,
@@ -351,7 +579,7 @@ impl Volume {
             directory_offset,
             short_name,
         };
-        let _ = self.validate_file_chain(device, file)?;
+        let _ = self.validate_file_chain_io(device, cache, file)?;
         Ok(file)
     }
 
@@ -359,6 +587,15 @@ impl Volume {
     pub fn create_file<D: SectorDevice>(
         &self,
         device: &mut D,
+        path: &str,
+    ) -> Result<File, Error<D::Error>> {
+        self.create_file_io(device, &mut SectorCache::new(), path)
+    }
+
+    fn create_file_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
         let short_name = short_name(path)?;
@@ -370,7 +607,7 @@ impl Volume {
                 .root_start
                 .checked_add(sector_index)
                 .ok_or(Error::InvalidGeometry)?;
-            self.read_checked(device, lba, &mut sector)?;
+            cache.read(self, device, lba, &mut sector)?;
             for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
                 if scanned == self.root_entries {
                     break;
@@ -380,6 +617,7 @@ impl Volume {
                     let (directory_lba, directory_offset) = reusable_slot.unwrap_or((lba, offset));
                     return self.write_new_root_entry(
                         device,
+                        cache,
                         short_name,
                         directory_lba,
                         directory_offset,
@@ -405,18 +643,19 @@ impl Volume {
             }
         }
         let (directory_lba, directory_offset) = reusable_slot.ok_or(Error::RootDirectoryFull)?;
-        self.write_new_root_entry(device, short_name, directory_lba, directory_offset)
+        self.write_new_root_entry(device, cache, short_name, directory_lba, directory_offset)
     }
 
     fn write_new_root_entry<D: SectorDevice>(
         &self,
         device: &mut D,
+        cache: &mut SectorCache,
         short_name: [u8; 11],
         directory_lba: u32,
         directory_offset: u16,
     ) -> Result<File, Error<D::Error>> {
         let mut sector = [0u8; SECTOR_SIZE];
-        self.read_checked(device, directory_lba, &mut sector)?;
+        cache.read(self, device, directory_lba, &mut sector)?;
         let offset = usize::from(directory_offset);
         if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
             return Err(Error::InvalidGeometry);
@@ -429,8 +668,8 @@ impl Volume {
         entry.fill(0);
         entry[..11].copy_from_slice(&short_name);
         entry[11] = 0x20;
-        if let Err(error) = self.write_checked(device, directory_lba, &sector) {
-            let _ = self.write_checked(device, directory_lba, &original);
+        if let Err(error) = self.write_checked_io(device, cache, directory_lba, &sector) {
+            let _ = self.write_checked_io(device, cache, directory_lba, &original);
             return Err(error);
         }
         Ok(File {
@@ -452,7 +691,18 @@ impl Volume {
         offset: usize,
         output: &mut [u8],
     ) -> Result<usize, Error<D::Error>> {
-        let chain = self.validate_file_chain(device, file)?;
+        self.read_file_at_io(device, &mut SectorCache::new(), file, offset, output)
+    }
+
+    fn read_file_at_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        file: File,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<usize, Error<D::Error>> {
+        let chain = self.validate_file_chain_io(device, cache, file)?;
         let file_len = file.len();
         if offset >= file_len || output.is_empty() {
             return Ok(0);
@@ -499,7 +749,7 @@ impl Volume {
                 let lba = cluster_lba
                     .checked_add(sector_index as u32)
                     .ok_or(Error::InvalidGeometry)?;
-                self.read_checked(device, lba, &mut sector)?;
+                cache.read(self, device, lba, &mut sector)?;
                 let copied = source_end - source_start;
                 output[written..written + copied]
                     .copy_from_slice(&sector[source_start..source_end]);
@@ -520,6 +770,17 @@ impl Volume {
         offset: usize,
         input: &[u8],
     ) -> Result<usize, Error<D::Error>> {
+        self.write_file_at_io(device, &mut SectorCache::new(), file, offset, input)
+    }
+
+    fn write_file_at_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        file: &mut File,
+        offset: usize,
+        input: &[u8],
+    ) -> Result<usize, Error<D::Error>> {
         if input.len() > MAX_WRITE_BYTES {
             return Err(Error::WriteTooLarge);
         }
@@ -533,8 +794,8 @@ impl Volume {
         if new_size > MAX_FILE_BYTES {
             return Err(Error::FileTooLarge);
         }
-        self.validate_file_record(device, *file)?;
-        let chain = self.validate_file_chain(device, *file)?;
+        self.validate_file_record_io(device, cache, *file)?;
+        let chain = self.validate_file_chain_io(device, cache, *file)?;
         let cluster_bytes = usize::try_from(
             self.sectors_per_cluster
                 .checked_mul(SECTOR_SIZE as u32)
@@ -550,7 +811,7 @@ impl Volume {
         }
         let tail_metadata = if chain.count != 0 {
             let tail = chain.clusters[chain.count - 1];
-            let value = self.fat_entry(device, tail)?;
+            let value = self.fat_entry_io(device, cache, tail)?;
             if value < FAT16_EOC_MIN {
                 return Err(Error::UnsupportedOperation);
             }
@@ -559,7 +820,7 @@ impl Volume {
             None
         };
         let additional_count = needed_clusters - chain.count;
-        let additional = self.find_free_clusters(device, additional_count)?;
+        let additional = self.find_free_clusters_io(device, cache, additional_count)?;
         let mut clusters = [0u16; MAX_FILE_CLUSTERS];
         clusters[..chain.count].copy_from_slice(&chain.clusters[..chain.count]);
         clusters[chain.count..needed_clusters].copy_from_slice(&additional[..additional_count]);
@@ -571,7 +832,7 @@ impl Volume {
         };
 
         let mut directory = [0u8; SECTOR_SIZE];
-        self.read_checked(device, file.directory_lba, &mut directory)?;
+        cache.read(self, device, file.directory_lba, &mut directory)?;
         let entry_offset = usize::from(file.directory_offset);
         if entry_offset > SECTOR_SIZE - 32 || entry_offset % 32 != 0 {
             return Err(Error::InvalidGeometry);
@@ -589,24 +850,18 @@ impl Volume {
 
         self.write_file_data(device, &clusters[..needed_clusters], offset, input)?;
 
-        for (index, &cluster) in additional[..additional_count].iter().enumerate() {
-            let next = if index + 1 < additional_count {
-                additional[index + 1]
+        if let Err(error) = self.commit_fat_append_io(
+            device,
+            cache,
+            &additional[..additional_count],
+            if chain.count == 0 {
+                None
             } else {
-                u16::MAX
-            };
-            if let Err(error) = self.set_fat_entry_all(device, cluster, next) {
-                self.rollback_fat_append(device, &additional[..additional_count], rollback_tail);
-                return Err(error);
-            }
-        }
-        if chain.count != 0 && additional_count != 0 {
-            if let Err(error) =
-                self.set_fat_entry_all(device, chain.clusters[chain.count - 1], additional[0])
-            {
-                self.rollback_fat_append(device, &additional[..additional_count], rollback_tail);
-                return Err(error);
-            }
+                Some(chain.clusters[chain.count - 1])
+            },
+            rollback_tail,
+        ) {
+            return Err(error);
         }
 
         let mut directory_update = directory;
@@ -618,19 +873,28 @@ impl Volume {
         };
         entry[26..28].copy_from_slice(&start_cluster.to_le_bytes());
         entry[28..32].copy_from_slice(&(new_size as u32).to_le_bytes());
-        if let Err(error) = self.write_checked(device, file.directory_lba, &directory_update) {
+        if let Err(error) =
+            self.write_checked_io(device, cache, file.directory_lba, &directory_update)
+        {
+            cache.clear();
             let mut directory_restored = self
-                .write_checked(device, file.directory_lba, &directory)
+                .write_checked_io(device, cache, file.directory_lba, &directory)
                 .is_ok();
             if !directory_restored {
                 let mut observed = [0u8; SECTOR_SIZE];
-                directory_restored = self
-                    .read_checked(device, file.directory_lba, &mut observed)
+                cache.clear();
+                directory_restored = cache
+                    .read(self, device, file.directory_lba, &mut observed)
                     .is_ok()
                     && observed == directory;
             }
             if directory_restored {
-                self.rollback_fat_append(device, &additional[..additional_count], rollback_tail);
+                self.rollback_fat_append_io(
+                    device,
+                    cache,
+                    &additional[..additional_count],
+                    rollback_tail,
+                );
             }
             return Err(error);
         }
@@ -644,6 +908,15 @@ impl Volume {
         device: &mut D,
         file: File,
     ) -> Result<(), Error<D::Error>> {
+        self.validate_file_record_io(device, &mut SectorCache::new(), file)
+    }
+
+    fn validate_file_record_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        file: File,
+    ) -> Result<(), Error<D::Error>> {
         if file.directory_lba < self.root_start
             || file.directory_lba >= self.root_start + self.root_dir_sectors
             || usize::from(file.directory_offset) > SECTOR_SIZE - 32
@@ -652,7 +925,7 @@ impl Volume {
             return Err(Error::UnsupportedOperation);
         }
         let mut sector = [0u8; SECTOR_SIZE];
-        self.read_checked(device, file.directory_lba, &mut sector)?;
+        cache.read(self, device, file.directory_lba, &mut sector)?;
         let offset = usize::from(file.directory_offset);
         let entry = &sector[offset..offset + 32];
         if entry[0] == 0
@@ -731,6 +1004,15 @@ impl Volume {
         device: &mut D,
         needed: usize,
     ) -> Result<[u16; MAX_FILE_CLUSTERS], Error<D::Error>> {
+        self.find_free_clusters_io(device, &mut SectorCache::new(), needed)
+    }
+
+    fn find_free_clusters_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        needed: usize,
+    ) -> Result<[u16; MAX_FILE_CLUSTERS], Error<D::Error>> {
         let mut free = [0u16; MAX_FILE_CLUSTERS];
         if needed > free.len() {
             return Err(Error::FileTooLarge);
@@ -751,7 +1033,7 @@ impl Volume {
                     )
                     .and_then(|start| start.checked_add(sector_index))
                     .ok_or(Error::InvalidGeometry)?;
-                self.read_checked(device, lba, &mut copies[copy])?;
+                cache.read(self, device, lba, &mut copies[copy])?;
             }
             let first_cluster = sector_index * (SECTOR_SIZE as u32 / 2);
             for index in 0..SECTOR_SIZE / 2 {
@@ -774,24 +1056,60 @@ impl Volume {
         Err(Error::NoSpace)
     }
 
-    #[inline(never)]
-    fn rollback_fat_append<D: SectorDevice>(
+    fn commit_fat_append_io<D: SectorDevice>(
         &self,
         device: &mut D,
+        cache: &mut SectorCache,
+        new_clusters: &[u16],
+        old_tail_cluster: Option<u16>,
+        old_tail: Option<(u16, u16)>,
+    ) -> Result<(), Error<D::Error>> {
+        let staged = (|| {
+            for (index, &cluster) in new_clusters.iter().enumerate() {
+                let next = new_clusters.get(index + 1).copied().unwrap_or(u16::MAX);
+                self.set_fat_entry_io(device, cache, cluster, next)?;
+            }
+            if let (Some(tail), Some(&first)) = (old_tail_cluster, new_clusters.first()) {
+                self.set_fat_entry_io(device, cache, tail, first)?;
+            }
+            self.commit_fat_batch_io(device, cache)
+        })();
+        if let Err(error) = staged {
+            cache.clear();
+            self.rollback_fat_append_io(device, cache, new_clusters, old_tail);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn rollback_fat_append_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
         new_clusters: &[u16],
         old_tail: Option<(u16, u16)>,
     ) {
-        // Restore the old tail before freeing newly allocated clusters. If
-        // that restoration fails, keep them allocated: freeing a cluster
-        // still reachable from any on-disk FAT copy could corrupt another file.
+        cache.clear();
+        // Restore the old tail durably before freeing any cluster reachable
+        // from an on-disk copy. A persistent restore failure keeps them held.
         let tail_restored = match old_tail {
-            Some((tail, value)) => self.set_fat_entry_all(device, tail, value).is_ok(),
+            Some((tail, value)) => (|| {
+                self.set_fat_entry_io(device, cache, tail, value)?;
+                self.commit_fat_batch_io(device, cache)
+            })()
+            .is_ok(),
             None => true,
         };
+        cache.clear();
         if tail_restored {
-            for &cluster in new_clusters.iter().rev() {
-                let _ = self.set_fat_entry_all(device, cluster, 0);
-            }
+            let _ = (|| {
+                for &cluster in new_clusters.iter().rev() {
+                    self.set_fat_entry_io(device, cache, cluster, 0)?;
+                }
+                self.commit_fat_batch_io(device, cache)
+            })();
+            cache.clear();
         }
     }
 
@@ -799,6 +1117,16 @@ impl Volume {
     fn set_fat_entry_all<D: SectorDevice>(
         &self,
         device: &mut D,
+        cluster: u16,
+        value: u16,
+    ) -> Result<(), Error<D::Error>> {
+        self.set_fat_entry_io(device, &mut SectorCache::new(), cluster, value)
+    }
+
+    fn set_fat_entry_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
         cluster: u16,
         value: u16,
     ) -> Result<(), Error<D::Error>> {
@@ -820,9 +1148,43 @@ impl Volume {
                 .and_then(|start| start.checked_add(sector_index))
                 .ok_or(Error::InvalidGeometry)?;
             let mut sector = [0u8; SECTOR_SIZE];
-            self.read_checked(device, lba, &mut sector)?;
+            cache.read(self, device, lba, &mut sector)?;
             sector[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-            self.write_checked(device, lba, &sector)?;
+            cache.stage(lba, sector);
+        }
+        Ok(())
+    }
+
+    fn commit_fat_batch_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+    ) -> Result<(), Error<D::Error>> {
+        // All sectors of FAT copy zero precede copy one. A successful final
+        // barrier is required before the caller publishes the new directory.
+        for copy in 0..self.fat_count {
+            let start = self
+                .fat_start
+                .checked_add(
+                    copy.checked_mul(self.sectors_per_fat)
+                        .ok_or(Error::InvalidGeometry)?,
+                )
+                .ok_or(Error::InvalidGeometry)?;
+            let end = start
+                .checked_add(self.sectors_per_fat)
+                .ok_or(Error::InvalidGeometry)?;
+            for index in 0..cache.entries.len() {
+                if cache.entries[index].valid && cache.entries[index].dirty {
+                    let entry = cache.entries[index];
+                    if entry.lba >= start && entry.lba < end {
+                        self.write_deferred_checked(device, entry.lba, &entry.sector)?;
+                    }
+                }
+            }
+        }
+        device.flush().map_err(Error::DeviceWrite)?;
+        for entry in &mut cache.entries {
+            entry.dirty = false;
         }
         Ok(())
     }
@@ -834,6 +1196,15 @@ impl Volume {
         device: &mut D,
         output: &mut [[u8; 11]],
     ) -> Result<usize, Error<D::Error>> {
+        self.list_root_files_io(device, &mut SectorCache::new(), output)
+    }
+
+    fn list_root_files_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        output: &mut [[u8; 11]],
+    ) -> Result<usize, Error<D::Error>> {
         let mut sector = [0u8; SECTOR_SIZE];
         let mut scanned = 0u16;
         let mut count = 0usize;
@@ -842,7 +1213,7 @@ impl Volume {
                 .root_start
                 .checked_add(sector_index)
                 .ok_or(Error::InvalidGeometry)?;
-            self.read_checked(device, lba, &mut sector)?;
+            cache.read(self, device, lba, &mut sector)?;
             for entry in sector.chunks_exact(32) {
                 if scanned == self.root_entries || entry[0] == 0 {
                     return Ok(count);
@@ -864,6 +1235,15 @@ impl Volume {
     fn validate_file_chain<D: SectorDevice>(
         &self,
         device: &mut D,
+        file: File,
+    ) -> Result<ClusterChain, Error<D::Error>> {
+        self.validate_file_chain_io(device, &mut SectorCache::new(), file)
+    }
+
+    fn validate_file_chain_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
         file: File,
     ) -> Result<ClusterChain, Error<D::Error>> {
         let file_len = file.len();
@@ -905,7 +1285,7 @@ impl Volume {
             }
             chain.clusters[index] = current;
             chain.count = index + 1;
-            let next = self.fat_entry(device, current)?;
+            let next = self.fat_entry_io(device, cache, current)?;
             if index + 1 < needed_clusters {
                 self.validate_next_cluster(next, max_cluster, &chain.clusters[..=index])?;
                 current = next;
@@ -921,6 +1301,15 @@ impl Volume {
         device: &mut D,
         wanted: &[u8; 11],
     ) -> Result<(u16, u32, u32, u16), Error<D::Error>> {
+        self.find_root_file_io(device, &mut SectorCache::new(), wanted)
+    }
+
+    fn find_root_file_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        wanted: &[u8; 11],
+    ) -> Result<(u16, u32, u32, u16), Error<D::Error>> {
         let mut sector = [0u8; SECTOR_SIZE];
         let mut scanned = 0u16;
         for sector_index in 0..self.root_dir_sectors {
@@ -928,7 +1317,7 @@ impl Volume {
                 .root_start
                 .checked_add(sector_index)
                 .ok_or(Error::InvalidGeometry)?;
-            self.read_checked(device, lba, &mut sector)?;
+            cache.read(self, device, lba, &mut sector)?;
             for entry in sector.chunks_exact(32) {
                 if scanned == self.root_entries {
                     return Err(Error::FileNotFound);
@@ -960,12 +1349,40 @@ impl Volume {
         device: &mut D,
         cluster: u16,
     ) -> Result<u16, Error<D::Error>> {
-        self.fat_entry_copy(device, cluster, 0)
+        self.fat_entry_io(device, &mut SectorCache::new(), cluster)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fat_entry_test<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cluster: u16,
+    ) -> Result<u16, Error<D::Error>> {
+        self.fat_entry(device, cluster)
+    }
+
+    fn fat_entry_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        cluster: u16,
+    ) -> Result<u16, Error<D::Error>> {
+        self.fat_entry_copy_io(device, cache, cluster, 0)
     }
 
     fn fat_entry_copy<D: SectorDevice>(
         &self,
         device: &mut D,
+        cluster: u16,
+        copy: u32,
+    ) -> Result<u16, Error<D::Error>> {
+        self.fat_entry_copy_io(device, &mut SectorCache::new(), cluster, copy)
+    }
+
+    fn fat_entry_copy_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
         cluster: u16,
         copy: u32,
     ) -> Result<u16, Error<D::Error>> {
@@ -989,7 +1406,7 @@ impl Volume {
             .checked_add(sector_index)
             .ok_or(Error::InvalidGeometry)?;
         let mut sector = [0u8; SECTOR_SIZE];
-        self.read_checked(device, lba, &mut sector)?;
+        cache.read(self, device, lba, &mut sector)?;
         let offset = (byte_offset % SECTOR_SIZE as u32) as usize;
         Ok(read_u16(&sector, offset))
     }
@@ -1048,6 +1465,35 @@ impl Volume {
     ) -> Result<(), Error<D::Error>> {
         self.check_lba(device.sector_count(), lba)?;
         device.write_sector(lba, sector).map_err(Error::DeviceWrite)
+    }
+
+    fn write_checked_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        lba: u32,
+        sector: &[u8; SECTOR_SIZE],
+    ) -> Result<(), Error<D::Error>> {
+        self.check_lba(device.sector_count(), lba)?;
+        let result = device.write_sector(lba, sector).map_err(Error::DeviceWrite);
+        if result.is_ok() {
+            cache.insert(lba, *sector);
+        } else {
+            cache.clear();
+        }
+        result
+    }
+
+    fn write_deferred_checked<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        lba: u32,
+        sector: &[u8; SECTOR_SIZE],
+    ) -> Result<(), Error<D::Error>> {
+        self.check_lba(device.sector_count(), lba)?;
+        device
+            .write_sector_deferred(lba, sector)
+            .map_err(Error::DeviceWrite)
     }
 
     fn check_lba<E>(&self, device_sectors: u32, lba: u32) -> Result<(), Error<E>> {

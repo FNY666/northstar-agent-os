@@ -329,7 +329,7 @@ fn write_sector_locked(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
         port_write_u16(DATA_PORT, word);
     }
     wait_status(WaitPhase::WriteComplete, StatusCondition::CommandComplete)?;
-    flush_cache_locked()
+    Ok(())
 }
 
 /// Probe the primary-master ATA device and initialize its bounded LBA28 range.
@@ -370,7 +370,33 @@ pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError>
     if !flush_supported {
         return Err(AtaError::FlushNotSupported);
     }
+    write_sector_locked(lba, buffer)?;
+    flush_cache_locked()
+}
+
+/// Write without its own barrier. The caller must flush before durable success.
+pub(crate) fn write_sector_deferred(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
+    let _guard = InterruptSpinGuard::acquire();
+    let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
+    if sector_count == 0 {
+        return Err(AtaError::NotInitialized);
+    }
+    validate_lba(lba, sector_count)?;
+    if !unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() } {
+        return Err(AtaError::FlushNotSupported);
+    }
     write_sector_locked(lba, buffer)
+}
+
+pub(crate) fn flush_cache() -> Result<(), AtaError> {
+    let _guard = InterruptSpinGuard::acquire();
+    if unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() } == 0 {
+        return Err(AtaError::NotInitialized);
+    }
+    if !unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() } {
+        return Err(AtaError::FlushNotSupported);
+    }
+    flush_cache_locked()
 }
 
 #[cfg(northstar_ata_pio_test)]
