@@ -38,6 +38,7 @@ Usage::
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -68,6 +69,28 @@ SURFACES: dict[str, list[str]] = {
 }
 
 
+def rust_surface_command() -> list[str]:
+    """The Rust surface's command.
+
+    The default is the RELEASE build, because that is the artefact the
+    crate ships and the one worth measuring.  A DEBUG build is
+    reachable ONLY through the environment override, and it exists so
+    the debug/release parity guard can be proven: a debug build has
+    overflow checks on, so an arithmetic overflow PANICS the surface,
+    and the runner must classify that death as a NAMED SURFACE FAILURE
+    rather than as a silent mismatch or a pass.
+
+    The override is a pointer to a binary, not a build flag: the runner
+    never builds a debug binary itself, because the release build is
+    the shipped artefact path and a runner that quietly swapped in a
+    debug build would be measuring a different thing than it claims.
+    """
+    override = os.environ.get("NORTHSTAR_RUST_CONFORMANCE_BIN")
+    if override:
+        return [override]
+    return SURFACES["rust-authz"]
+
+
 def load_cases(path: Path) -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
     # Split on "\n" ONLY.  ``str.splitlines()`` also splits on U+2028 and
@@ -83,22 +106,83 @@ def load_cases(path: Path) -> list[dict[str, Any]]:
     return cases
 
 
+class SurfaceFailure(Exception):
+    """A surface was present, was driven, and DIED.
+
+    This is a distinct outcome from "the surface does not implement the
+    operation" (undecided -- a gap) and from "the surface answered the
+    wrong thing" (mismatch -- a defect).  A surface that panics, aborts
+    or is killed has TRIED to answer and could not, so every case it owns
+    is a **mismatch**: the surface is present and defective.
+
+    The distinction is not pedantry.  A debug build of the Rust surface
+    panics on an arithmetic overflow; the release build answers.  If a
+    dying surface were reported as undecided, the defect would be
+    indistinguishable from an operation nobody implemented -- which is
+    exactly the confusion that hid the wrapping-add bug this contract
+    measures.
+
+    The failure carries the surface's own diagnostics, so the report can
+    name the death rather than merely count it.
+    """
+
+    def __init__(
+        self,
+        surface: str,
+        command: list[str],
+        returncode: int,
+        stderr: str,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__(surface)
+        self.surface = surface
+        self.command = command
+        self.returncode = returncode
+        self.stderr = stderr
+        #: Why the surface died, when the death was not a plain non-zero
+        #: exit.  A command that could not even be STARTED -- a missing
+        #: binary, a file that is not executable -- is a different death
+        #: from one that ran and failed, and the report must say which.
+        self.reason = reason
+
+    def label(self) -> str:
+        """A one-line, named description of the death."""
+        if self.reason:
+            return self.reason
+        return "surface_failed:%s(exit=%d)" % (self.surface, self.returncode)
+
+
 def run_surface(command: list[str], cases: list[dict[str, Any]]) -> dict[str, Any]:
     """Drive one surface over the cases and collect its answers."""
     payload = "\n".join(
         json.dumps(case, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
         for case in cases
     )
-    completed = subprocess.run(
-        command,
-        input=payload,
-        capture_output=True,
-        text=True,
-        cwd=str(ROOT),
-    )
+    try:
+        completed = subprocess.run(
+            command,
+            input=payload,
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        # The command could not even be STARTED -- a missing binary, a
+        # file that is not executable, a bad interpreter.  That is a
+        # DEATH, not an absence: the surface was named, and the runner
+        # tried to drive it.  Reporting it as undecided would make it
+        # indistinguishable from an operation nobody implemented, which
+        # is the confusion this class exists to prevent.
+        raise SurfaceFailure(
+            command[0],
+            command,
+            -1,
+            "%s: %s" % (type(error).__name__, error),
+            reason="surface_failed:%s(could_not_start:%s)" % (command[0], type(error).__name__),
+        )
     if completed.returncode != 0:
-        raise SystemExit(
-            "surface %s failed:\n%s" % (command[0], completed.stderr.strip()[-4000:])
+        raise SurfaceFailure(
+            command[0], command, completed.returncode, completed.stderr.strip()[-4000:]
         )
     answers: dict[str, Any] = {}
     for line in completed.stdout.split("\n"):
@@ -221,10 +305,20 @@ def main() -> int:
     surfaces = known
     verdicts: dict[str, dict[str, str]] = {}
     totals: dict[str, dict[str, int]] = {}
+    surface_failures: list[SurfaceFailure] = []
 
     rust_binary = ensure_rust_binary()
     for surface in surfaces:
         command = SURFACES.get(surface)
+        if surface == "rust-authz":
+            command = rust_surface_command()
+            # An OVERRIDE supplies the binary, so the release build is
+            # neither needed nor wanted: the runner must not report the
+            # surface absent just because the release build failed to
+            # compile in a tree where the caller pointed it somewhere
+            # else.
+            if os.environ.get("NORTHSTAR_RUST_CONFORMANCE_BIN"):
+                rust_binary = Path(command[0])
         if command is None:
             print("unknown surface %r" % surface, file=sys.stderr)
             return 2
@@ -242,8 +336,24 @@ def main() -> int:
             continue
         try:
             answers = run_surface(command, by_surface[surface])
-        except SystemExit:
-            raise
+        except SurfaceFailure as failure:
+            # The surface was present and DIED.  Every case it owns is a
+            # MISMATCH, not an undecided: "the surface tried and could not
+            # answer" is a defect, while "the surface does not implement
+            # this operation" is a gap.  The verdict is still named per
+            # case, so the report says WHICH case killed it.
+            failure.surface = surface
+            surface_failures.append(failure)
+            surface_verdicts = {
+                case["id"]: "mismatch" for case in by_surface[surface]
+            }
+            verdicts[surface] = surface_verdicts
+            totals[surface] = {
+                "pass": 0,
+                "mismatch": len(by_surface[surface]),
+                "undecided": 0,
+            }
+            continue
         surface_verdicts: dict[str, str] = {}
         counts = {"pass": 0, "mismatch": 0, "undecided": 0}
         for case in by_surface[surface]:
@@ -291,16 +401,37 @@ def main() -> int:
         for case_id, verdict in verdicts[surface].items()
         if verdict == "mismatch"
     ]
+    if surface_failures:
+        print("")
+        print("SURFACE FAILURES (the surface was present and DIED):")
+        for failure in surface_failures:
+            print("  %s" % failure.label())
+            print("    command:  %s" % " ".join(failure.command))
+            tail = failure.stderr.strip().splitlines()
+            for line in tail[-6:]:
+                print("    stderr:   %s" % line)
+            print("    every case it owns is counted as a MISMATCH, not an")
+            print("    undecided: it tried to answer and could not.")
+
     if mismatches:
         print("")
         print("MISMATCHES:")
+        dead = {failure.surface for failure in surface_failures}
         for surface, case_id in mismatches:
             case = next(c for c in cases if c["id"] == case_id)
             expected = case["expect"]
             print("  %s / %s" % (surface, case_id))
             print("    expected: %s" % json.dumps(expected, sort_keys=True))
+            if surface in dead:
+                # Re-running a dead surface would die again.  The
+                # surface's DEATH is the actual answer.
+                print("    actual:   <the surface failed>")
+                continue
             print("    actual:   %s" % json.dumps(
-                run_surface(SURFACES[surface], [case]).get(case_id, {}), sort_keys=True
+                run_surface(
+                    rust_surface_command() if surface == "rust-authz" else SURFACES[surface],
+                    [case],
+                ).get(case_id, {}), sort_keys=True
             ))
 
     total_mismatch = sum(counts["mismatch"] for counts in totals.values())
