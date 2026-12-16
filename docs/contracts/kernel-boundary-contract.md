@@ -191,7 +191,8 @@ reason codes it may return.
 | `sign_binding` | S1, S2 | binding object, secret | `token` | any `validate_binding` code + `secret_invalid` |
 | `verify_authorization` | S1, S2 | token, secret | claims | `token_malformed`, `signature_mismatch`, `authorization_not_object`, `json_invalid` |
 | `verify_binding` | S1, S2 | token, secret | claims | `token_malformed`, `signature_mismatch`, `binding_not_object`, `json_invalid` |
-| `authorize_run` | S1, S2 | run, binding, policy, now, ttl, secret | signed grant | `binding_required`, `binding_claims_invalid`, `binding_expired`, `binding_mismatch`, `actor_not_authorized`, `capability_not_authorized`, `grant_ttl_invalid`, `grant_expired` |
+| `authorize_run` | S1, S2 | run, binding, policy, now, ttl, secret | signed grant | `binding_required`, `binding_claims_invalid`, `binding_expired`, `binding_mismatch`, `actor_not_authorized`, `capability_not_authorized`, `grant_ttl_invalid` |
+| `host_admission` | S1, S2 | `contract_version` document, run, binding token, policy, now, ttl, secret | accepted at the reply surface | `contract_version_missing`, `contract_version_malformed`, `contract_version_unsupported`, plus every code the chain it drives can return |
 | `kernel_dispatch` | S3 | `SyscallContext`, `Syscall` | `KernelReply` | `invalid_caller`, `permission_denied`, `task_not_found`, `invalid_task_state`, `root_protected`, `task_table_full`, `principal_table_full`, `identifier_exhausted`, `audit_full`, `ipc_queue_full` |
 
 The `kernel_dispatch` row is one boundary operation covering fourteen
@@ -227,6 +228,13 @@ neither can be produced.
 An authorization is an object with exactly `schema_version`, `actor_id`,
 `run_id`, `workspace_id`, `capabilities`, `policy_revision`, `expires_at`.
 A binding is an object with the run-request shape plus `signature`.
+
+**The seam's shape.** The `host_admission` operation (§8.5) takes a
+JSON object with exactly the fields `run`, `binding_token`,
+`binding_secret`, `policy`, `now`, `grant_ttl_seconds`, `secret`,
+`ts`, and — in the **document** — the payload's `contract_version`.
+Its answer is either an acceptance (the grant was verified at the reply
+surface) or a refusal by name, drawn from the registry.
 
 **S3 shapes.** A `Syscall` is one of **fourteen** variants —
 `CreateRootTask`, `CreateTask`, `SpawnChildTask`, `StartTask`,
@@ -350,7 +358,6 @@ The registry is the contract's centre.  Codes are stable identifiers:
 | `actor_not_authorized` | the actor is absent from the policy allowlist | S1, S2 |
 | `capability_not_authorized` | the actor may not hold a requested capability | S1, S2 |
 | `grant_ttl_invalid` | the grant TTL is not a positive integer | S1, S2 |
-| `grant_expired` | the computed grant would already be expired | S1, S2 |
 | `invalid_caller` | the caller identity does not correspond to a live task | S3 |
 | `permission_denied` | the caller's capabilities do not permit the operation | S3 |
 | `task_not_found` | the target task does not exist | S3 |
@@ -515,9 +522,9 @@ rather than assumed.
 The runner reports, per surface:
 
 ```
-surface native-kernel  66 pass, 0 mismatch, 90 undecided
-surface python-host    90 pass, 0 mismatch, 66 undecided
-surface rust-authz     90 pass, 0 mismatch, 66 undecided
+surface native-kernel  69 pass, 0 mismatch, 98 undecided
+surface python-host    98 pass, 0 mismatch, 69 undecided
+surface rust-authz     98 pass, 0 mismatch, 69 undecided
 ```
 
 It then reports **every remaining undecided case grouped by the missing
@@ -556,14 +563,14 @@ independent of how many cases were undecided.
 
 ### 8.2 The three surfaces, measured
 
-The vector file holds **156** cases: 66 authored against the native
-kernel and 90 against the host surfaces.
+The vector file holds **167** cases: 69 authored against the native
+kernel and 98 against the host surfaces.
 
 | Surface | Adapter | Cases answered | Undecided |
 |---------|---------|----------------|-----------|
-| `python-host` | `scripts/kernel-contract/python_surface.py` | 90 | 66 (the kernel's) |
-| `rust-authz` | `crates/northstar-authz/examples/conformance.rs` | 90 | 66 (the kernel's) |
-| `native-kernel` | `scripts/kernel-contract/native_kernel_surface.py` | 66 | 90 (the host's) |
+| `python-host` | `scripts/kernel-contract/python_surface.py` | 98 | 69 (the kernel's) |
+| `rust-authz` | `crates/northstar-authz/examples/conformance.rs` | 98 | 69 (the kernel's) |
+| `native-kernel` | `scripts/kernel-contract/native_kernel_surface.py` | 69 | 98 (the host's) |
 
 The native kernel now answers a case for **each of its fourteen
 operations**, with an accept case and refusal cases per operation.  To
@@ -580,6 +587,35 @@ first slice lacked:
   manufactures a task identifier; it uses the one the kernel issued.
   A raw number is resolved through the kernel's own `lookup_task_id`,
   which returns `None` for a task that does not exist.
+
+### 8.5 The admission seam
+
+Every other operation in the suite calls ONE of the host's functions.
+The **seam** operation calls the host's *chain*, end to end, with a
+payload that carries a `contract_version`:
+
+```
+run request -> binding token -> verified binding -> authorized grant
+             -> verified grant -> the reply surface
+```
+
+The contract's version rule is applied **at the seam, first**, because a
+payload that claims a contract version this surface does not implement
+must be refused before any of its fields are read.  Both host surfaces
+implement the seam:
+
+* `python-host` drives the host's own chain and ends at the host's own
+  reply surface — `host_audit.authorization_to_audit`, which turns the
+  verified grant into a canonical audit record.
+* `rust-authz` drives the crate's own chain and ends at the crate's
+  reply boundary — the **verified grant**, which is what the Python
+  side's reply surface is built from.  The crate has no audit surface;
+  claiming it does would be a claim about a module that does not exist.
+
+The seam is a **seam, not a wiring**.  Nothing is connected to the live
+host, `crates/northstar-authz` is still not the implementation the
+runtime runs, and no real external effect is enabled.  Every input is an
+offline fixture with a checked-in secret that grants nothing.
 
 The native-kernel adapter materialises the kernel core's source from the
 git object store (`ssh-origin/native/kernel-x86_64-v0`), compiles it with
@@ -613,6 +649,11 @@ specific case, reported as a mismatch, with the expected code shown.
 | `mutated-reason-code-kernel` | `native-kernel` | an invalid-caller refusal answers with `task_not_found` instead of `invalid_caller` | `native-kernel / kernel.invalid-caller` |
 | `mutated-reason-code-kernel-capacity` | `native-kernel` | the `AuditFull` variant maps to `task_table_full` instead of `audit_full` | `native-kernel / kernel.audit-full` |
 | `mutated-reason-code-kernel-permission` | `native-kernel` | the `PermissionDenied` variant maps to `root_protected` instead of `permission_denied` | `native-kernel / kernel.receive-message-permission-denied` |
+| `mutated-reason-code-kernel-identifier` | `native-kernel` | the `IdentifierExhausted` variant maps to `task_table_full` instead of `identifier_exhausted` | `native-kernel / kernel.identifier-exhausted-task-id` |
+| `seam-accepted-unknown-version` | `python-host` | the host-admission SEAM accepts an unsupported contract version instead of refusing it by name | `python-host / seam.host-admission-refuses-an-unknown-version` |
+| `seam-mutated-reason-code` | `python-host` | the host-admission SEAM answers a binding refusal with `token_malformed` instead of `json_invalid` | `python-host / seam.host-admission-refuses-a-binding-without-json-payload` |
+| `seam-accepted-unknown-version-rust` | `rust-authz` | the Rust host-admission SEAM accepts an unsupported contract version instead of refusing it by name | `rust-authz / seam.host-admission-refuses-an-unknown-version` |
+| `grant-ttl-overflow-wraps` | `rust-authz` | the grant's TTL horizon is computed with a wrapping add, so the Rust surface refuses where the Python side accepts | `rust-authz / operation.authorize-run-ttl-overflow-is-capped-by-the-binding` |
 
 After each tooth the source is restored and the suite is run again.  The
 restore is checked by **MD5 digest**, not by eye: the harness records the
@@ -621,17 +662,62 @@ compares the digest after the restore with the one before the tooth.
 The working tree is then compared digest by digest against the snapshot
 taken before any tooth ran.
 
-The seven teeth are **7/7 caught by name** (the runner names the exact
-mismatched case and the expected code) and **7/7 restored
+The twelve teeth are **12/12 caught by name** (the runner names the exact
+mismatched case and the expected code) and **12/12 restored
 byte-exactly** (MD5 before == MD5 after), with the suite green again
 after every restore.
 
 The first two teeth are the ones the brief names.  The second one is the
 failure a future version bump would introduce, and it is the one a suite
-that only checked "did it refuse something?" would miss.  The three
+that only checked "did it refuse something?" would miss.  The four
 kernel teeth are deliberately aimed at *different* `KernelError` arms,
 because a single flipped mapping would only prove that one arm is
 load-bearing.
+
+**The Rust surface is built in RELEASE mode, and that is not a
+detail.**  A debug build has overflow checks on, so the arithmetic
+overflow that `grant-ttl-overflow-wraps` reintroduces PANICS the
+surface: the process dies before it can answer, and the runner reports
+a surface failure rather than a mismatch against the case that should
+have caught it.  A release build is also the configuration the crate
+ships in, so it is the one worth measuring.
+
+### 8.4 The seeded construction
+
+The kernel's three identifier counters are private fields, and every
+increment is gated by a fixed-capacity table, so no dispatch sequence can
+overflow them in production.  To exercise the kernel's own
+`identifier_exhausted` refusal — and to prove the code is load-bearing
+rather than dead — the adapter injects a **test-only** seeded constructor
+into the **scratch copy** of the kernel core's source:
+
+```rust
+pub fn boot_with_identifiers(
+    next_task_id: u32,
+    next_principal_id: u32,
+    next_ipc_sequence: u64,
+) -> Self { ... }
+```
+
+The injection changes **no production limit** and the kernel branch is
+**never modified** — the branch's source is read-only input, and the
+scratch copy is the adapter's own scratch space.  A case names the
+counter it wants seeded, by the kernel's **own field name**, and the
+driver refuses a name the kernel does not have, so a typo cannot
+silently seed nothing and make the case report the wrong refusal.
+
+Three cases use it, one per counter, and each produces the kernel's own
+`identifier_exhausted`:
+
+| Case | Counter seeded | Reached by |
+|------|-----------------|------------|
+| `kernel.identifier-exhausted-task-id` | `next_task_id = u32::MAX` | `CreateTask` |
+| `kernel.identifier-exhausted-principal-id` | `next_principal_id = u32::MAX` | `CreateTask` |
+| `kernel.identifier-exhausted-ipc-sequence` | `next_ipc_sequence = u64::MAX` | `SendMessage` between two running siblings |
+
+The refusal is the kernel's own: it comes out of the kernel's
+`checked_add(...).ok_or(KernelError::IdentifierExhausted)`, not from the
+harness.
 
 ---
 
@@ -667,13 +753,24 @@ load-bearing.
     table therefore always fills first.  Measured: 63 `CreateTask`
     calls end in `task_table_full`; `principal_table_full` cannot be
     produced by any dispatch sequence.
-  * `identifier_exhausted` — requires a `u32`/`u64` identifier counter to
-    overflow, which needs more dispatches than a case's budget allows.
-  A third refusal in the registry, `grant_expired`, is **dead code in
-  the host**: `authorize_run` computes `expires_at = min(binding_expiry,
-  now + ttl)` and then refuses when `expires_at <= now`, but the earlier
-  guard that refuses an expired binding fires first, so the computed
-  grant can never already be expired.
+  * `identifier_exhausted` — the three counters it guards are bounded by
+    the fixed-capacity tables, so no dispatch sequence can overflow them
+    in production.  It **is** now exercised, through the harness's
+    test-only seeded construction (§8.4), and the kernel's own
+    `checked_add` produces the refusal.
+* It does **not** carry a `grant_expired` refusal.  The grant's expiry is
+  the earlier of the binding's expiry and the TTL horizon; the
+  binding-expiry guard has already refused any binding that is not in
+  the future, and the TTL horizon is `now + a positive TTL`, so their
+  minimum is strictly greater than `now` and the computed grant can
+  never already be expired.  The refusal was therefore removed from
+  both hosts rather than left in the registry as an unreachable code.
+  **The removal came with a fix, not instead of one**: the Rust mirror
+  computed the horizon with a wrapping `i64` add, so on an overflowing
+  input it refused where the Python side accepted — the two surfaces
+  disagreed, and the Rust *debug* build panicked outright.  The horizon
+  is now computed with a saturating add, and a conformance case pins
+  the agreeing behaviour.
 * It does **not** wire `crates/northstar-authz` into the live host.  The
   Rust surface is exercised only through its `examples/conformance.rs`
   adapter; the Python host is still the one the runtime runs.
@@ -696,3 +793,4 @@ load-bearing.
 |---------|--------|
 | `northstar.kernel.contract.v1` | initial: three surfaces, the reason-code registry, the version and unknown-field rules, the ordering rule, the conformance schema and runner |
 | `northstar.kernel.contract.v1` (CONTRACT-02) | 72 → 156 vectors: all 14 kernel operations with accept and refusal cases, the 8 host operations the operation table already named, two new registry codes (`authorization_expired`, `schema_version_malformed`), the stateful-kernel adapter (setup steps + kernel-issued identifiers), 5 → 7 teeth, and the per-operation grouping of undecided cases |
+| `northstar.kernel.contract.v1` (CONTRACT-03) | 156 → 167 vectors: the kernel's `identifier_exhausted` exercised through a test-only seeded construction (§8.4), the `host_admission` seam on both host surfaces (§8.5), the removal of the unreachable `grant_expired` refusal **together with** the saturating-add fix that made the two surfaces agree, 7 → 12 teeth, and a release-mode Rust build so an arithmetic overflow is a mismatch rather than a panic |

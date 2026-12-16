@@ -166,10 +166,17 @@ python3 scripts/kernel-contract/run_conformance.py \
 ```
 
 ```
-surface native-kernel  66 pass, 0 mismatch, 90 undecided
-surface python-host    90 pass, 0 mismatch, 66 undecided
-surface rust-authz     90 pass, 0 mismatch, 66 undecided
+surface native-kernel  69 pass, 0 mismatch, 98 undecided
+surface python-host    98 pass, 0 mismatch, 69 undecided
+surface rust-authz     98 pass, 0 mismatch, 69 undecided
 ```
+
+**The Rust surface is built in `--release` mode**, deliberately.  A
+debug build has Rust's overflow checks on, so an arithmetic overflow
+panics the surface process — and a runner that sees a dead process
+reports a *surface failure*, not a *named mismatch*.  A wrong answer
+and a crash are different findings, and only the release build can tell
+them apart.
 
 This crate's adapter is `examples/conformance.rs`.  It maps the crate's
 refusals to the contract's **reason codes**; the codes are the contract,
@@ -177,6 +184,13 @@ the prose is not.  `scripts/kernel-contract/teeth.py` proves the suite
 can fail, by breaking this crate's adapter in a scratch copy and
 requiring the runner to catch it by name.
 
-See `REPORT-KERNEL-CONTRACT-01.md` for the first slice's measurements and
+See `REPORT-KERNEL-CONTRACT-01.md` for the first slice's measurements,
 `REPORT-KERNEL-CONTRACT-02.md` for the second, which mapped every one of
-the kernel's fourteen operations into conformance cases.
+the kernel's fourteen operations into conformance cases, and
+`REPORT-KERNEL-CONTRACT-03.md` for the third, which reached the
+kernel's `identifier_exhausted` refusal by name through a test-only
+seeded construction, corrected the previous slice's "dead code" finding
+about `grant_expired` (it was a live divergence between the two host
+surfaces, and a panic in a debug build), and added the `host_admission`
+seam that carries `contract_version` through the host reply surface on
+both authorization surfaces.
