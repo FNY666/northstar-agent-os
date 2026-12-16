@@ -71,6 +71,32 @@ records the highest instant it has seen, so a clock that moves backwards
 is refused **by name** (``clock moved backwards``) instead of being
 silently accepted as an older instant.
 
+A durable revocation set
+------------------------
+The revocation set used to live in the :class:`Authority`, which is
+per-process: a grant revoked before a restart was **not** revoked after
+it.  A revocation is now a **record** in the same ledger as the
+consumption, so it survives the restart, and a witness qualified before
+the restart is refused after it.
+
+Two revocations, two reasons: a revocation that names a **grant** is
+refused as ``grant revoked`` (through the projection, as before), and a
+revocation that names a **witness** is refused as ``witness revoked``
+(its own check, before the consume).  A revocation of an
+already-consumed witness is **reported by name** rather than silently
+accepted.
+
+The cross-process lock
+----------------------
+The sidecar lock makes **read-decide-append** safe only if the read
+happens inside the critical section.  Under the lock the log is
+re-read and the state is rebuilt from it, so two processes contending
+for one witness produce **one** consumption and the loser is refused by
+name.  The re-read is also the detector: a writer that ignored the lock
+left a record whose predecessor is not the head, and the chain does not
+close -- the mismatch is **named** rather than silently corrupting the
+log.
+
 Honest scope
 ------------
 * This module is a **model**.  It proves that a witness is bound to a
@@ -84,6 +110,15 @@ Honest scope
   is unkeyed: a writer that recomputes every hash can rewrite the log.
   The chain catches a torn tail, a truncated log and an edited record; it
   does not stop an attacker who rewrites the whole chain.
+* The **revocation set is durable; the rest of the authorisation state
+  is not.**  A revoked grant stays revoked across a restart, but a
+  grant that was *changed* -- its epoch, its policy digest, its own
+  constraints -- is still per-process, and a change made before a
+  restart is not detected after it.
+* The **sidecar lock is advisory and cooperative**, even though it is
+  now exercised across processes.  Two processes that use it produce one
+  consumption; a writer that ignores it is **detected** by name, not
+  prevented.
 * The closure graph is supplied by the caller.  Recomputing it at commit
   time re-reads what the caller gave the trusted sink; if the caller's
   graph is itself stale, the recomputation faithfully reports the stale
@@ -161,6 +196,14 @@ REASON_MALFORMED = "malformed witness or action"
 REASON_CLOCK_BACKWARDS = "clock moved backwards"
 #: The durable ledger's last record was torn and was repaired by name.
 REASON_TORN_TAIL = "witness ledger tail was torn"
+#: The witness was revoked before it could be committed.
+REASON_WITNESS_REVOKED = "witness revoked"
+#: The revocation named a witness that was already consumed.
+REASON_REVOCATION_AFTER_CONSUME = "revocation arrived after the witness was consumed"
+#: Another process holds the sidecar lock; this attempt did not win it.
+REASON_LOCK_CONTENTION = "the witness ledger lock is held by another writer"
+#: The log on disk does not chain to the head this writer last saw.
+REASON_CHAIN_MISMATCH = "witness ledger chain does not match its head"
 
 #: Every refusal reason this module can produce.
 REFUSAL_REASONS: frozenset[str] = frozenset(
@@ -184,6 +227,10 @@ REFUSAL_REASONS: frozenset[str] = frozenset(
         REASON_MALFORMED,
         REASON_CLOCK_BACKWARDS,
         REASON_TORN_TAIL,
+        REASON_WITNESS_REVOKED,
+        REASON_REVOCATION_AFTER_CONSUME,
+        REASON_LOCK_CONTENTION,
+        REASON_CHAIN_MISMATCH,
     }
 )
 
@@ -607,6 +654,13 @@ class Authority:
     Everything that can change between proposal and commit lives here, so
     that "the state changed" has one address and the commit-time
     recomputation reads it from one place.
+
+    **A durable revocation set.**  The revocation set here is per-process:
+    a grant revoked before a restart is *not* revoked after it, so a
+    witness qualified before the restart is committable after it.  When a
+    :class:`DurableWitnessLedger` is attached, the ledger's own revocation
+    records are the authority's revocations, and this set is only the
+    in-process fallback.
     """
 
     def __init__(
@@ -615,6 +669,7 @@ class Authority:
         *,
         epoch: int = 1,
         policy_digest: str = "",
+        ledger: "DurableWitnessLedger | None" = None,
     ) -> None:
         self._grants: dict[str, Authorisation] = {}
         for grant_id, grant in (grants or {}).items():
@@ -624,6 +679,7 @@ class Authority:
         self._epoch = int(epoch)
         self._policy_digest = policy_digest
         self._revoked: set[str] = set()
+        self._ledger = ledger
 
     def grant(self, grant_id: str) -> Authorisation | None:
         """The grant with this id, or ``None``."""
@@ -634,22 +690,78 @@ class Authority:
         return tuple(sorted(self._grants))
 
     def revoke(self, grant_id: str) -> bool:
-        """Revoke a grant.  Returns whether it was live."""
+        """Revoke a grant.  Returns whether it was live.
+
+        With a durable ledger attached, the revocation is **written to
+        disk** before this call returns, so it survives a restart: a
+        witness qualified before the restart is refused after it.
+        """
         if grant_id not in self._grants:
             return False
+        if self._ledger is not None:
+            self._ledger.revoke_grant(grant_id)
         self._revoked.add(grant_id)
         return True
 
     def unrevoke(self, grant_id: str) -> bool:
-        """Un-revoke a grant (the authority changed its mind)."""
+        """Un-revoke a grant (the authority changed its mind).
+
+        A durable revocation is **not** undone by this call.  The ledger's
+        revocation records are append-only: there is no "un-revoke"
+        record, so an un-revoke in one process cannot un-revoke the
+        durable set for the others.  This is deliberate -- a revocation
+        that can be taken back is a revocation that can be forgotten.
+        """
         if grant_id not in self._revoked:
             return False
         self._revoked.discard(grant_id)
         return True
 
     def revoked(self) -> frozenset[str]:
-        """The ids of every revoked grant."""
-        return frozenset(self._revoked)
+        """The ids of every revoked grant.
+
+        With a durable ledger attached, this is the **union** of the
+        in-process set and the ledger's durable revocations, so a
+        revocation issued by another process is visible here.
+        """
+        if self._ledger is None:
+            return frozenset(self._revoked)
+        return frozenset(self._revoked) | self._ledger.revoked_grants()
+
+    def is_revoked(self, grant_id: str, witness_id: str | None = None) -> bool:
+        """Whether this grant -- or this witness -- is revoked.
+
+        A witness-level revocation names one witness; a grant-level
+        revocation names every witness issued under that grant.
+        """
+        if grant_id in self.revoked():
+            return True
+        if witness_id is not None and self._ledger is not None:
+            return self._ledger.is_revoked(witness_id)
+        return False
+
+    def revoke_witness(self, witness_id: str) -> str:
+        """Revoke one witness, durably.  Returns what happened.
+
+        The returned value names the outcome, so that a revocation of an
+        already-consumed witness is **reported by name** rather than
+        silently accepted:
+
+        ``"revoked"``
+            the witness was live and is now revoked.
+        ``"already consumed"``
+            the witness was already consumed.  The revocation is still
+            recorded, so the history is honest, but the witness was
+            already dead and the refusal names that.
+        ``"unknown"``
+            no such witness was ever issued.
+        """
+        if self._ledger is None:
+            if witness_id in self._revoked:
+                return "already revoked"
+            self._revoked.add(witness_id)
+            return "revoked"
+        return self._ledger.revoke_witness(witness_id)
 
     @property
     def epoch(self) -> int:
@@ -702,7 +814,7 @@ class Authority:
             valid_until=grant.valid_until,
             grant_epoch=grant.epoch,
             policy_epoch=self._epoch,
-            revoked=grant_id in self._revoked,
+            revoked=grant_id in self.revoked(),
             policy_digest=self._policy_digest,
             constraints=grant.constraints,
         )
@@ -974,6 +1086,7 @@ DURABLE_LEDGER_SCHEMA = "northstar.witness-ledger.v1"
 RECORD_ISSUE = "issue"
 RECORD_CONSUME = "consume"
 RECORD_REPAIR = "tail-repaired"
+RECORD_REVOKE = "revoke"
 
 #: The genesis pin: the chain starts here, and it is a fixed public value.
 DURABLE_LEDGER_GENESIS = "sha256:" + "0" * 64
@@ -981,7 +1094,13 @@ DURABLE_LEDGER_GENESIS = "sha256:" + "0" * 64
 
 @dataclass(frozen=True)
 class LedgerRecord:
-    """One record in the durable ledger."""
+    """One record in the durable ledger.
+
+    ``subject`` is what the record is **about** -- the witness for an
+    issue or a consume, the grant (or the witness) for a revocation.
+    It is the field a torn fragment must still be able to name, so it is
+    written **first** in the line.
+    """
 
     seq: int
     kind: str
@@ -991,6 +1110,7 @@ class LedgerRecord:
     body: Mapping[str, Any] | None
     prev_hash: str
     record_hash: str
+    subject: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -998,6 +1118,7 @@ class LedgerRecord:
             "seq": self.seq,
             "kind": self.kind,
             "witness_id": self.witness_id,
+            "subject": self.subject,
             "instant": self.instant,
             "number": self.number,
             "body": self.body,
@@ -1008,14 +1129,21 @@ class LedgerRecord:
     def as_line(self) -> str:
         """The line as it is written to the log.
 
-        ``witness_id`` is written **first**, before the body, so a line
-        that was cut short half way through still names the witness the
-        fragment was about.  A torn tail that names nothing is still
-        named -- by the empty id -- so the repair is never silent.
+        ``subject`` is written **first**, before the body, so a line that
+        was cut short half way through still names what the fragment was
+        about.  A torn tail that names nothing is still named -- by the
+        empty id -- so the repair is never silent.
+
+        The key order here is **not** alphabetical: ``sort_keys`` would
+        put ``body`` first, and a body is long enough that a fragment
+        would never reach the identity.  The **hash** is unaffected --
+        it is computed over the canonical (sorted) form -- so the line
+        order is a property of the file format, not of the chain.
         """
         return json.dumps(
             {
                 "schema": DURABLE_LEDGER_SCHEMA,
+                "subject": self.subject,
                 "witness_id": self.witness_id,
                 "seq": self.seq,
                 "kind": self.kind,
@@ -1025,7 +1153,7 @@ class LedgerRecord:
                 "prev_hash": self.prev_hash,
                 "record_hash": self.record_hash,
             },
-            sort_keys=True,
+            sort_keys=False,
             separators=(",", ":"),
             ensure_ascii=True,
         )
@@ -1041,10 +1169,17 @@ class LedgerRecord:
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
             return None
         kind = obj.get("kind")
-        if kind not in (RECORD_ISSUE, RECORD_CONSUME, RECORD_REPAIR):
+        if kind not in (RECORD_ISSUE, RECORD_CONSUME, RECORD_REPAIR, RECORD_REVOKE):
             return None
         witness_id = obj.get("witness_id")
         if not isinstance(witness_id, str):
+            return None
+        subject = obj.get("subject")
+        if subject is None:
+            # A record written before this field existed: the subject is
+            # the witness it was about.
+            subject = witness_id
+        if not isinstance(subject, str):
             return None
         instant = obj.get("instant")
         if isinstance(instant, bool) or not isinstance(instant, int):
@@ -1068,6 +1203,7 @@ class LedgerRecord:
             body=dict(body) if isinstance(body, Mapping) else None,
             prev_hash=prev_hash,
             record_hash=record_hash,
+            subject=subject,
         )
 
 
@@ -1084,6 +1220,7 @@ def _ledger_record_hash(record: LedgerRecord, prev_hash: str) -> str:
             "seq": record.seq,
             "kind": record.kind,
             "witness_id": record.witness_id,
+            "subject": record.subject,
             "instant": record.instant,
             "number": record.number,
             "body": record.body,
@@ -1097,25 +1234,29 @@ class DurableLedgerError(ProposalWitnessError):
 
 
 def _witness_id_from_fragment(fragment: str) -> str:
-    """The witness id a torn fragment claimed, or ``""`` when it claims none.
+    """The identity a torn fragment claimed, or ``""`` when it claims none.
 
     A torn line is not valid JSON, so the id is recovered by looking for
-    the field the writer put **first**.  A fragment cut inside the id is
-    still read as far as it goes, and a fragment that cannot be read is
-    named by the empty id -- so the repair record always exists and the
-    loss is never silent.
+    the field the writer put **first** (``subject``, with ``witness_id``
+    as the older name).  A fragment cut inside the id is still read as
+    far as it goes, and a fragment that cannot be read is named by the
+    empty id -- so the repair record always exists and the loss is never
+    silent.
     """
-    marker = '"witness_id":"'
-    start = fragment.find(marker)
-    if start < 0:
-        return ""
-    start += len(marker)
-    tail = fragment[start:]
-    for stop in ('"', ",", "}"):
-        end = tail.find(stop)
-        if end >= 0:
-            tail = tail[:end]
-    return tail.strip()
+    for marker in ('"subject":"', '"witness_id":"'):
+        start = fragment.find(marker)
+        if start < 0:
+            continue
+        start += len(marker)
+        tail = fragment[start:]
+        for stop in ('"', ",", "}"):
+            end = tail.find(stop)
+            if end >= 0:
+                tail = tail[:end]
+        found = tail.strip()
+        if found:
+            return found
+    return ""
 
 
 class DurableWitnessLedger:
@@ -1153,6 +1294,20 @@ class DurableWitnessLedger:
     it was written, the instants never decrease down the log, and a record
     whose instant moves backwards is refused rather than reordered: a log
     whose ordering cannot be trusted cannot say which came first.
+
+    **A revocation is a record too.**  The revocation set lives in the
+    same log, so a revocation issued before a restart is in force after
+    it.  A revocation names a **grant** (every witness issued under that
+    grant is revoked) or a single **witness** (only that witness is
+    revoked).  A revocation of an already-consumed witness is recorded
+    and *reported by name*, because a revocation that arrives after the
+    fact is a fact about the history, not a no-op.
+
+    **The head is re-checked under the lock.**  A writer that ignores the
+    sidecar lock can write a record whose predecessor is not the head
+    this writer last saw.  The chain then does not close, and the next
+    reader finds the mismatch -- by name -- rather than a log that
+    silently lost a record.
     """
 
     #: The suffix of the sidecar lock file.  The lock is on the *sidecar*,
@@ -1172,6 +1327,8 @@ class DurableWitnessLedger:
         self._fd: int | None = None
         self._witnesses: dict[str, Witness] = {}
         self._consumed: set[str] = set()
+        self._revoked_grants: set[str] = set()
+        self._revoked_witnesses: set[str] = set()
         self._sequence = 0
         self._issue_number = 0
         self._highest_instant = 0
@@ -1250,6 +1407,21 @@ class DurableWitnessLedger:
         Without that, the repair would land on the same line as the
         fragment, and the line would be unreadable -- the repair would
         destroy the very record it was meant to preserve.
+
+        **A whole record that lost its newline is not a fragment.**  The
+        file's own termination tells the two apart: an append writes one
+        whole line terminated by a newline, so a final line with **no**
+        terminating newline is either a write that did not finish (a
+        *fragment*) or a whole record whose terminator was lost.  The
+        two need **opposite** repairs: a fragment is dropped, and a
+        whole record is **kept** and given its newline back.  Dropping a
+        whole record would lose an issuance that was successfully
+        written; keeping a fragment would leave a line that is neither.
+
+        Without the second case, the next append lands on the
+        unterminated line and **merges** with it, producing one line
+        that is neither record: the log is wedged, and every later read
+        fails closed with no repair path.
         """
         if not self.path.exists():
             return
@@ -1258,11 +1430,11 @@ class DurableWitnessLedger:
         if not raw:
             return
         text = raw.decode("utf-8", errors="replace")
+        terminated = text.endswith("\n")
         lines = text.split("\n")
-        last_content = -1
-        for index, line in enumerate(lines):
-            if line.strip():
-                last_content = index
+        if terminated:
+            # The split leaves a trailing "" for the final newline.
+            lines.pop()
         records: list[LedgerRecord] = []
         torn: str | None = None
         torn_offset: int | None = None
@@ -1270,15 +1442,22 @@ class DurableWitnessLedger:
         for index, line in enumerate(lines):
             start = offset
             offset += len(line.encode("utf-8")) + 1
+            is_last = index == len(lines) - 1
             if not line.strip():
-                continue
+                if is_last and not terminated:
+                    break
+                raise DurableLedgerError(
+                    f"line {index + 1} of {self.path} is blank; the log is damaged"
+                )
             try:
                 obj = json.loads(line)
             except Exception:
                 obj = None
             record = LedgerRecord.from_dict(obj) if isinstance(obj, Mapping) else None
             if record is None:
-                if index == last_content:
+                if is_last and not terminated:
+                    # A fragment: the write did not finish.  It is not a
+                    # record, and it is not corruption.
                     torn = line
                     torn_offset = start
                     break
@@ -1287,10 +1466,35 @@ class DurableWitnessLedger:
                     "nor a tail; the log is damaged"
                 )
             records.append(record)
+            if is_last and not terminated:
+                # A whole record that lost its newline: it is entirely
+                # present, and only the terminator was lost.  Keep it and
+                # restore the terminator.
+                self._restore_terminator()
+                break
         self._replay(records)
         if torn is not None:
             self._truncate(torn_offset)
             self._write_repair(_witness_id_from_fragment(torn))
+
+    def _restore_terminator(self) -> None:
+        """Give an unterminated last line its newline back.
+
+        The bytes are **kept**: the record was written in full, and only
+        the terminator was lost.  Dropping it would lose a witness that
+        was successfully issued.
+        """
+        with open(self.path, "r+b") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                return
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) == b"\n":
+                return
+            with open(self.path, "ab") as tail:
+                tail.write(b"\n")
+                tail.flush()
+                os.fsync(tail.fileno())
 
     def _truncate(self, offset: int | None) -> None:
         """Cut the file back to ``offset``, dropping a torn tail."""
@@ -1302,7 +1506,17 @@ class DurableWitnessLedger:
             os.fsync(handle.fileno())
 
     def _replay(self, records: Sequence[LedgerRecord]) -> None:
-        """Rebuild the in-memory state from the records, checking the chain."""
+        """Rebuild the in-memory state from the records, checking the chain.
+
+        The state is **reset** first.  A replay is also a refresh (the
+        writer re-reads the log under the lock), and a refresh that
+        added to the old state would keep a witness alive that the log
+        no longer records.
+        """
+        self._witnesses = {}
+        self._consumed = set()
+        self._revoked_grants = set()
+        self._revoked_witnesses = set()
         previous = DURABLE_LEDGER_GENESIS
         expected_seq = 1
         highest = 0
@@ -1315,7 +1529,8 @@ class DurableWitnessLedger:
                 )
             if record.prev_hash != previous:
                 raise DurableLedgerError(
-                    f"record {record.seq} does not chain to its predecessor"
+                    f"{REASON_CHAIN_MISMATCH}: record {record.seq} does not "
+                    f"chain to its predecessor"
                 )
             computed = _ledger_record_hash(record, record.prev_hash)
             if computed != record.record_hash:
@@ -1339,6 +1554,8 @@ class DurableWitnessLedger:
                     witness = Witness.from_dict(body)
                     if witness is not None:
                         self._witnesses[witness.witness_id] = witness
+            elif record.kind == RECORD_REVOKE:
+                self._apply_revocation(record)
         self._chain_head = previous
         self._highest_instant = highest
         self._sequence = len(records)
@@ -1352,13 +1569,13 @@ class DurableWitnessLedger:
         if not self.path.exists():
             return []
         text = self.path.read_text(encoding="utf-8", errors="replace")
+        terminated = text.endswith("\n")
         lines = text.split("\n")
-        last_content = -1
-        for index, line in enumerate(lines):
-            if line.strip():
-                last_content = index
+        if terminated:
+            lines.pop()
         out: list[LedgerRecord] = []
         for index, line in enumerate(lines):
+            is_last = index == len(lines) - 1
             if not line.strip():
                 continue
             try:
@@ -1367,7 +1584,7 @@ class DurableWitnessLedger:
                 obj = None
             record = LedgerRecord.from_dict(obj) if isinstance(obj, Mapping) else None
             if record is None:
-                if index == last_content:
+                if is_last and not terminated:
                     continue
                 raise DurableLedgerError(
                     f"line {index + 1} of {self.path} is neither a whole record "
@@ -1379,7 +1596,23 @@ class DurableWitnessLedger:
     # -- writing --------------------------------------------------------
 
     def _append_locked(self, kind: str, witness_id: str, instant: int,
-                       number: int, body: Mapping[str, Any] | None) -> LedgerRecord:
+                       number: int, body: Mapping[str, Any] | None,
+                       subject: str | None = None) -> LedgerRecord:
+        """Append one record.  The caller holds the lock.
+
+        **The log is re-read under the lock.**  The sidecar lock makes
+        read-decide-append safe, so the writer refreshes its state from
+        the file before it appends: another process may have written
+        since this writer last looked, and a writer that appended onto
+        its own stale idea of the head would break the chain.
+
+        The refresh is also the **detector**.  A writer that ignored the
+        lock has left a record whose predecessor is not the head; the
+        refresh replays the log, the chain does not close, and the
+        mismatch is **named** (``witness ledger chain does not match its
+        head``) instead of a log that silently lost a record.
+        """
+        self._refresh_locked()
         seq = self._sequence + 1
         record = LedgerRecord(
             seq=seq,
@@ -1390,6 +1623,7 @@ class DurableWitnessLedger:
             body=dict(body) if body is not None else None,
             prev_hash=self._chain_head,
             record_hash="",
+            subject=witness_id if subject is None else subject,
         )
         record_hash = _ledger_record_hash(record, self._chain_head)
         record = LedgerRecord(
@@ -1401,6 +1635,7 @@ class DurableWitnessLedger:
             body=record.body,
             prev_hash=record.prev_hash,
             record_hash=record_hash,
+            subject=record.subject,
         )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as handle:
@@ -1411,6 +1646,28 @@ class DurableWitnessLedger:
         self._chain_head = record_hash
         self._highest_instant = max(self._highest_instant, instant)
         return record
+
+    def _refresh_locked(self) -> None:
+        """Re-read the log and rebuild the state.  The caller holds the lock.
+
+        Nothing is done when the log on disk still ends at the head this
+        writer already knows -- the common case is one process writing
+        alone, and re-reading every time would make the append cost the
+        size of the log.
+
+        When the log has moved on, the log is replayed.  A replay that
+        does not close the chain raises, and the failure names the
+        cause.
+        """
+        if not self.path.exists():
+            return
+        records = self._read_records()
+        if not records:
+            return
+        if records[-1].record_hash == self._chain_head:
+            # The log is where we left it.  Nothing to refresh.
+            return
+        self._replay(records)
 
     def _write_repair(self, claimed_witness_id: str) -> None:
         """Write the ``tail-repaired`` record that names a torn tail."""
@@ -1443,6 +1700,7 @@ class DurableWitnessLedger:
             raise ProposalWitnessError("only a Witness can be issued")
         instant = witness.issued_at if now is None else now
         with self._lock():
+            self._refresh_locked()
             if witness.witness_id in self._witnesses:
                 raise ProposalWitnessError("witness id collision")
             self._append_locked(
@@ -1456,14 +1714,38 @@ class DurableWitnessLedger:
         """The witness with this id, or ``None``."""
         return self._witnesses.get(witness_id)
 
+    def refresh(self) -> None:
+        """Re-read the log and rebuild the state.
+
+        A **reader** does not take the lock: the lock is on the sidecar,
+        not on the log, so a reader never blocks on a writer.  A reader
+        that catches a write in flight sees a torn tail, which the
+        reader classifies and repairs on the next append.
+
+        The reader **does** need to see another process's records: a
+        reader that answers from its own stale copy would report a
+        witness as unconsumed after another process consumed it.  So a
+        reader refreshes, and a refresh that does not close the chain
+        raises -- the mismatch is named.
+        """
+        self._refresh_locked()
+
     def consume(self, witness_id: str, *, now: int | None = None) -> bool:
         """Consume a witness.  Returns whether this call was the one.
 
         The consumption is written to disk **before** the call returns
         True, so a process that dies after this call cannot lose the
         consumption and re-offer the witness.
+
+        **The decision is made under the lock, on the log's own state.**
+        Another process may have consumed this witness since this
+        process last looked; deciding on the *local* state would let two
+        processes both believe they were the one.  So the log is
+        refreshed first, and the refresh is what makes the "already
+        consumed" answer true rather than merely believed.
         """
         with self._lock():
+            self._refresh_locked()
             if witness_id not in self._witnesses:
                 return False
             if witness_id in self._consumed:
@@ -1476,6 +1758,135 @@ class DurableWitnessLedger:
     def is_consumed(self, witness_id: str) -> bool:
         """Whether this witness has been consumed."""
         return witness_id in self._consumed
+
+    # -- revocations -----------------------------------------------------
+
+    def _apply_revocation(self, record: LedgerRecord) -> None:
+        """Fold one revocation record into the in-memory sets.
+
+        The body says **what** the record revokes:
+
+        ``{"revokes_grant": id}``
+            every witness issued under that grant is revoked.
+        ``{"revokes_witness": id}``
+            exactly that witness is revoked.
+        ``{"grant_of": id}``
+            **provenance, not a revocation**: the grant the revoked
+            witness belonged to.  A record may carry it together with
+            ``revokes_witness``, and it must not revoke the grant --
+            that would kill every other witness under the same grant,
+            which is a different fact with a different reason.
+
+        A record that names neither revokes the record's own subject.
+        """
+        body = record.body if isinstance(record.body, Mapping) else {}
+        grant = body.get("revokes_grant")
+        witness = body.get("revokes_witness")
+        if isinstance(grant, str) and grant:
+            self._revoked_grants.add(grant)
+        if isinstance(witness, str) and witness:
+            self._revoked_witnesses.add(witness)
+        if not grant and not witness:
+            # A revocation that names neither is a revocation of the
+            # record's own subject -- the witness it was about.
+            self._revoked_witnesses.add(record.subject or record.witness_id)
+
+    def revoke_grant(self, grant_id: str, *, now: int | None = None) -> bool:
+        """Revoke a grant, durably.  Returns whether it was live.
+
+        The revocation record is written to disk **before** this call
+        returns, so a revocation issued before a restart is in force
+        after it: a witness qualified before the restart is refused
+        after it.
+        """
+        if not isinstance(grant_id, str) or not grant_id:
+            raise ProposalWitnessError("a grant id must be a non-empty str")
+        with self._lock():
+            self._refresh_locked()
+            live = grant_id not in self._revoked_grants
+            instant = self._highest_instant if now is None else now
+            self._append_locked(
+                RECORD_REVOKE,
+                grant_id,
+                instant,
+                0,
+                {"revokes_grant": grant_id},
+                subject=grant_id,
+            )
+            self._revoked_grants.add(grant_id)
+            return live
+
+    def revoke_witness(self, witness_id: str, *, now: int | None = None) -> str:
+        """Revoke one witness, durably.  Returns what happened.
+
+        The returned value names the outcome, so a revocation of an
+        already-consumed witness is **reported by name** rather than
+        silently accepted:
+
+        ``"revoked"``
+            the witness was live and is now revoked.
+        ``"already consumed"``
+            the witness was already consumed.  The revocation is still
+            recorded -- the history is honest -- but the witness was
+            already dead, and the refusal says so.
+        ``"unknown"``
+            no such witness was ever issued.
+        """
+        if not isinstance(witness_id, str) or not witness_id:
+            raise ProposalWitnessError("a witness id must be a non-empty str")
+        with self._lock():
+            self._refresh_locked()
+            known = witness_id in self._witnesses
+            consumed = witness_id in self._consumed
+            instant = self._highest_instant if now is None else now
+            body: dict[str, Any] = {}
+            if known:
+                witness = self._witnesses[witness_id]
+                body["revokes_witness"] = witness_id
+                # Provenance: the grant the witness belonged to.  It is
+                # recorded so the history can say where the witness came
+                # from -- it is NOT a revocation of that grant.
+                if witness.grant_id:
+                    body["grant_of"] = witness.grant_id
+            else:
+                body["revokes_witness"] = witness_id
+            self._append_locked(
+                RECORD_REVOKE,
+                witness_id,
+                instant,
+                0,
+                body,
+                subject=witness_id,
+            )
+            self._revoked_witnesses.add(witness_id)
+            # A witness-level revocation revokes **that witness**, not
+            # its grant.  Revoking the grant here would kill every
+            # other witness issued under it, which is a different fact
+            # with a different reason.  The grant's own revocation is
+            # recorded in the body's ``grant`` field as the grant the
+            # witness belonged to -- provenance, not a revocation.
+            if consumed:
+                return "already consumed"
+            if not known:
+                return "unknown"
+            return "revoked"
+
+    def revoked_grants(self) -> frozenset[str]:
+        """The ids of every durably revoked grant."""
+        return frozenset(self._revoked_grants)
+
+    def revoked_witnesses(self) -> frozenset[str]:
+        """The ids of every durably revoked witness."""
+        return frozenset(self._revoked_witnesses)
+
+    def is_revoked(self, witness_id: str) -> bool:
+        """Whether this witness is revoked, directly or through its grant."""
+        if witness_id in self._revoked_witnesses:
+            return True
+        witness = self._witnesses.get(witness_id)
+        if witness is not None and witness.grant_id in self._revoked_grants:
+            return True
+        return False
 
     def issued(self) -> tuple[str, ...]:
         """The ids of every issued witness, sorted."""
@@ -1738,6 +2149,14 @@ class TrustedSink:
         if instant is None:
             return CommitOutcome(False, False, clock_reason, clock_detail)
 
+        # The ledger is refreshed first, so the checks below read the
+        # log's **current** state rather than this process's stale copy.
+        # Another process may have consumed this witness since this
+        # process last looked; answering from the local copy would let a
+        # second commit through.
+        if isinstance(self._ledger, DurableWitnessLedger):
+            self._ledger.refresh()
+
         known = self._ledger.get(witness.witness_id)
         if known is None:
             return CommitOutcome(
@@ -1746,6 +2165,23 @@ class TrustedSink:
         if self._ledger.is_consumed(witness.witness_id):
             return CommitOutcome(
                 False, False, REASON_ALREADY_CONSUMED, witness.witness_id
+            )
+        # A **witness-level** revocation is refused here, **before** the
+        # consume, and it is refused by name.  It is its own check, with
+        # its own reason: a revocation that names one witness is not the
+        # same fact as a revocation that names a grant, and the two are
+        # told apart rather than merged into one "revoked" answer.
+        #
+        # The **grant-level** revocation is not checked here: it is
+        # already compared through the projection
+        # (``projection.revoked != known.revoked``), which is where the
+        # grant's own revocation state lives.  Checking it twice would
+        # make one of the two checks untestable -- the mutant that
+        # removes either copy would survive, because the other still
+        # refuses.
+        if self._is_witness_revoked(known):
+            return CommitOutcome(
+                False, False, REASON_WITNESS_REVOKED, known.witness_id
             )
         # Consumed now: this attempt is the one, whatever it decides.
         if isinstance(self._ledger, DurableWitnessLedger):
@@ -1883,6 +2319,22 @@ class TrustedSink:
         return CommitOutcome(
             True, True, "ok", "ok" if result is None else str(result)
         )
+
+    def _is_witness_revoked(self, witness: Witness) -> bool:
+        """Whether this **witness** was revoked by name.
+
+        Only the witness-level set is consulted.  The grant-level
+        revocation is compared through the projection, and checking it
+        here as well would make one of the two checks untestable: the
+        mutant that removes either copy would survive, because the other
+        still refuses.
+
+        The durable set is the ledger's, so a revocation written before
+        a restart is in force after it.
+        """
+        if isinstance(self._ledger, DurableWitnessLedger):
+            return witness.witness_id in self._ledger.revoked_witnesses()
+        return False
 
     @staticmethod
     def _state_delta(witness: Witness, projection: Projection) -> str:
