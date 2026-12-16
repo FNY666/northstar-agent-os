@@ -149,3 +149,32 @@ predicates, and Rust's. The Rust set is produced by a Rust program
 (`examples/dump_alnum.rs`) rather than assumed, because the whole point
 of the table is the *difference* between two implementations, and a
 difference measured against a guess is not a measurement.
+
+## The kernel boundary contract
+
+`crates/northstar-authz` is one of **three** surfaces bound by
+`docs/contracts/kernel-boundary-contract.md`: the Python host, this
+crate, and the native x86_64 Rust kernel (`kernel/northstar-kernel-core`
+on the branch `native/kernel-x86_64-v0`).
+
+The contract is measured, not asserted.  `scripts/kernel-contract/` holds
+the conformance vectors and the runner:
+
+```sh
+python3 scripts/kernel-contract/run_conformance.py \
+    scripts/kernel-contract/conformance.v1.jsonl
+```
+
+```
+surface native-kernel  9 pass, 0 mismatch, 63 undecided
+surface python-host    63 pass, 0 mismatch, 9 undecided
+surface rust-authz     63 pass, 0 mismatch, 9 undecided
+```
+
+This crate's adapter is `examples/conformance.rs`.  It maps the crate's
+refusals to the contract's **reason codes**; the codes are the contract,
+the prose is not.  `scripts/kernel-contract/teeth.py` proves the suite
+can fail, by breaking this crate's adapter in a scratch copy and
+requiring the runner to catch it by name.
+
+See `REPORT-KERNEL-CONTRACT-01.md` for the slice's measurements.

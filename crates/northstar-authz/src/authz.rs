@@ -853,7 +853,13 @@ pub fn base64_error_message(error: B64Error) -> &'static str {
 /// `+`, duplicate keys); the contract's documents carry none of those,
 /// and a payload that carries one is a payload the Python side would
 /// refuse at a later stage anyway.
-fn parse_json(text: &str) -> Option<PyValue> {
+///
+/// This is public so that a conformance harness outside the crate can
+/// build a [`PyValue`] from a vector file.  It is the SAME parser the
+/// crate's own differential test uses, so a harness that goes through it
+/// cannot accidentally measure a different JSON dialect than the crate
+/// does.
+pub fn parse_json(text: &str) -> Option<PyValue> {
     let bytes: Vec<char> = text.chars().collect();
     let mut position = 0usize;
     let value = parse_value(&bytes, &mut position)?;
