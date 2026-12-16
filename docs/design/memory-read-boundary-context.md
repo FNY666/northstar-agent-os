@@ -901,6 +901,44 @@ tests, OK`**, **`Ran 34 tests, OK`**, **`Ran 21 tests, OK`**.
 
 All four together: **`Ran 142 tests, OK`**.
 
+## The counts
+
+| | count | failures |
+|---|---|---|
+| component suite, baseline (fresh worktree at `219c5b20`) | `Ran 22152 tests` | **4** |
+| component suite, after (fresh worktree, this slice's changes only) | `Ran 22152 + 40 = 22192 tests` | **3** |
+| the new teeth alone | `Ran 40 tests` | **0** |
+| the RED variant (the pre-slice module) | `Ran 40 tests` | **14 failures + 19 errors** |
+| the previous slices' teeth (unchanged) | `Ran 47 + 34 + 21 = 102 tests` | **0** |
+| all read-boundary teeth together | `Ran 142 tests` | **0** |
+| repo gates, baseline (fresh worktree at `219c5b20`) | `Ran 756 tests` | **13** |
+| repo gates, after (fresh worktree at `8d9e2f62`) | `Ran 756 tests` | **13** (the same 13) |
+| bench, after (fresh worktree at `8d9e2f62`) | `summary: 169/169 passed, 0 failed` | **0** |
+
+The failure *membership* was diffed, not just the count.  The **13**
+repo-gate failures are the **identical set** at both ends -- every one
+of them is in `test_agent_text_rules`, `test_agent_text_measurements`
+or `test_duplicate_definitions`, which are the **other windows'**
+in-flight work (W1's evidence-grading slice adds
+`tests/finding_evidence_grading.py` and
+`tests/test_finding_evidence_grading.py`; the measurements and
+duplicate-definition checks are theirs too).  None of them names this
+slice's module or its teeth.
+
+The component suite's failure set is the **baseline's set minus one**,
+and the missing one is the known flaky:
+
+* the baseline's four are three `test_r8_commit_attribution` /
+  `test_r8_tests_ran_ownership` referee-attribution failures and
+  `test_h_two_consecutive_runs_agree` (r6);
+* the after run has the three r8 failures and **not** the r6 one.
+
+`test_h_two_consecutive_runs_agree` compares two referee runs and
+differs only in a **wall-clock string** (`0.000s` vs `0.005s`).  Re-run
+in isolation against the after tree it gave **FAILED, OK, FAILED** over
+three runs -- the same pre-existing flake the previous slice measured
+at the pre-slice HEAD, and it is not this slice's.
+
 ## What this slice changes in the remainder list
 
 Closed by this slice:
