@@ -22,7 +22,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
 use northstar_authz::authz::{
-    parse_json, validate_authorization, validate_binding, validate_run_request, HostPolicy,
+    parse_json, sign_authorization, sign_binding, validate_authorization, validate_binding,
+    validate_run_request, verify_authorization, verify_binding, HostPolicy,
 };
 use northstar_authz::json::Json;
 use northstar_authz::pyvalue::{validate_revision, validate_schema_version, PyValue};
@@ -102,6 +103,41 @@ fn codes_for(message: &str, op: &str) -> Vec<String> {
         ("invalid base64url segment", "base64url_segment_invalid"),
         ("invalid base64url padding", "base64url_padding_invalid"),
         ("secret must be non-empty bytes", "secret_invalid"),
+        ("authorization token format is invalid", "token_malformed"),
+        ("binding token format is invalid", "token_malformed"),
+        ("authorization signature is invalid", "signature_mismatch"),
+        ("binding signature is invalid", "signature_mismatch"),
+        ("authorization is expired", "authorization_expired"),
+        ("binding is expired", "binding_expired"),
+        ("authorization payload is not valid JSON", "json_invalid"),
+        ("binding payload is not valid JSON", "json_invalid"),
+        ("now must be an integer", "now_not_integer"),
+        (
+            "an authenticated verified binding is required",
+            "binding_required",
+        ),
+        ("verified binding claims are invalid", "binding_claims_invalid"),
+        (
+            "verified binding expiry is invalid",
+            "binding_claims_invalid",
+        ),
+        (
+            "actor is not authorized by host policy",
+            "actor_not_authorized",
+        ),
+        (
+            "requested capability is not authorized",
+            "capability_not_authorized",
+        ),
+        (
+            "grant_ttl_seconds must be an integer",
+            "grant_ttl_invalid",
+        ),
+        ("grant_ttl_seconds must be positive", "grant_ttl_invalid"),
+        (
+            "authorization grant would be expired",
+            "grant_expired",
+        ),
     ];
     for (text, code) in exact {
         if message == *text {
@@ -144,6 +180,7 @@ fn codes_for(message: &str, op: &str) -> Vec<String> {
             "unsupported policy schema_version ",
             "schema_version_mismatch",
         ),
+        ("binding does not match run ", "binding_mismatch"),
     ];
     for (prefix, code) in prefixed {
         if message.starts_with(prefix) {
@@ -326,7 +363,147 @@ fn evaluate(case: &BTreeMap<String, PyValue>) -> Json {
             PyValue::Dict(_) => result("accept", Vec::new()),
             _ => result("refuse", vec!["canonical_json_not_object".to_string()]),
         },
+        "sign_authorization" => {
+            let document = payload.get("document").cloned().unwrap_or_else(|| PyValue::None);
+            let secret = secret_bytes(payload.get("secret"));
+            match sign_authorization(&document, &secret) {
+                Ok(_) => result("accept", Vec::new()),
+                Err(message) => {
+                    let codes = codes_for(&message, &op);
+                    result("refuse", codes)
+                }
+            }
+        }
+        "sign_binding" => {
+            let document = payload.get("document").cloned().unwrap_or_else(|| PyValue::None);
+            let secret = secret_bytes(payload.get("secret"));
+            match sign_binding(&document, &secret) {
+                Ok(_) => result("accept", Vec::new()),
+                Err(message) => {
+                    let codes = codes_for(&message, &op);
+                    result("refuse", codes)
+                }
+            }
+        }
+        "verify_authorization" => {
+            let token = payload.get("token").and_then(PyValue::as_str).unwrap_or_default();
+            let secret = secret_bytes(payload.get("secret"));
+            let now = payload.get("now").and_then(PyValue::as_int).unwrap_or_default();
+            let validation = verify_authorization(token, &secret, now);
+            if validation.ok {
+                result("accept", Vec::new())
+            } else {
+                let codes = validation
+                    .errors
+                    .iter()
+                    .flat_map(|message| codes_for(message, &op))
+                    .collect();
+                result("refuse", codes)
+            }
+        }
+        "verify_binding" => {
+            let token = payload.get("token").and_then(PyValue::as_str).unwrap_or_default();
+            let secret = secret_bytes(payload.get("secret"));
+            let now = payload.get("now").and_then(PyValue::as_int).unwrap_or_default();
+            let validation = verify_binding(token, &secret, now);
+            if validation.ok {
+                result("accept", Vec::new())
+            } else {
+                let codes = validation
+                    .errors
+                    .iter()
+                    .flat_map(|message| codes_for(message, &op))
+                    .collect();
+                result("refuse", codes)
+            }
+        }
+        "authorize_run" => authorize_run(&payload, &op),
         _ => result("not_implemented", Vec::new()),
+    }
+}
+
+/// The case's secret, as bytes.
+///
+/// An absent secret is the EMPTY secret, so the case that asks for the
+/// `secret_invalid` refusal does not need a special spelling.
+fn secret_bytes(value: Option<&PyValue>) -> Vec<u8> {
+    match value {
+        Some(PyValue::Str(text)) => text.as_bytes().to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// The host's own `authorize_run`, under the contract's codes.
+fn authorize_run(payload: &PyValue, op: &str) -> Json {
+    let run = payload.get("run").cloned().unwrap_or_else(|| PyValue::None);
+    let policy_spec = payload
+        .get("policy")
+        .cloned()
+        .unwrap_or_else(|| PyValue::None);
+    let revision = policy_spec
+        .get("revision")
+        .cloned()
+        .unwrap_or_else(|| PyValue::None);
+    let capabilities = policy_spec
+        .get("actor_capabilities")
+        .cloned()
+        .unwrap_or_else(|| PyValue::None);
+    let policy = match HostPolicy::from_mapping(&revision, &capabilities) {
+        Ok(policy) => policy,
+        Err(message) => {
+            let codes = codes_for(&message, op);
+            return result("refuse", codes);
+        }
+    };
+
+    // The binding is either already verified (the case says so) or the
+    // case carries a token the crate verifies itself.
+    let binding_spec = payload
+        .get("binding")
+        .cloned()
+        .unwrap_or_else(|| PyValue::None);
+    let mut binding_claims = binding_spec
+        .get("document")
+        .cloned()
+        .unwrap_or_else(|| PyValue::None);
+    let mut binding_verified = false;
+    if matches!(
+        binding_spec.get("verified"),
+        Some(PyValue::Bool(true))
+    ) {
+        binding_verified = true;
+    } else if let Some(token) = binding_spec.get("token").and_then(PyValue::as_str) {
+        let secret = secret_bytes(binding_spec.get("secret"));
+        let now = binding_spec
+            .get("now")
+            .and_then(PyValue::as_int)
+            .unwrap_or_else(|| payload.get("now").and_then(PyValue::as_int).unwrap_or_default());
+        let validation = verify_binding(token, &secret, now);
+        binding_verified = validation.ok;
+        binding_claims = validation.document.unwrap_or(PyValue::None);
+    }
+
+    let now = payload.get("now").and_then(PyValue::as_int).unwrap_or_default();
+    let secret = secret_bytes(payload.get("secret"));
+    let ttl = payload
+        .get("grant_ttl_seconds")
+        .and_then(PyValue::as_int)
+        .unwrap_or(300);
+
+    match northstar_authz::authz::authorize_run(
+        &run,
+        &binding_claims,
+        binding_verified,
+        &policy,
+        now,
+        &secret,
+        ttl,
+    ) {
+        Ok(_) => result("accept", Vec::new()),
+        Err(message) => {
+            let codes = codes_for(&message, op);
+            result("refuse", codes)
+        }
     }
 }
 

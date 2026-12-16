@@ -21,6 +21,9 @@ Usage::
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import sys
 
@@ -39,17 +42,6 @@ BASE_RUN = {
     "parent_run_id": None,
 }
 
-#: A well-formed authorization document.
-BASE_AUTH = {
-    "schema_version": "northstar.authorization.v1",
-    "actor_id": "actor-001",
-    "run_id": "run-001",
-    "workspace_id": "ws-001",
-    "capabilities": ["read"],
-    "policy_revision": "rev-001",
-    "expires_at": 1700000000,
-}
-
 #: A well-formed binding document.  The binding's field set is its OWN,
 #: smaller than the run request's: schema_version, run_id, actor_id,
 #: workspace_id, expires_at.
@@ -58,6 +50,21 @@ BASE_BINDING = {
     "run_id": "run-001",
     "actor_id": "actor-001",
     "workspace_id": "ws-001",
+    "expires_at": 1700000000,
+}
+
+#: The secret the signing cases use.  It is a test fixture, not a
+#: credential: it grants nothing and is checked into the tree.
+TEST_SECRET = b"conformance-fixture-secret"
+
+#: A well-formed authorization document.
+BASE_AUTH = {
+    "schema_version": "northstar.authorization.v1",
+    "actor_id": "actor-001",
+    "run_id": "run-001",
+    "workspace_id": "ws-001",
+    "capabilities": ["read"],
+    "policy_revision": "rev-001",
     "expires_at": 1700000000,
 }
 
@@ -95,6 +102,50 @@ def refuse(*codes):
 
 def not_implemented():
     return {"kind": "not_implemented"}
+
+
+def _b64(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def _canonical(value) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def sign(document: dict, secret: bytes = TEST_SECRET) -> str:
+    """The token the host's own signing produces.
+
+    The generator reproduces the host's token format so the verify cases
+    carry a REAL token rather than a hand-written one: a verify case
+    with a malformed token would test the parser, not the signature.
+    """
+    payload = _b64(_canonical(document))
+    signature = _b64(
+        hmac.new(secret, payload.encode("ascii"), hashlib.sha256).digest()
+    )
+    return "%s.%s" % (payload, signature)
+
+
+def sign_text(raw: bytes, secret: bytes = TEST_SECRET) -> str:
+    """A token whose PAYLOAD is arbitrary bytes, not JSON.
+
+    The signature is correct; only the payload is wrong.  That is what
+    separates a `json_invalid` refusal from a `signature_mismatch`.
+    """
+    payload = _b64(raw)
+    signature = _b64(
+        hmac.new(secret, payload.encode("ascii"), hashlib.sha256).digest()
+    )
+    return "%s.%s" % (payload, signature)
+
+
+def with_secret(document: dict, **overrides) -> dict:
+    """The case input for a signing operation."""
+    value = {"document": document, "secret": TEST_SECRET.decode("ascii")}
+    value.update(overrides)
+    return value
 
 
 def build() -> list[dict]:
@@ -427,6 +478,1015 @@ def build() -> list[dict]:
         "native-kernel",
         {"caller_task": 1, "call": {"op": "ExitSelf", "task": 1}},
         refuse("root_protected"),
+    ))
+
+    # ------------------------------------------------------------------
+    # The kernel's OWN operation vocabulary.
+    #
+    # The kernel branch tip moved between the two contract slices: the
+    # syscall set grew from ten to fourteen (CreateRootTask,
+    # SpawnChildTask, ReapTask, WaitChild, SleepSelf are new), and the
+    # capability bits grew with them.  Each of the fourteen operations
+    # is measured here, and each of the ten `KernelError` codes is
+    # measured where it is reachable.
+    #
+    # Two setups recur.  A CHILD is a task the kernel created for the
+    # case: the kernel's `CreateTask` gives it a NON_ROOT principal,
+    # which holds a different capability set from the root's.  A SERVICE
+    # is a task the kernel created for the case with `CreateRootTask`:
+    # it inherits the OS-root principal, and so may spawn children.
+    # ------------------------------------------------------------------
+
+    child = {"op": "CreateTask", "caller": 1, "class": "Agent", "bind": "child"}
+    service = {"op": "CreateRootTask", "caller": 1, "bind": "service"}
+    started_child = [child, {"op": "StartTask", "caller": 1, "target": "child"}]
+
+    # --- CreateRootTask ---
+    # Only the OS-root principal may mint one, and the root task's
+    # principal IS the OS-root principal -- so the refusal is reached
+    # by a caller that is not the root task.
+    cases.append(case(
+        "kernel.create-root-task-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "CreateRootTask"}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.create-root-task-permission-denied",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "CreateRootTask", "caller": "child"},
+        },
+        refuse("permission_denied"),
+    ))
+    cases.append(case(
+        "kernel.create-root-task-accepts",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "CreateRootTask", "run_id": 1, "session_id": 1}},
+        accept(),
+    ))
+
+    # --- CreateTask ---
+    # The root principal holds TASK_CREATE; a NON_ROOT principal does
+    # not, so the refusal is reached by the child.
+    cases.append(case(
+        "kernel.create-task-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "CreateTask", "class": "Agent"}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.create-task-permission-denied",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "CreateTask", "caller": "child", "class": "Agent"},
+        },
+        refuse("permission_denied"),
+    ))
+    cases.append(case(
+        "kernel.create-task-accepts",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "CreateTask", "class": "Agent"}},
+        accept(),
+    ))
+
+    # --- SpawnChildTask ---
+    # The caller must NOT be the root task, must be Running, and must
+    # hold an OS-root principal.  A SERVICE task does all three.
+    cases.append(case(
+        "kernel.spawn-child-task-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "SpawnChildTask"}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.spawn-child-task-refused-for-root",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "SpawnChildTask"}},
+        refuse("permission_denied"),
+    ))
+    cases.append(case(
+        "kernel.spawn-child-task-accepts",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                service,
+                {"op": "StartTask", "caller": 1, "target": "service"},
+            ],
+            "call": {"op": "SpawnChildTask", "caller": "service", "bind": "grandchild"},
+        },
+        accept(),
+    ))
+
+    # --- StartTask ---
+    cases.append(case(
+        "kernel.start-task-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "StartTask", "task": 1}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.start-task-not-found",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "StartTask", "task": 4242}},
+        refuse("task_not_found"),
+    ))
+    # The root task is already Running, so starting it is a STATE
+    # refusal: the check order is capability, then existence, then state.
+    cases.append(case(
+        "kernel.start-task-invalid-state",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "StartTask", "task": 1}},
+        refuse("invalid_task_state"),
+    ))
+    cases.append(case(
+        "kernel.start-task-accepts-ready-child",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [child],
+            "call": {"op": "StartTask", "caller": 1, "target": "child"},
+        },
+        accept(),
+    ))
+
+    # --- InspectTask ---
+    cases.append(case(
+        "kernel.inspect-task-not-found",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "InspectTask", "task": 4242}},
+        refuse("task_not_found"),
+    ))
+    # A NON_ROOT principal holds TASK_INSPECT_SELF but not
+    # TASK_INSPECT_ANY, so it may inspect itself and not another task.
+    cases.append(case(
+        "kernel.inspect-task-permission-denied",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                child,
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "bind": "other"},
+            ],
+            "call": {"op": "InspectTask", "caller": "child", "target": "other"},
+        },
+        refuse("permission_denied"),
+    ))
+    cases.append(case(
+        "kernel.inspect-task-accepts-root",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "InspectTask", "task": 1}},
+        accept(),
+    ))
+    cases.append(case(
+        "kernel.inspect-task-accepts-self",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "InspectTask", "caller": "child", "target": "child"},
+        },
+        accept(),
+    ))
+
+    # --- TerminateTask ---
+    cases.append(case(
+        "kernel.terminate-task-root-protected",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "TerminateTask", "task": 1}},
+        refuse("root_protected"),
+    ))
+    cases.append(case(
+        "kernel.terminate-task-not-found",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "TerminateTask", "task": 4242}},
+        refuse("task_not_found"),
+    ))
+    # A NON_ROOT principal does not hold TASK_TERMINATE_ANY.
+    cases.append(case(
+        "kernel.terminate-task-permission-denied",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                child,
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "bind": "other"},
+            ],
+            "call": {"op": "TerminateTask", "caller": "child", "target": "other"},
+        },
+        refuse("permission_denied"),
+    ))
+    cases.append(case(
+        "kernel.terminate-task-accepts-child",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [child],
+            "call": {"op": "TerminateTask", "caller": 1, "target": "child"},
+        },
+        accept(),
+    ))
+
+    # --- ReapTask ---
+    # The root principal holds TASK_REAP_ANY; a NON_ROOT principal does
+    # not, so the permission refusal is reached by the child.
+    cases.append(case(
+        "kernel.reap-task-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "ReapTask", "task": 1}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.reap-task-root-protected",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "ReapTask", "task": 1}},
+        refuse("root_protected"),
+    ))
+    cases.append(case(
+        "kernel.reap-task-not-found",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "ReapTask", "task": 4242}},
+        refuse("task_not_found"),
+    ))
+    cases.append(case(
+        "kernel.reap-task-permission-denied",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "ReapTask", "caller": "child", "target": "child"},
+        },
+        refuse("permission_denied"),
+    ))
+    # Reaping a task that has not finished is a STATE refusal.
+    cases.append(case(
+        "kernel.reap-task-invalid-state",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [child],
+            "call": {"op": "ReapTask", "caller": 1, "target": "child"},
+        },
+        refuse("invalid_task_state"),
+    ))
+    cases.append(case(
+        "kernel.reap-task-accepts-finished-task",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                child,
+                {"op": "TerminateTask", "caller": 1, "target": "child"},
+            ],
+            "call": {"op": "ReapTask", "caller": 1, "target": "child"},
+        },
+        accept(),
+    ))
+
+    # --- WaitChild ---
+    # The caller must not be the root task, must be Running, and the
+    # target must be the caller's OWN child.
+    cases.append(case(
+        "kernel.wait-child-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "WaitChild", "task": 1}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.wait-child-refused-for-root",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "WaitChild", "task": 1}},
+        refuse("permission_denied"),
+    ))
+    cases.append(case(
+        "kernel.wait-child-not-found",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "WaitChild", "task": 4242}},
+        refuse("task_not_found"),
+    ))
+    # A task that is not the caller's child is refused: the parent's
+    # identity is part of the wait, not a hint.
+    cases.append(case(
+        "kernel.wait-child-not-own-child",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                child,
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "bind": "other"},
+            ],
+            "call": {"op": "WaitChild", "caller": "child", "target": "other"},
+        },
+        refuse("permission_denied"),
+    ))
+    cases.append(case(
+        "kernel.wait-child-accepts-finished-child",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                service,
+                {"op": "StartTask", "caller": 1, "target": "service"},
+                {"op": "SpawnChildTask", "caller": "service", "bind": "grandchild"},
+                {"op": "TerminateTask", "caller": "service", "target": "grandchild"},
+            ],
+            "call": {"op": "WaitChild", "caller": "service", "target": "grandchild"},
+        },
+        accept(),
+    ))
+
+    # --- ExitSelf ---
+    cases.append(case(
+        "kernel.exit-self-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "ExitSelf", "task": 1}},
+        refuse("invalid_caller"),
+    ))
+    # The root task is protected from every terminal transition.
+    cases.append(case(
+        "kernel.exit-self-root-protected",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "ExitSelf", "task": 1}},
+        refuse("root_protected"),
+    ))
+    cases.append(case(
+        "kernel.exit-self-accepts-child",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "ExitSelf", "caller": "child"},
+        },
+        accept(),
+    ))
+
+    # --- YieldSelf ---
+    cases.append(case(
+        "kernel.yield-self-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "YieldSelf", "task": 1}},
+        refuse("invalid_caller"),
+    ))
+    # The root principal holds TASK_YIELD_SELF but the root task is
+    # protected, so it never leaves Running.  The check order is
+    # capability, then root-protection, then state.
+    cases.append(case(
+        "kernel.yield-self-root-protected",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "YieldSelf", "task": 1}},
+        refuse("root_protected"),
+    ))
+    # A Ready task is not Running, so the yield is a STATE refusal.
+    cases.append(case(
+        "kernel.yield-self-invalid-state",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [child],
+            "call": {"op": "YieldSelf", "caller": "child"},
+        },
+        refuse("invalid_task_state"),
+    ))
+    cases.append(case(
+        "kernel.yield-self-accepts-running-child",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "YieldSelf", "caller": "child"},
+        },
+        accept(),
+    ))
+
+    # --- FaultSelf ---
+    cases.append(case(
+        "kernel.fault-self-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "FaultSelf", "task": 1}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.fault-self-root-protected",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "FaultSelf", "task": 1}},
+        refuse("root_protected"),
+    ))
+    cases.append(case(
+        "kernel.fault-self-accepts-child",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "FaultSelf", "caller": "child"},
+        },
+        accept(),
+    ))
+
+    # --- SendMessage ---
+    # The root principal does NOT hold IPC_SEND, so a send BY root is a
+    # permission refusal; and the root task may not be the TARGET
+    # either.
+    cases.append(case(
+        "kernel.send-message-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "SendMessage", "task": 1}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.send-message-refused-for-root",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "SendMessage", "caller": 1, "target": "child"},
+        },
+        refuse("permission_denied"),
+    ))
+    cases.append(case(
+        "kernel.send-message-not-found",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "SendMessage", "task": 4242}},
+        refuse("task_not_found"),
+    ))
+    # The sender and the recipient must share a parent, a run and a
+    # session.  A task with a different run id is refused.
+    cases.append(case(
+        "kernel.send-message-run-must-match",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "run_id": 7,
+                 "session_id": 9, "bind": "sender"},
+                {"op": "StartTask", "caller": 1, "target": "sender"},
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "run_id": 8,
+                 "session_id": 9, "bind": "recipient"},
+                {"op": "StartTask", "caller": 1, "target": "recipient"},
+            ],
+            "call": {"op": "SendMessage", "caller": "sender", "target": "recipient"},
+        },
+        refuse("permission_denied"),
+    ))
+    # The mailbox holds eight messages; the ninth is refused.
+    cases.append(case(
+        "kernel.send-message-ipc-queue-full",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "run_id": 7,
+                 "session_id": 9, "bind": "sender"},
+                {"op": "StartTask", "caller": 1, "target": "sender"},
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "run_id": 7,
+                 "session_id": 9, "bind": "recipient"},
+                {"op": "StartTask", "caller": 1, "target": "recipient"},
+                {"op": "SendMessage", "caller": "sender", "target": "recipient",
+                 "repeat": 8},
+            ],
+            "call": {"op": "SendMessage", "caller": "sender", "target": "recipient"},
+        },
+        refuse("ipc_queue_full"),
+    ))
+    cases.append(case(
+        "kernel.send-message-accepts",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "run_id": 7,
+                 "session_id": 9, "bind": "sender"},
+                {"op": "StartTask", "caller": 1, "target": "sender"},
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "run_id": 7,
+                 "session_id": 9, "bind": "recipient"},
+                {"op": "StartTask", "caller": 1, "target": "recipient"},
+            ],
+            "call": {"op": "SendMessage", "caller": "sender", "target": "recipient"},
+        },
+        accept(),
+    ))
+
+    # --- ReceiveMessage ---
+    # The root principal does NOT hold IPC_RECEIVE.
+    cases.append(case(
+        "kernel.receive-message-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "ReceiveMessage"}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.receive-message-permission-denied",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "ReceiveMessage", "task": 1}},
+        refuse("permission_denied"),
+    ))
+    # An empty mailbox BLOCKS the caller; that is a success, not a
+    # refusal: the kernel's reply is TaskBlocked.
+    cases.append(case(
+        "kernel.receive-message-accepts-and-blocks",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "ReceiveMessage", "caller": "child"},
+        },
+        accept(),
+    ))
+
+    # --- SleepSelf ---
+    # The root principal does NOT hold TASK_SLEEP_SELF.
+    cases.append(case(
+        "kernel.sleep-self-invalid-caller",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 9999, "call": {"op": "SleepSelf", "ticks": 5}},
+        refuse("invalid_caller"),
+    ))
+    cases.append(case(
+        "kernel.sleep-self-permission-denied",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {"caller_task": 1, "call": {"op": "SleepSelf", "ticks": 5}},
+        refuse("permission_denied"),
+    ))
+    # A zero-tick sleep would not sleep at all, so it is a STATE
+    # refusal.
+    cases.append(case(
+        "kernel.sleep-self-invalid-state",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "SleepSelf", "caller": "child", "ticks": 0},
+        },
+        refuse("invalid_task_state"),
+    ))
+    cases.append(case(
+        "kernel.sleep-self-accepts",
+        "operation",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": started_child,
+            "call": {"op": "SleepSelf", "caller": "child", "ticks": 5},
+        },
+        accept(),
+    ))
+
+    # --- The capacity refusals ---
+    # The audit ledger holds 256 records and the kernel fails CLOSED
+    # when it is exhausted.  The boot itself consumes one record, so
+    # 255 further dispatches fill it.
+    cases.append(case(
+        "kernel.audit-full",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                {"op": "InspectTask", "caller": 1, "target": 1, "repeat": 255},
+            ],
+            "call": {"op": "InspectTask", "caller": 1, "target": 1},
+        },
+        refuse("audit_full"),
+    ))
+    # The task table holds 64 tasks; the root task is one of them, so
+    # 63 further tasks fill it.
+    cases.append(case(
+        "kernel.task-table-full",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "repeat": 63},
+            ],
+            "call": {"op": "CreateTask", "caller": 1, "class": "Agent"},
+        },
+        refuse("task_table_full"),
+    ))
+
+    # ------------------------------------------------------------------
+    # The contract's operation table names fourteen operations for the
+    # two authorization surfaces.  The first slice exercised six of
+    # them; the other eight had NO case, so their codes were in the
+    # registry but unmeasured.  Each is exercised here.
+    # ------------------------------------------------------------------
+
+    # sign_authorization / sign_binding: a valid document is signed; a
+    # document the validator refuses is refused by the SAME validator,
+    # so the case carries the validator's code.
+    cases.append(case(
+        "operation.sign-authorization.accepts",
+        "operation",
+        "sign_authorization",
+        "python-host",
+        with_secret(BASE_AUTH),
+        accept(),
+    ))
+    cases.append(case(
+        "operation.sign-binding.accepts",
+        "operation",
+        "sign_binding",
+        "python-host",
+        with_secret(BASE_BINDING),
+        accept(),
+    ))
+    cases.append(case(
+        "reason-code.sign-authorization-secret-invalid",
+        "reason_code",
+        "sign_authorization",
+        "python-host",
+        {"document": BASE_AUTH, "secret": ""},
+        refuse("secret_invalid"),
+    ))
+    cases.append(case(
+        "reason-code.sign-binding-secret-invalid",
+        "reason_code",
+        "sign_binding",
+        "python-host",
+        {"document": BASE_BINDING, "secret": ""},
+        refuse("secret_invalid"),
+    ))
+    cases.append(case(
+        "reason-code.sign-authorization-refuses-invalid-document",
+        "reason_code",
+        "sign_authorization",
+        "python-host",
+        with_secret(auth(expires_at=0)),
+        refuse("expires_at_not_positive"),
+    ))
+
+    # verify_authorization / verify_binding: a real token verifies; a
+    # token whose signature does not match does not; a token that is not
+    # two segments is malformed.
+    cases.append(case(
+        "operation.verify-authorization.accepts",
+        "operation",
+        "verify_authorization",
+        "python-host",
+        {
+            "token": sign(BASE_AUTH),
+            "secret": TEST_SECRET.decode("ascii"),
+            "now": 1600000000,
+        },
+        accept(),
+    ))
+    cases.append(case(
+        "operation.verify-binding.accepts",
+        "operation",
+        "verify_binding",
+        "python-host",
+        {
+            "token": sign(BASE_BINDING),
+            "secret": TEST_SECRET.decode("ascii"),
+            "now": 1600000000,
+        },
+        accept(),
+    ))
+    cases.append(case(
+        "reason-code.verify-authorization-signature-mismatch",
+        "reason_code",
+        "verify_authorization",
+        "python-host",
+        {
+            "token": sign(BASE_AUTH, b"a-different-secret"),
+            "secret": TEST_SECRET.decode("ascii"),
+            "now": 1600000000,
+        },
+        refuse("signature_mismatch"),
+    ))
+    cases.append(case(
+        "reason-code.verify-binding-signature-mismatch",
+        "reason_code",
+        "verify_binding",
+        "python-host",
+        {
+            "token": sign(BASE_BINDING, b"a-different-secret"),
+            "secret": TEST_SECRET.decode("ascii"),
+            "now": 1600000000,
+        },
+        refuse("signature_mismatch"),
+    ))
+    cases.append(case(
+        "reason-code.verify-authorization-token-malformed",
+        "reason_code",
+        "verify_authorization",
+        "python-host",
+        {
+            "token": "not-a-token",
+            "secret": TEST_SECRET.decode("ascii"),
+            "now": 1600000000,
+        },
+        refuse("token_malformed"),
+    ))
+    cases.append(case(
+        "reason-code.verify-binding-token-malformed",
+        "reason_code",
+        "verify_binding",
+        "python-host",
+        {
+            "token": "not-a-token",
+            "secret": TEST_SECRET.decode("ascii"),
+            "now": 1600000000,
+        },
+        refuse("token_malformed"),
+    ))
+    cases.append(case(
+        "reason-code.verify-authorization-expired",
+        "reason_code",
+        "verify_authorization",
+        "python-host",
+        {
+            "token": sign(BASE_AUTH),
+            "secret": TEST_SECRET.decode("ascii"),
+            "now": 1700000001,
+        },
+        refuse("authorization_expired"),
+    ))
+    # A token whose PAYLOAD is not JSON is refused by the decoder.  The
+    # token is signed correctly, so only the payload is wrong.
+    cases.append(case(
+        "reason-code.verify-authorization-json-invalid",
+        "reason_code",
+        "verify_authorization",
+        "python-host",
+        {
+            "token": sign_text(b"this is not json"),
+            "secret": TEST_SECRET.decode("ascii"),
+            "now": 1600000000,
+        },
+        refuse("json_invalid"),
+    ))
+    cases.append(case(
+        "reason-code.verify-binding-json-invalid",
+        "reason_code",
+        "verify_binding",
+        "python-host",
+        {
+            "token": sign_text(b"this is not json"),
+            "secret": TEST_SECRET.decode("ascii"),
+            "now": 1600000000,
+        },
+        refuse("json_invalid"),
+    ))
+
+    # authorize_run: the operation that binds a run to a verified
+    # binding under a host policy.  Its refusals are the ones the
+    # contract's registry names for it.
+    #
+    # The binding is named by its TOKEN and the moment it was verified,
+    # because that is the real flow: the host verifies the binding at
+    # one moment and authorizes the run at another.  The two moments are
+    # separate on purpose -- the binding-expiry refusal is only
+    # reachable when the second moment is later than the first.
+    verified_binding = {
+        "token": sign(BASE_BINDING),
+        "secret": TEST_SECRET.decode("ascii"),
+        "now": 1600000000,
+    }
+    cases.append(case(
+        "operation.authorize-run.accepts",
+        "operation",
+        "authorize_run",
+        "python-host",
+        {
+            "run": BASE_RUN,
+            "binding": verified_binding,
+            "policy": {"revision": "rev-001", "actor_capabilities": {"actor-001": ["read"]}},
+            "now": 1600000000,
+            "secret": TEST_SECRET.decode("ascii"),
+        },
+        accept(),
+    ))
+    cases.append(case(
+        "reason-code.authorize-run-binding-required",
+        "reason_code",
+        "authorize_run",
+        "python-host",
+        {
+            "run": BASE_RUN,
+            "binding": {"document": None, "verified": False},
+            "policy": {"revision": "rev-001", "actor_capabilities": {"actor-001": ["read"]}},
+            "now": 1600000000,
+            "secret": TEST_SECRET.decode("ascii"),
+        },
+        refuse("binding_required"),
+    ))
+    cases.append(case(
+        "reason-code.authorize-run-binding-claims-invalid",
+        "reason_code",
+        "authorize_run",
+        "python-host",
+        {
+            "run": BASE_RUN,
+            "binding": {"document": {"run_id": "run-001"}, "verified": True},
+            "policy": {"revision": "rev-001", "actor_capabilities": {"actor-001": ["read"]}},
+            "now": 1600000000,
+            "secret": TEST_SECRET.decode("ascii"),
+        },
+        refuse("binding_claims_invalid"),
+    ))
+    cases.append(case(
+        "reason-code.authorize-run-binding-expired",
+        "reason_code",
+        "authorize_run",
+        "python-host",
+        {
+            "run": BASE_RUN,
+            "binding": verified_binding,
+            "policy": {"revision": "rev-001", "actor_capabilities": {"actor-001": ["read"]}},
+            "now": 1700000001,
+            "secret": TEST_SECRET.decode("ascii"),
+        },
+        refuse("binding_expired"),
+    ))
+    cases.append(case(
+        "reason-code.authorize-run-binding-mismatch",
+        "reason_code",
+        "authorize_run",
+        "python-host",
+        {
+            "run": run(run_id="run-002"),
+            "binding": verified_binding,
+            "policy": {"revision": "rev-001", "actor_capabilities": {"actor-001": ["read"]}},
+            "now": 1600000000,
+            "secret": TEST_SECRET.decode("ascii"),
+        },
+        refuse("binding_mismatch"),
+    ))
+    cases.append(case(
+        "reason-code.authorize-run-actor-not-authorized",
+        "reason_code",
+        "authorize_run",
+        "python-host",
+        {
+            "run": BASE_RUN,
+            "binding": verified_binding,
+            "policy": {"revision": "rev-001", "actor_capabilities": {"actor-999": ["read"]}},
+            "now": 1600000000,
+            "secret": TEST_SECRET.decode("ascii"),
+        },
+        refuse("actor_not_authorized"),
+    ))
+    cases.append(case(
+        "reason-code.authorize-run-capability-not-authorized",
+        "reason_code",
+        "authorize_run",
+        "python-host",
+        {
+            "run": run(requested_capabilities=["write"]),
+            "binding": verified_binding,
+            "policy": {"revision": "rev-001", "actor_capabilities": {"actor-001": ["read"]}},
+            "now": 1600000000,
+            "secret": TEST_SECRET.decode("ascii"),
+        },
+        refuse("capability_not_authorized"),
+    ))
+    cases.append(case(
+        "reason-code.authorize-run-grant-ttl-invalid",
+        "reason_code",
+        "authorize_run",
+        "python-host",
+        {
+            "run": BASE_RUN,
+            "binding": verified_binding,
+            "policy": {"revision": "rev-001", "actor_capabilities": {"actor-001": ["read"]}},
+            "now": 1600000000,
+            "secret": TEST_SECRET.decode("ascii"),
+            "grant_ttl_seconds": 0,
+        },
+        refuse("grant_ttl_invalid"),
+    ))
+
+    # validate_revision and validate_schema_version: the policy
+    # document's own identity rules.
+    cases.append(case(
+        "reason-code.revision-not-string",
+        "reason_code",
+        "validate_revision",
+        "python-host",
+        7,
+        refuse("revision_not_string"),
+    ))
+    cases.append(case(
+        "reason-code.revision-too-long",
+        "reason_code",
+        "validate_revision",
+        "python-host",
+        "r" * 129,
+        refuse("revision_too_long"),
+    ))
+    cases.append(case(
+        "reason-code.schema-version-malformed",
+        "reason_code",
+        "validate_schema_version",
+        "python-host",
+        7,
+        refuse("schema_version_malformed"),
+    ))
+    cases.append(case(
+        "reason-code.schema-version-mismatch",
+        "reason_code",
+        "validate_schema_version",
+        "python-host",
+        "northstar.policy.v99",
+        refuse("schema_version_mismatch"),
+    ))
+    cases.append(case(
+        "reason-code.canonical-json-not-object",
+        "reason_code",
+        "canonical_json",
+        "python-host",
+        "a string",
+        refuse("canonical_json_not_object"),
     ))
 
     return cases

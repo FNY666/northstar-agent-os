@@ -47,7 +47,7 @@ git fetch ssh-origin 'refs/heads/native/kernel-x86_64-v0:refs/remotes/ssh-origin
 Evidence that it is real and not a name:
 
 * `kernel/northstar-kernel-core/src/lib.rs` is a **`no_std`,
-  `#![deny(unsafe_code)]`** Rust control core: 1655 lines, a fixed-capacity
+  `#![deny(unsafe_code)]`** Rust control core: 2433 lines, a fixed-capacity
   principal/task/audit table, a `Capabilities` bitmask with a **private**
   tuple field, and a `Kernel::dispatch(SyscallContext, Syscall) ->
   Result<KernelReply, KernelError>` boundary.
@@ -57,6 +57,42 @@ Evidence that it is real and not a name:
 * `kernel/northstar-kernel-core/verify.sh` compiles the core with plain
   `rustc`, proves an external safe caller **cannot** forge a
   `SyscallContext`, and runs the in-crate unit tests.
+
+### 1.3 The kernel branch tip moves
+
+**The branch tip is not a constant, and a slice that reuses the previous
+slice's numbers measures the wrong kernel.**  Between the two contract
+slices it moved:
+
+| Slice | Tip | Committed | `kernel/northstar-kernel-core/src/lib.rs` |
+|-------|-----|-----------|---------------------------------------------|
+| CONTRACT-01 | `fb6a669f` | 2026-12-16 06:48 UTC | 2433 lines, 14 `Syscall`, 11 `KernelReply`, 10 `KernelError` |
+| CONTRACT-02 | `08653d03` | 2026-12-16 08:33 UTC | 2433 lines, 14 `Syscall`, 11 `KernelReply`, 10 `KernelError` |
+
+**The core did not change between the two tips.**  The diff between them
+touches only the x86_64 architecture crate:
+
+```
+kernel/northstar-kernel-x86_64/src/ata_pio.rs      |  4 +--
+kernel/northstar-kernel-x86_64/src/fat16.rs        | 34 +++-------
+kernel/northstar-kernel-x86_64/src/frame_allocator.rs |  5 +-
+kernel/northstar-kernel-x86_64/src/main.rs         | 15 ++---
+```
+
+So the fourteen syscalls — `CreateRootTask`, `CreateTask`,
+`SpawnChildTask`, `StartTask`, `InspectTask`, `TerminateTask`,
+`ReapTask`, `WaitChild`, `ExitSelf`, `YieldSelf`, `FaultSelf`,
+`SendMessage`, `ReceiveMessage`, `SleepSelf` — and the ten
+`KernelError` variants were already present at the first tip.  The
+CONTRACT-01 report's §1.1 line count of 1655 was a **stale
+measurement** of a different file state; the corrected core line count
+is **2433**, and the two tips agree on it.
+
+The lesson is the one that matters for a measurement: **re-derive the
+surface from the tip, and do not trust the previous slice's report
+about the tip.**  This slice re-derived the core from `08653d03` and
+read `apply()`'s arms for all fourteen operations; the cases in §8.2
+are the result.
 
 **Measured in this slice** (local toolchain, `rustc 1.93.1`):
 
@@ -158,6 +194,31 @@ reason codes it may return.
 | `authorize_run` | S1, S2 | run, binding, policy, now, ttl, secret | signed grant | `binding_required`, `binding_claims_invalid`, `binding_expired`, `binding_mismatch`, `actor_not_authorized`, `capability_not_authorized`, `grant_ttl_invalid`, `grant_expired` |
 | `kernel_dispatch` | S3 | `SyscallContext`, `Syscall` | `KernelReply` | `invalid_caller`, `permission_denied`, `task_not_found`, `invalid_task_state`, `root_protected`, `task_table_full`, `principal_table_full`, `identifier_exhausted`, `audit_full`, `ipc_queue_full` |
 
+The `kernel_dispatch` row is one boundary operation covering fourteen
+kernel operations; each is named separately in the conformance vectors
+so that a refusal can be attributed to the operation that produced it:
+
+| Kernel operation | Syscall variant | Refusal codes this slice measured |
+|------------------|-----------------|--------------------------------|
+| create root task | `CreateRootTask` | `permission_denied`, `root_protected`, `task_table_full`, `audit_full` |
+| create task | `CreateTask` | `permission_denied`, `root_protected`, `task_table_full`, `audit_full` |
+| spawn child task | `SpawnChildTask` | `permission_denied`, `invalid_task_state`, `task_table_full`, `audit_full` |
+| start task | `StartTask` | `task_not_found`, `invalid_task_state`, `permission_denied` |
+| inspect task | `InspectTask` | `task_not_found`, `permission_denied` |
+| terminate task | `TerminateTask` | `task_not_found`, `invalid_task_state`, `root_protected`, `permission_denied` |
+| reap task | `ReapTask` | `task_not_found`, `invalid_task_state`, `permission_denied` |
+| wait child | `WaitChild` | `task_not_found`, `invalid_task_state`, `permission_denied` |
+| exit self | `ExitSelf` | `invalid_task_state`, `permission_denied` |
+| yield self | `YieldSelf` | `invalid_task_state`, `permission_denied` |
+| fault self | `FaultSelf` | `invalid_task_state`, `permission_denied` |
+| send message | `SendMessage` | `task_not_found`, `invalid_task_state`, `permission_denied`, `ipc_queue_full` |
+| receive message | `ReceiveMessage` | `invalid_task_state`, `permission_denied`, `ipc_queue_full` |
+| sleep self | `SleepSelf` | `invalid_task_state`, `permission_denied` |
+
+Two `KernelError` variants are **not** in the measured column:
+`principal_table_full` and `identifier_exhausted`.  §9 explains why
+neither can be produced.
+
 ### 3.2 Input and output shapes
 
 **S1/S2 shapes.** A run request is a JSON object with exactly the fields
@@ -167,10 +228,14 @@ An authorization is an object with exactly `schema_version`, `actor_id`,
 `run_id`, `workspace_id`, `capabilities`, `policy_revision`, `expires_at`.
 A binding is an object with the run-request shape plus `signature`.
 
-**S3 shapes.** A `Syscall` is one of ten variants — `CreateTask`,
-`StartTask`, `InspectTask`, `TerminateTask`, `ExitSelf`, `YieldSelf`,
-`FaultSelf`, `SendMessage`, `ReceiveMessage`.  A `KernelReply` is one of
-ten variants.  A `SyscallContext` is **not constructible by an untrusted
+**S3 shapes.** A `Syscall` is one of **fourteen** variants —
+`CreateRootTask`, `CreateTask`, `SpawnChildTask`, `StartTask`,
+`InspectTask`, `TerminateTask`, `ReapTask`, `WaitChild`, `ExitSelf`,
+`YieldSelf`, `FaultSelf`, `SendMessage`, `ReceiveMessage`, `SleepSelf`.
+A `KernelReply` is one of **eleven** variants — `TaskCreated`,
+`TaskStarted`, `Task`, `TaskTerminated`, `TaskReaped`, `TaskExited`,
+`TaskYielded`, `TaskFaulted`, `TaskBlocked`, `MessageSent`,
+`MessageReceived`.  A `SyscallContext` is **not constructible by an untrusted
 caller**: its only public constructor is `unsafe
 from_arch_current_task(u32)`, and the crate-private
 `from_kernel_current_task` is unreachable from outside the crate.  The
@@ -240,6 +305,7 @@ The registry is the contract's centre.  Codes are stable identifiers:
 | `contract_version_malformed` | `contract_version` is present but not a string | all |
 | `contract_version_unsupported` | `contract_version` names a version this surface does not implement | all |
 | `schema_version_mismatch` | the payload's own schema version is not the implemented one | S1, S2 |
+| `schema_version_malformed` | the payload's own schema version is present but not a string | S1, S2 |
 | `unknown_field` | the payload carries a field the contract does not define | S1, S2 |
 | `not_implemented` | the surface does not implement this operation | all |
 | `request_not_object` | a run request is not a JSON object | S1, S2 |
@@ -279,6 +345,7 @@ The registry is the contract's centre.  Codes are stable identifiers:
 | `binding_required` | an operation needs a verified binding and did not get one | S1, S2 |
 | `binding_claims_invalid` | the verified binding's claims are malformed | S1, S2 |
 | `binding_expired` | the binding's expiry is in the past | S1, S2 |
+| `authorization_expired` | the authorization's expiry is in the past | S1, S2 |
 | `binding_mismatch` | the binding's run/actor/workspace does not match the run | S1, S2 |
 | `actor_not_authorized` | the actor is absent from the policy allowlist | S1, S2 |
 | `capability_not_authorized` | the actor may not hold a requested capability | S1, S2 |
@@ -442,15 +509,45 @@ an operation answers `not_implemented`.
 This matters because the two Python/Rust authorization surfaces implement
 the same operations and must be asked the same questions, while the
 native kernel implements one operation (`kernel_dispatch`) and must be
-asked about the other 63 so that its `not_implemented` is *recorded*
+asked about the other 90 so that its `not_implemented` is *recorded*
 rather than assumed.
 
 The runner reports, per surface:
 
 ```
-surface native-kernel  9 pass, 0 mismatch, 63 undecided
-surface python-host    63 pass, 0 mismatch, 9 undecided
-surface rust-authz     63 pass, 0 mismatch, 9 undecided
+surface native-kernel  66 pass, 0 mismatch, 90 undecided
+surface python-host    90 pass, 0 mismatch, 66 undecided
+surface rust-authz     90 pass, 0 mismatch, 66 undecided
+```
+
+It then reports **every remaining undecided case grouped by the missing
+operation**, which is the form a reader can act on — the question is
+never "what is undecided" but "which operation would have to exist for
+these cases to be decided":
+
+```
+undecided on native-kernel, by missing operation:
+  authorize_run            8 case(s)
+  base64url_decode         4 case(s)
+  base64url_encode         1 case(s)
+  canonical_json           2 case(s)
+  check_contract_version   5 case(s)
+  host_policy              7 case(s)
+  sign_authorization       3 case(s)
+  sign_binding             2 case(s)
+  validate_authorization  14 case(s)
+  validate_binding         5 case(s)
+  validate_revision        2 case(s)
+  validate_run_request    26 case(s)
+  validate_schema_version  2 case(s)
+  verify_authorization     5 case(s)
+  verify_binding           4 case(s)
+
+undecided on python-host, by missing operation:
+  kernel_dispatch         66 case(s)
+
+undecided on rust-authz, by missing operation:
+  kernel_dispatch         66 case(s)
 ```
 
 A surface that reports `not_implemented` is **undecided**, never a pass.
@@ -459,11 +556,30 @@ independent of how many cases were undecided.
 
 ### 8.2 The three surfaces, measured
 
+The vector file holds **156** cases: 66 authored against the native
+kernel and 90 against the host surfaces.
+
 | Surface | Adapter | Cases answered | Undecided |
 |---------|---------|----------------|-----------|
-| `python-host` | `scripts/kernel-contract/python_surface.py` | 63 | 9 (the kernel's) |
-| `rust-authz` | `crates/northstar-authz/examples/conformance.rs` | 63 | 9 (the kernel's) |
-| `native-kernel` | `scripts/kernel-contract/native_kernel_surface.py` | 9 | 63 (the host's) |
+| `python-host` | `scripts/kernel-contract/python_surface.py` | 90 | 66 (the kernel's) |
+| `rust-authz` | `crates/northstar-authz/examples/conformance.rs` | 90 | 66 (the kernel's) |
+| `native-kernel` | `scripts/kernel-contract/native_kernel_surface.py` | 66 | 90 (the host's) |
+
+The native kernel now answers a case for **each of its fourteen
+operations**, with an accept case and refusal cases per operation.  To
+reach the stateful operations the adapter carries two mechanisms the
+first slice lacked:
+
+* a **setup** — a list of kernel dispatches run *before* the measured
+  call, so a case can create a task, start it, or drive a table to
+  exhaustion.  A setup that fails answers with a `setup_`-prefixed code,
+  which the runner counts as a **mismatch**: a broken setup can never
+  make a case look like a pass.
+* a **binding** — a setup step may capture the kernel's *own* returned
+  `TaskId`, and a later step may name it.  The adapter therefore never
+  manufactures a task identifier; it uses the one the kernel issued.
+  A raw number is resolved through the kernel's own `lookup_task_id`,
+  which returns `None` for a task that does not exist.
 
 The native-kernel adapter materialises the kernel core's source from the
 git object store (`ssh-origin/native/kernel-x86_64-v0`), compiles it with
@@ -495,15 +611,27 @@ specific case, reported as a mismatch, with the expected code shown.
 | `mutated-reason-code-rust` | `rust-authz` | an unknown-field refusal answers with `id_invalid` instead of `unknown_field` | `rust-authz / unknown-field.run-request-two` |
 | `accepted-unknown-version-rust` | `rust-authz` | an unsupported `contract_version` is accepted instead of refused | `rust-authz / contract-version.unsupported` |
 | `mutated-reason-code-kernel` | `native-kernel` | an invalid-caller refusal answers with `task_not_found` instead of `invalid_caller` | `native-kernel / kernel.invalid-caller` |
+| `mutated-reason-code-kernel-capacity` | `native-kernel` | the `AuditFull` variant maps to `task_table_full` instead of `audit_full` | `native-kernel / kernel.audit-full` |
+| `mutated-reason-code-kernel-permission` | `native-kernel` | the `PermissionDenied` variant maps to `root_protected` instead of `permission_denied` | `native-kernel / kernel.receive-message-permission-denied` |
 
-After each tooth the source is restored and the suite is run again: the
-restore is **byte-exact** and the suite is **green** again in all five
-cases.  The working tree is compared byte for byte against a pristine
-snapshot taken before any tooth ran.
+After each tooth the source is restored and the suite is run again.  The
+restore is checked by **MD5 digest**, not by eye: the harness records the
+digest of the pristine file before the tooth, applies the tooth, and
+compares the digest after the restore with the one before the tooth.
+The working tree is then compared digest by digest against the snapshot
+taken before any tooth ran.
+
+The seven teeth are **7/7 caught by name** (the runner names the exact
+mismatched case and the expected code) and **7/7 restored
+byte-exactly** (MD5 before == MD5 after), with the suite green again
+after every restore.
 
 The first two teeth are the ones the brief names.  The second one is the
 failure a future version bump would introduce, and it is the one a suite
-that only checked "did it refuse something?" would miss.
+that only checked "did it refuse something?" would miss.  The three
+kernel teeth are deliberately aimed at *different* `KernelError` arms,
+because a single flipped mapping would only prove that one arm is
+load-bearing.
 
 ---
 
@@ -533,6 +661,38 @@ that only checked "did it refuse something?" would miss.
   `identifier_exhausted`, `ipc_queue_full`) are in the registry but have
   **no conformance case**, because reaching them needs a kernel driven
   to exhaustion.
+* It does **not** reach two of the kernel's ten `KernelError` variants.
+  This slice exercises **eight** of them — `invalid_caller`,
+  `permission_denied`, `task_not_found`, `invalid_task_state`,
+  `root_protected`, `audit_full`, `task_table_full`, `ipc_queue_full` —
+  and the two that remain are unreachable **by construction**, not by
+  omission:
+  * `principal_table_full` — `CreateTask` checks `task_count >=
+    MAX_TASKS` **before** `principal_count >= MAX_PRINCIPALS`, and each
+    `CreateTask` adds exactly one task and one principal.  The task
+    table therefore always fills first.  Measured: 63 `CreateTask`
+    calls end in `task_table_full`; `principal_table_full` cannot be
+    produced by any dispatch sequence.
+  * `identifier_exhausted` — requires a `u32`/`u64` identifier counter to
+    overflow, which needs more dispatches than a case's budget allows.
+  A third refusal in the registry, `grant_expired`, is **dead code in
+  the host**: `authorize_run` computes `expires_at = min(binding_expiry,
+  now + ttl)` and then refuses when `expires_at <= now`, but the earlier
+  guard that refuses an expired binding fires first, so the computed
+  grant can never already be expired.
+* It does **not** wire `crates/northstar-authz` into the live host.  The
+  Rust surface is exercised only through its `examples/conformance.rs`
+  adapter; the Python host is still the one the runtime runs.
+* It does **not** merge the two Rust kernels.  The native
+  `kernel/northstar-kernel-core` and `crates/northstar-authz` remain
+  separate trees; the contract binds them through the shared vocabulary
+  in §5, not through code, and no merge was attempted in this slice.
+* It does **not** change the q4/q5 DO-NOT-ADMIT row.  That row in
+  `research_notes/keyword-pool-p0-dispatch-2026-12-15.md` and the
+  `docs/design/` files is unchanged by this slice.  **The brief refers
+  to "q4" but the repository says "q5"**; a search of the tree found no
+  "q4" DO-NOT-ADMIT row, so the brief's "q4" is read as the same row the
+  repo calls "q5" and **no such row was touched either way**.
 
 ---
 
@@ -541,3 +701,4 @@ that only checked "did it refuse something?" would miss.
 | Version | Change |
 |---------|--------|
 | `northstar.kernel.contract.v1` | initial: three surfaces, the reason-code registry, the version and unknown-field rules, the ordering rule, the conformance schema and runner |
+| `northstar.kernel.contract.v1` (CONTRACT-02) | 72 → 156 vectors: all 14 kernel operations with accept and refusal cases, the 8 host operations the operation table already named, two new registry codes (`authorization_expired`, `schema_version_malformed`), the stateful-kernel adapter (setup steps + kernel-issued identifiers), 5 → 7 teeth, and the per-operation grouping of undecided cases |

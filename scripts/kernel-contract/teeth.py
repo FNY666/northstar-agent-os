@@ -30,6 +30,7 @@ Usage::
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -124,6 +125,32 @@ TEETH: list[Tooth] = [
         expect_code="invalid_caller",
     ),
     Tooth(
+        name="mutated-reason-code-kernel-capacity",
+        surface="native-kernel",
+        description=(
+            "the native-kernel surface answers the audit-ledger-full "
+            "refusal with a different (plausible) code"
+        ),
+        relative_path="scripts/kernel-contract/native_kernel_surface.py",
+        old='KernelError::AuditFull => "audit_full",',
+        new='KernelError::AuditFull => "task_table_full",',
+        expect_case="kernel.audit-full",
+        expect_code="audit_full",
+    ),
+    Tooth(
+        name="mutated-reason-code-kernel-permission",
+        surface="native-kernel",
+        description=(
+            "the native-kernel surface answers a permission refusal with "
+            "a different (plausible) code"
+        ),
+        relative_path="scripts/kernel-contract/native_kernel_surface.py",
+        old='KernelError::PermissionDenied => "permission_denied",',
+        new='KernelError::PermissionDenied => "root_protected",',
+        expect_case="kernel.receive-message-permission-denied",
+        expect_code="permission_denied",
+    ),
+    Tooth(
         name="accepted-unknown-version-rust",
         surface="rust-authz",
         description=(
@@ -142,6 +169,17 @@ TEETH: list[Tooth] = [
 def pristine(root: Path, relative: str) -> str:
     """The file's bytes before any tooth touched it."""
     return (root / relative).read_text(encoding="utf-8")
+
+
+def digest_of(root: Path, relative: str) -> str:
+    """The file's MD5 digest.
+
+    The brief asks for the restore to be proven **byte-exact by md5**,
+    so the digest is what the harness records and compares -- not an
+    equality of the strings, which would hide a difference in the
+    encoding.
+    """
+    return hashlib.md5((root / relative).read_bytes()).hexdigest()
 
 
 def run_suite(root: Path, vectors: Path, workdir: Path) -> tuple[int, str]:
@@ -202,17 +240,20 @@ def main() -> int:
         return 2
 
     # The pristine snapshot of the WORKING TREE, taken before any tooth
-    # runs, so the final comparison is against the real tree.
+    # runs, so the final comparison is against the real tree.  The
+    # snapshot is the file's MD5 digest, which is what proves the
+    # restore was byte-exact.
     saved: dict[str, str] = {}
     for tooth in TEETH:
         if tooth.relative_path not in saved:
-            saved[tooth.relative_path] = pristine(ROOT, tooth.relative_path)
+            saved[tooth.relative_path] = digest_of(ROOT, tooth.relative_path)
 
     results: list[dict[str, Any]] = []
 
     for tooth in TEETH:
         path = tree / tooth.relative_path
         original = pristine(tree, tooth.relative_path)
+        original_digest = digest_of(tree, tooth.relative_path)
         if tooth.old not in original:
             print("TOOTH %s: the anchor is not in %s" % (tooth.name, tooth.relative_path))
             results.append({"name": tooth.name, "caught": False, "detail": "anchor missing"})
@@ -255,7 +296,8 @@ def main() -> int:
         # The restore must be exact: the file goes back to its pristine
         # bytes, and the suite is run again to prove it.
         path.write_text(original, encoding="utf-8")
-        restored_exactly = path.read_text(encoding="utf-8") == pristine(tree, tooth.relative_path)
+        restored_digest = digest_of(tree, tooth.relative_path)
+        restored_exactly = restored_digest == original_digest
 
         if tooth.surface == "rust-authz":
             subprocess.run(
@@ -284,6 +326,8 @@ def main() -> int:
                 "exit_code": code,
                 "detail": detail,
                 "restored_exactly": restored_exactly,
+                "md5_before": original_digest,
+                "md5_after": restored_digest,
                 "suite_green_after_restore": after_code == 0,
             }
         )
@@ -294,6 +338,8 @@ def main() -> int:
         print("  caught by:    %s" % (detail or "NOT CAUGHT"))
         print("  exit code:    %d (non-zero means the suite failed)" % code)
         print("  restored:     %s" % ("exactly" if restored_exactly else "NOT EXACTLY"))
+        print("  md5 before:   %s" % original_digest)
+        print("  md5 after:    %s" % restored_digest)
         print(
             "  green after:  %s"
             % ("yes" if after_code == 0 else "NO")
@@ -315,14 +361,16 @@ def main() -> int:
     # which says nothing about whether the tree changed.
     print("")
     mutated = []
-    for relative, original in saved.items():
-        current = (ROOT / relative).read_text(encoding="utf-8")
-        if current != original:
-            mutated.append(relative)
+    for relative, original_digest in saved.items():
+        current = digest_of(ROOT, relative)
+        if current != original_digest:
+            mutated.append("%s (%s != %s)" % (relative, current, original_digest))
     if mutated:
         print("WORKING TREE MUTATED: %s" % ", ".join(mutated))
         return 1
-    print("working tree unchanged (%d file(s) compared byte for byte)" % len(saved))
+    print("working tree unchanged (%d file(s) compared by md5)" % len(saved))
+    for relative in sorted(saved):
+        print("  %s  %s" % (saved[relative], relative))
 
     return 0 if caught == total else 1
 

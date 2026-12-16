@@ -256,6 +256,26 @@ def main() -> int:
             % (surface, counts["pass"], counts["mismatch"], counts["undecided"])
         )
 
+    # The remaining undecided, grouped by the OPERATION the surface does
+    # not implement.  A count alone says how much is undecided; the
+    # grouping says WHAT is undecided, and names the missing operation
+    # precisely -- which is the difference between a gap and an
+    # inconvenience.
+    for surface in surfaces:
+        missing: dict[str, list[str]] = {}
+        for case in cases:
+            if verdicts[surface].get(case["id"]) != "undecided":
+                continue
+            missing.setdefault(case["op"], []).append(case["id"])
+        if not missing:
+            continue
+        print("")
+        print("undecided on %s, by missing operation:" % surface)
+        for op in sorted(missing):
+            print("  %-24s %d case(s)" % (op, len(missing[op])))
+            for case_id in missing[op]:
+                print("      %s" % case_id)
+
     mismatches = [
         (surface, case_id)
         for surface in surfaces

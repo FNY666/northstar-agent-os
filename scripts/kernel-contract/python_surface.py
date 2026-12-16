@@ -37,6 +37,10 @@ import policy as P  # noqa: E402
 
 CONTRACT_VERSION = "northstar.kernel.contract.v1"
 
+#: The secret the signing operations are given, as bytes.  It is a test
+#: fixture that grants nothing.
+TEST_SECRET = b"conformance-fixture-secret"
+
 
 #: The contract version rule, implemented once so every surface applies the
 #: same rule in the same order.
@@ -178,6 +182,29 @@ _register("duplicate policy capability: ", "policy_duplicate_capability")
 _register("invalid base64url segment", "base64url_segment_invalid")
 _register("invalid base64url padding", "base64url_padding_invalid")
 
+# --- token verification ----------------------------------------------------
+# The host's token prose.  Each code is named for the REFUSAL, not for
+# the surface that produces it: a malformed token and a token whose
+# signature does not verify are different failures.
+_register("authorization token format is invalid", "token_malformed")
+_register("binding token format is invalid", "token_malformed")
+_register("authorization signature is invalid", "signature_mismatch")
+_register("binding signature is invalid", "signature_mismatch")
+_register("authorization is expired", "authorization_expired")
+_register("binding is expired", "binding_expired")
+_register("now must be an integer", "now_not_integer")
+
+# --- authorize_run ---------------------------------------------------------
+_register("an authenticated verified binding is required", "binding_required")
+_register("verified binding claims are invalid", "binding_claims_invalid")
+_register("verified binding expiry is invalid", "binding_claims_invalid")
+_register_pattern(r"^binding does not match run ", "binding_mismatch")
+_register("actor is not authorized by host policy", "actor_not_authorized")
+_register("requested capability is not authorized", "capability_not_authorized")
+_register("grant_ttl_seconds must be an integer", "grant_ttl_invalid")
+_register("grant_ttl_seconds must be positive", "grant_ttl_invalid")
+_register("authorization grant would be expired", "grant_expired")
+
 # --- misc ------------------------------------------------------------------
 _register("secret must be non-empty bytes", "secret_invalid")
 _register("authorization payload must be an object", "authorization_not_object")
@@ -243,6 +270,12 @@ def evaluate(case: dict[str, Any]) -> dict[str, Any]:
             return {"kind": "accept", "codes": []}
         return {"kind": "refuse", "codes": _prefix_codes(errors, op)}
 
+    if op == "validate_schema_version":
+        errors = list(P.validate_schema_version(payload))
+        if not errors:
+            return {"kind": "accept", "codes": []}
+        return {"kind": "refuse", "codes": _prefix_codes(errors, op)}
+
     if op == "host_policy":
         try:
             A.HostPolicy.from_mapping(payload["revision"], payload["actor_capabilities"])
@@ -267,7 +300,102 @@ def evaluate(case: dict[str, Any]) -> dict[str, Any]:
         A._canonical_json(payload)
         return {"kind": "accept", "codes": []}
 
+    if op == "sign_authorization" or op == "sign_binding":
+        document = payload.get("document")
+        secret = _secret(payload.get("secret"))
+        try:
+            if op == "sign_authorization":
+                A.sign_authorization(document, secret)
+            else:
+                B.sign_binding(document, secret)
+        except ValueError as error:
+            return {"kind": "refuse", "codes": _prefix_codes([str(error)], op)}
+        return {"kind": "accept", "codes": []}
+
+    if op == "verify_authorization" or op == "verify_binding":
+        token = payload.get("token")
+        secret = _secret(payload.get("secret"))
+        now = payload.get("now")
+        if op == "verify_authorization":
+            validation = A.verify_authorization(token, secret, now=now)
+        else:
+            validation = B.verify_binding(token, secret, now=now)
+        if validation.ok:
+            return {"kind": "accept", "codes": []}
+        return {"kind": "refuse", "codes": _prefix_codes(list(validation.errors), op)}
+
+    if op == "authorize_run":
+        return _authorize_run(payload, op)
+
     return {"kind": "not_implemented", "codes": []}
+
+
+def _secret(value: Any) -> bytes:
+    """The case's secret, as bytes.
+
+    An absent secret is the EMPTY secret, so the case that asks for the
+    `secret_invalid` refusal does not need a special spelling.
+    """
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    return b""
+
+
+def _authorize_run(payload: dict[str, Any], op: str) -> dict[str, Any]:
+    """The host's own ``authorize_run``, under the contract's codes."""
+    run = payload.get("run")
+    binding_spec = payload.get("binding")
+    policy_spec = payload.get("policy")
+    now = payload.get("now")
+    secret = _secret(payload.get("secret"))
+    ttl = payload.get("grant_ttl_seconds", 300)
+
+    binding_claims = None
+    binding_verified = False
+    if isinstance(binding_spec, dict):
+        binding_claims = binding_spec.get("document")
+        if binding_spec.get("verified"):
+            binding_verified = True
+        else:
+            # A binding the host verifies itself: the case names the
+            # token and the moment, and the host's own verifier decides.
+            token = binding_spec.get("token")
+            binding_secret = _secret(binding_spec.get("secret", payload.get("secret")))
+            binding_now = binding_spec.get("now", now)
+            if isinstance(token, str):
+                verification = B.verify_binding(
+                    token, binding_secret, now=binding_now
+                )
+                binding_verified = verification.ok
+                binding_claims = verification.binding
+            else:
+                binding_verified = False
+
+    try:
+        policy = A.HostPolicy.from_mapping(
+            policy_spec.get("revision"), policy_spec.get("actor_capabilities")
+        )
+    except (AttributeError, ValueError) as error:
+        return {"kind": "refuse", "codes": _prefix_codes([str(error)], op)}
+
+    binding = B.BindingValidation(
+        ok=binding_verified,
+        binding=binding_claims if isinstance(binding_claims, dict) else None,
+    )
+    try:
+        A.authorize_run(
+            run,
+            binding,
+            policy,
+            now=now,
+            secret=secret,
+            grant_ttl_seconds=ttl,
+        )
+    except ValueError as error:
+        return {"kind": "refuse", "codes": _prefix_codes([str(error)], op)}
+    return {"kind": "accept", "codes": []}
 
 
 def main() -> int:

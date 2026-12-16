@@ -20,14 +20,34 @@ driver is written to be as thin as possible: it constructs the kernel's
 own types and calls the kernel's own ``dispatch``.  Every policy decision
 is the kernel's; the driver only translates.
 
+Reaching the kernel's stateful operations
+-----------------------------------------
+
+Several of the kernel's operations are only reachable once the kernel has
+been driven into a state: ``ReapTask`` needs a task that has finished,
+``WaitChild`` needs a child, ``SendMessage`` needs a peer with the same
+parent and run/session, and the capacity refusals need the tables filled.
+
+A conformance case therefore carries a **setup**: a list of steps that
+are dispatched BEFORE the measured call.  Those steps are ordinary
+kernel dispatches, so the kernel's own policy decides them; the driver
+records nothing but the failure, and a setup step that fails makes the
+case a loud MISMATCH rather than a quiet pass.
+
+A step may **bind** the task the kernel returned, so a later step can
+name it.  The binding is the kernel's own reply value -- the kernel hands
+back a ``TaskId`` -- which is how a case can hold an identifier for a
+task the kernel has since reaped, and be answered the kernel's own
+``task_not_found`` rather than the driver's guess.
+
 If the kernel source cannot be found, or cannot be compiled, the surface
 reports every case as ``not_implemented`` -- UNDECIDED, never a pass.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,10 +69,16 @@ KERNEL_CORE_PATH = "kernel/northstar-kernel-core/src/lib.rs"
 #: READ from whichever of them has it.
 REMOTES = ("ssh-origin", "origin")
 
+#: The separator between the steps of a setup.  It is a control
+#: character, so it cannot occur in a case id, an operation name, or a
+#: number.
+STEP_SEPARATOR = "\u0001"
+
 #: The driver.  It constructs the kernel's types and calls the kernel's
 #: own dispatch; it makes no policy decision of its own.
 DRIVER = r'''
 use northstar_kernel_core::*;
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
 /// Map a kernel error to the contract's reason code.  The mapping is
@@ -74,30 +100,318 @@ fn code_for(error: KernelError) -> String {
     name.to_string()
 }
 
-/// Resolve an untrusted numeric task reference to the kernel's opaque ID.
+/// One dispatched step: an operation, its caller, its target, and the
+/// parameters the operation needs.
+#[derive(Clone)]
+struct Step {
+    op: String,
+    caller: String,
+    target: String,
+    bind: String,
+    class: String,
+    job_id: u64,
+    run_id: u64,
+    session_id: u64,
+    ticks: u64,
+    exit_code: i32,
+    payload: u64,
+    fault_code: i32,
+    repeat: u32,
+}
+
+impl Step {
+    fn parse(text: &str) -> Option<Step> {
+        let mut step = Step {
+            op: String::new(),
+            caller: String::new(),
+            target: String::new(),
+            bind: String::new(),
+            class: String::from("Agent"),
+            job_id: 0,
+            run_id: 0,
+            session_id: 0,
+            ticks: 0,
+            exit_code: 0,
+            payload: 0,
+            fault_code: 0,
+            repeat: 1,
+        };
+        for pair in text.split(',') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = match pair.split_once('=') {
+                Some(kv) => kv,
+                None => continue,
+            };
+            match key {
+                "op" => step.op = value.to_string(),
+                "caller" => step.caller = value.to_string(),
+                "target" => step.target = value.to_string(),
+                "bind" => step.bind = value.to_string(),
+                "class" => step.class = value.to_string(),
+                "job_id" => step.job_id = value.parse().unwrap_or(0),
+                "run_id" => step.run_id = value.parse().unwrap_or(0),
+                "session_id" => step.session_id = value.parse().unwrap_or(0),
+                "ticks" => step.ticks = value.parse().unwrap_or(0),
+                "exit_code" => step.exit_code = value.parse().unwrap_or(0),
+                "payload" => step.payload = value.parse().unwrap_or(0),
+                "fault_code" => step.fault_code = value.parse().unwrap_or(0),
+                "repeat" => step.repeat = value.parse().unwrap_or(1),
+                _ => {}
+            }
+        }
+        if step.op.is_empty() {
+            None
+        } else {
+            Some(step)
+        }
+    }
+}
+
+/// The task a kernel reply names, when the reply names one.
 ///
-/// `TaskId`'s field is PRIVATE: an external caller cannot manufacture
-/// one.  The only public path is `Kernel::lookup_task_id`, which resolves
-/// a raw number to an EXISTING task and returns None when there is no
-/// such task.  That is the kernel's own documented boundary -- "the
-/// returned identifier grants no capability; dispatch still applies the
-/// caller's kernel-owned principal policy" -- and this driver uses it
-/// rather than reaching around it.
+/// The reply carries the kernel's OWN opaque identifier, so a case can
+/// hold an identifier for a task the kernel has since reaped.  The
+/// identifier cannot be manufactured -- only received.
+fn reply_task(reply: &KernelReply) -> Option<TaskId> {
+    match reply {
+        KernelReply::TaskCreated(id) => Some(*id),
+        KernelReply::TaskStarted(id) => Some(*id),
+        KernelReply::TaskTerminated(id) => Some(*id),
+        KernelReply::TaskReaped(id) => Some(*id),
+        KernelReply::TaskExited(id) => Some(*id),
+        KernelReply::TaskYielded(id) => Some(*id),
+        KernelReply::TaskFaulted(id) => Some(*id),
+        KernelReply::TaskBlocked(id) => Some(*id),
+        KernelReply::Task(record) => Some(record.id),
+        KernelReply::MessageSent { recipient, .. } => Some(*recipient),
+        KernelReply::MessageReceived(message) => Some(message.sender),
+    }
+}
+
+/// Resolve a target reference to an opaque task identifier.
 ///
-/// A task that does not exist has no ID to dispatch against, so the case
-/// is answered with the kernel's own `TaskNotFound` reason: the kernel
-/// refuses an unresolvable target whether the refusal is raised by the
-/// lookup or by the dispatch, and the CONTRACT code is the same.
-fn build_call(kernel: &Kernel, op: &str, task: u32) -> Option<Syscall> {
-    let task_id = kernel.lookup_task_id(task)?;
+/// A NAME is a binding the kernel's own reply supplied.  A NUMBER is
+/// resolved through the kernel's own `lookup_task_id`, which returns
+/// `None` for a task that does not exist -- the documented external
+/// boundary, and the only way to name a task without manufacturing one.
+fn resolve_target(
+    kernel: &Kernel,
+    bindings: &HashMap<String, TaskId>,
+    reference: &str,
+) -> Option<TaskId> {
+    if reference.is_empty() {
+        return None;
+    }
+    if let Some(id) = bindings.get(reference) {
+        return Some(*id);
+    }
+    if let Ok(raw) = reference.parse::<u32>() {
+        return kernel.lookup_task_id(raw);
+    }
+    None
+}
+
+/// Resolve a caller reference to the raw task number the architecture
+/// glue would mint a context from.
+///
+/// The caller is NOT required to exist: a caller that does not exist is
+/// exactly how the kernel's own `invalid_caller` refusal is reached.
+fn resolve_caller(
+    kernel: &Kernel,
+    bindings: &HashMap<String, TaskId>,
+    reference: &str,
+) -> Option<u32> {
+    if reference.is_empty() {
+        return Some(1);
+    }
+    if let Some(id) = bindings.get(reference) {
+        return Some(id.get());
+    }
+    if let Ok(raw) = reference.parse::<u32>() {
+        return Some(raw);
+    }
+    None
+}
+
+/// Build the kernel's own syscall for a step.
+fn build_call(
+    kernel: &Kernel,
+    bindings: &HashMap<String, TaskId>,
+    step: &Step,
+) -> Result<Syscall, String> {
+    let op = step.op.as_str();
     match op {
-        "InspectTask" => Some(Syscall::InspectTask { task_id }),
-        "TerminateTask" => Some(Syscall::TerminateTask { task_id, exit_code: 0 }),
-        "StartTask" => Some(Syscall::StartTask { task_id }),
-        "ExitSelf" => Some(Syscall::ExitSelf { exit_code: 0 }),
-        "YieldSelf" => Some(Syscall::YieldSelf),
-        "ReceiveMessage" => Some(Syscall::ReceiveMessage),
-        _ => None,
+        "CreateRootTask" => Ok(Syscall::CreateRootTask {
+            job_id: step.job_id,
+            run_id: step.run_id,
+            session_id: step.session_id,
+        }),
+        "CreateTask" => {
+            let class = match step.class.as_str() {
+                "SystemService" => TaskClass::SystemService,
+                "Agent" => TaskClass::Agent,
+                "UntrustedSkill" => TaskClass::UntrustedSkill,
+                other => return Err(format!("unsupported_class_{}", other)),
+            };
+            Ok(Syscall::CreateTask {
+                class,
+                job_id: step.job_id,
+                run_id: step.run_id,
+                session_id: step.session_id,
+            })
+        }
+        "SpawnChildTask" => Ok(Syscall::SpawnChildTask {
+            job_id: step.job_id,
+            run_id: step.run_id,
+            session_id: step.session_id,
+        }),
+        "StartTask" => Ok(Syscall::StartTask {
+            task_id: need_target(kernel, bindings, &step.target)?,
+        }),
+        "InspectTask" => Ok(Syscall::InspectTask {
+            task_id: need_target(kernel, bindings, &step.target)?,
+        }),
+        "TerminateTask" => Ok(Syscall::TerminateTask {
+            task_id: need_target(kernel, bindings, &step.target)?,
+            exit_code: step.exit_code,
+        }),
+        "ReapTask" => Ok(Syscall::ReapTask {
+            task_id: need_target(kernel, bindings, &step.target)?,
+        }),
+        "WaitChild" => Ok(Syscall::WaitChild {
+            task_id: need_target(kernel, bindings, &step.target)?,
+        }),
+        "ExitSelf" => Ok(Syscall::ExitSelf {
+            exit_code: step.exit_code,
+        }),
+        "YieldSelf" => Ok(Syscall::YieldSelf),
+        "FaultSelf" => Ok(Syscall::FaultSelf {
+            fault_code: step.fault_code,
+        }),
+        "SendMessage" => Ok(Syscall::SendMessage {
+            target_task: need_target(kernel, bindings, &step.target)?,
+            payload: step.payload,
+        }),
+        "ReceiveMessage" => Ok(Syscall::ReceiveMessage),
+        "SleepSelf" => Ok(Syscall::SleepSelf { ticks: step.ticks }),
+        other => Err(format!("unsupported_op_{}", other)),
+    }
+}
+
+fn need_target(
+    kernel: &Kernel,
+    bindings: &HashMap<String, TaskId>,
+    reference: &str,
+) -> Result<TaskId, String> {
+    match resolve_target(kernel, bindings, reference) {
+        Some(id) => Ok(id),
+        None => Err(format!("unresolved_target_{}", reference)),
+    }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn accept_answer() -> String {
+    String::from("{\"kind\":\"accept\",\"codes\":[]}")
+}
+
+fn refuse_answer(code: &str) -> String {
+    format!("{{\"kind\":\"refuse\",\"codes\":[\"{}\"]}}", escape(code))
+}
+
+/// An answer that is neither an acceptance nor a refusal: the harness
+/// itself could not run the case.  The runner counts this as a
+/// MISMATCH, so a broken setup can never look like a pass.
+fn error_answer(reason: &str) -> String {
+    format!("{{\"kind\":\"error\",\"codes\":[\"{}\"]}}", escape(reason))
+}
+
+/// Run one case: the setup steps, then the measured call.
+fn evaluate(opfield: &str, call_text: &str, setup_text: &str) -> String {
+    // The native kernel implements ONE boundary operation:
+    // `kernel_dispatch`.  A case about the host's run-request
+    // vocabulary is NOT a case this surface can answer, and
+    // answering it with a refusal would be a false measurement.
+    if opfield != "kernel_dispatch" {
+        return String::from("{\"kind\":\"not_implemented\",\"codes\":[]}");
+    }
+
+    let mut kernel = Kernel::boot();
+    let mut bindings: HashMap<String, TaskId> = HashMap::new();
+
+    for chunk in setup_text.split('\u{1}') {
+        if chunk.trim().is_empty() {
+            continue;
+        }
+        let step = match Step::parse(chunk) {
+            Some(step) => step,
+            None => return error_answer("setup_step_unparsable"),
+        };
+        let caller = match resolve_caller(&kernel, &bindings, &step.caller) {
+            Some(caller) => caller,
+            None => return error_answer("setup_caller_unresolved"),
+        };
+        let call = match build_call(&kernel, &bindings, &step) {
+            Ok(call) => call,
+            Err(reason) => return error_answer(&format!("setup_{}", reason)),
+        };
+        let mut failure: Option<String> = None;
+        for _ in 0..step.repeat {
+            // The caller identity is minted the way the architecture
+            // crate mints it: from the kernel's current-task state,
+            // through the unsafe constructor.  The kernel's own
+            // `verify.sh` proves an external SAFE caller cannot do
+            // this.
+            let context = unsafe { SyscallContext::from_arch_current_task(caller) };
+            match kernel.dispatch(context, call) {
+                Ok(reply) => {
+                    if !step.bind.is_empty() {
+                        if let Some(id) = reply_task(&reply) {
+                            bindings.insert(step.bind.clone(), id);
+                        }
+                    }
+                }
+                Err(error) => {
+                    failure = Some(code_for(error));
+                    break;
+                }
+            }
+        }
+        if let Some(code) = failure {
+            return error_answer(&format!("setup_{}_{}", step.op.to_lowercase(), code));
+        }
+    }
+
+    let step = match Step::parse(call_text) {
+        Some(step) => step,
+        None => return error_answer("call_unparsable"),
+    };
+    let caller = match resolve_caller(&kernel, &bindings, &step.caller) {
+        Some(caller) => caller,
+        None => return error_answer("caller_unresolved"),
+    };
+    let call = match build_call(&kernel, &bindings, &step) {
+        Ok(call) => call,
+        Err(reason) => {
+            // A target that does not exist has no identifier to
+            // dispatch against, because `TaskId` cannot be
+            // manufactured.  The kernel refuses an unresolvable
+            // target whether the refusal is raised by the lookup or
+            // by the dispatch, and the CONTRACT code is the same.
+            if reason.starts_with("unresolved_target") {
+                return refuse_answer("task_not_found");
+            }
+            return error_answer(&reason);
+        }
+    };
+    let context = unsafe { SyscallContext::from_arch_current_task(caller) };
+    match kernel.dispatch(context, call) {
+        Ok(_) => accept_answer(),
+        Err(error) => refuse_answer(&code_for(error)),
     }
 }
 
@@ -113,12 +427,11 @@ fn main() {
             continue;
         }
         // The driver receives a pre-flattened case: the runner passes the
-        // op, the caller task and the target task as plain strings.
+        // op, the measured call and the setup as plain strings.
         let mut id = String::new();
-        let mut op = String::new();
-        let mut op_field = String::new();
-        let mut caller = 1u32;
-        let mut target = 1u32;
+        let mut opfield = String::new();
+        let mut call_text = String::new();
+        let mut setup_text = String::new();
         for field in line.split('\u{1f}') {
             let (key, value) = match field.split_once('\u{1e}') {
                 Some(pair) => pair,
@@ -126,59 +439,17 @@ fn main() {
             };
             match key {
                 "id" => id = value.to_string(),
-                "op" => op = value.to_string(),
-                "opfield" => op_field = value.to_string(),
-                "caller" => caller = value.parse().unwrap_or(1),
-                "target" => target = value.parse().unwrap_or(1),
+                "opfield" => opfield = value.to_string(),
+                "call" => call_text = value.to_string(),
+                "setup" => setup_text = value.to_string(),
                 _ => {}
             }
         }
-        // The caller identity is minted the way the architecture crate
-        // mints it: from the kernel's current-task state, through the
-        // unsafe constructor.  The kernel's own `verify.sh` proves an
-        // external SAFE caller cannot do this.
-        // The native kernel implements ONE boundary operation:
-        // `kernel_dispatch`.  A case about the host's run-request
-        // vocabulary is NOT a case this surface can answer, and
-        // answering it with a refusal would be a false measurement.
-        if op_field != "kernel_dispatch" {
-            let _ = writeln!(
-                out,
-                "{{\"id\":\"{}\",\"result\":{{\"kind\":\"not_implemented\",\"codes\":[]}}}}",
-                id.replace('\\', "\\\\").replace('"', "\\\"")
-            );
-            continue;
-        }
-        let mut kernel = Kernel::boot();
-        let call = match build_call(&kernel, &op, target) {
-            Some(call) => call,
-            None => {
-                // The target does not exist.  The kernel has no ID to
-                // dispatch against, so the refusal is the kernel's own
-                // TaskNotFound.
-                let code = code_for(KernelError::TaskNotFound);
-                let answer = format!("{{\"kind\":\"refuse\",\"codes\":[\"{}\"]}}", code);
-                let _ = writeln!(
-                    out,
-                    "{{\"id\":\"{}\",\"result\":{}}}",
-                    id.replace('\\', "\\\\").replace('"', "\\\""),
-                    answer
-                );
-                continue;
-            }
-        };
-        let context = unsafe { SyscallContext::from_arch_current_task(caller) };
-        let answer = match kernel.dispatch(context, call) {
-            Ok(_) => "{\"kind\":\"accept\",\"codes\":[]}".to_string(),
-            Err(error) => {
-                let code = code_for(error);
-                format!("{{\"kind\":\"refuse\",\"codes\":[\"{}\"]}}", code)
-            }
-        };
+        let answer = evaluate(&opfield, &call_text, &setup_text);
         let _ = writeln!(
             out,
             "{{\"id\":\"{}\",\"result\":{}}}",
-            id.replace('\\', "\\\\").replace('"', "\\\""),
+            escape(&id),
             answer
         );
     }
@@ -262,9 +533,27 @@ def _git_fetch(root: Path, remote: str, branch: str, tracking: str) -> None:
 
 
 def build_driver(workdir: Path, source: Path) -> Path | None:
-    """Compile the driver against the kernel core.  Returns its path."""
+    """Compile the driver against the kernel core.  Returns its path.
+
+    The build is cached against the SOURCE's timestamp and against the
+    DRIVER's own text, so a run that only changed the vectors does not
+    pay for a recompile, and a run whose driver or kernel source
+    changed does.  A stale binary would measure the wrong kernel, so
+    the comparison is on the source and on the driver's digest, not on
+    the wall clock alone.
+    """
     driver = workdir / "driver.rs"
     driver.write_text(DRIVER, encoding="utf-8")
+    binary = workdir / "driver"
+    stamp = workdir / "driver.stamp"
+    digest = hashlib.sha256(DRIVER.encode("utf-8")).hexdigest()
+    if binary.is_file() and stamp.is_file():
+        try:
+            previous = stamp.read_text(encoding="utf-8").strip()
+        except OSError:
+            previous = ""
+        if previous == digest and binary.stat().st_mtime >= source.stat().st_mtime:
+            return binary
     rlib = workdir / "libnorthstar_kernel_core.rlib"
     try:
         build = subprocess.run(
@@ -294,7 +583,7 @@ def build_driver(workdir: Path, source: Path) -> Path | None:
                 "northstar_kernel_core=%s" % rlib,
                 str(driver),
                 "-o",
-                str(workdir / "driver"),
+                str(binary),
             ],
             capture_output=True,
             text=True,
@@ -305,7 +594,58 @@ def build_driver(workdir: Path, source: Path) -> Path | None:
     if link.returncode != 0:
         sys.stderr.write(link.stderr[-4000:])
         return None
-    return workdir / "driver"
+    stamp.write_text(digest + "\n", encoding="utf-8")
+    return binary
+
+
+#: The step fields, in a fixed order, so a flattened step is
+#: byte-reproducible.
+STEP_FIELDS = (
+    "op",
+    "caller",
+    "target",
+    "bind",
+    "class",
+    "job_id",
+    "run_id",
+    "session_id",
+    "ticks",
+    "exit_code",
+    "payload",
+    "fault_code",
+    "repeat",
+)
+
+
+def flatten_step(step: dict[str, Any]) -> str:
+    """Flatten one step into ``key=value`` pairs."""
+    parts = []
+    for field in STEP_FIELDS:
+        if field in step:
+            parts.append("%s=%s" % (field, step[field]))
+    return ",".join(parts)
+
+
+def flatten_setup(setup: list[Any]) -> str:
+    """Flatten a setup into one string."""
+    return STEP_SEPARATOR.join(
+        flatten_step(step) for step in setup if isinstance(step, dict)
+    )
+
+
+def normalise_call(payload: dict[str, Any], call: dict[str, Any]) -> dict[str, Any]:
+    """Normalise the measured call.
+
+    The first slice's cases carried the caller beside the call and the
+    target inside it.  Both spellings are accepted, so the older cases
+    stay byte-identical and the newer ones can name a bound task.
+    """
+    value = dict(call)
+    if "caller" not in value and "caller_task" in payload:
+        value["caller"] = payload["caller_task"]
+    if "target" not in value and "task" in value:
+        value["target"] = value["task"]
+    return value
 
 
 def main() -> int:
@@ -327,46 +667,64 @@ def main() -> int:
     source = find_kernel_source(workdir)
     driver = build_driver(workdir, source) if source is not None else None
 
+    if driver is None:
+        for case in cases:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "id": case.get("id", ""),
+                        "result": {"kind": "not_implemented", "codes": []},
+                    },
+                    ensure_ascii=True,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            )
+            sys.stdout.write("\n")
+        return 0
+
+    # One driver process for every case: the process is paid once, and
+    # the kernel's own boot cost is paid per case inside it.
+    sep = "\u001e"
+    fields_by_id = []
+    for case in cases:
+        payload = case.get("input", {})
+        payload = payload if isinstance(payload, dict) else {}
+        call = payload.get("call", {})
+        call = call if isinstance(call, dict) else {}
+        call = normalise_call(payload, call)
+        setup = payload.get("setup", [])
+        setup = setup if isinstance(setup, list) else []
+        fields = [
+            "id%s%s" % (sep, case.get("id", "")),
+            "opfield%s%s" % (sep, case.get("op", "")),
+            "call%s%s" % (sep, flatten_step(call)),
+            "setup%s%s" % (sep, flatten_setup(setup)),
+        ]
+        fields_by_id.append("\u001f".join(fields))
+
+    completed = subprocess.run(
+        [str(driver)],
+        input="\n".join(fields_by_id),
+        capture_output=True,
+        text=True,
+        timeout=1800,
+    )
+    answers: dict[str, Any] = {}
+    for line in completed.stdout.split("\n"):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        answers[record.get("id", "")] = record.get("result")
+
     for case in cases:
         case_id = case.get("id", "")
-        if driver is None:
+        answer = answers.get(case_id)
+        if answer is None:
             answer = {"kind": "not_implemented", "codes": []}
-        else:
-            payload = case.get("input", {})
-            call = payload.get("call", {}) if isinstance(payload, dict) else {}
-            op = call.get("op", "") if isinstance(call, dict) else ""
-            caller = payload.get("caller_task", 1) if isinstance(payload, dict) else 1
-            target = call.get("task", 1) if isinstance(call, dict) else 1
-            sep = "\u001e"
-            fields = [
-                "id%s%s" % (sep, case_id),
-                "opfield%s%s" % (sep, case.get("op", "")),
-                "op%s%s" % (sep, op),
-                "caller%s%s" % (sep, caller),
-                "target%s%s" % (sep, target),
-            ]
-            # The fields of ONE case are joined by U+001F (unit
-            # separator) and the KEY is separated from the VALUE by
-            # U+001E (record separator); the cases themselves are
-            # newline-separated.  Unit and record separators are used
-            # because they cannot occur in a case's id or operation
-            # name.
-            completed = subprocess.run(
-                [str(driver)],
-                input="\n".join([("\u001f".join(fields))]),
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            answer = None
-            for line in completed.stdout.split("\n"):
-                if not line.strip():
-                    continue
-                record = json.loads(line)
-                if record.get("id") == case_id:
-                    answer = record["result"]
-            if answer is None:
-                answer = {"kind": "not_implemented", "codes": []}
         sys.stdout.write(
             json.dumps(
                 {"id": case_id, "result": answer},
