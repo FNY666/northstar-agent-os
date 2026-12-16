@@ -206,8 +206,16 @@ naive variant.
 | the naive RED variant | `Ran 47 tests` | **16** |
 | the previous slice's teeth (unchanged) | `Ran 53 tests` | **0** |
 | repo gates, baseline (fresh worktree at `fe4e6799`) | `Ran 756 tests` | **13** |
-| repo gates, after (same clone) | `Ran 756 tests` | **13** (the identical set) |
+| repo gates, after (fresh clone at `edf0dc89`) | `Ran 756 tests` | **13** (the identical set) |
 | doc + packaging + publication gates | `Ran 56 tests` | **0** for the runtime component |
+| the teeth, in a clone of the delivered bundle | `Ran 47 tests` | **0** |
+
+The delivered tip is `2d9f5256`. It differs from the measured `edf0dc89`
+by **one commit that touches only this design doc and the dispatch row**
+— no code, no test, no ratchet — so the code measurements above are the
+measurements of the delivered tree. The teeth were nevertheless re-run
+in a clone of the delivered bundle itself: **47/47 OK**, and the
+previous slice's teeth **53/53 OK** in the same clone.
 
 The **3** failures at the after end are the r8 referee-attribution tests
 (`test_r8_commit_attribution`, `test_r8_tests_ran_ownership`). They
