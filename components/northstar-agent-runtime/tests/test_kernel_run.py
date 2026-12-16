@@ -35,6 +35,22 @@ from kernel_run import (
 RUNTIME_DIR = Path(__file__).resolve().parents[1]
 
 
+def kernel_isolation_unavailable(returncode: int, output: str) -> bool:
+    """Only known host capability failures can suppress the real integration test."""
+    if returncode not in (USAGE_ERROR, 126):
+        return False
+    if any(marker in output for marker in (
+        "namespace", "Landlock", "Operation not permitted", "user namespace"
+    )):
+        return True
+    return (
+        "Permission denied" in output
+        and any(path in output for path in (
+            "/proc/self/setgroups", "/proc/self/uid_map", "/proc/self/gid_map"
+        ))
+    )
+
+
 class RewriteTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -205,6 +221,37 @@ class MainTests(unittest.TestCase):
         run.assert_not_called()
 
 
+class HostCapabilityGuardTests(unittest.TestCase):
+    def test_setgroups_permission_failure_is_a_host_capability_skip(self):
+        self.assertTrue(kernel_isolation_unavailable(
+            126, "namespace: [Errno 13] Permission denied: '/proc/self/setgroups'"
+        ))
+
+    def test_existing_landlock_capability_errors_are_preserved(self):
+        for message in (
+            "namespace unavailable", "Landlock disabled",
+            "Operation not permitted", "user namespace unavailable",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(kernel_isolation_unavailable(64, message))
+
+    def test_unclassified_kernel_failure_is_not_skipped(self):
+        self.assertFalse(kernel_isolation_unavailable(64, "target exec failed"))
+        self.assertFalse(kernel_isolation_unavailable(126, "target exited with 126"))
+
+    def test_non_capability_exit_code_is_not_skipped(self):
+        for code in (0, 1, 125, 127):
+            with self.subTest(code=code):
+                self.assertFalse(kernel_isolation_unavailable(
+                    code, "namespace: [Errno 13] Permission denied: '/proc/self/setgroups'"
+                ))
+
+    def test_unrelated_permission_failure_is_not_skipped(self):
+        self.assertFalse(kernel_isolation_unavailable(
+            126, "Permission denied: /workspace/project.txt"
+        ))
+
+
 class RealKernelIntegrationTests(unittest.TestCase):
     def test_external_workspace_runs_under_the_kernel_rootfs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -245,10 +292,7 @@ class RealKernelIntegrationTests(unittest.TestCase):
                 timeout=120,
             )
             combined = proc.stdout + proc.stderr
-            if proc.returncode == USAGE_ERROR and any(
-                marker in combined
-                for marker in ("namespace", "Landlock", "Operation not permitted", "Permission denied", "user namespace")
-            ):
+            if kernel_isolation_unavailable(proc.returncode, combined):
                 self.skipTest(f"kernel isolation unavailable on this host: {combined[-500:]}")
             self.assertEqual(proc.returncode, 0, combined)
             self.assertIn("kernel-e2e-ok", proc.stdout)
