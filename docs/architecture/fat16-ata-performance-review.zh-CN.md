@@ -201,3 +201,13 @@ ATA 多扇区协议参考已读取：[OSDev ATA PIO Mode](https://wiki.osdev.org
 已测量的是固定模拟器的完整启动与功能路径分布。每次 4 KiB syscall 独立耗时、实际 MB/s、物理介质 P50/P95、LBA48/DMA/IRQ 后端及真实断电恢复仍未实现或测量。原先的 4 写命令、3 FLUSH 模型与上述耗时分别解释机制和观察，不能换算为硬件提速百分比。
 
 计时参考：Criterion 官方分析流程说明 warmup、重复采样、异常值保留和统计比较；[Linux writeback cache 控制](https://docs.kernel.org/block/writeback_cache_control.html) 说明设备完成通知与 fsync 耐久屏障的区别；[QEMU 系统模拟](https://www.qemu.org/docs/master/system/introduction.html) 说明虚拟设备模型及加速器配置的影响；既有 QMP 客户端继续遵循 [QMP 规范](https://www.qemu.org/docs/master/interop/qmp-spec.html)，完整功能断言未减少。
+
+## 状态轮询预算与 CI 超时修复
+
+2026-12-16 的 benchmark CI 暴露了 `DeviceWrite ata=timeout`。故障在目录项发布或恢复期间发生，正文簇分配尚未发生。FAT16 的拒绝断言和 FLUSH 顺序未调整。原 ATA 等待上限是 1,000,000 次状态轮询，不是可经过时间验证的截止条件。
+
+当前 x86 后端在 IF 清除期间读取 64 位 TSC，每个状态等待使用 8,000,000 guest cycles 的截止条件，同时保留 64,000,000 次轮询上限。该预算适用于当前无 icount 的 QEMU TCG 验收，不是物理宿主墙钟时限，不是真实 ATA/SSD 延迟保证。QEMU IDE 的 PIO 写与 FLUSH 由宿主异步 AIO 完成，状态轮询不能假定同步完成。
+
+新增宿主回归覆盖 64 位回绕、两个停止条件、设备错误和故障优先级。设备适配器记录失败操作的 LBA 和扇区数，FLUSH 失败也单独记录，避免只有笼统的 `DeviceWrite`。错误状态仍优先于超时返回。没有修改 LBA28、范围、命令锁、400 ns 延时或 FLUSH 的成功语义。
+
+来源：[QEMU IDE core v8.2.2](https://gitlab.com/qemu-project/qemu/-/raw/v8.2.2/hw/ide/core.c)。修复后的独立 CI 采样结果与新 kernel revision 一并记录，不复用历史本地基线。

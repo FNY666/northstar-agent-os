@@ -27,7 +27,10 @@ const COMMAND_FLUSH_CACHE: u8 = 0xe7;
 const WORDS_PER_SECTOR: usize = 256;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const LBA28_MAX: u32 = LBA28_SECTOR_LIMIT - 1;
-const MAX_STATUS_POLLS: usize = 1_000_000;
+pub(crate) const MAX_STATUS_POLLS: usize = 64_000_000;
+// Guest TSC-cycle deadline, not physical-host wall-clock nanoseconds.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const MAX_TSC_TICKS: usize = 8_000_000;
 #[cfg(target_arch = "x86_64")]
 const INTERRUPT_FLAG: usize = 1 << 9;
 
@@ -68,7 +71,7 @@ impl WaitPhase {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StatusCondition {
+pub(crate) enum StatusCondition {
     Ready,
     DataRequest,
     CommandComplete,
@@ -210,13 +213,19 @@ fn io_delay_400ns() {
     }
 }
 
-fn wait_status_with(
+pub(crate) fn wait_status_with(
     mut read_status: impl FnMut() -> u8,
     mut read_error: impl FnMut() -> u8,
     phase: WaitPhase,
     condition: StatusCondition,
 ) -> Result<u8, AtaError> {
+    #[cfg(target_arch = "x86_64")]
+    let clock = crate::x86_clock::GuestClock::new();
     for _ in 0..MAX_STATUS_POLLS {
+        #[cfg(target_arch = "x86_64")]
+        if clock.elapsed() >= MAX_TSC_TICKS {
+            return Err(AtaError::Timeout(phase));
+        }
         let status = read_status();
         if status == 0 || status == u8::MAX {
             return Err(AtaError::NoDevice);

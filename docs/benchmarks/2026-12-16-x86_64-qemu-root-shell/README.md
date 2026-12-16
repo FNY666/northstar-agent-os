@@ -47,6 +47,20 @@ NORTHSTAR_LATENCY_OUTPUT=/tmp/northstar-qemu-latency-new \
 
 下一次比较应固定相同 CPU/内存/镜像/日志配置，保留全部成功样本和阶段划分，分别记录命令计数、shell 段、独立 syscall 段。当前模型中的“4 KiB 追加 4 条写命令、3 次 FLUSH”仍是静态设备命令计数，不能用本表推算真实提速百分比。
 
+## CI 超时修复与验证状态
+
+`d4e28156` 的功能门禁为 29 passed、0 failed，但同提交的独立 benchmark job 在第 2 次采样失败。完整磁盘场景的 create 返回 `DeviceWrite ata=timeout`，发生于目录项写入或原目录项恢复路径。零长度 create 尚未分配正文簇；FAT 满盘拒绝断言没有放宽，也没有重试替代失败样本。
+
+原实现用 1,000,000 次状态轮询作为超时上限。轮询次数不是经过的时间。QEMU 8.2.2 的 IDE 写和 FLUSH 使用宿主异步 AIO，状态在宿主完成回调中更新。TCG 与 CI 宿主负载可以改变同一轮询预算的实际耗时，解释命令没有在预算内完成的观察。[5]
+
+修复加入中断屏蔽期间的 64 位 TSC 截止时间，每个 ATA 状态等待上限为 8,000,000 guest TSC cycles。独立 64,000,000 次轮询上限保留为第二个停止条件。TSC 是 guest 周期预算，QEMU 该配置没有启用 icount，因此它不是物理宿主墙钟截止时间，也不是物理硬盘延迟保证。LBA28、8 扇区范围、单命令锁、400 ns 端口延时和每次成功写入后的 FLUSH 保持原样。
+
+ATA 宿主回归为 11 passed，新增覆盖 64 位回绕、截止时间和轮询上限、设备错误和故障优先级、READY 与 DRQ 区分。修复后完整原生验收为 29 passed、0 failed。临时 ATA 读取 LBA 与操作诊断保留在串口输出，便于区分真实超时与文件系统拒绝。已读取的 QEMU IDE/PIT 源码是故障定位依据；未引入 DMA、异步 IRQ 完成或重试协议。[6][7]
+
+[5]: https://gitlab.com/qemu-project/qemu/-/raw/v8.2.2/hw/ide/core.c "QEMU v8.2.2 IDE core and asynchronous block callbacks"
+[6]: https://gitlab.com/qemu-project/qemu/-/raw/v8.2.2/hw/timer/i8254.c "QEMU v8.2.2 PIT latch and mode-3 counter reads"
+[7]: https://gitlab.com/qemu-project/qemu/-/raw/v8.2.2/hw/timer/i8254_common.c "QEMU v8.2.2 PIT common device implementation"
+
 ## References
 
 [1]: https://bheisler.github.io/criterion.rs/book/analysis.html "Criterion.rs Analysis Process"

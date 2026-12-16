@@ -37,6 +37,8 @@ use demand_page::{candidate_page, MAX_DEMAND_PAGES};
 mod brk;
 mod page_table;
 use page_table::user_leaf_entry;
+#[cfg(target_arch = "x86_64")]
+mod x86_clock;
 #[allow(dead_code)]
 mod ata_pio;
 use ata_pio::{AtaError, DeviceInfo};
@@ -1544,6 +1546,21 @@ fn boot_user_elf_bytes() -> Option<&'static [u8]> {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn report_ata_failure(operation: &[u8], lba: u32, sectors: usize, result: &Result<(), AtaError>) {
+    if let Err(error) = result {
+        serial_write(b"NORTHSTAR_ATA_ERROR operation=");
+        serial_write(operation);
+        serial_write(b" lba=");
+        serial_write_u32(lba);
+        serial_write(b" sectors=");
+        serial_write_u32(sectors as u32);
+        serial_write(b" reason=");
+        serial_write(error.as_str().as_bytes());
+        serial_write(b"\r\n");
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
 struct AtaFatDisk {
     sector_count: u32,
 }
@@ -1561,15 +1578,21 @@ impl fat16::SectorDevice for AtaFatDisk {
     }
 
     fn read_sectors(&mut self, lba: u32, sectors: &mut [u8]) -> Result<(), Self::Error> {
-        ata_pio::read_sectors(lba, sectors)
+        let result = ata_pio::read_sectors(lba, sectors);
+        report_ata_failure(b"read_sectors", lba, sectors.len() / fat16::SECTOR_SIZE, &result);
+        result
     }
 
     fn write_sectors(&mut self, lba: u32, sectors: &[u8]) -> Result<(), Self::Error> {
-        ata_pio::write_sectors(lba, sectors)
+        let result = ata_pio::write_sectors(lba, sectors);
+        report_ata_failure(b"write_sectors", lba, sectors.len() / fat16::SECTOR_SIZE, &result);
+        result
     }
 
     fn write_sectors_deferred(&mut self, lba: u32, sectors: &[u8]) -> Result<(), Self::Error> {
-        ata_pio::write_sectors_deferred(lba, sectors)
+        let result = ata_pio::write_sectors_deferred(lba, sectors);
+        report_ata_failure(b"write_sectors_deferred", lba, sectors.len() / fat16::SECTOR_SIZE, &result);
+        result
     }
 
     fn read_sector(
@@ -1577,7 +1600,9 @@ impl fat16::SectorDevice for AtaFatDisk {
         lba: u32,
         sector: &mut [u8; fat16::SECTOR_SIZE],
     ) -> Result<(), Self::Error> {
-        ata_pio::read_sector(lba, sector)
+        let result = ata_pio::read_sector(lba, sector);
+        report_ata_failure(b"read_sector", lba, 1, &result);
+        result
     }
 
     fn write_sector(
@@ -1597,7 +1622,9 @@ impl fat16::SectorDevice for AtaFatDisk {
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        ata_pio::flush_cache()
+        let result = ata_pio::flush_cache();
+        report_ata_failure(b"flush_cache", 0, 0, &result);
+        result
     }
 }
 
