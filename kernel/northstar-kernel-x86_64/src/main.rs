@@ -1952,9 +1952,13 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
         Err(error) => {
             serial_write(b"NORTHSTAR_FS_CREATE_ERROR reason=");
             serial_write(error.as_str().as_bytes());
-            if let fat16::Error::Device(device_error) = error {
-                serial_write(b" ata=");
-                serial_write(device_error.as_str().as_bytes());
+            match error {
+                fat16::Error::Device(device_error)
+                | fat16::Error::DeviceWrite(device_error) => {
+                    serial_write(b" ata=");
+                    serial_write(device_error.as_str().as_bytes());
+                }
+                _ => {}
             }
             serial_write(b"\r\n");
             return fat16_error_code(error);

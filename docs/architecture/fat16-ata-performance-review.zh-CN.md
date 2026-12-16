@@ -185,7 +185,7 @@ ATA 多扇区协议参考已读取：[OSDev ATA PIO Mode](https://wiki.osdev.org
 
 ## 最新补充：固定 QEMU 根 shell 的分位数样本已保存
 
-2026-12-16 的独立 20 次完整功能场景采样全部通过，原始样本与计时口径见 [固定 QEMU 根 shell 基线](../../benchmarks/2026-12-16-x86_64-qemu-root-shell/README.md)。内核路径没有为采样而改动，数据基于 `77ad16d5`，工作树当时仅增加基准采集与文档。ARM64 宿主、QEMU 8.2.2 TCG、pc、`cpu=max`、64 MiB 内存、16 MiB raw IDE FAT16；不是 KVM，也不是物理硬盘。
+2026-12-16 的独立 20 次完整功能场景采样全部通过，原始样本与计时口径见 [固定 QEMU 根 shell 基线](../benchmarks/2026-12-16-x86_64-qemu-root-shell/README.md)。内核路径没有为采样而改动，数据基于 `77ad16d5`，工作树当时仅增加基准采集与文档。ARM64 宿主、QEMU 8.2.2 TCG、pc、`cpu=max`、64 MiB 内存、16 MiB raw IDE FAT16；不是 KVM，也不是物理硬盘。
 
 | 阶段 | n | P50 | P95 |
 |---|---:|---:|---:|
