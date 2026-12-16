@@ -1,0 +1,20 @@
+[package]
+name = "northstar-authz"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Rust landing of Northstar's capability/permission validation boundary"
+license = "MIT"
+publish = false
+
+[lib]
+name = "northstar_authz"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+
+[profile.test]
+opt-level = 1
