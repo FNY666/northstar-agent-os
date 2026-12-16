@@ -1153,6 +1153,68 @@ def build() -> list[dict]:
         refuse("task_table_full"),
     ))
 
+    # The identifier counters are a DIFFERENT kind of exhaustion: the
+    # kernel's `next_task_id`, `next_principal_id` and `next_ipc_sequence`
+    # are private fields, and every increment is gated by a
+    # fixed-capacity table, so no dispatch sequence can overflow them.
+    #
+    # The cases below therefore use the harness's TEST-ONLY seeded
+    # construction: the adapter injects a seeded constructor into its
+    # SCRATCH copy of the kernel core's source, so the counter starts
+    # near overflow and the kernel's own `checked_add` refuses.  No
+    # production limit is changed and the kernel branch is never
+    # modified -- the branch's source is read-only input.
+    #
+    # The refusal is the kernel's OWN: `identifier_exhausted` comes out
+    # of the kernel's `checked_add(...).ok_or(KernelError::
+    # IdentifierExhausted)`, not from the harness.
+    cases.append(case(
+        "kernel.identifier-exhausted-task-id",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "seed": {"next_task_id": 4294967295},
+            "call": {"op": "CreateTask", "caller": 1, "class": "Agent"},
+        },
+        refuse("identifier_exhausted"),
+    ))
+    cases.append(case(
+        "kernel.identifier-exhausted-principal-id",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "seed": {"next_principal_id": 4294967295},
+            "call": {"op": "CreateTask", "caller": 1, "class": "Agent"},
+        },
+        refuse("identifier_exhausted"),
+    ))
+    # The IPC sequence counter is a u64, and it is incremented by every
+    # SENT message.  The sender must be a RUNNING non-root task and the
+    # target a SIBLING, so the case creates two siblings and starts one.
+    cases.append(case(
+        "kernel.identifier-exhausted-ipc-sequence",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "seed": {"next_ipc_sequence": 18446744073709551615},
+            "setup": [
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "bind": "sender"},
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "bind": "peer"},
+                {"op": "StartTask", "caller": 1, "target": "sender"},
+            ],
+            "call": {
+                "op": "SendMessage",
+                "caller": "sender",
+                "target": "peer",
+                "payload": 1,
+            },
+        },
+        refuse("identifier_exhausted"),
+    ))
+
     # ------------------------------------------------------------------
     # The contract's operation table names fourteen operations for the
     # two authorization surfaces.  The first slice exercised six of
@@ -1445,6 +1507,45 @@ def build() -> list[dict]:
         },
         refuse("grant_ttl_invalid"),
     ))
+    # The grant's expiry is the EARLIER of the binding's expiry and the
+    # TTL horizon.  This case makes the TTL horizon overflow a 64-bit
+    # signed integer, which is where the two surfaces USED to disagree:
+    # the Python side's unbounded integers do not wrap, while the Rust
+    # side's `i64` did -- so Rust refused `grant_expired` and Python
+    # accepted, and the Rust DEBUG build panicked outright.
+    #
+    # The case pins the AGREEING behaviour: a grant whose TTL horizon
+    # overflows is capped by the binding's expiry, not expired.  Both
+    # surfaces must answer it the same way, which is what the Rust
+    # surface's saturating add is for.
+    #
+    # The binding's expiry here is below i64::MAX and above `now`, so it
+    # is the binding that decides the result on both surfaces.
+    overflow_binding = {
+        "document": {
+            "schema_version": BASE_BINDING["schema_version"],
+            "run_id": BASE_BINDING["run_id"],
+            "actor_id": BASE_BINDING["actor_id"],
+            "workspace_id": BASE_BINDING["workspace_id"],
+            "expires_at": 9000000000000000000,
+        },
+        "verified": True,
+    }
+    cases.append(case(
+        "operation.authorize-run-ttl-overflow-is-capped-by-the-binding",
+        "operation",
+        "authorize_run",
+        "python-host",
+        {
+            "run": BASE_RUN,
+            "binding": overflow_binding,
+            "policy": {"revision": "rev-001", "actor_capabilities": {"actor-001": ["read"]}},
+            "now": 8000000000000000000,
+            "grant_ttl_seconds": 9000000000000000000,
+            "secret": TEST_SECRET.decode("ascii"),
+        },
+        accept(),
+    ))
 
     # validate_revision and validate_schema_version: the policy
     # document's own identity rules.
@@ -1487,6 +1588,120 @@ def build() -> list[dict]:
         "python-host",
         "a string",
         refuse("canonical_json_not_object"),
+    ))
+
+    # ------------------------------------------------------------------
+    # The ADMISSION SEAM.
+    #
+    # Every other operation in this file calls ONE of the host's
+    # functions.  The seam calls the host's CHAIN, end to end, with a
+    # payload that carries a `contract_version`:
+    #
+    #     run request -> binding token -> verified binding -> authorized
+    #     grant -> verified grant -> the reply surface
+    #
+    # The contract's version rule is applied AT the seam, before any of
+    # the payload's fields are read, so a payload that claims a version
+    # this surface does not implement is refused by name.
+    #
+    # This is a SEAM, not a wiring: nothing here is connected to the
+    # live host, and no real external effect is enabled.
+    # ------------------------------------------------------------------
+    seam_binding_token = sign(BASE_BINDING)
+    seam_policy = {"revision": "rev-001", "actor_capabilities": {"actor-001": ["read"]}}
+
+    def seam(document: dict) -> dict:
+        """One seam case's input, with the given contract-version document."""
+        return {
+            "document": document,
+            "run": BASE_RUN,
+            "binding_token": seam_binding_token,
+            "policy": seam_policy,
+            "now": 1600000000,
+            "secret": TEST_SECRET.decode("ascii"),
+            "binding_secret": TEST_SECRET.decode("ascii"),
+            "ts": "2026-12-17T00:34:00Z",
+        }
+
+    # The version this contract implements.
+    supported_document = {"contract_version": CONTRACT_VERSION}
+    cases.append(case(
+        "seam.host-admission.accepts-a-supported-version",
+        "operation",
+        "host_admission",
+        "python-host",
+        seam(supported_document),
+        accept(),
+    ))
+    # An unknown version is refused BY NAME, at the seam.
+    cases.append(case(
+        "seam.host-admission-refuses-an-unknown-version",
+        "reason_code",
+        "host_admission",
+        "python-host",
+        seam({"contract_version": "northstar.kernel.contract.v2"}),
+        refuse("contract_version_unsupported"),
+    ))
+    # An ABSENT version is refused by name too: the version is never
+    # silently defaulted.
+    cases.append(case(
+        "seam.host-admission-refuses-an-absent-version",
+        "reason_code",
+        "host_admission",
+        "python-host",
+        seam({}),
+        refuse("contract_version_missing"),
+    ))
+    # A malformed version (present but not a string) is a third
+    # refusal, distinct from an absent one.
+    cases.append(case(
+        "seam.host-admission-refuses-a-malformed-version",
+        "reason_code",
+        "host_admission",
+        "python-host",
+        seam({"contract_version": 7}),
+        refuse("contract_version_malformed"),
+    ))
+    # An empty version is an absent version, not a malformed one.
+    cases.append(case(
+        "seam.host-admission-refuses-an-empty-version",
+        "reason_code",
+        "host_admission",
+        "python-host",
+        seam({"contract_version": ""}),
+        refuse("contract_version_missing"),
+    ))
+    # The seam's chain still refuses what the chain refuses: a binding
+    # whose payload is not JSON never reaches the grant.
+    cases.append(case(
+        "seam.host-admission-refuses-a-binding-without-json-payload",
+        "reason_code",
+        "host_admission",
+        "python-host",
+        dict(
+            seam(supported_document),
+            binding_token=sign_text(b"not-a-binding-payload", TEST_SECRET),
+        ),
+        refuse("json_invalid"),
+    ))
+    # A binding that IS JSON but is not a binding document is refused
+    # by the binding VALIDATOR, which names each field it dislikes.
+    # The two surfaces agree on the list, in the same order.
+    cases.append(case(
+        "seam.host-admission-refuses-a-binding-with-invalid-claims",
+        "reason_code",
+        "host_admission",
+        "python-host",
+        dict(
+            seam(supported_document),
+            binding_token=sign({"run_id": "run-001"}),
+        ),
+        refuse(
+            "schema_version_mismatch",
+            "id_invalid",
+            "id_invalid",
+            "expires_at_not_integer",
+        ),
     ))
 
     return cases

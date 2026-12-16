@@ -330,8 +330,65 @@ fn error_answer(reason: &str) -> String {
     format!("{{\"kind\":\"error\",\"codes\":[\"{}\"]}}", escape(reason))
 }
 
+/// Boot the kernel, optionally with its identifier counters seeded.
+///
+/// A case that names no seed gets the kernel's OWN boot: the production
+/// kernel, exactly as it is.  A case that names a seed gets the
+/// TEST-ONLY seeded constructor, which the harness injected into the
+/// scratch copy of the core's source; the kernel branch itself is never
+/// modified.
+///
+/// The seed text is `counter=value` pairs, separated by commas.  An
+/// unparsable seed is an ERROR, not a refusal: a case that meant to
+/// exercise a seeded refusal and silently got an unseeded kernel would
+/// report the wrong thing.
+fn boot_seeded(seed_text: &str) -> Kernel {
+    let mut next_task_id: u32 = 2;
+    let mut next_principal_id: u32 = 2;
+    let mut next_ipc_sequence: u64 = 1;
+    let mut any = false;
+    for pair in seed_text.split(',') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match key {
+            "next_task_id" => match value.parse::<u32>() {
+                Ok(parsed) => {
+                    next_task_id = parsed;
+                    any = true;
+                }
+                Err(_) => panic!("seed_next_task_id_is_not_a_u32"),
+            },
+            "next_principal_id" => match value.parse::<u32>() {
+                Ok(parsed) => {
+                    next_principal_id = parsed;
+                    any = true;
+                }
+                Err(_) => panic!("seed_next_principal_id_is_not_a_u32"),
+            },
+            "next_ipc_sequence" => match value.parse::<u64>() {
+                Ok(parsed) => {
+                    next_ipc_sequence = parsed;
+                    any = true;
+                }
+                Err(_) => panic!("seed_next_ipc_sequence_is_not_a_u64"),
+            },
+            other => panic!("seed_{}_is_not_a_known_counter", other),
+        }
+    }
+    if !any {
+        return Kernel::boot();
+    }
+    Kernel::boot_with_identifiers(next_task_id, next_principal_id, next_ipc_sequence)
+}
+
 /// Run one case: the setup steps, then the measured call.
-fn evaluate(opfield: &str, call_text: &str, setup_text: &str) -> String {
+fn evaluate(opfield: &str, call_text: &str, setup_text: &str, seed_text: &str) -> String {
     // The native kernel implements ONE boundary operation:
     // `kernel_dispatch`.  A case about the host's run-request
     // vocabulary is NOT a case this surface can answer, and
@@ -340,7 +397,7 @@ fn evaluate(opfield: &str, call_text: &str, setup_text: &str) -> String {
         return String::from("{\"kind\":\"not_implemented\",\"codes\":[]}");
     }
 
-    let mut kernel = Kernel::boot();
+    let mut kernel = boot_seeded(seed_text);
     let mut bindings: HashMap<String, TaskId> = HashMap::new();
 
     for chunk in setup_text.split('\u{1}') {
@@ -432,6 +489,7 @@ fn main() {
         let mut opfield = String::new();
         let mut call_text = String::new();
         let mut setup_text = String::new();
+        let mut seed_text = String::new();
         for field in line.split('\u{1f}') {
             let (key, value) = match field.split_once('\u{1e}') {
                 Some(pair) => pair,
@@ -442,10 +500,11 @@ fn main() {
                 "opfield" => opfield = value.to_string(),
                 "call" => call_text = value.to_string(),
                 "setup" => setup_text = value.to_string(),
+                "seed" => seed_text = value.to_string(),
                 _ => {}
             }
         }
-        let answer = evaluate(&opfield, &call_text, &setup_text);
+        let answer = evaluate(&opfield, &call_text, &setup_text, &seed_text);
         let _ = writeln!(
             out,
             "{{\"id\":\"{}\",\"result\":{}}}",
@@ -457,12 +516,86 @@ fn main() {
 '''
 
 
+#: The kernel core's own test-only constructor, injected into the SCRATCH
+#: copy of the core's source.
+#:
+#: The kernel's identifier counters (`next_task_id`, `next_principal_id`,
+#: `next_ipc_sequence`) are private fields, and every increment is gated by
+#: a fixed-capacity table, so no dispatch sequence can overflow them.  To
+#: reach the kernel's own `identifier_exhausted` refusal -- and to prove
+#: the code is load-bearing rather than dead -- the harness needs a kernel
+#: whose counters are seeded near overflow.
+#:
+#: This is a **test-only construction**: it is injected into the scratch
+#: copy the adapter already materialises, it changes no production limit,
+#: and the kernel branch is never modified.  The branch's own source is
+#: read-only input; the scratch copy is the adapter's own scratch space.
+SEEDED_BOOT_ANCHOR = """    /// The kernel's initial control task; this is not a host process identifier.
+    pub const fn root_task_id(&self) -> TaskId {
+        ROOT_TASK_ID
+    }
+"""
+
+SEEDED_BOOT_BODY = """
+    /// TEST-ONLY: boot a kernel whose identifier counters are seeded.
+    ///
+    /// This constructor exists ONLY in the conformance harness's scratch
+    /// copy of the kernel core, so the `identifier_exhausted` refusal can
+    /// be reached without changing a production limit or the kernel
+    /// branch.  The counters it seeds are the ones the kernel's own
+    /// `checked_add` calls guard.
+    pub fn boot_with_identifiers(
+        next_task_id: u32,
+        next_principal_id: u32,
+        next_ipc_sequence: u64,
+    ) -> Self {
+        let mut kernel = Self::boot();
+        kernel.next_task_id = next_task_id;
+        kernel.next_principal_id = next_principal_id;
+        kernel.next_ipc_sequence = next_ipc_sequence;
+        kernel
+    }
+"""
+
+#: The names of the counters a case may seed, and the type each one has.
+#: The names are the kernel's OWN field names, so a case names the counter
+#: it wants and the harness cannot seed something that does not exist.
+SEED_FIELDS: dict[str, str] = {
+    "next_task_id": "u32",
+    "next_principal_id": "u32",
+    "next_ipc_sequence": "u64",
+}
+
+
+def inject_seeded_boot(source: str) -> str:
+    """Add the test-only seeded constructor to the core's source.
+
+    Returns the source unchanged if the anchor is not found or the
+    constructor is already present -- a core that grew its own seeded
+    constructor would make the injection unnecessary, and injecting twice
+    would not compile.
+    """
+    if "boot_with_identifiers" in source:
+        return source
+    if SEEDED_BOOT_ANCHOR not in source:
+        return source
+    return source.replace(
+        SEEDED_BOOT_ANCHOR, SEEDED_BOOT_ANCHOR + SEEDED_BOOT_BODY, 1
+    )
+
+
 def find_kernel_source(workdir: Path) -> Path | None:
     """Materialise the kernel core's source, or return None."""
     target = workdir / "kernel_core.rs"
 
     # Already materialised?
     if target.is_file():
+        # A materialised copy from an earlier run may predate the
+        # test-only injection.  Re-inject rather than trust the copy.
+        content = target.read_text(encoding="utf-8")
+        injected = inject_seeded_boot(content)
+        if injected != content:
+            target.write_text(injected, encoding="utf-8")
         return target
 
     # From the git object store.  The lookup is tried in this tree first,
@@ -490,7 +623,10 @@ def find_kernel_source(workdir: Path) -> Path | None:
                 content = _git_show(root, tracking)
             if content is None:
                 continue
-            target.write_text(content, encoding="utf-8")
+            # The test-only seeded constructor is injected into the
+            # SCRATCH copy.  The kernel branch's own source is read-only
+            # input and is never written back.
+            target.write_text(inject_seeded_boot(content), encoding="utf-8")
             return target
     return None
 
@@ -633,6 +769,26 @@ def flatten_setup(setup: list[Any]) -> str:
     )
 
 
+def flatten_seed(seed: Any) -> str:
+    """Flatten a seed into ``counter=value`` pairs.
+
+    The counters are the kernel's OWN field names.  A case names the
+    counter it wants seeded; the driver refuses a name the kernel does
+    not have, so a typo cannot silently seed nothing and make the case
+    report the wrong refusal.
+    """
+    if not isinstance(seed, dict):
+        return ""
+    parts = []
+    for name in SEED_FIELDS:
+        if name in seed:
+            parts.append("%s=%s" % (name, seed[name]))
+    for name in seed:
+        if name not in SEED_FIELDS:
+            raise SystemExit("unknown seed counter: %s" % name)
+    return ",".join(parts)
+
+
 def normalise_call(payload: dict[str, Any], call: dict[str, Any]) -> dict[str, Any]:
     """Normalise the measured call.
 
@@ -700,6 +856,7 @@ def main() -> int:
             "opfield%s%s" % (sep, case.get("op", "")),
             "call%s%s" % (sep, flatten_step(call)),
             "setup%s%s" % (sep, flatten_setup(setup)),
+            "seed%s%s" % (sep, flatten_seed(payload.get("seed"))),
         ]
         fields_by_id.append("\u001f".join(fields))
 
