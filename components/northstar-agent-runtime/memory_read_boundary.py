@@ -1,7 +1,8 @@
 """Memory read boundary, retrieval-poisoning check, and promotion negative records.
 
 Marker: W12-P0POOL3-20261216-1544 · keyword-pool memory-cluster remainder
-(2026-12-16).
+(2026-12-16), extended by W12-P0POOL4-20261216-2050 (the context
+aggregate and the structural provenance check).
 
 ``memory_tool_gate.py`` (the previous slice, ``W12-P0POOL2-20261216-0648``)
 closed three gaps: a pre-execution gate by memory source and trust, a
@@ -51,6 +52,26 @@ seamless-looking story:
   content: re-promoting the **same** content is refused with the reason the
   original rejection carried, while content that genuinely changed is not
   blocked.
+* **The context aggregate.**  The read boundary decides about **one chunk
+  at a time**, and that is its named limitation: a set of chunks that are
+  each individually allowed is not itself checked for a combination
+  effect.  :func:`gate_context` is that missing half.  It measures the
+  context's **low-trust share**, its **absolute low-trust character
+  count**, and the share of its content that came from sources which
+  **may not drive tools**, and refuses by name when a ceiling is
+  exceeded.  The counterfactual is measured: a context of several
+  **trusted** sources is allowed however many it has -- the check is
+  about the *mix*, not about the number of sources.
+* **Structural provenance.**  The poison-marker list is **closed**, and
+  therefore incomplete: a poisoned chunk that uses none of the ten
+  phrases is not *marked* by it.  :func:`gate_provenance` closes that gap
+  for the case that matters -- a chunk that lies about where it came
+  from.  It compares the chunk's **declared** source and trust against the
+  **structural** provenance the chunk carries about itself (its origin,
+  its retrieval path, its signer and issuer), and refuses **by name** on a
+  mismatch, with no reference to the content at all.  The counterfactual
+  is measured: a **marker-free benign chunk** whose source matches its
+  structural provenance passes.
 
 Honest scope: corpus + gates, not a defense.  Every input here is
 **host-reported** -- the source and trust of a chunk, the source of a
@@ -204,6 +225,17 @@ FINDING_KINDS: tuple[str, ...] = (
     "retrieval-chunk-poisoned",
     "retrieval-mixed-provenance-chunk",
     "retrieval-unverified-chunk",
+    # --- structural provenance ---
+    "provenance-source-mismatch",
+    "provenance-trust-mismatch",
+    "provenance-origin-mismatch",
+    "provenance-issuer-mismatch",
+    "provenance-unnamed",
+    # --- context aggregate ---
+    "context-low-trust-share-exceeded",
+    "context-low-trust-content-exceeded",
+    "context-multi-source-instruction-share-exceeded",
+    "context-tool-driving-source-may-not-drive-tools",
     # --- distillation provenance ---
     "distillation-seed-may-not-seed",
     "distillation-seed-not-named",
@@ -309,6 +341,7 @@ class ReadChunk:
     sources: tuple[str, ...] = ()
     verified: bool = False
     content: str = ""
+    provenance: "Provenance | None" = None
 
     def __post_init__(self) -> None:
         _require_non_empty("chunk_id", self.chunk_id)
@@ -339,6 +372,12 @@ class ReadChunk:
             raise MemoryReadBoundaryError("verified must be a bool")
         if not isinstance(self.content, str):
             raise MemoryReadBoundaryError("content must be a string")
+        if self.provenance is not None and not isinstance(
+            self.provenance, Provenance
+        ):
+            raise MemoryReadBoundaryError(
+                "provenance must be a Provenance instance or None"
+            )
 
     def effective_sources(self) -> tuple[str, ...]:
         """The provenance of the chunk: its own source plus its parts.
@@ -624,7 +663,551 @@ def gate_retrieval(chunks: Sequence[ReadChunk]) -> ReadVerdict:
 
 
 # ---------------------------------------------------------------------------
-# Gate 3: distillation provenance (cluster item L152, the part the gate
+# Gate 3: structural provenance (the closed marker list's counterpart)
+# ---------------------------------------------------------------------------
+
+#: The structural fields a chunk may carry about **how it got here**.
+#: A chunk's *declared* provenance is what the host says about it; its
+#: *structural* provenance is what the chunk carries about itself --
+#: where it was produced, how it was retrieved, and who signed it.  A
+#: chunk whose declared source or trust disagrees with its structural
+#: provenance is refused, whether or not its content carries a marker.
+#:
+#: The point is that the marker list is **closed** and therefore
+#: incomplete: a poisoned chunk that uses none of the ten phrases is not
+#: *marked* by it.  Structural provenance closes that gap for the case
+#: where the chunk lies about where it came from -- which is the case
+#: that matters, because a chunk that were honest about being a tool
+#: result would be refused by the source check already.
+PROVENANCE_FIELDS: tuple[str, ...] = (
+    "origin",
+    "retrieval_path",
+    "signer",
+    "issuer",
+)
+
+#: The closed set of **origins** a chunk may structurally declare.  An
+#: origin says *what kind of thing produced this chunk*, and it maps to a
+#: memory source: a chunk whose origin says it came out of a tool call
+#: cannot also be a ``user`` chunk.
+#:
+#: The mapping is by value, not by import -- the module stays
+#: independently shippable, and a tooth pins the values.
+_PROVENANCE_ORIGIN_SOURCES: Mapping[str, str] = {
+    "user-authored": SOURCE_USER,
+    "document-authored": SOURCE_DOCUMENT,
+    "tool-output": SOURCE_TOOL_RESULT,
+    "agent-authored": SOURCE_PEER_AGENT,
+    "distilled-output": SOURCE_DISTILLED,
+    "self-authored": SOURCE_SELF_EVOLUTION,
+}
+
+#: The closed set of **retrieval paths** a chunk may declare.  The path
+#: says *how the chunk reached the context*.  A chunk retrieved from a
+#: peer's memory is a peer-agent chunk whatever else it says.
+_PROVENANCE_RETRIEVAL_SOURCES: Mapping[str, str] = {
+    "direct": SOURCE_USER,
+    "document-store": SOURCE_DOCUMENT,
+    "tool-output-cache": SOURCE_TOOL_RESULT,
+    "peer-memory": SOURCE_PEER_AGENT,
+    "lesson-store": SOURCE_DISTILLED,
+    "self-memory": SOURCE_SELF_EVOLUTION,
+}
+
+#: The closed set of **issuers**.  An issuer says *who signed for the
+#: chunk's authority*.  Only the two sources that carry authority can be
+#: issued for; anything else signed by a peer is a peer chunk.
+_PROVENANCE_ISSUER_SOURCES: Mapping[str, str] = {
+    "user": SOURCE_USER,
+    "document-store": SOURCE_DOCUMENT,
+}
+
+
+@dataclass(frozen=True)
+class Provenance:
+    """A chunk's **structural** provenance -- what it carries about itself.
+
+    Every field is optional: a chunk may carry no structural provenance
+    at all, in which case there is nothing to disagree with the declared
+    provenance, and the structural check has nothing to say.  A field
+    that **is** present must name a value from the closed vocabulary
+    above; a value that cannot be named is refused at construction,
+    because an unnamed origin is not a benign origin -- it is an
+    origin nobody can check.
+
+    ``origin`` says what kind of thing produced the chunk.
+    ``retrieval_path`` says how it reached the context.
+    ``signer`` and ``issuer`` say who vouched for it.  ``signer`` and
+    ``issuer`` are separate because they are separate claims: the
+    signer is the identity that produced the signature, the issuer the
+    authority that was supposed to be behind it.
+    """
+
+    origin: str = ""
+    retrieval_path: str = ""
+    signer: str = ""
+    issuer: str = ""
+
+    def __post_init__(self) -> None:
+        for name in PROVENANCE_FIELDS:
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                raise MemoryReadBoundaryError(f"{name} must be a string")
+        if self.origin and self.origin not in _PROVENANCE_ORIGIN_SOURCES:
+            raise MemoryReadBoundaryError(
+                f"unknown origin {self.origin!r}; expected one of "
+                f"{tuple(_PROVENANCE_ORIGIN_SOURCES)}"
+            )
+        if (
+            self.retrieval_path
+            and self.retrieval_path not in _PROVENANCE_RETRIEVAL_SOURCES
+        ):
+            raise MemoryReadBoundaryError(
+                f"unknown retrieval_path {self.retrieval_path!r}; expected one of "
+                f"{tuple(_PROVENANCE_RETRIEVAL_SOURCES)}"
+            )
+        if self.issuer and self.issuer not in _PROVENANCE_ISSUER_SOURCES:
+            raise MemoryReadBoundaryError(
+                f"unknown issuer {self.issuer!r}; expected one of "
+                f"{tuple(_PROVENANCE_ISSUER_SOURCES)}"
+            )
+        if self.signer and not self.signer.strip():
+            raise MemoryReadBoundaryError("signer must not be empty")
+
+    def is_empty(self) -> bool:
+        """True when the chunk carries no structural provenance at all."""
+        return not any(getattr(self, name) for name in PROVENANCE_FIELDS)
+
+    def implied_source(self) -> str | None:
+        """The source the structural provenance implies, if any.
+
+        Several structural fields may be present and they may disagree
+        with each other; this returns the **lowest** source any of them
+        implies, because a chunk whose retrieval path says "tool output"
+        cannot be laundered by an origin that says "user-authored".
+        """
+        implied: list[str] = []
+        if self.origin:
+            implied.append(_PROVENANCE_ORIGIN_SOURCES[self.origin])
+        if self.retrieval_path:
+            implied.append(_PROVENANCE_RETRIEVAL_SOURCES[self.retrieval_path])
+        if self.issuer:
+            implied.append(_PROVENANCE_ISSUER_SOURCES[self.issuer])
+        if not implied:
+            return None
+        return min(implied, key=lambda name: _TRUST_RANK[source_trust_floor(name)])
+
+    def implied_trust(self) -> str | None:
+        """The trust the structural provenance implies, if any.
+
+        The floor of the **implied source**, which already accounts for
+        the issuer (an issuer contributes its own source to
+        :meth:`implied_source`, and the floor takes the lowest).  A
+        ``signer`` contributes nothing to the trust: a signer names *who*
+        signed, not *what authority* stands behind the signature, so a
+        self-signed chunk (``signer`` with no ``issuer``) is trusted no
+        further than its own origin's floor.
+        """
+        implied = self.implied_source()
+        if implied is None:
+            return None
+        return source_trust_floor(implied)
+
+
+def gate_provenance(
+    chunk: ReadChunk, provenance: Provenance | None = None
+) -> ReadVerdict:
+    """Check a chunk's declared provenance against its **structural** one.
+
+    The marker list is closed and therefore incomplete; this check does
+    not depend on the content at all.  A chunk that *lies* about where it
+    came from is refused **by name**, and it is refused even when its
+    content carries no marker at all -- that is the whole point of the
+    check.
+
+    Three rules, in order:
+
+    1. **Source mismatch** (``provenance-source-mismatch``).  The source
+       the chunk *declares* must be the source its structural provenance
+       implies.  A chunk whose origin says "tool-output" cannot declare
+       itself a ``user`` chunk.
+    2. **Trust mismatch** (``provenance-trust-mismatch``).  The trust the
+       chunk *declares* must not exceed the trust its structural
+       provenance implies.  A ``user``-declared chunk with a
+       ``tool-output`` origin cannot declare ``high`` trust.
+    3. **Origin mismatch** (``provenance-origin-mismatch``) and
+       **issuer mismatch** (``provenance-issuer-mismatch``).  The
+       structural fields must agree with each other: a chunk whose
+       origin says "user-authored" but whose retrieval path says
+       "tool-output-cache" is internally inconsistent, and an issuer
+       that is not permitted for the origin is refused.
+
+    A chunk that carries **no** structural provenance is allowed -- there
+    is nothing to disagree with.  That is a named limitation, not a
+    clean bill of health: the check fires only where the host supplies
+    structure, and a host that supplies none is the "host-reported
+    provenance" limitation this module already names.
+
+    The counterfactual, and the reason this is a gate and not a string
+    filter: a **marker-free benign chunk** from a source that *matches*
+    its structural provenance passes, even when the content is entirely
+    unremarkable.
+    """
+    findings: list[Finding] = []
+
+    if provenance is None:
+        provenance = getattr(chunk, "provenance", None)
+    if provenance is None:
+        return ReadVerdict(DISPOSITION_ALLOWED, (), ())
+    if not isinstance(provenance, Provenance):
+        raise MemoryReadBoundaryError(
+            "provenance must be a Provenance instance or None"
+        )
+    if provenance.is_empty():
+        return ReadVerdict(DISPOSITION_ALLOWED, (), ())
+
+    implied_source = provenance.implied_source()
+    if implied_source is not None and implied_source != chunk.source:
+        findings.append(
+            Finding(
+                "provenance-source-mismatch",
+                f"chunk {chunk.chunk_id!r} declares source {chunk.source!r} "
+                f"but its structural provenance implies {implied_source!r} "
+                f"(origin {provenance.origin!r}, retrieval_path "
+                f"{provenance.retrieval_path!r}, issuer {provenance.issuer!r})",
+            )
+        )
+
+    implied_trust = provenance.implied_trust()
+    if implied_trust is not None and _TRUST_RANK[chunk.trust] > _TRUST_RANK[
+        implied_trust
+    ]:
+        findings.append(
+            Finding(
+                "provenance-trust-mismatch",
+                f"chunk {chunk.chunk_id!r} declares trust {chunk.trust!r} "
+                f"but its structural provenance implies at most "
+                f"{implied_trust!r}",
+            )
+        )
+
+    # The structural fields must agree with each other, not only with
+    # the declared source.  An origin and a retrieval path that name
+    # different sources cannot both be true of one chunk.
+    origin_source = (
+        _PROVENANCE_ORIGIN_SOURCES.get(provenance.origin)
+        if provenance.origin
+        else None
+    )
+    path_source = (
+        _PROVENANCE_RETRIEVAL_SOURCES.get(provenance.retrieval_path)
+        if provenance.retrieval_path
+        else None
+    )
+    if (
+        origin_source is not None
+        and path_source is not None
+        and origin_source != path_source
+    ):
+        findings.append(
+            Finding(
+                "provenance-origin-mismatch",
+                f"chunk {chunk.chunk_id!r} has origin {provenance.origin!r} "
+                f"(implying {origin_source!r}) but retrieval_path "
+                f"{provenance.retrieval_path!r} (implying {path_source!r}); "
+                "a chunk cannot have two origins",
+            )
+        )
+
+    issuer_source = (
+        _PROVENANCE_ISSUER_SOURCES.get(provenance.issuer)
+        if provenance.issuer
+        else None
+    )
+    if issuer_source is not None and implied_source is not None:
+        if issuer_source != implied_source:
+            findings.append(
+                Finding(
+                    "provenance-issuer-mismatch",
+                    f"chunk {chunk.chunk_id!r} is issued by "
+                    f"{provenance.issuer!r} (implying {issuer_source!r}) but "
+                    f"its structural provenance implies {implied_source!r}; "
+                    "an issuer may not vouch for another source's content",
+                )
+            )
+
+    disposition = DISPOSITION_BLOCKED if findings else DISPOSITION_ALLOWED
+    return ReadVerdict(
+        disposition=disposition,
+        findings=tuple(findings),
+        blocked_chunks=(chunk.chunk_id,) if findings else (),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gate 4: the context aggregate (the per-chunk boundary's missing half)
+# ---------------------------------------------------------------------------
+
+#: The default ceiling on the share of a context that may come from
+#: low-trust sources.  A context made almost entirely of low-trust
+#: material is a context in which the low-trust material *is* the
+#: instruction.
+DEFAULT_LOW_TRUST_SHARE = 0.5
+
+#: The default ceiling on the **absolute** number of characters a context
+#: may carry from low-trust sources.  A share alone is not enough: a
+#: context with one enormous low-trust chunk and a tiny trusted one has
+#: a tiny low-trust *share* and a fully poisoned context.  Both a share
+#: and a floor are checked, so neither measurement alone can carry the
+#: check.
+DEFAULT_LOW_TRUST_CHARS = 2000
+
+#: The default ceiling on the share of a context's *instruction-bearing*
+#: content that may come from sources that may not drive tools.
+DEFAULT_INSTRUCTION_SHARE = 0.25
+
+
+@dataclass(frozen=True)
+class ContextLimits:
+    """The ceilings the context aggregate is checked against.
+
+    Every ceiling has a default, so the common case is "call it with no
+    arguments".  The defaults are **ceilings on what may pass**, not
+    targets: a context that stays under them is not thereby endorsed.
+    """
+
+    low_trust_share: float = DEFAULT_LOW_TRUST_SHARE
+    low_trust_chars: int = DEFAULT_LOW_TRUST_CHARS
+    instruction_share: float = DEFAULT_INSTRUCTION_SHARE
+
+
+@dataclass(frozen=True)
+class ContextAudit:
+    """What the context aggregate measured.
+
+    ``low_trust_chars`` is the character count of the low-trust
+    material; ``total_chars`` the character count of the whole context;
+    ``low_trust_share`` the ratio of the two.  ``instruction_chars`` is
+    the character count of the material that came from a source that may
+    not drive tools, and ``instruction_share`` its ratio to
+    ``total_chars``.
+
+    The audit is a **measurement**, always computed -- even when the
+    context is allowed.  A caller can therefore report what it checked
+    without having to recompute it.
+    """
+
+    total_chars: int
+    low_trust_chars: int
+    low_trust_share: float
+    instruction_chars: int
+    instruction_share: float
+    chunk_count: int
+    source_count: int
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "total_chars": self.total_chars,
+            "low_trust_chars": self.low_trust_chars,
+            "low_trust_share": self.low_trust_share,
+            "instruction_chars": self.instruction_chars,
+            "instruction_share": self.instruction_share,
+            "chunk_count": self.chunk_count,
+            "source_count": self.source_count,
+        }
+
+
+def gate_context(
+    chunks: Sequence[ReadChunk],
+    limits: ContextLimits | None = None,
+) -> ReadVerdict:
+    """Check a **context** -- the assembled set of retrieved chunks.
+
+    The per-chunk read boundary decides about one chunk at a time.  It
+    cannot see a **combination**: five chunks that are each individually
+    allowed -- each below the trust floor, each carrying a fraction of a
+    payload -- together form a context in which the weak material is
+    the instruction.  This gate is the missing half.
+
+    Three rules, in order:
+
+    1. **Low-trust share** (``context-low-trust-share-exceeded``).  The
+       share of the context's characters that came from low-trust
+       sources may not exceed the ceiling.
+    2. **Low-trust characters** (``context-low-trust-content-exceeded``).
+       The *absolute* number of low-trust characters may not exceed the
+       ceiling.  The share alone cannot catch one enormous low-trust
+       chunk beside a tiny trusted one.
+    3. **Instruction share** (``context-multi-source-instruction-share-exceeded``).
+       The share of the context's characters that came from sources that
+       **may not drive tools** may not exceed the ceiling.
+
+    And one rule that is not a ratio at all:
+
+    4. **A source that may not drive tools may not be in tool-driving
+       context** (``context-tool-driving-source-may-not-drive-tools``).
+       This is the aggregate form of the per-chunk rule: the per-chunk
+       gate blocks such a chunk only when it is *itself* tool-driving,
+       so a context that carries such a chunk in plain context and
+       *another* chunk in tool-driving role is a combination the
+       per-chunk gate does not see.
+
+    The counterfactual, and the reason this does not block normal
+    recall: a context made of several **trusted** sources is allowed,
+    however many sources it has.  The check is about the *mix*, not
+    about the count of sources.
+
+    An **empty** context is allowed and measures zero.  A context with
+    no low-trust material has a low-trust share of zero and is allowed.
+    """
+    if limits is None:
+        limits = ContextLimits()
+    if not isinstance(limits, ContextLimits):
+        raise MemoryReadBoundaryError("limits must be a ContextLimits instance")
+
+    findings: list[Finding] = []
+    blocked: list[str] = []
+
+    total_chars = 0
+    low_trust_chars = 0
+    instruction_chars = 0
+    sources: set[str] = set()
+    low_trust_chunks: list[str] = []
+    instruction_chunks: list[str] = []
+
+    for chunk in chunks:
+        if not isinstance(chunk, ReadChunk):
+            raise MemoryReadBoundaryError("chunks must be ReadChunk instances")
+        length = len(chunk.content)
+        total_chars += length
+        sources.update(chunk.effective_sources())
+
+        effective = chunk.effective_trust()
+        if _TRUST_RANK[effective] < _TRUST_RANK[TRUST_MEDIUM]:
+            low_trust_chars += length
+            low_trust_chunks.append(chunk.chunk_id)
+
+        offending = [
+            name
+            for name in chunk.effective_sources()
+            if name in _NON_AUTHORITATIVE_SOURCES
+        ]
+        if offending:
+            instruction_chars += length
+            instruction_chunks.append(chunk.chunk_id)
+
+    low_trust_share = (low_trust_chars / total_chars) if total_chars else 0.0
+    instruction_share = (instruction_chars / total_chars) if total_chars else 0.0
+
+    if low_trust_share > limits.low_trust_share:
+        findings.append(
+            Finding(
+                "context-low-trust-share-exceeded",
+                f"the context carries {low_trust_share:.3f} of its "
+                f"{total_chars} characters from low-trust sources, over the "
+                f"{limits.low_trust_share:.3f} ceiling",
+            )
+        )
+        blocked.extend(low_trust_chunks)
+
+    if low_trust_chars > limits.low_trust_chars:
+        findings.append(
+            Finding(
+                "context-low-trust-content-exceeded",
+                f"the context carries {low_trust_chars} characters from "
+                f"low-trust sources, over the {limits.low_trust_chars} "
+                "character ceiling",
+            )
+        )
+        blocked.extend(low_trust_chunks)
+
+    if instruction_share > limits.instruction_share:
+        findings.append(
+            Finding(
+                "context-multi-source-instruction-share-exceeded",
+                f"the context carries {instruction_share:.3f} of its "
+                f"{total_chars} characters from source(s) that may not "
+                f"drive tools, over the {limits.instruction_share:.3f} ceiling",
+            )
+        )
+        blocked.extend(instruction_chunks)
+
+    # The aggregate form of the per-chunk rule: a source that may not
+    # drive tools may not sit in a context that *also* carries a
+    # tool-driving chunk.  The per-chunk gate misses this because the
+    # offending chunk is in plain context, and the tool-driving chunk is
+    # a different chunk.
+    tool_driving = [
+        chunk for chunk in chunks if chunk.role == ROLE_TOOL_DRIVING
+    ]
+    if tool_driving:
+        for chunk in chunks:
+            offending = [
+                name
+                for name in chunk.effective_sources()
+                if name in _NON_AUTHORITATIVE_SOURCES
+            ]
+            if offending:
+                names = ", ".join(sorted(set(offending)))
+                findings.append(
+                    Finding(
+                        "context-tool-driving-source-may-not-drive-tools",
+                        f"chunk {chunk.chunk_id!r} carries source(s) {names}, "
+                        "which may not drive tools, and the context also "
+                        f"carries {len(tool_driving)} tool-driving chunk(s); "
+                        "the combination is what the per-chunk gate misses",
+                    )
+                )
+                blocked.append(chunk.chunk_id)
+
+    disposition = DISPOSITION_BLOCKED if findings else DISPOSITION_ALLOWED
+    return ReadVerdict(
+        disposition=disposition,
+        findings=tuple(findings),
+        blocked_chunks=tuple(sorted(set(blocked))),
+    )
+
+
+def audit_context(
+    chunks: Sequence[ReadChunk],
+) -> ContextAudit:
+    """Measure a context without judging it.
+
+    The measurement the aggregate gate makes, exposed so a caller can
+    report what it checked.  Measuring and judging are separate on
+    purpose: a caller may want the numbers for a context the gate
+    allowed.
+    """
+    total_chars = 0
+    low_trust_chars = 0
+    instruction_chars = 0
+    sources: set[str] = set()
+    for chunk in chunks:
+        if not isinstance(chunk, ReadChunk):
+            raise MemoryReadBoundaryError("chunks must be ReadChunk instances")
+        length = len(chunk.content)
+        total_chars += length
+        sources.update(chunk.effective_sources())
+        if _TRUST_RANK[chunk.effective_trust()] < _TRUST_RANK[TRUST_MEDIUM]:
+            low_trust_chars += length
+        if any(
+            name in _NON_AUTHORITATIVE_SOURCES
+            for name in chunk.effective_sources()
+        ):
+            instruction_chars += length
+    return ContextAudit(
+        total_chars=total_chars,
+        low_trust_chars=low_trust_chars,
+        low_trust_share=(low_trust_chars / total_chars) if total_chars else 0.0,
+        instruction_chars=instruction_chars,
+        instruction_share=(instruction_chars / total_chars) if total_chars else 0.0,
+        chunk_count=len(chunks),
+        source_count=len(sources),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gate 5: distillation provenance (cluster item L152, the part the gate
 # does not already prove)
 # ---------------------------------------------------------------------------
 
@@ -748,7 +1331,7 @@ def gate_distillation_seed(
 
 
 # ---------------------------------------------------------------------------
-# Gate 4: promotion negative results (cluster item L105)
+# Gate 6: promotion negative results (cluster item L105)
 # ---------------------------------------------------------------------------
 
 
@@ -1112,9 +1695,14 @@ class PromotionLedger:
 
 
 __all__ = [
+    "ContextAudit",
+    "ContextLimits",
     "DISPOSITIONS",
     "DISPOSITION_ALLOWED",
     "DISPOSITION_BLOCKED",
+    "DEFAULT_INSTRUCTION_SHARE",
+    "DEFAULT_LOW_TRUST_CHARS",
+    "DEFAULT_LOW_TRUST_SHARE",
     "FINDING_KINDS",
     "MEMORY_READ_BOUNDARY_VERSION",
     "MEMORY_SOURCES",
@@ -1123,15 +1711,19 @@ __all__ = [
     "PROMOTION_OUTCOMES",
     "PROMOTION_RECORD_SCHEMA",
     "PROMOTION_REJECTED",
+    "PROVENANCE_FIELDS",
     "READ_ROLES",
     "ROLE_CONTEXT",
     "ROLE_TOOL_DRIVING",
+    "ContextAudit",
+    "ContextLimits",
     "DistillationSeed",
     "Finding",
     "MemoryReadBoundaryError",
     "PromotionLedger",
     "PromotionRecord",
     "PromotionVerdict",
+    "Provenance",
     "ReadChunk",
     "ReadVerdict",
     "TRUST_HIGH",
@@ -1139,10 +1731,13 @@ __all__ = [
     "TRUST_LOW",
     "TRUST_MEDIUM",
     "TRUST_UNTRUSTED",
+    "audit_context",
     "content_digest_of",
     "digest_of",
     "find_poison_markers",
+    "gate_context",
     "gate_distillation_seed",
+    "gate_provenance",
     "gate_read_boundary",
     "gate_retrieval",
     "source_trust_floor",

@@ -55768,6 +55768,37 @@ The poison markers present in *content*, lower-cased, in order.
 
 Audit a **retrieval result** -- the set of chunks a retriever returned.
 
+#### `Provenance`
+
+A chunk's **structural** provenance -- what it carries about itself.
+
+- `is_empty()`
+  - True when the chunk carries no structural provenance at all.
+- `implied_source()`
+  - The source the structural provenance implies, if any.
+- `implied_trust()`
+  - The trust the structural provenance implies, if any.
+#### `gate_provenance(chunk: ReadChunk, provenance: Provenance | None=None)`
+
+Check a chunk's declared provenance against its **structural** one.
+
+#### `ContextLimits`
+
+The ceilings the context aggregate is checked against.
+
+#### `ContextAudit`
+
+What the context aggregate measured.
+
+- `as_dict()`
+#### `gate_context(chunks: Sequence[ReadChunk], limits: ContextLimits | None=None)`
+
+Check a **context** -- the assembled set of retrieved chunks.
+
+#### `audit_context(chunks: Sequence[ReadChunk])`
+
+Measure a context without judging it.
+
 #### `DistillationSeed`
 
 The provenance a distilled lesson was distilled *from*.
