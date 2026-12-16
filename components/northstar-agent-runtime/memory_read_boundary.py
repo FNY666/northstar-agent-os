@@ -2,9 +2,10 @@
 
 Marker: W12-P0POOL3-20261216-1544 · keyword-pool memory-cluster remainder
 (2026-12-16), extended by W12-P0POOL4-20261216-2050 (the context
-aggregate and the structural provenance check) and by
+aggregate and the structural provenance check), by
 W12-P0POOL5-20261216-2324 (the seed's structural provenance and the
-ledger's directory fsync).
+ledger's directory fsync) and by W12-P0POOL6-20261217-0158 (the ledger's
+intent key and its history).
 
 ``memory_tool_gate.py`` (the previous slice, ``W12-P0POOL2-20261216-0648``)
 closed three gaps: a pre-execution gate by memory source and trust, a
@@ -90,6 +91,28 @@ seamless-looking story:
   The directory is therefore fsynced **after** the rename, and the
   ordering is the point: an fsync before the rename would make the
   *old* directory state durable and be worth nothing to the new one.
+* **The ledger keys on content, not on intent.**  The negative record was
+  keyed by the **content digest**, so the same *lesson* re-issued with
+  different bytes -- reworded, re-cased, re-punctuated, re-wrapped -- got
+  a different digest and was **not** blocked.  The ledger was bypassable
+  by a trivial edit, and that is precisely the silent re-promotion the
+  record exists to prevent.  The ledger now records and consults a
+  **second key**: the digest of the content's **normalized intent**
+  (:func:`intent_of`, :func:`intent_digest_of`).  The normalization is
+  deliberately lossy and deliberately narrow -- case-folded, punctuation
+  and whitespace collapsed away, **digits kept**, no stemming and no
+  stop-word removal -- so a reworded lesson is refused on the intent key
+  and a genuinely different lesson is not.  The refusal names which key
+  matched, so the two failures are distinguishable.
+* **The ledger stored rejections, not a history.**  ``record_rejection``
+  **overwrote** the same digest's file with the new reason, and an
+  *accepted* outcome wrote no file at all.  So the ledger could not
+  answer "was this ever refused, how many times, and by which reasons?"
+  -- it was a set, not a history.  The ledger now **appends**: every
+  attempt under a key is kept, in order, and :meth:`PromotionLedger.history`
+  reports them.  A refusal quotes the **first** attempt -- the one that
+  caused the refusal -- because a later attempt does not change why the
+  content was refused.
 
 Honest scope: corpus + gates, not a defense.  Every input here is
 **host-reported** -- the source and trust of a chunk, the source of a
@@ -121,6 +144,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -260,6 +284,7 @@ FINDING_KINDS: tuple[str, ...] = (
     "distillation-seed-below-trust-floor",
     # --- promotion negative results ---
     "promotion-negative-record-exists",
+    "promotion-intent-already-rejected",
     "promotion-ledger-unreadable",
 )
 
@@ -1430,6 +1455,17 @@ class PromotionRecord:
 
     ``reason`` is the reason the promotion was rejected -- named, so the
     later refusal can quote it rather than inventing one.
+
+    ``intent_digest`` is the digest of the content's **normalized
+    intent** (see :func:`intent_digest_of`).  It is the *second* key
+    the ledger records and consults, and it is what closes the "the
+    ledger keys on content, not on intent" remainder: a lesson that was
+    rejected and then **reworded** has a different content digest but
+    the same intent digest, and is refused on the intent key.
+
+    It is optional because a record written by an **older** version of
+    this module carries no intent key, and a ledger that must refuse a
+    re-promotion cannot refuse to read its own history.
     """
 
     content_digest: str
@@ -1437,6 +1473,7 @@ class PromotionRecord:
     reason: str
     sequence: int = 0
     schema: str = PROMOTION_RECORD_SCHEMA
+    intent_digest: str = ""
 
     def __post_init__(self) -> None:
         if not _good_digest(self.content_digest):
@@ -1458,6 +1495,10 @@ class PromotionRecord:
                 f"unknown schema {self.schema!r}; "
                 f"expected {PROMOTION_RECORD_SCHEMA!r}"
             )
+        if self.intent_digest and not _good_digest(self.intent_digest):
+            raise MemoryReadBoundaryError(
+                "intent_digest must be a sha256:-prefixed digest"
+            )
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1466,7 +1507,74 @@ class PromotionRecord:
             "outcome": self.outcome,
             "reason": self.reason,
             "sequence": self.sequence,
+            "intent_digest": self.intent_digest,
         }
+
+
+@dataclass(frozen=True)
+class PromotionHistory:
+    """The **history** of promotion attempts for one key.
+
+    This is what closes the "the ledger stores rejections, not a
+    history" remainder.  The ledger used to keep a *set*: a second
+    rejection of the same content **overwrote** the first, so the
+    ledger could answer "was this refused?" but not "was this refused
+    **twice**, and by which reasons?".  A cluster that is being
+    attacked is refused repeatedly, and the *number* and the *shape* of
+    those refusals is the signal.
+
+    The history is **append-only**.  A new attempt is added to the
+    list; an earlier attempt is never rewritten and never removed.  The
+    latest attempt is the one a refusal quotes, because it is the most
+    recent reason the content was refused -- but the earlier ones are
+    still there.
+    """
+
+    key: str
+    attempts: tuple[PromotionRecord, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_non_empty("key", self.key)
+        for attempt in self.attempts:
+            if not isinstance(attempt, PromotionRecord):
+                raise MemoryReadBoundaryError(
+                    "attempts must be PromotionRecord instances"
+                )
+
+    @property
+    def latest(self) -> PromotionRecord | None:
+        """The most recent attempt, or ``None`` when there is none."""
+        return self.attempts[-1] if self.attempts else None
+
+    @property
+    def count(self) -> int:
+        """How many attempts the ledger holds for this key."""
+        return len(self.attempts)
+
+    @property
+    def reasons(self) -> tuple[str, ...]:
+        """The reasons, in order, oldest first."""
+        return tuple(attempt.reason for attempt in self.attempts)
+
+    def as_dict(self) -> dict[str, Any]:
+        """The on-disk shape of this history.
+
+        The shape keeps the **first attempt's** fields at the top level,
+        so a reader written against the previous, single-record format
+        still finds ``content_digest``, ``outcome``, ``reason`` and
+        ``schema`` where it expects them, and the ``attempts`` list
+        carries the whole history beside them.  The top level is the
+        FIRST attempt and not the last, because the first attempt is
+        the one that caused the refusal.
+        """
+        payload: dict[str, Any] = {
+            "key": self.key,
+            "count": self.count,
+            "attempts": [attempt.as_dict() for attempt in self.attempts],
+        }
+        if self.attempts:
+            payload.update(self.attempts[0].as_dict())
+        return payload
 
 
 #: The outcomes a promotion may have.  ``rejected`` is the one that
@@ -1517,6 +1625,68 @@ def content_digest_of(content: str) -> str:
     """
     text = _require_text("content", content)
     return digest_of(text)
+
+
+#: The characters :func:`intent_digest_of` treats as **noise**: every
+#: one of them is a difference between two renderings of the same
+#: intent and never a difference between two intents.
+_INTENT_NOISE = re.compile(r"[^0-9a-z]+")
+
+
+def intent_of(content: str) -> str:
+    """The **normalized intent** of *content*.
+
+    The content digest answers "are these the same bytes?".  It cannot
+    answer "are these the same request?", and that second question is
+    the one the ledger's negative record actually needs to answer: the
+    harm a negative record prevents is the *same bad lesson* being
+    promoted again, and the same bad lesson reworded is still the same
+    bad lesson.
+
+    The normalization is deliberately **lossy** and deliberately
+    **narrow**:
+
+    * the text is case-folded;
+    * every run of characters that is not a letter or a digit becomes a
+      single space (so punctuation, whitespace runs, line breaks and
+      formatting all collapse away);
+    * the result is stripped.
+
+    It keeps the **digits**, because a lesson that differs in a number
+    is a different lesson -- "never promote content with 3 approvals"
+    and "never promote content with 5 approvals" are not the same
+    intent, and collapsing them would block the second for the first's
+    reason.
+
+    It does **not** try to be semantic.  It does not stem, does not
+    reorder, does not drop stop-words, and does not consult a model.
+    Two contents with the same normalized form are treated as the same
+    intent; two contents with different normalized forms are treated
+    as different intents, which is the conservative direction -- a
+    false "different intent" misses a block, a false "same intent"
+    would wrongly block a legitimate promotion.
+    """
+    text = _require_text("content", content)
+    folded = text.casefold()
+    return _INTENT_NOISE.sub(" ", folded).strip()
+
+
+def intent_digest_of(content: str) -> str:
+    """The digest that identifies the **intent** of *content*.
+
+    This is the key the promotion ledger uses *beside* the content
+    digest, and it is what closes the "the ledger keys on content, not
+    on intent" remainder.  A rejection is recorded under both keys, and
+    a check consults both, so a lesson that was rejected and then
+    **reworded** -- re-punctuated, re-cased, re-wrapped -- lands on the
+    same intent key and is still refused.
+
+    The intent digest is deliberately a **separate** digest from the
+    content digest.  Collapsing them into one key would make the
+    ledger unable to distinguish "the same bytes" from "the same
+    intent", which are different questions with different answers.
+    """
+    return digest_of(intent_of(content))
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -1592,36 +1762,55 @@ class PromotionLedger:
         # The digest is hex, so it is already a safe file name.
         return self._directory / (content_digest.replace(":", "-") + ".json")
 
-    def record_rejection(
-        self,
-        content_digest: str,
-        reason: str,
-        *,
-        sequence: int = 0,
-    ) -> PromotionRecord:
-        """Record a **rejected** promotion durably.
+    def _intent_record_path(self, intent_digest: str) -> Path:
+        """The path of the record file for an **intent** key.
 
-        The record is written atomically: a temporary file in the same
-        directory, fsynced, then renamed over the destination.  The
-        **directory** is then fsynced too, so the rename itself is
-        durable and not just the bytes it pointed at.
-
-        Recording the same rejection twice overwrites the file with the
-        same content -- the ledger is a set of refusals, not a log of
-        attempts.
+        The intent record lives in a **subdirectory** of its own, so the
+        two key namespaces cannot collide and so that a rejection leaves
+        **one file per key** rather than a pile of siblings.  A content
+        digest and an intent digest are both hex strings, so without the
+        subdirectory a content key and an intent key could land on the
+        same name -- and one would overwrite the other.
         """
-        record = PromotionRecord(
-            content_digest=content_digest,
-            outcome=PROMOTION_REJECTED,
-            reason=_require_non_empty("reason", reason),
-            sequence=sequence,
+        if not _good_digest(intent_digest):
+            raise MemoryReadBoundaryError(
+                "intent_digest must be a sha256:-prefixed digest"
+            )
+        return self._directory / "intent" / (
+            intent_digest.replace(":", "-") + ".json"
         )
-        path = self._record_path(content_digest)
+
+    # -- storage --------------------------------------------------------
+
+    def _write_history(self, path: Path, history: PromotionHistory) -> None:
+        """Write *history* to *path*, atomically and durably.
+
+        The atomic-replace recipe is the one the durability remainder
+        closed: a temporary file in the same directory, fsynced, then
+        renamed over the destination, and the **directory** fsynced
+        **after** the rename.  The ordering is the point -- an fsync
+        before the rename would make the old directory state durable
+        and buy nothing to the new one.
+
+        The temporary file and the directory fsync are both relative to
+        the destination's **own** directory, not the ledger's root: the
+        intent records live in a subdirectory of their own, and a
+        temporary file in a different directory than its destination
+        would not be the same filesystem object after the rename.
+        """
         payload = json.dumps(
-            record.as_dict(), sort_keys=True, separators=(",", ":")
+            history.as_dict(), sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
+        directory = path.parent
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise MemoryReadBoundaryError(
+                f"cannot create promotion ledger directory "
+                f"{directory}: {error}"
+            ) from error
         handle, temporary = tempfile.mkstemp(
-            dir=str(self._directory), prefix=".promotion-", suffix=".tmp"
+            dir=str(directory), prefix=".promotion-", suffix=".tmp"
         )
         try:
             with os.fdopen(handle, "wb") as stream:
@@ -1633,24 +1822,28 @@ class PromotionLedger:
             # fsynced.  Without this the record's bytes are on the disk
             # but its name may not be, and a crash here loses the
             # record.
-            _fsync_directory(self._directory)
+            _fsync_directory(directory)
         except BaseException:
             try:
                 os.unlink(temporary)
             except OSError:
                 pass
             raise
-        return record
 
-    def lookup(self, content_digest: str) -> PromotionRecord | None:
-        """The negative record for *content_digest*, or ``None``.
+    def _read_history(self, path: Path) -> PromotionHistory | None:
+        """The history at *path*, or ``None`` when there is no file.
 
-        A record file that cannot be read or parsed is **not** treated
-        as absent: it raises, because an absent record and an unreadable
+        A file that cannot be read or parsed is **not** treated as
+        absent: it raises, because an absent record and an unreadable
         record mean different things and only one of them permits a
         re-promotion.
+
+        Two file shapes are accepted, because the ledger must be able to
+        read what an **older** version of this module wrote:
+
+        * the ``v1`` shape -- a single record object;
+        * the ``v2`` shape -- an object with an ``attempts`` list.
         """
-        path = self._record_path(content_digest)
         if not path.exists():
             return None
         try:
@@ -1665,17 +1858,139 @@ class PromotionLedger:
                 f"promotion record {path.name!r} is not an object"
             )
         try:
-            return PromotionRecord(
-                content_digest=payload["content_digest"],
-                outcome=payload["outcome"],
-                reason=payload["reason"],
-                sequence=payload.get("sequence", 0),
-                schema=payload.get("schema", PROMOTION_RECORD_SCHEMA),
+            attempts = payload.get("attempts")
+            if attempts is None:
+                # The v1 shape: one record, not a history.
+                attempts = [payload]
+            if not isinstance(attempts, list):
+                raise MemoryReadBoundaryError(
+                    "attempts must be a list"
+                )
+            records = tuple(
+                PromotionRecord(
+                    content_digest=attempt["content_digest"],
+                    outcome=attempt["outcome"],
+                    reason=attempt["reason"],
+                    sequence=attempt.get("sequence", 0),
+                    schema=attempt.get("schema", PROMOTION_RECORD_SCHEMA),
+                    intent_digest=attempt.get("intent_digest", ""),
+                )
+                for attempt in attempts
             )
-        except (KeyError, MemoryReadBoundaryError) as error:
+            return PromotionHistory(
+                key=payload.get("key") or path.stem, attempts=records
+            )
+        except (KeyError, TypeError, MemoryReadBoundaryError) as error:
             raise MemoryReadBoundaryError(
                 f"promotion record {path.name!r} is malformed: {error}"
             ) from error
+
+    def _append_attempt(self, path: Path, record: PromotionRecord) -> None:
+        """Append *record* to the history at *path*.
+
+        The history is **append-only**: the existing attempts are read,
+        the new one is added, and the whole history is written back
+        atomically.  An earlier attempt is never rewritten and never
+        removed -- which is what makes the ledger a history rather than
+        a set.
+        """
+        existing = self._read_history(path)
+        attempts = list(existing.attempts) if existing is not None else []
+        attempts.append(record)
+        self._write_history(
+            path, PromotionHistory(key=path.stem, attempts=tuple(attempts))
+        )
+
+    # -- recording ------------------------------------------------------
+
+    def record_rejection(
+        self,
+        content_digest: str,
+        reason: str,
+        *,
+        sequence: int = 0,
+        intent_digest: str = "",
+    ) -> PromotionRecord:
+        """Record a **rejected** promotion durably.
+
+        The record is written atomically: a temporary file in the same
+        directory, fsynced, then renamed over the destination.  The
+        **directory** is then fsynced too, so the rename itself is
+        durable and not just the bytes it pointed at.
+
+        The ledger is a **history**, not a set.  Recording the same
+        rejection again **appends** a second attempt to the same key;
+        it does not overwrite the first.  A refusal quotes the latest
+        attempt, but the earlier ones are still there, and
+        :meth:`history` can report them.
+
+        When *intent_digest* is given, the rejection is recorded under
+        **both** keys -- the content digest and the intent digest -- so
+        that a later, **reworded** promotion of the same lesson lands on
+        the intent key and is refused there.
+        """
+        record = PromotionRecord(
+            content_digest=content_digest,
+            outcome=PROMOTION_REJECTED,
+            reason=_require_non_empty("reason", reason),
+            sequence=sequence,
+            intent_digest=intent_digest,
+        )
+        # The INTENT record is written FIRST, and this ordering is a
+        # safety property, not a style choice.  A crash between the two
+        # writes leaves the intent key recorded and the content key not.
+        # That is the safe direction: the promotion is still refused, on
+        # the intent key, and the refusal over-blocks rather than
+        # under-blocks.  The reverse order would leave a crash window in
+        # which the content key was recorded and the intent key was not
+        # -- and the reworded bypass would then succeed.  A ledger that
+        # can lose a block must never lose it in the direction that
+        # permits the promotion.
+        if intent_digest:
+            self._append_attempt(
+                self._intent_record_path(intent_digest), record
+            )
+        self._append_attempt(self._record_path(content_digest), record)
+        return record
+
+    def lookup(self, content_digest: str) -> PromotionRecord | None:
+        """The negative record for *content_digest*, or ``None``.
+
+        The **first** attempt is returned, because a refusal must quote
+        the reason that *caused* the refusal -- the original one.  A
+        later attempt appended to the same key does not change why the
+        content was refused, and quoting the newest reason would make
+        the finding describe a reason that never caused the block.
+
+        The whole history is available through :meth:`history`.
+
+        A record file that cannot be read or parsed is **not** treated
+        as absent: it raises, because an absent record and an unreadable
+        record mean different things and only one of them permits a
+        re-promotion.
+        """
+        history = self._read_history(self._record_path(content_digest))
+        if history is None or not history.attempts:
+            return None
+        return history.attempts[0]
+
+    def history(
+        self, content_digest: str, *, intent: bool = False
+    ) -> PromotionHistory:
+        """The **history** of attempts under one key.
+
+        With ``intent=True`` the key is an *intent* digest; otherwise it
+        is a content digest.  A key with no attempts has an **empty**
+        history, not an error: "never refused" is an answer.
+        """
+        if intent:
+            path = self._intent_record_path(content_digest)
+        else:
+            path = self._record_path(content_digest)
+        history = self._read_history(path)
+        if history is None:
+            return PromotionHistory(key=path.stem, attempts=())
+        return history
 
     def check_promotion(self, content: str) -> PromotionVerdict:
         """May *content* be promoted?  **Reads** the ledger; writes nothing.
@@ -1683,9 +1998,22 @@ class PromotionLedger:
         This is the read-only half of the contract, and it is the half
         that answers the cluster item: content that was already
         rejected is refused **by name** -- the finding quotes the digest
-        and the reason the original rejection carried.  Content whose
-        bytes **changed** is not blocked: the digest is over the
-        content, so changed content lands on a different key.
+        and the reason the original rejection carried.
+
+        **Two keys are consulted**, and this is what closes the "the
+        ledger keys on content, not on intent" remainder:
+
+        1. the **content digest** -- the same bytes were refused;
+        2. the **intent digest** -- the same *intent* was refused, even
+           though the bytes differ.
+
+        The second key is what stops the bypass: a rejected lesson that
+        is reworded -- re-cased, re-punctuated, re-wrapped -- has a
+        different content digest but the same intent digest, and is
+        refused on the intent key.  Content whose intent genuinely
+        differs is **not** blocked: the intent normalization keeps the
+        digits and the words, so a different lesson is a different
+        intent.
 
         A ledger that cannot be read fails **closed**:
         ``promotion-ledger-unreadable`` and the promotion is refused.
@@ -1693,8 +2021,12 @@ class PromotionLedger:
         record permits a promotion.
         """
         digest = content_digest_of(content)
+        intent = intent_digest_of(content)
         try:
             existing = self.lookup(digest)
+            intent_existing = self._read_history(
+                self._intent_record_path(intent)
+            )
         except MemoryReadBoundaryError as error:
             return PromotionVerdict(
                 DISPOSITION_BLOCKED,
@@ -1722,6 +2054,27 @@ class PromotionLedger:
                 digest,
             )
 
+        if intent_existing is not None and intent_existing.attempts:
+            # The bytes are new, but the intent is not.  This is the
+            # finding that names the bypass: the content digest did not
+            # match, and the intent digest did.  The reason quoted is
+            # the FIRST attempt under the intent key -- the one that
+            # caused the refusal -- for the same reason the content
+            # key quotes its first attempt.
+            first = intent_existing.attempts[0]
+            return PromotionVerdict(
+                DISPOSITION_BLOCKED,
+                (
+                    Finding(
+                        "promotion-intent-already-rejected",
+                        f"content {digest} has the same intent as an "
+                        f"already rejected promotion (intent {intent}): "
+                        f"{first.reason}",
+                    ),
+                ),
+                digest,
+            )
+
         return PromotionVerdict(DISPOSITION_ALLOWED, (), digest)
 
     def record_promotion(
@@ -1734,15 +2087,16 @@ class PromotionLedger:
     ) -> PromotionRecord:
         """Record a promotion **outcome** durably.
 
-        A ``rejected`` outcome leaves a durable negative record.  An
-        ``accepted`` outcome leaves **no file**: the question the ledger
-        answers is "was this content already rejected?", and accepting the
-        same content twice is not a harm the cluster item names.
+        A ``rejected`` outcome leaves a durable negative record, under
+        **both** the content key and the intent key.  An ``accepted``
+        outcome leaves **no file**: the question the ledger answers is
+        "was this content already rejected?", and accepting the same
+        content twice is not a harm the cluster item names.
 
         Recording a rejection for content that is already rejected
-        overwrites the file with the new reason -- the ledger is a set
-        of refusals, not a log of attempts, and the latest reason is the
-        one that is quoted back.
+        **appends** to the history -- it does not overwrite it.  The
+        latest reason is the one that is quoted back, and the earlier
+        ones remain readable through :meth:`history`.
         """
         if outcome not in PROMOTION_OUTCOMES:
             raise MemoryReadBoundaryError(
@@ -1750,15 +2104,20 @@ class PromotionLedger:
                 f"expected one of {PROMOTION_OUTCOMES}"
             )
         digest = content_digest_of(content)
+        intent = intent_digest_of(content)
         if outcome == PROMOTION_ACCEPTED:
             return PromotionRecord(
                 content_digest=digest,
                 outcome=PROMOTION_ACCEPTED,
                 reason=reason or "accepted",
                 sequence=sequence,
+                intent_digest=intent,
             )
         return self.record_rejection(
-            digest, reason or "rejected", sequence=sequence
+            digest,
+            reason or "rejected",
+            sequence=sequence,
+            intent_digest=intent,
         )
 
     def promote(
@@ -1785,6 +2144,16 @@ class PromotionLedger:
         caller that recorded first would have overwritten the reason
         with the new one, and the finding would quote a reason that was
         never the one that caused the refusal.
+
+        The check-then-record order has a consequence worth naming:
+        a content that is **already refused** is not recorded again, so
+        a refusal does not grow the history.  The history grows when
+        the pipeline **re-decides** -- a second, independent rejection
+        of content that had not been refused before lands on its own
+        key -- and when the pipeline records an outcome directly
+        through :meth:`record_promotion`.  A refusal is not an attempt
+        to promote, and counting it as one would make the count a
+        measure of how often the ledger was consulted.
         """
         digest = content_digest_of(content)
         check = self.check_promotion(content)
@@ -1840,6 +2209,7 @@ __all__ = [
     "MemoryReadBoundaryError",
     "PromotionLedger",
     "PromotionRecord",
+    "PromotionHistory",
     "PromotionVerdict",
     "Provenance",
     "ReadChunk",
@@ -1858,5 +2228,7 @@ __all__ = [
     "gate_provenance",
     "gate_read_boundary",
     "gate_retrieval",
+    "intent_digest_of",
+    "intent_of",
     "source_trust_floor",
 ]

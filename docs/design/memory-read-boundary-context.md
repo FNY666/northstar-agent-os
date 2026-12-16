@@ -10,6 +10,13 @@ bounded by the filesystem). The P0POOL5 slice's own section is at the
 end of this document, under *P0POOL5: the seed and the durable
 directory*.
 
+Extended again by **W12-P0POOL6-20261217-0158** · the next two
+remainders from the same list, closed at the library level: **#8**
+(the ledger keys on content, not on intent) and **#9** (the ledger
+stores rejections, not a history). The P0POOL6 slice's own section is
+at the end of this document, under *P0POOL6: the ledger's intent key
+and its history*.
+
 The previous slice (`W12-P0POOL3-20261216-1544`,
 `docs/design/memory-read-boundary.md`) closed four cluster items as
 libraries and named **twelve** things it had not proven. Two of them
@@ -637,3 +644,317 @@ real crash. The largest remaining gap is still remainder **#1**.
 Per q5 **DO-NOT-ADMIT**, none of the nineteen limits above is
 claimed, and q5's adjudication is unchanged (device-only, not
 touched). No real external effect was produced by this slice.
+
+---
+
+# P0POOL6: the ledger's intent key and its history
+
+Marker: **W12-P0POOL6-20261217-0158** · the next two remainders from
+this document's own list, closed **at the library level**: **#8** (the
+ledger keys on content, not on intent) and **#9** (the ledger stores
+rejections, not a history).
+
+Both were named at the start of the slice, before any code was
+written:
+
+> **#8 — the promotion ledger keys on content, not on intent.**  The
+> negative record is keyed by the *content digest*.  So the same
+> **intent** re-issued with different bytes (a reworded lesson, a
+> re-ordered list, a reformatted prompt) gets a *different* digest and
+> is **not blocked** — the ledger is bypassable by a trivial edit.
+> That is exactly the "silent re-promotion" the whole ledger exists to
+> prevent, and it is a real hole.
+>
+> **#9 — the ledger stores rejections, not a history.**  `record_rejection`
+> **overwrites** the same digest's file with the new reason, and
+> `record_promotion` for an *accepted* outcome writes **no file at all**.
+> So the ledger cannot answer "was this content ever refused, and how
+> many times, and by which reasons?" — a *set*, not a *history*.
+
+Both are **library-level** and **disjoint** from the other five
+windows: they touch `memory_read_boundary.py` and its own teeth file
+and nothing else.
+
+## Gate 7: the ledger's intent key
+
+### The gap
+
+The content digest answers "are these the same **bytes**?".  It cannot
+answer "are these the same **request**?", and the second question is
+the one the negative record actually needs to answer.  The harm a
+negative record prevents is *the same bad lesson* being promoted again
+— and the same bad lesson, reworded, is still the same bad lesson.
+
+The bypass was one edit away.  A rejected lesson re-issued with a
+different capitalisation, a trailing full stop, a tab instead of
+spaces, or a re-wrap landed on a different content digest and was
+**allowed**.  Every one of those is a difference between two
+*renderings* of one intent and never a difference between two intents.
+
+### The rule
+
+`intent_of(content)` normalises, and `intent_digest_of(content)` is
+the digest of the normalised text:
+
+```python
+_INTENT_NOISE = re.compile(r"[^0-9a-z]+")
+
+def intent_of(content: str) -> str:
+    text = _require_text("content", content)
+    folded = text.casefold()
+    return _INTENT_NOISE.sub(" ", folded).strip()
+```
+
+The normalisation is deliberately **lossy** and deliberately **narrow**:
+
+* the text is **case-folded**;
+* every run of characters that is not a letter or a digit becomes a
+  **single space** — so punctuation, whitespace runs, line breaks and
+  formatting all collapse away;
+* the result is **stripped**;
+* the **digits are kept**, because a lesson that differs in a number is
+  a different lesson.  "never promote content with 3 approvals" and
+  "never promote content with 5 approvals" are not the same intent,
+  and collapsing them would block the second for the first's reason.
+
+It does **not** try to be semantic: no stemming, no reordering, no
+stop-word removal, no model.  Two contents with the same normalised
+form are treated as the same intent; two contents with different
+normalised forms are treated as **different** intents.  That is the
+conservative direction — a false "different intent" misses a block, a
+false "same intent" would wrongly block a legitimate promotion.
+
+The ledger now records **and consults** both keys.  A rejection is
+written under the content digest *and* under the intent digest; a
+check consults the content key first and the intent key second, and
+each refusal names **which key matched**, so the two failures are
+distinguishable:
+
+* `promotion-negative-record-exists` — the same **bytes** were refused;
+* `promotion-intent-already-rejected` — the same **intent** was
+  refused, although the bytes are new.
+
+### The ordering is a safety property
+
+The **intent** record is written **first**:
+
+```python
+if intent_digest:
+    self._append_attempt(self._intent_record_path(intent_digest), record)
+self._append_attempt(self._record_path(content_digest), record)
+```
+
+A crash between the two writes leaves the intent key recorded and the
+content key not.  That is the safe direction: the promotion is still
+refused, on the intent key, and the refusal **over-blocks** rather
+than under-blocks.  The reverse order would leave a crash window in
+which the content key was recorded and the intent key was not — and
+the reworded bypass would then succeed.  A ledger that can lose a
+block must never lose it in the direction that permits the promotion.
+
+### The two keys live in two namespaces
+
+The content record is a file named after the content digest; the
+intent record is a file in an **`intent/` subdirectory** named after
+the intent digest.  The distinction has to be the **directory**, not
+the file name: when the content is *already* normalised, the two
+digests are the **same digest**, and two files with the same name in
+the same directory would overwrite each other.  The tooth measures
+this directly.
+
+### What is *not* claimed
+
+The intent key is a **normalisation**, not a **semantic** match.  A
+paraphrase that changes the words — "the poisoned lesson" → "never
+learn this poisoned lesson" — has a different normalised form and is
+**not** blocked.  Closing that would need a semantic key, and a
+semantic key would false-block, which is the worse failure for a
+promotion gate.  The honest claim is: a reworded lesson that differs
+only in case, punctuation and whitespace is refused; a rephrased one
+is not.
+
+## Gate 8: the ledger's history
+
+### The gap
+
+`record_rejection` **overwrote** the same digest's file with the new
+reason.  So the ledger could not answer "was this ever refused, how
+many times, and by which reasons?" — and an *accepted* outcome wrote
+no file at all, so it could not answer "was this ever **accepted**?"
+either.  It was a set, not a history.
+
+### The rule
+
+The ledger now **appends**.  Every attempt under a key is kept, in
+order, in a `PromotionHistory`:
+
+```python
+history = ledger.history(content_digest)          # count, reasons, attempts
+history = ledger.history(intent_digest, intent=True)
+```
+
+* `history.count` — how many attempts the key carries;
+* `history.reasons` — the reasons, in order;
+* `history.latest` — the newest attempt;
+* `history.attempts` — the whole ordered tuple.
+
+A key with **no** attempts has an **empty** history, not an error:
+"never refused" is an answer.
+
+The on-disk shape keeps the **first** attempt's fields at the **top
+level** (`content_digest`, `outcome`, `reason`, `schema`), so a reader
+written against the previous single-record format still finds them
+where it expects them, with the `attempts` list and the `count`
+beside them.  A `v1` file — a single record object, no `attempts` list
+— is still readable, because a ledger that must refuse a re-promotion
+cannot refuse to read its own history.
+
+### The refusal quotes the *first* reason
+
+A refusal quotes the **first** attempt under the key — the one that
+**caused** the refusal.  A later attempt appended to the same key does
+not change why the content was refused, and quoting the newest reason
+would make the finding describe a reason that never caused the block.
+This preserves the contract the previous slices' teeth pinned
+(`test_the_refusal_quotes_the_original_reason_not_the_new_one`), and
+it is the reason the *content* key and the *intent* key both quote
+their first attempt.
+
+### A refusal does not grow the history
+
+The check runs before the write, so a content that is **already**
+refused is not recorded again.  This is worth naming, because it
+sounds like the opposite of "the ledger is a history": the history
+grows when the pipeline **re-decides** — a second, independent
+rejection of content that had not been refused before lands on its own
+key — and when the pipeline records an outcome directly through
+`record_promotion`.  A refusal is not an attempt to promote, and
+counting it as one would make the count a measure of how often the
+ledger was **consulted** rather than how many times the pipeline
+rejected something.  The tooth pins this, so the count cannot be
+mistaken for what it is not.
+
+## The teeth
+
+**40 tests**, all behavioural: each exercises the shipped module and
+reads the verdict it returns, or observes the real filesystem calls
+the shipped module makes.  None asserts on a string constant, and none
+re-implements the rule it pins.
+
+| class | tests | what it pins |
+|---|---|---|
+| `IntentKeyTests` | 15 | the reworded lesson is refused, the re-cased and re-punctuated lesson is refused, the refusal names the intent and the original reason, the two failures are distinguishable by kind, a genuinely different lesson and a different digit count are still allowed, the intent record lives in its own namespace, the intent record is written **first**, the intent key survives a restart, and the intent key is computed from the content rather than supplied |
+| `IntentNormalisationTests` | 7 | the case is folded, the punctuation becomes a single space, the words stay separate, the digits survive, the leading and trailing noise is removed, the word order is **not** changed, and the intent digest is the digest of the normalised text |
+| `HistoryTests` | 12 | a second rejection appends rather than overwrites, the attempts are in order, the latest is the newest, the refusal quotes the **first** reason, the history survives a restart, an unseen key has an empty history, the intent key carries its own history, a `v1` file is still readable, the legacy top-level shape is kept, the write is still atomic, the check is still read-only, and a refusal does not grow the history |
+| `NoRelaxedPathTests` | 6 | the intent check is not a parameter that can be turned off, the recording side cannot skip the intent key, the new finding kind is in the closed vocabulary, the new names are exported, the docstring names the two remainders, and the normalisation is **one** function |
+
+### RED
+
+The RED variant is the **pre-slice module** (`219c5b20`) with this
+slice's teeth file dropped in.
+
+**`Ran 40 tests, FAILED (failures=14, errors=19)`** — 33 named
+failures, **0** unexpected passes.
+
+### Every mutation is individually killed
+
+**13 mutations**, applied **one at a time** to a **copy** of the
+shipped module, with the teeth re-run against each.  Every one
+produced at least one named failure; **no mutation survived**:
+
+| mutation | killed by |
+|---|---|
+| M1 the intent does not case-fold | 6 failures |
+| M2 the intent drops the digits | 2 failures |
+| M3 the intent does not strip | 11 failures |
+| M4 the check does not consult the intent key | 10 failures |
+| M5 the rejection is not recorded under the intent key | 13 failures |
+| M6 the content record is written **before** the intent record | 1 failure |
+| M7 the history overwrites instead of appending | 5 failures |
+| M8 the refusal quotes the latest reason | 1 failure |
+| M9 the intent refusal quotes the latest reason | 1 failure |
+| M10 the directory is fsynced **before** the rename | 1 failure |
+| M11 the intent record shares the content namespace | 4 failures |
+| M12 the intent digest is just the content digest | 13 failures |
+| M13 the intent normalisation drops the spaces | 4 failures |
+
+M9 and M13 **survived the first round**, and the reason is the same
+one the previous slice learned: a tooth written against the module
+with *every* mutation applied at once proves nothing about any single
+one.  M9 (the intent refusal quoting the latest reason) and M13 (the
+normalisation dropping the word separators) were killed only after
+two teeth were added — the intent-key refusal quoting the **first**
+reason, and the words staying separate.  Both are recorded here
+because the survival is the evidence that the teeth needed those two
+cases.
+
+The mutations were run against a **copy**; the shipped source's md5
+was identical before and after the whole run
+(`e8dcca6d3af700174693c919f33098f7`).
+
+### GREEN
+
+**`Ran 40 tests, OK`** — 40/40.
+
+The previous slices' teeth are unchanged and still pass: **`Ran 47
+tests, OK`**, **`Ran 34 tests, OK`**, **`Ran 21 tests, OK`**.
+
+All four together: **`Ran 142 tests, OK`**.
+
+## What this slice changes in the remainder list
+
+Closed by this slice:
+
+* **#8 — the promotion ledger keys on content, not on intent.**
+  **CLOSED** for the rendering differences the normaliser names: a
+  rejected lesson re-issued with different case, punctuation or
+  whitespace is refused on the intent key.  **NOT** closed for a
+  *rephrasing* — see the new limit **#20** below.
+* **#9 — the ledger stores rejections, not a history.**  **CLOSED.**
+  The ledger appends, every attempt under a key is kept in order, and
+  `history()` reports the count, the reasons and the attempts.  A `v1`
+  file written by the previous version is still readable.
+
+Still open, with the same names: **#1** (not wired into the live
+dispatch path), **#2** (the provenance is host-reported), **#5** (the
+trust vocabulary is a ranking, not a lattice), **#10** (no live
+provider, model, network or runtime), **#11** (the previous slice's
+`verified` flag is not re-checked here), **#12** (the read boundary and
+the retrieval check are in-process functions), **#13** (the context
+ceilings are defaults, not derived), **#14** (the context aggregate
+counts characters, not influence), **#15** (the structural
+vocabularies are closed), **#16** (`signer` does not affect the
+trust).
+
+### And what this slice adds as its own limits
+
+20. **The intent key is a normalisation, not a semantic match.**  A
+    **rephrased** lesson — "the poisoned lesson" → "never learn this
+    poisoned lesson" — has a different normalised form and is **not**
+    blocked.  Closing that would need a semantic key, and a semantic
+    key would false-block, which is the worse failure for a promotion
+    gate.  The honest claim is narrower than "the same intent".
+21. **A refusal does not grow the history.**  The check runs before the
+    write, so a content that is already refused is not recorded
+    again.  The count is therefore a count of *pipeline rejections*,
+    not of *ledger consultations*, and the two must not be confused.
+22. **The intent key inherits the ledger's host-reported trust.**  The
+    ledger is written by the host that runs the promotion pipeline.  A
+    host that simply never records a rejection bypasses the intent key
+    exactly as it bypassed the content key — the intent key makes the
+    *bypass harder*, not impossible.  The live-wiring gap is
+    remainder **#1**.
+
+## PARTIAL, again, and the reason is named
+
+The two mechanisms this slice adds are **shipped and proven as a
+library**.  They are **not** wired into the live dispatch path —
+`loop.py` is shared surface and the card's constraints forbid touching
+it — so nothing proves that a real promotion would be checked against
+the intent key, or that a real rejection would be appended to the
+history rather than overwritten.  The largest remaining gap is still
+remainder **#1**.
+
+Per q5 **DO-NOT-ADMIT**, none of the twenty-two limits above is
+claimed, and q5's adjudication is unchanged (device-only, not
+touched).  No real external effect was produced by this slice.

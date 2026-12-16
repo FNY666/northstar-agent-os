@@ -55812,6 +55812,18 @@ Decide whether the material a lesson was distilled from may seed it.
 One durable record of a promotion outcome.
 
 - `as_dict()`
+#### `PromotionHistory`
+
+The **history** of promotion attempts for one key.
+
+- `latest` (property)
+  - The most recent attempt, or ``None`` when there is none.
+- `count` (property)
+  - How many attempts the ledger holds for this key.
+- `reasons` (property)
+  - The reasons, in order, oldest first.
+- `as_dict()`
+  - The on-disk shape of this history.
 #### `PromotionVerdict`
 
 The verdict on a promotion attempt.
@@ -55822,15 +55834,25 @@ The verdict on a promotion attempt.
 
 The digest that identifies *content* for the promotion ledger.
 
+#### `intent_of(content: str)`
+
+The **normalized intent** of *content*.
+
+#### `intent_digest_of(content: str)`
+
+The digest that identifies the **intent** of *content*.
+
 #### `PromotionLedger`
 
 The durable ledger of promotion outcomes.
 
 - `directory` (property)
-- `record_rejection(content_digest: str, reason: str, *, sequence: int=0)`
+- `record_rejection(content_digest: str, reason: str, *, sequence: int=0, intent_digest: str='')`
   - Record a **rejected** promotion durably.
 - `lookup(content_digest: str)`
   - The negative record for *content_digest*, or ``None``.
+- `history(content_digest: str, *, intent: bool=False)`
+  - The **history** of attempts under one key.
 - `check_promotion(content: str)`
   - May *content* be promoted? **Reads** the ledger; writes nothing.
 - `record_promotion(content: str, outcome: str, *, reason: str='', sequence: int=0)`
