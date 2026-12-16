@@ -37,12 +37,14 @@ def _schema(properties: dict[str, Any], required: Sequence[str] = ()) -> dict[st
 
 
 def _git_environment() -> dict[str, str]:
-    """Small deterministic environment for read-only Git plumbing and apply."""
+    """Small deterministic environment for read-only Git plumbing and apply.
+
+    PATH, HOME and the locale are set by the sandbox itself -- the
+    sandbox reserves those names and refuses a child that tries to
+    override them, because HOME must be the workspace and never the
+    host's.  So this map carries only what the sandbox does not own.
+    """
     return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", ""),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_TERMINAL_PROMPT": "0",
     }
@@ -55,22 +57,57 @@ def _run_git(
     stdin: bytes | None = None,
     timeout: int = 30,
 ) -> subprocess.CompletedProcess[bytes]:
+    """Run one git plumbing command.
+
+    Git is a HOST HELPER: it runs on the host's behalf, and a helper that
+    runs outside the sandbox is a helper that ignores the sandbox.  The
+    repository tools are the only tools that invoke it, so it is the only
+    place the boundary can be enforced for it.
+
+    So git runs INSIDE the sandbox -- the same ``run_sandboxed`` the Shell
+    tool uses, with the same isolation the host already proved.  There is
+    no plain-subprocess fallback: a helper that silently drops back to an
+    unsandboxed spawn would be a false green, and the whole point of
+    running it here is that the boundary is real.
+
+    The git environment is passed as the request's ``env`` so the
+    sandbox's own scrubbing applies on top of it -- the child sees the
+    workspace as HOME, never the host's.
+    """
     if ctx.sandbox is None:
         raise ToolAccessError("repository tools need a workspace sandbox")
-    process = subprocess.run(
-        ["git", "-C", str(ctx.sandbox.root_real), *arguments],
-        input=stdin,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    from tools.os_sandbox import SandboxError, SandboxRequest, run_sandboxed
+
+    workspace = Path(ctx.sandbox.root_real)
+    argv = ("git", "-C", str(workspace), *arguments)
+    request = SandboxRequest(
+        argv=argv,
+        cwd=workspace,
+        workspace=workspace,
+        timeout_ms=timeout * 1000,
         env=_git_environment(),
-        timeout=timeout,
-        check=False,
+        stdin=stdin,
     )
-    if len(process.stdout) + len(process.stderr) > MAX_GIT_RESULT_BYTES:
+    try:
+        result = run_sandboxed(request, backend="auto")
+    except SandboxError as error:
+        raise ToolAccessError(f"git refused by the sandbox: {error}") from error
+    if result.exit_code is None:
+        raise ToolInputError("git did not complete inside the sandbox")
+    stdout = result.stdout.encode("utf-8", errors="replace")
+    stderr = result.stderr.encode("utf-8", errors="replace")
+    if len(stdout) + len(stderr) > MAX_GIT_RESULT_BYTES:
         raise ToolInputError(
             f"Git output exceeded the {MAX_GIT_RESULT_BYTES}-byte repository-tool cap"
         )
-    return process
+    if result.timed_out:
+        raise ToolInputError(f"git timed out after {timeout}s inside the sandbox")
+    return subprocess.CompletedProcess(
+        args=list(argv),
+        returncode=result.exit_code,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 def _git_error(process: subprocess.CompletedProcess[bytes], operation: str) -> ToolResult:

@@ -299,6 +299,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
         "savepoint_manager", "sbom_generator", "scaffold", "scalable_oversight",
         "scalable_oversight_v2", "scene_bound", "schema_registry", "scheming",
         "science_agents", "scim_provisioning", "sdk", "sdk_generation",
+        "sandbox_enforcement_audit", "sandbox_guard",
         "seal_merkle_batch", "sealed_attestation", "sealed_audit_sink", "sealed_pipeline",
         "search_engine", "search_index", "secret_manager", "secret_scanner",
         "secret_sharing", "secrets_rotation", "secure_aggregation", "secure_enclave",
@@ -310,7 +311,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
         "skill_audit", "skill_budget_combo", "skill_check", "skill_scanner",
         "skill_wiring", "skills", "sleeper_agent", "sleeper_eval",
         "slo_tracker", "sloppy_quorum", "sms_service", "smt_solver",
-        "snapshot_isolation", "snapshot_tester", "soar", "soc",
+        "snapshot_isolation", "snapshot_seal", "snapshot_tester", "soar", "soc",
         "soc2", "soc_verdicts", "sox", "spam_detector",
         "sparse_merkle", "specification_gaming", "speech_to_text", "split_learning",
         "sports_agents", "spotlighting", "sse_interface", "sse_manager",
@@ -873,6 +874,28 @@ def module_family_reason(component: str, name: str) -> str:
     return SCRATCH_FAMILY_REASON
 
 
+#: The sandbox modules that are **config generators** rather than enforcement.
+#:
+#: The name rule (``sandbox_``) alone is not a truth about the module: a
+#: ``sandbox_*`` module that enforces containment, audits enforcement or
+#: guards a spawn is not a config generator, and publishing the API reference
+#: is what a reader needs.  The enumeration is therefore explicit -- a
+#: reviewer reads this list and sees exactly which sandbox modules are
+#: policy-only, and the name rule catches the rest.
+SANDBOX_CONFIG_MODULES: frozenset[str] = frozenset({
+    "sandbox_bun",
+    "sandbox_deno",
+    "sandbox_docker",
+    "sandbox_firecracker",
+    "sandbox_gvisor",
+    "sandbox_nsjail",
+    "sandbox_podman",
+    "sandbox_pypy",
+    "sandbox_restrictedpython",
+    "sandbox_wasm",
+})
+
+
 def exclusion_reason_kinds(component: str, name: str) -> list[str]:
     """Every exclusion reason kind that applies to a module.
 
@@ -915,7 +938,7 @@ def _matching_reason_kinds(component: str, name: str) -> set[str]:
     if named is not None:
         kinds.add(named)
 
-    if name.startswith("sandbox_"):
+    if name.startswith("sandbox_") and name in SANDBOX_CONFIG_MODULES:
         kinds.add("sandbox-config")
     if name.endswith("_probe") or name.endswith("_probes"):
         kinds.add("probe-corpus")

@@ -243,9 +243,15 @@ class InstalledSurfaceRegistrationTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16 by the `memory-read-boundary` slice:
         # the slice shipped `memory_read_boundary` into the flat list,
         # so the installed surface moved 1640 -> 1641.
-        self.assertEqual(len(flat), 1618)
+        # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
+        # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
+        # joined the flat surface, so the installed surface moved 1641 -> 1644.
+        self.assertEqual(len(flat), 1621)
         self.assertEqual(len(members), 23)
-        self.assertEqual(len(installed), 1641)
+        # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
+        # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
+        # joined the flat surface, so the installed surface moved 1641 -> 1644.
+        self.assertEqual(len(installed), 1644)
         registered = set(rr.registered_module_names())
         self.assertEqual(
             registered,

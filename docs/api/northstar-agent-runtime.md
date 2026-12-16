@@ -65830,6 +65830,18 @@ One gate composing budget → automaton → taint, first deny wins.
 
 Audit event for a gate decision (fits ``audit.ndjson/1`` payloads).
 
+#### `labels_survive(before: Any, after: Any)`
+
+True when every label on *before* is still present on *after*.
+
+#### `serialization_preserves_labels(value: Any, *, serializer: Any=None)`
+
+Serialize *value* with its taint labels intact.
+
+#### `literal_construction_preserves_labels(value: Any, builder: Any)`
+
+Build a literal from *value* and keep the labels.
+
 ### `provider_retry`
 
 Source: `components/northstar-agent-runtime/provider_retry.py`
@@ -72890,6 +72902,165 @@ Deterministic SDK generation/publication/version ledger.
   - Pure view of the audit rows booked so far.
 #### `main()`
 
+### `sandbox_enforcement_audit`
+
+Source: `components/northstar-agent-runtime/sandbox_enforcement_audit.py`
+
+Pre-spawn sandbox enforcement audit: enforcement is proven, never assumed.
+
+#### `SandboxAuditError`
+
+Raised when an audit is asked for something it cannot answer.
+
+#### `version_at_least(actual: str, minimum: str)`
+
+True when *actual* is at least *minimum*.
+
+#### `ComponentVersion`
+
+One component's version against its floor.
+
+- `as_dict()`
+#### `check_component_versions(observed: Mapping[str, str], *, minimums: Mapping[str, str] | None=None, required: Sequence[str] | None=None)`
+
+Compare observed component versions against the minimum safe floor.
+
+#### `required_components(runtime_class: str | None)`
+
+The components that must be at or above their floor.
+
+#### `version_deviations(results: Sequence[ComponentVersion])`
+
+Names of the components below their floor.
+
+#### `probe_component_versions()`
+
+Observe the versions of the components this host actually has.
+
+#### `ContainmentDeviation`
+
+One way the observed containment differs from the matrix.
+
+- `as_dict()`
+#### `check_containment_matrix(runtime_class: str, observed: Mapping[str, str], *, effective_isolation: str, backend: str='bwrap', matrix: Mapping[str, Mapping[str, Any]] | None=None)`
+
+Every deviation between the matrix and the observed containment.
+
+#### `ProbeResult`
+
+What a live probe found about one layer on this host.
+
+- `as_dict()`
+#### `isolation_at_least(effective: str, required: str)`
+
+True when *effective* is at least as strong as *required*.
+
+#### `probe_landlock_enforcement(*, workspace: str | None=None)`
+
+Probe whether Landlock actually restricts this process.
+
+#### `probe_bwrap_enforcement(*, bwrap_path: str | None=None)`
+
+Probe whether bwrap really confines a filesystem path.
+
+#### `probe_seccomp_enforcement()`
+
+Probe whether the seccomp filter actually denies an escape primitive.
+
+#### `DeclaredPolicy`
+
+What the caller says it wants enforced.
+
+#### `EnforcementAudit`
+
+The result of a pre-spawn audit.
+
+- `as_dict()`
+#### `pre_spawn_audit(declared: DeclaredPolicy, *, request: Any=None, approval: Mapping[str, Any] | None=None, observed_versions: Mapping[str, str] | None=None, probes: Mapping[str, ProbeResult] | None=None)`
+
+Audit the declared policy against this host BEFORE anything spawns.
+
+#### `approval_for(request: Any, *, approver: str, seq: int)`
+
+Build an approval bound to *request* by its digest.
+
+#### `approval_binds(approval: Mapping[str, Any], request: Any)`
+
+True when *approval* covers exactly this *request*.
+
+#### `EbpfEvidence`
+
+The evidence an eBPF admission decision rests on.
+
+#### `EbpfDecision`
+
+The admission decision for one eBPF load.
+
+- `admitted` (property)
+- `as_dict()`
+#### `admit_ebpf(evidence: EbpfEvidence | None)`
+
+Default-deny admission for an eBPF load.
+
+#### `read_unprivileged_bpf_state()`
+
+Read the host's unprivileged BPF setting.
+
+#### `read_jit_hardening_state()`
+
+Read whether BPF JIT hardening is enabled.
+
+#### `probe_ebpf_host()`
+
+Build the host evidence for an eBPF admission decision.
+
+#### `SupervisorDecision`
+
+What the supervisor decided, and why.
+
+- `spawn` (property)
+- `as_dict()`
+#### `supervisor_decision(audit: EnforcementAudit)`
+
+The supervisor makes the security decision.
+
+#### `sandbox_audit_event(kind: str, seq: int, **detail: Any)`
+
+One NDJSON audit record for the sandbox enforcement trail.
+
+#### `main()`
+
+The self-check: the gate must refuse the false greens and allow the work.
+
+### `sandbox_guard`
+
+Source: `components/northstar-agent-runtime/sandbox_guard.py`
+
+The guarded spawn: the integration layer that fails closed on enforcement.
+
+#### `SandboxGuardError`
+
+Raised when the guard refuses a spawn.
+
+#### `GuardedResult`
+
+The outcome of a guarded spawn.
+
+- `ran` (property)
+- `refused` (property)
+- `as_dict()`
+#### `guarded_run_sandboxed(request: Any, *, declared: DeclaredPolicy | None=None, approval: Mapping[str, Any] | None=None, observed_versions: Mapping[str, str] | None=None, probes: Mapping[str, ProbeResult] | None=None, runner: Callable[..., Any] | None=None, required_isolation: str | None=None)`
+
+Run *request* through the sandbox, but only under proven containment.
+
+#### `sandbox_guard_audit_event(kind: str, seq: int, **detail: Any)`
+
+One NDJSON audit record for the guard's trail.
+
+#### `main()`
+
+The self-check: the gate refuses, and never falls back.
+
 ### `seal_merkle_batch`
 
 Source: `components/northstar-agent-runtime/seal_merkle_batch.py`
@@ -76040,6 +76211,62 @@ One snapshot-isolated transaction (stateful handle, not frozen).
 Build an ``audit.ndjson/1``-shaped record for a snapshot event.
 
 #### `main()`
+
+### `snapshot_seal`
+
+Source: `components/northstar-agent-runtime/snapshot_seal.py`
+
+Snapshot sealing and clone hygiene: a clone carries no secret, ever.
+
+#### `SnapshotSealError`
+
+Raised when a snapshot cannot be sealed, opened, or cloned.
+
+#### `SealedSnapshot`
+
+One sealed snapshot, as it sits on the disk.
+
+- `as_dict()`
+- `from_dict(payload: Mapping[str, Any])`
+#### `seal_snapshot(payload: Any, key: bytes, *, key_id: str='default', nonce: bytes | None=None, associated_data: str='northstar.snapshot')`
+
+Seal *payload* into an authenticated, encrypted snapshot.
+
+#### `open_snapshot(sealed: SealedSnapshot, key: bytes)`
+
+Open a sealed snapshot, or refuse.
+
+#### `write_sealed_snapshot(path: str | os.PathLike[str], sealed: SealedSnapshot)`
+
+Write a sealed snapshot to *path*, atomically.
+
+#### `read_sealed_snapshot(path: str | os.PathLike[str])`
+
+Read a sealed snapshot from *path*.
+
+#### `CloneRefusal`
+
+One reason a value may not be carried into a clone.
+
+- `as_dict()`
+#### `CloneState`
+
+What a clone is allowed to carry, and what it was refused.
+
+- `refused_keys` (property)
+- `refused_categories` (property)
+- `as_dict()`
+#### `clone_state(state: Mapping[str, Any])`
+
+Return the subset of *state* a clone may carry.
+
+#### `snapshot_seal_audit_event(kind: str, seq: int, **detail: Any)`
+
+One NDJSON audit record for the snapshot seal trail.
+
+#### `main()`
+
+The self-check: the seal holds, and the clone carries no secret.
 
 ### `snapshot_tester`
 

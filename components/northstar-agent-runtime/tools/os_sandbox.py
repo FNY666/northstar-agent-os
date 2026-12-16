@@ -184,6 +184,10 @@ class SandboxRequest:
     pledges: tuple[str, ...] | None = None  # pledge-style promise set; None = no pledge layer
     aggregate_resource_scope: str = "off"  # off | systemd (PID-1-owned process-tree limits)
     max_tasks: int = MAX_TASKS  # aggregate TasksMax; per-call values may only tighten
+    #: Bytes fed to the child's stdin, then closed.  ``None`` means the
+    #: child gets EOF immediately.  It exists so a host helper that reads
+    #: its input (git apply) can run INSIDE the sandbox.
+    stdin: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -657,8 +661,15 @@ def _run_popen(
     isolation_class: str = "none",
     detail: str = "",
     pass_fds: Sequence[int] = (),
+    stdin: bytes | None = None,
 ) -> SandboxResult:
-    """Shared runner: process-group kill on timeout, capped pipes, no shell=True."""
+    """Shared runner: process-group kill on timeout, capped pipes, no shell=True.
+
+    *stdin* is fed to the child as a pipe and then closed.  It exists so
+    a HOST HELPER (git) can run inside the sandbox with its input: a
+    helper that needs stdin and cannot have it would be a helper that has
+    to run outside the sandbox, which is exactly the gap this closes.
+    """
     # Ensure TMPDIR exists for the child (workspace-scoped).
     tmp = Path(env.get("TMPDIR") or (cwd / ".northstar" / "tmp"))
     try:
@@ -678,7 +689,7 @@ def _run_popen(
             list(argv),
             cwd=str(cwd),
             env=dict(env),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,  # own process group → TERM/KILL the tree
@@ -708,6 +719,20 @@ def _run_popen(
     output_limited = False
     captured = {"stdout": bytearray(), "stderr": bytearray()}
     streams = (("stdout", proc.stdout), ("stderr", proc.stderr))
+
+    # Feed the child's stdin, if the caller supplied any, and close it so
+    # the child sees EOF rather than waiting forever for more.
+    if stdin is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin)
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
 
     deadline = started + timeout_ms / 1000.0
     stop_reason = ""
@@ -1221,6 +1246,7 @@ def run_sandboxed(
                 isolation_class="os",
                 detail=detail,
                 pass_fds=pass_fds,
+                stdin=request.stdin,
             )
         finally:
             if seccomp_file is not None:
@@ -1403,6 +1429,7 @@ def run_sandboxed(
         max_output_bytes=request.max_output_bytes,
         backend="process",
         isolation="process",
+        stdin=request.stdin,
         # The optimistic class, corrected below once the Landlock loader has
         # reported whether the boundary was ACTUALLY established.  A class
         # that is claimed before the fact and never corrected is exactly the

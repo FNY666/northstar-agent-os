@@ -63,7 +63,7 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Mapping
 
 try:
     from canonical_json import jcs_canonical_json
@@ -1127,6 +1127,149 @@ def gate_audit_event(
     }
 
 
+# ---------------------------------------------------------------------------
+# Label preservation across serialization, container construction, literals
+# ---------------------------------------------------------------------------
+#
+# A taint label is only as good as the paths a value takes.  A value that
+# is labeled ``secret`` and then serialized into a container config, or
+# built into a literal, or handed to a sink as a plain string, has LOST
+# its label -- and a gate that checks labels sees a clean value.
+#
+# The three functions below are the three paths a value takes:
+#
+# * ``serialization_preserves_labels`` -- a value goes out as JSON (a
+#   container env, an argv element, a wire payload).
+# * ``literal_construction_preserves_labels`` -- a value goes into a
+#   literal that a container or a sandbox builder assembles (a config
+#   object, an argv list).
+# * ``labels_survive`` -- the general predicate: did the label set that
+#   went in come out the other side?
+#
+# The rule is simple and fail-closed: a label that goes in and does not
+# come out is a REFUSAL, not a warning.  The caller cannot accidentally
+# build a container that carries an unlabeled secret.
+
+
+def labels_survive(before: Any, after: Any) -> bool:
+    """True when every label on *before* is still present on *after*.
+
+    A value that had no labels trivially survives -- there was nothing to
+    lose.  A value that had labels and lost one fails.
+
+    The "after" side is read from a ``TaintedValue``'s label set OR from
+    the serialization envelope's ``"labels"`` list -- so a value that
+    went out through :func:`serialization_preserves_labels` counts as
+    having kept its labels.
+    """
+    before_labels: set[str] = set()
+    for tainted in find_tainted(before):
+        before_labels |= set(tainted.labels)
+    if not before_labels:
+        return True
+    return before_labels <= _labels_of(after)
+
+
+def _labels_of(value: Any) -> set[str]:
+    """Every label on *value*, from a taint wrapper or a serialization envelope."""
+    labels: set[str] = set()
+    for tainted in find_tainted(value):
+        labels |= set(tainted.labels)
+    if isinstance(value, Mapping) and isinstance(value.get("labels"), (list, tuple)):
+        labels |= {str(item) for item in value["labels"]}
+    return labels
+
+
+def _serialized_label_free(value: Any) -> bool:
+    """True when *value* carries no labels of its own once unwrapped."""
+    return not find_tainted(value)
+
+
+def serialization_preserves_labels(value: Any, *, serializer: Any = None) -> Any:
+    """Serialize *value* with its taint labels intact.
+
+    The labels ride ALONGSIDE the payload, never inside it: a
+    serialized secret that keeps its secret inside a JSON blob is a
+    secret that a reader of the blob cannot tell from any other value.
+    So the result is a mapping ``{"value": ..., "labels": [...],
+    "provenance": [...]}`` -- and the label set is the union of every
+    tainted value nested inside.
+
+    The result is a plain mapping, not a ``TaintedValue``: the labels are
+    in it, by name, where a reader (and a gate) can find them.  A
+    caller that wants a taint-tracked object gets it from
+    :func:`literal_construction_preserves_labels`.
+    """
+    if serializer is None:
+        serializer = _default_serializer
+    if not callable(serializer):
+        raise TypeError("serializer must be callable")
+    payload = serializer(_unwrap(value))
+    labels: set[str] = set()
+    provenance: set[str] = set()
+    for tainted in find_tainted(value):
+        labels |= set(tainted.labels)
+        provenance |= set(tainted.provenance)
+    return {
+        "value": payload,
+        "labels": sorted(labels),
+        "provenance": sorted(provenance),
+    }
+
+
+def _default_serializer(value: Any) -> Any:
+    import json
+
+    return json.loads(json.dumps(value, sort_keys=True, default=str))
+
+
+def literal_construction_preserves_labels(value: Any, builder: Any) -> Any:
+    """Build a literal from *value* and keep the labels.
+
+    A "literal" here is anything a container or sandbox builder
+    assembles: an argv list, a config object, a dict of env entries.
+    The builder receives the unwrapped payload; the labels are attached
+    to the RESULT, so the built literal carries them.
+
+    The fail-closed rule is about RELABELLING.  If the builder's own
+    result already carries labels, and they are DISJOINT from the
+    input's labels, then the builder put the input into a different taint
+    context -- and a secret labelled ``secret`` that comes out labelled
+    something else is a secret that no downstream gate recognises.  That
+    is refused.  Labels that OVERLAP are merged, not refused: a builder
+    that narrows a label set is still carrying the input's labels.
+    """
+    if not callable(builder):
+        raise TypeError("builder must be callable")
+    payload = _unwrap(value)
+    labels: set[str] = set()
+    provenance: set[str] = set()
+    source_tool = "unknown"
+    for tainted in find_tainted(value):
+        labels |= set(tainted.labels)
+        provenance |= set(tainted.provenance)
+        source_tool = tainted.source_tool
+    built = builder(payload)
+    built_labels: set[str] = set()
+    for tainted in find_tainted(built):
+        built_labels |= set(tainted.labels)
+    if labels and built_labels and not (labels & built_labels):
+        raise ValueError(
+            f"the literal construction relabelled the value: the input carried "
+            f"{sorted(labels)} and the result carries {sorted(built_labels)}; a "
+            "secret that crosses a boundary under a new label is a secret no "
+            "downstream gate recognises"
+        )
+    if not labels:
+        return built
+    return TaintedValue(
+        raw=built,
+        labels=labels | built_labels,
+        provenance=provenance,
+        source_tool=source_tool,
+    )
+
+
 __all__ = [
     "AutomatonEngine",
     "AutomatonState",
@@ -1143,5 +1286,8 @@ __all__ = [
     "expr_names",
     "find_tainted",
     "gate_audit_event",
+    "labels_survive",
+    "literal_construction_preserves_labels",
     "safe_eval",
+    "serialization_preserves_labels",
 ]

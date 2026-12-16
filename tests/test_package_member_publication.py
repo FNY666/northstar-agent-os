@@ -197,8 +197,14 @@ class PackageMemberPublicationTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16 by the `memory-read-boundary` slice:
         # the slice shipped `memory_read_boundary` into the flat list,
         # so the installed surface moved 1640 -> 1641.
-        self.assertEqual(len(docbuild.flat_modules(RUNTIME)), 1618)
-        self.assertEqual(len(installed), 1641)
+        # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
+        # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
+        # joined the flat surface, so the installed surface moved 1641 -> 1644.
+        self.assertEqual(len(docbuild.flat_modules(RUNTIME)), 1621)
+        # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
+        # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
+        # joined the flat surface, so the installed surface moved 1641 -> 1644.
+        self.assertEqual(len(installed), 1644)
         # A package member is in the installed surface and is not a flat
         # module -- that is the whole reason it needs a separate path.
         self.assertNotIn("tools.shell", docbuild.flat_modules(RUNTIME))
