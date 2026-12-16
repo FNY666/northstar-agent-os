@@ -267,7 +267,7 @@ required-component set became runtime-class dependent.
 
 ## 7.1 The mutant probe
 
-`w7tmp/s32/s32_mutant_probe.py` (window scratch): 38 mutants, each changing
+`w7tmp/s32/s32_mutant_probe.py` (window scratch): 39 mutants, each changing
 ONE behaviour, each required to be noticed by the teeth. A stale pattern is
 reported SKIPPED, never as a survivor.
 
