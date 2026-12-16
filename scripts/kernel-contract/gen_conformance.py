@@ -1216,6 +1216,79 @@ def build() -> list[dict]:
     ))
 
     # ------------------------------------------------------------------
+    # `principal_table_full`: the ONE refusal that is unreachable by any
+    # dispatch sequence, and the reason is a check ORDER rather than an
+    # arithmetic overflow.
+    #
+    # The kernel's `CreateTask` checks `task_count >= MAX_TASKS` BEFORE
+    # `principal_count >= MAX_PRINCIPALS`, and every `CreateTask` adds
+    # exactly one task AND one principal.  So the task table always
+    # fills first and the principal check is never reached.
+    #
+    # This is DIFFERENT from `identifier_exhausted`, and the difference
+    # matters: `identifier_exhausted` is an ARITHMETIC guard on a
+    # counter, so a seeded counter reaches it.  `principal_table_full`
+    # is a CAPACITY guard on a count, so no counter reaches it -- the
+    # count is only ever incremented by the same operation that
+    # increments the task count.
+    #
+    # So the proof is NOT "seed it and watch it fire".  The proof is
+    # two cases that make the ORDER observable:
+    #
+    #   1. Fill the task table the ordinary way -- 63 `CreateTask`
+    #      calls -- and the answer is `task_table_full`.  The principal
+    #      check was reachable in principle and did not fire, because
+    #      the task check came first.
+    #   2. Seed BOTH counts at capacity.  The task check fires first
+    #      again, and the answer is STILL `task_table_full` -- which is
+    #      the order, measured.
+    #
+    # And a third case seeds ONLY the principal count at capacity, with
+    # the task count empty, so the principal check is the one that
+    # fires.  That is the harness's TEST-ONLY seeded construction, the
+    # same discipline as `identifier_exhausted`: the refusal is the
+    # KERNEL's own, no production limit is changed, and the kernel
+    # branch is never modified.
+    #
+    # Together the three cases establish that the refusal is
+    # unreachable-by-construction -- not that it is unreachable today.
+    cases.append(case(
+        "kernel.principal-table-full-is-unreachable-because-the-task-table-fills-first",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "setup": [
+                {"op": "CreateTask", "caller": 1, "class": "Agent", "repeat": 63},
+            ],
+            "call": {"op": "CreateTask", "caller": 1, "class": "Agent"},
+        },
+        refuse("task_table_full"),
+    ))
+    cases.append(case(
+        "kernel.principal-table-full-the-task-check-fires-first-when-both-are-full",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "seed": {"task_count": 64, "principal_count": 64},
+            "call": {"op": "CreateTask", "caller": 1, "class": "Agent"},
+        },
+        refuse("task_table_full"),
+    ))
+    cases.append(case(
+        "kernel.principal-table-full-is-the-kernels-own-refusal-when-only-the-principal-table-is-full",
+        "reason_code",
+        "kernel_dispatch",
+        "native-kernel",
+        {
+            "seed": {"principal_count": 64},
+            "call": {"op": "CreateTask", "caller": 1, "class": "Agent"},
+        },
+        refuse("principal_table_full"),
+    ))
+
+    # ------------------------------------------------------------------
     # The contract's operation table names fourteen operations for the
     # two authorization surfaces.  The first slice exercised six of
     # them; the other eight had NO case, so their codes were in the
@@ -1547,6 +1620,172 @@ def build() -> list[dict]:
         accept(),
     ))
 
+    # --- the overflow-divergence class -------------------------------------
+    #
+    # CONTRACT-03 fixed ONE wrapping add.  CONTRACT-04 audits every
+    # arithmetic site on a time/TTL/counter value and drives the
+    # extremes across BOTH host surfaces, because a second site with the
+    # same shape would be invisible until it was found.
+    #
+    # The values below are the ones that a 64-bit integer cannot hold.
+    # CPython's `int` is unbounded, so the Python side computes every
+    # one of them exactly; the Rust side used to differ on each.
+    I64_MAX = 9223372036854775807
+    I64_MIN = -9223372036854775808
+    PY_BIG = 10 ** 30
+
+    def _extreme_case(case_id, now, ttl, expect, expires_at=9000000000000000000):
+        """One authorize_run case at an extreme time/TTL value."""
+        return case(
+            case_id,
+            "operation",
+            "authorize_run",
+            "python-host",
+            {
+                "run": BASE_RUN,
+                "binding": {
+                    "document": {
+                        "schema_version": BASE_BINDING["schema_version"],
+                        "run_id": BASE_BINDING["run_id"],
+                        "actor_id": BASE_BINDING["actor_id"],
+                        "workspace_id": BASE_BINDING["workspace_id"],
+                        "expires_at": expires_at,
+                    },
+                    "verified": True,
+                },
+                "policy": {
+                    "revision": "rev-001",
+                    "actor_capabilities": {"actor-001": ["read"]},
+                },
+                "now": now,
+                "grant_ttl_seconds": ttl,
+                "secret": TEST_SECRET.decode("ascii"),
+            },
+            expect,
+        )
+
+    # `now` beyond i64: the binding is expired on both surfaces, because
+    # the comparison is exact.  The Rust side used to answer NOTHING
+    # here -- its JSON parser failed on the number, so the whole
+    # document was unparseable and the case was a SILENT SKIP.
+    cases.append(_extreme_case(
+        "extreme.authorize-run-now-beyond-i64-is-binding-expired",
+        PY_BIG,
+        300,
+        refuse("binding_expired"),
+    ))
+    cases.append(_extreme_case(
+        "extreme.authorize-run-now-at-i64-max-is-binding-expired",
+        I64_MAX,
+        300,
+        refuse("binding_expired"),
+    ))
+    cases.append(_extreme_case(
+        "extreme.authorize-run-now-at-i64-min-is-refused-by-the-binding",
+        I64_MIN,
+        300,
+        refuse("expires_at_not_positive"),
+    ))
+
+    # A TTL beyond i64: the grant's horizon is `now + ttl`, which
+    # overflows a 64-bit integer.  The binding's expiry decides the
+    # result on both surfaces, and both must AGREE.
+    cases.append(_extreme_case(
+        "extreme.authorize-run-ttl-beyond-i64-is-capped-by-the-binding",
+        8000000000000000000,
+        PY_BIG,
+        accept(),
+    ))
+    cases.append(_extreme_case(
+        "extreme.authorize-run-ttl-at-i64-max-is-capped-by-the-binding",
+        8000000000000000000,
+        I64_MAX,
+        accept(),
+    ))
+
+    # A TTL that is not an integer, and a `now` that is not an integer.
+    # The Python side refuses both BY NAME; the Rust side used to
+    # coerce the value to zero and answer something else entirely.
+    cases.append(_extreme_case(
+        "extreme.authorize-run-now-must-be-an-integer",
+        "not-a-number",
+        300,
+        refuse("now_not_integer"),
+    ))
+    cases.append(_extreme_case(
+        "extreme.authorize-run-now-must-not-be-a-bool",
+        True,
+        300,
+        refuse("now_not_integer"),
+    ))
+    cases.append(_extreme_case(
+        "extreme.authorize-run-now-must-not-be-a-float",
+        1.5,
+        300,
+        refuse("now_not_integer"),
+    ))
+    cases.append(_extreme_case(
+        "extreme.authorize-run-ttl-must-be-an-integer",
+        1600000000,
+        "not-a-number",
+        refuse("grant_ttl_invalid"),
+    ))
+    cases.append(_extreme_case(
+        "extreme.authorize-run-ttl-must-not-be-a-bool",
+        1600000000,
+        True,
+        refuse("grant_ttl_invalid"),
+    ))
+    cases.append(_extreme_case(
+        "extreme.authorize-run-ttl-must-not-be-a-float",
+        1600000000,
+        1.5,
+        refuse("grant_ttl_invalid"),
+    ))
+
+    # The same extremes at the VALIDATOR level, where the contract
+    # names the refusal rather than the operation.
+    cases.append(case(
+        "extreme.validate-authorization-expires-at-beyond-i64-is-positive",
+        "reason_code",
+        "validate_authorization",
+        "python-host",
+        {
+            "schema_version": "northstar.authorization.v1",
+            "actor_id": "actor-001",
+            "run_id": "run-001",
+            "workspace_id": "ws-001",
+            "capabilities": ["read"],
+            "policy_revision": "rev-001",
+            "expires_at": PY_BIG,
+        },
+        accept(),
+    ))
+    cases.append(case(
+        "extreme.validate-authorization-expires-at-beyond-i64-negative",
+        "reason_code",
+        "validate_authorization",
+        "python-host",
+        {
+            "schema_version": "northstar.authorization.v1",
+            "actor_id": "actor-001",
+            "run_id": "run-001",
+            "workspace_id": "ws-001",
+            "capabilities": ["read"],
+            "policy_revision": "rev-001",
+            "expires_at": -PY_BIG,
+        },
+        refuse("expires_at_not_positive"),
+    ))
+    cases.append(case(
+        "extreme.validate-run-request-timeout-beyond-i64-is-out-of-range",
+        "reason_code",
+        "validate_run_request",
+        "python-host",
+        dict(BASE_RUN, timeout_ms=PY_BIG),
+        refuse("timeout_out_of_range"),
+    ))
+
     # validate_revision and validate_schema_version: the policy
     # document's own identity rules.
     cases.append(case(
@@ -1702,6 +1941,35 @@ def build() -> list[dict]:
             "id_invalid",
             "expires_at_not_integer",
         ),
+    ))
+    # The grant's TTL HORIZON, end to end, at an extreme value.
+    #
+    # The horizon is `now + grant_ttl_seconds`, and at these values the
+    # sum does not fit in a 64-bit integer.  The seam's LAST hop
+    # verifies the grant it has just made, so the horizon's VALUE is
+    # observable: a wrapping add produces a grant that is already
+    # expired, and the seam refuses it with `authorization_expired`
+    # where the Python side accepts.  That is the case a wrapping add
+    # is caught by, and it is why this case is at the SEAM rather than
+    # at the operation: the operation only reports accept or refuse,
+    # while the seam reports WHICH refusal.
+    #
+    # `now` is `i64::MAX` and the TTL is one second, so the exact sum
+    # is `i64::MAX + 1` -- one past the end of the range.  The binding
+    # expires at exactly that value, so the binding and the horizon
+    # agree and the grant's expiry is `i64::MAX + 1`.
+    cases.append(case(
+        "seam.host-admission-with-an-extreme-ttl-horizon.accepts",
+        "operation",
+        "host_admission",
+        "python-host",
+        dict(
+            seam(supported_document),
+            binding_token=sign(dict(BASE_BINDING, expires_at=9223372036854775808)),
+            now=9223372036854775807,
+            grant_ttl_seconds=1,
+        ),
+        accept(),
     ))
 
     return cases
