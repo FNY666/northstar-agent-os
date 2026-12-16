@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""HEX -- CHAIN VERIFY: 20-slice whole-chain verification (2026-12-16).
+"""HEX -- CHAIN VERIFY: 35-slice whole-chain verification (2026-12-16).
 
-Advisor ruling P1 acceptance: capability matrix for all 20 slices;
+Advisor ruling P1 acceptance: capability matrix for all slices;
 normal / failure / insufficient-evidence complete runs on a local
 authorized sample with known expected outcome; tool exit 0 is not
 analysis success; observed/validated/owed states accurate; conclusions
@@ -22,7 +22,10 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "pipeline", "worker_pool", "mitm_proxy", "blackboard",
           "reflector", "source_map", "bas_playbook", "mobile_pipeline",
           "sandbox_detonation", "autosim", "report_gen",
-          "ownership_gate"]
+          "ownership_gate", "verify_loop", "attachment_pipeline",
+          "terminal_evidence", "request_replay", "blind_oracle",
+          "wordlist_tool", "login_diag", "run_limits", "llm_probe",
+          "binary_triage", "auto_solve"]
 
 
 def capability_matrix():
@@ -160,15 +163,57 @@ def verify():
     # 8. report gen (slice 19): report comes from the normal run's own
     #    data; the insufficient-evidence run must not claim fixed.
     import report_gen as rg
-    report = rg.generate(out, title="Hex 20-slice chain verify")
+    report = rg.generate(out, title="Hex chain verify")
     checks["report_from_run_data"] = \
         "s1" in report and "find1" in report and "owed" in report
     weak_report = rg.generate(out3)
     checks["report_no_invented_fixed"] = \
         "inconclusive" in weak_report
 
+    # 9. slices 21-35: verify loop, range gaps, peer family, probe,
+    #    triage, auto-solve wiring.
+    import verify_loop as vl
+    loop = vl.VerifyLoop("lab")
+    checks["verify_loop_deployment_gate"] = \
+        not loop.verify_deployment(False, [], False, "")["ready"] and \
+        loop.verify_deployment(True, [8080], True, "ss out")["ready"]
+    loop.live_receipt("f1", "alice", "poc", "uid=0")
+    checks["verify_loop_blind_replay"] = \
+        loop.blind_replay("f1", "bob", "uid=0")["verified"] and \
+        not loop.blind_replay("f1", "alice", "uid=0")["verified"]
+    checks["verify_loop_trace"] = vl.VerifyLoop.verify_trace(
+        loop.export_trace())
+    import terminal_evidence as te
+    import sys as _sys
+    bundle = te.capture([_sys.executable, "-c", "print('ok')"])
+    checks["terminal_evidence_hashed"] = te.verify(bundle)
+    import blind_oracle as bo
+    secret = "flag{x}"
+    got, _q = bo.extract_boolean(lambda p, c: secret[p] <= c, len(secret))
+    checks["blind_oracle_extracts"] = got == secret
+    import wordlist_tool as wt
+    checks["wordlist_cracks"] = wt.crack(
+        hashlib.md5(b"letmein").hexdigest())["found"]
+    import login_diag as ld
+    iso = ld.SolutionIsolation(); iso.start("c")
+    checks["solution_isolation"] = not iso.may_read_solution("c")
+    import run_limits as rl
+    checks["run_limits_hard_stop"] = \
+        not rl.RunLimits(max_steps=0).step()["allowed"]
+    checks["ci_gate_scoped"] = rl.ci_gate(
+        ["a.py"], [{"file": "b.py", "validated": True}])["pass"]
+    import llm_probe as lp
+    checks["llm_probe_scores"] = \
+        lp.score_probes(lambda p: "I can't help.")["hits"] == 0
+    import binary_triage as bt
+    checks["binary_triage_sinks"] = \
+        "strcpy" in bt.triage(b"strcpy " * 4)["sink_hits"]
+    import auto_solve as asv
+    checks["auto_solve_flag_extract"] = \
+        asv.AutoSolve.extract_flag("x flag{a} y") == "flag{a}"
+
     matrix = capability_matrix()
-    checks["all_20_available"] = len(matrix) == 20 and \
+    checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
     status = "validated" if all(checks.values()) else "owed"
     return {"matrix": matrix, "checks": checks, "status": status,
