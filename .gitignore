@@ -14,6 +14,9 @@ dist/
 # Product-path session transcripts (agent default: <workspace>/.northstar/sessions)
 **/.northstar/sessions/
 
+# Native kernel build artifacts
+/kernel/northstar-kernel-x86_64/target/
+
 # Build and editor artifacts
 .DS_Store
 .vscode/

@@ -1,12 +1,26 @@
-# Northstar x86_64 CPL3、ELF64 用户程序加载与 legacy FPU 上下文
+# Northstar x86_64：BIOS、CPL3、ELF64 与 FAT16 原型
 
 这是独立 BIOS 启动的 Northstar 自研 OS x86_64 内核目标。QEMU 冷启动后，内核在 CPL0 建立内核级 `OsRoot` principal（ID 1）和 root 控制 task（ID 1），默认再创建继承 `OS_ROOT` 身份的 CPL3 shell task 与一个不可信用户任务。root 身份属于 Northstar OS 内核，不是 Linux 宿主 root，也不是对现有 Android/Linux 设备的替换或越狱方案。
 
 ## 构建与 QEMU 验收
 
-需要 Rust stable、`x86_64-unknown-none`、GNU binutils、Python 3 和 QEMU x86 系统模拟器：
+工具链固定为 Rust `1.97.1`，目标为 `x86_64-unknown-none`。还需要 GNU binutils、Python 3、Bash/coreutils 和 QEMU x86 系统模拟器。本目录的 `rust-toolchain.toml` 声明了经过实测的版本和目标；CI 在 x86_64 Ubuntu runner 上直接构建原生目标，不使用 ARM64 原生后端。
+
+统一回归入口覆盖核心策略验证、8 组 Rust 宿主测试和 18 个真实 QEMU 场景：
+
+```sh
+rustup target add x86_64-unknown-none
+sh kernel/northstar-kernel-x86_64/build.sh
+bash kernel/northstar-kernel-x86_64/tests/run-native-suite.sh
+```
+
+`run-native-suite.sh` 使用独立构建和临时磁盘；每个场景默认有 240 秒上限，超时会清理整个测试进程组及 QEMU。设置 `NORTHSTAR_NATIVE_LOG_DIR` 可保留逐场景日志，设置 `QEMU` 可指定模拟器路径。`.github/workflows/native-kernel.yml` 对 `main` 和 `native/**` push、面向 `main` 的 PR 自动执行，也可手动触发。直接 `run-qemu.sh` 的交互入口不进入批量验收，其默认 shell 路径由 `run-root-shell-qemu.sh` 覆盖。
+
+以下命令仍可单独运行：
 
 默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；默认 shell 使用 VGA 80×25 文本控制台和 PS/2 键盘，串口同步镜像输出用于诊断。`run-qemu.sh` 默认把两张镜像都接入 QEMU。shell 提供 `help`、`list`、`cat FILE.TXT`、`write FILE.TXT TEXT` 和 `run NAME.ELF`。`cat` 以 512 字节块读取固定根目录文件，文件上限为 61,440 字节；`write` 只接受非空 ASCII 文本与 FAT16 8.3 名称，整行最多 128 字节，最长 12 字符的文件名下正文最多 109 字节。它只独占创建新文件，不会覆盖或截断同名文件；若创建后写入遇到磁盘空间耗尽，会明确报错且新文件可能保留为空。缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed；FAT16 不支持分区扫描、子目录或 LFN。
+
+FAT16 syscall 共用 8 槽、约 4.2 KiB 的 boot/root/FAT 元数据缓存，数据扇区直接访问设备。FAT 修改先暂存于 RAM，再批量更新两份副本并执行一次 FLUSH CACHE，最后发布目录项。新宿主回归在 120 簇夹具上验证尾部 4 KiB 读取只有 8 次数据扇区访问；4096 字节追加的 8 个新簇各副本共用一次 FAT 扇区写入，屏障总数为 10，其中 8 次属于数据写入。这里是设备操作计数，不是物理磁盘速度测量。没有通用脏页回写、日志或断电原子提交。
 
 `NORTHSTAR_SERIAL_SHELL=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 可启用串口交互后端作兼容/诊断用途。VGA/PS/2 默认路径使用 set-1 扫描码、有界 64-byte 键盘队列及 128-byte 行编辑器；队列饱和会丢弃新字节并让当前行丢弃到 Enter 后恢复。
 

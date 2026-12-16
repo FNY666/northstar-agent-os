@@ -12,7 +12,7 @@
 
 ## 核心边界
 
-这个 crate 只负责固定容量策略与审计，不创建页表、IDT/TSS、用户栈或硬件上下文，也不单独证明 CPL3 隔离。真实硬件边界、受限 syscall ABI 和任务换页表/栈由 `northstar-kernel-x86_64` 实现并通过 QEMU 冷启动验证。当前 x86_64 纵切仍只支持两个固定测试镜像、单核协作式调度，无时钟抢占、SMP、通用程序加载器或完整 OS 服务；不是生产级通用操作系统或经过全面攻击性审计的安全沙箱。
+这个 crate 只负责固定容量策略与审计，不创建页表、IDT/TSS、用户栈或硬件上下文，也不单独证明 CPL3 隔离。真实硬件边界、受限 syscall ABI 和任务换页表/栈由 `northstar-kernel-x86_64` 实现并通过 QEMU 冷启动验证。x86_64 纵切已实现 ELF64 加载、每任务页表、E820 有界物理帧池、PIT 抢占、受限 IPC、ATA/FAT16 文件 ABI 和 OS_ROOT shell；仍是单核 BIOS/QEMU 原型，没有 ARM64 原生后端、SMP、通用可扩展进程表或生产级文件系统。内核路径见 [架构说明](../../docs/architecture/native-kernel-prototype.zh-CN.md)。
 
 ## 独立验证
 
