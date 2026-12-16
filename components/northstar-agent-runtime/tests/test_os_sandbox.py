@@ -751,10 +751,19 @@ class ShellToolTests(RuntimeTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.root = self.workspace()
+        # The shell path goes through the pre-spawn audit, which refuses a
+        # spawn with no approval bound to the request.  This fixture is a
+        # HOST that approves, so it says so by name -- the refusal path is
+        # exercised in tests/test_shell_guarded_spawn.py.
+        from shell_approval import host_issuer
+
         self.ctx = ToolContext(
             session_id="test",
             sandbox=ToolSandbox(self.root),
-            services={"shell_backend": "process"},
+            services={
+                "shell_backend": "process",
+                "shell_approval_issuer": host_issuer(lambda request: True),
+            },
         )
 
     def test_registry_includes_shell_as_exec_mutating(self):
@@ -798,10 +807,15 @@ class ShellToolTests(RuntimeTestCase):
         with self.assertRaises(ToolInputSchemaError):
             validate_tool_input({"argv": ["true"], "backend": "process"}, spec.input_schema)
 
+        from shell_approval import host_issuer
+
         ctx = ToolContext(
             session_id="test",
             sandbox=ToolSandbox(self.root),
-            services={"shell_backend": "bwrap"},
+            services={
+                "shell_backend": "bwrap",
+                "shell_approval_issuer": host_issuer(lambda request: True),
+            },
         )
         result = SandboxResult(
             argv=("true",),
@@ -813,7 +827,7 @@ class ShellToolTests(RuntimeTestCase):
             stderr="",
             duration_ms=1,
         )
-        with patch("tools.shell.run_sandboxed", return_value=result) as run:
+        with patch("tools.os_sandbox.run_sandboxed", return_value=result) as run:
             shell_handler({"argv": ["true"], "backend": "process"}, ctx)
         self.assertEqual(run.call_args.kwargs["backend"], "bwrap")
 

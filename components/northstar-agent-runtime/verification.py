@@ -8,7 +8,7 @@ into a successful run.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Sequence
 
 from tools import ToolContext
@@ -95,6 +95,20 @@ def run_commands(
     """
     checked = validate_commands(commands)
     receipts: list[VerificationReceipt] = []
+    # A verification command is HOST-declared: the host put it in its own
+    # list, so the host has authorized it.  That is the approval the
+    # pre-spawn audit needs, and it is issued for exactly the declared
+    # commands -- nothing else can borrow it.  See ``shell_approval``.
+    from shell_approval import declared_command_issuer
+
+    verification_context = (
+        context
+        if context.service("shell_approval_issuer") is not None
+        else replace(
+            context,
+            services={**dict(context.services), "shell_approval_issuer": declared_command_issuer(checked)},
+        )
+    )
     for index, command in enumerate(checked):
         phases = context.service("code_phase_machine")
         effect_id = phases.begin_check(index=index) if phases is not None and phases.state == "verifying" else None
@@ -105,7 +119,7 @@ def run_commands(
                     "timeout_ms": timeout_ms,
                     "network": False,
                 },
-                context,
+                verification_context,
             )
         except BaseException as error:
             if effect_id is not None:

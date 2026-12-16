@@ -330,11 +330,17 @@ class EveryComponentPackagingTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
         # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
         # joined the flat surface, so the installed surface moved 1641 -> 1644.
-        self.assertEqual(len(installed), 1644)
+        # RE-MEASURED 2026-12-17 by the `shell-call-site` slice:
+        # `shell_approval` and `credential_evidence` joined the flat
+        # surface, so the installed surface moved 1644 -> 1646.
+        self.assertEqual(len(installed), 1646)
         # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
         # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
         # joined the flat surface, so the installed surface moved 1641 -> 1644.
-        self.assertEqual(len(docbuild.flat_modules_on_disk(RUNTIME)), 1621)
+        # RE-MEASURED 2026-12-17 by the `shell-call-site` slice:
+        # `shell_approval` and `credential_evidence` joined the flat
+        # surface, so the installed surface moved 1644 -> 1646.
+        self.assertEqual(len(docbuild.flat_modules_on_disk(RUNTIME)), 1623)
 
     def test_the_interop_component_is_covered_by_the_sweep(self):
         # The sweep must actually reach the component the defect was in.

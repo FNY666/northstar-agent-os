@@ -146,6 +146,170 @@ def parse_shell_argv(payload: dict[str, Any]) -> tuple[str, ...]:
     return (_resolve_sh(), "-c", command)
 
 
+def _guarded_spawn(
+    request: SandboxRequest,
+    ctx: "ToolContext",
+    *,
+    backend: str,
+    seccomp: str,
+    landlock: str,
+    capdrop_whitelist: tuple[str, ...] | None,
+    pledges: tuple[str, ...] | None,
+    required_isolation: str,
+):
+    """Run *request* through the guarded spawn, or refuse it by name.
+
+    THE APPROVAL-ISSUER DECISION
+    -----------------------------
+    The pre-spawn audit refuses a spawn that carries no approval bound to
+    the request digest, so the shell path needs an approval.  Who issues
+    it is a decision, and it is made here rather than left to the reader:
+
+    * **The permission gate cannot.**  It decides whether the tool may
+      run, before anyone asks the host what containment it can deliver.
+      A permission decision cannot witness a containment fact.
+    * **The model cannot.**  The model is the party the gate constrains.
+    * **The host can.**  ``shell_approval_issuer`` is a host-supplied
+      callable, consulted AT SPAWN TIME -- so it sees the request that is
+      about to run, not the request that was authorized -- and it returns
+      an approval bound to that request's digest.  A payload rewritten
+      between the issuer's answer and the spawn is therefore refused.
+
+    So the issuer is the host's, and the default is **DENY**: a host that
+    has not configured one gets no approval, and the audit refuses the
+    spawn.  The refusal names the opt-out so an operator knows what to do.
+
+    THE DEFAULT ISSUER
+    ------------------
+    A host that has not configured an issuer is not the same as a host
+    whose policy says the tool may run.  So when there is no host
+    issuer, the runtime's own permission policy is consulted through
+    ``shell_approval.runtime_issuer``, which answers ONE narrow
+    question -- *would this call be authorized by a rule that needs no
+    human approval callback?* -- by reading the policy, not by re-running
+    the gate.  A human approval is single-use and is never replayed as a
+    containment approval.  See ``shell_approval`` for the full argument.
+
+    THE OPERATOR OPT-OUT
+    --------------------
+    ``shell_audit_mode="off"`` is the operator's explicit, named choice
+    not to run the audit.  It is recorded in the result's
+    ``enforcement_status`` (``not_audited``), so a transcript never shows
+    an un-audited run as an audited one.  It is not a silent fallback:
+    nothing happens unless somebody asked for it by name, and an
+    unrecognised mode is REFUSED rather than treated as ``off``.
+
+    Returns ``(guarded_result_or_None, sandbox_result_or_None, detail,
+    status)``.  A non-None first element means the spawn was refused.
+    """
+    from sandbox_enforcement_audit import DeclaredPolicy, request_digest
+    from sandbox_guard import STATUS_REFUSED, guarded_run_sandboxed
+
+    mode = str(ctx.service("shell_audit_mode") or "guarded").strip().lower()
+    if mode not in ("guarded", "off"):
+        raise SandboxError(
+            f"shell_audit_mode must be 'guarded' or 'off', got {mode!r}; "
+            "an unrecognised mode is refused rather than treated as 'off'"
+        )
+
+    if mode == "off":
+        # The operator opted out.  The old path, but the result says so.
+        result = run_sandboxed(request, backend=backend)
+        return None, result, "", "not_audited"
+
+    # The policy the host declared, expressed in the audit's vocabulary.
+    # ``capdrop`` is on when a whitelist is in force (the launcher runs);
+    # ``None`` means the operator turned the launcher off, which is not a
+    # capability-drop claim and so is not audited as one.
+    declared = DeclaredPolicy(
+        backend=backend,
+        required_isolation=required_isolation,
+        landlock=landlock,
+        seccomp=seccomp,
+        capdrop=capdrop_whitelist is not None,
+        pledge=",".join(pledges) if pledges else None,
+    )
+
+    issuer = ctx.service("shell_approval_issuer")
+    if issuer is not None and not callable(issuer):
+        raise SandboxError("the shell_approval_issuer service must be callable")
+    if issuer is None:
+        # No host issuer.  Fall back to the runtime's own policy, which
+        # answers one narrow question WITHOUT consuming a human
+        # approval: would this call be authorized by a rule that needs
+        # no approval callback?  See ``shell_approval`` for why that
+        # question and not "did the gate allow it".
+        from shell_approval import runtime_issuer
+
+        issuer = runtime_issuer(ctx.service("runtime"))
+        issuer_source = "the runtime's permission policy"
+    else:
+        issuer_source = "the host's shell_approval_issuer"
+
+    try:
+        approval = issuer(request)
+    except Exception as error:  # noqa: BLE001 - a broken issuer must not spawn
+        raise SandboxError(
+            f"the shell approval issuer raised {type(error).__name__}: "
+            f"{error}; the command was not spawned"
+        ) from error
+
+    if approval is None:
+        # The issuer was asked and said no.  A refusal, by name.
+        request_digest_value = request_digest(request)
+        guarded = guarded_run_sandboxed(
+            request,
+            declared=declared,
+            approval=None,
+        )
+        detail = (
+            "Shell refused: no approval is bound to this request, so the "
+            "command was not spawned. "
+            f"{issuer_source} did not authorize this spawn. Configure a host "
+            "approval issuer (the 'shell_approval_issuer' tool service) so "
+            "the host can establish that this request may be confined, or "
+            "allow the Shell tool in the run's permission policy, or set "
+            "shell_audit_mode='off' to run without the pre-spawn audit "
+            f"(request digest {request_digest_value})."
+        )
+        return guarded, None, detail, "refused"
+
+    guarded = guarded_run_sandboxed(
+        request,
+        declared=declared,
+        approval=approval,
+        backend=backend,
+    )
+    if guarded.status == STATUS_REFUSED:
+        detail = (
+            "Shell refused: the pre-spawn audit refused the command, so it was "
+            f"not spawned. {guarded.detail}"
+        )
+        return guarded, None, detail, "refused"
+    if guarded.result is None:
+        return (
+            guarded,
+            None,
+            "Shell refused: the guarded spawn produced no result, so the "
+            "command was not spawned.",
+            "refused",
+        )
+    # The guard ran the command and reports what containment it got.  The
+    # status is the guard's, not a re-derivation: a run that came back
+    # weaker than declared is 'partial', and that must not read as
+    # 'enforced'.
+    return None, guarded.result, "", guarded.status
+
+
+def _refusing_runner(detail: str):
+    """A runner that refuses.  Used only on a path that must not spawn."""
+
+    def _runner(request: object):
+        raise SandboxError(f"the guarded spawn refused: {detail}")
+
+    return _runner
+
+
 def shell_handler(payload: dict[str, Any], ctx: "ToolContext") -> Any:
     """Run one governed command in the configured OS sandbox backend."""
     # Local import: tools/__init__ registers this handler, so a top-level import
@@ -374,7 +538,33 @@ def shell_handler(payload: dict[str, Any], ctx: "ToolContext") -> Any:
             landlock=landlock,
             pledges=pledges,
         )
-        result = run_sandboxed(request, backend=backend)
+        # -- the guarded spawn ------------------------------------------------
+        # The command does NOT run until the audit has proved that every
+        # declared layer engaged, and the approval is bound to the digest of
+        # THIS request.  See ``_guarded_spawn`` for the approval-issuer
+        # decision and the operator opt-out.
+        guarded, result, audit_detail, enforcement_status = _guarded_spawn(
+            request,
+            ctx,
+            backend=backend,
+            seccomp=seccomp,
+            landlock=landlock,
+            capdrop_whitelist=capdrop_whitelist,
+            pledges=pledges,
+            required_isolation=required,
+        )
+        if guarded is not None:
+            # The audit refused.  Nothing spawned; the refusal names the
+            # cause and the machine-readable denial codes travel with it.
+            return ToolResult.error(
+                audit_detail,
+                enforcement_status="refused",
+                audit=guarded.audit.as_dict(),
+                denials=list(guarded.audit.denials),
+                false_green_classes=list(guarded.audit.false_green_classes),
+                effective_isolation=guarded.effective_isolation,
+            )
+        assert result is not None
     except SandboxError as error:
         return ToolResult.error(str(error))
     except Exception as error:  # noqa: BLE001 - tool errors must not kill the run
@@ -384,6 +574,7 @@ def shell_handler(payload: dict[str, Any], ctx: "ToolContext") -> Any:
     data = result.as_dict()
     data["cwd"] = ctx.relative(cwd_path)
     data["pledges"] = list(pledges)
+    data["enforcement_status"] = enforcement_status
     # A non-zero exit is a tool *result*, not a tool *crash*: the model must see
     # stdout/stderr to decide what to do next. timed_out is the only case we
     # mark is_error so the loop's PostToolUseFailure hooks can fire.

@@ -440,6 +440,39 @@ def _looks_like_credential(value: Any) -> bool:
         return False
 
 
+def _key_names_a_secret(key: str) -> bool:
+    """True when the key's NAME has a secret-bearing shape.
+
+    The shape is a word, not a name, so a key nobody wrote down in a
+    list is still caught.  See ``credential_evidence``.
+    """
+    try:
+        from credential_evidence import structured_key_is_secret
+    except Exception:
+        return False
+    try:
+        return bool(structured_key_is_secret(key))
+    except Exception:
+        return False
+
+
+def _value_has_credential_shape(value: Any) -> bool:
+    """True when the VALUE has the shape of a credential blob.
+
+    Entropy is a requirement of this signal, not a signal of its own: a
+    git SHA, a digest and a base64 PNG are all high-entropy blobs and
+    all benign.  See ``credential_evidence``.
+    """
+    try:
+        from credential_evidence import value_has_credential_shape
+    except Exception:
+        return False
+    try:
+        return bool(value_has_credential_shape(value))
+    except Exception:
+        return False
+
+
 def _classify(key: str, value: Any) -> str | None:
     """The forbidden category *key*/*value* falls into, or ``None``."""
     lowered = key.lower()
@@ -461,7 +494,17 @@ def _classify(key: str, value: Any) -> str | None:
         return CATEGORY_ENTROPY
     if lowered.endswith("_tls") or lowered.startswith("tls_"):
         return CATEGORY_TLS_STATE
+    if _key_names_a_secret(key):
+        # The key's NAME has a secret-bearing shape, whatever the value
+        # is.  This is independent of the value-shape signal: a short
+        # password under a secret-shaped key is still refused.
+        return CATEGORY_ENV_SECRET
     if _looks_like_credential(value):
+        return CATEGORY_CREDENTIAL
+    if _value_has_credential_shape(value):
+        # The VALUE has the shape of a credential blob, whatever the key
+        # is called.  Entropy is a requirement of this signal, so a git
+        # SHA, a digest and a base64 image are still carried.
         return CATEGORY_CREDENTIAL
     return None
 

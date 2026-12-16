@@ -353,7 +353,10 @@ class WheelDataFileTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
         # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
         # joined the flat surface, so the installed surface moved 1641 -> 1644.
-        self.assertEqual(len(top), 1621, sorted(top)[:5])
+        # RE-MEASURED 2026-12-17 by the `shell-call-site` slice:
+        # `shell_approval` and `credential_evidence` joined the flat
+        # surface, so the installed surface moved 1644 -> 1646.
+        self.assertEqual(len(top), 1623, sorted(top)[:5])
 
 
 class InstalledSurfaceTests(unittest.TestCase):

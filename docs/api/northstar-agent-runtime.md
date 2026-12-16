@@ -33243,6 +33243,36 @@ Scan text for hardcoded credentials.
 
 #### `main()`
 
+### `credential_evidence`
+
+Source: `components/northstar-agent-runtime/credential_evidence.py`
+
+Credential evidence beyond the pattern detector: shape, key and entropy.
+
+#### `structured_key_is_secret(key: str)`
+
+True when the key's NAME has a secret-bearing shape.
+
+#### `shannon_entropy(text: str)`
+
+The Shannon entropy of *text*, in bits per character.
+
+#### `value_has_credential_shape(value: Any)`
+
+True when the VALUE has the shape of a credential blob.
+
+#### `value_evidence(value: Any)`
+
+A record of WHY a value was (or was not) called a credential.
+
+#### `stdlib_only()`
+
+AST check: this module imports stdlib modules only.
+
+#### `main()`
+
+The self-check: the signals fire, and the controls do not.
+
 ### `crisis_management`
 
 Source: `components/northstar-agent-runtime/crisis_management.py`
@@ -72947,7 +72977,7 @@ One component's version against its floor.
 
 Compare observed component versions against the minimum safe floor.
 
-#### `required_components(runtime_class: str | None)`
+#### `required_components(runtime_class: str | None, *, backend: str='bwrap')`
 
 The components that must be at or above their floor.
 
@@ -73071,7 +73101,7 @@ The outcome of a guarded spawn.
 - `ran` (property)
 - `refused` (property)
 - `as_dict()`
-#### `guarded_run_sandboxed(request: Any, *, declared: DeclaredPolicy | None=None, approval: Mapping[str, Any] | None=None, observed_versions: Mapping[str, str] | None=None, probes: Mapping[str, ProbeResult] | None=None, runner: Callable[..., Any] | None=None, required_isolation: str | None=None)`
+#### `guarded_run_sandboxed(request: Any, *, declared: DeclaredPolicy | None=None, approval: Mapping[str, Any] | None=None, observed_versions: Mapping[str, str] | None=None, probes: Mapping[str, ProbeResult] | None=None, runner: Callable[..., Any] | None=None, required_isolation: str | None=None, backend: str='auto')`
 
 Run *request* through the sandbox, but only under proven containment.
 
@@ -74807,6 +74837,44 @@ Require a safe single path component for a session filename.
 #### `resolve_session_id(session_id: str | None, store: SessionStore | None)`
 
 Pitfall guard: a run without a session store still needs a session id.
+
+### `shell_approval`
+
+Source: `components/northstar-agent-runtime/shell_approval.py`
+
+The shell approval issuer: who signs the pre-spawn audit's approval.
+
+#### `ShellApprovalError`
+
+Raised when an approval cannot be built or is malformed.
+
+#### `policy_authorizes_tool(engine: Any, tool_name: str=SHELL_TOOL_NAME)`
+
+True when *engine*'s policy authorizes *tool_name* without a human.
+
+#### `runtime_issuer(runtime: Any, *, approver: str=DEFAULT_APPROVER)`
+
+Build the default issuer for a runtime.
+
+#### `host_issuer(approve: Callable[[Any], Any], *, approver: str=HOST_APPROVER)`
+
+Wrap a host-supplied approval callable into an issuer.
+
+#### `declared_command_issuer(commands: Any, *, approver: str='host-declared-verification')`
+
+An issuer for host-DECLARED commands.
+
+#### `approval_summary(approval: Mapping[str, Any])`
+
+A short, safe description of an approval (no secrets).
+
+#### `stdlib_only()`
+
+AST check: this module imports stdlib modules only.
+
+#### `main()`
+
+The self-check: the policy decides, and a human approval is not replayed.
 
 ### `shutdown`
 

@@ -200,11 +200,17 @@ class PackageMemberPublicationTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
         # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
         # joined the flat surface, so the installed surface moved 1641 -> 1644.
-        self.assertEqual(len(docbuild.flat_modules(RUNTIME)), 1621)
+        # RE-MEASURED 2026-12-17 by the `shell-call-site` slice:
+        # `shell_approval` and `credential_evidence` joined the flat
+        # surface, so the installed surface moved 1644 -> 1646.
+        self.assertEqual(len(docbuild.flat_modules(RUNTIME)), 1623)
         # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
         # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
         # joined the flat surface, so the installed surface moved 1641 -> 1644.
-        self.assertEqual(len(installed), 1644)
+        # RE-MEASURED 2026-12-17 by the `shell-call-site` slice:
+        # `shell_approval` and `credential_evidence` joined the flat
+        # surface, so the installed surface moved 1644 -> 1646.
+        self.assertEqual(len(installed), 1646)
         # A package member is in the installed surface and is not a flat
         # module -- that is the whole reason it needs a separate path.
         self.assertNotIn("tools.shell", docbuild.flat_modules(RUNTIME))

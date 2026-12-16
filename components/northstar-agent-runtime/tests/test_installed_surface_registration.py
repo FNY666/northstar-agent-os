@@ -246,12 +246,18 @@ class InstalledSurfaceRegistrationTests(unittest.TestCase):
         # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
         # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
         # joined the flat surface, so the installed surface moved 1641 -> 1644.
-        self.assertEqual(len(flat), 1621)
+        # RE-MEASURED 2026-12-17 by the `shell-call-site` slice:
+        # `shell_approval` and `credential_evidence` joined the flat
+        # surface, so the installed surface moved 1644 -> 1646.
+        self.assertEqual(len(flat), 1623)
         self.assertEqual(len(members), 23)
         # RE-MEASURED 2026-12-16 by the `sandbox-enforcement-audit` slice:
         # `sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
         # joined the flat surface, so the installed surface moved 1641 -> 1644.
-        self.assertEqual(len(installed), 1644)
+        # RE-MEASURED 2026-12-17 by the `shell-call-site` slice:
+        # `shell_approval` and `credential_evidence` joined the flat
+        # surface, so the installed surface moved 1644 -> 1646.
+        self.assertEqual(len(installed), 1646)
         registered = set(rr.registered_module_names())
         self.assertEqual(
             registered,

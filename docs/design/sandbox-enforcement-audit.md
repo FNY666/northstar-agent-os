@@ -291,18 +291,13 @@ the module exists to catch.
 
 ## 8. Open items -- the honest remainder
 
-* **The gate is opt-in at the call site.** `tools/shell.py` still calls
-  `run_sandboxed` directly rather than `guarded_run_sandboxed`. The audit
-  and the guard are correct and tested, but the runtime's own shell path
-  does not yet go through them. Wiring the shell path through the guard is
-  the slice that makes the acceptance criteria observable in a live run.
 * **The seal is stdlib HMAC-SHA256 encrypt-then-MAC, not a reviewed AEAD.**
   It is encrypt-then-MAC with an HMAC-SHA256 tag, which is sound, but it is
   not AES-GCM and it has not been through an external cryptographic review.
-* **The credential detector is pattern-based.** A secret that does not look
-  like a credential is not caught by the value-shape check; it is caught only
-  if its *key name* is in the forbidden set. The key-name set is the
-  primary defence, not the pattern.
+  **Still open by name.** The card's constraint was explicit: a reviewed AEAD
+  only if one is already a declared dependency, and no reviewed crypto
+  library is declared (`dependencies = []`), so this stays open rather than
+  being closed with a new dependency.
 * **The eBPF gate is a policy gate, not a loader.** It decides whether a
   load may be attempted; it does not load, and on a host that does not
   expose the verifier patch state it can only report unknown, which refuses.
@@ -312,3 +307,135 @@ the module exists to catch.
   cannot sandbox there at all.
 * **The containment matrix covers the runtime classes this slice names.** A
   class not in the matrix is not checked against one.
+
+The next slice closed the first and third of the four remainders this
+section used to name.  What it closed, and what it left open, is §9.
+
+## 9. The call-site slice: the gate is no longer opt-in
+
+### 9.1 What changed
+
+`tools/shell.py` no longer calls `run_sandboxed` directly. It builds the
+`DeclaredPolicy` the host's own configuration describes, asks an **approval
+issuer** for an approval bound to the request digest, and hands both to
+`guarded_run_sandboxed`. A refusal -- no approval, or an audit refusal --
+means **the command does not spawn**, and the refusal says so by name, with
+the machine-readable denial codes travelling with it in
+`data["enforcement_status"] == "refused"`.
+
+Three files changed shape in the process, and two of the changes were
+defects this slice found in the previous slice's own work:
+
+* **The host's backend choice was being dropped.** The guard's default
+  runner called `run_sandboxed(request)`, whose own default is `auto`, so a
+  host that selected the **process** backend silently got bubblewrap
+  instead. That is not a weaker boundary, so it did not read as a
+  containment failure -- it read as a *stronger* one, and the declared
+  policy and the run disagreed about which backend was in force. The guard
+  now takes the backend as a parameter and passes it through.
+* **The capability probe asked the wrong question.** It read the *host
+  process's* own capability sets and asked whether they were already zero.
+  A host whose process holds capabilities -- root, or a container with
+  capabilities -- is exactly the host where dropping them matters, and the
+  probe called that "degraded" and refused the spawn. A refusal that fires
+  on the hosts that need the layer most is a false green of the opposite
+  kind. The probe now runs a trivial child under the **launcher's own
+  loader** and judges the report with the launcher's own
+  `drop_report_enforced`, which is the instrument the real spawn uses.
+
+### 9.2 The approval-issuer decision
+
+The audit asks for a *containment* approval: "this exact request may be
+spawned under the declared containment". That is **not** the question the
+permission gate answers. The permission gate answers "may this tool run",
+and it answers it before anyone has asked the host what containment the
+host can deliver -- a permission decision cannot witness a containment
+fact. The model cannot be the issuer either: it is the party the gate
+constrains.
+
+So the issuer is **the host's**. It is consulted **at spawn time**, so it
+sees the request that is about to run rather than the request that was
+authorized, and it returns an approval bound to *that* request's digest.
+A payload rewritten between the issuer's answer and the spawn is refused.
+
+The default is **DENY**: a host that has not configured an issuer gets no
+approval and the audit refuses the spawn. The refusal names the opt-out
+(`shell_audit_mode="off"`) and the other two ways to authorize the spawn,
+so an operator is never left guessing.
+
+**The default issuer.** A host that has not configured an issuer is not the
+same as a host whose *policy* authorizes the tool. So when there is no host
+issuer, `shell_approval.runtime_issuer` answers one narrow question using
+the runtime's own permission engine: *would this call be authorized by a
+rule that needs no human approval callback?* It answers by **reading** the
+engine's configured policy (the allowed-tools set and the mode), not by
+re-running the gate. That distinction is load-bearing:
+
+* re-running the gate would reach the host approval callback, and a
+  single-use human approval must not be consumed twice;
+* a decision sourced from `host_callback` is refused by name, because
+  replaying it as a containment approval would be a second, unearned
+  grant.
+
+**Host-declared verification commands** are the third case: a host that
+puts a command in its own verification list *has* authorized that command,
+so `verification.py` issues the approval for exactly the declared commands
+and nothing else. The match is on a contiguous run of argv elements whose
+joined text equals the declared command, so `sh -c "<declared>"` matches
+and `sh -c "<declared>; rm -rf /"` does not.
+
+### 9.3 The credential evidence beyond patterns
+
+The previous slice's own remainder said the credential detector was
+pattern-based and the **key-name set was the primary defence, not the
+pattern**. The key-name set was closed, so a secret under a key nobody
+wrote down was carried into the clone.
+
+`credential_evidence.py` adds three signals, none of them a closed list:
+
+| signal | what it is | what it fires on |
+| --- | --- | --- |
+| structured key | the key's *name* has a secret-bearing shape -- a word, not a name | `db_password`, `serviceToken`, `auth.header`, `signing_private_key` |
+| value shape | the value is a long blob of one alphabet family | base64 / base32 / hex |
+| entropy | Shannon entropy, in bits per character | the *requirement* of the shape signal, never a signal on its own |
+
+Entropy is a requirement rather than a signal because entropy alone fires
+on a git commit SHA, a SHA-256 digest, a UUID and a base64 PNG -- all of
+which are ordinary state a clone must carry. So the exemptions are part of
+the rule set: a hex value of a **digest length** (32 / 40 / 64 / 128) is an
+identifier; a base64 value that decodes to a **known binary magic** (PNG,
+JPEG, PDF, GIF, zip, gzip) is a file; a value containing whitespace is
+prose.
+
+None of the exemptions is universal: a key whose name says `password` is
+refused whatever its value looks like, because the structured-key signal is
+independent of the value.
+
+### 9.4 What this slice leaves open, by name
+
+* **The issuer is a host callable, and a host that does not call it gets
+  no shell.** The default issuer covers the policy-authorized case; a host
+  that authorizes Shell through a human approval callback must also
+  configure `shell_approval_issuer`, or the shell is refused. This is
+  deliberate -- the alternative is to replay a human approval -- but it
+  means the two paths are not equivalent, and the docs must say so.
+* **The default issuer reads the policy, not the decision.** If a host's
+  policy authorizes Shell but the *call* was denied for some other reason
+  (an argument policy, the offensive-tool rule, the bash parser), the
+  default issuer would still approve the containment. The permission gate
+  still refuses the call, so nothing runs -- but the issuer is not, by
+  itself, evidence that the call was permitted.
+* **The credential evidence is a heuristic.** A secret that is short, or
+  that is prose, or that is a digest-length hex string under a neutral key,
+  is still carried. The exemptions are the price of not refusing every
+  SHA in the state.
+* **The binary-magic exemption is header-based.** A base64 PNG is a PNG
+  whatever its pixels are, so a blob whose *body* was changed keeps the
+  exemption. A blob whose *header* was changed does not.
+* **The capability probe now spawns.** It runs a trivial child under the
+  loader, so it costs ~0.8 s per audit on this host. It is a real probe,
+  and a real probe has a real cost.
+* **The seal is still stdlib encrypt-then-MAC** (above).
+* **The eBPF gate is still a policy gate, not a loader** (above).
+* **The probes are still Linux-only** (above).
+

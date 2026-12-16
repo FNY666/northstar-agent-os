@@ -317,6 +317,38 @@ def _digest(value: Any) -> str:
     return "sha256:" + hashlib.sha256(_canonical(value)).hexdigest()
 
 
+def _request_digest(request: Any) -> str:
+    """The digest an approval must be bound to for *request*.
+
+    This is the ONE function that decides what "this request" means.  The
+    audit digests the request it is about to spawn, and an approval is
+    bound to the digest it was minted against -- so a caller that mints an
+    approval and a caller that audits it must agree on this function, or
+    the binding is a coincidence rather than a control.
+
+    A ``SandboxRequest`` is a frozen dataclass, so it is digested through
+    its own fields rather than through ``str()``: the dataclass repr
+    includes the workspace path and the timeout, which is what should
+    change the digest, but it also includes the *type name*, which is a
+    property of the module and not of the request.  Digesting the fields
+    keeps the digest a function of the request alone.
+    """
+    import dataclasses
+
+    if dataclasses.is_dataclass(request) and not isinstance(request, type):
+        try:
+            return _digest(dataclasses.asdict(request))
+        except Exception:
+            pass
+    return _digest(request)
+
+
+#: The public name for the request digest.  A caller that mints an
+#: approval must use THIS function, because the audit compares the
+#: approval's bound digest against the digest it computes with it.
+request_digest = _request_digest
+
+
 # ---------------------------------------------------------------------------
 # Minimum safe component versions
 # ---------------------------------------------------------------------------
@@ -449,14 +481,44 @@ REQUIRED_COMPONENTS: Mapping[str, tuple[str, ...]] = {
 #: The components required when no runtime class is declared.
 DEFAULT_REQUIRED_COMPONENTS = ("bubblewrap", "kernel")
 
+#: The components a host needs when the PROCESS backend is the one that will
+#: run.  The process backend confines with Landlock, so it rests on the
+#: kernel -- and it does NOT need bubblewrap, because bubblewrap is not
+#: what will carry the run.
+#:
+#: This matters because the required set follows the **resolved** backend,
+#: exactly as the required *layers* do.  A host with no bubblewrap that
+#: runs on the process backend is not unsafe for want of bubblewrap; it is
+#: unsafe only if the kernel cannot do Landlock -- and the Landlock
+#: PROBE already refuses that case, by name, at the layer level.
+#:
+#: Demanding bubblewrap from a process-backend host would refuse every
+#: such host, and a check that refuses everywhere measures nothing.
+PROCESS_BACKEND_COMPONENTS = ("kernel",)
 
-def required_components(runtime_class: str | None) -> tuple[str, ...]:
-    """The components that must be at or above their floor."""
+
+def required_components(
+    runtime_class: str | None, *, backend: str = "bwrap"
+) -> tuple[str, ...]:
+    """The components that must be at or above their floor.
+
+    *backend* is the backend that will actually run.  ``bwrap`` owes the
+    bubblewrap floor; ``process`` owes only the kernel floor, because
+    bubblewrap is not what will carry the run.
+    """
     if runtime_class is None:
+        if backend == "process":
+            return PROCESS_BACKEND_COMPONENTS
         return DEFAULT_REQUIRED_COMPONENTS
     if runtime_class not in REQUIRED_COMPONENTS:
         raise SandboxAuditError(f"unknown runtime class {runtime_class!r}")
-    return REQUIRED_COMPONENTS[runtime_class]
+    components = REQUIRED_COMPONENTS[runtime_class]
+    if backend == "process":
+        # The process backend does not use bubblewrap, so it does not owe
+        # the bubblewrap floor.  Everything else in the class's set still
+        # applies: those are the runtimes the class is hosted on.
+        components = tuple(name for name in components if name != "bubblewrap")
+    return components
 
 
 def version_deviations(results: Sequence[ComponentVersion]) -> list[str]:
@@ -1156,7 +1218,7 @@ def pre_spawn_audit(
     """
     if not isinstance(declared, DeclaredPolicy):
         raise SandboxAuditError("declared must be a DeclaredPolicy")
-    request_digest = _digest(request)
+    live_request_digest = request_digest(request)
     bound_digest = ""
     if approval is not None:
         if not isinstance(approval, Mapping):
@@ -1229,7 +1291,7 @@ def pre_spawn_audit(
                 "be executed"
             )
             denials.append(DENY_APPROVAL_NOT_BOUND)
-        elif bound_digest != request_digest:
+        elif bound_digest != live_request_digest:
             false_green.append(FALSE_GREEN_NOTIFICATION_TOCTOU)
             reasons.append(
                 "the approval is bound to a different request digest than the one "
@@ -1238,8 +1300,14 @@ def pre_spawn_audit(
             denials.append(DENY_APPROVAL_NOT_BOUND)
 
     # -- the components must be new enough -------------------------------
+    # The required set follows the RESOLVED backend: a run that will land
+    # on the process backend does not owe the bubblewrap floor, because
+    # bubblewrap is not what will carry it.  Demanding it anyway would
+    # refuse every host without bubblewrap, and a check that refuses
+    # everywhere measures nothing.
     versions = check_component_versions(
-        observed_versions or {}, required=required_components(declared.runtime_class)
+        observed_versions or {},
+        required=required_components(declared.runtime_class, backend=effective_backend),
     )
     for component in version_deviations(versions):
         reasons.append(f"component {component} is below its minimum safe version")
@@ -1276,7 +1344,7 @@ def pre_spawn_audit(
         deviations=tuple(deviations),
         component_versions=tuple(versions),
         approval_digest=bound_digest,
-        request_digest=request_digest,
+        request_digest=live_request_digest,
     )
 
 
@@ -1322,38 +1390,130 @@ def _run_probes(declared: DeclaredPolicy) -> dict[str, ProbeResult]:
     return probes
 
 
+#: The child the capability probe runs under the loader.  It does nothing
+#: and must not: the probe is asking whether the DROP works, and the
+#: loader reports what it did either way.
+_CAPDROP_PROBE_CHILD = ("-c", "pass")
+
+#: How long the capability probe may take.  The probe runs a trivial
+#: child under the loader; a host where that hangs is a host the audit
+#: cannot conclude on, and a timeout is a refusal, not a pass.
+CAPDROP_PROBE_TIMEOUT_SECONDS = 20
+
+
 def _probe_capdrop() -> ProbeResult:
-    """Probe whether capabilities can be dropped on this host."""
+    """Probe whether capabilities can ACTUALLY be dropped on this host.
+
+    The question the layer answers is "will the child's capability set
+    be reduced to the whitelist?".  The honest instrument for that is
+    the loader itself: run a trivial child under the capdrop launcher
+    and read the report it writes, then judge the report with the
+    launcher's own ``drop_report_enforced``.
+
+    The earlier version of this probe read the *host process's* own
+    capability sets and asked whether they were already zero.  That is
+    a different question, and it produced a FALSE REFUSAL: a host
+    whose process holds capabilities (root, or a container with
+    capabilities) is exactly the host where dropping them matters, and
+    the probe called that "degraded" and refused the spawn.  A refusal
+    that fires on the hosts that need the layer most is a false green
+    of the opposite kind, and it is now fixed.
+    """
     try:
-        from tools.capdrop import capability_sets_zero, read_capability_sets
+        from tools.capdrop import (
+            capdrop_loader_argv,
+            drop_report_enforced,
+        )
     except Exception as error:  # pragma: no cover - import guard
         return ProbeResult(
             LAYER_CAPDROP, STATE_UNKNOWN, f"the capability probe is unavailable: {error}"
         )
-    try:
-        sets = read_capability_sets()
-    except Exception as error:
+    import subprocess
+    import sys
+
+    if not sys.platform.startswith("linux"):
         return ProbeResult(
-            LAYER_CAPDROP, STATE_UNKNOWN, f"the capability probe could not run: {error}"
+            LAYER_CAPDROP,
+            STATE_ABSENT,
+            "the capability launcher is Linux-only",
         )
     try:
-        zero = capability_sets_zero(sets)
-    except Exception as error:
+        read_fd, write_fd = os.pipe()
+    except OSError as error:
         return ProbeResult(
-            LAYER_CAPDROP, STATE_UNKNOWN, f"the capability probe could not conclude: {error}"
+            LAYER_CAPDROP,
+            STATE_UNKNOWN,
+            f"the capability probe could not open a report pipe: {error}",
         )
-    if zero:
+    try:
+        argv = capdrop_loader_argv(
+            [sys.executable, *(_CAPDROP_PROBE_CHILD)], [], fd=write_fd, python=sys.executable
+        )
+        try:
+            completed = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                pass_fds=(write_fd,),
+                timeout=CAPDROP_PROBE_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            return ProbeResult(
+                LAYER_CAPDROP,
+                STATE_UNKNOWN,
+                "the capability probe timed out, so the drop could not be confirmed",
+            )
+        except Exception as error:
+            return ProbeResult(
+                LAYER_CAPDROP,
+                STATE_UNKNOWN,
+                f"the capability probe could not run: {error}",
+            )
+        finally:
+            os.close(write_fd)
+        with os.fdopen(read_fd, "r", encoding="utf-8") as handle:
+            raw = handle.read()
+    except Exception as error:
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+        return ProbeResult(
+            LAYER_CAPDROP,
+            STATE_UNKNOWN,
+            f"the capability probe could not read its report: {error}",
+        )
+
+    if completed.returncode != 0:
+        return ProbeResult(
+            LAYER_CAPDROP,
+            STATE_DEGRADED,
+            "the capability launcher could not drop capabilities on this host "
+            f"(exit {completed.returncode})",
+            evidence="loader_failed",
+        )
+    try:
+        report = json.loads(raw) if raw.strip() else None
+    except (TypeError, ValueError):
+        report = None
+    if not isinstance(report, dict):
+        return ProbeResult(
+            LAYER_CAPDROP,
+            STATE_UNKNOWN,
+            "the capability launcher produced no readable report",
+        )
+    if drop_report_enforced(report):
         return ProbeResult(
             LAYER_CAPDROP,
             STATE_ESTABLISHED,
-            "the effective capability set is empty",
-            evidence="capabilities_zero",
+            "the capability launcher dropped the child's capabilities to the whitelist",
+            evidence="drop_report_enforced",
         )
     return ProbeResult(
         LAYER_CAPDROP,
         STATE_DEGRADED,
-        "capabilities are still present and could not be dropped",
-        evidence="capabilities_present",
+        "the capability launcher ran but the drop was not fully enforced",
+        evidence="drop_report_not_enforced",
     )
 
 
@@ -1401,13 +1561,13 @@ def approval_for(request: Any, *, approver: str, seq: int) -> dict[str, Any]:
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
         raise SandboxAuditError("seq must be a non-negative int")
     approver = _require_str(approver, "approver")
-    request_digest = _digest(request)
+    bound = request_digest(request)
     approval = {
         "version": SANDBOX_ENFORCEMENT_AUDIT_VERSION,
         "schema": SCHEMA_PIN,
         "approver": approver,
         "seq": seq,
-        "request_digest": request_digest,
+        "request_digest": bound,
     }
     approval["approval_digest"] = _digest(approval)
     return approval
@@ -1427,7 +1587,7 @@ def approval_binds(approval: Mapping[str, Any], request: Any) -> bool:
     body = {k: v for k, v in approval.items() if k != "approval_digest"}
     if _digest(body) != approval_digest:
         return False
-    return request_digest == _digest(request)
+    return request_digest == _request_digest(request)
 
 
 # ---------------------------------------------------------------------------

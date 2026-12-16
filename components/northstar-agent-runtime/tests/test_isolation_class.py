@@ -237,11 +237,17 @@ class IsolationClassIsCheckedAtCallTimeTests(unittest.TestCase):
     """
 
     def _context(self, **services):
+        from shell_approval import host_issuer
+
         base = {
             "registry": None,
             "shell_backend": "process",
             "shell_isolation": "fs",
             "shell_landlock": "auto",
+            # The shell path refuses a spawn with no approval bound to the
+            # request.  This fixture is a HOST that approves; the refusal
+            # path is exercised in tests/test_shell_guarded_spawn.py.
+            "shell_approval_issuer": host_issuer(lambda request: True),
         }
         base.update(services)
         root = Path(tempfile.mkdtemp(prefix="p13-class-"))
@@ -275,6 +281,7 @@ class IsolationClassIsReportedTests(unittest.TestCase):
 
     def test_the_shell_result_carries_the_class(self):
         from tools.shell import shell_handler
+        from shell_approval import host_issuer
 
         ctx = ToolContext(
             sandbox=ToolSandbox(tempfile.mkdtemp(prefix="p13-report-")),
@@ -283,6 +290,7 @@ class IsolationClassIsReportedTests(unittest.TestCase):
                 "shell_backend": "process",
                 "shell_isolation": "none",
                 "shell_landlock": "auto",
+                "shell_approval_issuer": host_issuer(lambda request: True),
             },
         )
         with patch(

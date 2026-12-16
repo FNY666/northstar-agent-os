@@ -170,6 +170,7 @@ def guarded_run_sandboxed(
     probes: Mapping[str, ProbeResult] | None = None,
     runner: Callable[..., Any] | None = None,
     required_isolation: str | None = None,
+    backend: str = "auto",
 ) -> GuardedResult:
     """Run *request* through the sandbox, but only under proven containment.
 
@@ -188,6 +189,14 @@ def guarded_run_sandboxed(
     and the refusal is raised -- the command's side effects already
     happened, but the fact is in the record rather than in a log line
     nobody reads.
+
+    *backend* is the backend the CALLER selected.  It is not optional
+    sugar: the guard's default runner calls ``run_sandboxed(request)``,
+    whose own default is ``auto``, so a caller that chose a specific
+    backend and did not pass it here would silently get ``auto`` --
+    which on a host with bubblewrap is a DIFFERENT and STRONGER
+    boundary than the one the caller selected.  The host's choice is
+    the host's choice; the guard does not second-guess it.
 
     **There is no fallback path.**  When the guard refuses, nothing runs.
     A caller that wants the command run anyway must say so out loud, by
@@ -217,7 +226,9 @@ def guarded_run_sandboxed(
         declared,
         request=request,
         approval=approval,
-        observed_versions=observed_versions,
+        observed_versions=(
+            observed_versions if observed_versions is not None else probe_component_versions()
+        ),
         probes=probes,
     )
     decision = supervisor_decision(audit)
@@ -231,7 +242,15 @@ def guarded_run_sandboxed(
         )
 
     if runner is None:
-        from tools.os_sandbox import run_sandboxed as runner  # type: ignore
+        from tools.os_sandbox import run_sandboxed as _run_sandboxed  # type: ignore
+
+        # The caller's backend is passed through.  ``run_sandboxed``'s own
+        # default is ``auto``, and dropping the caller's choice here would
+        # let a host that selected the process backend get bubblewrap
+        # instead -- a different boundary from the one that was declared
+        # and the one the audit was run against.
+        def runner(request: Any, *, _backend: str = backend) -> Any:  # type: ignore
+            return _run_sandboxed(request, backend=_backend)
 
     result = runner(request)
     effective = getattr(result, "isolation_class", None)
