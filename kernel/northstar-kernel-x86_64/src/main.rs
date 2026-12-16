@@ -1949,7 +1949,16 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
     };
     let file = match volume.create_file(&mut device, path) {
         Ok(file) => file,
-        Err(error) => return fat16_error_code(error),
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FS_CREATE_ERROR reason=");
+            serial_write(error.as_str().as_bytes());
+            if let fat16::Error::Device(device_error) = error {
+                serial_write(b" ata=");
+                serial_write(device_error.as_str().as_bytes());
+            }
+            serial_write(b"\r\n");
+            return fat16_error_code(error);
+        }
     };
     drop(volume);
     match runtime.file_table.open(file, true) {
