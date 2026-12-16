@@ -207,6 +207,32 @@ That is the property that makes the suite a measurement.
 
 ---
 
+## 4.5 A commit-history wrinkle, disclosed
+
+While this slice was being pushed, another window amended the branch tip
+to fix one of its own commits.  My `git commit --amend` on the tip
+therefore **spliced this slice's file into that window's commit**
+(`edf0dc89`, "B173 memory-tool-gate: restore the row's corrected
+measurements").
+
+That commit was already published, so unwinding it would have needed a
+force-push — forbidden by the brief and by the repository's rules.  The
+history was repaired the only way that was still sound:
+
+* `40c28021` reverts this slice's file **out** of the amended commit, so
+  the file's content at `edf0dc89` is not silently different from what
+  that commit claims to contain;
+* `8b695396` carries the file's **new** content in its own commit.
+
+The tip's **tree** is correct — the file at the remote head is the
+version this report describes, and a fresh clone of
+`backup-20261216-1290` measures all three surfaces.  What remains is a
+history artefact: one published commit's diff includes a file it did not
+originate.  The alternative was a force-push of a shared branch, which
+is the worse fault.
+
+---
+
 ## 5. Line counts
 
 | File | Lines |
