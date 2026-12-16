@@ -37,8 +37,6 @@ use demand_page::{candidate_page, MAX_DEMAND_PAGES};
 mod brk;
 mod page_table;
 use page_table::user_leaf_entry;
-#[cfg(target_arch = "x86_64")]
-mod x86_clock;
 #[allow(dead_code)]
 mod ata_pio;
 use ata_pio::{AtaError, DeviceInfo};

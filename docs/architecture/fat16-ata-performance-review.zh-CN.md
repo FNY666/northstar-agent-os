@@ -202,12 +202,12 @@ ATA 多扇区协议参考已读取：[OSDev ATA PIO Mode](https://wiki.osdev.org
 
 计时参考：Criterion 官方分析流程说明 warmup、重复采样、异常值保留和统计比较；[Linux writeback cache 控制](https://docs.kernel.org/block/writeback_cache_control.html) 说明设备完成通知与 fsync 耐久屏障的区别；[QEMU 系统模拟](https://www.qemu.org/docs/master/system/introduction.html) 说明虚拟设备模型及加速器配置的影响；既有 QMP 客户端继续遵循 [QMP 规范](https://www.qemu.org/docs/master/interop/qmp-spec.html)，完整功能断言未减少。
 
-## 状态轮询预算与 CI 超时修复
+## CI 超时诊断与可选采样
 
-2026-12-16 的 benchmark CI 暴露了 `DeviceWrite ata=timeout`。故障在目录项发布或恢复期间发生，正文簇分配尚未发生。FAT16 的拒绝断言和 FLUSH 顺序未调整。原 ATA 等待上限是 1,000,000 次状态轮询，不是可经过时间验证的截止条件。
+`d4e28156` 功能门禁为 29 passed、0 failed，但同提交 benchmark 在第 2 次采样超时。`9285019c` 增加 ATA 操作、LBA 和扇区诊断后，三个非原生 CI 作业通过，但原生功能门禁出现 4 个超时失败。故障涉及根 shell 和 FAT16 user ABI 的 create/write，及 ATA PIO 写入阶段。没有放宽满盘或内容断言。
 
-当前 x86 后端在 IF 清除期间读取 64 位 TSC，每个状态等待使用 8,000,000 guest cycles 的截止条件，同时保留 64,000,000 次轮询上限。该预算适用于当前无 icount 的 QEMU TCG 验收，不是物理宿主墙钟时限，不是真实 ATA/SSD 延迟保证。QEMU IDE 的 PIO 写与 FLUSH 由宿主异步 AIO 完成，状态轮询不能假定同步完成。
+QEMU IDE PIO 写和 FLUSH 由宿主异步 AIO 完成。1,000,000 次状态轮询不是经过的时间，也不能保证在宿主完成回调前完成。随后试用的 64 位 TSC 截止时间和启用 HPET 的时钟路径没有形成可靠的功能门禁修复；HPET 读取在固件配置验证中触发故障。这两条实验路径没有提交。
 
-新增宿主回归覆盖 64 位回绕、两个停止条件、设备错误和故障优先级。设备适配器记录失败操作的 LBA 和扇区数，FLUSH 失败也单独记录，避免只有笼统的 `DeviceWrite`。错误状态仍优先于超时返回。没有修改 LBA28、范围、命令锁、400 ns 延时或 FLUSH 的成功语义。
+当前提交保留精确 ATA 失败诊断和新增宿主回归，但 ATA 等待仍是 1,000,000 次轮询上限。宿主机异步 I/O 抖动导致的门禁失败尚未修复。20 次采样工具和本地原始样本继续保留，CI 的必需功能门禁不再依赖额外 20 次采样。这不是无限重试或吞掉功能失败。
 
-来源：[QEMU IDE core v8.2.2](https://gitlab.com/qemu-project/qemu/-/raw/v8.2.2/hw/ide/core.c)。修复后的独立 CI 采样结果与新 kernel revision 一并记录，不复用历史本地基线。
+后续需要加入经过验证的硬件无关单调时间源，或完整异步块 I/O 完成模型，再讨论更大预算、重试和队列。当前仍未实现 DMA、异步 IRQ 完成、持久簇位图、日志或崩溃原子提交。
