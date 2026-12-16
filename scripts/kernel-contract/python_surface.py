@@ -33,6 +33,7 @@ for path in (str(HOST_ROOT), str(CONTRACT_ROOT)):
 import authorization as A  # noqa: E402
 import binding as B  # noqa: E402
 import contract as C  # noqa: E402
+import host_audit  # noqa: E402
 import policy as P  # noqa: E402
 
 CONTRACT_VERSION = "northstar.kernel.contract.v1"
@@ -203,7 +204,13 @@ _register("actor is not authorized by host policy", "actor_not_authorized")
 _register("requested capability is not authorized", "capability_not_authorized")
 _register("grant_ttl_seconds must be an integer", "grant_ttl_invalid")
 _register("grant_ttl_seconds must be positive", "grant_ttl_invalid")
-_register("authorization grant would be expired", "grant_expired")
+# NOTE: there is deliberately NO `grant_expired` entry.  The host's
+# grant expiry is the earlier of the binding's expiry and the TTL
+# horizon, and the binding-expiry guard has already refused any binding
+# that is not in the future -- so the computed grant CANNOT already be
+# expired, on either surface.  The registry carries no unreachable
+# refusal, and a surface that answered this prose would be answering a
+# question the contract does not ask.
 
 # --- misc ------------------------------------------------------------------
 _register("secret must be non-empty bytes", "secret_invalid")
@@ -327,6 +334,9 @@ def evaluate(case: dict[str, Any]) -> dict[str, Any]:
     if op == "authorize_run":
         return _authorize_run(payload, op)
 
+    if op == "host_admission":
+        return _host_admission(payload, op)
+
     return {"kind": "not_implemented", "codes": []}
 
 
@@ -394,6 +404,74 @@ def _authorize_run(payload: dict[str, Any], op: str) -> dict[str, Any]:
             grant_ttl_seconds=ttl,
         )
     except ValueError as error:
+        return {"kind": "refuse", "codes": _prefix_codes([str(error)], op)}
+    return {"kind": "accept", "codes": []}
+
+
+def _host_admission(payload: dict[str, Any], op: str) -> dict[str, Any]:
+    """The host's ADMISSION SEAM, end to end, under the contract's codes.
+
+    This is the seam operation: a payload that carries a
+    ``contract_version`` travels through the host's own chain --
+
+        run request -> binding token -> verified binding -> authorized
+        grant -> verified grant -> the host's reply surface
+
+    -- and the contract's version rule is applied at the seam.  The
+    version is checked **first**, because a payload that claims a
+    contract version this surface does not implement must be refused
+    before any of its fields are read.
+
+    Nothing here is wired into the live host: this is the adapter
+    driving the host's own functions, offline, with fixtures.
+    """
+    run = payload.get("run")
+    if not isinstance(run, dict):
+        return {"kind": "refuse", "codes": ["request_not_object"]}
+
+    # The contract's version rule, at the seam.  The version lives on
+    # the payload the caller hands to the host.
+    version_codes = check_contract_version(payload.get("document"))
+    if version_codes:
+        return {"kind": "refuse", "codes": version_codes}
+
+    now = payload.get("now")
+    secret = _secret(payload.get("secret"))
+    binding_secret = _secret(payload.get("binding_secret", payload.get("secret")))
+    ttl = payload.get("grant_ttl_seconds", 300)
+
+    # The host's own chain.
+    try:
+        binding_token = payload.get("binding_token")
+        verified = B.verify_binding(binding_token, binding_secret, now=now)
+        if not verified.ok:
+            return {"kind": "refuse", "codes": _prefix_codes(list(verified.errors), op)}
+        policy_spec = payload.get("policy") or {}
+        policy = A.HostPolicy.from_mapping(
+            policy_spec.get("revision"), policy_spec.get("actor_capabilities")
+        )
+        grant_token = A.authorize_run(
+            run,
+            verified,
+            policy,
+            now=now,
+            secret=secret,
+            grant_ttl_seconds=ttl,
+        )
+    except (AttributeError, TypeError, ValueError) as error:
+        return {"kind": "refuse", "codes": _prefix_codes([str(error)], op)}
+
+    # The host's own reply surface: the verified grant becomes an audit
+    # record.  This is the last hop, and it is where a payload that got
+    # this far is observed to have been ACCEPTED.
+    try:
+        grant = A.verify_authorization(grant_token, secret, now=now)
+        if not grant.ok or grant.authorization is None:
+            return {"kind": "refuse", "codes": _prefix_codes(list(grant.errors), op)}
+        host_audit.authorization_to_audit(
+            grant.authorization, ts=payload.get("ts", "2026-01-01T00:00:00Z")
+        )
+    except (AttributeError, TypeError, ValueError) as error:
         return {"kind": "refuse", "codes": _prefix_codes([str(error)], op)}
     return {"kind": "accept", "codes": []}
 

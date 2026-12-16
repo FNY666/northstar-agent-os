@@ -134,10 +134,12 @@ fn codes_for(message: &str, op: &str) -> Vec<String> {
             "grant_ttl_invalid",
         ),
         ("grant_ttl_seconds must be positive", "grant_ttl_invalid"),
-        (
-            "authorization grant would be expired",
-            "grant_expired",
-        ),
+        // NOTE: there is deliberately NO `grant_expired` entry.  The
+        // grant expiry is the earlier of the binding's expiry and the
+        // TTL horizon, and the binding-expiry guard has already refused
+        // any binding that is not in the future -- so the computed grant
+        // CANNOT already be expired.  The registry carries no
+        // unreachable refusal.
     ];
     for (text, code) in exact {
         if message == *text {
@@ -418,6 +420,7 @@ fn evaluate(case: &BTreeMap<String, PyValue>) -> Json {
             }
         }
         "authorize_run" => authorize_run(&payload, &op),
+        "host_admission" => host_admission(&payload, &op),
         _ => result("not_implemented", Vec::new()),
     }
 }
@@ -505,6 +508,116 @@ fn authorize_run(payload: &PyValue, op: &str) -> Json {
             result("refuse", codes)
         }
     }
+}
+
+/// The ADMISSION SEAM, end to end, under the contract's codes.
+///
+/// This is the seam operation: a payload that carries a
+/// `contract_version` travels through the crate's own chain --
+///
+///     run request -> binding token -> verified binding -> authorized
+///     grant -> verified grant
+///
+/// -- and the contract's version rule is applied at the seam.  The
+/// version is checked FIRST, because a payload that claims a contract
+/// version this surface does not implement must be refused before any
+/// of its fields are read.
+///
+/// The crate has no audit surface; its reply boundary is the VERIFIED
+/// grant, which is what the Python side's reply surface is built from.
+/// Nothing here is wired into the live host.
+fn host_admission(payload: &PyValue, op: &str) -> Json {
+    let run = payload.get("run").cloned().unwrap_or_else(|| PyValue::None);
+    if !run.is_dict() {
+        return result("refuse", vec!["request_not_object".to_string()]);
+    }
+
+    // The contract's version rule, at the seam.
+    let document = payload
+        .get("document")
+        .cloned()
+        .unwrap_or_else(|| PyValue::None);
+    let version_codes = check_contract_version(&document);
+    if !version_codes.is_empty() {
+        return result("refuse", version_codes);
+    }
+
+    let now = payload.get("now").and_then(PyValue::as_int).unwrap_or_default();
+    let secret = secret_bytes(payload.get("secret"));
+    let binding_secret = match payload.get("binding_secret") {
+        Some(PyValue::Str(text)) => text.as_bytes().to_vec(),
+        _ => secret.clone(),
+    };
+    let ttl = payload
+        .get("grant_ttl_seconds")
+        .and_then(PyValue::as_int)
+        .unwrap_or(300);
+
+    // The binding, verified by the crate itself.
+    let binding_token = payload
+        .get("binding_token")
+        .and_then(PyValue::as_str)
+        .unwrap_or_default();
+    let verification = verify_binding(binding_token, &binding_secret, now);
+    if !verification.ok {
+        let codes = verification
+            .errors
+            .iter()
+            .flat_map(|message| codes_for(message, op))
+            .collect();
+        return result("refuse", codes);
+    }
+    let binding_claims = verification.document.unwrap_or(PyValue::None);
+
+    // The policy.
+    let policy_spec = payload
+        .get("policy")
+        .cloned()
+        .unwrap_or_else(|| PyValue::None);
+    let revision = policy_spec
+        .get("revision")
+        .cloned()
+        .unwrap_or_else(|| PyValue::None);
+    let capabilities = policy_spec
+        .get("actor_capabilities")
+        .cloned()
+        .unwrap_or_else(|| PyValue::None);
+    let policy = match HostPolicy::from_mapping(&revision, &capabilities) {
+        Ok(policy) => policy,
+        Err(message) => {
+            let codes = codes_for(&message, op);
+            return result("refuse", codes);
+        }
+    };
+
+    // The grant.
+    let grant_token = match northstar_authz::authz::authorize_run(
+        &run,
+        &binding_claims,
+        true,
+        &policy,
+        now,
+        &secret,
+        ttl,
+    ) {
+        Ok(token) => token,
+        Err(message) => {
+            let codes = codes_for(&message, op);
+            return result("refuse", codes);
+        }
+    };
+
+    // The reply surface: the grant, verified.
+    let grant = verify_authorization(&grant_token, &secret, now);
+    if !grant.ok {
+        let codes = grant
+            .errors
+            .iter()
+            .flat_map(|message| codes_for(message, op))
+            .collect();
+        return result("refuse", codes);
+    }
+    result("accept", Vec::new())
 }
 
 fn main() {
