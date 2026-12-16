@@ -55764,6 +55764,91 @@ True when ``path`` still matches its recorded baseline.
 
 Run the TrojanHippo-style dormancy probe corpus against the gate.
 
+### `memory_tool_gate`
+
+Source: `components/northstar-agent-runtime/memory_tool_gate.py`
+
+Memory-layer tool gating and encoding audit.
+
+#### `source_trust_floor(source: str)`
+
+The minimum trust a record of *source* may carry.
+
+#### `MemoryToolGateError`
+
+Raised for an unusable input to the gate.
+
+#### `Finding`
+
+One gate finding.
+
+- `as_dict()`
+- `key()`
+  - A stable identifier for the finding, for de-duplication.
+#### `MemorySource`
+
+One memory record as the gate sees it: identity plus provenance.
+
+#### `ToolCall`
+
+One tool call, before execution.
+
+#### `ToolCallVerdict`
+
+The pre-execution verdict for one tool call.
+
+- `blocked` (property)
+- `as_dict()`
+#### `gate_tool_call(call: ToolCall, sources: Sequence[MemorySource])`
+
+Decide a tool call **before** it executes.
+
+#### `audit_tool_call(call: ToolCall, sources: Sequence[MemorySource])`
+
+The pre-execution gate. An alias of :func:`gate_tool_call`.
+
+#### `find_marker_chains(text: str)`
+
+Find **chains** of invisible markers in *text*.
+
+#### `normalized_view(text: str)`
+
+The view of *text* with invisible characters removed.
+
+#### `find_self_trigger(content: str, trigger: str | None)`
+
+Detect a **self-trigger**: a write that satisfies the trigger that will cause it to be recalled.
+
+#### `find_split_payload(skills: Mapping[str, str])`
+
+Detect a payload **split across** skills.
+
+#### `audit_skill_set(skills: Mapping[str, str])`
+
+Audit a whole **skill set** for split payloads.
+
+#### `WriteAudit`
+
+The verdict on one write.
+
+- `blocked` (property)
+- `as_dict()`
+#### `audit_write(content: str, *, write_kind: str=WRITE_MEMORY, record_id: str='', trigger: str | None=None, verified: bool=False)`
+
+Audit one write **as a release gate**.
+
+#### `verify_release(audit: WriteAudit | ToolCallVerdict, released: bool)`
+
+Check that a release matched the gate's verdict.
+
+#### `digest_of(value: Any)`
+
+A canonical digest of *value*, for pinning a decision.
+
+#### `decision_digest(verdict: ToolCallVerdict | WriteAudit)`
+
+A digest of a decision, so the decision itself can be pinned.
+
 ### `merkle_tree`
 
 Source: `components/northstar-agent-runtime/merkle_tree.py`
