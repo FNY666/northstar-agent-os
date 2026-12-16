@@ -655,12 +655,6 @@ load-bearing.
   authorization surfaces implement the **rule** (as the
   `check_contract_version` operation) but do not yet carry the field in
   the documents they accept.  That is the next slice's work.
-* It does **not** cover the kernel's *stateful* behaviour: only 9 of the
-  kernel's refusal paths are exercised, and the capacity refusals
-  (`task_table_full`, `principal_table_full`, `audit_full`,
-  `identifier_exhausted`, `ipc_queue_full`) are in the registry but have
-  **no conformance case**, because reaching them needs a kernel driven
-  to exhaustion.
 * It does **not** reach two of the kernel's ten `KernelError` variants.
   This slice exercises **eight** of them — `invalid_caller`,
   `permission_denied`, `task_not_found`, `invalid_task_state`,
