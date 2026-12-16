@@ -1,0 +1,759 @@
+{
+  "harness_samples": [
+    {
+      "iteration": 1,
+      "seconds": 11.237072336007259
+    },
+    {
+      "iteration": 2,
+      "seconds": 11.074625661000027
+    },
+    {
+      "iteration": 3,
+      "seconds": 11.30509221200191
+    },
+    {
+      "iteration": 4,
+      "seconds": 11.293413557010354
+    },
+    {
+      "iteration": 5,
+      "seconds": 11.019959358003689
+    },
+    {
+      "iteration": 6,
+      "seconds": 11.132472459998098
+    },
+    {
+      "iteration": 7,
+      "seconds": 10.97920856399287
+    },
+    {
+      "iteration": 8,
+      "seconds": 10.968530764002935
+    },
+    {
+      "iteration": 9,
+      "seconds": 10.864456116003566
+    },
+    {
+      "iteration": 10,
+      "seconds": 10.77413652499672
+    },
+    {
+      "iteration": 11,
+      "seconds": 11.115608907988644
+    },
+    {
+      "iteration": 12,
+      "seconds": 11.0160109839926
+    },
+    {
+      "iteration": 13,
+      "seconds": 11.052397696999833
+    },
+    {
+      "iteration": 14,
+      "seconds": 10.875872811011504
+    },
+    {
+      "iteration": 15,
+      "seconds": 11.038386391010135
+    },
+    {
+      "iteration": 16,
+      "seconds": 10.949337434998597
+    },
+    {
+      "iteration": 17,
+      "seconds": 10.90678647698951
+    },
+    {
+      "iteration": 18,
+      "seconds": 10.923969605006278
+    },
+    {
+      "iteration": 19,
+      "seconds": 11.086633979997714
+    },
+    {
+      "iteration": 20,
+      "seconds": 10.8680764100136
+    }
+  ],
+  "metadata": {
+    "clock": "time.monotonic",
+    "failed_runs": 0,
+    "guest": {
+      "accelerator": "tcg",
+      "boot": "order=a",
+      "bytes_per_sector": 512,
+      "cpu": "max",
+      "display": "none",
+      "drive": "raw if=ide,index=0",
+      "image_sectors": 32768,
+      "machine": "pc",
+      "memory_mib": 64,
+      "monitor": "none",
+      "serial": "file"
+    },
+    "host": {
+      "cpu": "cpu implementer=0x41; cpu architecture=8; cpu part=0xd0c",
+      "logical_cpus": 6,
+      "machine": "aarch64",
+      "python": "3.12.3"
+    },
+    "kernel_revision": "77ad16d541fe93ad47c356f49f2d794551a64c4c",
+    "kernel_worktree_dirty": true,
+    "measurement_scope": "host time.monotonic wall-clock QEMU root-shell functional phases, including QEMU process launch/startup; not physical-disk latency or guest TSC cycles",
+    "percentile_method": "nearest-rank ceil(p*N)-1, zero-based; no interpolation, outlier removal, warmup exclusion, or percentile confidence interval",
+    "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)",
+    "samples": 20,
+    "schema": 1,
+    "timing_quantization_note": "root_shell_ready starts immediately before Popen and ends at the first QMP-keyboard shell prompt; the guest serial-file poller has a 30 ms interval. Remaining phases start after the prompt and end after the last verified shell response."
+  },
+  "metrics": [
+    {
+      "max": 0.103306,
+      "mean": 0.102084,
+      "min": 0.101376,
+      "p50": 0.101876,
+      "p95": 0.102863,
+      "phase": "cold_persistent_readback",
+      "samples": 20,
+      "unit": "seconds"
+    },
+    {
+      "max": 0.276902,
+      "mean": 0.249359,
+      "min": 0.242409,
+      "p50": 0.244393,
+      "p95": 0.276769,
+      "phase": "disk_full_empty_readback",
+      "samples": 20,
+      "unit": "seconds"
+    },
+    {
+      "max": 0.352426,
+      "mean": 0.32405,
+      "min": 0.321859,
+      "p50": 0.322477,
+      "p95": 0.331426,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "samples": 60,
+      "unit": "seconds"
+    },
+    {
+      "max": 1.605814,
+      "mean": 1.571065,
+      "min": 1.548251,
+      "p50": 1.572002,
+      "p95": 1.584439,
+      "phase": "shell_write_validation",
+      "samples": 20,
+      "unit": "seconds"
+    }
+  ],
+  "samples": [
+    {
+      "iteration": 1,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3314261180057656
+    },
+    {
+      "iteration": 1,
+      "phase": "shell_write_validation",
+      "seconds": 1.5767437960021198
+    },
+    {
+      "iteration": 1,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32247722400643397
+    },
+    {
+      "iteration": 1,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.1025372489966685
+    },
+    {
+      "iteration": 1,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32246993700391613
+    },
+    {
+      "iteration": 1,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24380893999477848
+    },
+    {
+      "iteration": 2,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32653530000243336
+    },
+    {
+      "iteration": 2,
+      "phase": "shell_write_validation",
+      "seconds": 1.6058136289939284
+    },
+    {
+      "iteration": 2,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32185913500143215
+    },
+    {
+      "iteration": 2,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10157188499579206
+    },
+    {
+      "iteration": 2,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32228238000243437
+    },
+    {
+      "iteration": 2,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24485317600192502
+    },
+    {
+      "iteration": 3,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3223059489973821
+    },
+    {
+      "iteration": 3,
+      "phase": "shell_write_validation",
+      "seconds": 1.5735094740084605
+    },
+    {
+      "iteration": 3,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32257036698865704
+    },
+    {
+      "iteration": 3,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.1021728209889261
+    },
+    {
+      "iteration": 3,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3225304330117069
+    },
+    {
+      "iteration": 3,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.2767693110072287
+    },
+    {
+      "iteration": 4,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32274838599551003
+    },
+    {
+      "iteration": 4,
+      "phase": "shell_write_validation",
+      "seconds": 1.5844385939999484
+    },
+    {
+      "iteration": 4,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32230442098807544
+    },
+    {
+      "iteration": 4,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10256895999191329
+    },
+    {
+      "iteration": 4,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32252566200622823
+    },
+    {
+      "iteration": 4,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24646867699630093
+    },
+    {
+      "iteration": 5,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32261118800670374
+    },
+    {
+      "iteration": 5,
+      "phase": "shell_write_validation",
+      "seconds": 1.5584489920001943
+    },
+    {
+      "iteration": 5,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32257225600187667
+    },
+    {
+      "iteration": 5,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10286312899552286
+    },
+    {
+      "iteration": 5,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3224725140025839
+    },
+    {
+      "iteration": 5,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24538301600841805
+    },
+    {
+      "iteration": 6,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32255133299622685
+    },
+    {
+      "iteration": 6,
+      "phase": "shell_write_validation",
+      "seconds": 1.5730814909911714
+    },
+    {
+      "iteration": 6,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3224544969998533
+    },
+    {
+      "iteration": 6,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10224294499494135
+    },
+    {
+      "iteration": 6,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32249730300100055
+    },
+    {
+      "iteration": 6,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24546967100468464
+    },
+    {
+      "iteration": 7,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3226082850014791
+    },
+    {
+      "iteration": 7,
+      "phase": "shell_write_validation",
+      "seconds": 1.5727979959920049
+    },
+    {
+      "iteration": 7,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3225448930024868
+    },
+    {
+      "iteration": 7,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10285842001030687
+    },
+    {
+      "iteration": 7,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3226372250064742
+    },
+    {
+      "iteration": 7,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24426424800185487
+    },
+    {
+      "iteration": 8,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32246982399374247
+    },
+    {
+      "iteration": 8,
+      "phase": "shell_write_validation",
+      "seconds": 1.5767812060075812
+    },
+    {
+      "iteration": 8,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3273467690014513
+    },
+    {
+      "iteration": 8,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10168626900122035
+    },
+    {
+      "iteration": 8,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32194824900943786
+    },
+    {
+      "iteration": 8,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24454496199905407
+    },
+    {
+      "iteration": 9,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3225608039938379
+    },
+    {
+      "iteration": 9,
+      "phase": "shell_write_validation",
+      "seconds": 1.5720019770087674
+    },
+    {
+      "iteration": 9,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.33488151199708227
+    },
+    {
+      "iteration": 9,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.1024153269972885
+    },
+    {
+      "iteration": 9,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32237742700090166
+    },
+    {
+      "iteration": 9,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.2441389940067893
+    },
+    {
+      "iteration": 10,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32880418600689154
+    },
+    {
+      "iteration": 10,
+      "phase": "shell_write_validation",
+      "seconds": 1.5482508200075245
+    },
+    {
+      "iteration": 10,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3221777029975783
+    },
+    {
+      "iteration": 10,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.1020286999992095
+    },
+    {
+      "iteration": 10,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32231812400277704
+    },
+    {
+      "iteration": 10,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24240922399621923
+    },
+    {
+      "iteration": 11,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3279279010021128
+    },
+    {
+      "iteration": 11,
+      "phase": "shell_write_validation",
+      "seconds": 1.5746806639945135
+    },
+    {
+      "iteration": 11,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32247383300273214
+    },
+    {
+      "iteration": 11,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10330641799373552
+    },
+    {
+      "iteration": 11,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32251045100565534
+    },
+    {
+      "iteration": 11,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.2461344809998991
+    },
+    {
+      "iteration": 12,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3227862999920035
+    },
+    {
+      "iteration": 12,
+      "phase": "shell_write_validation",
+      "seconds": 1.566847288995632
+    },
+    {
+      "iteration": 12,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32248618100129534
+    },
+    {
+      "iteration": 12,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10137584000767674
+    },
+    {
+      "iteration": 12,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32241767599771265
+    },
+    {
+      "iteration": 12,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.2760992190014804
+    },
+    {
+      "iteration": 13,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32241658100974746
+    },
+    {
+      "iteration": 13,
+      "phase": "shell_write_validation",
+      "seconds": 1.5768105030001607
+    },
+    {
+      "iteration": 13,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3221015260060085
+    },
+    {
+      "iteration": 13,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10172269798931666
+    },
+    {
+      "iteration": 13,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3524263770086691
+    },
+    {
+      "iteration": 13,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.2442951809935039
+    },
+    {
+      "iteration": 14,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3225998069974594
+    },
+    {
+      "iteration": 14,
+      "phase": "shell_write_validation",
+      "seconds": 1.5696076229942264
+    },
+    {
+      "iteration": 14,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32224495700211264
+    },
+    {
+      "iteration": 14,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10167470399755985
+    },
+    {
+      "iteration": 14,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32245511599467136
+    },
+    {
+      "iteration": 14,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24395201599691063
+    },
+    {
+      "iteration": 15,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.322530638994067
+    },
+    {
+      "iteration": 15,
+      "phase": "shell_write_validation",
+      "seconds": 1.560099911002908
+    },
+    {
+      "iteration": 15,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32234606400015764
+    },
+    {
+      "iteration": 15,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10187575800227933
+    },
+    {
+      "iteration": 15,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32245536499249283
+    },
+    {
+      "iteration": 15,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.27690232399618253
+    },
+    {
+      "iteration": 16,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3225585150066763
+    },
+    {
+      "iteration": 16,
+      "phase": "shell_write_validation",
+      "seconds": 1.570204006988206
+    },
+    {
+      "iteration": 16,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32223374699242413
+    },
+    {
+      "iteration": 16,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10192434300552122
+    },
+    {
+      "iteration": 16,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3223799789993791
+    },
+    {
+      "iteration": 16,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24439313999027945
+    },
+    {
+      "iteration": 17,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32224243599921465
+    },
+    {
+      "iteration": 17,
+      "phase": "shell_write_validation",
+      "seconds": 1.559690984999179
+    },
+    {
+      "iteration": 17,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32245640899054706
+    },
+    {
+      "iteration": 17,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10177557599672582
+    },
+    {
+      "iteration": 17,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32201182999415323
+    },
+    {
+      "iteration": 17,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.2438449710025452
+    },
+    {
+      "iteration": 18,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3226408589980565
+    },
+    {
+      "iteration": 18,
+      "phase": "shell_write_validation",
+      "seconds": 1.5734189049981069
+    },
+    {
+      "iteration": 18,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32242293099989183
+    },
+    {
+      "iteration": 18,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10148774000117555
+    },
+    {
+      "iteration": 18,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32760551701358054
+    },
+    {
+      "iteration": 18,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24374564900062978
+    },
+    {
+      "iteration": 19,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3221275949908886
+    },
+    {
+      "iteration": 19,
+      "phase": "shell_write_validation",
+      "seconds": 1.562156881991541
+    },
+    {
+      "iteration": 19,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3223665529949358
+    },
+    {
+      "iteration": 19,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.1018075230094837
+    },
+    {
+      "iteration": 19,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3224822869960917
+    },
+    {
+      "iteration": 19,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.24611085999640636
+    },
+    {
+      "iteration": 20,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32255540300684515
+    },
+    {
+      "iteration": 20,
+      "phase": "shell_write_validation",
+      "seconds": 1.5659196229971712
+    },
+    {
+      "iteration": 20,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.3428857719991356
+    },
+    {
+      "iteration": 20,
+      "phase": "cold_persistent_readback",
+      "seconds": 0.10178744699805975
+    },
+    {
+      "iteration": 20,
+      "phase": "root_shell_ready_after_qemu_launch",
+      "seconds": 0.32200296998780686
+    },
+    {
+      "iteration": 20,
+      "phase": "disk_full_empty_readback",
+      "seconds": 0.2435848569875816
+    }
+  ]
+}

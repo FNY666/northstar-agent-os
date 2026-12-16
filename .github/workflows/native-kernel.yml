@@ -43,3 +43,39 @@ jobs:
         env:
           NORTHSTAR_NATIVE_LOG_DIR: ${{ runner.temp }}/northstar-native-logs
         run: bash tests/run-native-suite.sh
+
+  native-x86_64-latency:
+    name: Fixed QEMU root-shell latency samples
+    needs: native-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: kernel/northstar-kernel-x86_64
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify native runner and pinned toolchain
+        run: |
+          test "$(uname -m)" = x86_64
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-none
+          rustc --version
+          cargo --version
+      - name: Install BIOS emulator and assembly tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 binutils
+          qemu-system-x86_64 --version
+          as --version | head -1
+      - name: Collect 20 successful functional cold-start samples
+        env:
+          NORTHSTAR_LATENCY_OUTPUT: ${{ runner.temp }}/northstar-qemu-latency
+          NORTHSTAR_LATENCY_SAMPLES: '20'
+        run: sh tests/run-qemu-latency-baseline.sh
+      - name: Retain summary, CSV and raw functional samples
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: northstar-qemu-latency-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/northstar-qemu-latency/
+          if-no-files-found: warn

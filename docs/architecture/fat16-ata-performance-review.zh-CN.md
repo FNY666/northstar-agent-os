@@ -182,3 +182,22 @@ ATA 多扇区协议参考已读取：[OSDev ATA PIO Mode](https://wiki.osdev.org
 本轮 FAT16 宿主回归为 35 项通过。公开研究证据与结论写入 [平台战略文档](platform-strategy.zh-CN.md) 的第 9 节，覆盖 Zircon、Linux ABI、Windows 兼容修复、AArch64 ABI 与 Unikraft；这些来源用于架构取舍，不证明 Northstar 已支持相应平台或全部应用。
 
 第三阶段仍是 FAT16/ATA PIO 的有界性能切片。没有新增日志、掉电原子事务、完整块缓存、LBA48、READ/WRITE MULTIPLE、DMA 或异步 IRQ。范围命令只维持调用返回前的写序与屏障，不能把一次多扇区写当作硬件原子事务。物理介质 P50/P95、MB/s 和真实断电模型尚未测量，ARM 原生内核后端仍未实现。
+
+## 最新补充：固定 QEMU 根 shell 的分位数样本已保存
+
+2026-12-16 的独立 20 次完整功能场景采样全部通过，原始样本与计时口径见 [固定 QEMU 根 shell 基线](../../benchmarks/2026-12-16-x86_64-qemu-root-shell/README.md)。内核路径没有为采样而改动，数据基于 `77ad16d5`，工作树当时仅增加基准采集与文档。ARM64 宿主、QEMU 8.2.2 TCG、pc、`cpu=max`、64 MiB 内存、16 MiB raw IDE FAT16；不是 KVM，也不是物理硬盘。
+
+| 阶段 | n | P50 | P95 |
+|---|---:|---:|---:|
+| QEMU 进程启动到首个 shell prompt | 60 | 0.322477 s | 0.331426 s |
+| shell 写入、拒绝路径与 CHILD.ELF 调度验证 | 20 | 1.572002 s | 1.584439 s |
+| 冷启动持久化读回 | 20 | 0.101876 s | 0.102863 s |
+| 满盘拒绝与空文件读回 | 20 | 0.244393 s | 0.276769 s |
+
+统计使用宿主 `time.monotonic`，分位数为 nearest-rank，N=20 时 P95 是第 19 个升序样本，不插值、不剔除慢样本。shell 阶段包含多类文件操作和进程调度，不代表一次 4 KiB append。启动阶段串口读取间隔为 30 ms，VGA 读回计入首阶段；其余阶段从已确认 prompt 开始。完整功能场景包含构建，20 次范围为 10.774–11.305 秒，与纯 guest 阶段分开保存。
+
+测试新增可选计时输出、无依赖统计回归和独立 CI 采样 job。CI 采样依赖功能验收成功，使用另一个固定配置的 x86_64 宿主环境，不会与本次 ARM64 TCG 分布拼接。工具拒绝覆盖已有输出目录，失败时不发布新样本。
+
+已测量的是固定模拟器的完整启动与功能路径分布。每次 4 KiB syscall 独立耗时、实际 MB/s、物理介质 P50/P95、LBA48/DMA/IRQ 后端及真实断电恢复仍未实现或测量。原先的 4 写命令、3 FLUSH 模型与上述耗时分别解释机制和观察，不能换算为硬件提速百分比。
+
+计时参考：Criterion 官方分析流程说明 warmup、重复采样、异常值保留和统计比较；[Linux writeback cache 控制](https://docs.kernel.org/block/writeback_cache_control.html) 说明设备完成通知与 fsync 耐久屏障的区别；[QEMU 系统模拟](https://www.qemu.org/docs/master/system/introduction.html) 说明虚拟设备模型及加速器配置的影响；既有 QMP 客户端继续遵循 [QMP 规范](https://www.qemu.org/docs/master/interop/qmp-spec.html)，完整功能断言未减少。

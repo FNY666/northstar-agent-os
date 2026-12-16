@@ -94,6 +94,7 @@ proc = subprocess.Popen(
      "-monitor", "none", "-display", "none"],
     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
 )
+boot_started = time.monotonic()
 qmp_socket = None
 qmp_id = 0
 
@@ -194,6 +195,19 @@ def type_text(text):
     for char in text:
         send_char(char)
 
+benchmark_samples = []
+benchmark_path = os.environ.get("NORTHSTAR_BENCHMARK_OUTPUT")
+
+def begin_phase(name):
+    return (name, time.monotonic())
+
+def record_phase(phase):
+    name, started = phase
+    benchmark_samples.append({"phase": name, "seconds": time.monotonic() - started})
+
+def record_boot():
+    benchmark_samples.append({"phase": "root_shell_ready_after_qemu_launch", "seconds": time.monotonic() - boot_started})
+
 def read_serial():
     try:
         return serial.read_bytes() if serial.exists() else b""
@@ -216,6 +230,8 @@ try:
     connect_qmp()
     cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", seconds=45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
+    record_boot()
+    shell_phase = begin_phase("shell_write_validation")
 
     # Exercise make/break decoding and backspace through the real PS/2 IRQ path.
     type_text("helx")
@@ -314,6 +330,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
+    record_phase(shell_phase)
     print("QEMU QMP PS/2 keyboard: help/list/cat/write, 8.3 validation, no-overwrite, long-line recovery, child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
@@ -346,17 +363,21 @@ proc = subprocess.Popen(
      "-monitor", "none", "-display", "none"],
     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
 )
+boot_started = time.monotonic()
 try:
     connect_qmp()
     cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", seconds=60)
     cursor, _ = wait_for(b"NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1", cursor, 45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
+    record_boot()
+    cold_phase = begin_phase("cold_persistent_readback")
     type_text("cat PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
     if b"NORTHSTAR_KERNEL_FAIL" in reboot_output or b"NORTHSTAR_KERNEL_PANIC" in reboot_output:
         raise RuntimeError("kernel failure appeared during the persistent-disk cold reboot")
+    record_phase(cold_phase)
 finally:
     if qmp_socket:
         qmp_socket.close()
@@ -386,10 +407,13 @@ proc = subprocess.Popen(
      "-monitor", "none", "-display", "none"],
     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
 )
+boot_started = time.monotonic()
 try:
     connect_qmp()
     cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", seconds=45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
+    record_boot()
+    full_disk_phase = begin_phase("disk_full_empty_readback")
     type_text("write FULLDISK.TXT payload\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(b"error: disk full; new file remains empty", line_end)
@@ -401,6 +425,7 @@ try:
         raise RuntimeError("disk-full file unexpectedly contained the rejected payload")
     if b"NORTHSTAR_KERNEL_FAIL" in empty_output or b"NORTHSTAR_KERNEL_PANIC" in empty_output:
         raise RuntimeError("kernel failure appeared during the disk-full shell test")
+    record_phase(full_disk_phase)
 finally:
     if qmp_socket:
         qmp_socket.close()
@@ -466,6 +491,11 @@ if compat.returncode != 0 or b"QEMU legacy CPL3/trap/scheduler/blocking-IPC comp
         f"status={compat.returncode}\n{compat.stdout.decode('ascii', errors='replace')}"
     )
 print("NORTHSTAR_COMPAT_BUILD=1: legacy floppy scheduler/IPC smoke test passed")
+if benchmark_path:
+    output_path = Path(benchmark_path)
+    if output_path.exists() or output_path.resolve().is_relative_to(build_dir.resolve()):
+        raise RuntimeError("benchmark output must be a new path outside the disposable build directory")
+    output_path.write_text(json.dumps({"schema": 1, "units": "seconds", "samples": benchmark_samples}, sort_keys=True) + "\n")
 PY
 
 NORTHSTAR_SERIAL_SHELL=1 NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/serial-shell-build" \

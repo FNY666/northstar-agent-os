@@ -1,0 +1,19 @@
+FAT16 boot build: enabling size optimization for the BIOS real-mode load window
+   Compiling northstar-kernel-x86_64 v0.1.0 (/tmp/northstar-native-integration/kernel/northstar-kernel-x86_64)
+   Compiling northstar-kernel-core v0.1.0 (/tmp/northstar-native-integration/kernel/northstar-kernel-core)
+    Finished `release` profile [optimized] target(s) in 2.48s
+BIOS payload sectors: 130 (kernel=130, user_elf=0)
+BIOS multistage layout: stage2=4 sectors (LBA 1), kernel_lba=5, crc32=0x6739f401
+User ELF: /tmp/northstar-root-shell.54ZbjK/default-build/northstar-user-a.elf (4008 bytes, staged_from=fat16_root_only)
+Image: /tmp/northstar-root-shell.54ZbjK/default-build/northstar-kernel.img
+Kernel payload bytes: 66244; BIOS physical load window: 458752 bytes (0x10000..0x80000)
+Default FAT16 root image: /tmp/northstar-root-shell.54ZbjK/default-build/northstar-fat16-root.img (32768 sectors, files=INIT.ELF,CHILD.ELF,README.TXT)
+QEMU QMP PS/2 keyboard: help/list/cat/write, 8.3 validation, no-overwrite, long-line recovery, child ELF exit/reap and prompt return passed
+VGA text buffer: shell/child output verified from 0xb8000 physical memory
+Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests
+BIOS payload: 130 sectors (kernel=130, FAT16 INIT ELF staging=0, stage2=4); FAT16 image=16777216 bytes
+QEMU cold reboot with the same IDE FAT16 image: created text remained identical
+QEMU QMP PS/2 keyboard: full FAT16 volume rejected payload clearly; the created file remained empty
+Default missing-disk boot: explicit DeviceRead rejection and fail-closed exit passed
+NORTHSTAR_COMPAT_BUILD=1: legacy floppy scheduler/IPC smoke test passed
+NORTHSTAR_SERIAL_SHELL=1: serial keyboard input, help/list, FAT16 child execution and prompt return passed
