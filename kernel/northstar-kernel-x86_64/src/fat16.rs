@@ -751,7 +751,7 @@ impl Volume {
                 if entry[11] == 0x0f || entry[11] & 0x08 != 0 {
                     continue;
                 }
-                if &entry[..11] == short_name {
+                if entry[..11] == short_name {
                     if entry[11] & 0x10 != 0 {
                         return Err(Error::IsDirectory);
                     }
@@ -1001,7 +1001,7 @@ impl Volume {
         if current_entry[0] == 0
             || current_entry[0] == 0xe5
             || current_entry[11] & 0x19 != 0
-            || &current_entry[..11] != &file.short_name
+            || current_entry[..11] != file.short_name
             || read_u16(current_entry, 26) != file.start_cluster
             || read_u32(current_entry, 28) != file.size
         {
@@ -1091,7 +1091,7 @@ impl Volume {
         if entry[0] == 0
             || entry[0] == 0xe5
             || entry[11] & 0x19 != 0
-            || &entry[..11] != &file.short_name
+            || entry[..11] != file.short_name
             || read_u16(entry, 26) != file.start_cluster
             || read_u32(entry, 28) != file.size
         {

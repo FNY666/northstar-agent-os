@@ -37,6 +37,7 @@ use demand_page::{candidate_page, MAX_DEMAND_PAGES};
 mod brk;
 mod page_table;
 use page_table::user_leaf_entry;
+mod host_wait;
 #[allow(dead_code)]
 mod ata_pio;
 use ata_pio::{AtaError, DeviceInfo};
@@ -1930,7 +1931,6 @@ fn handle_fs_open(index: usize, address: u64) -> i64 {
         Ok(file) => file,
         Err(error) => return fat16_error_code(error),
     };
-    drop(volume);
     match runtime.file_table.open(file, false) {
         Ok(descriptor) => {
             unsafe {
@@ -1990,7 +1990,6 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
             return fat16_error_code(error);
         }
     };
-    drop(volume);
     match runtime.file_table.open(file, true) {
         Ok(descriptor) => {
             unsafe {
@@ -2049,7 +2048,6 @@ fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -
         Ok(amount) => amount,
         Err(error) => return fat16_error_code(error),
     };
-    drop(volume);
     if !copy_to_user(index, address, &scratch[..amount]) {
         return ABI_BAD_ADDRESS;
     }
@@ -2131,7 +2129,6 @@ fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) 
         Ok(amount) => amount,
         Err(error) => return fat16_error_code(error),
     };
-    drop(volume);
     let Some(next_offset) = descriptor_entry.offset.checked_add(amount) else {
         return ABI_IO_ERROR;
     };
@@ -2202,7 +2199,6 @@ fn handle_fs_list(index: usize, address: u64, requested_entries: u64) -> i64 {
         Err(fat16::Error::RootDirectoryTooLarge) => return ABI_READ_TOO_LARGE,
         Err(error) => return fat16_error_code(error),
     };
-    drop(volume);
     let byte_length = count * 11;
     let bytes = unsafe { core::slice::from_raw_parts(names.as_ptr().cast::<u8>(), byte_length) };
     if !copy_to_user(index, address, bytes) {
@@ -2237,7 +2233,6 @@ fn load_fat16_child_image(path: &str) -> Result<LoadedImage, i64> {
     let amount = volume
         .read_file_at(&mut device, file, 0, elf_bytes)
         .map_err(fat16_error_code)?;
-    drop(volume);
     if amount != length {
         return Err(ABI_IO_ERROR);
     }
@@ -3835,6 +3830,9 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         serial_write(b"NORTHSTAR_TIMER_TICK count=1 current=");
         serial_write_u32(current_id());
         serial_write(b"\r\n");
+    }
+    if host_wait::suppress_timer_reschedule() {
+        return frame_ptr;
     }
     let woken = unsafe { kernel_mut().timer_tick() };
     if unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() } {
@@ -5764,6 +5762,8 @@ extern "C" fn kernel_main() -> ! {
         cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test),
         cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
     );
+    // Only now can a PIT wakeup safely enter the installed IDT.
+    host_wait::initialize();
     #[cfg(northstar_ata_pio_test)]
     run_ata_pio_boot_test(initialize_ata_primary_master());
     #[cfg(all(not(northstar_ata_pio_test), not(northstar_fat16_boot)))]

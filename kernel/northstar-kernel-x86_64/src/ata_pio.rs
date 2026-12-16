@@ -216,7 +216,15 @@ pub(crate) fn wait_status_with(
     phase: WaitPhase,
     condition: StatusCondition,
 ) -> Result<u8, AtaError> {
-    for _ in 0..MAX_STATUS_POLLS {
+    for iteration in 0..MAX_STATUS_POLLS {
+        #[cfg(test)]
+        let _ = iteration;
+        // The existing poll budget remains the timeout. A host yield does not
+        // reset it, and cannot introduce an earlier timeout or a retry loop.
+        #[cfg(all(target_arch = "x86_64", not(test)))]
+        if iteration != 0 && iteration % 1024 == 0 {
+            crate::host_wait::yield_to_host();
+        }
         let status = read_status();
         if status == 0 || status == u8::MAX {
             return Err(AtaError::NoDevice);
