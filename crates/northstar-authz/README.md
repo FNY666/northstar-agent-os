@@ -166,9 +166,9 @@ python3 scripts/kernel-contract/run_conformance.py \
 ```
 
 ```
-surface native-kernel  9 pass, 0 mismatch, 63 undecided
-surface python-host    63 pass, 0 mismatch, 9 undecided
-surface rust-authz     63 pass, 0 mismatch, 9 undecided
+surface native-kernel  66 pass, 0 mismatch, 90 undecided
+surface python-host    90 pass, 0 mismatch, 66 undecided
+surface rust-authz     90 pass, 0 mismatch, 66 undecided
 ```
 
 This crate's adapter is `examples/conformance.rs`.  It maps the crate's
@@ -177,4 +177,6 @@ the prose is not.  `scripts/kernel-contract/teeth.py` proves the suite
 can fail, by breaking this crate's adapter in a scratch copy and
 requiring the runner to catch it by name.
 
-See `REPORT-KERNEL-CONTRACT-01.md` for the slice's measurements.
+See `REPORT-KERNEL-CONTRACT-01.md` for the first slice's measurements and
+`REPORT-KERNEL-CONTRACT-02.md` for the second, which mapped every one of
+the kernel's fourteen operations into conformance cases.
