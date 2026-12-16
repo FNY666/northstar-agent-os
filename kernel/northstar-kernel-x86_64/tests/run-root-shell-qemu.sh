@@ -95,11 +95,27 @@ proc = subprocess.Popen(
     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
 )
 qmp_socket = None
-qmp_file = None
 qmp_id = 0
 
+def qmp_read_json(deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + 10
+    data = bytearray()
+    while not data.endswith(b"\r\n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("QMP message deadline exceeded")
+        qmp_socket.settimeout(min(remaining, 5))
+        chunk = qmp_socket.recv(4096)
+        if not chunk:
+            raise RuntimeError("QMP connection closed while reading a complete CRLF message")
+        data.extend(chunk)
+        if len(data) > 1024 * 1024:
+            raise RuntimeError("QMP message exceeded the bounded test buffer")
+    return json.loads(data)
+
 def connect_qmp(timeout=30):
-    global qmp_socket, qmp_file
+    global qmp_socket
     deadline = time.monotonic() + timeout
     last_error = None
     while time.monotonic() < deadline:
@@ -107,38 +123,46 @@ def connect_qmp(timeout=30):
             raise RuntimeError(f"QEMU exited before QMP became ready: {proc.returncode}")
         try:
             qmp_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qmp_socket.settimeout(1)
             qmp_socket.connect(str(qmp_path))
-            qmp_file = qmp_socket.makefile("rwb", buffering=0)
-            greeting = json.loads(qmp_file.readline())
+            # Raw sockets: never buffer/read ahead beyond CRLF.
+            greeting = qmp_read_json(deadline)
             if "QMP" not in greeting:
                 raise RuntimeError(f"invalid QMP greeting: {greeting!r}")
-            qmp("qmp_capabilities")
+            qmp("qmp_capabilities", deadline=deadline)
             return
-        except (OSError, json.JSONDecodeError) as exc:
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
             last_error = exc
-            if qmp_file:
-                qmp_file.close()
-                qmp_file = None
+            if qmp_socket:
+                qmp_socket.close()
+                qmp_socket = None
             if qmp_socket:
                 qmp_socket.close()
                 qmp_socket = None
             time.sleep(0.05)
+        except (OSError, json.JSONDecodeError) as exc:
+            if qmp_socket:
+                qmp_socket.close()
+                qmp_socket = None
+            if qmp_socket:
+                qmp_socket.close()
+                qmp_socket = None
+            raise RuntimeError("QMP handshake failed; refusing to retry a half-negotiated session") from exc
     raise TimeoutError(f"QMP socket not ready: {last_error}")
 
-def qmp(execute, arguments=None):
+def qmp(execute, arguments=None, deadline=None):
     global qmp_id
     qmp_id += 1
     request = {"execute": execute, "id": qmp_id}
     if arguments is not None:
         request["arguments"] = arguments
-    qmp_file.write((json.dumps(request) + "\r\n").encode())
+    qmp_socket.sendall((json.dumps(request) + "\r\n").encode())
     while True:
-        line = qmp_file.readline()
-        if not line:
-            raise RuntimeError("QMP connection closed")
-        response = json.loads(line)
+        response = qmp_read_json(deadline)
         if response.get("id") != qmp_id:
-            continue
+            if "event" in response:
+                continue  # Events are allowed only after capabilities negotiation.
+            raise RuntimeError(f"unexpected QMP message for request {qmp_id}: {response!r}")
         if "error" in response:
             raise RuntimeError(f"QMP {execute} failed: {response['error']!r}")
         return response.get("return")
@@ -295,8 +319,6 @@ try:
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
 finally:
-    if qmp_file:
-        qmp_file.close()
     if qmp_socket:
         qmp_socket.close()
     if proc.poll() is None:
@@ -315,7 +337,6 @@ finally:
 serial = build_dir / "cold-reboot.serial"
 qmp_path = build_dir / "cold-reboot-qmp.sock"
 qmp_socket = None
-qmp_file = None
 qmp_id = 0
 proc = subprocess.Popen(
     [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
@@ -337,8 +358,6 @@ try:
     if b"NORTHSTAR_KERNEL_FAIL" in reboot_output or b"NORTHSTAR_KERNEL_PANIC" in reboot_output:
         raise RuntimeError("kernel failure appeared during the persistent-disk cold reboot")
 finally:
-    if qmp_file:
-        qmp_file.close()
     if qmp_socket:
         qmp_socket.close()
     if proc.poll() is None:
@@ -358,7 +377,6 @@ print("QEMU cold reboot with the same IDE FAT16 image: created text remained ide
 serial = build_dir / "full-disk.serial"
 qmp_path = build_dir / "full-disk-qmp.sock"
 qmp_socket = None
-qmp_file = None
 qmp_id = 0
 proc = subprocess.Popen(
     [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
@@ -384,8 +402,6 @@ try:
     if b"NORTHSTAR_KERNEL_FAIL" in empty_output or b"NORTHSTAR_KERNEL_PANIC" in empty_output:
         raise RuntimeError("kernel failure appeared during the disk-full shell test")
 finally:
-    if qmp_file:
-        qmp_file.close()
     if qmp_socket:
         qmp_socket.close()
     if proc.poll() is None:

@@ -257,7 +257,33 @@ impl CachedVolume<'_> {
         input: &[u8],
     ) -> Result<usize, Error<D::Error>> {
         self.volume
-            .write_file_at_io(device, self.cache, file, offset, input)
+            .write_file_at_io(device, self.cache, file, offset, input, None)
+    }
+
+    /// Use caller-owned scratch for bounded contiguous FAT metadata commands.
+    /// The scratch must not alias `input`; a short buffer splits larger runs.
+    pub fn write_file_at_with_scratch<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        file: &mut File,
+        offset: usize,
+        input: &[u8],
+        metadata_scratch: &mut [u8],
+    ) -> Result<usize, Error<D::Error>> {
+        if metadata_scratch.len() < SECTOR_SIZE
+            || metadata_scratch.len() > MAX_WRITE_BYTES
+            || metadata_scratch.len() % SECTOR_SIZE != 0
+        {
+            return Err(Error::WriteTooLarge);
+        }
+        self.volume.write_file_at_io(
+            device,
+            self.cache,
+            file,
+            offset,
+            input,
+            Some(metadata_scratch),
+        )
     }
 
     pub fn list_root_files<D: SectorDevice>(
@@ -903,7 +929,7 @@ impl Volume {
         offset: usize,
         input: &[u8],
     ) -> Result<usize, Error<D::Error>> {
-        self.write_file_at_io(device, &mut SectorCache::new(), file, offset, input)
+        self.write_file_at_io(device, &mut SectorCache::new(), file, offset, input, None)
     }
 
     fn write_file_at_io<D: SectorDevice>(
@@ -913,6 +939,7 @@ impl Volume {
         file: &mut File,
         offset: usize,
         input: &[u8],
+        mut metadata_scratch: Option<&mut [u8]>,
     ) -> Result<usize, Error<D::Error>> {
         if input.len() > MAX_WRITE_BYTES {
             return Err(Error::WriteTooLarge);
@@ -993,6 +1020,7 @@ impl Volume {
                 Some(chain.clusters[chain.count - 1])
             },
             rollback_tail,
+            metadata_scratch.as_deref_mut(),
         ) {
             return Err(error);
         }
@@ -1027,6 +1055,7 @@ impl Volume {
                     cache,
                     &additional[..additional_count],
                     rollback_tail,
+                    metadata_scratch.as_deref_mut(),
                 );
             }
             return Err(error);
@@ -1272,6 +1301,7 @@ impl Volume {
         new_clusters: &[u16],
         old_tail_cluster: Option<u16>,
         old_tail: Option<(u16, u16)>,
+        mut scratch: Option<&mut [u8]>,
     ) -> Result<(), Error<D::Error>> {
         let staged = (|| {
             for (index, &cluster) in new_clusters.iter().enumerate() {
@@ -1281,11 +1311,17 @@ impl Volume {
             if let (Some(tail), Some(&first)) = (old_tail_cluster, new_clusters.first()) {
                 self.set_fat_entry_io(device, cache, tail, first)?;
             }
-            self.commit_fat_batch_io(device, cache)
+            self.commit_fat_batch_io(device, cache, scratch.as_deref_mut())
         })();
         if let Err(error) = staged {
             cache.clear();
-            self.rollback_fat_append_io(device, cache, new_clusters, old_tail);
+            self.rollback_fat_append_io(
+                device,
+                cache,
+                new_clusters,
+                old_tail,
+                scratch.as_deref_mut(),
+            );
             return Err(error);
         }
         Ok(())
@@ -1298,6 +1334,7 @@ impl Volume {
         cache: &mut SectorCache,
         new_clusters: &[u16],
         old_tail: Option<(u16, u16)>,
+        mut scratch: Option<&mut [u8]>,
     ) {
         cache.clear();
         // Restore the old tail durably before freeing any cluster reachable
@@ -1305,7 +1342,7 @@ impl Volume {
         let tail_restored = match old_tail {
             Some((tail, value)) => (|| {
                 self.set_fat_entry_io(device, cache, tail, value)?;
-                self.commit_fat_batch_io(device, cache)
+                self.commit_fat_batch_io(device, cache, scratch.as_deref_mut())
             })()
             .is_ok(),
             None => true,
@@ -1316,7 +1353,7 @@ impl Volume {
                 for &cluster in new_clusters.iter().rev() {
                     self.set_fat_entry_io(device, cache, cluster, 0)?;
                 }
-                self.commit_fat_batch_io(device, cache)
+                self.commit_fat_batch_io(device, cache, scratch.as_deref_mut())
             })();
             cache.clear();
         }
@@ -1368,9 +1405,11 @@ impl Volume {
         &self,
         device: &mut D,
         cache: &mut SectorCache,
+        scratch: Option<&mut [u8]>,
     ) -> Result<(), Error<D::Error>> {
-        // All sectors of FAT copy zero precede copy one. A successful final
-        // barrier is required before the caller publishes the new directory.
+        // Copy scratch may alias neither a cache slot nor caller input. Split
+        // larger dirty sets by physical LBA, not by allocation-chain order.
+        let mut scratch = scratch;
         for copy in 0..self.fat_count {
             let start = self
                 .fat_start
@@ -1382,12 +1421,43 @@ impl Volume {
             let end = start
                 .checked_add(self.sectors_per_fat)
                 .ok_or(Error::InvalidGeometry)?;
-            for index in 0..cache.entries.len() {
-                if cache.entries[index].valid && cache.entries[index].dirty {
-                    let entry = cache.entries[index];
-                    if entry.lba >= start && entry.lba < end {
-                        self.write_deferred_checked(device, entry.lba, &entry.sector)?;
+            let mut dirty = [0usize; 8];
+            let mut dirty_count = 0;
+            for (index, entry) in cache.entries.iter().enumerate() {
+                if entry.valid && entry.dirty && entry.lba >= start && entry.lba < end {
+                    dirty[dirty_count] = index;
+                    dirty_count += 1;
+                }
+            }
+            dirty[..dirty_count].sort_unstable_by_key(|&index| cache.entries[index].lba);
+            if let Some(buffer) = scratch.as_deref_mut() {
+                let capacity = buffer.len() / SECTOR_SIZE;
+                let mut first = 0;
+                while first < dirty_count {
+                    let lba = cache.entries[dirty[first]].lba;
+                    let mut count = 1;
+                    while first + count < dirty_count
+                        && count < capacity
+                        && cache.entries[dirty[first + count]].lba == lba + count as u32
+                    {
+                        count += 1;
                     }
+                    for (offset, &index) in dirty[first..first + count].iter().enumerate() {
+                        let at = offset * SECTOR_SIZE;
+                        buffer[at..at + SECTOR_SIZE]
+                            .copy_from_slice(&cache.entries[index].sector);
+                    }
+                    self.write_data_sectors_deferred_checked(
+                        device,
+                        lba,
+                        &buffer[..count * SECTOR_SIZE],
+                    )?;
+                    first += count;
+                }
+            } else {
+                for &index in &dirty[..dirty_count] {
+                    let entry = cache.entries[index];
+                    self.write_deferred_checked(device, entry.lba, &entry.sector)?;
                 }
             }
         }

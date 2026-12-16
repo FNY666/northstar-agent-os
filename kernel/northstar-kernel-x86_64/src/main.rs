@@ -2073,17 +2073,21 @@ fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) 
     }
     let mut device = AtaFatDisk { sector_count };
     let _guard = FatFsGuard::acquire();
+    // SAFETY: The guard excludes read/write syscalls. Their two distinct static
+    // buffers cannot alias; the read scratch is unused during this write call.
+    let metadata_scratch = unsafe { &mut *addr_of_mut!(FAT16_READ_SCRATCH) };
     let cache = fat16_sector_cache();
     let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
         Ok(volume) => volume,
         Err(error) => return fat16_error_code(error),
     };
     let mut file = descriptor_entry.file;
-    let amount = match volume.write_file_at(
+    let amount = match volume.write_file_at_with_scratch(
         &mut device,
         &mut file,
         descriptor_entry.offset,
         &scratch[..count],
+        metadata_scratch,
     ) {
         Ok(amount) => amount,
         Err(error) => return fat16_error_code(error),

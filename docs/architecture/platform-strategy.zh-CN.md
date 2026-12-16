@@ -143,3 +143,19 @@ v0.5b 是这条路线的最小可验证切片：它把“进程树、私有 `/pr
 - [namespace launcher](namespace-launcher.zh-CN.md)：L/I/T 伪代码与 Linux 实现边界。
 - [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)：权限矩阵与实验。
 - [Agent OS 内核](agent-os-kernel.zh-CN.md)：进程、调度与监督层。
+
+## 9. 2026-12-16 原生内核进展与公开 OS 研究
+
+本文开头的“裸机/Northstar 原生未实现”是 2026-12-11 的历史状态。当前 `native/kernel-x86_64-v0` 已有从零实现、通过 QEMU 验证的 x86_64 BIOS 启动路径。它支持单核、CPL3、独立页表、有限进程与 IPC、ATA PIO 和 FAT16 append-only 子集；不是完整通用 OS，也未实现 ARM 原生启动或驱动后端。
+
+本轮检索覆盖公开 OS 官方文档、GitHub 项目与 OSDev 论坛，未进入需要认证的私人群聊。以下结论服务于当前内核演进，不把所有公开软件生态当作已完成支持：
+
+- [Zircon](https://fuchsia.dev/fuchsia-src/concepts/kernel) 将进程、线程、VM、IPC 和等待作为内核接口，驱动与文件等服务可在用户态。Northstar 应保留自研原生 ABI，后续把驱动隔离到有明确权限的用户态服务，而不是让兼容运行时直接访问 ATA 端口。
+- [Linux 稳定 ABI 文档](https://docs.kernel.org/admin-guide/abi-stable.html) 将接口兼容与具体版本分开声明。Northstar 原生 syscall、结构布局、错误码和对象生命周期需要自己的版本契约；不能把 Linux ABI 的承诺直接移植为自己的承诺。
+- [Windows 官方兼容修复文档](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/deployment/compatibility/creating-a-custom-compatibility-fix-in-compatibility-administrator) 按应用匹配并拦截、转换 API，必要时模拟旧 OS 行为。Northstar 的兼容运行时也应显式绑定应用身份、运行时版本和支持子集，不能对任意 PE 宣称通用兼容。
+- [AArch64 System V ABI](https://github.com/ARM-software/abi-aa/blob/main/sysvabi64/sysvabi64.rst) 依赖 AAPCS64，并将 Linux 定义为具体平台。ARM 宿主运行 QEMU 或 x86 交叉工具链，不等于实现 ARM 原生内核。
+- [Unikraft](https://github.com/unikraft/unikraft) 的模块化 `arch/drivers/lib/plat` 结构值得借鉴。Northstar 先完善块设备边界、最小原生 ABI 与显式兼容层，再按需引入组件，不把 Linux 容器 facade 当作自研 OS。
+
+当前工程优先级仍是原生 x86_64 内核的性能、故障恢复和冷启动验收。FAT 元数据范围提交已减少真实设备命令，但尚无物理硬盘 P50/P95、崩溃原子事务、LBA48、DMA、异步 IRQ 或通用 VFS。后续顺序是先引入明确的块设备与能力对象，再实现独立 ARM 平台后端；每个平台分别报告支持矩阵和真实运行测试。
+
+相关实现资料：[FAT16 与 ATA PIO 性能审查](fat16-ata-performance-review.zh-CN.md)、[原生内核原型](native-kernel-prototype.zh-CN.md)。

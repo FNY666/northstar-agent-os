@@ -650,7 +650,7 @@ fn writes_the_full_file_limit_in_bounded_chunks_and_rejects_one_more_byte() {
     let reopened = volume.open_file(&mut disk, "LIMIT.TXT").unwrap();
     let mut tail = [0u8; SECTOR_SIZE];
     assert_eq!(
-        volume.read_file_at(&mut disk, reopened, MAX_FILE_BYTES - SECTOR_SIZE, &mut tail),
+        volume.read_file_at(&mut disk, reopened, 112 * SECTOR_SIZE - SECTOR_SIZE, &mut tail),
         Ok(SECTOR_SIZE)
     );
     assert_eq!(tail, [0x35; SECTOR_SIZE]);
@@ -977,12 +977,16 @@ fn cached_tail_reads_validate_the_full_chain_once_and_preserve_bytes() {
 #[test]
 fn appending_coalesces_fat_sectors_and_durably_updates_both_copies() {
     let mut disk = MemoryDisk::new();
-    let volume = mounted(&mut disk);
+    let mut cache = fat16::SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).unwrap();
     let mut file = volume.create_file(&mut disk, "BATCH.TXT").unwrap();
+    let mut metadata_scratch = [0u8; MAX_WRITE_BYTES];
     disk.clear_requests();
     let input = [0x67; 4096];
     assert_eq!(
-        volume.write_file_at(&mut disk, &mut file, 0, &input),
+        volume.write_file_at_with_scratch(
+            &mut disk, &mut file, 0, &input, &mut metadata_scratch,
+        ),
         Ok(input.len())
     );
     for copy in 0..2 {
@@ -994,9 +998,14 @@ fn appending_coalesces_fat_sectors_and_durably_updates_both_copies() {
     }
     assert_eq!(
         disk.write_ranges,
-        [(DATA_START + 2, MAX_TRANSFER_SECTORS)],
-        "the entire physically sequential body must use one bounded range"
+        [
+            (DATA_START + 2, MAX_TRANSFER_SECTORS),
+            (FAT_START, 1),
+            (FAT_START + u32::from(FAT_SECTORS), 1),
+        ],
+        "body and both FAT copies use four range commands; directory remains scalar"
     );
+    assert_eq!(disk.writes.last(), Some(&ROOT_START));
     assert_eq!(
         disk.flush_count, 3,
         "one body barrier, one FAT barrier and one directory barrier"
@@ -1172,4 +1181,159 @@ fn failed_body_barrier_never_publishes_new_file_size_and_recovers() {
         Ok(output.len())
     );
     assert_eq!(output, input);
+}
+
+fn boundary_append_fixture(disk: &mut MemoryDisk) {
+    for cluster in 2u16..=135 {
+        disk.set_fat_entry(cluster, u16::MAX);
+    }
+    for cluster in 136u16..=246 {
+        disk.set_fat_entry(cluster, cluster + 1);
+    }
+    disk.set_fat_entry(246, 255);
+    disk.set_fat_entry(255, u16::MAX);
+    for cluster in 247u16..=254 {
+        disk.set_fat_entry(cluster, u16::MAX);
+    }
+    let old_size = 112 * SECTOR_SIZE;
+    disk.set_root_entry(b"INIT    ELF", 0x20, 136, old_size as u32);
+}
+
+#[test]
+fn metadata_scratch_splits_dirty_fat_ranges_across_physical_boundaries() {
+    let mut disk = MemoryDisk::new();
+    boundary_append_fixture(&mut disk);
+    let mut cache = fat16::SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).unwrap();
+    let mut file = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    assert_eq!(file.len(), (112 * SECTOR_SIZE));
+    disk.clear_requests();
+    let input = [0x66; SECTOR_SIZE * 8];
+    let mut scratch = [0u8; SECTOR_SIZE];
+    assert_eq!(
+        volume.write_file_at_with_scratch(&mut disk, &mut file, 112 * SECTOR_SIZE, &input, &mut scratch),
+        Ok(input.len())
+    );
+    assert_eq!(
+        disk.write_ranges,
+        [
+            (DATA_START + 254, 8),
+            (FAT_START, 1),
+            (FAT_START + 1, 1),
+            (FAT_START + u32::from(FAT_SECTORS), 1),
+            (FAT_START + u32::from(FAT_SECTORS) + 1, 1),
+        ],
+        "one-sector scratch splits both dirty FAT sectors per mirrored copy"
+    );
+    assert_eq!(disk.writes.last(), Some(&ROOT_START));
+    assert_eq!(disk.flush_count, 3);
+    for cluster in 256u16..=263 {
+        let next = if cluster == 263 { u16::MAX } else { cluster + 1 };
+        assert_eq!(disk.fat_value(0, cluster), next);
+        assert_eq!(disk.fat_value(1, cluster), next);
+    }
+    assert_eq!(disk.fat_value(0, 255), 256);
+    assert_eq!(disk.fat_value(1, 255), 256);
+    let reopened = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    assert_eq!(reopened.len(), 112 * SECTOR_SIZE + input.len());
+    let mut readback = [0u8; SECTOR_SIZE * 8];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 112 * SECTOR_SIZE, &mut readback),
+        Ok(readback.len())
+    );
+    assert_eq!(readback, input);
+}
+
+#[test]
+fn invalid_metadata_scratch_is_rejected_before_any_disk_request() {
+    for length in [0usize, 1, 511, 513, MAX_WRITE_BYTES + 1] {
+        let mut disk = MemoryDisk::new();
+        let mut cache = fat16::SectorCache::new();
+        let mut volume = Volume::mount_cached(&mut disk, &mut cache).unwrap();
+        let mut file = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+        let mut scratch = vec![0u8; length];
+        disk.clear_requests();
+        assert_eq!(
+            volume.write_file_at_with_scratch(&mut disk, &mut file, 600, b"x", &mut scratch),
+            Err(Error::WriteTooLarge),
+            "invalid scratch length {length}"
+        );
+        assert!(disk.read_ranges.is_empty());
+        assert!(disk.writes.is_empty());
+        assert_eq!(disk.flush_count, 0);
+    }
+}
+
+#[test]
+fn failed_cross_boundary_fat_range_never_publishes_growth_and_recovers() {
+    let mut disk = MemoryDisk::new();
+    boundary_append_fixture(&mut disk);
+    let mut cache = fat16::SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).unwrap();
+    let mut file = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    disk.clear_requests();
+    disk.fail_write_once_lba = Some(FAT_START + u32::from(FAT_SECTORS));
+    let input = [0x77; SECTOR_SIZE * 8];
+    let mut scratch = [0u8; MAX_WRITE_BYTES];
+    assert_eq!(
+        volume.write_file_at_with_scratch(&mut disk, &mut file, 112 * SECTOR_SIZE, &input, &mut scratch),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(file.len(), 112 * SECTOR_SIZE);
+    assert_eq!(disk.fat_value(0, 255), u16::MAX);
+    assert_eq!(disk.fat_value(1, 255), u16::MAX);
+    for cluster in 256u16..=263 {
+        assert_eq!(disk.fat_value(0, cluster), 0);
+        assert_eq!(disk.fat_value(1, cluster), 0);
+    }
+    let reopened = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    assert_eq!(reopened.len(), 112 * SECTOR_SIZE);
+    let mut tail = [0u8; SECTOR_SIZE];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 112 * SECTOR_SIZE - SECTOR_SIZE, &mut tail),
+        Ok(SECTOR_SIZE)
+    );
+    assert_eq!(tail, [0; SECTOR_SIZE]);
+}
+
+#[test]
+fn full_metadata_buffer_joins_two_dirty_fat_sectors_per_mirror() {
+    let mut disk = MemoryDisk::new();
+    boundary_append_fixture(&mut disk);
+    let mut cache = fat16::SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).unwrap();
+    let mut file = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    disk.clear_requests();
+    let input = [0x68; SECTOR_SIZE * 8];
+    let mut scratch = [0u8; MAX_WRITE_BYTES];
+    assert_eq!(
+        volume.write_file_at_with_scratch(
+            &mut disk, &mut file, 112 * SECTOR_SIZE, &input, &mut scratch,
+        ),
+        Ok(input.len())
+    );
+    assert_eq!(
+        disk.write_ranges,
+        [
+            (DATA_START + 254, 8),
+            (FAT_START, 2),
+            (FAT_START + u32::from(FAT_SECTORS), 2),
+        ],
+        "each mirrored copy packs its two contiguous dirty FAT sectors"
+    );
+    assert_eq!(disk.writes.last(), Some(&ROOT_START));
+    assert_eq!(disk.flush_count, 3);
+    assert_eq!(disk.fat_value(0, 255), 256);
+    assert_eq!(disk.fat_value(1, 255), 256);
+    for cluster in 256u16..=263 {
+        let next = if cluster == 263 { u16::MAX } else { cluster + 1 };
+        assert_eq!(disk.fat_value(0, cluster), next);
+        assert_eq!(disk.fat_value(1, cluster), next);
+    }
+    let mut readback = [0u8; SECTOR_SIZE * 8];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 112 * SECTOR_SIZE, &mut readback),
+        Ok(readback.len())
+    );
+    assert_eq!(readback, input);
 }
