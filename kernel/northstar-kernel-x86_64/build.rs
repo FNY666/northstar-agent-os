@@ -47,6 +47,22 @@ fn main() {
     let high_frame_test = env::var("NORTHSTAR_HIGH_FRAME_TEST").ok().as_deref() == Some("1");
     let demand_paging_test = env::var("NORTHSTAR_DEMAND_PAGING_TEST").ok().as_deref() == Some("1");
     let brk_test = env::var("NORTHSTAR_BRK_TEST").ok().as_deref() == Some("1");
+    let e1000_test = env::var("NORTHSTAR_E1000_TEST").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_E1000_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_E1000_TEST must be 0 or 1");
+        }
+    }
+    let e1000_test_scenario = if e1000_test {
+        let scenario =
+            env::var("NORTHSTAR_E1000_TEST_SCENARIO").unwrap_or_else(|_| "pair".to_string());
+        if !matches!(scenario.as_str(), "absent" | "pair" | "link_timeout") {
+            panic!("NORTHSTAR_E1000_TEST_SCENARIO must be absent, pair, or link_timeout");
+        }
+        Some(scenario)
+    } else {
+        None
+    };
     let bios_large_kernel_test =
         env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST").ok().as_deref() == Some("1");
     if let Ok(value) = env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST") {
@@ -81,6 +97,7 @@ fn main() {
         || high_frame_test
         || demand_paging_test
         || brk_test
+        || e1000_test
         || ata_pio_test.is_some()
         || fat16_test.is_some()
         || fat16_user_abi_test
@@ -142,6 +159,7 @@ fn main() {
         frame_allocator_test,
         demand_paging_test,
         brk_test,
+        e1000_test,
         ata_pio_test.is_some(),
         fat16_boot,
     ]
@@ -241,6 +259,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BRK_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST_SCENARIO");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BIOS_LARGE_KERNEL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_TEST");
@@ -261,6 +281,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_e1000_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_bios_large_kernel_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_test)");
@@ -304,6 +325,15 @@ fn main() {
     }
     if brk_test {
         println!("cargo:rustc-cfg=northstar_brk_test");
+    }
+    if e1000_test {
+        println!("cargo:rustc-cfg=northstar_e1000_test");
+        println!(
+            "cargo:rustc-env=NORTHSTAR_E1000_TEST_SCENARIO={}",
+            e1000_test_scenario
+                .as_deref()
+                .expect("validated e1000 test scenario")
+        );
     }
     if bios_large_kernel_test {
         println!("cargo:rustc-cfg=northstar_bios_large_kernel_test");

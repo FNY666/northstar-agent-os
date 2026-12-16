@@ -4,10 +4,22 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BUILD_DIR=${NORTHSTAR_KERNEL_BUILD_DIR:-"$ROOT/build"}
 TARGET=x86_64-unknown-none
 COMPAT_BUILD=${NORTHSTAR_COMPAT_BUILD:-0}
+E1000_TEST=${NORTHSTAR_E1000_TEST:-0}
 case "$COMPAT_BUILD" in
   0|1) ;;
   *) echo "NORTHSTAR_COMPAT_BUILD must be 0 or 1" >&2; exit 1 ;;
 esac
+case "$E1000_TEST" in
+  0|1) ;;
+  *) echo "NORTHSTAR_E1000_TEST must be 0 or 1" >&2; exit 1 ;;
+esac
+if [ "$E1000_TEST" = 1 ]; then
+  E1000_SCENARIO=${NORTHSTAR_E1000_TEST_SCENARIO:-pair}
+  case "$E1000_SCENARIO" in
+    absent|pair|link_timeout) ;;
+    *) echo "NORTHSTAR_E1000_TEST_SCENARIO must be absent, pair, or link_timeout" >&2; exit 1 ;;
+  esac
+fi
 ROOT_SHELL_BUILD=0
 if [ "$COMPAT_BUILD" != 1 ]; then
   if [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
@@ -27,7 +39,8 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_FRAME_ALLOCATOR_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_HIGH_FRAME_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ] \
-    || [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ]; then
+    || [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ] \
+    || [ "$E1000_TEST" = 1 ]; then
     ROOT_SHELL_BUILD=0
   else
     ROOT_SHELL_BUILD=1

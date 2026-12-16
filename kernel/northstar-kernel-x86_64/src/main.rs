@@ -41,6 +41,12 @@ mod page_table;
 use page_table::user_leaf_entry;
 #[allow(dead_code)]
 mod ata_pio;
+#[allow(dead_code)]
+mod e1000;
+#[cfg(northstar_e1000_test)]
+mod e1000_test;
+mod network;
+mod pci;
 use ata_pio::{AtaError, DeviceInfo};
 #[allow(dead_code)]
 mod fat16;
@@ -177,6 +183,13 @@ static BIOS_LARGE_KERNEL_PROBE: [u8; 8192] = [0xa5; 8192];
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE_SIZE]);
+
+#[repr(C, align(4096))]
+struct PciPageTable([u64; 512]);
+
+static mut PCI_MMIO_PD: PciPageTable = PciPageTable([0; 512]);
+static mut PCI_MMIO_PT: PciPageTable = PciPageTable([0; 512]);
+static mut PCI_MMIO_MAPPING_READY: bool = false;
 
 #[repr(C, align(4096))]
 struct ElfPageSet([[u8; PAGE_SIZE]; MAX_ELF_PAGES]);
@@ -438,6 +451,7 @@ unsafe extern "C" {
     static mut gdt_tss_high: u64;
     static __kernel_end: u8;
     static mut __pd: [u64; 512];
+    static mut __pdpt: [u64; 512];
     static user_b_image_start: u8;
     static user_b_image_end: u8;
     fn enter_user_frame(frame: *mut TrapFrame) -> !;
@@ -1029,9 +1043,62 @@ unsafe fn build_address_space(pml4: *mut u64, pdpt: *mut u64, pd: *mut u64, pt: 
         pml4.add(0).write(pdpt as u64 | 0x7); // parent U/S; kernel leafs remain supervisor-only
         pdpt.add(0).write(addr_of!(__pd) as u64 | 0x3); // shared first-GiB kernel identity map
         pdpt.add(1).write(pd as u64 | 0x7); // private user window at 0x40000000
+        if addr_of!(PCI_MMIO_MAPPING_READY).read() {
+            pdpt.add(3).write(addr_of!(PCI_MMIO_PD.0) as u64 | 0x3);
+        }
         pd.add(0).write(pt as u64 | 0x7); // one bounded 2-MiB user page-table window
         pml4_address
     }
+}
+
+/// Install a single PCI BAR within the 3–4 GiB identity-map slot. A dedicated
+/// 4 KiB page table maps only the BAR's pages with PCD+PWT (UC) and supervisor
+/// permissions; no large-page WB alias is created for device registers.
+fn map_pci_mmio(base: u64, size: u32) -> bool {
+    let Some(end) = base.checked_add(size as u64) else {
+        return false;
+    };
+    if base < 0xc000_0000
+        || end > 0x1_0000_0000
+        || size < 0x6000
+        || base & 0xfff != 0
+        || size & 0xfff != 0
+        || ((base >> 21) != ((end - 1) >> 21))
+        || (base >> 30) != 3
+    {
+        return false;
+    }
+    let pd_index = ((base >> 21) & 0x1ff) as usize;
+    let first_pt_index = ((base >> 12) & 0x1ff) as usize;
+    let page_count = (size as usize) / PAGE_SIZE;
+    if first_pt_index + page_count > 512 {
+        return false;
+    }
+    unsafe {
+        let pd = addr_of_mut!(PCI_MMIO_PD.0).cast::<u64>();
+        let pt = addr_of_mut!(PCI_MMIO_PT.0).cast::<u64>();
+        write_bytes(pd, 0, 512);
+        write_bytes(pt, 0, 512);
+        pd.add(pd_index).write(pt as u64 | 0x3);
+        for page in 0..page_count {
+            let physical = base + (page * PAGE_SIZE) as u64;
+            // P=1, RW=1, PWT=1, PCD=1, US=0: supervisor uncached MMIO.
+            pt.add(first_pt_index + page)
+                .write(physical | 0x1 | 0x2 | 0x8 | 0x10);
+        }
+        let shared_pdpt = addr_of_mut!(__pdpt).cast::<u64>();
+        if shared_pdpt.add(3).read() != 0 {
+            return false;
+        }
+        shared_pdpt
+            .add(3)
+            .write(addr_of!(PCI_MMIO_PD.0) as u64 | 0x3);
+        addr_of_mut!(PCI_MMIO_MAPPING_READY).write(true);
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack, preserves_flags));
+    }
+    true
 }
 
 unsafe fn map_user_page(
@@ -6188,6 +6255,47 @@ fn verify_bios_large_kernel_probe() {
     serial_write(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_OK bytes=8192 first=0xa5 last=0xa5\r\n");
 }
 
+fn report_pci_e1000(functions: usize, result: &Result<Option<e1000::DeviceInfo>, e1000::Error>) {
+    serial_write(b"NORTHSTAR_PCI_ENUM_OK mechanism=1 functions=");
+    serial_write_u32(functions as u32);
+    match result {
+        Ok(None) => {
+            serial_write(b" e1000=absent\r\n");
+            serial_write(b"NORTHSTAR_E1000_ABSENT supported_device=8086:100e\r\n");
+        }
+        Ok(Some(info)) => {
+            serial_write(b" e1000=8086:100e bdf=");
+            serial_write_u32(info.pci.bus as u32);
+            serial_write_byte(b':');
+            serial_write_u32(info.pci.device as u32);
+            serial_write_byte(b'.');
+            serial_write_u32(info.pci.function as u32);
+            serial_write(b"\r\nNORTHSTAR_E1000_READY bar0=");
+            serial_write_hex(info.bar0 as u64);
+            serial_write(b" bar_bytes=");
+            serial_write_u32(info.bar0_size);
+            serial_write(b" mac=");
+            for (index, byte) in info.mac.into_iter().enumerate() {
+                if index != 0 {
+                    serial_write_byte(b':');
+                }
+                serial_write_hex(byte as u64);
+            }
+            serial_write(if info.link_up {
+                b" link=up"
+            } else {
+                b" link=down"
+            });
+            serial_write(b" dma=static_bounded_polling ring=8\r\n");
+        }
+        Err(error) => {
+            serial_write(b" e1000=unavailable\r\nNORTHSTAR_E1000_INIT_ERROR reason=");
+            serial_write(e1000::error_name(*error));
+            serial_write(b"\r\n");
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 #[allow(unreachable_code)]
 extern "C" fn kernel_main() -> ! {
@@ -6208,6 +6316,10 @@ extern "C" fn kernel_main() -> ! {
     }
 
     initialize_frame_allocator();
+    let (pci_functions, e1000_result) = unsafe { e1000::discover_and_initialize(map_pci_mmio) };
+    report_pci_e1000(pci_functions, &e1000_result);
+    #[cfg(northstar_e1000_test)]
+    e1000_test::run(e1000_result, env!("NORTHSTAR_E1000_TEST_SCENARIO"));
     #[cfg(northstar_high_frame_test)]
     drain_legacy_low_frames();
     let mut kernel = Kernel::boot();

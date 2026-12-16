@@ -39,6 +39,8 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-demand-paging-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-brk-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-brk-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-pci-network-tests.sh
+./kernel/northstar-kernel-x86_64/tests/run-e1000-qemu.sh
 ```
 
 默认 `build.sh` 会编译 `src/user_task_root_shell.S`，把 `INIT.ELF` 和磁盘子程序 `CHILD.ELF` 放进生成的 FAT16 根盘；也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换 `INIT.ELF`，并由内核 loader 校验。FAT16 启动直接从 IDE 根盘加载 `INIT.ELF`，不把它追加进 BIOS floppy payload。BIOS stage1 只负责读取固定 4 扇区 stage2；stage2 再逐扇区加载 kernel 与可选 staging ELF。总 payload 的上限由物理载入窗口决定，为 896 扇区（`[0x10000, 0x80000)`）；单独 staging 的软盘 ELF 仍限制为 120 扇区。非 FAT16 的软盘 ELF/兼容路径继续使用 staging ELF，兼容模式选用旧的 `src/user_task_a.S`。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
@@ -72,6 +74,14 @@ FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 
 每个 CPL3 地址空间在 ELF 装载范围之后预留最多 16 个 4 KiB 匿名堆页，虚拟地址范围为 `[0x401ee000, 0x401fe000)`；每个任务从空堆起点 `0x401ee000` 开始，break 按字节变化并独立保存在该任务运行时状态中。syscall 9 使用 `RAX=9`、`RDI=请求的绝对 break 地址`，返回值 `RAX` 是新 break；传入 `RDI=0` 查询当前值。合法请求必须在含闭合上界的 `[0x401ee000, 0x401fe000]` 内。越界或内部释放校验失败时返回旧 break，保持 break、页表和页框所有权一致。缩堆仅回收完全落在新 break 之外的页：先预检 PTE 与帧所有权，再原子验证批量释放，清除映射、失效 TLB 并清零帧；增长本身不预先分配，首次读写缺页才按需分配零页。上方仍分别保留任务私有页与用户栈，ELF loader 不得占用堆区；缺页路径只接纳堆窗口内且低于当前 byte break 的 non-present 用户访问。页框属于当前 task 的 CR3 与所有权记录，child 被 root reap 时与其余资源一起清零回收；窗口外访问、break 以上访问、对现有只读页的写保护错误及其他异常仍按用户故障隔离处理。
 
 `tests/run-demand-page-tests.sh` 覆盖允许/拒绝的 fault 分类；`tests/run-demand-paging-qemu.sh` 让 task 2 与 root 创建的 child task 4 分别触碰相同两个虚拟页，实际验证读到零、写入保持、各自 CR3 映射到不同物理帧、PTE 的 present/user/RW/NX 位，以及 child 退出后的帧清零与回收。`tests/run-brk-tests.sh` 覆盖 break 转换、非页对齐边界及批量释放计划；`tests/run-brk-qemu.sh` 实测查询、非法请求回滚、跨页读写、缩堆后重扩读零、task/child 的同虚拟地址隔离、child 帧回收，以及缩堆后访问被拒并作为用户 #PF 隔离。当前堆仍严格限于预留的 16 页和单层 2 MiB 用户映射窗口；没有通用堆分配器、`mmap`、按需文件映射、写时复制、换页或超出窗口的扩展。
+
+## PCI 与原始 Ethernet
+
+`src/pci.rs` 通过 x86 PCI configuration mechanism 1（CF8/CFC）读取配置空间，扫描全部 256 个 bus、每 bus 32 个 device，并只在 function 0 标记 multifunction 时继续探测 functions 1–7。`src/e1000.rs` 只支持 QEMU Intel 82540EM（`8086:100e`）及 32-bit memory BAR0；驱动为 BAR 建立 supervisor-only、PCD/PWT uncached identity mapping，启用 PCI memory/bus-master，初始化固定静态 DMA 区域中的 8-entry TX/RX descriptor rings 和有界 packet buffers。收发使用轮询与固定上限等待，不启用 NIC IRQ；无设备时默认 OS 启动继续，测试模式会单独验证设备缺失。
+
+当前协议层是 **Ethernet II 原始帧**：最大帧 1514 bytes（14-byte header + 1500-byte MTU，不含线上 FCS；RX 剥离、TX 由网卡生成 FCS）。帧边界校验、ring ownership、RX descriptor 错误/缓冲区不足和 TX 完成超时均返回有界错误。驱动是内核内部接口，不向 CPL3 暴露 syscall；目前没有 ARP、IPv4/IPv6、ICMP、UDP、TCP、VLAN、路由或通用网络栈，因此不等同于 IP/TCP 联网。
+
+`tests/run-pci-network-tests.sh` 用 host 测试验证 mechanism-1 地址字段与越界拒绝、多功能枚举、bus 255、短/超 MTU 帧、短输出缓冲区、ring 满/非法完成/回绕。`tests/run-e1000-qemu.sh` 运行 BIOS/QEMU 集成矩阵：无网卡时 PCI scan 明确报告 absent；两个隔离 QEMU 节点以 socket netdev 互连，交换 EtherType `0x88b5` 的 12 个确定性 payload（包含 60-byte 与 1514-byte 帧），双向逐字节匹配并验证 8-entry DMA rings 回绕；第三场景通过 QMP 将链路置 down，验证 `link=down` 与有界 RX timeout。两节点测试每节点至少收发 24 帧，串口记录精确匹配及 ring-wrap 计数。
 
 ## 硬件加载与隔离路径
 
