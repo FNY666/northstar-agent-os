@@ -234,24 +234,59 @@ Two defects were found while writing the teeth, both in the teeth:
 | component suite, after | `Ran 21779 + 53 = 21832 tests` | **3** |
 | the new teeth alone | `Ran 53 tests` | **0** |
 | the naive RED variant | `Ran 53 tests` | **18** |
+| repo gate suite, baseline (fresh worktree at `f4819cf9`) | `Ran 756 tests` | **13** |
+| repo gate suite, after (fresh worktree at the slice's HEAD) | `Ran 756 tests` | **13** |
+| doc + packaging + publication gates | `Ran 56 tests` | **0** |
+| `test_agent_text_inventory` | `Ran 22 tests` | **0** |
+| `test_duplicate_definitions` | `Ran 116 tests` | **0** |
 
 The **3** failures in both runs are the r8 referee-attribution tests
 (`test_r8_commit_attribution`, `test_r8_tests_ran_ownership`). They are
 about **other** slices' manifests and fail identically at the pre-slice
 HEAD.
 
-The repo gates: pre-slice `Ran 86 tests, FAILED (failures=4)`; after
-`Ran 88 tests, FAILED (failures=4)` — the same four, which are pre-existing
-and not this slice's: two are the ancestor `29b5f630`'s unscanned
-`fuzz/fuzz_run_contract.py`, and two are `test_agent_text_rules`'s
-slice-naming rule, which fires on the same ancestor.
+The repo gate suite, run whole in a fresh worktree at the baseline
+`f4819cf9` and again at the slice's HEAD: **756 tests, 13 failures at both
+ends** — the same 13, none of them this slice's. They fall into three
+groups, and each was read rather than assumed:
+
+* **The ancestor `29b5f630`'s unscanned `fuzz/fuzz_run_contract.py`** and
+  `test_agent_text_rules`'s slice-naming rule, which fires on the same
+  ancestor (`Add ClusterFuzzLite continuous fuzzing for run-contract
+  parsers` does not start with `B173 `).
+* **The two report drifts** in `docs/design/agent-text-audit.md`: the
+  repository total says **508** where the tree holds **756**, and the
+  scope claim says **23** files under `components/` where the diff touches
+  **53**. Measured at the baseline the same two drifts read 756-vs-508 and
+  51-vs-23 — the same failures with **2 fewer files named**, so this slice
+  *adds to a count that is already failing* and does not cause it. That
+  report is W1's; this slice neither widens nor repairs it.
+* **`test_duplicate_definitions`'** scan-coverage reads, which see the
+  same unscanned ancestor file.
+
+The slice's own gates are clean: the **doc + packaging + publication** gates
+(`test_docbuild`, `test_shipped_module_docs`,
+`test_package_member_publication`, `test_component_packaging_closure`)
+read **56 tests, OK**; `test_agent_text_inventory` reads **22 tests, OK**;
+`test_duplicate_definitions` reads **116 OK**. The count pins the slice
+moved are exact (`suite_count_drift` `[]`, `total_drift` `[]`).
+
+**A note on what a wider run bought.** The first repo-gate run was a
+targeted subset of four files, and it read `Ran 86 tests, FAILED
+(failures=4)`. The whole suite reads 756. The subset was not wrong, but it
+could not have seen the two report drifts, because it did not include the
+measurement module. A narrow run answers the question it was asked; it
+does not answer a wider one, and reporting the narrow number as *the* gate
+result would have understated the tree.
 
 ### The ratchets this slice's own module moved
 
 Shipping `memory_tool_gate` moved the runtime's installed surface by one,
-and **six** ratchets pin that number across two components. All six were
+and **five** ratchets pin that number across two components. All five were
 re-measured and updated, each with a comment naming the slice that moved
-it:
+it. (A **sixth** file was edited in the same commit — `tests/docbuild.py` —
+but that is the documentation decision, not a count ratchet. The count it
+pins is a list membership, not a number.)
 
 | file | was | now |
 |---|---|---|
@@ -262,8 +297,8 @@ it:
 | `components/.../tests/test_runtime_data_files.py` | 1615 | 1616 |
 
 The prior slice's note about this is worth repeating: the count is pinned in
-**more places than the slice that moved it reads**. Five of the six live
-outside the file the slice edits.
+**more places than the slice that moved it reads**. Two of the five live
+outside the runtime component, in the repo's top-level `tests/`.
 
 The module also needed a **documentation decision** — `tests/docbuild.py`'s
 `MANIFEST` names every published module, and an installed module with no
