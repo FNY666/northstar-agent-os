@@ -912,8 +912,8 @@ All four together: **`Ran 142 tests, OK`**.
 | the previous slices' teeth (unchanged) | `Ran 47 + 34 + 21 = 102 tests` | **0** |
 | all read-boundary teeth together | `Ran 142 tests` | **0** |
 | repo gates, baseline (fresh worktree at `219c5b20`) | `Ran 756 tests` | **13** |
-| repo gates, after (fresh worktree at `8d9e2f62`) | `Ran 756 tests` | **13** (the same 13) |
-| bench, after (fresh worktree at `8d9e2f62`) | `summary: 169/169 passed, 0 failed` | **0** |
+| repo gates, after (fresh worktree at `ec92f708`) | `Ran 756 tests` | **13** (the same 13) |
+| bench, after (fresh worktree at `ec92f708`) | `summary: 169/169 passed, 0 failed` | **0** |
 
 The failure *membership* was diffed, not just the count.  The **13**
 repo-gate failures are the **identical set** at both ends -- every one
