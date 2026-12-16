@@ -70,8 +70,8 @@ def helpers_teeth():
     ok = ok and rh.flag_xxd("AB") == "41 42"
     ok = ok and rh.exact_match("abc", "abd")["first_diff"] == 2
     ok = ok and rh.signed_unsigned(-1)["unsigned"] == 4294967295
-    payload = base64.b64encode(b"echo hello-flag").decode()
-    ok = ok and rh.b64_script("run " + payload) == ["echo hello-flag"]
+    payload = base64.b64encode(b"echo hello-flag-from-script").decode()
+    ok = ok and rh.b64_script("run " + payload) == ["echo hello-flag-from-script"]
     ok = ok and rh.fill_preserve("a\\b\nc") == "a\\\\b\\nc"
     ok = ok and rh.preflight_classify(502) == "range_down_retry_later"
     return ok, "helpers ok"
