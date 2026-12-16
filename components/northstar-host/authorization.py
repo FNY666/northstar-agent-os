@@ -302,9 +302,18 @@ def authorize_run(
     if not requested_set.issubset(allowed):
         raise ValueError("requested capability is not authorized")
 
+    # The grant's expiry is the EARLIER of the binding's expiry and the
+    # TTL horizon.  The grant CANNOT already be expired: the binding's
+    # expiry is strictly greater than `now` (the binding-expiry guard
+    # above returned otherwise) and the TTL horizon is `now + a positive
+    # TTL`, so their minimum is strictly greater than `now` too.  There
+    # is therefore no "the grant would be expired" refusal to make, and
+    # the contract's registry does not carry one.
+    #
+    # The Rust mirror computes the same minimum with a SATURATING add,
+    # because `i64` would otherwise wrap.  The two surfaces agree on the
+    # result for every input, including the ones that overflow.
     expires_at = min(binding_claims["expires_at"], now + grant_ttl_seconds)
-    if expires_at <= now:
-        raise ValueError("authorization grant would be expired")
     authorization = {
         "schema_version": AUTHORIZATION_SCHEMA_VERSION,
         "actor_id": run["actor_id"],

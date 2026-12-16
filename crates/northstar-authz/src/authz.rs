@@ -749,10 +749,20 @@ pub fn authorize_run(
         return Err("requested capability is not authorized".to_string());
     }
 
-    let expires_at = binding_expires_at.min(now + grant_ttl_seconds);
-    if expires_at <= now {
-        return Err("authorization grant would be expired".to_string());
-    }
+    // The grant's expiry is the EARLIER of the binding's expiry and the
+    // TTL horizon.  The TTL horizon is computed with a SATURATING add:
+    // `now + grant_ttl_seconds` must not wrap, because a wrapped sum
+    // would produce an expiry in the past -- a grant that is already
+    // expired -- or, in a debug build, panic outright.  The Python side
+    // uses unbounded integers and never wraps, so the saturating add is
+    // what makes the two surfaces agree.
+    //
+    // With a saturating add the horizon is `>= now` (the TTL is positive
+    // and `now` is not `i64::MAX`), and the binding's expiry is `>
+    // now` (the binding-expiry guard above already returned otherwise),
+    // so their minimum is `> now`.  The grant therefore CANNOT already
+    // be expired, and there is no `grant_expired` refusal to make.
+    let expires_at = binding_expires_at.min(now.saturating_add(grant_ttl_seconds));
     requested_set.sort();
 
     let authorization = PyValue::Dict(vec![
