@@ -31,10 +31,17 @@ use std::fmt::Write as _;
 pub enum Json {
     Null,
     Bool(bool),
-    /// A signed integer.  The contract's payloads carry integer counts and
-    /// expiry stamps; a float would render differently in CPython and in
-    /// Rust, so it is not representable here.
+    /// A signed integer that fits in 64 bits.  The contract's payloads
+    /// carry integer counts and expiry stamps; a float would render
+    /// differently in CPython and in Rust, so it is not representable
+    /// here.
     Int(i64),
+    /// A signed integer of ANY width.  CPython's `int` is unbounded, so
+    /// a payload can carry a value that does not fit in an `i64`; a
+    /// parser that refused it would silently skip the whole case.  The
+    /// crate therefore carries the exact value and renders it the way
+    /// CPython does.
+    BigInt(crate::pyvalue::PyInt),
     Str(String),
     Array(Vec<Json>),
     /// An object.  Insertion order is irrelevant: the canonical form sorts
@@ -143,6 +150,9 @@ impl Json {
             Json::Int(value) => {
                 let _ = write!(out, "{}", value);
             }
+            Json::BigInt(value) => {
+                let _ = write!(out, "{}", value);
+            }
             Json::Str(value) => write_escaped_ascii(value, out),
             Json::Array(items) => {
                 out.push('[');
@@ -175,6 +185,9 @@ impl Json {
             Json::Bool(true) => out.push_str("true"),
             Json::Bool(false) => out.push_str("false"),
             Json::Int(value) => {
+                let _ = write!(out, "{}", value);
+            }
+            Json::BigInt(value) => {
                 let _ = write!(out, "{}", value);
             }
             Json::Str(value) => write_escaped(value, out),
