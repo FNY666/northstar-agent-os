@@ -201,16 +201,36 @@ naive variant.
 | | count | failures |
 |---|---|---|
 | component suite, baseline (fresh worktree at `ccf90d10`) | `Ran 21876 tests` | **4** |
-| component suite, after | `Ran 21876 + 47 = 21923 tests` | **4** (the same 4) |
+| component suite, after (fresh bundle clone at `edf0dc89`) | `Ran 21876 + 47 = 21923 tests` | **3** |
 | the new teeth alone | `Ran 47 tests` | **0** |
 | the naive RED variant | `Ran 47 tests` | **16** |
 | the previous slice's teeth (unchanged) | `Ran 53 tests` | **0** |
+| repo gates, baseline (fresh worktree at `fe4e6799`) | `Ran 756 tests` | **13** |
+| repo gates, after (same clone) | `Ran 756 tests` | **13** (the identical set) |
 | doc + packaging + publication gates | `Ran 56 tests` | **0** for the runtime component |
 
-The **4** failures at both ends are the r8 referee-attribution tests
+The **3** failures at the after end are the r8 referee-attribution tests
 (`test_r8_commit_attribution`, `test_r8_tests_ran_ownership`). They
 are about **other** slices' manifests and fail identically at the
-pre-slice HEAD.
+pre-slice HEAD — the r8 tests run in a clean clone are **3**, and the
+baseline's **4**th was a worktree-dirtiness check that does not fire in
+a clean tree. The **13** repo-gate failures are likewise identical at
+both ends, and **none of the 13 names this slice**: they name
+`agent-text-rules`, `agent-text-measurements`, `duplicate-definitions`
+and `delivery-bundle-hygiene` — other windows' in-flight work.
+
+The referee was also run against **this slice's own** manifest
+(`$HOME_DIR/b173-memory-read-boundary.files`, 13 paths), reproducing the
+referee's own logic: **2** subject-matched commits
+(`2def8f23`, `aa69f084`), **0** manifest violations (every path present
+in HEAD), and all **9** of the shared files' last commit is `2def8f23` —
+this slice's own. The 11 slices the r8 failures name
+(`agent-authorization-boundary`, `bughunter-finding-gate`,
+`compaction-loss-bench`, `completion-proof`,
+`constraint-survival-registry`, `memory-provenance-axis`,
+`merged-tree-review`, `northstar-expand-search-round2`,
+`northstar-expand-search`, `refusal-hold-chain-close`,
+`state-transfer-audit`) are **not** this slice.
 
 The installed surface moved by one: **1617 → 1618 flat**, **1640 →
 1641 installed**. Five ratchets pin that number and all five were
