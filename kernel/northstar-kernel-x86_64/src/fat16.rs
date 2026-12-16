@@ -79,7 +79,7 @@ pub trait SectorDevice {
 }
 
 pub(crate) fn valid_sector_transfer(lba: u32, capacity: u32, bytes: usize) -> Option<usize> {
-    if bytes % SECTOR_SIZE != 0 {
+    if !bytes.is_multiple_of(SECTOR_SIZE) {
         return None;
     }
     let count = bytes / SECTOR_SIZE;
@@ -272,7 +272,7 @@ impl CachedVolume<'_> {
     ) -> Result<usize, Error<D::Error>> {
         if metadata_scratch.len() < SECTOR_SIZE
             || metadata_scratch.len() > MAX_WRITE_BYTES
-            || metadata_scratch.len() % SECTOR_SIZE != 0
+            || !metadata_scratch.len().is_multiple_of(SECTOR_SIZE)
         {
             return Err(Error::WriteTooLarge);
         }
@@ -777,7 +777,7 @@ impl Volume {
         let mut sector = [0u8; SECTOR_SIZE];
         cache.read(self, device, directory_lba, &mut sector)?;
         let offset = usize::from(directory_offset);
-        if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+        if offset > SECTOR_SIZE - 32 || !offset.is_multiple_of(32) {
             return Err(Error::InvalidGeometry);
         }
         let original = sector;
@@ -994,7 +994,7 @@ impl Volume {
         let mut directory = [0u8; SECTOR_SIZE];
         cache.read(self, device, file.directory_lba, &mut directory)?;
         let entry_offset = usize::from(file.directory_offset);
-        if entry_offset > SECTOR_SIZE - 32 || entry_offset % 32 != 0 {
+        if entry_offset > SECTOR_SIZE - 32 || !entry_offset.is_multiple_of(32) {
             return Err(Error::InvalidGeometry);
         }
         let current_entry = &directory[entry_offset..entry_offset + 32];
@@ -1010,7 +1010,7 @@ impl Volume {
 
         self.write_file_data(device, &clusters[..needed_clusters], offset, input)?;
 
-        if let Err(error) = self.commit_fat_append_io(
+        self.commit_fat_append_io(
             device,
             cache,
             &additional[..additional_count],
@@ -1021,9 +1021,7 @@ impl Volume {
             },
             rollback_tail,
             metadata_scratch.as_deref_mut(),
-        ) {
-            return Err(error);
-        }
+        )?;
 
         let mut directory_update = directory;
         let entry = &mut directory_update[entry_offset..entry_offset + 32];
@@ -1055,7 +1053,7 @@ impl Volume {
                     cache,
                     &additional[..additional_count],
                     rollback_tail,
-                    metadata_scratch.as_deref_mut(),
+                    metadata_scratch,
                 );
             }
             return Err(error);
@@ -1082,7 +1080,7 @@ impl Volume {
         if file.directory_lba < self.root_start
             || file.directory_lba >= self.root_start + self.root_dir_sectors
             || usize::from(file.directory_offset) > SECTOR_SIZE - 32
-            || usize::from(file.directory_offset) % 32 != 0
+            || !usize::from(file.directory_offset).is_multiple_of(32)
         {
             return Err(Error::UnsupportedOperation);
         }
@@ -1261,7 +1259,7 @@ impl Volume {
         let mut found = 0usize;
         let mut copies = [[0u8; SECTOR_SIZE]; 2];
         for sector_index in 0..self.sectors_per_fat {
-            for copy in 0..self.fat_count as usize {
+            for (copy, sector) in copies[..self.fat_count as usize].iter_mut().enumerate() {
                 let lba = self
                     .fat_start
                     .checked_add(
@@ -1271,7 +1269,7 @@ impl Volume {
                     )
                     .and_then(|start| start.checked_add(sector_index))
                     .ok_or(Error::InvalidGeometry)?;
-                cache.read(self, device, lba, &mut copies[copy])?;
+                cache.read(self, device, lba, sector)?;
             }
             let first_cluster = sector_index * (SECTOR_SIZE as u32 / 2);
             for index in 0..SECTOR_SIZE / 2 {
@@ -1315,13 +1313,7 @@ impl Volume {
         })();
         if let Err(error) = staged {
             cache.clear();
-            self.rollback_fat_append_io(
-                device,
-                cache,
-                new_clusters,
-                old_tail,
-                scratch.as_deref_mut(),
-            );
+            self.rollback_fat_append_io(device, cache, new_clusters, old_tail, scratch);
             return Err(error);
         }
         Ok(())
@@ -1353,7 +1345,7 @@ impl Volume {
                 for &cluster in new_clusters.iter().rev() {
                     self.set_fat_entry_io(device, cache, cluster, 0)?;
                 }
-                self.commit_fat_batch_io(device, cache, scratch.as_deref_mut())
+                self.commit_fat_batch_io(device, cache, scratch)
             })();
             cache.clear();
         }
@@ -1788,7 +1780,7 @@ impl Volume {
 
 fn short_name<E>(path: &str) -> Result<[u8; 11], Error<E>> {
     let bytes = path.as_bytes();
-    if bytes.is_empty() || bytes.iter().any(|byte| !byte.is_ascii()) {
+    if bytes.is_empty() || !bytes.is_ascii() {
         return Err(Error::InvalidPath);
     }
     let mut result = [b' '; 11];

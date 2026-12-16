@@ -18,7 +18,7 @@ pub const E820_STATUS_OVERFLOW: u32 = 2;
 pub const E820_STATUS_MALFORMED: u32 = 3;
 
 const BITMAP_WORD_BITS: usize = u64::BITS as usize;
-const BITMAP_WORDS: usize = (FRAME_COUNT + BITMAP_WORD_BITS - 1) / BITMAP_WORD_BITS;
+const BITMAP_WORDS: usize = FRAME_COUNT.div_ceil(BITMAP_WORD_BITS);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct E820Header {
@@ -441,8 +441,7 @@ impl FrameAllocator {
     }
 
     pub fn frame_index(physical_address: u64) -> Option<usize> {
-        if physical_address < FRAME_POOL_START
-            || physical_address >= FRAME_POOL_END
+        if !(FRAME_POOL_START..FRAME_POOL_END).contains(&physical_address)
             || physical_address & (PAGE_SIZE as u64 - 1) != 0
         {
             return None;

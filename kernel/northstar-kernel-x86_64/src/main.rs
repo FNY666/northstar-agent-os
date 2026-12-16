@@ -1023,8 +1023,7 @@ unsafe fn map_user_page(
     segment_flags: u32,
     nx_enabled: bool,
 ) -> bool {
-    if virtual_address < USER_BASE
-        || virtual_address >= USER_BASE + USER_WINDOW_SIZE
+    if !(USER_BASE..USER_BASE + USER_WINDOW_SIZE).contains(&virtual_address)
         || virtual_address & (PAGE_SIZE as u64 - 1) != 0
         || physical_page as u64 & (PAGE_SIZE as u64 - 1) != 0
     {
@@ -1046,7 +1045,7 @@ fn resolve_demand_zero_page(
     fault_address: u64,
     error_code: u64,
 ) -> bool {
-    if runtime.heap_break < USER_HEAP_START || runtime.heap_break > USER_HEAP_END {
+    if !(USER_HEAP_START..=USER_HEAP_END).contains(&runtime.heap_break) {
         return false;
     }
     let Some(page_address) = candidate_page(
@@ -1750,10 +1749,12 @@ fn user_leaf_is_accessible(cr3: u64, address: u64, writable: bool) -> bool {
             return None;
         }
         let address = entry & TABLE_ADDRESS_MASK;
-        (address >= FRAME_POOL_START && address < FRAME_POOL_END).then_some(address)
+        (FRAME_POOL_START..FRAME_POOL_END)
+            .contains(&address)
+            .then_some(address)
     }
 
-    if cr3 & (PAGE_SIZE as u64 - 1) != 0 || cr3 < FRAME_POOL_START || cr3 >= FRAME_POOL_END {
+    if cr3 & (PAGE_SIZE as u64 - 1) != 0 || !(FRAME_POOL_START..FRAME_POOL_END).contains(&cr3) {
         return false;
     }
     let indices = [
@@ -1856,7 +1857,7 @@ fn read_user_path(index: usize, address: u64) -> Result<([u8; 12], usize), i64> 
             return Err(ABI_BAD_ADDRESS);
         }
         if byte[0] == 0 {
-            if offset == 0 || path[..offset].iter().any(|value| !value.is_ascii()) {
+            if offset == 0 || !path[..offset].is_ascii() {
                 return Err(ABI_INVALID_ARGUMENT);
             }
             return Ok((path, offset));
@@ -3370,7 +3371,7 @@ fn install_tss_and_idt() {
         let idt_ptr = addr_of_mut!(IDT).cast::<IdtEntry>();
         let stubs = addr_of!(isr_stub_table).cast::<u64>();
         for vector in 0..256usize {
-            let handler = stubs.add(vector).read() as u64;
+            let handler = stubs.add(vector).read();
             let attributes = if vector as u64 == IDT_SYSCALL_VECTOR {
                 0xee
             } else {

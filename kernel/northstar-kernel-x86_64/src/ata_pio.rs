@@ -405,7 +405,7 @@ pub(crate) fn read_sectors(lba: u32, buffer: &mut [u8]) -> Result<(), AtaError> 
         return Err(AtaError::NotInitialized);
     }
     validate_lba_range(lba, buffer.len() / 512, sector_count)?;
-    if buffer.len() % 512 != 0 {
+    if !buffer.len().is_multiple_of(512) {
         return Err(AtaError::InvalidTransfer);
     }
     read_sectors_locked(lba, buffer, buffer.len() / 512)
@@ -437,7 +437,7 @@ pub(crate) fn write_sectors_deferred(lba: u32, buffer: &[u8]) -> Result<(), AtaE
         return Err(AtaError::NotInitialized);
     }
     validate_lba_range(lba, buffer.len() / 512, sector_count)?;
-    if buffer.len() % 512 != 0 {
+    if !buffer.len().is_multiple_of(512) {
         return Err(AtaError::InvalidTransfer);
     }
     let flush_supported = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() };
