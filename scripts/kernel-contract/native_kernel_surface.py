@@ -346,6 +346,8 @@ fn boot_seeded(seed_text: &str) -> Kernel {
     let mut next_task_id: u32 = 2;
     let mut next_principal_id: u32 = 2;
     let mut next_ipc_sequence: u64 = 1;
+    let mut task_count: Option<usize> = None;
+    let mut principal_count: Option<usize> = None;
     let mut any = false;
     for pair in seed_text.split(',') {
         let pair = pair.trim();
@@ -378,11 +380,40 @@ fn boot_seeded(seed_text: &str) -> Kernel {
                 }
                 Err(_) => panic!("seed_next_ipc_sequence_is_not_a_u64"),
             },
+            "principal_count" => match value.parse::<usize>() {
+                Ok(parsed) => {
+                    principal_count = Some(parsed);
+                    any = true;
+                }
+                Err(_) => panic!("seed_principal_count_is_not_a_usize"),
+            },
+            "task_count" => match value.parse::<usize>() {
+                Ok(parsed) => {
+                    task_count = Some(parsed);
+                    any = true;
+                }
+                Err(_) => panic!("seed_task_count_is_not_a_usize"),
+            },
             other => panic!("seed_{}_is_not_a_known_counter", other),
         }
     }
     if !any {
         return Kernel::boot();
+    }
+    // The TABLE COUNTS are a separate constructor from the identifier
+    // counters, because they are a different kind of construction: the
+    // identifier counters guard an ARITHMETIC overflow, while the table
+    // counts guard a CAPACITY check.  A kernel seeded on both would be a
+    // state no real kernel can reach, so the harness refuses to
+    // construct one.
+    if task_count.is_some() || principal_count.is_some() {
+        if next_task_id != 2 || next_principal_id != 2 || next_ipc_sequence != 1 {
+            panic!("seed_table_counts_cannot_be_combined_with_identifier_counters");
+        }
+        return Kernel::boot_with_counts(
+            task_count.unwrap_or(1),
+            principal_count.unwrap_or(1),
+        );
     }
     Kernel::boot_with_identifiers(next_task_id, next_principal_id, next_ipc_sequence)
 }
@@ -555,6 +586,36 @@ SEEDED_BOOT_BODY = """
         kernel.next_ipc_sequence = next_ipc_sequence;
         kernel
     }
+
+    /// TEST-ONLY: boot a kernel whose TABLE COUNTS are seeded.
+    ///
+    /// The `principal_table_full` refusal is a CAPACITY check on
+    /// `principal_count`, not an arithmetic one, so no identifier counter
+    /// can reach it: the task table always fills first, because
+    /// `CreateTask` checks `task_count` before `principal_count` and
+    /// every live principal is held by at least one live task.  That is
+    /// the proof the contract records.
+    ///
+    /// This constructor makes the proof MACHINE-CHECKED rather than
+    /// argued: it lets a case drive `principal_count` to the capacity
+    /// without filling the task table, so the kernel's own principal
+    /// check fires and answers BY NAME.  It also lets a case fill BOTH
+    /// tables, which shows the ORDER of the two checks is observable
+    /// rather than merely asserted: the task check fires first, and the
+    /// kernel answers `task_table_full`.
+    ///
+    /// The refusals are the KERNEL's own, not the harness's; the harness
+    /// only supplies a kernel in a state a real one could never reach.
+    ///
+    /// As with `boot_with_identifiers`, this exists ONLY in the
+    /// harness's scratch copy of the core.  No production limit is
+    /// changed and the kernel branch is never modified.
+    pub fn boot_with_counts(task_count: usize, principal_count: usize) -> Self {
+        let mut kernel = Self::boot();
+        kernel.task_count = task_count;
+        kernel.principal_count = principal_count;
+        kernel
+    }
 """
 
 #: The names of the counters a case may seed, and the type each one has.
@@ -564,6 +625,8 @@ SEED_FIELDS: dict[str, str] = {
     "next_task_id": "u32",
     "next_principal_id": "u32",
     "next_ipc_sequence": "u64",
+    "task_count": "usize",
+    "principal_count": "usize",
 }
 
 
