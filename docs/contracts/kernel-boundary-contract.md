@@ -364,7 +364,7 @@ The registry is the contract's centre.  Codes are stable identifiers:
 | `invalid_task_state` | the target task is not in a state that allows the operation | S3 |
 | `root_protected` | the operation targets the OS root task, which is protected | S3 |
 | `task_table_full` | the fixed-capacity task table is exhausted | S3 |
-| `principal_table_full` | the fixed-capacity principal table is exhausted | S3 |
+| `principal_table_full` | the fixed-capacity principal table is exhausted | S3 — **unreachable by construction**; the proof is §8.4.1 |
 | `identifier_exhausted` | the identifier space is exhausted | S3 |
 | `audit_full` | the bounded audit ledger is exhausted; the kernel fails closed | S3 |
 | `ipc_queue_full` | the target's mailbox is full | S3 |
@@ -563,14 +563,14 @@ independent of how many cases were undecided.
 
 ### 8.2 The three surfaces, measured
 
-The vector file holds **167** cases: 69 authored against the native
-kernel and 98 against the host surfaces.
+The vector file holds **185** cases: 72 authored against the native
+kernel and 113 against the host surfaces.
 
 | Surface | Adapter | Cases answered | Undecided |
 |---------|---------|----------------|-----------|
-| `python-host` | `scripts/kernel-contract/python_surface.py` | 98 | 69 (the kernel's) |
-| `rust-authz` | `crates/northstar-authz/examples/conformance.rs` | 98 | 69 (the kernel's) |
-| `native-kernel` | `scripts/kernel-contract/native_kernel_surface.py` | 69 | 98 (the host's) |
+| `python-host` | `scripts/kernel-contract/python_surface.py` | 113 | 72 (the kernel's) |
+| `rust-authz` | `crates/northstar-authz/examples/conformance.rs` | 113 | 72 (the kernel's) |
+| `native-kernel` | `scripts/kernel-contract/native_kernel_surface.py` | 72 | 113 (the host's) |
 
 The native kernel now answers a case for **each of its fourteen
 operations**, with an accept case and refusal cases per operation.  To
@@ -653,7 +653,17 @@ specific case, reported as a mismatch, with the expected code shown.
 | `seam-accepted-unknown-version` | `python-host` | the host-admission SEAM accepts an unsupported contract version instead of refusing it by name | `python-host / seam.host-admission-refuses-an-unknown-version` |
 | `seam-mutated-reason-code` | `python-host` | the host-admission SEAM answers a binding refusal with `token_malformed` instead of `json_invalid` | `python-host / seam.host-admission-refuses-a-binding-without-json-payload` |
 | `seam-accepted-unknown-version-rust` | `rust-authz` | the Rust host-admission SEAM accepts an unsupported contract version instead of refusing it by name | `rust-authz / seam.host-admission-refuses-an-unknown-version` |
-| `grant-ttl-overflow-wraps` | `rust-authz` | the grant's TTL horizon is computed with a wrapping add, so the Rust surface refuses where the Python side accepts | `rust-authz / operation.authorize-run-ttl-overflow-is-capped-by-the-binding` |
+| `grant-ttl-horizon-wraps` | `rust-authz` | the grant's TTL horizon is computed with a bounded 64-bit add, so the grant it makes is not a grant and the seam refuses what the Python side accepts | `rust-authz / seam.host-admission-with-an-extreme-ttl-horizon.accepts` |
+| `unseeded-counter-typo` | `native-kernel` | the driver stores the seeded PRINCIPAL count into the TASK count's slot, so the seeded case runs against an unseeded kernel and answers `task_table_full` | `native-kernel / kernel.principal-table-full-is-the-kernels-own-refusal-when-only-the-principal-table-is-full` |
+
+And one **runner** tooth, which is a different kind of break: it breaks
+the **runner's own bookkeeping** rather than a surface's answer, so it
+proves that the suite's classification of a dead surface is itself
+load-bearing.
+
+| Runner tooth | Break | Caught by |
+|--------------|-------|-----------|
+| `dead-surface-counted-as-undecided` | the runner counts a surface that DIED as undecided rather than as a mismatch, so a dead surface is indistinguishable from an unimplemented operation | the classification changed: `0 pass, 0 mismatch, 185 undecided` and exit 0, where the correct runner reports `0 pass, 185 mismatch, 0 undecided` and exit 1 |
 
 After each tooth the source is restored and the suite is run again.  The
 restore is checked by **MD5 digest**, not by eye: the harness records the
@@ -662,8 +672,8 @@ compares the digest after the restore with the one before the tooth.
 The working tree is then compared digest by digest against the snapshot
 taken before any tooth ran.
 
-The twelve teeth are **12/12 caught by name** (the runner names the exact
-mismatched case and the expected code) and **12/12 restored
+The fourteen teeth are **14/14 caught by name** (the runner names the exact
+mismatched case and the expected code) and **14/14 restored
 byte-exactly** (MD5 before == MD5 after), with the suite green again
 after every restore.
 
@@ -675,12 +685,47 @@ because a single flipped mapping would only prove that one arm is
 load-bearing.
 
 **The Rust surface is built in RELEASE mode, and that is not a
-detail.**  A debug build has overflow checks on, so the arithmetic
-overflow that `grant-ttl-overflow-wraps` reintroduces PANICS the
-surface: the process dies before it can answer, and the runner reports
-a surface failure rather than a mismatch against the case that should
-have caught it.  A release build is also the configuration the crate
-ships in, so it is the one worth measuring.
+detail.**  A debug build has overflow checks on, so an arithmetic
+overflow PANICS the surface: the process dies before it can answer, and
+the runner reports a **named surface failure** rather than a mismatch
+against the case that should have caught it.  A release build is also
+the configuration the crate ships in, so it is the one worth measuring.
+§8.6 proves the parity guard rather than asserting it.
+
+### 8.3.1 The debug/release parity guard
+
+`scripts/kernel-contract/parity_guard.py` proves the claim the previous
+paragraph makes.  It copies the crate into a scratch directory, mutates
+the copy's TTL horizon to a **bounded 64-bit add** — the shape the
+CONTRACT-03 defect had — and builds it **twice**: once in release, once
+in debug.  The working tree is never modified.
+
+The two runs must differ in exactly one way:
+
+| Build | What the runner reports |
+|-------|-------------------------|
+| **release** (the shipped artefact path) | the surface **answers**: `110 pass, 3 mismatch, 72 undecided`, exit 1, and the seam case is reported **by name** — so the mutant's effect is *visible* rather than fatal |
+| **debug** (the same source, overflow checks on) | the surface **dies**: `surface_failed:rust-authz(exit=101)`, carrying the panic's own diagnostics (`attempt to add with overflow`), and `0 pass, 185 mismatch, 0 undecided` |
+
+The debug row is the one that matters.  Every case the dead surface owns
+is counted as a **mismatch** — never as a pass, and **never as an
+undecided**.  An undecided case reads as "nobody implemented this
+operation", which is exactly the confusion that hid the wrapping-add
+bug: a surface that dies on the overflow would have looked like a
+surface that simply lacks the operation.  The runner's
+`SurfaceFailure` carries the surface's own stderr, so the report names
+the *cause* and not merely the fact of the death.
+
+A command that could not even be **started** — a missing binary, a file
+that is not executable — is a different death, and it is named
+differently: `surface_failed:<command>(could_not_start:<Exception>)`.
+It is still a mismatch, not an undecided.
+
+The runner reaches a debug build only through
+`NORTHSTAR_RUST_CONFORMANCE_BIN`, a pointer to a binary.  The runner
+never *builds* a debug binary itself: the release build is the shipped
+artefact path, and a runner that quietly swapped in a debug build would
+be measuring a different thing than it claims.
 
 ### 8.4 The seeded construction
 
@@ -719,6 +764,94 @@ The refusal is the kernel's own: it comes out of the kernel's
 `checked_add(...).ok_or(KernelError::IdentifierExhausted)`, not from the
 harness.
 
+#### 8.4.1 The table counts, and the `principal_table_full` proof
+
+`principal_table_full` is a **different kind** of refusal from
+`identifier_exhausted`, and the difference decides how it must be
+proved.
+
+* `identifier_exhausted` is an **arithmetic** guard on a counter, so a
+  seeded counter reaches it.  The proof is "seed it and watch the
+  kernel's own `checked_add` fire".
+* `principal_table_full` is a **capacity** guard on a count.  The count
+  is only ever incremented by the same operation that increments the
+  task count, so **no counter reaches it** and no identifier seed can
+  help.
+
+So the harness injects a **second** test-only constructor, for the
+kernel's two table counts:
+
+```rust
+pub fn boot_with_counts(task_count: usize, principal_count: usize) -> Self { ... }
+```
+
+and the proof is **the check ORDER, measured** — three cases, none of
+which asserts the conclusion:
+
+| Case | Seed | The kernel answers | What it shows |
+|------|------|--------------------|----------------|
+| `kernel.principal-table-full-is-unreachable-because-the-task-table-fills-first` | none; 63 `CreateTask` calls in the setup | `task_table_full` | the task table fills first, and the principal check is never reached |
+| `kernel.principal-table-full-the-task-check-fires-first-when-both-are-full` | `task_count = 64, principal_count = 64` | `task_table_full` | with **both** tables full, the **task** check still fires first — the order is observable, not argued |
+| `kernel.principal-table-full-is-the-kernels-own-refusal-when-only-the-principal-table-is-full` | `principal_count = 64` | `principal_table_full` | the refusal is the **kernel's own**, reached by the seeded construction, and it is a *distinct* refusal from `task_table_full` |
+
+The third case is what makes the first two meaningful: without it,
+`task_table_full` and `principal_table_full` would be the same answer
+and the order could not be told apart.  The two constructors cannot be
+combined — a kernel seeded on both an identifier counter and a table
+count is a state no real kernel can reach, and the driver refuses to
+construct one (`seed_table_counts_cannot_be_combined_with_identifier_counters`).
+
+**The registry row** for `principal_table_full` (§5.1) carries the
+reference to this proof, so a reader who finds the code in the registry
+can find the measurement that says why it is unreachable.
+
+### 8.4.2 The overflow arithmetic audit
+
+Every arithmetic site on a time, TTL or counter value was enumerated
+across `crates/northstar-authz` and its Python host mirror, and each
+one was given a disposition.  The sites, and what each became:
+
+| # | Site | Python | Rust before | Disposition |
+|---|------|--------|-------------|-------------|
+| 1 | `authorize_run`: `now` type check | `isinstance(now, int) and not isinstance(now, bool)` | **absent from the crate** — the ADAPTER coerced with `.unwrap_or_default()`, so a bool/string/null `now` silently became `0` | **moved INTO the crate**, so the library owns the contract and the adapter cannot coerce around it |
+| 2 | `authorize_run`: `grant_ttl_seconds` type check | `isinstance(..., int) and not isinstance(..., bool)` | **absent from the crate** — same coercion | **moved INTO the crate** |
+| 3 | `authorize_run`: TTL positivity | `grant_ttl_seconds <= 0` | `i64 <= 0` | exact, on the unbounded integer |
+| 4 | `authorize_run`: the TTL horizon | `now + grant_ttl_seconds` | `i64::saturating_add` — a correction for wrapping, but still a **BOUND** | **exact unbounded sum** on `PyInt` |
+| 5 | `authorize_run`: the grant's expiry | `min(binding.expires_at, now + ttl)` | `i64::min` on the saturated sum | **exact** minimum on `PyInt` |
+| 6 | `authorize_run`: binding expiry | `now >= binding.expires_at` | `i64 >= i64` | **exact** comparison on `PyInt` |
+| 7 | `verify_authorization`: `now` type check | `isinstance(now, int) and not isinstance(now, bool)` | **absent from the crate** | **moved INTO the crate** |
+| 8 | `verify_authorization`: expiry | `now >= authorization["expires_at"]` | `i64 >= i64` | **exact** comparison on `PyInt` |
+| 9 | `verify_binding`: `now` type check | `isinstance(now, int) and not isinstance(now, bool)` | **absent from the crate** | **moved INTO the crate** |
+| 10 | `verify_binding`: expiry | `now >= binding["expires_at"]` | `i64 >= i64` | **exact** comparison on `PyInt` |
+| 11 | `validate_authorization` / `validate_binding`: `expires_at` | `isinstance(..., int) and not isinstance(..., bool)`, then `<= 0` | `i64` | **exact** positivity on `PyInt` |
+| 12 | `validate_run_request`: `timeout_ms` | `isinstance(..., int)`, then `MIN <= t <= MAX` | `i64` bounds | **exact** bounds on `PyInt` |
+
+**The root cause was one decision, not twelve.**  The crate modelled a
+Python integer as an `i64`, and every divergence above follows from
+that.  The fix was to model it as CPython actually models it:
+`PyInt`, an **unbounded** sign-and-magnitude integer (base-1e9 limbs),
+with an exact `add`, an exact `compare`, and an exact `min_of`.  The
+crate's own JSON parser now produces `PyInt` for an integer of **any**
+width, and a **float** is parsed as a distinct JSON number form — so a
+float payload is a value the validators refuse **by name**, not a
+document-parse failure that makes the case a **silent skip**.
+
+That last point was the original hiding place, and it is worth stating
+plainly: before the fix, `text.parse::<i64>()` returned `Err` on an
+integer outside `i64`, the parser returned `None`, the document failed
+to parse, and the conformance adapter **skipped the case silently**.
+The runner counted it **undecided** — indistinguishable from an
+operation nobody implemented.  A silent skip is not a small defect: it
+removes the case from the measurement entirely.
+
+**The extremes are now measured, on both surfaces.**  Fourteen new cases
+drive `now` and `grant_ttl_seconds` to `i64::MAX`, `i64::MIN`, `10**30`,
+a bool, a float, a string and `null`, plus a seam case that observes the
+horizon's **value** end to end.  Before the fix, **9 of 16** of the
+extreme probes diverged between the two surfaces (the Rust side either
+silently skipped or silently coerced).  After the fix, **all 16 agree**,
+and the whole suite is **185 cases, 3 surfaces, 0 mismatches**.
+
 ---
 
 ## 9. What this contract does NOT do
@@ -753,6 +886,13 @@ harness.
     table therefore always fills first.  Measured: 63 `CreateTask`
     calls end in `task_table_full`; `principal_table_full` cannot be
     produced by any dispatch sequence.
+    **This is now PROVEN, not argued, and the proof is in §8.4.1.**
+    Because the refusal is a *capacity* check on a count rather than an
+    *arithmetic* one, no identifier counter can reach it — so the
+    proof is not a seed, it is the **check order**: with both tables at
+    capacity the kernel still answers `task_table_full`, and with only
+    the principal table at capacity the kernel's own
+    `principal_table_full` comes out.  Two counters, one proof.
   * `identifier_exhausted` — the three counters it guards are bounded by
     the fixed-capacity tables, so no dispatch sequence can overflow them
     in production.  It **is** now exercised, through the harness's
@@ -769,11 +909,25 @@ harness.
   computed the horizon with a wrapping `i64` add, so on an overflowing
   input it refused where the Python side accepted — the two surfaces
   disagreed, and the Rust *debug* build panicked outright.  The horizon
-  is now computed with a saturating add, and a conformance case pins
-  the agreeing behaviour.
+  was first corrected with a saturating add, and CONTRACT-04 then
+  corrected the saturating add too, because **a saturating add is
+  still a bound**: at `now == i64::MAX` the saturated sum and Python's
+  unbounded sum differ.  The horizon is now computed with an **exact
+  unbounded** sum, and a conformance case pins the agreeing behaviour
+  (§8.4.2).
 * It does **not** wire `crates/northstar-authz` into the live host.  The
   Rust surface is exercised only through its `examples/conformance.rs`
   adapter; the Python host is still the one the runtime runs.
+* It does **not** exercise the pinned toolchain.  The kernel branch
+  pins Rust `1.97.1` and the target `x86_64-unknown-none`; the
+  conformance surface compiles the kernel core with the **local**
+  `rustc` (`--edition=2024`) for the host target.  The pinned
+  toolchain, the bare-metal target, and the QEMU cold-boot are **not**
+  exercised by this contract, and nothing here should be read as
+  evidence about them.
+* It does **not** prove the runner can drive a **live** host.  Every
+  surface is driven offline, through an adapter, with fixtures.  The
+  q5 DO-NOT-ADMIT row is unchanged (§9, below).
 * It does **not** merge the two Rust kernels.  The native
   `kernel/northstar-kernel-core` and `crates/northstar-authz` remain
   separate trees; the contract binds them through the shared vocabulary
@@ -794,3 +948,4 @@ harness.
 | `northstar.kernel.contract.v1` | initial: three surfaces, the reason-code registry, the version and unknown-field rules, the ordering rule, the conformance schema and runner |
 | `northstar.kernel.contract.v1` (CONTRACT-02) | 72 → 156 vectors: all 14 kernel operations with accept and refusal cases, the 8 host operations the operation table already named, two new registry codes (`authorization_expired`, `schema_version_malformed`), the stateful-kernel adapter (setup steps + kernel-issued identifiers), 5 → 7 teeth, and the per-operation grouping of undecided cases |
 | `northstar.kernel.contract.v1` (CONTRACT-03) | 156 → 167 vectors: the kernel's `identifier_exhausted` exercised through a test-only seeded construction (§8.4), the `host_admission` seam on both host surfaces (§8.5), the removal of the unreachable `grant_expired` refusal **together with** the saturating-add fix that made the two surfaces agree, 7 → 12 teeth, and a release-mode Rust build so an arithmetic overflow is a mismatch rather than a panic |
+| `northstar.kernel.contract.v1` (CONTRACT-04) | 167 → 185 vectors: the overflow-divergence class closed — the crate's integers are now **unbounded** (`PyInt`), the `now`/TTL type checks moved from the adapter **into the crate**, and fourteen extreme-value cases drive both host surfaces over `i64::MAX`, `i64::MIN`, `10**30`, a bool, a float, a string and `null` (§8.4.2); `principal_table_full` **proven** unreachable by construction through the measured check order (§8.4.1) rather than argued; a **debug/release parity guard** that classifies a dead surface as a named surface failure (§8.3.1); 12 → 14 teeth, the two new ones being a wrapping add and an unseeded-counter typo |

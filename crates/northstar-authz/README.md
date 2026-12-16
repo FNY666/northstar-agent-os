@@ -166,17 +166,28 @@ python3 scripts/kernel-contract/run_conformance.py \
 ```
 
 ```
-surface native-kernel  69 pass, 0 mismatch, 98 undecided
-surface python-host    98 pass, 0 mismatch, 69 undecided
-surface rust-authz     98 pass, 0 mismatch, 69 undecided
+surface native-kernel  72 pass, 0 mismatch, 113 undecided
+surface python-host    113 pass, 0 mismatch, 72 undecided
+surface rust-authz     113 pass, 0 mismatch, 72 undecided
 ```
 
 **The Rust surface is built in `--release` mode**, deliberately.  A
 debug build has Rust's overflow checks on, so an arithmetic overflow
 panics the surface process — and a runner that sees a dead process
-reports a *surface failure*, not a *named mismatch*.  A wrong answer
-and a crash are different findings, and only the release build can tell
-them apart.
+reports a *named surface failure*, not a *named mismatch*.  A wrong
+answer and a crash are different findings, and only the release build
+can tell them apart.
+`scripts/kernel-contract/parity_guard.py` **proves** that distinction:
+it builds the same mutated source in both profiles and shows the
+release build answering where the debug build dies and is named.
+
+**The crate's integers are unbounded.**  A Python `int` has no width
+limit, so the crate models one as `PyInt` — a sign-and-magnitude
+integer of base-1e9 limbs with an exact `add`, an exact `compare` and an
+exact `min_of`.  The `now` and `grant_ttl_seconds` **type checks live
+in the crate**, not in the adapter, so the library owns the contract
+and no adapter can coerce a bool or a string into a `0` behind its
+back.
 
 This crate's adapter is `examples/conformance.rs`.  It maps the crate's
 refusals to the contract's **reason codes**; the codes are the contract,
@@ -194,3 +205,8 @@ about `grant_expired` (it was a live divergence between the two host
 surfaces, and a panic in a debug build), and added the `host_admission`
 seam that carries `contract_version` through the host reply surface on
 both authorization surfaces.
+`REPORT-KERNEL-CONTRACT-04.md` for the fourth, which audited every
+arithmetic site on a time/TTL/counter value, closed the
+overflow-divergence class by making the crate's integers unbounded,
+proved `principal_table_full` unreachable by construction through the
+measured check order, and added the debug/release parity guard.
