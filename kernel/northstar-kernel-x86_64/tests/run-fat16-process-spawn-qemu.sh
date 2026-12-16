@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+AS=${NORTHSTAR_X86_AS:-x86_64-linux-gnu-as}
+LD=${NORTHSTAR_X86_LD:-x86_64-linux-gnu-ld}
+OBJCOPY=${NORTHSTAR_X86_OBJCOPY:-x86_64-linux-gnu-objcopy}
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-fat16-process-spawn.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
@@ -26,11 +30,11 @@ parent_elf="$BUILD_DIR/process-parent.elf"
 staging_elf="$BUILD_DIR/staging-user-a.elf"
 child_obj="$BUILD_DIR/process-child.o"
 child_elf="$BUILD_DIR/CHILD.ELF"
-as --64 "$ROOT/src/user_task_a_fat16_process.S" -o "$parent_obj"
-ld -m elf_x86_64 -s -z max-page-size=0x200 -T "$ROOT/user_elf_compact.ld" \
+"$AS" --64 "$ROOT/src/user_task_a_fat16_process.S" -o "$parent_obj"
+"$LD" -m elf_x86_64 -s -z max-page-size=0x200 -T "$ROOT/user_elf_compact.ld" \
   --build-id=none -o "$parent_elf" "$parent_obj"
-as --64 "$ROOT/src/user_task_fat16_process_child.S" -o "$child_obj"
-ld -m elf_x86_64 -s -z max-page-size=0x200 -T "$ROOT/user_elf_compact.ld" \
+"$AS" --64 "$ROOT/src/user_task_fat16_process_child.S" -o "$child_obj"
+"$LD" -m elf_x86_64 -s -z max-page-size=0x200 -T "$ROOT/user_elf_compact.ld" \
   --build-id=none -o "$child_elf" "$child_obj"
 sh "$ROOT/tests/build-fat16-staging-elf.sh" "$staging_elf"
 
@@ -146,8 +150,6 @@ timeout "$TIMEOUT" "$QEMU" \
   -serial "file:$serial" \
   -monitor none \
   -display none \
-  -no-reboot \
-  -no-shutdown \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04
 status=$?
 set -e

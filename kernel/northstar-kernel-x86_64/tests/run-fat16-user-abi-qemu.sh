@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+AS=${NORTHSTAR_X86_AS:-x86_64-linux-gnu-as}
+LD=${NORTHSTAR_X86_LD:-x86_64-linux-gnu-ld}
+OBJCOPY=${NORTHSTAR_X86_OBJCOPY:-x86_64-linux-gnu-objcopy}
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-fat16-user-abi.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
@@ -24,8 +28,8 @@ unset NORTHSTAR_USER_ELF NORTHSTAR_ATA_PIO_TEST NORTHSTAR_TIMER_PREEMPTION_TEST 
   NORTHSTAR_FAT16_BOOT || true
 
 sh "$ROOT/tests/build-fat16-staging-elf.sh" "$STAGING_ELF"
-as --64 "$ROOT/src/user_task_a_fat16_abi.S" -o "$BUILD_DIR/fat16-user-abi.o"
-ld -m elf_x86_64 -s -z max-page-size=0x200 \
+"$AS" --64 "$ROOT/src/user_task_a_fat16_abi.S" -o "$BUILD_DIR/fat16-user-abi.o"
+"$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
   -T "$ROOT/user_elf_compact.ld" --build-id=none \
   -o "$ABI_ELF" "$BUILD_DIR/fat16-user-abi.o"
 
@@ -136,8 +140,6 @@ timeout "$TIMEOUT" "$QEMU" \
   -serial "file:$serial" \
   -monitor none \
   -display none \
-  -no-reboot \
-  -no-shutdown \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04
 status=$?
 set -e
@@ -180,8 +182,6 @@ timeout "$TIMEOUT" "$QEMU" \
   -serial "file:$serial2" \
   -monitor none \
   -display none \
-  -no-reboot \
-  -no-shutdown \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04
 status=$?
 set -e

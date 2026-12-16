@@ -6,7 +6,9 @@
 
 工具链固定为 Rust `1.97.1`，目标为 `x86_64-unknown-none`。还需要 GNU binutils、Python 3、Bash/coreutils 和 QEMU x86 系统模拟器。本目录的 `rust-toolchain.toml` 声明了经过实测的版本和目标；CI 在 x86_64 Ubuntu runner 上直接构建原生目标，不使用 ARM64 原生后端。
 
-统一回归入口覆盖核心策略验证、8 组 Rust 宿主测试和 18 个真实 QEMU 场景：
+构建显式使用 `x86_64-linux-gnu-as`、`x86_64-linux-gnu-ld` 和 `x86_64-linux-gnu-objcopy`，可用 `NORTHSTAR_X86_AS`、`NORTHSTAR_X86_LD`、`NORTHSTAR_X86_OBJCOPY` 指定路径。ARM64 Ubuntu 主机可交叉构建 x86_64 内核，并通过 x86 QEMU TCG 执行验收；当前验证环境为 aarch64 主机、Rust 1.97.1 和 QEMU 8.2.2。ATA 的纯状态/范围测试保留在宿主架构运行，端口汇编和中断守卫仅在 x86_64 编译。该能力不是 ARM64 原生内核或 ARM 硬件后端。
+
+统一回归入口覆盖核心策略验证、8 组 Rust 宿主测试、1 组 QEMU 启动契约测试和 18 个真实 QEMU 场景：
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -14,7 +16,7 @@ sh kernel/northstar-kernel-x86_64/build.sh
 bash kernel/northstar-kernel-x86_64/tests/run-native-suite.sh
 ```
 
-`run-native-suite.sh` 使用独立构建和临时磁盘；每个场景默认有 240 秒上限，超时会清理整个测试进程组及 QEMU。设置 `NORTHSTAR_NATIVE_LOG_DIR` 可保留逐场景日志，设置 `QEMU` 可指定模拟器路径。`.github/workflows/native-kernel.yml` 对 `main` 和 `native/**` push、面向 `main` 的 PR 自动执行，也可手动触发。直接 `run-qemu.sh` 的交互入口不进入批量验收，其默认 shell 路径由 `run-root-shell-qemu.sh` 覆盖。
+`run-native-suite.sh` 使用独立构建和临时磁盘；每个场景默认有 180 秒上限，子 QEMU 默认有 90 秒上限，超时会清理整个测试进程组及 QEMU。可用 `NORTHSTAR_NATIVE_TEST_TIMEOUT` 和 `NORTHSTAR_QEMU_TIMEOUT` 覆盖对应上限。QEMU 启动器使用 `isa-debug-exit` 的正常 guest-shutdown 路径，不传入 `-no-shutdown` 或 `-no-reboot`，因此批量脚本可读取退出码而不等待已关机的模拟器。设置 `NORTHSTAR_NATIVE_LOG_DIR` 可保留逐场景日志，设置 `QEMU` 可指定模拟器路径。契约测试同时验证启动参数、退出端口及内嵌 Python 语法。`.github/workflows/native-kernel.yml` 对 `main` 和 `native/**` push、面向 `main` 的 PR 自动执行，也可手动触发。直接 `run-qemu.sh` 的交互入口不进入批量验收，其默认 shell 路径由 `run-root-shell-qemu.sh` 覆盖。
 
 以下命令仍可单独运行：
 

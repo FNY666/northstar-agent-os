@@ -47,7 +47,11 @@ if [ "$FAT16_BOOT_BUILD" = 1 ]; then
   BIOS_STAGE_USER_ELF=0
 fi
 
-for tool in cargo rustc rustup as ld objcopy python3 cp; do
+AS=${NORTHSTAR_X86_AS:-x86_64-linux-gnu-as}
+LD=${NORTHSTAR_X86_LD:-x86_64-linux-gnu-ld}
+OBJCOPY=${NORTHSTAR_X86_OBJCOPY:-x86_64-linux-gnu-objcopy}
+
+for tool in cargo rustc rustup python3 cp "$AS" "$LD" "$OBJCOPY"; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "required build tool not found: $tool" >&2
     exit 1
@@ -84,20 +88,20 @@ BOOT_BIN="$BUILD_DIR/boot-sector.bin"
 STAGE2_OBJ="$BUILD_DIR/boot-stage2.o"
 STAGE2_BIN="$BUILD_DIR/boot-stage2.bin"
 IMAGE="$BUILD_DIR/northstar-kernel.img"
-objcopy -O binary "$KERNEL_ELF" "$KERNEL_PAYLOAD"
+"$OBJCOPY" -O binary "$KERNEL_ELF" "$KERNEL_PAYLOAD"
 
 if [ "${NORTHSTAR_USER_ELF+x}" = x ]; then
   cp "$NORTHSTAR_USER_ELF" "$USER_ELF"
 elif [ "$ROOT_SHELL_BUILD" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-root-shell.o"
-  as --64 "$ROOT/src/user_task_root_shell.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  "$AS" --64 "$ROOT/src/user_task_root_shell.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-fat16-abi.o"
-  as --64 "$ROOT/src/user_task_a_fat16_abi.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  "$AS" --64 "$ROOT/src/user_task_a_fat16_abi.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ]; then
@@ -107,59 +111,59 @@ elif [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ]; then
     *) echo "invalid ELF page-permission scenario: $PERMISSION_SCENARIO" >&2; exit 1 ;;
   esac
   USER_OBJ="$BUILD_DIR/user-task-a-permissions.o"
-  as --64 --defsym=ELF_PAGE_PERMISSION_SCENARIO="$PERMISSION_SCENARIO" \
+  "$AS" --64 --defsym=ELF_PAGE_PERMISSION_SCENARIO="$PERMISSION_SCENARIO" \
     "$ROOT/src/user_task_a_permissions.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf_permissions.ld" --build-id=none \
+  "$LD" -m elf_x86_64 -T "$ROOT/user_elf_permissions.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-brk.o"
-  as --64 "$ROOT/src/user_task_a_brk.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  "$AS" --64 "$ROOT/src/user_task_a_brk.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-demand.o"
-  as --64 "$ROOT/src/user_task_a_demand.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  "$AS" --64 "$ROOT/src/user_task_a_demand.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_PROCESS_LIFECYCLE_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-process.o"
-  as --64 "$ROOT/src/user_task_a_process.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  "$AS" --64 "$ROOT/src/user_task_a_process.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_USER_FAULT_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-fault.o"
-  as --64 "$ROOT/src/user_task_a_fault.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  "$AS" --64 "$ROOT/src/user_task_a_fault.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_IDLE_TASK_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-idle.o"
-  as --64 "$ROOT/src/user_task_a_idle.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  "$AS" --64 "$ROOT/src/user_task_a_idle.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_TIMER_PREEMPTION_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-timer.o"
-  as --64 "$ROOT/src/user_task_timer_a.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  "$AS" --64 "$ROOT/src/user_task_timer_a.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 else
   USER_OBJ="$BUILD_DIR/user-task-a.o"
-  as --64 "$ROOT/src/user_task_a.S" -o "$USER_OBJ"
-  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+  "$AS" --64 "$ROOT/src/user_task_a.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 fi
 
-as --32 "$ROOT/src/boot_sector.S" -o "$BOOT_OBJ"
-ld -m elf_i386 -Ttext 0x7c00 -e boot_sector_entry --build-id=none \
+"$AS" --32 "$ROOT/src/boot_sector.S" -o "$BOOT_OBJ"
+"$LD" -m elf_i386 -Ttext 0x7c00 -e boot_sector_entry --build-id=none \
   --oformat binary -o "$BOOT_BIN" "$BOOT_OBJ"
-as --32 "$ROOT/src/boot_stage2.S" -o "$STAGE2_OBJ"
-ld -m elf_i386 -Ttext 0x8000 -e stage2_entry --build-id=none \
+"$AS" --32 "$ROOT/src/boot_stage2.S" -o "$STAGE2_OBJ"
+"$LD" -m elf_i386 -Ttext 0x8000 -e stage2_entry --build-id=none \
   --oformat binary -o "$STAGE2_BIN" "$STAGE2_OBJ"
 
 python3 - "$BOOT_BIN" "$STAGE2_BIN" "$KERNEL_PAYLOAD" "$USER_ELF" "$IMAGE" "$BIOS_STAGE_USER_ELF" <<'PY'
@@ -245,8 +249,8 @@ if [ "$ROOT_SHELL_BUILD" = 1 ]; then
   CHILD_OBJ="$BUILD_DIR/user-task-root-shell-child.o"
   CHILD_ELF="$BUILD_DIR/northstar-root-shell-child.elf"
   ROOT_DISK="$BUILD_DIR/northstar-fat16-root.img"
-  as --64 "$ROOT/src/user_task_root_shell_child.S" -o "$CHILD_OBJ"
-  ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+  "$AS" --64 "$ROOT/src/user_task_root_shell_child.S" -o "$CHILD_OBJ"
+  "$LD" -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
     -o "$CHILD_ELF" "$CHILD_OBJ"
   python3 - "$ROOT_DISK" "$USER_ELF" "$CHILD_ELF" <<'PY'
 from pathlib import Path

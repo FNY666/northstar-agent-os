@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -11,7 +12,15 @@ fn run(mut command: Command, label: &str) {
     }
 }
 
+fn target_tool(variable: &str, default: &str) -> OsString {
+    let tool = env::var_os(variable).unwrap_or_else(|| default.into());
+    println!("cargo:rerun-if-env-changed={variable}");
+    tool
+}
+
 fn main() {
+    let assembler_name = target_tool("NORTHSTAR_X86_AS", "x86_64-linux-gnu-as");
+    let linker_name = target_tool("NORTHSTAR_X86_LD", "x86_64-linux-gnu-ld");
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let compat_build = env::var("NORTHSTAR_COMPAT_BUILD").ok().as_deref() == Some("1");
@@ -184,7 +193,7 @@ fn main() {
     let linker_script = manifest.join("linker.ld");
     let user_linker_script = manifest.join("user_elf.ld");
 
-    let mut assembler = Command::new("as");
+    let mut assembler = Command::new(&assembler_name);
     assembler
         .arg("--64")
         .arg(&boot_source)
@@ -192,7 +201,7 @@ fn main() {
         .arg(&boot_object);
     run(assembler, "GNU assembler for x86_64 boot entry");
 
-    let mut user_assembler = Command::new("as");
+    let mut user_assembler = Command::new(&assembler_name);
     user_assembler
         .arg("--64")
         .arg(&user_source)
@@ -200,7 +209,7 @@ fn main() {
         .arg(&user_object);
     run(user_assembler, "GNU assembler for CPL3 user task images");
 
-    let mut child_assembler = Command::new("as");
+    let mut child_assembler = Command::new(&assembler_name);
     child_assembler
         .arg("--64")
         .arg(&child_source)
@@ -211,7 +220,7 @@ fn main() {
         "GNU assembler for the preloaded process child ELF",
     );
 
-    let mut child_linker = Command::new("ld");
+    let mut child_linker = Command::new(&linker_name);
     child_linker
         .arg("-m")
         .arg("elf_x86_64")

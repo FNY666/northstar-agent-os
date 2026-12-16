@@ -91,7 +91,7 @@ proc = subprocess.Popen(
      "-drive", f"file={floppy},format=raw,if=floppy",
      "-drive", f"file={disk},format=raw,if=ide,index=0", "-boot", "order=a",
      "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
-     "-monitor", "none", "-display", "none", "-no-reboot", "-no-shutdown"],
+     "-monitor", "none", "-display", "none"],
     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
 )
 qmp_socket = None
@@ -322,7 +322,7 @@ proc = subprocess.Popen(
      "-drive", f"file={floppy},format=raw,if=floppy",
      "-drive", f"file={disk},format=raw,if=ide,index=0", "-boot", "order=a",
      "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
-     "-monitor", "none", "-display", "none", "-no-reboot", "-no-shutdown"],
+     "-monitor", "none", "-display", "none"],
     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
 )
 try:
@@ -365,7 +365,7 @@ proc = subprocess.Popen(
      "-drive", f"file={floppy},format=raw,if=floppy",
      "-drive", f"file={full_disk},format=raw,if=ide,index=0", "-boot", "order=a",
      "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
-     "-monitor", "none", "-display", "none", "-no-reboot", "-no-shutdown"],
+     "-monitor", "none", "-display", "none"],
     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
 )
 try:
@@ -422,7 +422,7 @@ missing = subprocess.run(
      "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
      "-drive", f"file={floppy},format=raw,if=floppy", "-boot", "order=a",
      "-serial", f"file:{missing_serial}", "-monitor", "none", "-display", "none",
-     "-no-reboot", "-no-shutdown", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"],
+ "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"],
     check=False,
 )
 missing_output = missing_serial.read_bytes() if missing_serial.exists() else b""

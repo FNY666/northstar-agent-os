@@ -1,5 +1,7 @@
+#[cfg(target_arch = "x86_64")]
 use core::arch::asm;
 use core::hint::spin_loop;
+#[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const DATA_PORT: u16 = 0x1f0;
@@ -26,10 +28,14 @@ const WORDS_PER_SECTOR: usize = 256;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const LBA28_MAX: u32 = LBA28_SECTOR_LIMIT - 1;
 const MAX_STATUS_POLLS: usize = 1_000_000;
+#[cfg(target_arch = "x86_64")]
 const INTERRUPT_FLAG: usize = 1 << 9;
 
+#[cfg(target_arch = "x86_64")]
 static ATA_COMMAND_LOCK: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
 static mut PRIMARY_MASTER_SECTORS: u32 = 0;
+#[cfg(target_arch = "x86_64")]
 static mut PRIMARY_MASTER_FLUSH_SUPPORTED: bool = false;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,10 +110,12 @@ pub(crate) struct DeviceInfo {
     pub(crate) sector_count: u32,
 }
 
+#[cfg(target_arch = "x86_64")]
 struct InterruptSpinGuard {
     restore_interrupts: bool,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl InterruptSpinGuard {
     fn acquire() -> Self {
         let flags: usize;
@@ -127,6 +135,7 @@ impl InterruptSpinGuard {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Drop for InterruptSpinGuard {
     fn drop(&mut self) {
         ATA_COMMAND_LOCK.store(false, Ordering::Release);
@@ -137,6 +146,7 @@ impl Drop for InterruptSpinGuard {
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 fn port_read_u8(port: u16) -> u8 {
     let value: u8;
     unsafe {
@@ -151,6 +161,7 @@ fn port_read_u8(port: u16) -> u8 {
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 fn port_write_u8(port: u16, value: u8) {
     unsafe {
         asm!(
@@ -163,6 +174,7 @@ fn port_write_u8(port: u16, value: u8) {
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 fn port_read_u16(port: u16) -> u16 {
     let value: u16;
     unsafe {
@@ -177,6 +189,7 @@ fn port_read_u16(port: u16) -> u16 {
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 fn port_write_u16(port: u16, value: u16) {
     unsafe {
         asm!(
@@ -188,6 +201,7 @@ fn port_write_u16(port: u16, value: u16) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn io_delay_400ns() {
     for _ in 0..4 {
         let _ = port_read_u8(ALT_STATUS_CONTROL_PORT);
@@ -231,6 +245,7 @@ fn wait_status_with(
     Err(AtaError::Timeout(phase))
 }
 
+#[cfg(target_arch = "x86_64")]
 fn wait_status(phase: WaitPhase, condition: StatusCondition) -> Result<u8, AtaError> {
     wait_status_with(
         || port_read_u8(ALT_STATUS_CONTROL_PORT),
@@ -264,6 +279,7 @@ fn decode_identify(words: &[u16; 256]) -> Result<(u32, bool), AtaError> {
     Ok((sector_count, flush_supported))
 }
 
+#[cfg(target_arch = "x86_64")]
 fn select_primary_master() -> Result<(), AtaError> {
     port_write_u8(DRIVE_HEAD_PORT, 0xa0);
     io_delay_400ns();
@@ -271,6 +287,7 @@ fn select_primary_master() -> Result<(), AtaError> {
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
 fn identify_locked() -> Result<(u32, bool), AtaError> {
     select_primary_master()?;
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_IDENTIFY);
@@ -287,6 +304,7 @@ fn identify_locked() -> Result<(u32, bool), AtaError> {
     decode_identify(&words)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn prepare_lba28(lba: u32, phase: WaitPhase) -> Result<(), AtaError> {
     port_write_u8(DRIVE_HEAD_PORT, 0xe0 | ((lba >> 24) as u8 & 0x0f));
     io_delay_400ns();
@@ -298,6 +316,7 @@ fn prepare_lba28(lba: u32, phase: WaitPhase) -> Result<(), AtaError> {
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
 fn read_sector_locked(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
     prepare_lba28(lba, WaitPhase::CommandReady)?;
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_READ_SECTORS);
@@ -312,6 +331,7 @@ fn read_sector_locked(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> 
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
 fn flush_cache_locked() -> Result<(), AtaError> {
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_FLUSH_CACHE);
     io_delay_400ns();
@@ -319,6 +339,7 @@ fn flush_cache_locked() -> Result<(), AtaError> {
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
 fn write_sector_locked(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
     prepare_lba28(lba, WaitPhase::CommandReady)?;
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_WRITE_SECTORS);
@@ -333,6 +354,7 @@ fn write_sector_locked(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
 }
 
 /// Probe the primary-master ATA device and initialize its bounded LBA28 range.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn probe_primary_master() -> Result<DeviceInfo, AtaError> {
     let _guard = InterruptSpinGuard::acquire();
     unsafe {
@@ -348,6 +370,7 @@ pub(crate) fn probe_primary_master() -> Result<DeviceInfo, AtaError> {
 }
 
 /// Read exactly one 512-byte sector from the initialized primary-master disk.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
     let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
@@ -359,6 +382,7 @@ pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaErr
 }
 
 /// Write one sector and issue ATA FLUSH CACHE before reporting durable success.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
     let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
@@ -375,6 +399,7 @@ pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError>
 }
 
 /// Write without its own barrier. The caller must flush before durable success.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn write_sector_deferred(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
     let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
@@ -388,6 +413,7 @@ pub(crate) fn write_sector_deferred(lba: u32, buffer: &[u8; 512]) -> Result<(), 
     write_sector_locked(lba, buffer)
 }
 
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn flush_cache() -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
     if unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() } == 0 {
@@ -400,6 +426,7 @@ pub(crate) fn flush_cache() -> Result<(), AtaError> {
 }
 
 #[cfg(northstar_ata_pio_test)]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn issue_invalid_command_for_test() -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
     if unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() } == 0 {

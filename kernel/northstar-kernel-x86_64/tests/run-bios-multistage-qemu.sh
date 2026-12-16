@@ -66,7 +66,7 @@ proc = subprocess.Popen(
      "-serial", f"file:{serial}", "-debugcon", f"file:{debugcon}",
      "-global", "isa-debugcon.iobase=0xe9",
      "-qmp", f"unix:{qmp_path},server=on,wait=off", "-monitor", "none",
-     "-display", "none", "-no-reboot", "-no-shutdown"],
+     "-display", "none"],
     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
 )
 qmp_socket = None
@@ -231,7 +231,7 @@ def expect_boot_rejection(image_path, label):
          "-drive", f"file={image_path},format=raw,if=floppy", "-boot", "order=a",
          "-serial", "none", "-debugcon", f"file:{debug_path}",
          "-global", "isa-debugcon.iobase=0xe9", "-monitor", "none",
-         "-display", "none", "-no-reboot", "-no-shutdown"],
+         "-display", "none"],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     )
     deadline = time.monotonic() + 8

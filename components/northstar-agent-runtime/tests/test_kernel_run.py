@@ -196,6 +196,14 @@ class MainTests(unittest.TestCase):
         self.assertEqual(kwargs["workspace"], str(self.workspace))
         self.assertFalse(kwargs["seccomp"])
 
+    def test_unclassified_kernel_failure_remains_a_configuration_error(self):
+        with mock.patch("kernel_run.is_kernel_child", return_value=False), \
+             mock.patch("kernel_run.run_under_kernel", side_effect=KernelRunError("target exec failed")), \
+             mock.patch("cli._run") as run:
+            code = main(["run", "--kernel", "--workspace", str(self.workspace), "--prompt", "x"])
+        self.assertEqual(code, USAGE_ERROR)
+        run.assert_not_called()
+
 
 class RealKernelIntegrationTests(unittest.TestCase):
     def test_external_workspace_runs_under_the_kernel_rootfs(self):
@@ -239,7 +247,7 @@ class RealKernelIntegrationTests(unittest.TestCase):
             combined = proc.stdout + proc.stderr
             if proc.returncode == USAGE_ERROR and any(
                 marker in combined
-                for marker in ("namespace", "Landlock", "Operation not permitted", "user namespace")
+                for marker in ("namespace", "Landlock", "Operation not permitted", "Permission denied", "user namespace")
             ):
                 self.skipTest(f"kernel isolation unavailable on this host: {combined[-500:]}")
             self.assertEqual(proc.returncode, 0, combined)

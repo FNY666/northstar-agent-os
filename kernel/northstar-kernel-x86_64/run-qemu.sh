@@ -28,8 +28,6 @@ if [ "$COMPAT_BUILD" = 1 ]; then
     -serial "file:$SERIAL" \
     -monitor none \
     -display none \
-    -no-reboot \
-    -no-shutdown \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
   status=$?
   set -e
@@ -94,5 +92,3 @@ exec "$QEMU" \
   -serial stdio \
   -monitor none \
   -display none \
-  -no-reboot \
-  -no-shutdown

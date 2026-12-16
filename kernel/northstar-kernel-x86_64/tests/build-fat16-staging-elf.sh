@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+AS=${NORTHSTAR_X86_AS:-x86_64-linux-gnu-as}
+LD=${NORTHSTAR_X86_LD:-x86_64-linux-gnu-ld}
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUTPUT=${1:?usage: build-fat16-staging-elf.sh OUTPUT}
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-fat16-staging.XXXXXX")
@@ -25,8 +28,8 @@ SECTIONS {
 }
 EOF
 
-as --64 "$BUILD_DIR/staging.S" -o "$BUILD_DIR/staging.o"
-ld -m elf_x86_64 -s -z max-page-size=0x8 -T "$BUILD_DIR/staging.ld" \
+"$AS" --64 "$BUILD_DIR/staging.S" -o "$BUILD_DIR/staging.o"
+"$LD" -m elf_x86_64 -s -z max-page-size=0x8 -T "$BUILD_DIR/staging.ld" \
   --build-id=none -o "$OUTPUT" "$BUILD_DIR/staging.o"
 size=$(wc -c <"$OUTPUT")
 if [ "$size" -gt 512 ]; then

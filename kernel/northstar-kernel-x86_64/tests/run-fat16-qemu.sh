@@ -135,8 +135,6 @@ run_case() {
       -serial "file:$serial" \
       -monitor none \
       -display none \
-      -no-reboot \
-      -no-shutdown \
       -device isa-debug-exit,iobase=0xf4,iosize=0x04
   else
     timeout "$TIMEOUT" "$QEMU" \
@@ -149,8 +147,6 @@ run_case() {
       -serial "file:$serial" \
       -monitor none \
       -display none \
-      -no-reboot \
-      -no-shutdown \
       -device isa-debug-exit,iobase=0xf4,iosize=0x04
   fi
   status=$?

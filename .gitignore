@@ -24,3 +24,6 @@ dist/
 
 # Upstream SWE-bench harness logs
 logs/
+
+# Isolated native acceptance build directories
+/kernel/northstar-kernel-x86_64/build-*/

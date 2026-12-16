@@ -28,8 +28,6 @@ timeout "$TIMEOUT" "$QEMU" \
   -serial "file:$SERIAL" \
   -monitor none \
   -display none \
-  -no-reboot \
-  -no-shutdown \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04
 status=$?
 set -e

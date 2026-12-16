@@ -38,8 +38,6 @@ for ram in 32M 64M 128M; do
     -serial "file:$SERIAL" \
     -monitor none \
     -display none \
-    -no-reboot \
-    -no-shutdown \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
   status=$?
   set -e

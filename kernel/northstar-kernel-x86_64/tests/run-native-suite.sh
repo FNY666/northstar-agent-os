@@ -2,7 +2,7 @@
 set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-CASE_TIMEOUT=${NORTHSTAR_NATIVE_TEST_TIMEOUT:-240}
+CASE_TIMEOUT=${NORTHSTAR_NATIVE_TEST_TIMEOUT:-180}
 OWN_LOG_DIR=0
 if [ -z "${NORTHSTAR_NATIVE_LOG_DIR:-}" ]; then
   NORTHSTAR_NATIVE_LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-native-suite.XXXXXX")
@@ -13,6 +13,9 @@ fi
 LOG_DIR=$NORTHSTAR_NATIVE_LOG_DIR
 mkdir -p "$LOG_DIR/tmp"
 export NORTHSTAR_NATIVE_LOG_DIR TMPDIR="$LOG_DIR/tmp"
+# Individual shell tests enforce their own QEMU timeouts. Inherit an explicit
+# caller override, otherwise keep the nested emulator deadline below the case.
+export NORTHSTAR_QEMU_TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-90s}
 export QEMU=${QEMU:-qemu-system-x86_64}
 CHILD_PID=
 WATCHDOG_PID=
@@ -61,6 +64,7 @@ unset NORTHSTAR_USER_ELF NORTHSTAR_COMPAT_BUILD NORTHSTAR_FAT16_BOOT \
   NORTHSTAR_BIOS_LARGE_KERNEL_TEST NORTHSTAR_KERNEL_BUILD_DIR
 
 HOST_TESTS=(
+  run-native-exit-contract.sh
   run-elf-loader-tests.sh
   run-page-table-tests.sh
   run-trap-frame-tests.sh
