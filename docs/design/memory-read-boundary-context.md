@@ -3,6 +3,13 @@
 Marker: **W12-P0POOL4-20261216-2050** · the two remainders the
 previous memory slice named as unproven, closed **at the library level**.
 
+Extended by **W12-P0POOL5-20261216-2324** · the next two remainders
+from the same list, closed at the library level: **#6** (the
+distillation seed is a claim) and **#7** (the ledger's durability is
+bounded by the filesystem). The P0POOL5 slice's own section is at the
+end of this document, under *P0POOL5: the seed and the durable
+directory*.
+
 The previous slice (`W12-P0POOL3-20261216-1544`,
 `docs/design/memory-read-boundary.md`) closed four cluster items as
 libraries and named **twelve** things it had not proven. Two of them
@@ -351,3 +358,262 @@ says so explicitly.
 
 Per q5 **DO-NOT-ADMIT**, none of the sixteen limits above is claimed,
 and q5's adjudication is unchanged (device-only, not touched).
+
+---
+
+# P0POOL5: the seed and the durable directory
+
+Marker: **W12-P0POOL5-20261216-2324** · the next two named remainders
+from the list above, closed **at the library level**.
+
+## What was closed, and by what
+
+| # | the remainder, as it was named | closed by |
+|---|---|---|
+| 6 | **The distillation seed is a claim.** `gate_provenance` checks a *chunk's* structural provenance; a distillation **seed** carries no structural fields at all, so a seed that misnames its origin passes unchecked. | **`DistillationSeed.provenance`** + the shared rule — the seed now carries the same `Provenance` a chunk carries, and is checked by the **same** function |
+| 7 | **The promotion ledger's durability is bounded by the filesystem.** The atomic write makes the record's *bytes* durable, but the *rename* that gave the record its final name lives in the directory, and a directory entry that has not been fsynced can be lost by a power loss immediately after the rename. | **`_fsync_directory`** — the directory is fsynced **after** the rename |
+
+## Gate 5: the seed's structural provenance
+
+### The gap
+
+`gate_distillation_seed` checked three things about a seed: that a
+lesson names a seed at all, that the seed's source may not seed, and
+that the seed's trust is above the floor. Every one of those is a
+statement **about the seed's own declaration**. The seed said *"I came
+from a `user` chunk, and I am `high` trust"* and the gate believed it,
+because there was nothing else to compare that statement to. The
+chunk check (`gate_provenance`) had a structural answer — the origin,
+the retrieval path, the signer, the issuer — but a seed carried no
+structural fields, so the answer was unavailable.
+
+The consequence is the exact one the remainder named: a seed that
+**misnames its origin** passes. A lesson distilled from a tool's output
+can declare itself `user`-sourced and `high` trust, and the seed gate
+has no ground on which to say no.
+
+### The rule
+
+`DistillationSeed` gains an optional `provenance` field — the same
+`Provenance` a chunk carries. `gate_distillation_seed` then compares
+the seed's declared source and trust against that structure, and
+refuses it **by name** with the *same finding kinds* the chunk check
+uses:
+
+* `provenance-source-mismatch` — the seed declares a source its
+  structure does not imply;
+* `provenance-trust-mismatch` — the seed declares more trust than its
+  structure allows;
+* `provenance-origin-mismatch` — the seed's own origin and retrieval
+  path name different sources;
+* `provenance-issuer-mismatch` — the seed's issuer is not permitted to
+  vouch for the source its structure implies.
+
+### One rule, not two
+
+The chunk check and the seed check **call the same function**:
+`_provenance_findings(subject_id, subject_kind, source, trust,
+provenance)`. This is deliberate. A rule written twice is two rules,
+and the two drift apart — the drift is invisible until the day the two
+disagree, and then the weaker one is the one that decides. The shared
+function takes the subject's identity and kind as arguments, so the
+finding says *which* subject failed (`seed 's-1' ...` vs `chunk 'c-1'
+...`) while the rule that produced it is one piece of code.
+
+A tooth pins this structurally: `test_the_seed_check_uses_the_same_rule_as_the_chunk_check`
+compares the findings a chunk and a seed with the same mismatch
+produce, and a second tooth counts the definitions of
+`_provenance_findings` in the source and requires exactly **one**.
+
+### What is *not* claimed
+
+A seed that carries **no** structural provenance is still allowed. The
+check fires only where the host supplies the structure — the same
+host-reported limitation the chunk check already carries, and the same
+one that keeps remainder **#2** open. The seed is no longer *only* a
+claim; it is a claim **plus** a structure, where the host supplies
+one, and the two are compared.
+
+## Gate 6: the ledger's directory fsync
+
+### The gap
+
+`PromotionLedger.record_rejection` writes the record to a temporary
+file in the ledger's directory, fsyncs the **file**, and renames it
+over the destination. That is the standard atomic-replace recipe and
+it does guarantee *old or new, never a mixture*. What it does **not**
+guarantee is that the record's **name** survives a crash.
+
+Renaming a file is atomic, and fsyncing the file makes its
+**contents** durable. But the rename itself is a change to the
+**directory**, and a directory entry that has not been fsynced can be
+lost by a power loss immediately after the rename. The bytes are on
+the disk; the name that points at them may not be. The record would
+then be gone, and — this is the part that matters — the same content
+could be **silently re-promoted**, which is exactly what the negative
+record exists to prevent. The ledger's guarantee was therefore
+bounded by the filesystem's willingness to commit a directory entry in
+the right order, and nothing in the code said so.
+
+### The rule
+
+After `os.replace`, the directory is fsynced:
+
+```python
+os.replace(temporary, path)
+# The rename is only durable once the DIRECTORY has been
+# fsynced. ...
+_fsync_directory(self._directory)
+```
+
+**The ordering is the point.** An fsync *before* the rename would make
+the **old** directory state durable and would be worth nothing to the
+new one — it would look like a durability measure and buy none. This
+is the mistake the mutation table is built to catch: **M7** moves the
+fsync to before the rename, and it is a one-line change that a
+reviewer reading for "is there an fsync?" would wave through.
+
+### What is *not* claimed
+
+This is durability against a **crash of this machine**, not against a
+host that loses the disk, a filesystem that ignores `fsync` on a
+directory, or an operator who deletes the ledger. Remainder **#7** is
+closed in the sense that the code no longer leaves the record's name
+to chance; it is **not** closed in the sense that the ledger is now
+unbreakable, and it was never claimed to be. The ledger remains
+**host-reported** in the same way as the rest of the module.
+
+## The teeth
+
+**21 tests**, all behavioural: each exercises the shipped module and
+reads the verdict it returns, or observes the real filesystem calls
+the shipped module makes. None asserts on a string constant, and none
+re-implements the rule it pins.
+
+| class | tests | what it pins |
+|---|---|---|
+| `SeedStructuralProvenanceTests` | 10 | the four refusals on a seed, the marker-free benign seed, a seed with no structure still allowed, the chunk and seed checks producing the *same* findings, a malformed provenance refused at construction, and the seed's own rules keeping their order |
+| `LedgerDirectoryDurabilityTests` | 7 | the record is written and the directory is fsynced, the fsync happens **after** the rename, the record survives a restart, the atomic write leaves no debris, and the *accepted* path fsyncs nothing |
+| `SharedRuleTests` | 4 | exactly **one** `_provenance_findings` in the source, neither gate has a relaxed path, and `record_rejection` takes no `fsync`/`durable` flag that could switch the guarantee off |
+
+### RED
+
+The RED variant is the shipped module with **seven checks changed**:
+the seed's structural check switched off, the four shared-rule checks
+switched off, the directory fsync removed, and the directory fsync
+moved **before** the rename.
+
+**`Ran 21 tests, FAILED (failures=8)`** — 8 named failures,
+**0 errors**.
+
+### Every mutation is individually killed
+
+The seven mutations were applied **one at a time** to the shipped
+module and the teeth re-run against each. Every one produced at least
+one named failure; **no mutation survived**:
+
+| mutation | killed by |
+|---|---|
+| M1 the seed's structural-provenance check switched off | 6 failures |
+| M2 the shared rule's source-mismatch check switched off | 2 failures |
+| M3 the shared rule's trust-mismatch check switched off | 1 failure |
+| M4 the shared rule's origin-mismatch check switched off | 1 failure |
+| M5 the shared rule's issuer-mismatch check switched off | 1 failure |
+| M6 the directory fsync removed | 2 failures |
+| M7 the directory fsync moved **before** the rename | 1 failure |
+
+The mutations were run **one at a time** deliberately. The previous
+slice's M9 *survived* the first round, because the teeth had all been
+written against the module with every mutation applied at once — and a
+set of teeth that only ever saw the module broken in every way at the
+same time does not prove each one independently. Running them singly
+is the only way to learn that M7 in particular is caught by the
+*ordering* tooth and not merely by the *presence* of an fsync.
+
+### GREEN
+
+**`Ran 21 tests, OK`** — 21/21.
+
+The two previous slices' teeth are unchanged and still pass:
+
+**`Ran 47 tests, OK`** and **`Ran 34 tests, OK`**.
+
+All three together: **102/102 OK**.
+
+## The counts
+
+| | count | failures |
+|---|---|---|
+| component suite, baseline (fresh worktree at `8dd240dd`) | `Ran 21957 tests` | **4** |
+| component suite, after (fresh worktree, only this slice's changes) | `Ran 21957 + 21 = 21978 tests` | **4** (the same 4) |
+| the new teeth alone | `Ran 21 tests` | **0** |
+| the RED variant | `Ran 21 tests` | **8** |
+| the previous slices' teeth (unchanged) | `Ran 47 + 34 = 81 tests` | **0** |
+| all read-boundary teeth together | `Ran 102 tests` | **0** |
+| repo gates, baseline (fresh worktree at `8dd240dd`) | `Ran 756 tests` | **13** |
+| repo gates, after (fresh worktree, only this slice's changes) | `Ran 756 tests` | **13** (the same 13) |
+
+The **4** component-suite failures are the r8 referee-attribution tests
+(`test_r8_commit_attribution`, `test_r8_tests_ran_ownership`). Three of
+them are about **other** slices' manifests and fail identically at the
+pre-slice HEAD. The **fourth**,
+`test_the_slices_own_test_methods_are_actually_re_run`, reads the
+**main** working tree, finds it dirty (`runtime_registration.py` — the
+`sandbox_enforcement_audit`, `sandbox_guard` and `snapshot_seal`
+registrations, **none of them this slice's**), and reports
+`FAIL WORKTREE_CLEAN dirty: components/northstar-agent-runtime/runtime_registration.py`.
+The **13** repo-gate failures are likewise identical at both ends.
+
+## What this slice changes in the remainder list
+
+Closed by this slice:
+
+* **#6 — the distillation seed is a claim.**  **CLOSED.** The seed
+  carries a structural provenance and is checked by the chunk check's
+  own rule. Still true of the *unstructured* case: a seed with no
+  provenance is still only a claim.
+* **#7 — the promotion ledger's durability is bounded by the
+  filesystem.**  **CLOSED** for the crash-of-this-machine case: the
+  directory is fsynced after the rename. Not closed against a host
+  that loses the disk or a filesystem that ignores directory fsync.
+
+Still open, with the same names: **#1** (not wired into the live
+dispatch path), **#2** (the provenance is host-reported), **#5** (the
+trust vocabulary is a ranking, not a lattice), **#8** (the ledger
+keys on content, not on intent), **#9** (the ledger stores rejections,
+not a history), **#10** (no live provider, model, network or runtime),
+**#11** (the previous slice's `verified` flag is not re-checked here),
+**#12** (the read boundary and the retrieval check are in-process
+functions), **#13** (the context ceilings are defaults, not derived),
+**#14** (the context aggregate counts characters, not influence),
+**#15** (the structural vocabularies are closed), **#16** (`signer`
+does not affect the trust).
+
+### And what this slice adds as its own limits
+
+17. **The seed's structure is host-supplied too.**  The seed is no
+    longer *only* a claim, but a host that supplies no structure
+    leaves the seed a claim. The seed check fires only where the
+    host supplies the material's structure.
+18. **The fsync is the platform's promise, not the code's.**  The code
+    asks the kernel to make the directory entry durable; whether the
+    kernel, the filesystem and the drive honour that is not the
+    library's to prove, and on a filesystem that ignores directory
+    fsync the guarantee is nominal.
+19. **The ledger is still a set of refusals keyed by content.**  This
+    slice makes each refusal durable; it does not make the ledger a
+    history, and it does not change what a refusal is keyed on
+    (remainders **#8** and **#9** are untouched).
+
+## PARTIAL, again, and the reason is named
+
+The two gates this slice adds are **shipped and proven as a library**.
+They are **not** wired into the live dispatch path — `loop.py` is
+shared surface and the card's constraints forbid touching it — so
+nothing proves that a real distillation would carry a seed with a
+structural provenance, or that a real rejection would be fsynced in a
+real crash. The largest remaining gap is still remainder **#1**.
+
+Per q5 **DO-NOT-ADMIT**, none of the nineteen limits above is
+claimed, and q5's adjudication is unchanged (device-only, not
+touched). No real external effect was produced by this slice.

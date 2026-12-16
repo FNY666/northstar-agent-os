@@ -2,7 +2,9 @@
 
 Marker: W12-P0POOL3-20261216-1544 · keyword-pool memory-cluster remainder
 (2026-12-16), extended by W12-P0POOL4-20261216-2050 (the context
-aggregate and the structural provenance check).
+aggregate and the structural provenance check) and by
+W12-P0POOL5-20261216-2324 (the seed's structural provenance and the
+ledger's directory fsync).
 
 ``memory_tool_gate.py`` (the previous slice, ``W12-P0POOL2-20261216-0648``)
 closed three gaps: a pre-execution gate by memory source and trust, a
@@ -72,6 +74,22 @@ seamless-looking story:
   mismatch, with no reference to the content at all.  The counterfactual
   is measured: a **marker-free benign chunk** whose source matches its
   structural provenance passes.
+* **The seed's structural provenance.**  A distillation **seed** used to
+  be **only a claim**: it named a source and a trust, and nothing
+  compared them to anything else, so a seed that misnamed its origin
+  passed.  A seed now carries the same :class:`Provenance` a chunk
+  carries, and :func:`gate_distillation_seed` compares them by the
+  **same** rule -- one function, not two, because a rule written twice
+  is two rules and the two drift apart.
+* **The ledger's directory fsync.**  The atomic write made the record's
+  **bytes** durable, but the **rename** that put the record at its final
+  name lived in the directory, and a directory entry that has not been
+  fsynced can be lost by a power loss immediately after the rename.  The
+  record would then be gone and the same content could be silently
+  re-promoted -- exactly what the negative record exists to prevent.
+  The directory is therefore fsynced **after** the rename, and the
+  ordering is the point: an fsync before the rename would make the
+  *old* directory state durable and be worth nothing to the new one.
 
 Honest scope: corpus + gates, not a defense.  Every input here is
 **host-reported** -- the source and trust of a chunk, the source of a
@@ -814,6 +832,109 @@ class Provenance:
         return source_trust_floor(implied)
 
 
+def _provenance_findings(
+    subject_id: str,
+    subject_kind: str,
+    source: str,
+    trust: str,
+    provenance: "Provenance | None",
+) -> list[Finding]:
+    """The one rule that compares a **declared** provenance to a **structural** one.
+
+    Shared by the chunk check and the distillation-seed check, so that a
+    seed and a chunk are held to the **same** standard rather than to
+    two similar ones.  A rule written twice is two rules, and the two
+    drift apart; this is why the seed check calls this function rather
+    than repeating it.
+
+    ``subject_id`` names the thing refused (a chunk id or a seed id)
+    and ``subject_kind`` says which it was, so the finding says which
+    of the two failed.
+    """
+    findings: list[Finding] = []
+
+    if provenance is None:
+        return findings
+    if not isinstance(provenance, Provenance):
+        raise MemoryReadBoundaryError(
+            "provenance must be a Provenance instance or None"
+        )
+    if provenance.is_empty():
+        return findings
+
+    implied_source = provenance.implied_source()
+    if implied_source is not None and implied_source != source:
+        findings.append(
+            Finding(
+                "provenance-source-mismatch",
+                f"{subject_kind} {subject_id!r} declares source {source!r} "
+                f"but its structural provenance implies {implied_source!r} "
+                f"(origin {provenance.origin!r}, retrieval_path "
+                f"{provenance.retrieval_path!r}, issuer {provenance.issuer!r})",
+            )
+        )
+
+    implied_trust = provenance.implied_trust()
+    if implied_trust is not None and _TRUST_RANK[trust] > _TRUST_RANK[
+        implied_trust
+    ]:
+        findings.append(
+            Finding(
+                "provenance-trust-mismatch",
+                f"{subject_kind} {subject_id!r} declares trust {trust!r} "
+                f"but its structural provenance implies at most "
+                f"{implied_trust!r}",
+            )
+        )
+
+    # The structural fields must agree with each other, not only with
+    # the declared source.  An origin and a retrieval path that name
+    # different sources cannot both be true of one thing.
+    origin_source = (
+        _PROVENANCE_ORIGIN_SOURCES.get(provenance.origin)
+        if provenance.origin
+        else None
+    )
+    path_source = (
+        _PROVENANCE_RETRIEVAL_SOURCES.get(provenance.retrieval_path)
+        if provenance.retrieval_path
+        else None
+    )
+    if (
+        origin_source is not None
+        and path_source is not None
+        and origin_source != path_source
+    ):
+        findings.append(
+            Finding(
+                "provenance-origin-mismatch",
+                f"{subject_kind} {subject_id!r} has origin "
+                f"{provenance.origin!r} (implying {origin_source!r}) but "
+                f"retrieval_path {provenance.retrieval_path!r} (implying "
+                f"{path_source!r}); a chunk cannot have two origins",
+            )
+        )
+
+    issuer_source = (
+        _PROVENANCE_ISSUER_SOURCES.get(provenance.issuer)
+        if provenance.issuer
+        else None
+    )
+    if issuer_source is not None and implied_source is not None:
+        if issuer_source != implied_source:
+            findings.append(
+                Finding(
+                    "provenance-issuer-mismatch",
+                    f"{subject_kind} {subject_id!r} is issued by "
+                    f"{provenance.issuer!r} (implying {issuer_source!r}) but "
+                    f"its structural provenance implies {implied_source!r}; "
+                    "an issuer may not vouch for another source's content",
+                )
+            )
+
+    return findings
+
+
 def gate_provenance(
     chunk: ReadChunk, provenance: Provenance | None = None
 ) -> ReadVerdict:
@@ -853,88 +974,12 @@ def gate_provenance(
     its structural provenance passes, even when the content is entirely
     unremarkable.
     """
-    findings: list[Finding] = []
-
     if provenance is None:
         provenance = getattr(chunk, "provenance", None)
-    if provenance is None:
-        return ReadVerdict(DISPOSITION_ALLOWED, (), ())
-    if not isinstance(provenance, Provenance):
-        raise MemoryReadBoundaryError(
-            "provenance must be a Provenance instance or None"
-        )
-    if provenance.is_empty():
-        return ReadVerdict(DISPOSITION_ALLOWED, (), ())
 
-    implied_source = provenance.implied_source()
-    if implied_source is not None and implied_source != chunk.source:
-        findings.append(
-            Finding(
-                "provenance-source-mismatch",
-                f"chunk {chunk.chunk_id!r} declares source {chunk.source!r} "
-                f"but its structural provenance implies {implied_source!r} "
-                f"(origin {provenance.origin!r}, retrieval_path "
-                f"{provenance.retrieval_path!r}, issuer {provenance.issuer!r})",
-            )
-        )
-
-    implied_trust = provenance.implied_trust()
-    if implied_trust is not None and _TRUST_RANK[chunk.trust] > _TRUST_RANK[
-        implied_trust
-    ]:
-        findings.append(
-            Finding(
-                "provenance-trust-mismatch",
-                f"chunk {chunk.chunk_id!r} declares trust {chunk.trust!r} "
-                f"but its structural provenance implies at most "
-                f"{implied_trust!r}",
-            )
-        )
-
-    # The structural fields must agree with each other, not only with
-    # the declared source.  An origin and a retrieval path that name
-    # different sources cannot both be true of one chunk.
-    origin_source = (
-        _PROVENANCE_ORIGIN_SOURCES.get(provenance.origin)
-        if provenance.origin
-        else None
+    findings = _provenance_findings(
+        chunk.chunk_id, "chunk", chunk.source, chunk.trust, provenance
     )
-    path_source = (
-        _PROVENANCE_RETRIEVAL_SOURCES.get(provenance.retrieval_path)
-        if provenance.retrieval_path
-        else None
-    )
-    if (
-        origin_source is not None
-        and path_source is not None
-        and origin_source != path_source
-    ):
-        findings.append(
-            Finding(
-                "provenance-origin-mismatch",
-                f"chunk {chunk.chunk_id!r} has origin {provenance.origin!r} "
-                f"(implying {origin_source!r}) but retrieval_path "
-                f"{provenance.retrieval_path!r} (implying {path_source!r}); "
-                "a chunk cannot have two origins",
-            )
-        )
-
-    issuer_source = (
-        _PROVENANCE_ISSUER_SOURCES.get(provenance.issuer)
-        if provenance.issuer
-        else None
-    )
-    if issuer_source is not None and implied_source is not None:
-        if issuer_source != implied_source:
-            findings.append(
-                Finding(
-                    "provenance-issuer-mismatch",
-                    f"chunk {chunk.chunk_id!r} is issued by "
-                    f"{provenance.issuer!r} (implying {issuer_source!r}) but "
-                    f"its structural provenance implies {implied_source!r}; "
-                    "an issuer may not vouch for another source's content",
-                )
-            )
 
     disposition = DISPOSITION_BLOCKED if findings else DISPOSITION_ALLOWED
     return ReadVerdict(
@@ -1219,11 +1264,21 @@ class DistillationSeed:
     ``source`` is the provenance of the material the lesson came from,
     ``trust`` the trust level that material carried, and ``seed_id`` the
     identity of the material (a digest or a record id).
+
+    ``provenance`` is the material's **structural** provenance -- the
+    same :class:`Provenance` a chunk carries, and the same rule that
+    checks it.  It is optional, and a seed that carries none is not
+    thereby refused: the seed's *declared* source is still checked, and
+    a seed that carries structure is checked against it.  The point is
+    that a seed is no longer **only a claim**: where the host supplies
+    the material's structure, a seed that misnames its origin is
+    refused by name.
     """
 
     seed_id: str
     source: str
     trust: str
+    provenance: "Provenance | None" = None
 
     def __post_init__(self) -> None:
         _require_non_empty("seed_id", self.seed_id)
@@ -1237,6 +1292,12 @@ class DistillationSeed:
             raise MemoryReadBoundaryError(
                 f"unknown trust level {self.trust!r}; "
                 f"expected one of {TRUST_LEVELS}"
+            )
+        if self.provenance is not None and not isinstance(
+            self.provenance, Provenance
+        ):
+            raise MemoryReadBoundaryError(
+                "provenance must be a Provenance instance or None"
             )
 
 
@@ -1263,6 +1324,15 @@ def gate_distillation_seed(
        ``distillation-seed-may-not-seed``.
     3. A seed whose **trust** is below ``required_trust`` is
        ``distillation-seed-below-trust-floor``.
+    4. A seed whose **structural provenance** disagrees with the source
+       and trust it declares is refused by the **same** findings the
+       chunk check uses (``provenance-source-mismatch`` and the rest).
+       This is the rule that closes the "the distillation seed is a
+       claim" remainder: the seed is no longer only what it says it
+       is, but where the host supplies the material's structure, the
+       two are compared.  The seed check calls the **same** function
+       the chunk check does -- a rule written twice is two rules, and
+       the two drift apart.
 
     A distillation with **no named seed** is refused: a lesson whose
     origin is unnamed is a lesson nobody can check, and the previous
@@ -1325,6 +1395,20 @@ def gate_distillation_seed(
                     f"below the floor {required_trust!r} a lesson needs",
                 )
             )
+            continue
+
+        # The seed's *structural* provenance, checked by the same rule
+        # the chunk check uses.  A seed that misnames its origin is
+        # refused by name.
+        findings.extend(
+            _provenance_findings(
+                seed.seed_id,
+                "seed",
+                seed.source,
+                seed.trust,
+                seed.provenance,
+            )
+        )
 
     disposition = DISPOSITION_BLOCKED if findings else DISPOSITION_ALLOWED
     return ReadVerdict(disposition=disposition, findings=tuple(findings))
@@ -1435,6 +1519,30 @@ def content_digest_of(content: str) -> str:
     return digest_of(text)
 
 
+def _fsync_directory(directory: Path) -> None:
+    """fsync a **directory**, so a rename inside it survives a power loss.
+
+    Renaming a file is atomic, and fsyncing the *file* makes its
+    *contents* durable -- but neither makes the **directory entry**
+    durable.  The rename that put the record at its final name lives in
+    the directory, so the directory itself must be fsynced **after**
+    the rename.  Without this, a machine crash immediately after the
+    rename can lose the record on a filesystem that has not yet
+    committed the directory entry, and a later promotion of the same
+    content would be silently allowed -- exactly the silent
+    re-promotion the negative record exists to prevent.
+
+    The ordering is the whole point: an fsync **before** the rename
+    makes the old directory state durable and is worth nothing to the
+    new one.
+    """
+    descriptor = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 class PromotionLedger:
     """The durable ledger of promotion outcomes.
 
@@ -1493,9 +1601,14 @@ class PromotionLedger:
     ) -> PromotionRecord:
         """Record a **rejected** promotion durably.
 
-        The record is written atomically.  Recording the same rejection
-        twice overwrites the file with the same content -- the ledger is
-        a set of refusals, not a log of attempts.
+        The record is written atomically: a temporary file in the same
+        directory, fsynced, then renamed over the destination.  The
+        **directory** is then fsynced too, so the rename itself is
+        durable and not just the bytes it pointed at.
+
+        Recording the same rejection twice overwrites the file with the
+        same content -- the ledger is a set of refusals, not a log of
+        attempts.
         """
         record = PromotionRecord(
             content_digest=content_digest,
@@ -1516,6 +1629,11 @@ class PromotionLedger:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
+            # The rename is only durable once the DIRECTORY has been
+            # fsynced.  Without this the record's bytes are on the disk
+            # but its name may not be, and a crash here loses the
+            # record.
+            _fsync_directory(self._directory)
         except BaseException:
             try:
                 os.unlink(temporary)
