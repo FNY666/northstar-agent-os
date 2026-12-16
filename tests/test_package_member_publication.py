@@ -183,13 +183,16 @@ class PackageMemberPublicationTests(unittest.TestCase):
             "the installed surface is the flat modules plus the package members",
         )
         self.assertEqual(len(docbuild.package_members(RUNTIME)), 23)
-        # 1615 flat / 1637 installed.  RE-MEASURED 2026-12-15 by the
-        # `proposal-witness` slice (was 1614 / 1637): the slice shipped
-        # `proposal_witness` into the installed surface and re-measured
-        # the four ratchets that live in the runtime component -- this
-        # one, in the repository's own test tree, was the one it missed.
-        self.assertEqual(len(docbuild.flat_modules(RUNTIME)), 1615)
-        self.assertEqual(len(installed), 1638)
+        # 1616 flat / 1639 installed.  RE-MEASURED 2026-12-16 by the
+        # `memory-tool-gate` slice (was 1615 / 1638): the slice shipped
+        # `memory_tool_gate` into the installed surface.  RE-MEASURED
+        # 2026-12-15 by the `proposal-witness` slice (was 1614 / 1637):
+        # that slice shipped `proposal_witness` into the installed
+        # surface and re-measured the four ratchets that live in the
+        # runtime component -- this one, in the repository's own test
+        # tree, was the one it missed.
+        self.assertEqual(len(docbuild.flat_modules(RUNTIME)), 1616)
+        self.assertEqual(len(installed), 1639)
         # A package member is in the installed surface and is not a flat
         # module -- that is the whole reason it needs a separate path.
         self.assertNotIn("tools.shell", docbuild.flat_modules(RUNTIME))

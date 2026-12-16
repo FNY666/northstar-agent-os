@@ -341,7 +341,10 @@ class WheelDataFileTests(unittest.TestCase):
                 }
         self.assertIn("cli", top)
         self.assertIn("deny_monotonicity", top)
-        self.assertEqual(len(top), 1615, sorted(top)[:5])
+        # RE-MEASURED 2026-12-16 by the `memory-tool-gate` slice: the
+        # slice shipped `memory_tool_gate` into the wheel's top-level
+        # modules, so the count moved 1615 -> 1616.
+        self.assertEqual(len(top), 1616, sorted(top)[:5])
 
 
 class InstalledSurfaceTests(unittest.TestCase):

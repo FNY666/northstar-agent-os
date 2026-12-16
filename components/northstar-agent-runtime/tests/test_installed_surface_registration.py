@@ -234,9 +234,12 @@ class InstalledSurfaceRegistrationTests(unittest.TestCase):
         installed = flat | members
         # RE-MEASURED 2026-11-16: `policy` joined the package members
         # (the `runtime-data-files` slice), so 22 -> 23 and 1635 -> 1636.
-        self.assertEqual(len(flat), 1615)
+        # RE-MEASURED 2026-12-16: `memory_tool_gate` joined the flat
+        # modules (the `memory-tool-gate` slice), so 1615 -> 1616 and
+        # 1638 -> 1639.
+        self.assertEqual(len(flat), 1616)
         self.assertEqual(len(members), 23)
-        self.assertEqual(len(installed), 1638)
+        self.assertEqual(len(installed), 1639)
         registered = set(rr.registered_module_names())
         self.assertEqual(
             registered,

@@ -318,10 +318,11 @@ class EveryComponentPackagingTests(unittest.TestCase):
 
     def test_the_runtime_installed_surface_is_the_whole_surface(self):
         installed = docbuild.installed_modules(RUNTIME)
-        # 1638 = 1615 flat + 23 package members.  RE-MEASURED 2026-12-15 by
-        # the `proposal-witness` slice (was 1637 = 1614 + 23).
-        self.assertEqual(len(installed), 1638)
-        self.assertEqual(len(docbuild.flat_modules_on_disk(RUNTIME)), 1615)
+        # 1639 = 1616 flat + 23 package members.  RE-MEASURED 2026-12-16 by
+        # the `memory-tool-gate` slice (was 1638 = 1615 + 23; the slice
+        # shipped `memory_tool_gate` into the installed surface).
+        self.assertEqual(len(installed), 1639)
+        self.assertEqual(len(docbuild.flat_modules_on_disk(RUNTIME)), 1616)
 
     def test_the_interop_component_is_covered_by_the_sweep(self):
         # The sweep must actually reach the component the defect was in.
