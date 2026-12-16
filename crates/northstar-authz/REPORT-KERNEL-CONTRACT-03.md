@@ -315,6 +315,36 @@ against the snapshot taken before any tooth ran.
 | `python3 scripts/kernel-contract/teeth.py` | **12/12 caught by name, 12/12 restored md5-exact, 12/12 green after restore** |
 | `cargo test --release` in `crates/northstar-authz` | **44 passed, 0 failed** (41 unit + 3 differential) |
 | `python3 -m pytest components/northstar-host/tests/` | **37 passed** |
+| `python3 -m pytest components/northstar-agent-interop/tests/` | **292 passed, 111 subtests** |
+| `python3 -m pytest components/northstar-durable-run/tests/` | **265 passed, 300 subtests** |
+| `python3 -m pytest components/northstar-run-contract/tests/` (from the component root) | **54 passed, 17 subtests** |
+| `python3 -m pytest tests/test_duplicate_definitions.py` | **116 passed, 150 subtests** (identical to the CONTRACT-02 baseline) |
+
+### The drift failures that are NOT mine
+
+`tests/test_agent_text_measurements.py` reports **8 failures** in this
+working tree.  They are **pre-existing**, and the proof is a
+base-versus-tip diff in two fresh clones of the same bundle:
+
+| Tree | Result |
+|------|--------|
+| base `c32fc4c8` (before this slice) | 8 failed, 94 passed, 42 subtests |
+| tip `219c5b20` (this slice) | 8 failed, 94 passed, 42 subtests |
+
+The **failure sets are identical** — same eight test names, same
+sub-failures.  My commits add **zero** new failures.
+
+The cause is visible in the tree, and it is not mine: four **untracked**
+files under `tests/` (`finding_evidence_grading.py`,
+`test_finding_evidence_grading.py`, `test_agent_text_enumeration.py`,
+`test_agent_text_report_pins.py`) are another window's in-flight work.
+The scan is a **filesystem** walk, not a `git ls-files` walk, so those
+untracked files are counted, and the pinned scope claims in
+`docs/design/agent-text-audit.md` (66 files, 55 files in `tests/`) are
+now stale by two and by two.  **This slice did not touch any file
+under `tests/`** and did not touch `docs/design/agent-text-audit.md`;
+the stale pins belong to the window whose untracked files moved the
+counts.
 | vector file regenerates identically | 167 cases, same order, same content (`eeb0eeb7ae202c74ed0a90a24d726ff9`) |
 
 The Rust differential suite's own
@@ -322,6 +352,32 @@ The Rust differential suite's own
 the regeneration property, and `the_rust_and_the_python_agree_on_every_vector`
 confirms the two host surfaces still agree on **every** vector — which
 is the property the `grant_expired` fix restored.
+
+### Verified in a fresh clone, not in the working tree
+
+`b173-kernel-contract-03.bundle` was verified (`git bundle verify`: the
+bundle records a complete history) and cloned to `/tmp`, and the suite
+was run **in the clone**:
+
+```
+surface native-kernel  69 pass, 0 mismatch, 98 undecided
+surface python-host    98 pass, 0 mismatch, 69 undecided
+surface rust-authz     98 pass, 0 mismatch, 69 undecided
+167 case(s), 3 surface(s), 0 mismatch(es)
+```
+
+**One measurement detail worth recording.**  A single-branch clone does
+not carry the kernel branch, so on the first run in the clone the
+native-kernel surface answered **0 pass / 167 undecided** — honest, and
+measuring nothing.  The adapter's documented fallback
+(`NORTHSTAR_REPO_ROOT`) then found the kernel branch in the original
+tree's object store, and the surface answered all 69 of its cases.  The
+fallback **reads** the kernel branch; it never writes to it.
+
+That is worth stating because the failure mode is quiet: a suite that
+measures nothing looks exactly like a suite that passes, unless the
+runner reports the undecided count — which it does, and which is why
+the count is published in every table above.
 
 ---
 
