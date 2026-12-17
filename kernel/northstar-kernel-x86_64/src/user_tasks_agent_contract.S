@@ -1,0 +1,62 @@
+.section .user_images,"ax",@progbits
+.align 16
+.globl user_b_image_start
+.globl user_b_image_end
+.type user_b_image_start,@function
+user_b_image_start:
+    /* SYS_QUERY_CONTRACT=27: namespace=1, default step/io budgets. */
+    movq $27, %rax
+    int $0x80
+    cmpq $1, %rax
+    jne agent_contract_fail
+    cmpq $1000, %rdx
+    jne agent_contract_fail
+    cmpq $1048576, %rcx
+    jne agent_contract_fail
+
+    /* SYS_REPORT=1, marker 60: query crossed the CPL3 int 0x80 trap. */
+    movq $1, %rax
+    movq $60, %rdi
+    int $0x80
+
+    /* SYS_CHARGE_BUDGET=26: consume one step and 32 IO units. */
+    movq $26, %rax
+    movq $1, %rdi
+    movq $32, %rsi
+    int $0x80
+    cmpq $999, %rax
+    jne agent_contract_fail
+    cmpq $1048544, %rdx
+    jne agent_contract_fail
+
+    /* SYS_REPORT=1, marker 61: budget charge was kernel-accounted. */
+    movq $1, %rax
+    movq $61, %rdi
+    int $0x80
+
+    /* SYS_DELEGATE_CAPABILITY=28: forged handle 1 must fail closed. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $1, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-3, %rax
+    jne agent_contract_fail
+
+    /* SYS_REPORT=1, marker 62: delegation could not forge authority. */
+    movq $1, %rax
+    movq $62, %rdi
+    int $0x80
+
+    movq $3, %rax
+    xorq %rdi, %rdi
+    int $0x80
+
+agent_contract_fail:
+    movq $1, %rax
+    movq $99, %rdi
+    int $0x80
+    jmp agent_contract_fail
+
+user_b_image_end:

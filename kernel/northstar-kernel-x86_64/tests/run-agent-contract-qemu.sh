@@ -1,0 +1,63 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-agent-contract.XXXXXX")
+SERIAL="$BUILD_DIR/kernel.serial"
+QEMU=${QEMU:-qemu-system-x86_64}
+TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-45s}
+trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
+
+command -v "$QEMU" >/dev/null 2>&1 || {
+  echo "QEMU not found; install qemu-system-x86" >&2
+  exit 1
+}
+command -v timeout >/dev/null 2>&1 || {
+  echo "timeout command is required for agent-contract test" >&2
+  exit 1
+}
+
+NORTHSTAR_AGENT_CONTRACT_TEST=1 \
+  NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR" \
+  "$ROOT/build.sh"
+set +e
+timeout "$TIMEOUT" "$QEMU" \
+  -machine pc,accel=tcg \
+  -m 64M \
+  -drive "file=$BUILD_DIR/northstar-kernel.img,format=raw,if=floppy" \
+  -boot order=a \
+  -serial "file:$SERIAL" \
+  -monitor none \
+  -display none \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04
+status=$?
+set -e
+printf 'Kernel serial output:\n'
+cat "$SERIAL"
+if [ "$status" -ne 33 ]; then
+  echo "QEMU exited with status $status (expected 33 from agent-contract debug-exit)" >&2
+  exit 1
+fi
+
+required_markers='NORTHSTAR_AGENT_CONTRACT_QUERY_OK task=2 namespace=1 steps=1000 io=1048576 trap=int80
+NORTHSTAR_AGENT_CONTRACT_QUERY_OK task=3 namespace=1 steps=1000 io=1048576 trap=int80
+NORTHSTAR_AGENT_CONTRACT_CHARGE_OK task=2 steps_remaining=999 io_remaining=1048544 trap=int80
+NORTHSTAR_AGENT_CONTRACT_CHARGE_OK task=3 steps_remaining=999 io_remaining=1048544 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=2 reason=unknown_handle fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=3 reason=unknown_handle fail_closed=1 trap=int80
+NORTHSTAR_TASK_EXITED task=2
+NORTHSTAR_TASK_EXITED task=3'
+printf '%s\n' "$required_markers" | while IFS= read -r marker; do
+  if ! grep -Fq "$marker" "$SERIAL"; then
+    echo "required agent-contract evidence missing: $marker" >&2
+    exit 1
+  fi
+done
+if grep -Fq 'NORTHSTAR_AGENT_CONTRACT_FAIL' "$SERIAL"; then
+  echo "agent-contract user task reported an invariant failure" >&2
+  exit 1
+fi
+if grep -Fq 'NORTHSTAR_SYSCALL_REJECTED invalid_report' "$SERIAL"; then
+  echo "agent-contract report marker was rejected" >&2
+  exit 1
+fi
+echo "QEMU agent-contract int 0x80 trap test passed"

@@ -1761,10 +1761,12 @@ mod tests {
         assert_eq!(kernel.task_record(skill).unwrap().state, TaskState::Faulted);
         assert_eq!(kernel.task_record(skill).unwrap().exit_code, Some(0x0e0004));
         assert_eq!(kernel.pending_message_count(skill), Some(0));
-        assert!(kernel.mailboxes[kernel.task_slot(skill).unwrap()]
-            .messages
-            .iter()
-            .all(Option::is_none));
+        assert!(
+            kernel.mailboxes[kernel.task_slot(skill).unwrap()]
+                .messages
+                .iter()
+                .all(Option::is_none)
+        );
 
         assert_eq!(
             dispatch_root(&mut kernel, Syscall::ReapTask { task_id: skill }),

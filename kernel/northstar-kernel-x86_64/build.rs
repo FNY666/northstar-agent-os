@@ -56,6 +56,8 @@ fn main() {
     let high_frame_test = env::var("NORTHSTAR_HIGH_FRAME_TEST").ok().as_deref() == Some("1");
     let demand_paging_test = env::var("NORTHSTAR_DEMAND_PAGING_TEST").ok().as_deref() == Some("1");
     let brk_test = env::var("NORTHSTAR_BRK_TEST").ok().as_deref() == Some("1");
+    let agent_contract_test =
+        env::var("NORTHSTAR_AGENT_CONTRACT_TEST").ok().as_deref() == Some("1");
     let bios_large_kernel_test =
         env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST").ok().as_deref() == Some("1");
     if let Ok(value) = env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST") {
@@ -90,6 +92,7 @@ fn main() {
         || high_frame_test
         || demand_paging_test
         || brk_test
+        || agent_contract_test
         || ata_pio_test.is_some()
         || fat16_test.is_some()
         || fat16_user_abi_test
@@ -151,6 +154,7 @@ fn main() {
         frame_allocator_test,
         demand_paging_test,
         brk_test,
+        agent_contract_test,
         ata_pio_test.is_some(),
         fat16_boot,
     ]
@@ -174,6 +178,8 @@ fn main() {
         "src/user_tasks_permissions.S"
     } else if timer_test {
         "src/user_tasks_timer.S"
+    } else if agent_contract_test {
+        "src/user_tasks_agent_contract.S"
     } else {
         "src/user_tasks.S"
     });
@@ -248,6 +254,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BRK_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_AGENT_CONTRACT_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BIOS_LARGE_KERNEL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_TEST");
@@ -268,6 +275,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_agent_contract_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_bios_large_kernel_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_test)");
@@ -311,6 +319,9 @@ fn main() {
     }
     if brk_test {
         println!("cargo:rustc-cfg=northstar_brk_test");
+    }
+    if agent_contract_test {
+        println!("cargo:rustc-cfg=northstar_agent_contract_test");
     }
     if bios_large_kernel_test {
         println!("cargo:rustc-cfg=northstar_bios_large_kernel_test");

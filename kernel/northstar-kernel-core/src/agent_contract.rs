@@ -1,4 +1,4 @@
-use super::{KernelError, PrincipalId, TaskId, MAX_TASKS, ROOT_PRINCIPAL_ID};
+use super::{KernelError, MAX_TASKS, PrincipalId, ROOT_PRINCIPAL_ID, TaskId};
 
 pub const MAX_NAMESPACES: usize = 32;
 pub const MAX_CAPABILITIES: usize = 128;
@@ -12,11 +12,7 @@ pub struct NamespaceId(u32);
 
 impl NamespaceId {
     pub const fn from_raw(raw: u32) -> Option<Self> {
-        if raw == 0 {
-            None
-        } else {
-            Some(Self(raw))
-        }
+        if raw == 0 { None } else { Some(Self(raw)) }
     }
 
     pub const fn get(self) -> u32 {
@@ -30,11 +26,7 @@ pub struct CapabilityHandle(u32);
 
 impl CapabilityHandle {
     pub const fn from_raw(raw: u32) -> Option<Self> {
-        if raw == 0 {
-            None
-        } else {
-            Some(Self(raw))
-        }
+        if raw == 0 { None } else { Some(Self(raw)) }
     }
 
     pub const fn get(self) -> u32 {
@@ -447,9 +439,11 @@ mod tests {
         let handle = state
             .issue_capability(TaskId(2), ROOT_NAMESPACE_ID, 7, CapabilityRights::READ)
             .unwrap();
-        assert!(state
-            .consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 4)
-            .is_ok());
+        assert!(
+            state
+                .consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 4)
+                .is_ok()
+        );
         assert_eq!(
             state.consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 0),
             Err(KernelError::BudgetExceeded)

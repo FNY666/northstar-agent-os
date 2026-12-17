@@ -27,7 +27,8 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_FRAME_ALLOCATOR_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_HIGH_FRAME_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ] \
-    || [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ]; then
+    || [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_AGENT_CONTRACT_TEST:-0}" = 1 ]; then
     ROOT_SHELL_BUILD=0
   else
     ROOT_SHELL_BUILD=1
@@ -148,6 +149,12 @@ elif [ "${NORTHSTAR_IDLE_TASK_TEST:-0}" = 1 ]; then
 elif [ "${NORTHSTAR_TIMER_PREEMPTION_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-timer.o"
   "$AS" --64 "$ROOT/src/user_task_timer_a.S" -o "$USER_OBJ"
+  "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
+    -o "$USER_ELF" "$USER_OBJ"
+elif [ "${NORTHSTAR_AGENT_CONTRACT_TEST:-0}" = 1 ]; then
+  USER_OBJ="$BUILD_DIR/user-task-a-agent-contract.o"
+  "$AS" --64 "$ROOT/src/user_task_a_agent_contract.S" -o "$USER_OBJ"
   "$LD" -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"

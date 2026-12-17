@@ -3735,6 +3735,41 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 -1
             }
         }
+        #[cfg(northstar_agent_contract_test)]
+        (0, 60) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_QUERY_OK task=2 namespace=1 steps=1000 io=1048576 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 60) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_QUERY_OK task=3 namespace=1 steps=1000 io=1048576 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (0, 61) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_CHARGE_OK task=2 steps_remaining=999 io_remaining=1048544 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 61) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_CHARGE_OK task=3 steps_remaining=999 io_remaining=1048544 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (0, 62) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=2 reason=unknown_handle fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 62) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=3 reason=unknown_handle fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (_, 99) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_FAIL\r\n");
+            exit_qemu(0x12);
+        }
         _ => {
             serial_write(b"NORTHSTAR_SYSCALL_REJECTED invalid_report\r\n");
             ABI_UNSUPPORTED
@@ -5005,7 +5040,11 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     }
 }
 
-#[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
+#[cfg(all(
+    not(northstar_timer_preemption_test),
+    not(northstar_user_fault_test),
+    not(northstar_agent_contract_test)
+))]
 fn audit_contains(
     kernel: &Kernel,
     operation: Operation,
@@ -5286,13 +5325,33 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_agent_contract_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let kernel = unsafe { kernel_mut() };
+    let task_a = kernel.task_record(tasks[0].task_id);
+    let task_b = kernel.task_record(tasks[1].task_id);
+    let both_exited = task_a.is_some_and(|task| task.state == TaskState::Exited)
+        && task_b.is_some_and(|task| task.state == TaskState::Exited);
+    if both_exited {
+        serial_write(
+            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 delegation_fail_closed=1 trap=int80\r\n",
+        );
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_final_invariant_check\r\n");
+    exit_qemu(0x11)
+}
+
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_idle_task_test),
     not(northstar_process_lifecycle_test),
     not(northstar_user_fault_test),
     not(northstar_elf_page_permissions_test),
-    not(northstar_fat16_process_test)
+    not(northstar_fat16_process_test),
+    not(northstar_agent_contract_test)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
