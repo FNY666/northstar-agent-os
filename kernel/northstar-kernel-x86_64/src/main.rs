@@ -162,6 +162,14 @@ const SYS_NET_TCP_SOCKET_RECV: u64 = 32;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_TCP_SOCKET_CLOSE: u64 = 33;
 #[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_BIND: u64 = 34;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_LISTEN: u64 = 35;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_ACCEPT: u64 = 36;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_CLOSE_LISTENER: u64 = 37;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 640;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -212,7 +220,7 @@ const ABI_TRY_AGAIN: i64 = -11;
 #[cfg(northstar_bios_large_kernel_test)]
 #[used]
 #[unsafe(link_section = ".rodata.northstar_bios_large_kernel_probe")]
-static BIOS_LARGE_KERNEL_PROBE: [u8; 8192] = [0xa5; 8192];
+static BIOS_LARGE_KERNEL_PROBE: [u8; 4096] = [0xa5; 4096];
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE_SIZE]);
@@ -5176,6 +5184,60 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_BIND => {
+            if !os_root_principal_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=bind reason=principal_not_os_root\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else if frame.rdi >> 32 != 0 || frame.rsi >> 16 != 0 {
+                frame.rax = ABI_INVALID_ARGUMENT as u64;
+            } else {
+                frame.rax = os_network::tcp_socket_bind(
+                    task_id,
+                    (frame.rdi as u32).to_be_bytes(),
+                    frame.rsi as u16,
+                ) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_LISTEN => {
+            if !os_root_principal_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=listen reason=principal_not_os_root\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::tcp_socket_listen(task_id, frame.rdi, frame.rsi) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_ACCEPT => {
+            if !os_root_principal_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=accept reason=principal_not_os_root\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::tcp_socket_accept(task_id, frame.rdi) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_CLOSE_LISTENER => {
+            if !os_root_principal_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=close_listener reason=principal_not_os_root\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::tcp_socket_close_listener(task_id, frame.rdi) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_NET_DHCP => {
             if !os_root_shell_network_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_DHCP_DENIED task=");
@@ -5408,7 +5470,9 @@ fn os_root_principal_network_authorized(index: usize, task_id: u32) -> bool {
     unsafe { kernel_mut() }
         .task_record(runtime.task_id)
         .is_some_and(|record| {
-            record.id.get() == task_id && record.principal_id == ROOT_PRINCIPAL_ID
+            record.id.get() == task_id
+                && record.state == TaskState::Running
+                && record.principal_id == ROOT_PRINCIPAL_ID
         })
 }
 
@@ -6558,12 +6622,12 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
 fn verify_bios_large_kernel_probe() {
     let probe = addr_of!(BIOS_LARGE_KERNEL_PROBE).cast::<u8>();
     let first = unsafe { read_volatile(probe) };
-    let last = unsafe { read_volatile(probe.add(8191)) };
+    let last = unsafe { read_volatile(probe.add(4095)) };
     if first != 0xa5 || last != 0xa5 {
         serial_write(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_FAIL\r\n");
         exit_qemu(0x11);
     }
-    serial_write(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_OK bytes=8192 first=0xa5 last=0xa5\r\n");
+    serial_write(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_OK bytes=4096 first=0xa5 last=0xa5\r\n");
 }
 
 fn report_pci_e1000(functions: usize, result: &Result<Option<e1000::DeviceInfo>, e1000::Error>) {

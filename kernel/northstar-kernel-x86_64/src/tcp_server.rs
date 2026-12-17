@@ -30,6 +30,7 @@ static mut SERVER_MAX_CONNECTIONS: usize = 1;
 static mut SERVER_REQUESTED_COMPLETIONS: usize = 1;
 static mut SERVER_COMPLETED: usize = 0;
 static mut SERVER_ACCEPTED: usize = 0;
+static mut USER_LISTENER_MODE: bool = false;
 
 fn connection(index: usize) -> &'static TcpControlBlock {
     unsafe { &(*addr_of!(SERVER_CONNECTIONS).cast::<TcpControlBlock>().add(index)) }
@@ -41,6 +42,145 @@ fn connection_mut(index: usize) -> &'static mut TcpControlBlock {
 
 pub(super) fn is_active() -> bool {
     unsafe { addr_of!(SERVER_ACTIVE).read() }
+}
+
+/// Start the one bounded listener used by the CPL3 socket API. The listener is
+/// metadata-only; its pending handshakes occupy at most `backlog` fixed slots.
+pub(super) fn listen_user(local_ip: [u8; 4], port: u16, backlog: usize) -> Result<(), i64> {
+    if is_active() || !(1..=TCP_SERVER_MAX_SLOTS).contains(&backlog) {
+        return Err(super::ERROR_ADDRESS_IN_USE);
+    }
+    for slot in 0..TCP_SERVER_MAX_SLOTS {
+        *connection_mut(slot) = TcpControlBlock::new();
+    }
+    unsafe {
+        addr_of_mut!(SERVER_LOCAL_IP).write(local_ip);
+        addr_of_mut!(SERVER_LOCAL_PORT).write(port);
+        addr_of_mut!(SERVER_MAX_CONNECTIONS).write(backlog);
+        addr_of_mut!(SERVER_REQUESTED_COMPLETIONS).write(usize::MAX);
+        addr_of_mut!(SERVER_COMPLETED).write(0);
+        addr_of_mut!(SERVER_ACCEPTED).write(0);
+        addr_of_mut!(USER_LISTENER_MODE).write(true);
+        addr_of_mut!(SERVER_ACTIVE).write(true);
+    }
+    crate::serial_write(b"NORTHSTAR_NET_TCP_USER_LISTEN local=");
+    super::write_ipv4(local_ip);
+    crate::serial_write(b" port=");
+    crate::serial_write_u32(port as u32);
+    crate::serial_write(b" backlog=");
+    crate::serial_write_u32(backlog as u32);
+    crate::serial_write(b" connection_slots=2 max_stream=512 mss=64\r\n");
+    Ok(())
+}
+
+/// Release pending handshakes owned by a user listener; accepted sockets have
+/// already moved to the task-owned user socket table and are cleaned there.
+pub(super) fn stop_user_listener() {
+    if !unsafe { addr_of!(USER_LISTENER_MODE).read() } {
+        return;
+    }
+    for slot in 0..TCP_SERVER_MAX_SLOTS {
+        if connection(slot).state != TcpState::Closed {
+            let peer = connection(slot);
+            let _ = send_packet(
+                slot,
+                peer.send_next,
+                peer.receive_next,
+                tcp::RST | tcp::ACK,
+                0,
+                &[],
+            );
+        }
+        *connection_mut(slot) = TcpControlBlock::new();
+    }
+    unsafe {
+        addr_of_mut!(SERVER_ACTIVE).write(false);
+        addr_of_mut!(USER_LISTENER_MODE).write(false);
+    }
+}
+
+/// Move one completed handshake out of the listener queue into a user socket.
+pub(super) fn take_established() -> Option<TcpControlBlock> {
+    if !unsafe { addr_of!(USER_LISTENER_MODE).read() } {
+        return None;
+    }
+    let limit = unsafe { addr_of!(SERVER_MAX_CONNECTIONS).read() };
+    for slot in 0..limit {
+        if matches!(connection(slot).state, TcpState::Established | TcpState::CloseWait) {
+            let accepted = *connection(slot);
+            *connection_mut(slot) = TcpControlBlock::new();
+            return Some(accepted);
+        }
+    }
+    None
+}
+
+/// Retransmit/expire only listener-owned handshakes; accepted streams are
+/// serviced by the common task-owned socket path.
+pub(super) fn service_user_pending() -> Result<(), TcpFailure> {
+    if !unsafe { addr_of!(USER_LISTENER_MODE).read() } {
+        return Ok(());
+    }
+    let limit = unsafe { addr_of!(SERVER_MAX_CONNECTIONS).read() };
+    for slot in 0..limit {
+        if connection(slot).state == TcpState::Closed {
+            continue;
+        }
+        {
+            let peer = connection_mut(slot);
+            peer.polls = peer.polls.wrapping_add(1);
+            if let Some(failure) = peer.failure {
+                log_slot_failure(slot, failure);
+                *peer = TcpControlBlock::new();
+                continue;
+            }
+            if !peer.pending
+                && peer.polls.wrapping_sub(peer.last_activity_poll) >= TCP_SERVER_IDLE_POLL_LIMIT
+            {
+                log_slot_failure(slot, TcpFailure::Timeout);
+                *peer = TcpControlBlock::new();
+                continue;
+            }
+        }
+        let retry = {
+            let peer = connection(slot);
+            if peer.pending
+                && peer.polls.wrapping_sub(peer.pending_since) >= TCP_RETRY_POLL_LIMIT
+            {
+                if peer.retries >= TCP_MAX_RETRANSMISSIONS {
+                    Some(Err(TcpFailure::Timeout))
+                } else {
+                    let retry_count = peer.retries + 1;
+                    let peer = connection_mut(slot);
+                    peer.retries = retry_count;
+                    peer.pending_since = peer.polls;
+                    Some(Ok(retry_count))
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(retry) = retry {
+            match retry {
+                Err(failure) => {
+                    log_slot_failure(slot, failure);
+                    *connection_mut(slot) = TcpControlBlock::new();
+                }
+                Ok(retry_count) => {
+                    crate::serial_write(b"NORTHSTAR_NET_TCP_USER_RETRANSMIT slot=");
+                    crate::serial_write_u32(slot as u32);
+                    crate::serial_write(b" retry=");
+                    crate::serial_write_u32(retry_count as u32);
+                    crate::serial_write(b"\r\n");
+                    if let Err(failure) = send_pending(slot) {
+                        *connection_mut(slot) = TcpControlBlock::new();
+                        return Err(failure);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Listen for the requested number of completed peers, with at most two active slots.
@@ -198,10 +338,6 @@ pub(super) fn service_frame(frame_length: usize) {
             return;
         }
     };
-    if segment.destination_port != local_port {
-        return;
-    }
-
     let next_hop = match unsafe { super::network_stack_mut().route_next_hop(ipv4.source) } {
         Ok(next_hop) => next_hop,
         Err(_) => {
@@ -211,6 +347,24 @@ pub(super) fn service_frame(frame_length: usize) {
     };
     if unsafe { super::network_stack_mut().arp_lookup(next_hop) } != Some(ethernet.source) {
         crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_DROP reason=neighbor_mac\r\n");
+        return;
+    }
+    if segment.destination_port != local_port {
+        if unsafe { addr_of!(USER_LISTENER_MODE).read() } && segment.flags & tcp::RST == 0 {
+            crate::serial_write(b"NORTHSTAR_NET_TCP_USER_REJECT reason=port_unbound port=");
+            crate::serial_write_u32(segment.destination_port as u32);
+            crate::serial_write(b"\r\n");
+            let local_mac = unsafe { super::network_stack_mut().local_mac() };
+            let _ = send_reset(
+                local_ip,
+                ipv4.source,
+                local_mac,
+                ethernet.source,
+                segment.destination_port,
+                segment.source_port,
+                segment,
+            );
+        }
         return;
     }
 
@@ -249,12 +403,32 @@ pub(super) fn service_frame(frame_length: usize) {
     }
     if segment.flags == tcp::SYN && segment.payload.is_empty() {
         let max_connections = unsafe { addr_of!(SERVER_MAX_CONNECTIONS).read() };
-        let available = (0..max_connections)
-            .find(|slot| connection(*slot).state == TcpState::Closed);
+        let user_mode = unsafe { addr_of!(USER_LISTENER_MODE).read() };
+        let pending = (0..max_connections)
+            .filter(|slot| connection(*slot).state != TcpState::Closed)
+            .count();
+        let capacity = if user_mode {
+            super::tcp_user_available_slots().min(max_connections)
+        } else {
+            max_connections
+        };
+        let available = if pending < capacity {
+            (0..max_connections).find(|slot| connection(*slot).state == TcpState::Closed)
+        } else {
+            None
+        };
         if let Some(slot) = available {
             accept_syn(slot, ipv4.source, next_hop, local_ip, local_port, segment);
         } else {
-            crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_REJECT reason=backlog_full\r\n");
+            crate::serial_write(if user_mode {
+                b"NORTHSTAR_NET_TCP_USER_REJECT reason=backlog_full_or_slots_full\r\n"
+                    as &[u8]
+            } else {
+                b"NORTHSTAR_NET_TCP_SERVER_REJECT reason=backlog_full"
+            });
+            if !user_mode {
+                crate::serial_write(b"\r\n");
+            }
             let local_mac = unsafe { super::network_stack_mut().local_mac() };
             let _ = send_reset(
                 local_ip,

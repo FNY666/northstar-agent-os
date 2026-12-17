@@ -37,6 +37,7 @@ const TCP_LOCAL_PORT_BASE: u16 = 49_152;
 const USER_TCP_SOCKET_COUNT: usize = 2;
 const USER_TCP_HANDLE_MAGIC: u64 = 0x4e53_0000_0000_0000;
 const USER_TCP_HANDLE_GENERATION_MASK: u64 = 0x0000_00ff_ffff_ffff;
+const USER_TCP_LISTENER_HANDLE_TAG: u64 = 0x80;
 const PING_IDENTIFIER_PREFIX: u16 = 0x4e00;
 const PING_PAYLOAD: &[u8; 16] = b"NORTHSTAR-PING!!";
 
@@ -58,6 +59,8 @@ const ERROR_DNS_NAME_NOT_FOUND: i64 = -68;
 const ERROR_DNS_PROTOCOL: i64 = -71;
 const ERROR_CONNECTION_RESET: i64 = -104;
 const ERROR_CONNECTION_REFUSED: i64 = -111;
+pub const ERROR_ADDRESS_IN_USE: i64 = -98;
+pub const ERROR_ADDRESS_NOT_AVAILABLE: i64 = -99;
 
 static mut NETWORK_STACK: MaybeUninit<NetworkStack> = MaybeUninit::uninit();
 static mut NETWORK_READY: bool = false;
@@ -197,8 +200,32 @@ impl UserTcpSocket {
     }
 }
 
+#[derive(Clone, Copy)]
+struct UserTcpListener {
+    owner_task: u32,
+    handle: u64,
+    generation: u64,
+    port: u16,
+    in_use: bool,
+    listening: bool,
+}
+
+impl UserTcpListener {
+    const fn new() -> Self {
+        Self {
+            owner_task: 0,
+            handle: 0,
+            generation: 0,
+            port: 0,
+            in_use: false,
+            listening: false,
+        }
+    }
+}
+
 static mut USER_TCP_SOCKETS: [UserTcpSocket; USER_TCP_SOCKET_COUNT] =
     [UserTcpSocket::new(), UserTcpSocket::new()];
+static mut USER_TCP_LISTENER: UserTcpListener = UserTcpListener::new();
 
 struct PendingUdpDatagram {
     ready: bool,
@@ -777,6 +804,177 @@ fn user_tcp_socket_index(owner_task: u32, handle: u64) -> Result<usize, i64> {
     Ok(index)
 }
 
+fn user_tcp_listener_index(owner_task: u32, handle: u64) -> Result<(), i64> {
+    let listener = unsafe { addr_of!(USER_TCP_LISTENER).read() };
+    if !listener.in_use || listener.handle != handle || listener.owner_task != owner_task {
+        return Err(ERROR_BAD_DESCRIPTOR);
+    }
+    Ok(())
+}
+
+fn user_tcp_next_generation(previous: u64) -> u64 {
+    let next = (previous & USER_TCP_HANDLE_GENERATION_MASK) + 1;
+    if next > USER_TCP_HANDLE_GENERATION_MASK {
+        1
+    } else {
+        next
+    }
+}
+
+pub(super) fn tcp_user_available_slots() -> usize {
+    unsafe { &*addr_of!(USER_TCP_SOCKETS) }
+        .iter()
+        .filter(|socket| !socket.in_use)
+        .count()
+}
+
+/// Reserve the single bounded user listener and return a task-owned opaque handle.
+pub fn tcp_socket_bind(owner_task: u32, requested_ip: [u8; 4], port: u16) -> i64 {
+    if port == 0 {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        return ERROR_NO_DEVICE;
+    }
+    let local_ip = unsafe { network_stack_mut().local_ip() };
+    if requested_ip != [0; 4] && requested_ip != local_ip {
+        return ERROR_ADDRESS_NOT_AVAILABLE;
+    }
+    let current = unsafe { addr_of!(USER_TCP_LISTENER).read() };
+    if current.in_use {
+        return if current.port == port {
+            ERROR_ADDRESS_IN_USE
+        } else {
+            ERROR_TOO_MANY_OPEN_FILES
+        };
+    }
+    if tcp_server::is_active()
+        || unsafe {
+            (*addr_of!(TCP_CONNECTION)).state != TcpState::Closed
+                && (*addr_of!(TCP_CONNECTION)).local_port == port
+        }
+        || unsafe {
+            (&*addr_of!(USER_TCP_SOCKETS))
+                .iter()
+                .any(|socket| socket.in_use && socket.connection.local_port == port)
+        }
+    {
+        return ERROR_ADDRESS_IN_USE;
+    }
+    let generation = user_tcp_next_generation(current.generation);
+    let handle = USER_TCP_HANDLE_MAGIC | (generation << 8) | USER_TCP_LISTENER_HANDLE_TAG;
+    unsafe {
+        addr_of_mut!(USER_TCP_LISTENER).write(UserTcpListener {
+            owner_task,
+            handle,
+            generation,
+            port,
+            in_use: true,
+            listening: false,
+        });
+    }
+    crate::serial_write(b"NORTHSTAR_NET_TCP_USER_BIND task=");
+    crate::serial_write_u32(owner_task);
+    crate::serial_write(b" local=");
+    write_ipv4(local_ip);
+    crate::serial_write(b" port=");
+    crate::serial_write_u32(port as u32);
+    crate::serial_write(b" handle=");
+    crate::serial_write_hex(handle);
+    crate::serial_write(b"\r\n");
+    handle as i64
+}
+
+/// Begin listening with a one- or two-entry bounded pending handshake queue.
+pub fn tcp_socket_listen(owner_task: u32, handle: u64, backlog: u64) -> i64 {
+    if let Err(error) = user_tcp_listener_index(owner_task, handle) {
+        return error;
+    }
+    if !(1..=USER_TCP_SOCKET_COUNT as u64).contains(&backlog) {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        return ERROR_NO_DEVICE;
+    }
+    let listener = unsafe { addr_of!(USER_TCP_LISTENER).read() };
+    if listener.listening {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    let local_ip = unsafe { network_stack_mut().local_ip() };
+    if let Err(error) = tcp_server::listen_user(local_ip, listener.port, backlog as usize) {
+        return error;
+    }
+    unsafe {
+        addr_of_mut!(USER_TCP_LISTENER).write(UserTcpListener {
+            listening: true,
+            ..listener
+        })
+    };
+    0
+}
+
+fn user_tcp_install_accepted(owner_task: u32, connection: TcpControlBlock) -> Result<u64, i64> {
+    let Some(index) = (0..USER_TCP_SOCKET_COUNT).find(|index| !user_tcp_socket(*index).in_use)
+    else {
+        return Err(ERROR_TOO_MANY_OPEN_FILES);
+    };
+    let generation = user_tcp_next_generation(user_tcp_socket(index).generation);
+    let handle = USER_TCP_HANDLE_MAGIC | (generation << 8) | (index as u64 + 1);
+    *user_tcp_socket_mut(index) = UserTcpSocket {
+        owner_task,
+        handle,
+        generation,
+        in_use: true,
+        send_closed: false,
+        receive_offset: 0,
+        connection,
+    };
+    Ok(handle)
+}
+
+/// Block within a fixed polling bound until a handshaken peer can own one socket slot.
+pub fn tcp_socket_accept(owner_task: u32, listener_handle: u64) -> i64 {
+    if let Err(error) = user_tcp_listener_index(owner_task, listener_handle) {
+        return error;
+    }
+    if !unsafe { addr_of!(USER_TCP_LISTENER).read() }.listening {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    if tcp_user_available_slots() == 0 {
+        return ERROR_TOO_MANY_OPEN_FILES;
+    }
+    for _ in 0..TCP_CLOSE_POLL_LIMIT {
+        if let Some(connection) = tcp_server::take_established() {
+            match user_tcp_install_accepted(owner_task, connection) {
+                Ok(handle) => {
+                    crate::serial_write(b"NORTHSTAR_NET_TCP_USER_ACCEPT task=");
+                    crate::serial_write_u32(owner_task);
+                    crate::serial_write(b" local_port=");
+                    crate::serial_write_u32(connection.local_port as u32);
+                    crate::serial_write(b" peer=");
+                    write_ipv4(connection.remote_ip);
+                    crate::serial_write(b" peer_port=");
+                    crate::serial_write_u32(connection.remote_port as u32);
+                    crate::serial_write(b" handle=");
+                    crate::serial_write_hex(handle);
+                    crate::serial_write(b"\r\n");
+                    return handle as i64;
+                }
+                Err(error) => return error,
+            }
+        }
+        if let Err(error) = poll_once() {
+            report_tcp_io_error(error);
+            return ERROR_IO;
+        }
+        if let Err(failure) = tcp_server::service_user_pending() {
+            return tcp_failure_to_errno(failure);
+        }
+        core::hint::spin_loop();
+    }
+    ERROR_TIMEOUT
+}
+
 unsafe fn user_tcp_activate(index: usize) -> TcpControlBlock {
     let saved = unsafe { addr_of!(TCP_CONNECTION).read() };
     unsafe { addr_of_mut!(TCP_CONNECTION).write(user_tcp_socket(index).connection) };
@@ -818,13 +1016,8 @@ pub fn tcp_socket_connect(owner_task: u32, target: [u8; 4], destination_port: u1
         ^ u32::from_be_bytes(local_ip)
         ^ ((local_port as u32) << 8)
         ^ destination_port as u32;
-    let generation = user_tcp_socket(slot_index)
-        .generation
-        .wrapping_add(1)
-        .max(1);
-    let handle = USER_TCP_HANDLE_MAGIC
-        | ((generation & USER_TCP_HANDLE_GENERATION_MASK) << 8)
-        | (slot_index as u64 + 1);
+    let generation = user_tcp_next_generation(user_tcp_socket(slot_index).generation);
+    let handle = USER_TCP_HANDLE_MAGIC | (generation << 8) | (slot_index as u64 + 1);
     let mut connection = TcpControlBlock::new();
     connection.state = TcpState::SynSent;
     connection.initial_sequence = initial_sequence;
@@ -896,7 +1089,10 @@ pub fn tcp_socket_send(owner_task: u32, handle: u64, payload: &[u8]) -> i64 {
         Err(error) => return error,
     };
     let socket = user_tcp_socket(index);
-    if socket.send_closed || socket.connection.state != TcpState::Established {
+    if socket.send_closed
+        || !(socket.connection.state == TcpState::Established
+            || (socket.connection.server_side && socket.connection.state == TcpState::CloseWait))
+    {
         return ERROR_INVALID_ARGUMENT;
     }
     let old_length = socket.connection.application_length;
@@ -970,8 +1166,8 @@ fn tcp_socket_shutdown_write(owner_task: u32, handle: u64) -> Result<usize, i64>
     }
 }
 
-/// Read from the bounded stream. The first recv half-closes the send side and waits
-/// for peer FIN, matching the current bounded echo service used by this OS.
+/// Read from the bounded stream. Clients half-close when receiving; accepted server
+/// sockets keep their send side open and wait for the peer's FIN.
 pub fn tcp_socket_receive(owner_task: u32, handle: u64, output: &mut [u8]) -> i64 {
     if output.is_empty() {
         return 0;
@@ -983,9 +1179,11 @@ pub fn tcp_socket_receive(owner_task: u32, handle: u64, output: &mut [u8]) -> i6
         Ok(index) => index,
         Err(error) => return error,
     };
-    if let Err(error) = tcp_socket_shutdown_write(owner_task, handle) {
-        tcp_socket_cleanup_slot(index, true);
-        return error;
+    if !user_tcp_socket(index).connection.server_side {
+        if let Err(error) = tcp_socket_shutdown_write(owner_task, handle) {
+            tcp_socket_cleanup_slot(index, true);
+            return error;
+        }
     }
     let saved = unsafe { user_tcp_activate(index) };
     let wait_result = tcp_wait_for_peer_fin().map_err(|failure| tcp_fail(failure, b"user_receive"));
@@ -1036,6 +1234,22 @@ pub fn tcp_socket_close(owner_task: u32, handle: u64) -> i64 {
     result
 }
 
+/// Close a listener handle. Accepted connections remain independent socket handles.
+pub fn tcp_socket_close_listener(owner_task: u32, handle: u64) -> i64 {
+    if let Err(error) = user_tcp_listener_index(owner_task, handle) {
+        return error;
+    }
+    let listener = unsafe { addr_of!(USER_TCP_LISTENER).read() };
+    tcp_server::stop_user_listener();
+    unsafe {
+        addr_of_mut!(USER_TCP_LISTENER).write(UserTcpListener {
+            generation: listener.generation,
+            ..UserTcpListener::new()
+        });
+    }
+    0
+}
+
 fn tcp_socket_cleanup_slot(index: usize, abort: bool) {
     if !user_tcp_socket(index).in_use {
         return;
@@ -1064,10 +1278,28 @@ pub fn tcp_socket_cleanup(owner_task: u32) {
             tcp_socket_cleanup_slot(index, true);
         }
     }
+    let listener = unsafe { addr_of!(USER_TCP_LISTENER).read() };
+    if listener.in_use && listener.owner_task == owner_task {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_USER_LISTENER_CLEANUP task=");
+        crate::serial_write_u32(owner_task);
+        crate::serial_write(b" port=");
+        crate::serial_write_u32(listener.port as u32);
+        crate::serial_write(b" listening=");
+        crate::serial_write_u32(u32::from(listener.listening));
+        crate::serial_write(b"\r\n");
+        tcp_server::stop_user_listener();
+        unsafe {
+            addr_of_mut!(USER_TCP_LISTENER).write(UserTcpListener {
+                generation: listener.generation,
+                ..UserTcpListener::new()
+            });
+        }
+    }
 }
 
 pub fn tcp_user_api_slots_free() -> bool {
     (0..USER_TCP_SOCKET_COUNT).all(|index| !user_tcp_socket(index).in_use)
+        && !unsafe { addr_of!(USER_TCP_LISTENER).read() }.in_use
 }
 
 #[derive(Clone, Copy)]
@@ -1367,10 +1599,6 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
 }
 
 fn tcp_service_frame(frame_length: usize) {
-    if tcp_server::is_active() {
-        tcp_server::service_frame(frame_length);
-        return;
-    }
     let receive = unsafe { &*addr_of!(RECEIVE_BUFFER) };
     let Some(frame) = receive.get(..frame_length) else {
         return;
@@ -1390,15 +1618,23 @@ fn tcp_service_frame(frame_length: usize) {
     let segment = match tcp::parse_segment(ipv4.source, ipv4.destination, ipv4.payload) {
         Ok(segment) => segment,
         Err(tcp::Error::InvalidChecksum) => {
-            crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=checksum\r\n");
+            if tcp_server::is_active() {
+                tcp_server::service_frame(frame_length);
+            } else {
+                crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=checksum\r\n");
+            }
             return;
         }
         Err(_) => {
-            crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=malformed_segment\r\n");
+            if tcp_server::is_active() {
+                tcp_server::service_frame(frame_length);
+            } else {
+                crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=malformed_segment\r\n");
+            }
             return;
         }
     };
-    let (user_slot, next_hop) = unsafe {
+    let route = unsafe {
         let active = &*addr_of!(TCP_CONNECTION);
         if active.state != TcpState::Closed
             && active.local_ip == ipv4.destination
@@ -1406,7 +1642,7 @@ fn tcp_service_frame(frame_length: usize) {
             && active.local_port == segment.destination_port
             && active.remote_port == segment.source_port
         {
-            (None, active.next_hop)
+            Some((None, active.next_hop))
         } else {
             let slots = &*addr_of!(USER_TCP_SOCKETS);
             let found = slots.iter().position(|slot| {
@@ -1417,11 +1653,14 @@ fn tcp_service_frame(frame_length: usize) {
                     && slot.connection.local_port == segment.destination_port
                     && slot.connection.remote_port == segment.source_port
             });
-            let Some(index) = found else {
-                return;
-            };
-            (Some(index), slots[index].connection.next_hop)
+            found.map(|index| (Some(index), slots[index].connection.next_hop))
         }
+    };
+    let Some((user_slot, next_hop)) = route else {
+        if tcp_server::is_active() {
+            tcp_server::service_frame(frame_length);
+        }
+        return;
     };
     let expected_mac = unsafe { network_stack_mut().arp_lookup(next_hop) };
     if expected_mac != Some(ethernet.source) {
@@ -1632,6 +1871,16 @@ fn tcp_fail(failure: TcpFailure, phase: &[u8]) -> i64 {
     crate::serial_write_u32(polls);
     crate::serial_write(b"\r\n");
     unsafe { addr_of_mut!(TCP_CONNECTION).write(TcpControlBlock::new()) };
+    match failure {
+        TcpFailure::Refused => ERROR_CONNECTION_REFUSED,
+        TcpFailure::Reset => ERROR_CONNECTION_RESET,
+        TcpFailure::Timeout => ERROR_TIMEOUT,
+        TcpFailure::Protocol => ERROR_DNS_PROTOCOL,
+        TcpFailure::Io => ERROR_IO,
+    }
+}
+
+fn tcp_failure_to_errno(failure: TcpFailure) -> i64 {
     match failure {
         TcpFailure::Refused => ERROR_CONNECTION_REFUSED,
         TcpFailure::Reset => ERROR_CONNECTION_RESET,

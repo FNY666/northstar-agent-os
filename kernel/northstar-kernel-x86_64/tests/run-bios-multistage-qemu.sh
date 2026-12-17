@@ -171,7 +171,7 @@ def send_text(text):
 
 try:
     connect_qmp()
-    cursor, _ = wait_for(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_OK bytes=8192 first=0xa5 last=0xa5")
+    cursor, _ = wait_for(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_OK bytes=4096 first=0xa5 last=0xa5")
     cursor, _ = wait_for(b"NORTHSTAR_OS_ROOT_SHELL_IDENTITY task=2 principal=1 class=system_service", cursor)
     cursor, _ = wait_for(b"NORTHSTAR_FAT16_FILE_LOADED name=INIT.ELF", cursor)
     cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", cursor)

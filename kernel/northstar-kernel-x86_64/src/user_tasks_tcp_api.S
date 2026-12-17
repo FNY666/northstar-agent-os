@@ -25,6 +25,26 @@ user_b_image_start:
     cmpq $-2, %rax
     jne nonroot_failed
 
+    movq $34, %rax
+    xorq %rdi, %rdi
+    movq $8088, %rsi
+    int $0x80
+    cmpq $-2, %rax
+    jne nonroot_failed
+
+    movq $35, %rax
+    movabsq $0x4e53000000000180, %rdi
+    movq $2, %rsi
+    int $0x80
+    cmpq $-2, %rax
+    jne nonroot_failed
+
+    movq $36, %rax
+    movabsq $0x4e53000000000180, %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne nonroot_failed
+
     leaq nonroot_denied_marker(%rip), %rdi
     movq $nonroot_denied_marker_len, %rsi
     movq $16, %rax
@@ -46,7 +66,7 @@ nonroot_failed:
 
 .align 8
 nonroot_denied_marker:
-    .ascii "NORTHSTAR_TCP_USER_API_NONROOT_DENIED task=3 connect=1 send=1 close=1 explicit_principal=1\r\n"
+    .ascii "NORTHSTAR_TCP_USER_API_NONROOT_DENIED task=3 connect=1 send=1 close=1 bind=1 listen=1 accept=1 explicit_principal=1\r\n"
 .set nonroot_denied_marker_len, . - nonroot_denied_marker
 nonroot_fail_marker:
     .ascii "NORTHSTAR_TCP_USER_API_NONROOT_FAIL\r\n"

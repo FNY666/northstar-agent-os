@@ -117,6 +117,9 @@ def main() -> None:
             (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=connect reason=principal_not_os_root", "non-root connect denial"),
             (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=send reason=principal_not_os_root", "non-root send denial before user copy"),
             (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=close reason=principal_not_os_root", "non-root close denial"),
+            (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=bind reason=principal_not_os_root", "non-root bind denial"),
+            (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=listen reason=principal_not_os_root", "non-root listen denial"),
+            (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=accept reason=principal_not_os_root", "non-root accept denial"),
             (b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=0", "root-principal child exit and reap"),
         ):
             contains(output, marker, description)
@@ -147,7 +150,7 @@ def main() -> None:
         if server_output.count(b"NORTHSTAR_NET_TCP_SERVER_SUCCESS") < 2:
             raise RuntimeError("two Northstar server slots did not both complete")
         print("PASS: CPL3 OS_ROOT INIT.ELF connected to a second Northstar guest, exchanged two verified >MSS streams across simultaneous owned handles, and closed both sockets")
-        print("PASS: non-root principal denied connect/send/close; invalid handle, send/recv pointers, and >512-byte lengths were rejected; child could not borrow parent's handle")
+        print("PASS: non-root principal denied connect/send/recv/close/bind/listen/accept; invalid handle, user pointers, and >512-byte lengths were rejected; child could not borrow parent's handle")
         print("PASS: two server slots completed in one QEMU session; FAT16 standard boot route and BIOS load-window checks passed")
         print("NORTHSTAR_TCP_USER_API_QEMU_OK cpl3_elf=1 root_principal_only=1 two_task_owned_slots=1 invalid_pointer=1 invalid_length=1 cross_task_handle=1 nonroot_denied=1 two_northstar_guests=1 host_tcp_endpoint=0")
     except Exception:
