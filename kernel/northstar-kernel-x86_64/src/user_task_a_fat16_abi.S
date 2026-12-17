@@ -17,7 +17,7 @@ user_entry:
 
     /* Invalid user path and malformed/missing names must return bounded errno. */
     movq $10, %rax
-    movabsq $0x40002000, %rdi
+    movabsq $0x50002000, %rdi
     int $0x80
     cmpq $-14, %rax
     jne user_a_unexpected_return
@@ -150,7 +150,7 @@ user_entry:
     jne user_a_unexpected_return
     movq $44, %rax
     leaq web_path(%rip), %rdi
-    movabsq $0x40002000, %rsi
+    movabsq $0x50002000, %rsi
     movq $1, %rdx
     xorq %rcx, %rcx
     int $0x80
@@ -248,7 +248,7 @@ user_entry:
 
     movq $11, %rax
     movq %r12, %rdi
-    movabsq $0x40002000, %rsi
+    movabsq $0x50002000, %rsi
     movq $1, %rdx
     int $0x80
     cmpq $-14, %rax
@@ -294,7 +294,7 @@ user_entry:
 
     /* Create a new regular file, append in two writes, then read it back. */
     movq $19, %rax
-    movabsq $0x40002000, %rdi
+    movabsq $0x50002000, %rdi
     int $0x80
     cmpq $-14, %rax
     jne user_a_unexpected_return
@@ -329,7 +329,7 @@ user_entry:
     jne user_a_unexpected_return
     movq $18, %rax
     movq %r13, %rdi
-    movabsq $0x40002000, %rsi
+    movabsq $0x50002000, %rsi
     movq $1, %rdx
     int $0x80
     cmpq $-14, %rax
@@ -384,6 +384,84 @@ user_entry:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    /* The exact file limit is writable in bounded chunks; one more byte is EFBIG. */
+    movq $19, %rax
+    leaq capacity_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    leaq user_buffer(%rip), %rdi
+    movq $4096, %rcx
+    movb $0xa5, %al
+    cld
+    rep stosb
+    leaq capacity_expected_buffer(%rip), %rdi
+    movq $4096, %rcx
+    movb $0xa5, %al
+    cld
+    rep stosb
+    movq $15, %r14
+user_a_capacity_write_loop:
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $4096, %rdx
+    int $0x80
+    cmpq $4096, %rax
+    jne user_a_unexpected_return
+    decq %r14
+    jne user_a_capacity_write_loop
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $-27, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq capacity_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $15, %r14
+user_a_capacity_read_loop:
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $4096, %rdx
+    int $0x80
+    cmpq $4096, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq capacity_expected_buffer(%rip), %rsi
+    movq $4096, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    decq %r14
+    jne user_a_capacity_read_loop
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $57, %rdi
+    int $0x80
     movq $1, %rax
     movq $53, %rdi
     int $0x80
@@ -415,6 +493,90 @@ user_a_cold_boot_readback:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    /* Cold reboot retains the exact maximum size, and its EOF stays exact. */
+    movq $10, %rax
+    leaq capacity_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    leaq capacity_expected_buffer(%rip), %rdi
+    movq $4096, %rcx
+    movb $0xa5, %al
+    cld
+    rep stosb
+    movq $15, %r14
+user_a_capacity_cold_read_loop:
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $4096, %rdx
+    int $0x80
+    cmpq $4096, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq capacity_expected_buffer(%rip), %rsi
+    movq $4096, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    decq %r14
+    jne user_a_capacity_cold_read_loop
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $57, %rdi
+    int $0x80
+    /* With free clusters exhausted, failed append must leave an empty file. */
+    movq $19, %rax
+    leaq no_space_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $-28, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq no_space_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $58, %rdi
+    int $0x80
     movq $1, %rax
     movq $54, %rdi
     int $0x80
@@ -548,6 +710,10 @@ missing_path:
     .asciz "MISSING.TXT"
 write_path:
     .asciz "NEW.TXT"
+capacity_path:
+    .asciz "CAPACITY.TXT"
+no_space_path:
+    .asciz "NOSPACE.TXT"
 root_path:
     .byte 0
 bigdir_path:
@@ -582,6 +748,8 @@ user_data_probe:
 .section .bss.probe,"aw",@nobits
 .align 16
 user_buffer:
-    .skip 64
+    .skip 4096
+capacity_expected_buffer:
+    .skip 4096
 directory_buffer:
     .skip 32*16

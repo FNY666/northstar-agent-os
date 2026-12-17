@@ -197,12 +197,13 @@ NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untr
 NORTHSTAR_FS_USER_READDIR_OK task=2 nested=WEB/ASSETS entries=short83+attributes+size BIGDIR=40 pages=32+8+eof cursor=visible_ordinal traversal_rejected=1 bounds=1
 NORTHSTAR_FS_USER_READ_OK task=2 file=PROBE.TXT bytes=40 eof=1 opaque_handle=1 stale_generation_rejected=1 bounds=1 errors=1
 NORTHSTAR_FS_USER_WRITE_OK task=2 create=exclusive append=1 readonly_denied=1 user_copy_before_io=1
+NORTHSTAR_FS_USER_WRITE_CAPACITY_OK task=2 max_file=61440 max_write=4096 efbig=-27 readback=exact
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_close_readdir result=EACCES
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_write_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
 NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial"; then
     echo "required QEMU evidence missing: $marker" >&2
@@ -214,8 +215,50 @@ if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)' "$serial"; then
   exit 1
 fi
 
-# Recreate QEMU from power-on with the same disk image; INIT.ELF takes the
-# exclusive-create collision branch and reads NEW.TXT through the ATA driver.
+# Exhaust every currently free data cluster in both FAT copies. The following
+# cold boot then tests CPL3 ENOSPC through the real BIOS/ATA path.
+python3 - "$disk" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+path = Path(sys.argv[1])
+image = bytearray(path.read_bytes())
+sector_size = 512
+reserved = struct.unpack_from("<H", image, 14)[0]
+fat_count = image[16]
+root_entries = struct.unpack_from("<H", image, 17)[0]
+sectors_per_fat = struct.unpack_from("<H", image, 22)[0]
+total_sectors = struct.unpack_from("<I", image, 32)[0]
+root_sectors = (root_entries * 32 + sector_size - 1) // sector_size
+data_start = reserved + fat_count * sectors_per_fat + root_sectors
+cluster_count = total_sectors - data_start
+if (sector_size != struct.unpack_from("<H", image, 11)[0]
+        or fat_count != 2 or total_sectors * sector_size != len(image)
+        or not 4085 <= cluster_count <= 65524):
+    raise SystemExit("unexpected FAT16 geometry while preparing disk-full QEMU case")
+fat_offsets = [
+    (reserved + copy * sectors_per_fat) * sector_size
+    for copy in range(fat_count)
+]
+free_count = 0
+for cluster in range(2, cluster_count + 2):
+    values = [struct.unpack_from("<H", image, base + cluster * 2)[0]
+              for base in fat_offsets]
+    if values[0] != values[1]:
+        raise SystemExit(f"FAT mirror mismatch at cluster {cluster}")
+    if values[0] == 0:
+        free_count += 1
+        for base in fat_offsets:
+            struct.pack_into("<H", image, base + cluster * 2, 0xFFF7)
+if free_count == 0:
+    raise SystemExit("disk-full QEMU case had no free clusters to exhaust")
+path.write_bytes(image)
+print(f"Prepared FAT16 disk-full QEMU case: marked {free_count} free clusters unavailable in both FAT copies")
+PY
+
+# Recreate QEMU from power-on with the same IDE image; INIT.ELF verifies the
+# prior data and maximum file survived, then verifies a failed append stays empty.
 set +e
 timeout "$TIMEOUT" "$QEMU" \
   -machine pc,accel=tcg \
@@ -240,13 +283,15 @@ if [ "$status" -ne 33 ]; then
 fi
 required_cold_markers='NORTHSTAR_FAT16_FILE_LOADED name=INIT.ELF
 NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT exact=1
+NORTHSTAR_FS_USER_WRITE_CAPACITY_OK task=2 max_file=61440 max_write=4096 efbig=-27 readback=exact
+NORTHSTAR_FS_USER_WRITE_NOSPACE_OK task=2 create=exclusive enospc=-28 empty_readback=1
 NORTHSTAR_FS_USER_READDIR_OK task=2 nested=WEB/ASSETS entries=short83+attributes+size BIGDIR=40 pages=32+8+eof cursor=visible_ordinal traversal_rejected=1 bounds=1
 NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_close_readdir result=EACCES
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_write_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
 printf '%s\n' "$required_cold_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial2"; then
     echo "cold-reboot persistence evidence missing: $marker" >&2
@@ -257,4 +302,4 @@ if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)' "$serial2"; then
   echo "kernel reported an invariant failure during cold-reboot readback" >&2
   exit 1
 fi
-echo "QEMU FAT16 CPL3 create/write/flush and exact cold-reboot readback passed"
+echo "QEMU FAT16 CPL3 create/append, exact maximum-size readback, ENOSPC preservation and non-root denial passed"

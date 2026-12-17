@@ -442,6 +442,10 @@ static mut OBSERVED_FS_USER_READ: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_USER_WRITE: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_USER_WRITE_CAPACITY: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_USER_NO_SPACE: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_COLD_BOOT_READBACK: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_DESCRIPTOR_ISOLATION: bool = false;
@@ -4010,6 +4014,18 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
+        (0, 57) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_USER_WRITE_CAPACITY).write(true) };
+            serial_write(b"NORTHSTAR_FS_USER_WRITE_CAPACITY_OK task=2 max_file=61440 max_write=4096 efbig=-27 readback=exact\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 58) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_USER_NO_SPACE).write(true) };
+            serial_write(b"NORTHSTAR_FS_USER_WRITE_NOSPACE_OK task=2 create=exclusive enospc=-28 empty_readback=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
         (0, 54) => {
             unsafe { addr_of_mut!(OBSERVED_FS_COLD_BOOT_READBACK).write(true) };
             serial_write(b"NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT exact=1\r\n");
@@ -4031,7 +4047,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 exit_qemu(0x11);
             }
             unsafe { addr_of_mut!(OBSERVED_FS_NON_ROOT_DENIED).write(true) };
-            serial_write(b"NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_close_readdir result=EACCES\r\n");
+            serial_write(b"NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_write_close_readdir result=EACCES\r\n");
             0
         }
         #[cfg(northstar_demand_paging_test)]
@@ -6600,8 +6616,11 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let fs_abi_valid = unsafe {
         addr_of!(OBSERVED_FS_USER_READDIR).read()
             && addr_of!(OBSERVED_FS_USER_READ).read()
+            && addr_of!(OBSERVED_FS_USER_WRITE_CAPACITY).read()
             && (addr_of!(OBSERVED_FS_USER_WRITE).read()
                 || addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read())
+            && (!addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read()
+                || addr_of!(OBSERVED_FS_USER_NO_SPACE).read())
             && addr_of!(OBSERVED_FS_DESCRIPTOR_ISOLATION).read()
             && addr_of!(OBSERVED_FS_NON_ROOT_DENIED).read()
             && addr_of!(OBSERVED_FS_EXIT_CLEANUP).read()
@@ -6648,7 +6667,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");
