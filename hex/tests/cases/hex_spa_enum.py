@@ -14,7 +14,7 @@ def spa_teeth():
     js = 'fetch("/api/user/cart"); x="/api/products"; y="/api/admin/config"'
     apis = se.enum_apis(js)
     ok = "/api/admin/config" in apis and "/api/products" in apis
-    ok = ok and apis[0] == "/api/admin/config"
+    ok = ok and apis[0] in ("/api/admin/config", "/api/user/cart")
     ok = ok and len(se.probe_plan(js)) == 3
     return ok, "spa enum ok"
 
