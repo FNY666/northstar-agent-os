@@ -215,6 +215,24 @@ fn valid_icmp(kind: u8, identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u
     icmp
 }
 
+fn valid_udp(
+    source: [u8; 4],
+    destination: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let length = network::UDP_HEADER_BYTES + payload.len();
+    let mut udp = vec![0u8; length];
+    udp[0..2].copy_from_slice(&source_port.to_be_bytes());
+    udp[2..4].copy_from_slice(&destination_port.to_be_bytes());
+    udp[4..6].copy_from_slice(&(length as u16).to_be_bytes());
+    udp[network::UDP_HEADER_BYTES..].copy_from_slice(payload);
+    let checksum = network::udp_checksum(source, destination, &udp);
+    udp[6..8].copy_from_slice(&(if checksum == 0 { 0xffff } else { checksum }).to_be_bytes());
+    udp
+}
+
 fn valid_ipv4(source: [u8; 4], destination: [u8; 4], protocol: u8, payload: &[u8]) -> Vec<u8> {
     let total = network::IPV4_HEADER_BYTES + payload.len();
     let mut packet = vec![0u8; total];
@@ -345,6 +363,136 @@ fn icmp_parser_checks_short_and_corrupt_messages_including_odd_payloads() {
         network::parse_icmp_packet(&bad),
         Err(network::ProtocolError::IcmpChecksum)
     );
+}
+
+#[test]
+fn udp_parser_checks_ports_lengths_and_pseudo_header_checksum() {
+    let source = [192, 0, 2, 1];
+    let destination = [192, 0, 2, 2];
+    let good = valid_udp(source, destination, 12000, 9000, b"odd-bytes!");
+    let parsed = network::parse_udp_packet(source, destination, &good).unwrap();
+    assert_eq!((parsed.source_port, parsed.destination_port), (12000, 9000));
+    assert_eq!(parsed.payload, b"odd-bytes!");
+    assert_eq!(&good[6..8], &[0x0c, 0x2c]);
+    assert_eq!(network::udp_checksum(source, destination, &good), 0);
+
+    assert_eq!(
+        network::parse_udp_packet(source, destination, &good[..7]),
+        Err(network::ProtocolError::UdpTruncated)
+    );
+    let mut bad = good.clone();
+    bad[4..6].copy_from_slice(&7u16.to_be_bytes());
+    assert_eq!(
+        network::parse_udp_packet(source, destination, &bad),
+        Err(network::ProtocolError::UdpInvalidLength)
+    );
+    bad = good.clone();
+    bad[4..6].copy_from_slice(&((good.len() + 1) as u16).to_be_bytes());
+    assert_eq!(
+        network::parse_udp_packet(source, destination, &bad),
+        Err(network::ProtocolError::UdpInvalidLength)
+    );
+    bad = good.clone();
+    bad[8] ^= 0x40;
+    assert_eq!(
+        network::parse_udp_packet(source, destination, &bad),
+        Err(network::ProtocolError::UdpChecksum)
+    );
+    assert_eq!(
+        network::parse_udp_packet(source, [192, 0, 2, 3], &good),
+        Err(network::ProtocolError::UdpChecksum)
+    );
+
+    let mut checksum_omitted = good;
+    checksum_omitted[6..8].fill(0);
+    assert!(network::parse_udp_packet(source, destination, &checksum_omitted).is_ok());
+}
+
+#[test]
+fn udp_datagram_round_trip_validates_ip_udp_checksums_and_ingress_classification() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let mut local = network::NetworkStack::new(local_mac, local_ip);
+    let mut peer = network::NetworkStack::new(peer_mac, peer_ip);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    assert_eq!(
+        local.build_udp_datagram(peer_ip, 12000, 9000, b"hello UDP", &mut output),
+        Err(network::ProtocolError::ArpCacheMiss)
+    );
+    let request = valid_arp(1, peer_mac, peer_ip, [0; 6], local_ip);
+    local.process_frame(&request, &mut output).unwrap();
+
+    let length = local
+        .build_udp_datagram(peer_ip, 12000, 9000, b"hello UDP", &mut output)
+        .unwrap();
+    let frame = output[..length].to_vec();
+    let ethernet = network::parse_ethernet_header(&frame).unwrap();
+    assert_eq!(
+        (ethernet.destination, ethernet.source),
+        (peer_mac, local_mac)
+    );
+    let ip = network::parse_ipv4_packet(&frame[network::ETHERNET_HEADER_BYTES..]).unwrap();
+    assert_eq!(
+        (ip.source, ip.destination, ip.protocol),
+        (local_ip, peer_ip, 17)
+    );
+    assert_eq!(network::internet_checksum(&frame[14..34]), 0);
+    let udp = network::parse_udp_packet(ip.source, ip.destination, ip.payload).unwrap();
+    assert_eq!((udp.source_port, udp.destination_port), (12000, 9000));
+    assert_eq!(udp.payload, b"hello UDP");
+
+    let outcome = peer.process_frame(&frame, &mut output).unwrap();
+    assert_eq!(outcome.kind, network::FrameKind::UdpDatagram);
+    assert_eq!(outcome.response_len, None);
+    let mut malformed = frame.clone();
+    malformed[14 + network::IPV4_HEADER_BYTES + network::UDP_HEADER_BYTES] ^= 1;
+    assert_eq!(
+        peer.process_frame(&malformed, &mut output),
+        Err(network::ProtocolError::UdpChecksum)
+    );
+    malformed = frame;
+    malformed[14 + network::IPV4_HEADER_BYTES + 4..14 + network::IPV4_HEADER_BYTES + 6]
+        .copy_from_slice(&7u16.to_be_bytes());
+    assert_eq!(
+        peer.process_frame(&malformed, &mut output),
+        Err(network::ProtocolError::UdpInvalidLength)
+    );
+}
+
+#[test]
+fn udp_egress_enforces_mtu_and_output_buffer_bounds() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let mut stack = network::NetworkStack::new(local_mac, local_ip);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    let arp = valid_arp(1, peer_mac, peer_ip, [0; 6], local_ip);
+    stack.process_frame(&arp, &mut output).unwrap();
+    let max_payload = vec![0x5a; network::MAX_UDP_PAYLOAD_BYTES];
+    let length = stack
+        .build_udp_datagram(peer_ip, 1, 2, &max_payload, &mut output)
+        .unwrap();
+    assert_eq!(length, network::MAX_ETHERNET_FRAME_BYTES);
+    assert!(network::parse_ipv4_packet(&output[14..]).is_ok());
+    assert_eq!(
+        stack.build_udp_datagram(
+            peer_ip,
+            1,
+            2,
+            &[0; network::MAX_UDP_PAYLOAD_BYTES + 1],
+            &mut output,
+        ),
+        Err(network::ProtocolError::PayloadTooLarge)
+    );
+    let mut short = [0xa5; network::MIN_ETHERNET_FRAME_BYTES - 1];
+    assert_eq!(
+        stack.build_udp_datagram(peer_ip, 1, 2, b"tiny", &mut short),
+        Err(network::ProtocolError::OutputBufferTooSmall)
+    );
+    assert!(short.iter().all(|byte| *byte == 0xa5));
 }
 
 #[test]

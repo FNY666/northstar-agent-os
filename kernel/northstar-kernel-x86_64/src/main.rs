@@ -46,9 +46,9 @@ mod e1000;
 #[cfg(northstar_e1000_test)]
 mod e1000_test;
 mod network;
-mod pci;
 #[cfg(northstar_fat16_boot)]
 mod os_network;
+mod pci;
 use ata_pio::{AtaError, DeviceInfo};
 #[allow(dead_code)]
 mod fat16;
@@ -134,6 +134,10 @@ const SYS_FS_WRITE: u64 = 18;
 const SYS_FS_CREATE: u64 = 19;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_PING: u64 = 22;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_UDP_SEND: u64 = 23;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_UDP_RECV: u64 = 24;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
@@ -5012,6 +5016,30 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_NET_UDP_SEND => {
+            if !os_root_shell_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_UDP_SEND_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" reason=not_os_root_shell\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::udp_send(index, frame.rdi) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_UDP_RECV => {
+            if !os_root_shell_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_UDP_RECV_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" reason=not_os_root_shell\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::udp_receive(index, frame.rdi, frame.rsi, frame.rdx) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_FS_LIST => {
             frame.rax = handle_fs_list(index, frame.rdi, frame.rsi) as u64;
             frame as *mut TrapFrame
@@ -5185,11 +5213,13 @@ fn os_root_shell_network_authorized(index: usize, task_id: u32) -> bool {
     if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
         return false;
     }
-    unsafe { kernel_mut() }.task_record(runtime.task_id).is_some_and(|record| {
-        record.principal_id == ROOT_PRINCIPAL_ID
-            && record.parent_task == Some(ROOT_TASK_ID)
-            && record.class == TaskClass::SystemService
-    })
+    unsafe { kernel_mut() }
+        .task_record(runtime.task_id)
+        .is_some_and(|record| {
+            record.principal_id == ROOT_PRINCIPAL_ID
+                && record.parent_task == Some(ROOT_TASK_ID)
+                && record.class == TaskClass::SystemService
+        })
 }
 
 fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {

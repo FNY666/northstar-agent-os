@@ -1,4 +1,4 @@
-//! Allocation-free Ethernet, ARP, IPv4 and ICMP echo helpers with bounded state.
+//! Allocation-free Ethernet, ARP, IPv4, ICMP echo, and UDP helpers with bounded state.
 
 pub const ETHERNET_HEADER_BYTES: usize = 14;
 pub const ETHERNET_MTU: usize = 1500;
@@ -9,6 +9,8 @@ pub const ETHERNET_TYPE_IPV4: u16 = 0x0800;
 pub const ETHERNET_TYPE_ARP: u16 = 0x0806;
 pub const IPV4_HEADER_BYTES: usize = 20;
 pub const ICMP_HEADER_BYTES: usize = 8;
+pub const UDP_HEADER_BYTES: usize = 8;
+pub const MAX_UDP_PAYLOAD_BYTES: usize = ETHERNET_MTU - IPV4_HEADER_BYTES - UDP_HEADER_BYTES;
 pub const ARP_PACKET_BYTES: usize = 28;
 pub const ARP_CACHE_CAPACITY: usize = 8;
 pub const E1000_RING_DESCRIPTORS: usize = 8;
@@ -76,6 +78,9 @@ pub enum ProtocolError {
     Ipv4FragmentsUnsupported,
     IcmpTruncated,
     IcmpChecksum,
+    UdpTruncated,
+    UdpInvalidLength,
+    UdpChecksum,
     OutputBufferTooSmall,
     ArpCacheMiss,
     PayloadTooLarge,
@@ -205,6 +210,61 @@ pub fn parse_icmp_packet(bytes: &[u8]) -> Result<IcmpPacket<'_>, ProtocolError> 
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UdpPacket<'a> {
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub payload: &'a [u8],
+}
+
+/// Parse one IPv4 UDP segment. A zero checksum is valid for IPv4 UDP.
+pub fn parse_udp_packet(
+    source: [u8; 4],
+    destination: [u8; 4],
+    bytes: &[u8],
+) -> Result<UdpPacket<'_>, ProtocolError> {
+    if bytes.len() < UDP_HEADER_BYTES {
+        return Err(ProtocolError::UdpTruncated);
+    }
+    let length = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    if length < UDP_HEADER_BYTES
+        || length != bytes.len()
+        || length > ETHERNET_MTU - IPV4_HEADER_BYTES
+    {
+        return Err(ProtocolError::UdpInvalidLength);
+    }
+    let checksum = u16::from_be_bytes([bytes[6], bytes[7]]);
+    if checksum != 0 && udp_checksum(source, destination, bytes) != 0 {
+        return Err(ProtocolError::UdpChecksum);
+    }
+    Ok(UdpPacket {
+        source_port: u16::from_be_bytes([bytes[0], bytes[1]]),
+        destination_port: u16::from_be_bytes([bytes[2], bytes[3]]),
+        payload: &bytes[UDP_HEADER_BYTES..],
+    })
+}
+
+/// Compute the IPv4 UDP checksum over its pseudo-header and complete segment.
+pub fn udp_checksum(source: [u8; 4], destination: [u8; 4], segment: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for pair in source.chunks_exact(2).chain(destination.chunks_exact(2)) {
+        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    }
+    sum += 17;
+    sum += segment.len() as u32;
+    let mut chunks = segment.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    }
+    if let Some(last) = chunks.remainder().first() {
+        sum += (*last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
 /// Return the Internet checksum (one's-complement sum) for IPv4/ICMP data.
 pub fn internet_checksum(bytes: &[u8]) -> u16 {
     let mut sum = 0u32;
@@ -228,6 +288,7 @@ pub enum FrameKind {
     ArpReply,
     IcmpEchoRequest,
     IcmpEchoReply,
+    UdpDatagram,
     OtherIpv4,
 }
 
@@ -392,6 +453,31 @@ impl NetworkStack {
         )
     }
 
+    /// Build a checksummed, unfragmented IPv4 UDP datagram to a resolved peer.
+    pub fn build_udp_datagram(
+        &self,
+        target_ip: [u8; 4],
+        source_port: u16,
+        destination_port: u16,
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, ProtocolError> {
+        let destination_mac = self
+            .arp
+            .lookup(target_ip)
+            .ok_or(ProtocolError::ArpCacheMiss)?;
+        build_udp_frame(
+            self.local_mac,
+            destination_mac,
+            self.local_ip,
+            target_ip,
+            source_port,
+            destination_port,
+            payload,
+            output,
+        )
+    }
+
     /// Validate and consume one received frame, optionally constructing an ARP or echo reply.
     pub fn process_frame(
         &mut self,
@@ -449,6 +535,19 @@ impl NetworkStack {
                 let ipv4 = parse_ipv4_packet(body)?;
                 if ipv4.destination != self.local_ip {
                     return Ok(ProcessOutcome::ignored());
+                }
+                if ipv4.protocol == 17 {
+                    if !is_unicast_mac(ethernet.source)
+                        || ipv4.source == [0; 4]
+                        || ipv4.source == [255; 4]
+                    {
+                        return Err(ProtocolError::ArpInvalidSourceIp);
+                    }
+                    let _udp = parse_udp_packet(ipv4.source, ipv4.destination, ipv4.payload)?;
+                    return Ok(ProcessOutcome {
+                        kind: FrameKind::UdpDatagram,
+                        response_len: None,
+                    });
                 }
                 if ipv4.protocol != 1 {
                     return Ok(ProcessOutcome {
@@ -608,6 +707,55 @@ fn build_echo_frame(
     icmp[ICMP_HEADER_BYTES..].copy_from_slice(payload);
     let icmp_checksum = internet_checksum(icmp);
     icmp[2..4].copy_from_slice(&icmp_checksum.to_be_bytes());
+    Ok(frame_length)
+}
+
+fn build_udp_frame(
+    source_mac: [u8; 6],
+    destination_mac: [u8; 6],
+    source_ip: [u8; 4],
+    destination_ip: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    payload: &[u8],
+    output: &mut [u8],
+) -> Result<usize, ProtocolError> {
+    if payload.len() > MAX_UDP_PAYLOAD_BYTES {
+        return Err(ProtocolError::PayloadTooLarge);
+    }
+    let udp_length = UDP_HEADER_BYTES
+        .checked_add(payload.len())
+        .ok_or(ProtocolError::PayloadTooLarge)?;
+    let ip_length = IPV4_HEADER_BYTES
+        .checked_add(udp_length)
+        .ok_or(ProtocolError::PayloadTooLarge)?;
+    let frame_length = padded_frame_length(ETHERNET_HEADER_BYTES + ip_length);
+    if frame_length > MAX_ETHERNET_FRAME_BYTES {
+        return Err(ProtocolError::PayloadTooLarge);
+    }
+    if output.len() < frame_length {
+        return Err(ProtocolError::OutputBufferTooSmall);
+    }
+    output[..frame_length].fill(0);
+    write_ethernet_header(output, destination_mac, source_mac, ETHERNET_TYPE_IPV4);
+    let ip = &mut output[ETHERNET_HEADER_BYTES..ETHERNET_HEADER_BYTES + ip_length];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_length as u16).to_be_bytes());
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&source_ip);
+    ip[16..20].copy_from_slice(&destination_ip);
+    let header_checksum = internet_checksum(&ip[..IPV4_HEADER_BYTES]);
+    ip[10..12].copy_from_slice(&header_checksum.to_be_bytes());
+
+    let udp = &mut ip[IPV4_HEADER_BYTES..];
+    udp[0..2].copy_from_slice(&source_port.to_be_bytes());
+    udp[2..4].copy_from_slice(&destination_port.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_length as u16).to_be_bytes());
+    udp[UDP_HEADER_BYTES..].copy_from_slice(payload);
+    let checksum = udp_checksum(source_ip, destination_ip, udp);
+    udp[6..8].copy_from_slice(&(if checksum == 0 { 0xffff } else { checksum }).to_be_bytes());
     Ok(frame_length)
 }
 

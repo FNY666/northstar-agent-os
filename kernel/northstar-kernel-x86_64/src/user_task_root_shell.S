@@ -50,7 +50,7 @@ check_ping_prefix:
     leaq ping_literal(%rip), %rsi
     movq $4, %rcx
     repe cmpsb
-    jne check_cat_prefix
+    jne check_udp_send_prefix
     cmpq $4, %r12
     je ping_usage
     cmpb $' ', input_buffer+4(%rip)
@@ -82,6 +82,76 @@ check_ping_prefix:
     cmpq $-2, %rax
     je ping_denied
     jmp ping_io_error
+check_udp_send_prefix:
+    cmpq $8, %r12
+    jb check_udp_recv_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq udp_send_literal(%rip), %rsi
+    movq $8, %rcx
+    repe cmpsb
+    jne check_udp_recv_prefix
+    cmpq $8, %r12
+    je udp_send_usage
+    cmpb $' ', input_buffer+8(%rip)
+    jne unknown_command
+    cmpq $9, %r12
+    jbe udp_send_usage
+    movq $23, %rax
+    leaq input_buffer+9(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jz udp_send_success
+    cmpq $-19, %rax
+    je udp_no_device
+    cmpq $-110, %rax
+    je udp_timeout
+    cmpq $-101, %rax
+    je udp_unreachable
+    cmpq $-90, %rax
+    je udp_too_large
+    cmpq $-22, %rax
+    je udp_invalid_arguments
+    cmpq $-14, %rax
+    je udp_invalid_arguments
+    cmpq $-7, %rax
+    je udp_too_large
+    cmpq $-2, %rax
+    je ping_denied
+    jmp udp_io_error
+check_udp_recv_prefix:
+    cmpq $8, %r12
+    jb check_cat_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq udp_recv_literal(%rip), %rsi
+    movq $8, %rcx
+    repe cmpsb
+    jne check_cat_prefix
+    cmpq $8, %r12
+    je udp_recv_usage
+    cmpb $' ', input_buffer+8(%rip)
+    jne unknown_command
+    cmpq $10, %r12
+    jb udp_recv_usage
+    movq $24, %rax
+    leaq input_buffer+9(%rip), %rdi
+    leaq udp_receive_buffer(%rip), %rsi
+    movq $512, %rdx
+    int $0x80
+    testq %rax, %rax
+    jns udp_receive_success
+    cmpq $-19, %rax
+    je udp_no_device
+    cmpq $-110, %rax
+    je udp_timeout
+    cmpq $-90, %rax
+    je udp_truncated
+    cmpq $-22, %rax
+    je udp_invalid_arguments
+    cmpq $-14, %rax
+    je udp_invalid_arguments
+    cmpq $-2, %rax
+    je ping_denied
+    jmp udp_io_error
 check_cat_prefix:
     cmpq $3, %r12
     jb check_write_prefix
@@ -355,6 +425,68 @@ ping_io_error:
     movq $ping_io_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
+udp_send_success:
+    leaq udp_send_success_text(%rip), %rdi
+    movq $udp_send_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_receive_success:
+    movq %rax, %r13
+    leaq udp_receive_prefix(%rip), %rdi
+    movq $udp_receive_prefix_len, %rsi
+    call tty_write
+    leaq udp_receive_buffer(%rip), %rdi
+    movq %r13, %rsi
+    call tty_write
+    leaq line_break(%rip), %rdi
+    movq $2, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_send_usage:
+    leaq udp_send_usage_text(%rip), %rdi
+    movq $udp_send_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_recv_usage:
+    leaq udp_recv_usage_text(%rip), %rdi
+    movq $udp_recv_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_no_device:
+    leaq udp_no_device_text(%rip), %rdi
+    movq $udp_no_device_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_timeout:
+    leaq udp_timeout_text(%rip), %rdi
+    movq $udp_timeout_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_unreachable:
+    leaq udp_unreachable_text(%rip), %rdi
+    movq $udp_unreachable_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_too_large:
+    leaq udp_too_large_text(%rip), %rdi
+    movq $udp_too_large_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_truncated:
+    leaq udp_truncated_text(%rip), %rdi
+    movq $udp_truncated_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_invalid_arguments:
+    leaq udp_invalid_arguments_text(%rip), %rdi
+    movq $udp_invalid_arguments_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+udp_io_error:
+    leaq udp_io_error_text(%rip), %rdi
+    movq $udp_io_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 
 input_too_long:
     leaq line_too_long_text(%rip), %rdi
@@ -547,11 +679,15 @@ write_literal:
     .ascii "write"
 ping_literal:
     .ascii "ping"
+udp_send_literal:
+    .ascii "udp-send"
+udp_recv_literal:
+    .ascii "udp-recv"
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, ping IPv4\r\n"
-    .ascii "ping uses static 192.0.2.0/24 on-link IPv4 and ICMP echo only (no DHCP or routing).\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT\r\n"
+    .ascii "Network uses static 192.0.2.0/24 on-link IPv4; ping is ICMP, UDP commands send text or wait for one datagram (no DHCP/routing).\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_len, .-help_text
@@ -662,6 +798,39 @@ ping_denied_text:
 ping_io_error_text:
     .ascii "error: network device I/O failed\r\n"
 .set ping_io_error_text_len, .-ping_io_error_text
+udp_send_success_text:
+    .ascii "UDP datagram sent (no delivery acknowledgement)\r\n"
+.set udp_send_success_text_len, .-udp_send_success_text
+udp_receive_prefix:
+    .ascii "UDP datagram received: "
+.set udp_receive_prefix_len, .-udp_receive_prefix
+udp_send_usage_text:
+    .ascii "usage: udp-send IPv4 SOURCE_PORT DESTINATION_PORT TEXT\r\n"
+.set udp_send_usage_text_len, .-udp_send_usage_text
+udp_recv_usage_text:
+    .ascii "usage: udp-recv PORT (waits for one bounded datagram)\r\n"
+.set udp_recv_usage_text_len, .-udp_recv_usage_text
+udp_no_device_text:
+    .ascii "error: no network device is available\r\n"
+.set udp_no_device_text_len, .-udp_no_device_text
+udp_timeout_text:
+    .ascii "error: UDP peer or receive timed out\r\n"
+.set udp_timeout_text_len, .-udp_timeout_text
+udp_unreachable_text:
+    .ascii "error: UDP supports only the static 192.0.2.0/24 link; no routing\r\n"
+.set udp_unreachable_text_len, .-udp_unreachable_text
+udp_too_large_text:
+    .ascii "error: UDP payload exceeds the bounded IPv4/MTU limit\r\n"
+.set udp_too_large_text_len, .-udp_too_large_text
+udp_truncated_text:
+    .ascii "error: received UDP datagram exceeds the shell buffer; full datagram discarded\r\n"
+.set udp_truncated_text_len, .-udp_truncated_text
+udp_invalid_arguments_text:
+    .ascii "error: invalid UDP address, port, or arguments\r\n"
+.set udp_invalid_arguments_text_len, .-udp_invalid_arguments_text
+udp_io_error_text:
+    .ascii "error: UDP network device I/O failed\r\n"
+.set udp_io_error_text_len, .-udp_io_error_text
 
 .section .bss.root_shell,"aw",@nobits
 .align 16
@@ -672,6 +841,8 @@ root_names:
 list_name_buffer:
     .skip 16
 cat_buffer:
+    .skip 512
+udp_receive_buffer:
     .skip 512
 status_buffer:
     .skip 16

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -80,6 +81,8 @@ def type_text(client, text: str):
             send_key(client, "ret")
         elif char == ".":
             send_key(client, "dot")
+        elif char == "-":
+            send_key(client, "minus")
         elif char == " ":
             send_key(client, "spc")
         else:
@@ -145,6 +148,49 @@ def choose_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def internet_checksum(data: bytes) -> int:
+    if len(data) & 1:
+        data += b"\x00"
+    total = sum((data[index] << 8) | data[index + 1] for index in range(0, len(data), 2))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return (~total) & 0xffff
+
+
+def raw_udp_frame(payload: bytes, destination_port: int, *, corrupt_checksum: bool = False,
+                  declared_udp_length: int | None = None) -> bytes:
+    source_ip = bytes((192, 0, 2, 2))
+    destination_ip = bytes((192, 0, 2, 1))
+    source_mac = bytes.fromhex("525400123402")
+    destination_mac = bytes.fromhex("525400123401")
+    udp_length = 8 + len(payload)
+    udp = bytearray(struct.pack("!HHHH", 13000, destination_port, udp_length, 0) + payload)
+    pseudo = source_ip + destination_ip + struct.pack("!BBH", 0, 17, udp_length)
+    checksum = internet_checksum(pseudo + udp)
+    struct.pack_into("!H", udp, 6, checksum if checksum else 0xffff)
+    if corrupt_checksum:
+        udp[6] ^= 0x80
+    if declared_udp_length is not None:
+        struct.pack_into("!H", udp, 4, declared_udp_length)
+    total_length = 20 + len(udp)
+    ip = bytearray(20)
+    ip[0] = 0x45
+    struct.pack_into("!H", ip, 2, total_length)
+    struct.pack_into("!H", ip, 4, 7)
+    struct.pack_into("!H", ip, 6, 0x4000)
+    ip[8] = 64
+    ip[9] = 17
+    ip[12:16] = source_ip
+    ip[16:20] = destination_ip
+    struct.pack_into("!H", ip, 10, internet_checksum(ip))
+    frame = destination_mac + source_mac + struct.pack("!H", 0x0800) + ip + udp
+    return frame + bytes(max(0, 60 - len(frame)))
+
+
+def send_socket_frame(connection: socket.socket, frame: bytes):
+    connection.sendall(struct.pack("!I", len(frame)) + frame)
 
 
 def stop(items):
@@ -227,6 +273,46 @@ def run_pair():
         )
         assert_contains(out_a, b"NORTHSTAR_NET_PING_TIMEOUT dst=192.0.2.254 arp_requests=4", "bounded unresolved-peer timeout")
         print("PASS: unresolved same-link peer timed out after the bounded ARP retries")
+
+        type_text(nodes[1][1], "udp-recv 9000\n")
+        cursors[1], _ = wait_for(nodes[1][0], nodes[1][2], b"NORTHSTAR_NET_UDP_RECV_START port=9000", cursors[1])
+        cursors[0], out_a = send_command(
+            nodes[0][1], nodes[0][0], nodes[0][2], cursors[0],
+            "udp-send 192.0.2.2 12000 9000 hello-from-a",
+            b"UDP datagram sent (no delivery acknowledgement)",
+        )
+        cursors[1], out_b = wait_for(nodes[1][0], nodes[1][2], b"UDP datagram received: hello-from-a", cursors[1])
+        cursors[1], out_b = wait_for(nodes[1][0], nodes[1][2], b"northstar# ", cursors[1])
+        assert_contains(out_a, b"NORTHSTAR_NET_UDP_SENT bytes=12 checksum=valid", "node A UDP send and checksum")
+        assert_contains(out_b, b"NORTHSTAR_NET_UDP_RX src=192.0.2.1 src_port=12000 dst_port=9000 bytes=12 checksum=valid", "node B validated UDP ingress")
+        print("PASS: Northstar OS_ROOT shell sent and received UDP payload A(192.0.2.1) -> B(192.0.2.2)")
+
+        type_text(nodes[0][1], "udp-recv 9001\n")
+        cursors[0], _ = wait_for(nodes[0][0], nodes[0][2], b"NORTHSTAR_NET_UDP_RECV_START port=9001", cursors[0])
+        cursors[1], out_b = send_command(
+            nodes[1][1], nodes[1][0], nodes[1][2], cursors[1],
+            "udp-send 192.0.2.1 13000 9001 reply-from-b",
+            b"UDP datagram sent (no delivery acknowledgement)",
+        )
+        cursors[0], out_a = wait_for(nodes[0][0], nodes[0][2], b"UDP datagram received: reply-from-b", cursors[0])
+        cursors[0], out_a = wait_for(nodes[0][0], nodes[0][2], b"northstar# ", cursors[0])
+        assert_contains(out_b, b"NORTHSTAR_NET_UDP_SENT bytes=12 checksum=valid", "node B UDP send and checksum")
+        assert_contains(out_a, b"NORTHSTAR_NET_UDP_RX src=192.0.2.2 src_port=13000 dst_port=9001 bytes=12 checksum=valid", "node A validated UDP ingress")
+        print("PASS: Northstar OS_ROOT shell sent and received UDP payload B(192.0.2.2) -> A(192.0.2.1)")
+
+        cursors[0], out_a = send_command(
+            nodes[0][1], nodes[0][0], nodes[0][2], cursors[0],
+            "udp-send 192.0.2.254 14000 9002 no-peer",
+            b"error: UDP peer or receive timed out",
+        )
+        assert_contains(out_a, b"NORTHSTAR_NET_UDP_SEND_TIMEOUT dst=192.0.2.254 arp_requests=4", "UDP unresolved peer timeout")
+        cursors[1], out_b = send_command(
+            nodes[1][1], nodes[1][0], nodes[1][2], cursors[1],
+            "udp-recv 9400",
+            b"error: UDP peer or receive timed out",
+        )
+        assert_contains(out_b, b"NORTHSTAR_NET_UDP_RECV_TIMEOUT port=9400 polls=2000000", "bounded UDP receive timeout")
+        print("PASS: unresolved UDP peer and empty UDP receive both time out after finite polling")
         for index, node in enumerate(nodes):
             print(f"NODE_{index}_SERIAL_TAIL:\n{serial_bytes(node[2])[-1800:].decode(errors='replace')}")
     finally:
@@ -251,9 +337,58 @@ def run_no_device():
         )
         assert_contains(output, b"NORTHSTAR_NET_OS_UNAVAILABLE reason=no_device", "boot-time no-device report")
         assert_contains(output, b"NORTHSTAR_NET_PING_NO_DEVICE", "no-device syscall report")
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor,
+            "udp-send 192.0.2.2 10000 9000 no-nic",
+            b"error: no network device is available",
+        )
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor,
+            "udp-recv 9000",
+            b"error: no network device is available",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_UDP_RECV_NO_DEVICE", "UDP no-device syscall report")
         print("PASS: default shell reports no network device when QEMU has no NIC")
         print(f"NO_DEVICE_SERIAL_TAIL:\n{serial_bytes(node[2])[-1600:].decode(errors='replace')}")
     finally:
+        stop([node])
+
+
+def run_udp_malformed_and_truncation():
+    cases = RUNS / "udp-malformed"
+    cases.mkdir(exist_ok=True)
+    port = choose_port()
+    disk = cases / "node-fat16.img"
+    image = cases / "node-boot.img"
+    shutil.copyfile(DISK, disk)
+    shutil.copyfile(IMAGE, image)
+    node = None
+    peer = None
+    try:
+        node = launch(
+            cases / "node.serial", cases / "node.qmp", disk, image,
+            ["-netdev", f"socket,id=net0,listen=127.0.0.1:{port}",
+             "-device", "e1000,netdev=net0,mac=52:54:00:12:34:01"],
+        )
+        qmp_call(node[1], "cont")
+        cursor = wait_shell(node[0], node[2])
+        peer = socket.create_connection(("127.0.0.1", port), timeout=10)
+        peer.settimeout(5)
+        send_socket_frame(peer, raw_udp_frame(b"bad-checksum", 9002, corrupt_checksum=True))
+        cursor, output = wait_for(node[0], node[2], b"NORTHSTAR_NET_OS_DROP reason=malformed_or_unsupported_frame", cursor)
+        send_socket_frame(peer, raw_udp_frame(b"bad-length", 9002, declared_udp_length=7))
+        cursor, output = wait_for(node[0], node[2], b"NORTHSTAR_NET_OS_DROP reason=malformed_or_unsupported_frame", cursor)
+        send_socket_frame(peer, raw_udp_frame(b"X" * 600, 9002))
+        type_text(node[1], "udp-recv 9002\n")
+        cursor, output = wait_for(node[0], node[2], b"error: received UDP datagram exceeds the shell buffer", cursor)
+        cursor, output = wait_for(node[0], node[2], b"northstar# ", cursor)
+        assert_contains(output, b"NORTHSTAR_NET_UDP_RECV_TRUNCATED port=9002 bytes=600 capacity=512", "oversize UDP datagram rejection")
+        assert_contains(output, b"NORTHSTAR_NET_OS_DROP reason=malformed_or_unsupported_frame", "malformed UDP packets dropped before delivery")
+        print("PASS: real QEMU NIC dropped malformed UDP checksum/length packets and reported a 600-byte datagram above the 512-byte shell buffer")
+        print(f"UDP_MALFORMED_SERIAL_TAIL:\n{serial_bytes(node[2])[-1800:].decode(errors='replace')}")
+    finally:
+        if peer:
+            peer.close()
         stop([node])
 
 
@@ -262,8 +397,9 @@ def main():
         if not required.is_file():
             raise SystemExit(f"missing default-build artifact: {required}")
     run_pair()
+    run_udp_malformed_and_truncation()
     run_no_device()
-    print("NORTHSTAR_ROOT_SHELL_NETWORK_QEMU_OK interactive_ps2=1 bidirectional=1 idle_echo=1 timeout=1 no_device=1")
+    print("NORTHSTAR_ROOT_SHELL_NETWORK_QEMU_OK interactive_ps2=1 bidirectional_ping=1 bidirectional_udp=1 idle_echo=1 arp_timeout=1 udp_timeout=1 malformed_udp=1 truncation=1 no_device=1")
 
 
 if __name__ == "__main__":
