@@ -74,7 +74,8 @@ def dhcp_options(packet: bytes) -> dict[int, bytes]:
 
 def make_dhcp_reply(request: bytes, kind: int, *, xid_delta: int = 0,
                     server_identifier: bytes = SERVER_IP,
-                    malformed_mask: bool = False) -> bytes:
+                    malformed_mask: bool = False,
+                    include_dns: bool = True) -> bytes:
     packet = bytearray(300)
     packet[0:3] = bytes((2, 1, 6))
     xid = (int.from_bytes(request[4:8], "big") + xid_delta) & 0xffffffff
@@ -94,6 +95,8 @@ def make_dhcp_reply(request: bytes, kind: int, *, xid_delta: int = 0,
         option(1, bytes((255, 255, 0)) if malformed_mask else MASK)
         if not malformed_mask:
             option(3, SERVER_IP)
+        if include_dns:
+            option(6, SERVER_IP + bytes((8, 8, 8, 8)))
         option(51, (3600).to_bytes(4, "big"))
     options.append(255)
     packet[240:240 + len(options)] = options
@@ -108,9 +111,12 @@ class DhcpSocketPeer:
     nak returns a valid Offer followed by a protocol-correct DHCPNAK; silent never replies.
     """
 
-    def __init__(self, connection: socket.socket, mode: str = "normal"):
+    def __init__(self, connection: socket.socket, mode: str = "normal", dns_mode: str = "normal",
+                 include_dns: bool = True):
         self.connection = connection
         self.mode = mode
+        self.dns_mode = dns_mode
+        self.include_dns = include_dns
         self.connection.settimeout(0.5)
         self._stop = threading.Event()
         self._send_lock = threading.Lock()
@@ -120,6 +126,7 @@ class DhcpSocketPeer:
         self.request_count = 0
         self.client_mac: bytes | None = None
         self.received_udp: list[tuple[bytes, int, int, bytes]] = []
+        self.dns_queries: list[bytes] = []
         self.error: Exception | None = None
         self._thread = threading.Thread(target=self._run, name="northstar-dhcp-peer", daemon=True)
         self._thread.start()
@@ -216,6 +223,8 @@ class DhcpSocketPeer:
             udp_payload = payload[8:udp_length]
             if source_port == 68 and destination_port == 67:
                 self._handle_dhcp(udp_payload)
+            elif source_port == 53000 and destination_port == 53:
+                self._handle_dns(udp_payload, source_ip, destination_ip, source_mac)
             elif destination_port in (9000, 9003):
                 self.received_udp.append((destination_ip, source_port, destination_port, udp_payload))
                 self._event(f"udp_{destination_port}").set()
@@ -242,23 +251,78 @@ class DhcpSocketPeer:
             if self.mode == "silent":
                 return
             if self.mode == "mismatch":
-                self._send_dhcp(request, make_dhcp_reply(request, 2, xid_delta=1))
+                self._send_dhcp(request, make_dhcp_reply(request, 2, xid_delta=1, include_dns=self.include_dns))
                 return
             # Simulate a lost first Discover; exercise retries before valid exchange.
             if self.discover_count == 1:
                 return
-            self._send_dhcp(request, make_dhcp_reply(request, 2, xid_delta=1))
-            self._send_dhcp(request, make_dhcp_reply(request, 2, malformed_mask=True))
-            self._send_dhcp(request, make_dhcp_reply(request, 2, server_identifier=bytes((10, 55, 0, 2))))
-            self._send_dhcp(request, make_dhcp_reply(request, 2))
+            self._send_dhcp(request, make_dhcp_reply(request, 2, xid_delta=1, include_dns=self.include_dns))
+            self._send_dhcp(request, make_dhcp_reply(request, 2, malformed_mask=True, include_dns=self.include_dns))
+            self._send_dhcp(request, make_dhcp_reply(request, 2, server_identifier=bytes((10, 55, 0, 2)), include_dns=self.include_dns))
+            self._send_dhcp(request, make_dhcp_reply(request, 2, include_dns=self.include_dns))
         elif kind == b"\x03":
             self.request_count += 1
             self._event("request").set()
             if self.mode == "normal":
-                self._send_dhcp(request, make_dhcp_reply(request, 5, xid_delta=1))
-                self._send_dhcp(request, make_dhcp_reply(request, 5))
+                self._send_dhcp(request, make_dhcp_reply(request, 5, xid_delta=1, include_dns=self.include_dns))
+                self._send_dhcp(request, make_dhcp_reply(request, 5, include_dns=self.include_dns))
             elif self.mode == "nak":
-                self._send_dhcp(request, make_dhcp_reply(request, 6))
+                self._send_dhcp(request, make_dhcp_reply(request, 6, include_dns=self.include_dns))
+
+    def _handle_dns(self, query: bytes, source_ip: bytes, _destination_ip: bytes, source_mac: bytes):
+        if len(query) < 17:
+            return
+        cursor = 12
+        labels = []
+        while cursor < len(query):
+            size = query[cursor]
+            cursor += 1
+            if size == 0:
+                break
+            if size & 0xc0 or cursor + size > len(query):
+                return
+            labels.append(query[cursor:cursor + size])
+            cursor += size
+        if cursor + 4 > len(query):
+            return
+        question_name = b".".join(labels).lower()
+        question = query[12:cursor + 4]
+        self.dns_queries.append(question_name)
+        self._event("dns_query").set()
+        if self.dns_mode == "silent":
+            return
+
+        mode = self.dns_mode
+        missing = question_name.startswith(b"missing.")
+        response_code = 3 if mode == "nxdomain" or (mode == "normal" and missing) else 0
+        answer_count = 0 if response_code else 1
+        transaction_id = query[:2]
+        flags = 0x8180 | response_code
+        if mode == "unsupported-rcode":
+            flags = 0x8185
+            answer_count = 0
+        if mode == "server-failure":
+            flags = 0x8182
+            answer_count = 0
+        if mode == "wrong-xid":
+            transaction_id = ((int.from_bytes(transaction_id, "big") + 1) & 0xffff).to_bytes(2, "big")
+        if mode == "wrong-question":
+            question = b"\x03bad\x04test\x00" + struct.pack("!HH", 1, 1)
+        response = bytearray(
+            transaction_id + struct.pack("!HHHHH", flags, 1, answer_count, 0, 0) + question
+        )
+        if answer_count:
+            if mode == "malformed":
+                answer_start = len(response)
+                response.extend(bytes((0xc0 | ((answer_start >> 8) & 0x3f), answer_start & 0xff)))
+            else:
+                response.extend(b"\xc0\x0c")
+            response.extend(struct.pack("!HHIH", 1, 1, 60, 4))
+            response.extend(bytes((10, 55, 0, 42)))
+        if mode == "too-large":
+            response.extend(bytes(max(0, 513 - len(response))))
+        frame = udp_frame(SERVER_MAC, source_mac, SERVER_IP, source_ip, 53, 53000, bytes(response))
+        self.send_frame(frame)
 
     def _send_dhcp(self, request: bytes, packet: bytes):
         mac = request[28:34]

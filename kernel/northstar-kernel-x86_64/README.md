@@ -86,6 +86,11 @@ FAT16 默认启动时，内核先为 OS_ROOT shell 配置静态 `192.0.2.0/24` �
 
 `tests/run-pci-network-tests.sh` 的 host cases 覆盖 mechanism-1、多功能枚举、bus 255、Ethernet 边界、IPv4 version/IHL/总长/头 checksum/分片、ICMP 与 UDP checksum、UDP 长度/端口/伪首部、ARP 字段、邻居缓存、动态子网广播、DHCP 固定缓冲区编码/解析及身份与选项错误。`tests/run-e1000-qemu.sh` 运行 BIOS/QEMU 驱动集成矩阵：无网卡 absent；双实例通过 socket netdev 交换 raw frame 并验证 DMA rings 回绕、ARP/ICMP 收发与错误帧丢弃；另验收未解析邻居和链路 down 的有界超时。`tests/run-root-shell-network-qemu.sh` 从默认 FAT16 镜像启动真实 OS_ROOT shell：用 PS/2/QMP 双向验证静态 ping/UDP 与获租后 ICMP/UDP，验证 DHCP 丢失 Discover 重试、畸形/错事务/服务器标识不匹配响应拒绝、租约后双向广播 UDP、无 DHCP server/错事务的有限失败、有效 Offer 后服务器 NAK 明确拒绝、ARP/UDP 超时、UDP 长度与 checksum 畸形帧丢弃、600-byte 入站 datagram 对 512-byte shell 缓冲区的全包拒收、无 NIC 行为和 BIOS 装载窗口。协议限于 Ethernet II、ARP、未分片 IPv4、ICMPv4 echo 与有界 UDP；DHCP 只配置本机租约，不提供默认路由或转发。
 
+
+DNS 解析作为独立的 OS_ROOT shell 能力，通过 `dns HOSTNAME`（syscall 26）查询 DHCP option 6 提供的同链路 DNS server，只接受单个 A/IN 问题和直接 A 答案。协议 parser 使用固定 512-byte DNS 报文、253-byte 名称、32 条资源记录和 16 跳压缩指针上限；验证事务 ID、问题名称/类型/类、完整资源记录边界及压缩循环，并区分 NXDOMAIN、SERVFAIL/不支持 RCODE、畸形响应、超长响应和有界超时。CNAME 遍历、DNS over TCP、IPv6、网关转发及任意 URL 请求均未实现；非直连 DHCP DNS server 会明确返回不可达。DNS response 不交给通用 UDP 接收槽；该 syscall 与既有网络 syscall 一样仅授权 OS_ROOT shell runtime slot 0。
+
+网络验收脚本还使用真实 QEMU PS/2/QMP 键盘输入查询合成 `northstar.test` A 记录，覆盖 DHCP DNS server 安装、成功解析、NXDOMAIN、缺少 option 6、畸形压缩、超过 512 bytes、错误 RCODE、错事务 ID/问题名与静默 server 超时；既有 DHCP、ICMP、UDP/广播以及 BIOS 载入窗口检查继续运行。
+
 ## 硬件加载与隔离路径
 
 - BIOS stage1 必须保持 512 字节并以 `0x55AA` 结尾；它从软盘 LBA 1–4（CHS sector 2–5）逐扇区把固定 4 扇区 stage2 载入 `0x8000`，失败时经 debugcon 报错并停机。stage2 从 LBA 5 开始逐扇区加载 kernel payload 与需要时的 staging ELF 到物理 `[0x10000, 0x80000)`，总上限 896 扇区；单次 BIOS 传输固定为一个扇区，避免跨 track、DMA 边界和段内 offset 回绕。每扇区最多重试三次并重置 BIOS 设备；读取成功后对完整的扇区填充 payload 校验 CRC-32，大小元数据或 CRC 不合法时 fail-closed。CRC 用于发现损坏/截断，不是启动介质真实性认证。FAT16 启动的 `INIT.ELF` 来自 IDE 根盘，不占 floppy staging 扇区；兼容及其他非 FAT16 模式仍可 staging ELF，staging 上限为 120 扇区（61,440 字节，结束于 `0x8F000`）。`boot.S` 在 real mode 从独立 `0x1000` buffer 查询最多 32 条 E820 entries，handoff header 位于 `0x700`；两处均在 1 MiB 以下并显式保留。进入保护模式后，汇编先把 ELF（若有）搬到物理地址 `0x80000`，再清理内核 BSS；kernel 当前链接在 `0x10000`，自身 BSS/静态页帧必须低于 `0x80000`。保护模式与长模式入口栈顶均设为 `0xA0000` 并向低地址增长。ELF staging 与栈顶之间至少留 68 KiB；此固定布局没有 guard page。

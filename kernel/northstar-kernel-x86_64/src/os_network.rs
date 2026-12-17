@@ -8,6 +8,7 @@ use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut};
 
 use crate::dhcp::{self, MessageType};
+use crate::dns;
 use crate::e1000::{self, DeviceInfo};
 use crate::network::{self, FrameKind, NetworkStack, MAX_ETHERNET_FRAME_BYTES};
 
@@ -17,6 +18,10 @@ const MAX_ARP_REQUESTS: usize = 4;
 const UDP_POLL_LIMIT: usize = 2_000_000;
 const DHCP_POLL_LIMIT: usize = 2_000_000;
 const DHCP_MAX_RETRIES: usize = 3;
+const DNS_POLL_LIMIT: usize = 2_000_000;
+const DNS_MAX_RETRIES: usize = 2;
+const DNS_SERVER_PORT: u16 = 53;
+const DNS_CLIENT_PORT: u16 = 53_000;
 const MAX_UDP_COMMAND_BYTES: usize = 128;
 const MAX_UDP_RECEIVE_BYTES: usize = 512;
 const PING_IDENTIFIER_PREFIX: u16 = 0x4e00;
@@ -33,6 +38,9 @@ const ERROR_TOO_LARGE: i64 = -7;
 const ERROR_DHCP_REJECTED: i64 = -113;
 const ERROR_DHCP_PROTOCOL: i64 = -71;
 const ERROR_DHCP_ADDRESS: i64 = -99;
+const ERROR_DNS_NO_SERVER: i64 = -6;
+const ERROR_DNS_NAME_NOT_FOUND: i64 = -68;
+const ERROR_DNS_PROTOCOL: i64 = -71;
 
 static mut NETWORK_STACK: MaybeUninit<NetworkStack> = MaybeUninit::uninit();
 static mut NETWORK_READY: bool = false;
@@ -40,6 +48,10 @@ static mut RECEIVE_BUFFER: [u8; MAX_ETHERNET_FRAME_BYTES] = [0; MAX_ETHERNET_FRA
 static mut TRANSMIT_BUFFER: [u8; MAX_ETHERNET_FRAME_BYTES] = [0; MAX_ETHERNET_FRAME_BYTES];
 static mut PING_SEQUENCE: u16 = 0;
 static mut DHCP_SEQUENCE: u32 = 0;
+static mut DNS_SEQUENCE: u32 = 0;
+static mut DNS_SERVER: Option<[u8; 4]> = None;
+static mut DNS_QUERY_ACTIVE: bool = false;
+static mut DNS_QUERY_SERVER: [u8; 4] = [0; 4];
 
 struct PendingUdpDatagram {
     ready: bool,
@@ -537,6 +549,7 @@ pub fn dhcp() -> i64 {
     };
     unsafe {
         network_stack_mut().configure_ipv4(lease.address, lease.netmask, lease.gateway);
+        addr_of_mut!(DNS_SERVER).write(lease.dns_server);
     }
     crate::serial_write(b"NORTHSTAR_NET_DHCP_ACK address=");
     write_ipv4(lease.address);
@@ -546,6 +559,8 @@ pub fn dhcp() -> i64 {
     write_ipv4(lease.broadcast);
     crate::serial_write(b" gateway=");
     write_ipv4(lease.gateway.unwrap_or([0; 4]));
+    crate::serial_write(b" dns=");
+    write_ipv4(lease.dns_server.unwrap_or([0; 4]));
     crate::serial_write(b" lease_seconds=");
     crate::serial_write_u32(lease.lease_seconds);
     crate::serial_write(b" routing=0\r\n");
@@ -558,10 +573,98 @@ pub fn dhcp() -> i64 {
     console_write_ipv4(lease.broadcast);
     crate::console_write(b" gateway ");
     console_write_ipv4(lease.gateway.unwrap_or([0; 4]));
+    crate::console_write(b" DNS ");
+    console_write_ipv4(lease.dns_server.unwrap_or([0; 4]));
     crate::console_write(b" lease ");
     console_write_u32(lease.lease_seconds);
     crate::console_write(b"s (routing not implemented)\r\n");
     0
+}
+
+/// Resolve one hostname to a direct A record using the DNS server from the active lease.
+/// Queries are bounded and remain entirely in supervisor-owned network buffers.
+pub fn resolve_a(index: usize, address: u64) -> i64 {
+    let mut hostname = [0u8; dns::MAX_DNS_NAME_BYTES + 1];
+    let name_length = match read_user_text(index, address, &mut hostname) {
+        Ok(length) => length,
+        Err(error) => return error,
+    };
+    let name = &hostname[..name_length];
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        crate::serial_write(b"NORTHSTAR_NET_DNS_NO_DEVICE\r\n");
+        return ERROR_NO_DEVICE;
+    }
+    let Some(server) = (unsafe { addr_of!(DNS_SERVER).read() }) else {
+        crate::serial_write(b"NORTHSTAR_NET_DNS_NO_SERVER reason=no_dhcp_dns_option\r\n");
+        return ERROR_DNS_NO_SERVER;
+    };
+    if !unsafe { network_stack_mut().is_on_link_unicast(server) } {
+        crate::serial_write(b"NORTHSTAR_NET_DNS_UNREACHABLE server=");
+        write_ipv4(server);
+        crate::serial_write(b" reason=same_subnet_only\r\n");
+        return ERROR_NETWORK_UNREACHABLE;
+    }
+    let local_ip = unsafe { network_stack_mut().local_ip() };
+    let mac = unsafe { network_stack_mut().local_mac() };
+    let transaction_id = unsafe {
+        let sequence = addr_of!(DNS_SEQUENCE).read().wrapping_add(1);
+        addr_of_mut!(DNS_SEQUENCE).write(sequence);
+        u16::from_be_bytes([mac[4], mac[5]]) ^ sequence as u16 ^ 0x4e53
+    };
+    let mut query = [0u8; dns::MAX_DNS_PACKET_BYTES];
+    let query_length = match dns::build_query(&mut query, transaction_id, name) {
+        Ok(length) => length,
+        Err(dns::Error::InvalidName) => return ERROR_INVALID_ARGUMENT,
+        Err(_) => return ERROR_DNS_PROTOCOL,
+    };
+    crate::serial_write(b"NORTHSTAR_NET_DNS_START name=");
+    crate::serial_write(name);
+    crate::serial_write(b" server=");
+    write_ipv4(server);
+    crate::serial_write(b" xid=");
+    crate::serial_write_u32(transaction_id as u32);
+    crate::serial_write(b" retries=");
+    crate::serial_write_u32(DNS_MAX_RETRIES as u32);
+    crate::serial_write(b" polls_per_attempt=");
+    crate::serial_write_u32(DNS_POLL_LIMIT as u32);
+    crate::serial_write(b"\r\n");
+
+    match resolve_dns_query(
+        server,
+        local_ip,
+        transaction_id,
+        name,
+        &query[..query_length],
+    ) {
+        Ok(result) => {
+            crate::serial_write(b"NORTHSTAR_NET_DNS_SUCCESS name=");
+            crate::serial_write(name);
+            crate::serial_write(b" address=");
+            write_ipv4(result);
+            crate::serial_write(b"\r\n");
+            crate::console_write(b"DNS A record for ");
+            crate::console_write(name);
+            crate::console_write(b": ");
+            console_write_ipv4(result);
+            crate::console_write(b"\r\n");
+            0
+        }
+        Err(ERROR_DNS_NAME_NOT_FOUND) => {
+            crate::serial_write(b"NORTHSTAR_NET_DNS_NOT_FOUND name=");
+            crate::serial_write(name);
+            crate::serial_write(b"\r\n");
+            ERROR_DNS_NAME_NOT_FOUND
+        }
+        Err(ERROR_TIMEOUT) => {
+            crate::serial_write(b"NORTHSTAR_NET_DNS_TIMEOUT name=");
+            crate::serial_write(name);
+            crate::serial_write(b" retries=");
+            crate::serial_write_u32(DNS_MAX_RETRIES as u32);
+            crate::serial_write(b"\r\n");
+            ERROR_TIMEOUT
+        }
+        Err(error) => error,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -570,6 +673,7 @@ struct DhcpLease {
     netmask: [u8; 4],
     broadcast: [u8; 4],
     gateway: Option<[u8; 4]>,
+    dns_server: Option<[u8; 4]>,
     lease_seconds: u32,
 }
 
@@ -612,13 +716,190 @@ fn validate_lease(reply: &dhcp::Reply) -> Result<DhcpLease, &'static [u8]> {
     } else {
         None
     };
+    let dns_server = if let Some(server) = reply.dns_server {
+        if !dhcp::is_unicast_ipv4(server) {
+            return Err(b"invalid_dns_server");
+        }
+        Some(server)
+    } else {
+        None
+    };
     Ok(DhcpLease {
         address: reply.offered_address,
         netmask,
         broadcast,
         gateway,
+        dns_server,
         lease_seconds,
     })
+}
+
+fn resolve_dns_query(
+    server: [u8; 4],
+    local_ip: [u8; 4],
+    transaction_id: u16,
+    name: &[u8],
+    query: &[u8],
+) -> Result<[u8; 4], i64> {
+    let mut arp_requests = 0usize;
+    for poll in 0..DNS_POLL_LIMIT {
+        if unsafe { network_stack_mut().arp_lookup(server).is_some() } {
+            break;
+        }
+        if poll % ARP_RETRY_POLLS == 0 && arp_requests < MAX_ARP_REQUESTS {
+            let length = match unsafe {
+                network_stack_mut().build_arp_request(server, &mut *addr_of_mut!(TRANSMIT_BUFFER))
+            } {
+                Ok(length) => length,
+                Err(_) => return Err(ERROR_IO),
+            };
+            if let Err(error) =
+                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+            {
+                report_udp_io_error(error);
+                return Err(ERROR_IO);
+            }
+            arp_requests += 1;
+        }
+        if let Err(error) = poll_once() {
+            report_udp_io_error(error);
+            return Err(ERROR_IO);
+        }
+        core::hint::spin_loop();
+    }
+    if unsafe { network_stack_mut().arp_lookup(server).is_none() } {
+        crate::serial_write(b"NORTHSTAR_NET_DNS_ARP_TIMEOUT server=");
+        write_ipv4(server);
+        crate::serial_write(b" requests=");
+        crate::serial_write_u32(arp_requests as u32);
+        crate::serial_write(b"\r\n");
+        return Err(ERROR_TIMEOUT);
+    }
+
+    unsafe {
+        addr_of_mut!(DNS_QUERY_SERVER).write(server);
+        addr_of_mut!(DNS_QUERY_ACTIVE).write(true);
+    }
+    let result = resolve_dns_query_after_arp(server, local_ip, transaction_id, name, query);
+    unsafe { addr_of_mut!(DNS_QUERY_ACTIVE).write(false) };
+    result
+}
+
+fn resolve_dns_query_after_arp(
+    server: [u8; 4],
+    local_ip: [u8; 4],
+    transaction_id: u16,
+    name: &[u8],
+    query: &[u8],
+) -> Result<[u8; 4], i64> {
+    for attempt in 1..=DNS_MAX_RETRIES {
+        let frame_length = match unsafe {
+            network_stack_mut().build_udp_datagram(
+                server,
+                DNS_CLIENT_PORT,
+                DNS_SERVER_PORT,
+                query,
+                &mut *addr_of_mut!(TRANSMIT_BUFFER),
+            )
+        } {
+            Ok(length) => length,
+            Err(_) => return Err(ERROR_IO),
+        };
+        if let Err(error) =
+            unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..frame_length]) }
+        {
+            report_udp_io_error(error);
+            return Err(ERROR_IO);
+        }
+        crate::serial_write(b"NORTHSTAR_NET_DNS_QUERY attempt=");
+        crate::serial_write_u32(attempt as u32);
+        crate::serial_write(b"\r\n");
+
+        for _ in 0..DNS_POLL_LIMIT {
+            match poll_once() {
+                Ok(Some((length, FrameKind::UdpDatagram))) => {
+                    if let Some(response) =
+                        parse_dns_response_frame(length, server, local_ip, transaction_id, name)
+                    {
+                        match response {
+                            Ok(address) => return Ok(address),
+                            Err(dns::Error::NameNotFound) => return Err(ERROR_DNS_NAME_NOT_FOUND),
+                            Err(
+                                dns::Error::TransactionMismatch
+                                | dns::Error::QuestionMismatch
+                                | dns::Error::NotResponse,
+                            ) => {
+                                report_dns_ignore(b"identity_or_question_mismatch");
+                            }
+                            Err(dns::Error::PacketTooLarge) => {
+                                crate::serial_write(b"NORTHSTAR_NET_DNS_TOO_LARGE limit=512\r\n");
+                                return Err(ERROR_MESSAGE_TOO_LARGE);
+                            }
+                            Err(
+                                dns::Error::ServerFailure | dns::Error::UnsupportedResponseCode(_),
+                            ) => {
+                                report_dns_ignore(b"unsupported_response_code");
+                                return Err(ERROR_DNS_PROTOCOL);
+                            }
+                            Err(error) => {
+                                crate::serial_write(b"NORTHSTAR_NET_DNS_MALFORMED reason=");
+                                crate::serial_write(error.name());
+                                crate::serial_write(b"\r\n");
+                                return Err(ERROR_DNS_PROTOCOL);
+                            }
+                        }
+                    }
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(error) => {
+                    report_udp_io_error(error);
+                    return Err(ERROR_IO);
+                }
+            }
+            core::hint::spin_loop();
+        }
+        crate::serial_write(b"NORTHSTAR_NET_DNS_ATTEMPT_TIMEOUT attempt=");
+        crate::serial_write_u32(attempt as u32);
+        crate::serial_write(b" polls=");
+        crate::serial_write_u32(DNS_POLL_LIMIT as u32);
+        crate::serial_write(b"\r\n");
+    }
+    Err(ERROR_TIMEOUT)
+}
+
+fn parse_dns_response_frame(
+    frame_length: usize,
+    server: [u8; 4],
+    local_ip: [u8; 4],
+    transaction_id: u16,
+    name: &[u8],
+) -> Option<Result<[u8; 4], dns::Error>> {
+    let receive = unsafe { &*addr_of!(RECEIVE_BUFFER) };
+    let frame = receive.get(..frame_length)?;
+    let ethernet = network::parse_ethernet_header(frame).ok()?;
+    let expected_mac = unsafe { network_stack_mut().arp_lookup(server) }?;
+    let local_mac = unsafe { network_stack_mut().local_mac() };
+    if ethernet.ether_type != network::ETHERNET_TYPE_IPV4
+        || ethernet.destination != local_mac
+        || ethernet.source != expected_mac
+    {
+        return None;
+    }
+    let ipv4 = network::parse_ipv4_packet(&frame[network::ETHERNET_HEADER_BYTES..]).ok()?;
+    if ipv4.source != server || ipv4.destination != local_ip || ipv4.protocol != 17 {
+        return None;
+    }
+    let udp = network::parse_udp_packet(ipv4.source, ipv4.destination, ipv4.payload).ok()?;
+    if udp.source_port != DNS_SERVER_PORT || udp.destination_port != DNS_CLIENT_PORT {
+        return None;
+    }
+    Some(dns::parse_response(udp.payload, transaction_id, name))
+}
+
+fn report_dns_ignore(reason: &[u8]) {
+    crate::serial_write(b"NORTHSTAR_NET_DNS_IGNORE reason=");
+    crate::serial_write(reason);
+    crate::serial_write(b"\r\n");
 }
 
 fn send_dhcp_packet(payload: &[u8]) -> Result<(), e1000::Error> {
@@ -736,7 +1017,15 @@ fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
         }
         FrameKind::UdpDatagram => {
             crate::serial_write(b"NORTHSTAR_NET_OS_RX kind=udp_datagram\r\n");
-            queue_pending_udp(length);
+            let active_dns_reply = unsafe {
+                addr_of!(DNS_QUERY_ACTIVE).read()
+                    && is_active_dns_reply_candidate(length, addr_of!(DNS_QUERY_SERVER).read())
+            };
+            if active_dns_reply {
+                crate::serial_write(b"NORTHSTAR_NET_DNS_RX candidate=1\r\n");
+            } else {
+                queue_pending_udp(length);
+            }
         }
         FrameKind::DhcpDatagram => {
             crate::serial_write(b"NORTHSTAR_NET_OS_RX kind=dhcp_datagram\r\n");
@@ -750,6 +1039,32 @@ fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
         }
     }
     Ok(Some((length, outcome.kind)))
+}
+
+fn is_active_dns_reply_candidate(frame_length: usize, server: [u8; 4]) -> bool {
+    let receive = unsafe { &*addr_of!(RECEIVE_BUFFER) };
+    let Some(frame) = receive.get(..frame_length) else {
+        return false;
+    };
+    let Ok(ethernet) = network::parse_ethernet_header(frame) else {
+        return false;
+    };
+    if ethernet.ether_type != network::ETHERNET_TYPE_IPV4 {
+        return false;
+    }
+    let Ok(ipv4) = network::parse_ipv4_packet(&frame[network::ETHERNET_HEADER_BYTES..]) else {
+        return false;
+    };
+    if ipv4.source != server
+        || ipv4.destination != unsafe { network_stack_mut().local_ip() }
+        || ipv4.protocol != 17
+    {
+        return false;
+    }
+    let Ok(udp) = network::parse_udp_packet(ipv4.source, ipv4.destination, ipv4.payload) else {
+        return false;
+    };
+    udp.source_port == DNS_SERVER_PORT && udp.destination_port == DNS_CLIENT_PORT
 }
 
 fn queue_pending_udp(frame_length: usize) {

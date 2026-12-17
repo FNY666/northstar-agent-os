@@ -1,5 +1,7 @@
 #[path = "../src/dhcp.rs"]
 mod dhcp;
+#[path = "../src/dns.rs"]
+mod dns;
 #[path = "../src/network.rs"]
 mod network;
 #[path = "../src/pci.rs"]
@@ -722,6 +724,7 @@ fn dhcp_server_reply(
         (54, server_id.to_vec()),
         (1, mask.to_vec()),
         (3, router.to_vec()),
+        (6, vec![10, 55, 0, 1, 8, 8, 8, 8]),
         (51, lease_seconds.to_be_bytes().to_vec()),
     ] {
         packet[cursor] = code;
@@ -759,6 +762,9 @@ fn dhcp_builders_emit_bounded_broadcast_discover_and_selected_request() {
     assert_eq!(&packet[10..12], &0x8000u16.to_be_bytes());
     assert_eq!(&packet[28..34], &mac);
     assert_eq!(&packet[236..240], &[99, 130, 83, 99]);
+    assert!(packet[dhcp::DHCP_OPTIONS_OFFSET..]
+        .windows(7)
+        .any(|option| option == [55, 5, 1, 3, 6, 51, 54]));
 
     let stack = network::NetworkStack::new(mac, [192, 0, 2, 1]);
     let mut frame = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
@@ -779,6 +785,9 @@ fn dhcp_builders_emit_bounded_broadcast_discover_and_selected_request() {
         Ok(300)
     );
     assert_eq!(&packet[10..12], &0x8000u16.to_be_bytes());
+    assert!(packet[dhcp::DHCP_OPTIONS_OFFSET..]
+        .windows(7)
+        .any(|option| option == [55, 5, 1, 3, 6, 51, 54]));
     let mut short = [0xa5u8; 299];
     assert_eq!(
         dhcp::build_discover(&mut short, xid, mac),
@@ -801,6 +810,7 @@ fn dhcp_parser_accepts_valid_offer_ack_and_rejects_identity_and_tlv_corruption()
     assert_eq!(parsed.server_identifier, Some(server));
     assert_eq!(parsed.subnet_mask, Some(mask));
     assert_eq!(parsed.router, Some(server));
+    assert_eq!(parsed.dns_server, Some(server));
     assert_eq!(parsed.lease_seconds, Some(3600));
     let ack = dhcp_server_reply(xid, mac, 5, address, server, mask, server, 3600);
     assert_eq!(
@@ -859,6 +869,23 @@ fn dhcp_parser_accepts_valid_offer_ack_and_rejects_identity_and_tlv_corruption()
     );
     bad = offer.clone();
     bad[dhcp::DHCP_OPTIONS_OFFSET + 1] = 2;
+    assert_eq!(
+        dhcp::parse_reply(&bad, xid, mac),
+        Err(dhcp::Error::InvalidOptionLength)
+    );
+    bad = offer.clone();
+    let mut cursor = dhcp::DHCP_OPTIONS_OFFSET;
+    while bad[cursor] != 255 {
+        if bad[cursor] == 6 {
+            bad[cursor + 1] = 5;
+            break;
+        }
+        cursor += if bad[cursor] == 0 {
+            1
+        } else {
+            2 + bad[cursor + 1] as usize
+        };
+    }
     assert_eq!(
         dhcp::parse_reply(&bad, xid, mac),
         Err(dhcp::Error::InvalidOptionLength)

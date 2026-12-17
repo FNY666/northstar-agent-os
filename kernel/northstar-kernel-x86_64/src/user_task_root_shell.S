@@ -32,7 +32,7 @@ shell_read_line:
     jz shell_prompt
 
     cmpq $4, %r12
-    jne check_ping_prefix
+    jne check_dns_prefix
     leaq input_buffer(%rip), %rdi
     leaq help_literal(%rip), %rsi
     movq $4, %rcx
@@ -45,12 +45,12 @@ shell_read_line:
     je list_files
 check_dhcp_command:
     cmpq $4, %r12
-    jne check_ping_prefix
+    jne check_dns_prefix
     leaq input_buffer(%rip), %rdi
     leaq dhcp_literal(%rip), %rsi
     movq $4, %rcx
     repe cmpsb
-    jne check_ping_prefix
+    jne check_dns_prefix
     movq $25, %rax
     int $0x80
     testq %rax, %rax
@@ -64,6 +64,48 @@ check_dhcp_command:
     cmpq $-2, %rax
     je ping_denied
     jmp dhcp_error
+check_dns_prefix:
+    cmpq $3, %r12
+    jb check_ping_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq dns_literal(%rip), %rsi
+    movq $3, %rcx
+    repe cmpsb
+    jne check_ping_prefix
+    cmpq $3, %r12
+    je dns_usage
+    cmpb $' ', input_buffer+3(%rip)
+    jne unknown_command
+    cmpq $5, %r12
+    jb dns_usage
+    movq $26, %rax
+    leaq input_buffer+4(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jz shell_prompt
+    cmpq $-19, %rax
+    je ping_no_device
+    cmpq $-110, %rax
+    je dns_timeout
+    cmpq $-101, %rax
+    je dns_unreachable
+    cmpq $-90, %rax
+    je dns_too_large
+    cmpq $-71, %rax
+    je dns_protocol
+    cmpq $-68, %rax
+    je dns_not_found
+    cmpq $-6, %rax
+    je dns_no_server
+    cmpq $-22, %rax
+    je dns_invalid_name
+    cmpq $-14, %rax
+    je dns_invalid_name
+    cmpq $-2, %rax
+    je ping_denied
+    cmpq $-5, %rax
+    je ping_io_error
+    jmp dns_protocol
 check_ping_prefix:
     cmpq $4, %r12
     jb check_cat_prefix
@@ -533,6 +575,46 @@ dhcp_error:
     movq $dhcp_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
+dns_usage:
+    leaq dns_usage_text(%rip), %rdi
+    movq $dns_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dns_no_server:
+    leaq dns_no_server_text(%rip), %rdi
+    movq $dns_no_server_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dns_not_found:
+    leaq dns_not_found_text(%rip), %rdi
+    movq $dns_not_found_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dns_timeout:
+    leaq dns_timeout_text(%rip), %rdi
+    movq $dns_timeout_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dns_too_large:
+    leaq dns_too_large_text(%rip), %rdi
+    movq $dns_too_large_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dns_protocol:
+    leaq dns_protocol_text(%rip), %rdi
+    movq $dns_protocol_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dns_unreachable:
+    leaq dns_unreachable_text(%rip), %rdi
+    movq $dns_unreachable_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dns_invalid_name:
+    leaq dns_invalid_name_text(%rip), %rdi
+    movq $dns_invalid_name_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 
 input_too_long:
     leaq line_too_long_text(%rip), %rdi
@@ -729,13 +811,16 @@ udp_send_literal:
     .ascii "udp-send"
 udp_recv_literal:
     .ascii "udp-recv"
+dns_literal:
+    .ascii "dns"
 dhcp_literal:
     .ascii "dhcp"
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT\r\n"
-    .ascii "Network starts at 192.0.2.0/24; dhcp obtains a lease. ping/UDP support same-subnet peers and UDP broadcast; gateway forwarding is not implemented.\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT\r\n"
+    .ascii "Network starts at 192.0.2.0/24; dhcp obtains a lease and DNS server. DNS resolves direct A records over UDP; routing/TCP/IPv6 are not implemented.\r\n"
+    .ascii "ping/UDP support same-subnet peers and UDP broadcast; gateway forwarding is not implemented.\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_len, .-help_text
@@ -891,6 +976,30 @@ dhcp_rejected_text:
 dhcp_error_text:
     .ascii "error: DHCP reply or lease configuration was invalid\r\n"
 .set dhcp_error_text_len, .-dhcp_error_text
+dns_usage_text:
+    .ascii "usage: dns HOSTNAME (A record using the DHCP-provided DNS server)\r\n"
+.set dns_usage_text_len, .-dns_usage_text
+dns_no_server_text:
+    .ascii "error: no DNS server is configured; run dhcp first\r\n"
+.set dns_no_server_text_len, .-dns_no_server_text
+dns_not_found_text:
+    .ascii "error: DNS name does not exist (NXDOMAIN)\r\n"
+.set dns_not_found_text_len, .-dns_not_found_text
+dns_timeout_text:
+    .ascii "error: DNS query timed out after bounded retries\r\n"
+.set dns_timeout_text_len, .-dns_timeout_text
+dns_too_large_text:
+    .ascii "error: DNS response exceeds the 512-byte limit\r\n"
+.set dns_too_large_text_len, .-dns_too_large_text
+dns_protocol_text:
+    .ascii "error: DNS response was malformed or used an unsupported response code\r\n"
+.set dns_protocol_text_len, .-dns_protocol_text
+dns_unreachable_text:
+    .ascii "error: DNS server is off-link; gateway routing is not implemented\r\n"
+.set dns_unreachable_text_len, .-dns_unreachable_text
+dns_invalid_name_text:
+    .ascii "error: invalid DNS hostname (ASCII letters, digits and hyphens only)\r\n"
+.set dns_invalid_name_text_len, .-dns_invalid_name_text
 
 .section .bss.root_shell,"aw",@nobits
 .align 16

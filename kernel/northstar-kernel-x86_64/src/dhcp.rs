@@ -11,6 +11,7 @@ const OPTION_PAD: u8 = 0;
 const OPTION_END: u8 = 255;
 const OPTION_SUBNET_MASK: u8 = 1;
 const OPTION_ROUTER: u8 = 3;
+const OPTION_DNS_SERVERS: u8 = 6;
 const OPTION_LEASE_TIME: u8 = 51;
 const OPTION_MESSAGE_TYPE: u8 = 53;
 const OPTION_SERVER_IDENTIFIER: u8 = 54;
@@ -76,6 +77,7 @@ pub struct Reply {
     pub server_identifier: Option<[u8; 4]>,
     pub subnet_mask: Option<[u8; 4]>,
     pub router: Option<[u8; 4]>,
+    pub dns_server: Option<[u8; 4]>,
     pub lease_seconds: Option<u32>,
 }
 
@@ -99,6 +101,7 @@ pub fn build_discover(
         &[
             OPTION_SUBNET_MASK,
             OPTION_ROUTER,
+            OPTION_DNS_SERVERS,
             OPTION_LEASE_TIME,
             OPTION_SERVER_IDENTIFIER,
         ],
@@ -146,6 +149,7 @@ pub fn build_request(
         &[
             OPTION_SUBNET_MASK,
             OPTION_ROUTER,
+            OPTION_DNS_SERVERS,
             OPTION_LEASE_TIME,
             OPTION_SERVER_IDENTIFIER,
         ],
@@ -242,6 +246,7 @@ pub fn parse_reply(
     let mut server_identifier = None;
     let mut subnet_mask = None;
     let mut router = None;
+    let mut dns_server = None;
     let mut lease_seconds = None;
     let mut cursor = DHCP_OPTIONS_OFFSET;
     let mut ended = false;
@@ -301,6 +306,12 @@ pub fn parse_reply(
                 }
                 router = Some(value[..4].try_into().unwrap());
             }
+            OPTION_DNS_SERVERS => {
+                if length < 4 || length % 4 != 0 {
+                    return Err(Error::InvalidOptionLength);
+                }
+                dns_server = Some(value[..4].try_into().unwrap());
+            }
             OPTION_LEASE_TIME => {
                 if length != 4 {
                     return Err(Error::InvalidOptionLength);
@@ -323,6 +334,7 @@ pub fn parse_reply(
         server_identifier,
         subnet_mask,
         router,
+        dns_server,
         lease_seconds,
     })
 }

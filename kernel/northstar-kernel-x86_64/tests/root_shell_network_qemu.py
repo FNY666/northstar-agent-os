@@ -400,7 +400,8 @@ def run_udp_malformed_and_truncation():
         stop([node])
 
 
-def launch_dhcp_case(cases: Path, label: str, mode: str):
+def launch_dhcp_case(cases: Path, label: str, mode: str, *, dns_mode: str = "normal",
+                     include_dns: bool = True):
     disk = cases / f"{label}-fat16.img"
     image = cases / f"{label}-boot.img"
     shutil.copyfile(DISK, disk)
@@ -412,7 +413,7 @@ def launch_dhcp_case(cases: Path, label: str, mode: str):
          "-device", "e1000,netdev=net0,mac=52:54:00:12:34:01"],
     )
     connection = socket.create_connection(("127.0.0.1", port), timeout=10)
-    peer = DhcpSocketPeer(connection, mode)
+    peer = DhcpSocketPeer(connection, mode, dns_mode, include_dns)
     qmp_call(node[1], "cont")
     cursor = wait_shell(node[0], node[2])
     assert_contains(serial_bytes(node[2]), b"NORTHSTAR_NET_OS_READY device=e1000", "DHCP test e1000 initialization")
@@ -427,17 +428,37 @@ def run_dhcp_protocol():
     try:
         node, peer, cursor = launch_dhcp_case(cases, "leased", "normal")
         cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns northstar.test",
+            b"error: no DNS server is configured; run dhcp first",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DNS_NO_SERVER reason=no_dhcp_dns_option", "DNS before DHCP lease")
+        cursor, output = send_command(
             node[1], node[0], node[2], cursor, "dhcp", b"DHCP lease installed",
         )
         assert_contains(output, b"NORTHSTAR_NET_DHCP_ACK address=10.55.0.100", "installed DHCP address")
-        assert_contains(output, b"netmask=255.255.255.0 broadcast=10.55.0.255 gateway=10.55.0.1 lease_seconds=3600 routing=0", "lease mask, broadcast, gateway and duration")
+        assert_contains(output, b"netmask=255.255.255.0 broadcast=10.55.0.255 gateway=10.55.0.1 dns=10.55.0.1 lease_seconds=3600 routing=0", "lease mask, broadcast, gateway, DNS server and duration")
         assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=transaction_mismatch", "wrong transaction ID rejection")
         assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=invalid_option_length", "malformed option rejection")
         assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=offer_server_identity_mismatch", "server identifier/source mismatch rejection")
-        assert_contains(output, b"DHCP lease acquired: address 10.55.0.100 mask 255.255.255.0 broadcast 10.55.0.255 gateway 10.55.0.1 lease 3600s (routing not implemented)", "shell lease display")
+        assert_contains(output, b"DHCP lease acquired: address 10.55.0.100 mask 255.255.255.0 broadcast 10.55.0.255 gateway 10.55.0.1 DNS 10.55.0.1 lease 3600s (routing not implemented)", "shell lease display")
         if peer.discover_count < 2 or peer.request_count < 1:
             raise RuntimeError(f"DHCP retries/request were not exercised: discovers={peer.discover_count} requests={peer.request_count}")
         print("PASS: real OS_ROOT shell DHCP completed after a dropped Discover and rejected wrong-XID, malformed-option and mismatched-server replies")
+
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns northstar.test",
+            b"DNS A record for northstar.test: 10.55.0.42",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DNS_START name=northstar.test server=10.55.0.1", "DNS query used DHCP-provided server")
+        assert_contains(output, b"NORTHSTAR_NET_DNS_SUCCESS name=northstar.test address=10.55.0.42", "DNS A record resolution")
+        if b"northstar.test" not in peer.dns_queries:
+            raise RuntimeError(f"peer did not receive DNS query for northstar.test: {peer.dns_queries!r}")
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns missing.northstar.test",
+            b"error: DNS name does not exist (NXDOMAIN)",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DNS_NOT_FOUND name=missing.northstar.test", "NXDOMAIN handling")
+        print("PASS: OS_ROOT shell resolved a synthetic A record through DHCP DNS and reported NXDOMAIN distinctly")
 
         cursor, output = send_command(
             node[1], node[0], node[2], cursor,
@@ -524,6 +545,90 @@ def run_dhcp_bounded_failures():
             stop([node])
 
 
+def run_dns_missing_server():
+    cases = RUNS / "dns-no-server"
+    cases.mkdir(exist_ok=True)
+    node = None
+    peer = None
+    try:
+        node, peer, cursor = launch_dhcp_case(cases, "no-dns-option", "normal", include_dns=False)
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dhcp", b"DHCP lease installed",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DHCP_ACK address=10.55.0.100", "lease without DNS option")
+        assert_contains(output, b"dns=0.0.0.0", "missing DHCP DNS option represented as absent")
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns northstar.test",
+            b"error: no DNS server is configured; run dhcp first",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DNS_NO_SERVER reason=no_dhcp_dns_option", "missing DHCP DNS server")
+        if peer.dns_queries:
+            raise RuntimeError(f"DNS query sent without DHCP option 6: {peer.dns_queries!r}")
+        print("PASS: DHCP lease without option 6 did not trigger a DNS packet and returned the no-server error")
+    finally:
+        if peer:
+            peer.close()
+        stop([node])
+
+
+def run_dns_bounded_failures():
+    cases = RUNS / "dns-failures"
+    cases.mkdir(exist_ok=True)
+    node = None
+    peer = None
+    try:
+        node, peer, cursor = launch_dhcp_case(cases, "dns-errors", "normal")
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dhcp", b"DHCP lease installed",
+        )
+        assert_contains(output, b"dns=10.55.0.1", "DNS failure test lease server")
+
+        for mode, hostname, screen_text, serial_text in (
+            ("malformed", "loop.northstar.test", b"error: DNS response was malformed or used an unsupported response code", b"NORTHSTAR_NET_DNS_MALFORMED"),
+            ("too-large", "large.northstar.test", b"error: DNS response exceeds the 512-byte limit", b"NORTHSTAR_NET_DNS_TOO_LARGE limit=512"),
+            ("unsupported-rcode", "rcode.northstar.test", b"error: DNS response was malformed or used an unsupported response code", b"NORTHSTAR_NET_DNS_IGNORE reason=unsupported_response_code"),
+            ("server-failure", "servfail.northstar.test", b"error: DNS response was malformed or used an unsupported response code", b"NORTHSTAR_NET_DNS_IGNORE reason=unsupported_response_code"),
+        ):
+            peer.dns_mode = mode
+            cursor, output = send_command(
+                node[1], node[0], node[2], cursor, f"dns {hostname}", screen_text,
+            )
+            assert_contains(output, serial_text, f"DNS {mode} response rejection")
+
+        peer.dns_mode = "wrong-xid"
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns stale.northstar.test",
+            b"error: DNS query timed out after bounded retries",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DNS_IGNORE reason=identity_or_question_mismatch", "wrong DNS transaction ID ignored")
+        assert_contains(output, b"NORTHSTAR_NET_DNS_TIMEOUT name=stale.northstar.test retries=2", "wrong-XID bounded timeout")
+
+        peer.dns_mode = "wrong-question"
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns wrong-question.northstar.test",
+            b"error: DNS query timed out after bounded retries",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DNS_IGNORE reason=identity_or_question_mismatch", "wrong DNS question ignored")
+        assert_contains(output, b"NORTHSTAR_NET_DNS_TIMEOUT name=wrong-question.northstar.test retries=2", "wrong-question bounded timeout")
+
+        peer.dns_mode = "silent"
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns silent.northstar.test",
+            b"error: DNS query timed out after bounded retries",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DNS_TIMEOUT name=silent.northstar.test retries=2", "silent DNS bounded timeout")
+        if any(peer.dns_queries.count(name) != 2 for name in (
+            b"stale.northstar.test", b"wrong-question.northstar.test", b"silent.northstar.test",
+        )):
+            raise RuntimeError(f"DNS timeout cases did not perform two query attempts: {peer.dns_queries!r}")
+        print("PASS: real shell rejected malformed, oversized, unsupported-RCODE, wrong-XID and wrong-question DNS replies, then bounded invalid-response and silent-server timeouts")
+        print(f"DNS_FAILURE_SERIAL_TAIL:\n{serial_bytes(node[2])[-2400:].decode(errors='replace')}")
+    finally:
+        if peer:
+            peer.close()
+        stop([node])
+
+
 def main():
     for required in (IMAGE, DISK):
         if not required.is_file():
@@ -532,8 +637,10 @@ def main():
     run_udp_malformed_and_truncation()
     run_dhcp_protocol()
     run_dhcp_bounded_failures()
+    run_dns_missing_server()
+    run_dns_bounded_failures()
     run_no_device()
-    print("NORTHSTAR_ROOT_SHELL_NETWORK_QEMU_OK interactive_ps2=1 bidirectional_ping=1 bidirectional_udp=1 idle_echo=1 arp_timeout=1 udp_timeout=1 malformed_udp=1 truncation=1 dhcp_lease=1 dynamic_icmp=1 dynamic_udp=1 broadcast_udp=1 dhcp_no_server_timeout=1 dhcp_mismatch_timeout=1 dhcp_nak=1 no_device=1")
+    print("NORTHSTAR_ROOT_SHELL_NETWORK_QEMU_OK interactive_ps2=1 bidirectional_ping=1 bidirectional_udp=1 idle_echo=1 arp_timeout=1 udp_timeout=1 malformed_udp=1 truncation=1 dhcp_lease=1 dynamic_icmp=1 dynamic_udp=1 broadcast_udp=1 dhcp_no_server_timeout=1 dhcp_mismatch_timeout=1 dhcp_nak=1 dns_lease=1 dns_success=1 dns_nxdomain=1 dns_no_server=1 dns_malformed=1 dns_oversize=1 dns_unsupported_rcode=1 dns_wrong_xid=1 dns_wrong_question=1 dns_timeout=1 no_device=1")
 
 
 if __name__ == "__main__":
