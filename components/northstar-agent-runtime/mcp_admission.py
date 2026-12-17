@@ -298,10 +298,16 @@ def _first_positional(args: Sequence[str]) -> str | None:
 
 
 def _split_spec(spec: str) -> tuple[str, str | None]:
-    """Split "name@1.2.3" / "@scope/name@1.2.3" / "name==1.2.3" into name+version."""
+    """Split package names from exact pins and non-exact version selectors."""
     eq = spec.find("==")
-    if eq > 0:
+    if eq > 0 and (eq + 2 == len(spec) or spec[eq + 2] != "="):
         return spec[:eq], spec[eq + 2 :]
+    for operator in ("===", "~=", "!=", ">=", "<=", ">", "<"):
+        index = spec.find(operator)
+        if index > 0:
+            # Preserve the operator in the version so exact-version rules do
+            # not mistake a range selector for a release pin.
+            return spec[:index], spec[index:]
     at = spec.rfind("@")
     if at > 0:  # a leading @ is an npm scope, not a version separator
         return spec[:at], spec[at + 1 :]

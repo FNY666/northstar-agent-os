@@ -69,6 +69,13 @@ class PackageSpecTests(unittest.TestCase):
         spec = extract_package_spec("uvx", ["some-pkg==2.0"])
         self.assertEqual((spec.ecosystem, spec.name, spec.version), ("pypi", "some-pkg", "2.0"))
 
+    def test_uvx_pypi_non_exact_selector(self):
+        spec = extract_package_spec("uvx", ["mcp-server-git>=2026.12.6"])
+        self.assertEqual(
+            (spec.ecosystem, spec.name, spec.version),
+            ("pypi", "mcp-server-git", ">=2026.12.6"),
+        )
+
     def test_python_m(self):
         spec = extract_package_spec("python3", ["-m", "mymodule", "--port", "1"])
         self.assertEqual((spec.ecosystem, spec.name, spec.version), ("pypi", "mymodule", None))
