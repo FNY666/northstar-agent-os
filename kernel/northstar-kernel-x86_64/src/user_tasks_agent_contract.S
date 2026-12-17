@@ -48,6 +48,30 @@ user_b_image_start:
     movq $64, %rdi
     int $0x80
 
+    /* Handle 3 expires at the first logical step and is denied. */
+    movq $24, %rax
+    movq $3, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $68, %rdi
+    int $0x80
+
+    /* Handle 4 was revoked by root before CPL3 execution. */
+    movq $24, %rax
+    movq $4, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $69, %rdi
+    int $0x80
+
     /* SYS_REVOKE_CAPABILITY=23: CPL3 task must not administer caps. */
     movq $23, %rax
     movq $2, %rdi

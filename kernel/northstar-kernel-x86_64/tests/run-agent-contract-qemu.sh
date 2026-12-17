@@ -42,9 +42,12 @@ required_markers='NORTHSTAR_AGENT_CONTRACT_QUERY_OK task=2 namespace=1 steps=100
 NORTHSTAR_AGENT_CONTRACT_QUERY_OK task=3 namespace=1 steps=1000 io=1048576 trap=int80
 NORTHSTAR_AGENT_CONTRACT_CHARGE_OK task=2 steps_remaining=999 io_remaining=1048544 trap=int80
 NORTHSTAR_AGENT_CONTRACT_CHARGE_OK task=3 steps_remaining=999 io_remaining=1048544 trap=int80
-NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2 rights=read
+NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2,3,4 rights=read one_shot=1 expiry_step=1 revoked=4
 NORTHSTAR_AGENT_CONTRACT_CONSUME_OK task=2 handle=1 rights=read io=16 trap=int80
 NORTHSTAR_AGENT_CONTRACT_CONSUME_OK task=3 handle=2 rights=read io=16 trap=int80
+NORTHSTAR_AGENT_CONTRACT_ONE_SHOT_DENIED task=2 handle=1 reason=exhausted fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_EXPIRY_DENIED task=3 handle=3 expiry_step=1 fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_REVOKED_DENIED task=3 handle=4 reason=revoked fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=2 reason=root_admin_only fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=3 reason=root_admin_only fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=2 reason=unknown_handle fail_closed=1 trap=int80

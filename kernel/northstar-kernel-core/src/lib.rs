@@ -248,6 +248,14 @@ pub enum Syscall {
         resource: u64,
         rights: CapabilityRights,
     },
+    IssueCapabilityWithLifetime {
+        task_id: TaskId,
+        namespace: NamespaceId,
+        resource: u64,
+        rights: CapabilityRights,
+        remaining_uses: u32,
+        expires_at_step: Option<u64>,
+    },
     RevokeCapability {
         handle: CapabilityHandle,
     },
@@ -740,7 +748,10 @@ impl Kernel {
             Syscall::SleepSelf { .. } => (Operation::SleepSelf, None),
             Syscall::CreateNamespace { .. } => (Operation::CreateNamespace, None),
             Syscall::BindNamespace { task_id, .. } => (Operation::BindNamespace, Some(task_id)),
-            Syscall::IssueCapability { task_id, .. } => (Operation::IssueCapability, Some(task_id)),
+            Syscall::IssueCapability { task_id, .. }
+            | Syscall::IssueCapabilityWithLifetime { task_id, .. } => {
+                (Operation::IssueCapability, Some(task_id))
+            }
             Syscall::RevokeCapability { .. } => (Operation::RevokeCapability, None),
             Syscall::ConsumeCapability { .. } => (Operation::ConsumeCapability, None),
             Syscall::DelegateCapability { target_task, .. } => {
@@ -956,6 +967,36 @@ impl Kernel {
                     .issue_capability(task_id, namespace, resource, rights)?;
                 Ok(KernelReply::CapabilityIssued(handle))
             }
+            Syscall::IssueCapabilityWithLifetime {
+                task_id,
+                namespace,
+                resource,
+                rights,
+                remaining_uses,
+                expires_at_step,
+            } => {
+                if caller_task_id != ROOT_TASK_ID
+                    || !principal
+                        .capabilities
+                        .contains(Capabilities::AGENT_CONTRACT_ADMIN)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                let handle = self
+                    .agent_contract
+                    .issue_capability_with_lineage_and_expiry(
+                        task_id,
+                        ROOT_PRINCIPAL_ID,
+                        None,
+                        namespace,
+                        resource,
+                        rights,
+                        remaining_uses,
+                        expires_at_step,
+                    )?;
+                Ok(KernelReply::CapabilityIssued(handle))
+            }
             Syscall::RevokeCapability { handle } => {
                 if caller_task_id != ROOT_TASK_ID
                     || !principal
@@ -975,12 +1016,14 @@ impl Kernel {
                 let slot = self
                     .task_slot(caller_task_id)
                     .ok_or(KernelError::InvalidCaller)?;
+                let now_step = self.agent_contract.budget_for(slot).steps_used;
                 let record = self.agent_contract.consume_capability(
                     slot,
                     caller_task_id,
                     handle,
                     required,
                     io_bytes,
+                    now_step,
                 )?;
                 Ok(KernelReply::CapabilityConsumed(record.handle))
             }

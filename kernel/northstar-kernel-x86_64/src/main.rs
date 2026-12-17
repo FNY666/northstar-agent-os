@@ -19,7 +19,10 @@ use northstar_kernel_core::{
     Kernel, KernelError, KernelReply, Syscall, SyscallContext, TaskClass, TaskId, TaskState,
     ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
 };
-#[cfg(all(not(northstar_timer_preemption_test), not(northstar_agent_contract_test)))]
+#[cfg(all(
+    not(northstar_timer_preemption_test),
+    not(northstar_agent_contract_test)
+))]
 use northstar_kernel_core::{Operation, Outcome};
 mod trap_frame;
 use trap_frame::{normalized_error_slot_valid, TrapFrame};
@@ -3770,8 +3773,23 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_test)]
+        (0, 67) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_ONE_SHOT_DENIED task=2 handle=1 reason=exhausted fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
         (0, 65) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=2 reason=root_admin_only fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 68) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_EXPIRY_DENIED task=3 handle=3 expiry_step=1 fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 69) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKED_DENIED task=3 handle=4 reason=revoked fail_closed=1 trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_test)]
@@ -5360,7 +5378,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && task_b.is_some_and(|task| task.state == TaskState::Exited);
     if both_exited {
         serial_write(
-            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 delegation_fail_closed=1 trap=int80\r\n",
+            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 delegation_fail_closed=1 trap=int80\r\n",
         );
         exit_qemu(0x10);
     }
@@ -6052,11 +6070,13 @@ extern "C" fn kernel_main() -> ! {
     {
         let seeded_a = root_dispatch(
             &mut kernel,
-            Syscall::IssueCapability {
+            Syscall::IssueCapabilityWithLifetime {
                 task_id: task_a,
                 namespace: NamespaceId::from_raw(1).unwrap(),
                 resource: 0xA11CE,
                 rights: CapabilityRights::from_bits(1),
+                remaining_uses: 1,
+                expires_at_step: None,
             },
         );
         let seeded_b = root_dispatch(
@@ -6068,17 +6088,49 @@ extern "C" fn kernel_main() -> ! {
                 rights: CapabilityRights::from_bits(1),
             },
         );
+        let seeded_expiring = root_dispatch(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: task_b,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xA11D0,
+                rights: CapabilityRights::from_bits(1),
+                remaining_uses: u32::MAX,
+                expires_at_step: Some(1),
+            },
+        );
+        let seeded_revoked = root_dispatch(
+            &mut kernel,
+            Syscall::IssueCapability {
+                task_id: task_b,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xA11D1,
+                rights: CapabilityRights::from_bits(1),
+            },
+        );
+        if let Ok(KernelReply::CapabilityIssued(handle)) = seeded_revoked {
+            if root_dispatch(&mut kernel, Syscall::RevokeCapability { handle }).is_err() {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_seed_revoke\r\n");
+                exit_qemu(0x11);
+            }
+        }
         if !matches!(
             seeded_a,
             Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 1
         ) || !matches!(
             seeded_b,
             Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 2
+        ) || !matches!(
+            seeded_expiring,
+            Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 3
+        ) || !matches!(
+            seeded_revoked,
+            Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 4
         ) {
             serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_seed_capability\r\n");
             exit_qemu(0x11);
         }
-        serial_write(b"NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2 rights=read\r\n");
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2,3,4 rights=read one_shot=1 expiry_step=1 revoked=4\r\n");
     }
     #[cfg(northstar_serial_shell)]
     {

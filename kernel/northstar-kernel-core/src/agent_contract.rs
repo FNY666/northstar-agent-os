@@ -72,6 +72,8 @@ pub struct CapabilityRecord {
     pub rights: CapabilityRights,
     /// `u32::MAX` means unlimited uses; zero means exhausted.
     pub remaining_uses: u32,
+    /// Invalid once the owner's logical budget step reaches this value.
+    pub expires_at_step: Option<u64>,
     pub revoked: bool,
 }
 
@@ -222,6 +224,29 @@ impl AgentContract {
         rights: CapabilityRights,
         remaining_uses: u32,
     ) -> Result<CapabilityHandle, KernelError> {
+        self.issue_capability_with_lineage_and_expiry(
+            owner,
+            issuer,
+            parent,
+            namespace,
+            resource,
+            rights,
+            remaining_uses,
+            None,
+        )
+    }
+
+    pub fn issue_capability_with_lineage_and_expiry(
+        &mut self,
+        owner: TaskId,
+        issuer: PrincipalId,
+        parent: Option<CapabilityHandle>,
+        namespace: NamespaceId,
+        resource: u64,
+        rights: CapabilityRights,
+        remaining_uses: u32,
+        expires_at_step: Option<u64>,
+    ) -> Result<CapabilityHandle, KernelError> {
         if self
             .namespaces
             .iter()
@@ -269,6 +294,7 @@ impl AgentContract {
             resource,
             rights,
             remaining_uses,
+            expires_at_step,
             revoked: false,
         });
         Ok(handle)
@@ -332,6 +358,7 @@ impl AgentContract {
         handle: CapabilityHandle,
         required: CapabilityRights,
         io_bytes: u64,
+        now_step: u64,
     ) -> Result<CapabilityRecord, KernelError> {
         let record = self
             .capabilities
@@ -345,6 +372,9 @@ impl AgentContract {
             || record.namespace != self.task_namespaces[slot]
             || !record.rights.contains(required)
             || record.remaining_uses == 0
+            || record
+                .expires_at_step
+                .is_some_and(|expires_at| now_step >= expires_at)
         {
             return Err(KernelError::PermissionDenied);
         }
@@ -421,12 +451,12 @@ mod tests {
             .issue_capability(TaskId(2), namespace, 7, CapabilityRights::INVOKE)
             .unwrap();
         assert_eq!(
-            state.consume_capability(1, TaskId(3), handle, CapabilityRights::INVOKE, 1),
+            state.consume_capability(1, TaskId(3), handle, CapabilityRights::INVOKE, 1, 0),
             Err(KernelError::PermissionDenied)
         );
         state.initialize_task(2, ROOT_NAMESPACE_ID);
         assert_eq!(
-            state.consume_capability(2, TaskId(2), handle, CapabilityRights::INVOKE, 1),
+            state.consume_capability(2, TaskId(2), handle, CapabilityRights::INVOKE, 1, 0),
             Err(KernelError::PermissionDenied)
         );
     }
@@ -441,18 +471,72 @@ mod tests {
             .unwrap();
         assert!(
             state
-                .consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 4)
+                .consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 4, 0)
                 .is_ok()
         );
         assert_eq!(
-            state.consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 0),
+            state.consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 0, 0),
             Err(KernelError::BudgetExceeded)
         );
         state.revoke_capability(handle).unwrap();
         assert_eq!(
-            state.consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 0),
+            state.consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 0, 0),
             Err(KernelError::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn expiry_fails_before_budget_or_use_mutation() {
+        let mut state = AgentContract::boot(PrincipalId(1));
+        state.initialize_task(1, ROOT_NAMESPACE_ID);
+        state.set_budget(1, 4, 10);
+        let handle = state
+            .issue_capability_with_lineage_and_expiry(
+                TaskId(2),
+                PrincipalId(1),
+                None,
+                ROOT_NAMESPACE_ID,
+                0x77,
+                CapabilityRights::READ,
+                u32::MAX,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(
+            state.consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 3, 1),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(state.budget_for(1).steps_used, 0);
+        assert_eq!(state.budget_for(1).io_used, 0);
+    }
+
+    #[test]
+    fn one_shot_succeeds_once_then_fails_closed() {
+        let mut state = AgentContract::boot(PrincipalId(1));
+        state.initialize_task(1, ROOT_NAMESPACE_ID);
+        state.set_budget(1, 4, 10);
+        let handle = state
+            .issue_capability_with_lineage(
+                TaskId(2),
+                PrincipalId(1),
+                None,
+                ROOT_NAMESPACE_ID,
+                0x88,
+                CapabilityRights::READ,
+                1,
+            )
+            .unwrap();
+        assert!(
+            state
+                .consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 2, 0)
+                .is_ok()
+        );
+        assert_eq!(
+            state.consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 2, 1),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(state.budget_for(1).steps_used, 1);
+        assert_eq!(state.budget_for(1).io_used, 2);
     }
 
     #[test]
@@ -482,7 +566,7 @@ mod tests {
             )
             .unwrap();
         let child_record = state
-            .consume_capability(2, TaskId(3), child, CapabilityRights::READ, 0)
+            .consume_capability(2, TaskId(3), child, CapabilityRights::READ, 0, 0)
             .unwrap();
         assert_eq!(child_record.parent, Some(parent));
         assert_eq!(child_record.issuer, PrincipalId(1));

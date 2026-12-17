@@ -41,6 +41,18 @@ user_entry:
     movq $63, %rdi
     int $0x80
 
+    /* One-shot handle 1 must fail closed on its second use. */
+    movq $24, %rax
+    movq $1, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $67, %rdi
+    int $0x80
+
     movq $23, %rax
     movq $1, %rdi
     int $0x80
