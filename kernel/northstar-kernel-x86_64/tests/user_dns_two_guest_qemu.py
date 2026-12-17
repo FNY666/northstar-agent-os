@@ -400,7 +400,7 @@ def run_pair(resolver_image: Path, resolver_disk: Path,
             print("PASS: host DHCP test peer supplied a real /24 lease without option 6; snapshot matched address/mask/gateway/server/lease and resolver returned -6 without a DNS query or socket")
         else:
             contains(resolver_output,
-                     b"NORTHSTAR_CPL3_DNS_CONFIG_OK snapshot_v1=1 address_mask_gateway_dns_server=1 prefix24=1 lease3600=1",
+                     b"NORTHSTAR_CPL3_DNS_CONFIG_OK snapshot_v2=1 address_mask_gateway_dns_server=1 prefix24=1 lease_remaining=1 state=bound",
                      "CPL3 snapshot matched the DHCP offer/ACK fields")
             for marker, description in (
                 (b"NORTHSTAR_CPL3_DNS_CASE_OK direct_A=10.55.0.42", "exact A record result"),

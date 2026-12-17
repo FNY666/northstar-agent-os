@@ -763,8 +763,8 @@ fn dhcp_builders_emit_bounded_broadcast_discover_and_selected_request() {
     assert_eq!(&packet[28..34], &mac);
     assert_eq!(&packet[236..240], &[99, 130, 83, 99]);
     assert!(packet[dhcp::DHCP_OPTIONS_OFFSET..]
-        .windows(7)
-        .any(|option| option == [55, 5, 1, 3, 6, 51, 54]));
+        .windows(9)
+        .any(|option| option == [55, 7, 1, 3, 6, 51, 54, 58, 59]));
 
     let stack = network::NetworkStack::new(mac, [192, 0, 2, 1]);
     let mut frame = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
@@ -786,8 +786,8 @@ fn dhcp_builders_emit_bounded_broadcast_discover_and_selected_request() {
     );
     assert_eq!(&packet[10..12], &0x8000u16.to_be_bytes());
     assert!(packet[dhcp::DHCP_OPTIONS_OFFSET..]
-        .windows(7)
-        .any(|option| option == [55, 5, 1, 3, 6, 51, 54]));
+        .windows(9)
+        .any(|option| option == [55, 7, 1, 3, 6, 51, 54, 58, 59]));
     let mut short = [0xa5u8; 299];
     assert_eq!(
         dhcp::build_discover(&mut short, xid, mac),
@@ -1079,5 +1079,143 @@ fn ipv4_route_without_gateway_keeps_on_link_and_broadcast_paths_only() {
     assert_eq!(
         stack.route_next_hop([198, 51, 100, 42]),
         Err(network::ProtocolError::NetworkUnreachable)
+    );
+}
+
+#[test]
+fn lease_renewal_and_rebinding_requests_set_ciaddr_and_phase_broadcast() {
+    let mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let address = [10, 55, 0, 100];
+    let mut packet = [0u8; dhcp::DHCP_PACKET_BYTES];
+
+    for broadcast in [false, true] {
+        assert_eq!(
+            dhcp::build_lease_request(&mut packet, 0x1234_5678, mac, address, broadcast),
+            Ok(300)
+        );
+        assert_eq!(&packet[0..4], &[1, 1, 6, 0]);
+        assert_eq!(&packet[4..8], &0x1234_5678u32.to_be_bytes());
+        assert_eq!(
+            &packet[10..12],
+            &(if broadcast { 0x8000u16 } else { 0 }).to_be_bytes()
+        );
+        assert_eq!(&packet[12..16], &address);
+        assert_eq!(&packet[28..34], &mac);
+
+        let mut options = [false; 256];
+        let mut parameter_request_has_timers = false;
+        let mut cursor = dhcp::DHCP_OPTIONS_OFFSET;
+        while cursor < packet.len() {
+            let code = packet[cursor];
+            cursor += 1;
+            if code == 0 {
+                continue;
+            }
+            if code == 255 {
+                break;
+            }
+            let length = packet[cursor] as usize;
+            cursor += 1;
+            let value = &packet[cursor..cursor + length];
+            options[code as usize] = true;
+            if code == 55 {
+                parameter_request_has_timers = value.contains(&58) && value.contains(&59);
+            }
+            cursor += length;
+        }
+        assert!(options[53] && options[61] && options[55] && options[57]);
+        assert!(!options[50] && !options[54]);
+        assert!(parameter_request_has_timers);
+    }
+}
+
+#[test]
+fn dhcp_reply_to_lease_address_is_classified_as_dhcp_unicast() {
+    let client_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let server_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let client_ip = [10, 55, 0, 100];
+    let server_ip = [10, 55, 0, 1];
+    let mut stack = network::NetworkStack::new(client_mac, [192, 0, 2, 1]);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    stack.configure_ipv4(client_ip, [255, 255, 255, 0], Some(server_ip));
+
+    let udp = valid_udp(server_ip, client_ip, 67, 68, b"renewal ACK");
+    let ip = valid_ipv4(server_ip, client_ip, 17, &udp);
+    let frame = ethernet_frame(client_mac, server_mac, network::ETHERNET_TYPE_IPV4, &ip);
+    assert_eq!(
+        stack.process_frame(&frame, &mut output).unwrap().kind,
+        network::FrameKind::DhcpDatagram
+    );
+}
+
+#[test]
+fn clearing_dhcp_ipv4_withdraws_route_and_neighbor_state() {
+    let client_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let client_ip = [10, 55, 0, 100];
+    let peer_ip = [10, 55, 0, 2];
+    let gateway = [10, 55, 0, 1];
+    let remote = [198, 51, 100, 42];
+    let mut stack = network::NetworkStack::new(client_mac, [192, 0, 2, 1]);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    stack.configure_ipv4(client_ip, [255, 255, 255, 0], Some(gateway));
+    stack
+        .process_frame(
+            &valid_arp(1, peer_mac, peer_ip, [0; 6], client_ip),
+            &mut output,
+        )
+        .unwrap();
+    assert_eq!(stack.arp_lookup(peer_ip), Some(peer_mac));
+    assert_eq!(stack.route_next_hop(remote), Ok(gateway));
+
+    stack.clear_ipv4();
+
+    assert_eq!(stack.local_ip(), [0; 4]);
+    assert_eq!(stack.netmask(), [0; 4]);
+    assert_eq!(stack.gateway(), None);
+    assert_eq!(stack.arp_cache_len(), 0);
+    assert_eq!(stack.arp_lookup(peer_ip), None);
+    assert_eq!(
+        stack.route_next_hop(remote),
+        Err(network::ProtocolError::NetworkUnreachable)
+    );
+    assert_eq!(
+        stack.build_udp_datagram(remote, 12000, 9000, b"stale route", &mut output),
+        Err(network::ProtocolError::NetworkUnreachable)
+    );
+}
+
+#[test]
+fn dhcp_parser_reads_t1_t2_and_rejects_malformed_timer_options() {
+    let mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let server = [10, 55, 0, 1];
+    let address = [10, 55, 0, 100];
+    let mut reply = dhcp_server_reply(
+        0x7654_3210,
+        mac,
+        5,
+        address,
+        server,
+        [255, 255, 255, 0],
+        server,
+        100,
+    );
+    let end = dhcp_end_option_offset(&reply);
+    let mut cursor = end;
+    for (code, value) in [(58u8, 20u32), (59u8, 80u32)] {
+        reply[cursor] = code;
+        reply[cursor + 1] = 4;
+        reply[cursor + 2..cursor + 6].copy_from_slice(&value.to_be_bytes());
+        cursor += 6;
+    }
+    reply[cursor] = 255;
+    let parsed = dhcp::parse_reply(&reply, 0x7654_3210, mac).unwrap();
+    assert_eq!(parsed.renewal_seconds, Some(20));
+    assert_eq!(parsed.rebinding_seconds, Some(80));
+
+    reply[end + 1] = 3;
+    assert_eq!(
+        dhcp::parse_reply(&reply, 0x7654_3210, mac),
+        Err(dhcp::Error::InvalidOptionLength)
     );
 }

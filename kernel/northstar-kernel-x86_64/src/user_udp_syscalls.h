@@ -78,12 +78,21 @@ static inline long ns_udp_close(uint64_t handle) {
     return ns_syscall1(42, (long)handle);
 }
 
+static inline long ns_sleep_ticks(uint64_t ticks) {
+    return ns_syscall1(7, (long)ticks);
+}
+
 enum {
-    NS_NETWORK_CONFIG_VERSION = 1,
+    NS_NETWORK_CONFIG_VERSION = 2,
     NS_NETWORK_CONFIG_CONFIGURED = 1u << 0,
     NS_NETWORK_CONFIG_HAS_GATEWAY = 1u << 1,
     NS_NETWORK_CONFIG_HAS_DNS = 1u << 2,
     NS_NETWORK_CONFIG_SOURCE_DHCP = 1u << 3,
+    NS_DHCP_STATE_UNCONFIGURED = 0,
+    NS_DHCP_STATE_BOUND = 1,
+    NS_DHCP_STATE_RENEWING = 2,
+    NS_DHCP_STATE_REBINDING = 3,
+    NS_DHCP_STATE_EXPIRED = 4,
 };
 
 typedef struct ns_network_config_snapshot {
@@ -98,9 +107,11 @@ typedef struct ns_network_config_snapshot {
     uint8_t dns_server[4];
     uint8_t dhcp_server[4];
     uint32_t lease_seconds;
+    uint32_t lease_seconds_remaining;
+    uint32_t dhcp_state;
 } ns_network_config_snapshot;
 
-_Static_assert(sizeof(ns_network_config_snapshot) == 40,
+_Static_assert(sizeof(ns_network_config_snapshot) == 48,
                "Northstar network config syscall 43 ABI size changed");
 
 static inline long ns_network_config_get(ns_network_config_snapshot *output,

@@ -76,6 +76,7 @@ impl Capabilities {
             | Self::TASK_EXIT_SELF.0
             | Self::TASK_FAULT_SELF.0
             | Self::TASK_YIELD_SELF.0
+            | Self::TASK_SLEEP_SELF.0
             | Self::IPC_SEND.0
             | Self::IPC_RECEIVE.0,
     );
@@ -443,6 +444,21 @@ impl Kernel {
         context: SyscallContext,
         call: Syscall,
     ) -> Result<KernelReply, KernelError> {
+        // A task's first successful sleep is auditable; subsequent sleep/wake
+        // cycles are scheduler control flow and must not exhaust the bounded
+        // security ledger of a long-running service.
+        if matches!(call, Syscall::SleepSelf { ticks } if ticks != 0)
+            && self.audit[..self.audit_count]
+                .iter()
+                .flatten()
+                .any(|record| {
+                    record.actor_task == Some(context.caller_task)
+                        && record.operation == Operation::SleepSelf
+                        && record.outcome == Outcome::Blocked
+                })
+        {
+            return self.apply(context.caller_task, call);
+        }
         let Some(next_audit_sequence) = self.next_audit_sequence.checked_add(1) else {
             self.audit_sealed = true;
             return Err(KernelError::AuditFull);
@@ -523,6 +539,28 @@ impl Kernel {
         self.audit_count += 1;
         self.next_audit_sequence = next_audit_sequence;
         result
+    }
+
+    /// Move a timer-woken user task from Ready to Running without recording a
+    /// synthetic root syscall in the bounded security ledger.
+    ///
+    /// # Safety
+    /// The caller must be trusted kernel scheduler code. `task_id` must come
+    /// from kernel-owned scheduler state and identify a non-root Ready task.
+    #[allow(unsafe_code)]
+    pub unsafe fn scheduler_start_task(&mut self, task_id: u32) -> Result<(), KernelError> {
+        if task_id == ROOT_TASK_ID.get() {
+            return Err(KernelError::RootProtected);
+        }
+        let id = TaskId(task_id);
+        let slot = self.task_slot(id).ok_or(KernelError::TaskNotFound)?;
+        let mut task = self.tasks[slot].ok_or(KernelError::TaskNotFound)?;
+        if task.state != TaskState::Ready {
+            return Err(KernelError::InvalidTaskState);
+        }
+        task.state = TaskState::Running;
+        self.tasks[slot] = Some(task);
+        Ok(())
     }
 
     /// Transition the interrupted task to Ready and its selected peer to
@@ -2415,6 +2453,39 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)]
+    fn repeated_sleep_wake_cycles_do_not_exhaust_the_audit_ledger() {
+        let mut kernel = Kernel::boot();
+        let sleeper = create_running_skill(&mut kernel);
+        let context = SyscallContext::from_kernel_current_task(sleeper);
+        let audit_before_sleep = kernel.audit_count();
+
+        for _ in 0..(MAX_AUDIT_RECORDS + 8) {
+            assert_eq!(
+                kernel.dispatch(context, Syscall::SleepSelf { ticks: 1 }),
+                Ok(KernelReply::TaskBlocked(sleeper))
+            );
+            assert_eq!(kernel.timer_tick(), 1);
+            unsafe { kernel.scheduler_start_task(sleeper.get()) }.unwrap();
+        }
+
+        assert_eq!(kernel.audit_count(), audit_before_sleep + 1);
+        assert_eq!(
+            kernel
+                .audit_records()
+                .filter(|record| {
+                    record.actor_task == Some(sleeper) && record.operation == Operation::SleepSelf
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            kernel.task_record(sleeper).unwrap().state,
+            TaskState::Running
+        );
+    }
+
+    #[test]
     fn invalid_sleep_deadlines_leave_the_running_task_unchanged() {
         let mut kernel = Kernel::boot();
         let task = create_running_skill(&mut kernel);
@@ -2431,5 +2502,29 @@ mod tests {
         );
         assert_eq!(kernel.task_record(task).unwrap().state, TaskState::Running);
         assert!(!kernel.has_blocked_user_tasks());
+    }
+
+    #[test]
+    fn root_services_can_sleep_but_kernel_control_task_cannot() {
+        let mut kernel = Kernel::boot();
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::SleepSelf { ticks: 1 }),
+            Err(KernelError::InvalidTaskState)
+        );
+
+        let service = create_running_root_service(&mut kernel);
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(service),
+                Syscall::SleepSelf { ticks: 1 },
+            ),
+            Ok(KernelReply::TaskBlocked(service))
+        );
+        assert_eq!(
+            kernel.task_record(service).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(kernel.timer_tick(), 1);
+        assert_eq!(kernel.task_record(service).unwrap().state, TaskState::Ready);
     }
 }

@@ -8,6 +8,7 @@ use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut};
 
 use crate::dhcp::{self, MessageType};
+use crate::dhcp_lifecycle::{self, Action as DhcpLifecycleAction, LeaseClock};
 use crate::dns;
 use crate::e1000::{self, DeviceInfo};
 use crate::network::{self, FrameKind, NetworkStack, MAX_ETHERNET_FRAME_BYTES};
@@ -77,7 +78,7 @@ static mut DHCP_SEQUENCE: u32 = 0;
 static mut DNS_SEQUENCE: u32 = 0;
 static mut TCP_SEQUENCE: u16 = 0;
 static mut DNS_SERVER: Option<[u8; 4]> = None;
-pub const NETWORK_CONFIG_VERSION: u32 = 1;
+pub const NETWORK_CONFIG_VERSION: u32 = 2;
 pub const NETWORK_CONFIG_CONFIGURED: u32 = 1 << 0;
 pub const NETWORK_CONFIG_HAS_GATEWAY: u32 = 1 << 1;
 pub const NETWORK_CONFIG_HAS_DNS: u32 = 1 << 2;
@@ -99,10 +100,12 @@ pub struct NetworkConfigSnapshot {
     pub dns_server: [u8; 4],
     pub dhcp_server: [u8; 4],
     pub lease_seconds: u32,
+    pub lease_seconds_remaining: u32,
+    pub dhcp_state: u32,
 }
 
 impl NetworkConfigSnapshot {
-    const SIZE_BYTES: u32 = 40;
+    const SIZE_BYTES: u32 = 48;
 
     const fn unconfigured() -> Self {
         Self {
@@ -117,10 +120,12 @@ impl NetworkConfigSnapshot {
             dns_server: [0; 4],
             dhcp_server: [0; 4],
             lease_seconds: 0,
+            lease_seconds_remaining: 0,
+            dhcp_state: dhcp_lifecycle::State::Unconfigured as u32,
         }
     }
 
-    fn from_lease(lease: DhcpLease) -> Self {
+    fn from_lease(lease: DhcpLease, state: dhcp_lifecycle::State, remaining: u32) -> Self {
         let mut flags = NETWORK_CONFIG_CONFIGURED | NETWORK_CONFIG_SOURCE_DHCP;
         if lease.gateway.is_some() {
             flags |= NETWORK_CONFIG_HAS_GATEWAY;
@@ -140,12 +145,26 @@ impl NetworkConfigSnapshot {
             dns_server: lease.dns_server.unwrap_or([0; 4]),
             dhcp_server: lease.dhcp_server,
             lease_seconds: lease.lease_seconds,
+            lease_seconds_remaining: remaining,
+            dhcp_state: state as u32,
+        }
+    }
+
+    fn expired(lease_seconds: u32) -> Self {
+        Self {
+            lease_seconds,
+            dhcp_state: dhcp_lifecycle::State::Expired as u32,
+            ..Self::unconfigured()
         }
     }
 }
 
-const _: [(); 40] = [(); core::mem::size_of::<NetworkConfigSnapshot>()];
+const _: [(); 48] = [(); core::mem::size_of::<NetworkConfigSnapshot>()];
 static mut NETWORK_CONFIG: NetworkConfigSnapshot = NetworkConfigSnapshot::unconfigured();
+static mut DHCP_LEASE: Option<DhcpLease> = None;
+static mut DHCP_LIFECYCLE: LeaseClock = LeaseClock::new();
+static mut DHCP_RENEWAL_XID: u32 = 0;
+static mut DHCP_LAST_LEASE_SECONDS: u32 = 0;
 static mut DNS_QUERY_ACTIVE: bool = false;
 static mut DNS_QUERY_SERVER: [u8; 4] = [0; 4];
 
@@ -348,7 +367,7 @@ struct PendingUdpDatagram {
     source_port: u16,
     destination_port: u16,
     length: usize,
-    payload: [u8; network::MAX_UDP_PAYLOAD_BYTES],
+    payload: [u8; USER_UDP_MAX_DATAGRAM_BYTES],
 }
 
 static mut PENDING_UDP: PendingUdpDatagram = PendingUdpDatagram {
@@ -357,7 +376,7 @@ static mut PENDING_UDP: PendingUdpDatagram = PendingUdpDatagram {
     source_port: 0,
     destination_port: 0,
     length: 0,
-    payload: [0; network::MAX_UDP_PAYLOAD_BYTES],
+    payload: [0; USER_UDP_MAX_DATAGRAM_BYTES],
 };
 
 /// Configure an RFC 5737 documentation-space address before DHCP installs a default route.
@@ -396,13 +415,272 @@ pub fn initialize(result: &Result<Option<DeviceInfo>, e1000::Error>) {
     }
 }
 
+/// Use the same 100 Hz PIT interrupt count that drives kernel scheduling. TSC
+/// calibration is unreliable under QEMU TCG, where emulated cycles can advance
+/// much faster than wall-clock time and expire leases before renewal completes.
+pub fn initialize_monotonic_clock() -> bool {
+    crate::serial_write(b"NORTHSTAR_NET_DHCP_CLOCK_READY source=pit_irq hz=100\r\n");
+    true
+}
+
+fn monotonic_ticks() -> Option<u64> {
+    Some(unsafe { crate::kernel_mut().timer_ticks() })
+}
+
+fn next_dhcp_transaction_id(mac: [u8; 6]) -> u32 {
+    unsafe {
+        let sequence = addr_of!(DHCP_SEQUENCE).read().wrapping_add(1);
+        addr_of_mut!(DHCP_SEQUENCE).write(sequence);
+        (u32::from_be_bytes(mac[..4].try_into().unwrap())
+            ^ u16::from_be_bytes([mac[4], mac[5]]) as u32
+            ^ 0x4e53_0000)
+            .wrapping_add(sequence)
+    }
+}
+
+fn install_dhcp_lease(lease: DhcpLease, now_ticks: u64) -> bool {
+    let bound = unsafe {
+        network_stack_mut().configure_ipv4(lease.address, lease.netmask, lease.gateway);
+        addr_of_mut!(DNS_SERVER).write(lease.dns_server);
+        addr_of_mut!(DHCP_LEASE).write(Some(lease));
+        addr_of_mut!(DHCP_LAST_LEASE_SECONDS).write(lease.lease_seconds);
+        addr_of_mut!(DHCP_RENEWAL_XID).write(0);
+        (&mut *addr_of_mut!(DHCP_LIFECYCLE)).bind(
+            now_ticks,
+            lease.lease_seconds,
+            lease.renewal_seconds,
+            lease.rebinding_seconds,
+        )
+    };
+    if bound {
+        refresh_network_config(now_ticks);
+    }
+    bound
+}
+
+fn refresh_network_config(now_ticks: u64) {
+    let lifecycle = unsafe { addr_of!(DHCP_LIFECYCLE).read() };
+    let lease = unsafe { addr_of!(DHCP_LEASE).read() };
+    let snapshot = match (lifecycle.state(), lease) {
+        (dhcp_lifecycle::State::Bound, Some(lease))
+        | (dhcp_lifecycle::State::Renewing, Some(lease))
+        | (dhcp_lifecycle::State::Rebinding, Some(lease)) => NetworkConfigSnapshot::from_lease(
+            lease,
+            lifecycle.state(),
+            lifecycle.remaining_seconds(now_ticks),
+        ),
+        (dhcp_lifecycle::State::Expired, _) => {
+            NetworkConfigSnapshot::expired(unsafe { addr_of!(DHCP_LAST_LEASE_SECONDS).read() })
+        }
+        _ => NetworkConfigSnapshot::unconfigured(),
+    };
+    unsafe { addr_of_mut!(NETWORK_CONFIG).write(snapshot) };
+}
+
+fn revoke_dhcp_lease(reason: &[u8]) {
+    let last_lease_seconds = unsafe { addr_of!(DHCP_LAST_LEASE_SECONDS).read() };
+    unsafe {
+        (&mut *addr_of_mut!(DHCP_LIFECYCLE)).mark_expired();
+        addr_of_mut!(DHCP_LEASE).write(None);
+        addr_of_mut!(DHCP_RENEWAL_XID).write(0);
+        addr_of_mut!(DNS_SERVER).write(None);
+        network_stack_mut().clear_ipv4();
+        addr_of_mut!(NETWORK_CONFIG).write(NetworkConfigSnapshot::expired(last_lease_seconds));
+    }
+    crate::serial_write(b"NORTHSTAR_NET_DHCP_LEASE_EXPIRED reason=");
+    crate::serial_write(reason);
+    crate::serial_write(b"\r\n");
+}
+
+/// Perform at most one DHCP lifecycle action. This runs only in OS_ROOT network
+/// syscall/pump context; IRQ handlers never perform network I/O or touch leases.
+fn service_dhcp_lifecycle() {
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        return;
+    }
+    let Some(now_ticks) = monotonic_ticks() else {
+        return;
+    };
+    let old_state = unsafe { addr_of!(DHCP_LIFECYCLE).read().state() };
+    let action = unsafe { (&mut *addr_of_mut!(DHCP_LIFECYCLE)).step(now_ticks) };
+    let state = unsafe { addr_of!(DHCP_LIFECYCLE).read().state() };
+    if old_state == dhcp_lifecycle::State::Bound && state == dhcp_lifecycle::State::Renewing {
+        let mac = unsafe { network_stack_mut().local_mac() };
+        unsafe { addr_of_mut!(DHCP_RENEWAL_XID).write(next_dhcp_transaction_id(mac)) };
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_T1_RENEWING\r\n");
+    } else if old_state == dhcp_lifecycle::State::Renewing
+        && state == dhcp_lifecycle::State::Rebinding
+    {
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_T2_REBINDING\r\n");
+    }
+    match action {
+        DhcpLifecycleAction::None => {}
+        DhcpLifecycleAction::SendRenewal => send_dhcp_lifecycle_request(false),
+        DhcpLifecycleAction::SendRebind => send_dhcp_lifecycle_request(true),
+        DhcpLifecycleAction::Expire => revoke_dhcp_lease(b"lease_expired"),
+    }
+    refresh_network_config(now_ticks);
+}
+
+fn send_dhcp_lifecycle_request(rebinding: bool) {
+    let Some(lease) = (unsafe { addr_of!(DHCP_LEASE).read() }) else {
+        return;
+    };
+    let xid = unsafe { addr_of!(DHCP_RENEWAL_XID).read() };
+    let mac = unsafe { network_stack_mut().local_mac() };
+    let mut payload = [0u8; dhcp::DHCP_PACKET_BYTES];
+    if dhcp::build_lease_request(&mut payload, xid, mac, lease.address, rebinding).is_err() {
+        report_dhcp_ignore(b"lease_request_build_failed");
+        return;
+    }
+
+    let frame_length = if rebinding {
+        unsafe {
+            network_stack_mut()
+                .build_dhcp_rebind_datagram(&payload, &mut *addr_of_mut!(TRANSMIT_BUFFER))
+        }
+    } else {
+        let next_hop = match unsafe { network_stack_mut().route_next_hop(lease.dhcp_server) } {
+            Ok(next_hop) => next_hop,
+            Err(_) => {
+                crate::serial_write(b"NORTHSTAR_NET_DHCP_RENEW_DEFER reason=no_route server=");
+                write_ipv4(lease.dhcp_server);
+                crate::serial_write(b"\r\n");
+                return;
+            }
+        };
+        if unsafe { network_stack_mut().arp_lookup(next_hop).is_none() } {
+            let arp_length = match unsafe {
+                network_stack_mut().build_arp_request(next_hop, &mut *addr_of_mut!(TRANSMIT_BUFFER))
+            } {
+                Ok(length) => length,
+                Err(_) => return,
+            };
+            if let Err(error) =
+                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..arp_length]) }
+            {
+                report_udp_io_error(error);
+            } else {
+                crate::serial_write(b"NORTHSTAR_NET_DHCP_RENEW_ARP next_hop=");
+                write_ipv4(next_hop);
+                crate::serial_write(b"\r\n");
+            }
+            return;
+        }
+        unsafe {
+            network_stack_mut().build_dhcp_unicast_datagram(
+                lease.dhcp_server,
+                &payload,
+                &mut *addr_of_mut!(TRANSMIT_BUFFER),
+            )
+        }
+    };
+    let Ok(frame_length) = frame_length else {
+        report_dhcp_ignore(b"lease_request_frame_build_failed");
+        return;
+    };
+    match e1000::send_frame(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..frame_length] }) {
+        Ok(()) => {
+            let state = unsafe { addr_of!(DHCP_LIFECYCLE).read() };
+            if rebinding {
+                crate::serial_write(b"NORTHSTAR_NET_DHCP_REBIND_REQUEST broadcast=1 attempt=");
+            } else {
+                crate::serial_write(b"NORTHSTAR_NET_DHCP_RENEW_REQUEST unicast=1 server=");
+                write_ipv4(lease.dhcp_server);
+                crate::serial_write(b" attempt=");
+            }
+            crate::serial_write_u32(state.retries_in_phase() as u32);
+            crate::serial_write(b" xid=");
+            crate::serial_write_u32(xid);
+            crate::serial_write(b"\r\n");
+        }
+        Err(error) => report_udp_io_error(error),
+    }
+}
+
+fn handle_dhcp_lifecycle_reply(frame_length: usize) {
+    let state = unsafe { addr_of!(DHCP_LIFECYCLE).read().state() };
+    if !matches!(
+        state,
+        dhcp_lifecycle::State::Renewing | dhcp_lifecycle::State::Rebinding
+    ) {
+        return;
+    }
+    let Some(current) = (unsafe { addr_of!(DHCP_LEASE).read() }) else {
+        return;
+    };
+    let xid = unsafe { addr_of!(DHCP_RENEWAL_XID).read() };
+    if xid == 0 {
+        return;
+    }
+    let mac = unsafe { network_stack_mut().local_mac() };
+    let (reply, source_ip) = match read_dhcp_reply(frame_length, xid, mac) {
+        Ok(reply) => reply,
+        Err(error) => {
+            report_dhcp_ignore(error.name());
+            return;
+        }
+    };
+    if reply.server_identifier != Some(source_ip)
+        || (state == dhcp_lifecycle::State::Renewing && source_ip != current.dhcp_server)
+    {
+        report_dhcp_ignore(b"lifecycle_server_identity_mismatch");
+        return;
+    }
+    match reply.message_type {
+        MessageType::Nak => {
+            crate::serial_write(b"NORTHSTAR_NET_DHCP_NAK phase=");
+            if state == dhcp_lifecycle::State::Renewing {
+                crate::serial_write(b"renewing");
+            } else {
+                crate::serial_write(b"rebinding");
+            }
+            crate::serial_write(b" server=");
+            write_ipv4(source_ip);
+            crate::serial_write(b" action=revoke_lease\r\n");
+            revoke_dhcp_lease(b"server_nak");
+        }
+        MessageType::Ack => match validate_renewal_ack(current, &reply) {
+            Ok(lease) => {
+                let Some(now_ticks) = monotonic_ticks() else {
+                    report_dhcp_ignore(b"renewal_clock_unavailable");
+                    return;
+                };
+                if !install_dhcp_lease(lease, now_ticks) {
+                    report_dhcp_ignore(b"renewal_clock_rebind_failed");
+                    return;
+                }
+                crate::serial_write(b"NORTHSTAR_NET_DHCP_ACK phase=renewal address=");
+                write_ipv4(lease.address);
+                crate::serial_write(b" server=");
+                write_ipv4(lease.dhcp_server);
+                crate::serial_write(b" lease_seconds=");
+                crate::serial_write_u32(lease.lease_seconds);
+                let lifecycle = unsafe { addr_of!(DHCP_LIFECYCLE).read() };
+                crate::serial_write(b" t1_seconds=");
+                crate::serial_write_u32(lifecycle.t1_seconds());
+                crate::serial_write(b" t2_seconds=");
+                crate::serial_write_u32(lifecycle.t2_seconds());
+                crate::serial_write(b" action=refresh_config_snapshot\r\n");
+            }
+            Err(reason) => report_dhcp_ignore(reason),
+        },
+        MessageType::Offer => report_dhcp_ignore(b"unexpected_offer_during_lifecycle"),
+    }
+}
+
 /// Return a kernel-owned value copy of the current DHCP configuration.
 pub fn network_config_snapshot() -> NetworkConfigSnapshot {
+    service_dhcp_lifecycle();
+    if let Some(now_ticks) = monotonic_ticks() {
+        refresh_network_config(now_ticks);
+    }
     unsafe { addr_of!(NETWORK_CONFIG).read() }
 }
 
 /// Report the kernel-owned connected subnet and optional DHCP default route.
 pub fn route_status() -> i64 {
+    service_dhcp_lifecycle();
     if !unsafe { addr_of!(NETWORK_READY).read() } {
         crate::serial_write(b"NORTHSTAR_NET_ROUTE_STATUS unavailable=no_device\r\n");
         crate::console_write(b"IPv4 network unavailable (no device)\r\n");
@@ -2384,19 +2662,26 @@ fn tcp_failure_to_errno(failure: TcpFailure) -> i64 {
 
 /// Acquire and install one bounded DHCPv4 lease. All packets and protocol state stay in CPL0.
 pub fn dhcp() -> i64 {
+    service_dhcp_lifecycle();
     if !unsafe { addr_of!(NETWORK_READY).read() } {
         crate::serial_write(b"NORTHSTAR_NET_DHCP_NO_DEVICE\r\n");
         return ERROR_NO_DEVICE;
     }
-    let mac = unsafe { network_stack_mut().local_mac() };
-    let transaction_id = unsafe {
-        let sequence = addr_of!(DHCP_SEQUENCE).read().wrapping_add(1);
-        addr_of_mut!(DHCP_SEQUENCE).write(sequence);
-        (u32::from_be_bytes(mac[..4].try_into().unwrap())
-            ^ u16::from_be_bytes([mac[4], mac[5]]) as u32
-            ^ 0x4e53_0000)
-            .wrapping_add(sequence)
+    if matches!(
+        unsafe { addr_of!(DHCP_LIFECYCLE).read().state() },
+        dhcp_lifecycle::State::Bound
+            | dhcp_lifecycle::State::Renewing
+            | dhcp_lifecycle::State::Rebinding
+    ) {
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_ALREADY_BOUND action=keep_existing_lease\r\n");
+        return 0;
+    }
+    let Some(acquired_clock_ticks) = monotonic_ticks() else {
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_CLOCK_UNAVAILABLE action=reject_lease\r\n");
+        return ERROR_IO;
     };
+    let mac = unsafe { network_stack_mut().local_mac() };
+    let transaction_id = next_dhcp_transaction_id(mac);
     crate::serial_write(b"NORTHSTAR_NET_DHCP_START xid=");
     crate::serial_write_u32(transaction_id);
     crate::serial_write(b" retries=");
@@ -2553,10 +2838,10 @@ pub fn dhcp() -> i64 {
             return ERROR_DHCP_ADDRESS;
         }
     };
-    unsafe {
-        network_stack_mut().configure_ipv4(lease.address, lease.netmask, lease.gateway);
-        addr_of_mut!(DNS_SERVER).write(lease.dns_server);
-        addr_of_mut!(NETWORK_CONFIG).write(NetworkConfigSnapshot::from_lease(lease));
+    let now_ticks = monotonic_ticks().unwrap_or(acquired_clock_ticks);
+    if !install_dhcp_lease(lease, now_ticks) {
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_CLOCK_UNAVAILABLE action=reject_lease\r\n");
+        return ERROR_IO;
     }
     crate::serial_write(b"NORTHSTAR_NET_DHCP_ACK address=");
     write_ipv4(lease.address);
@@ -2696,6 +2981,8 @@ struct DhcpLease {
     dns_server: Option<[u8; 4]>,
     dhcp_server: [u8; 4],
     lease_seconds: u32,
+    renewal_seconds: Option<u32>,
+    rebinding_seconds: Option<u32>,
 }
 
 fn validate_lease(reply: &dhcp::Reply) -> Result<DhcpLease, &'static [u8]> {
@@ -2712,24 +2999,84 @@ fn validate_lease(reply: &dhcp::Reply) -> Result<DhcpLease, &'static [u8]> {
         return Err(b"invalid_offered_address");
     }
     let netmask = reply.subnet_mask.ok_or(&b"missing_subnet_mask"[..])?;
+    let lease_seconds = reply.lease_seconds.ok_or(&b"missing_lease_time"[..])?;
+    make_validated_lease(
+        reply.offered_address,
+        netmask,
+        reply.router,
+        reply.dns_server,
+        server,
+        lease_seconds,
+        reply.renewal_seconds,
+        reply.rebinding_seconds,
+    )
+}
+
+fn validate_renewal_ack(
+    current: DhcpLease,
+    reply: &dhcp::Reply,
+) -> Result<DhcpLease, &'static [u8]> {
+    if reply.message_type != MessageType::Ack {
+        return Err(b"not_ack");
+    }
+    let server = reply
+        .server_identifier
+        .ok_or(&b"missing_server_identifier"[..])?;
+    if !dhcp::is_unicast_ipv4(server) {
+        return Err(b"invalid_server_identifier");
+    }
+    if reply.offered_address != [0; 4] && reply.offered_address != current.address {
+        return Err(b"renewal_address_changed");
+    }
+    let lease_seconds = reply.lease_seconds.ok_or(&b"missing_lease_time"[..])?;
+    let netmask = reply.subnet_mask.unwrap_or(current.netmask);
+    let gateway = reply.router.or(current.gateway);
+    let dns_server = reply.dns_server.or(current.dns_server);
+    make_validated_lease(
+        current.address,
+        netmask,
+        gateway,
+        dns_server,
+        server,
+        lease_seconds,
+        reply.renewal_seconds,
+        reply.rebinding_seconds,
+    )
+}
+
+fn make_validated_lease(
+    address: [u8; 4],
+    netmask: [u8; 4],
+    gateway: Option<[u8; 4]>,
+    dns_server: Option<[u8; 4]>,
+    server: [u8; 4],
+    lease_seconds: u32,
+    renewal_seconds: Option<u32>,
+    rebinding_seconds: Option<u32>,
+) -> Result<DhcpLease, &'static [u8]> {
+    if !dhcp::is_unicast_ipv4(server) {
+        return Err(b"invalid_server_identifier");
+    }
+    if !dhcp::is_unicast_ipv4(address) {
+        return Err(b"invalid_offered_address");
+    }
     if !dhcp::is_usable_subnet_mask(netmask) {
         return Err(b"invalid_subnet_mask");
     }
-    let lease_seconds = reply.lease_seconds.ok_or(&b"missing_lease_time"[..])?;
     if lease_seconds == 0 {
         return Err(b"zero_lease_time");
     }
-    let broadcast = subnet_broadcast(reply.offered_address, netmask);
-    let network = subnet_network(reply.offered_address, netmask);
-    if reply.offered_address == network || reply.offered_address == broadcast {
+    let broadcast = subnet_broadcast(address, netmask);
+    let network = subnet_network(address, netmask);
+    if address == network || address == broadcast {
         return Err(b"offered_network_or_broadcast_address");
     }
-    let gateway = if let Some(router) = reply.router {
+    let gateway = if let Some(router) = gateway {
         if !dhcp::is_unicast_ipv4(router)
-            || router == reply.offered_address
+            || router == address
             || router == network
             || router == broadcast
-            || !same_subnet(router, reply.offered_address, netmask)
+            || !same_subnet(router, address, netmask)
         {
             return Err(b"invalid_router_option");
         }
@@ -2737,7 +3084,7 @@ fn validate_lease(reply: &dhcp::Reply) -> Result<DhcpLease, &'static [u8]> {
     } else {
         None
     };
-    let dns_server = if let Some(server) = reply.dns_server {
+    let dns_server = if let Some(server) = dns_server {
         if !dhcp::is_unicast_ipv4(server) {
             return Err(b"invalid_dns_server");
         }
@@ -2746,7 +3093,7 @@ fn validate_lease(reply: &dhcp::Reply) -> Result<DhcpLease, &'static [u8]> {
         None
     };
     Ok(DhcpLease {
-        address: reply.offered_address,
+        address,
         netmask,
         prefix_length: netmask.iter().map(|octet| octet.count_ones()).sum::<u32>() as u8,
         broadcast,
@@ -2754,6 +3101,8 @@ fn validate_lease(reply: &dhcp::Reply) -> Result<DhcpLease, &'static [u8]> {
         dns_server,
         dhcp_server: server,
         lease_seconds,
+        renewal_seconds,
+        rebinding_seconds,
     })
 }
 
@@ -2959,7 +3308,8 @@ fn read_dhcp_reply(
     if udp.source_port != dhcp::DHCP_SERVER_PORT
         || udp.destination_port != dhcp::DHCP_CLIENT_PORT
         || (ipv4.destination != [255; 4]
-            && ipv4.destination != unsafe { network_stack_mut().broadcast_ip() })
+            && ipv4.destination != unsafe { network_stack_mut().broadcast_ip() }
+            && ipv4.destination != unsafe { network_stack_mut().local_ip() })
     {
         return Err(dhcp::Error::InvalidHardware);
     }
@@ -3017,6 +3367,7 @@ fn console_write_u32(mut value: u32) {
 }
 
 fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
+    service_dhcp_lifecycle();
     if !unsafe { addr_of!(NETWORK_READY).read() } {
         return Ok(None);
     }
@@ -3056,6 +3407,7 @@ fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
         }
         FrameKind::DhcpDatagram => {
             crate::serial_write(b"NORTHSTAR_NET_OS_RX kind=dhcp_datagram\r\n");
+            handle_dhcp_lifecycle_reply(length);
         }
         FrameKind::OtherIpv4 => tcp_service_frame(length),
         FrameKind::Ignored => {}
@@ -3152,7 +3504,8 @@ fn queue_pending_udp(frame_length: usize) {
     pending.source_port = udp.source_port;
     pending.destination_port = udp.destination_port;
     pending.length = udp.payload.len();
-    pending.payload[..udp.payload.len()].copy_from_slice(udp.payload);
+    let stored_length = udp.payload.len().min(pending.payload.len());
+    pending.payload[..stored_length].copy_from_slice(&udp.payload[..stored_length]);
     pending.ready = true;
 }
 

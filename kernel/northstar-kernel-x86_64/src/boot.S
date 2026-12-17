@@ -227,7 +227,7 @@ gdt_descriptor:
     .long gdt_start
 
 /* First-level boot page tables, populated before entering long mode. */
-.section .bss,"aw",@nobits
+.section .bss.boot_tables,"aw",@nobits
 .align 4096
 .global __pml4
 __pml4:
@@ -378,6 +378,8 @@ kernel_idle_enter:
 .type kernel_idle_loop,@function
 kernel_idle_loop:
 .Lkernel_idle:
+    cli
+    call kernel_idle_network_service_once
     sti
     hlt
     jmp .Lkernel_idle

@@ -80,7 +80,9 @@ static int test_config_unconfigured_and_bounds(void) {
             || snapshot.flags != 0 || snapshot.ipv4_address[0] != 0
             || snapshot.subnet_mask[0] != 0 || snapshot.prefix_length != 0
             || snapshot.default_gateway[0] != 0 || snapshot.dns_server[0] != 0
-            || snapshot.dhcp_server[0] != 0 || snapshot.lease_seconds != 0) {
+            || snapshot.dhcp_server[0] != 0 || snapshot.lease_seconds != 0
+            || snapshot.lease_seconds_remaining != 0
+            || snapshot.dhcp_state != NS_DHCP_STATE_UNCONFIGURED) {
         return 0;
     }
     return 1;
@@ -109,6 +111,8 @@ static int test_dhcp_snapshot(void) {
             || !bytes_equal(snapshot.dns_server, expected_dns, 4)
             || !bytes_equal(snapshot.dhcp_server, expected_server, 4)
             || snapshot.lease_seconds != 3600
+            || snapshot.lease_seconds_remaining == 0
+            || snapshot.dhcp_state != NS_DHCP_STATE_BOUND
             || snapshot.reserved[0] != 0 || snapshot.reserved[1] != 0
             || snapshot.reserved[2] != 0) {
         return 0;
@@ -146,7 +150,11 @@ long ns_dns_resolve_a(const char *name, uint8_t address_out[4]) {
     if (config.version != NS_NETWORK_CONFIG_VERSION
             || config.size_bytes != sizeof(config)
             || (config.flags & (NS_NETWORK_CONFIG_CONFIGURED | NS_NETWORK_CONFIG_SOURCE_DHCP))
-                != (NS_NETWORK_CONFIG_CONFIGURED | NS_NETWORK_CONFIG_SOURCE_DHCP)) {
+                != (NS_NETWORK_CONFIG_CONFIGURED | NS_NETWORK_CONFIG_SOURCE_DHCP)
+            || config.lease_seconds_remaining == 0
+            || (config.dhcp_state != NS_DHCP_STATE_BOUND
+                && config.dhcp_state != NS_DHCP_STATE_RENEWING
+                && config.dhcp_state != NS_DHCP_STATE_REBINDING)) {
         return ERROR_DNS_NO_SERVER;
     }
     if ((config.flags & NS_NETWORK_CONFIG_HAS_DNS) == 0) {
@@ -312,6 +320,8 @@ void user_entry(void) {
                 || !bytes_equal(snapshot.dns_server, zero_address, 4)
                 || !bytes_equal(snapshot.dhcp_server, expected_server, 4)
                 || snapshot.lease_seconds != 3600
+                || snapshot.lease_seconds_remaining == 0
+                || snapshot.dhcp_state != NS_DHCP_STATE_BOUND
                 || snapshot.reserved[0] != 0 || snapshot.reserved[1] != 0
                 || snapshot.reserved[2] != 0) {
             print_literal("NORTHSTAR_CPL3_DNS_RESOLVER_FAIL dhcp_snapshot_without_dns\r\n");
@@ -338,7 +348,7 @@ void user_entry(void) {
         print_literal("NORTHSTAR_CPL3_DNS_RESOLVER_FAIL dhcp_snapshot\r\n");
         ns_exit(90);
     }
-    print_literal("NORTHSTAR_CPL3_DNS_CONFIG_OK snapshot_v1=1 address_mask_gateway_dns_server=1 prefix24=1 lease3600=1\r\n");
+    print_literal("NORTHSTAR_CPL3_DNS_CONFIG_OK snapshot_v2=1 address_mask_gateway_dns_server=1 prefix24=1 lease_remaining=1 state=bound\r\n");
     print_literal("NORTHSTAR_CPL3_DNS_LAUNCHER_DHCP_OK source=kernel_syscall_25 resolver_starts_after_lease=1\r\n");
     print_literal("NORTHSTAR_CPL3_DNS_RESOLVER_START\r\n");
     if (!test_nonroot_and_bad_handle()) {

@@ -421,9 +421,19 @@ impl NetworkStack {
         self.arp = ArpCache::new();
     }
 
+    /// Withdraw all address, route, and neighbor state after a DHCP lease expires.
+    pub fn clear_ipv4(&mut self) {
+        self.local_ip = [0; 4];
+        self.netmask = [0; 4];
+        self.broadcast_ip = [255; 4];
+        self.gateway = None;
+        self.arp = ArpCache::new();
+    }
+
     /// Whether `target` is a usable unicast neighbor on the configured subnet.
     pub fn is_on_link_unicast(&self, target: [u8; 4]) -> bool {
-        is_unicast_ipv4(target)
+        self.local_ip != [0; 4]
+            && is_unicast_ipv4(target)
             && target != self.local_ip
             && (ipv4_as_u32(target) & ipv4_as_u32(self.netmask))
                 == (ipv4_as_u32(self.local_ip) & ipv4_as_u32(self.netmask))
@@ -434,7 +444,8 @@ impl NetworkStack {
     /// Resolve a destination through the connected subnet or the single DHCP default gateway.
     /// The returned address is the ARP next hop; packet builders retain `target` as the IP destination.
     pub fn route_next_hop(&self, target: [u8; 4]) -> Result<[u8; 4], ProtocolError> {
-        if !is_unicast_ipv4(target)
+        if self.local_ip == [0; 4]
+            || !is_unicast_ipv4(target)
             || target == self.local_ip
             || target == subnet_network(self.local_ip, self.netmask)
             || target == self.broadcast_ip
@@ -560,6 +571,49 @@ impl NetworkStack {
         )
     }
 
+    /// Build a unicast DHCPREQUEST from the configured address to a server.
+    /// The caller must have resolved the selected next hop through ARP.
+    pub fn build_dhcp_unicast_datagram(
+        &self,
+        server_ip: [u8; 4],
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, ProtocolError> {
+        let next_hop = self.route_next_hop(server_ip)?;
+        let destination_mac = self
+            .arp
+            .lookup(next_hop)
+            .ok_or(ProtocolError::ArpCacheMiss)?;
+        build_udp_frame(
+            self.local_mac,
+            destination_mac,
+            self.local_ip,
+            server_ip,
+            68,
+            67,
+            payload,
+            output,
+        )
+    }
+
+    /// Build a T2 DHCPREQUEST from the current lease address to limited broadcast.
+    pub fn build_dhcp_rebind_datagram(
+        &self,
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, ProtocolError> {
+        build_udp_frame(
+            self.local_mac,
+            BROADCAST_MAC,
+            self.local_ip,
+            [255; 4],
+            68,
+            67,
+            payload,
+            output,
+        )
+    }
+
     /// Validate and consume one received frame, optionally constructing an ARP or echo reply.
     pub fn process_frame(
         &mut self,
@@ -628,7 +682,7 @@ impl NetworkStack {
                         return Err(ProtocolError::ArpInvalidSourceIp);
                     }
                     let udp = parse_udp_packet(ipv4.source, ipv4.destination, ipv4.payload)?;
-                    if ipv4_broadcast && udp.source_port == 67 && udp.destination_port == 68 {
+                    if udp.source_port == 67 && udp.destination_port == 68 {
                         return Ok(ProcessOutcome {
                             kind: FrameKind::DhcpDatagram,
                             response_len: None,

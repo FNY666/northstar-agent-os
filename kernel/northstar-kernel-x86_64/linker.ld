@@ -13,6 +13,7 @@ SECTIONS
     .data : ALIGN(16) { *(.data .data.*) }
     __bss_start = .;
     .bss (NOLOAD) : ALIGN(16) {
+        KEEP(*(.bss.boot_tables))
         *(COMMON)
         *(.bss .bss.*)
     }

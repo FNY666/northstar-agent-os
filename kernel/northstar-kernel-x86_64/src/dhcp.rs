@@ -19,6 +19,8 @@ const OPTION_PARAMETER_REQUEST_LIST: u8 = 55;
 const OPTION_MAX_MESSAGE_SIZE: u8 = 57;
 const OPTION_REQUESTED_ADDRESS: u8 = 50;
 const OPTION_CLIENT_IDENTIFIER: u8 = 61;
+const OPTION_RENEWAL_TIME: u8 = 58;
+const OPTION_REBINDING_TIME: u8 = 59;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MessageType {
@@ -79,6 +81,8 @@ pub struct Reply {
     pub router: Option<[u8; 4]>,
     pub dns_server: Option<[u8; 4]>,
     pub lease_seconds: Option<u32>,
+    pub renewal_seconds: Option<u32>,
+    pub rebinding_seconds: Option<u32>,
 }
 
 /// Build a client BOOTP/DHCP Discover packet into exactly 300 bytes.
@@ -104,6 +108,8 @@ pub fn build_discover(
             OPTION_DNS_SERVERS,
             OPTION_LEASE_TIME,
             OPTION_SERVER_IDENTIFIER,
+            OPTION_RENEWAL_TIME,
+            OPTION_REBINDING_TIME,
         ],
     )?;
     push_option(
@@ -152,6 +158,51 @@ pub fn build_request(
             OPTION_DNS_SERVERS,
             OPTION_LEASE_TIME,
             OPTION_SERVER_IDENTIFIER,
+            OPTION_RENEWAL_TIME,
+            OPTION_REBINDING_TIME,
+        ],
+    )?;
+    push_option(
+        output,
+        &mut cursor,
+        OPTION_MAX_MESSAGE_SIZE,
+        &576u16.to_be_bytes(),
+    )?;
+    finish_options(output, cursor)
+}
+
+/// Build a DHCPREQUEST for an already-configured lease.
+///
+/// Renewal uses `broadcast = false` and is sent by the IP/UDP layer directly to
+/// the current server. Rebinding uses `broadcast = true`; both set ciaddr and
+/// deliberately omit requested-address and server-identifier options.
+pub fn build_lease_request(
+    output: &mut [u8],
+    transaction_id: u32,
+    client_mac: [u8; 6],
+    client_address: [u8; 4],
+    broadcast: bool,
+) -> Result<usize, Error> {
+    build_request_base(output, transaction_id, client_mac, broadcast)?;
+    output[12..16].copy_from_slice(&client_address);
+    let mut cursor = DHCP_OPTIONS_OFFSET;
+    push_option(output, &mut cursor, OPTION_MESSAGE_TYPE, &[3])?;
+    let mut client_id = [0u8; 7];
+    client_id[0] = 1;
+    client_id[1..].copy_from_slice(&client_mac);
+    push_option(output, &mut cursor, OPTION_CLIENT_IDENTIFIER, &client_id)?;
+    push_option(
+        output,
+        &mut cursor,
+        OPTION_PARAMETER_REQUEST_LIST,
+        &[
+            OPTION_SUBNET_MASK,
+            OPTION_ROUTER,
+            OPTION_DNS_SERVERS,
+            OPTION_LEASE_TIME,
+            OPTION_SERVER_IDENTIFIER,
+            OPTION_RENEWAL_TIME,
+            OPTION_REBINDING_TIME,
         ],
     )?;
     push_option(
@@ -248,6 +299,8 @@ pub fn parse_reply(
     let mut router = None;
     let mut dns_server = None;
     let mut lease_seconds = None;
+    let mut renewal_seconds = None;
+    let mut rebinding_seconds = None;
     let mut cursor = DHCP_OPTIONS_OFFSET;
     let mut ended = false;
     while cursor < packet.len() {
@@ -318,6 +371,18 @@ pub fn parse_reply(
                 }
                 lease_seconds = Some(u32::from_be_bytes(value.try_into().unwrap()));
             }
+            OPTION_RENEWAL_TIME => {
+                if length != 4 {
+                    return Err(Error::InvalidOptionLength);
+                }
+                renewal_seconds = Some(u32::from_be_bytes(value.try_into().unwrap()));
+            }
+            OPTION_REBINDING_TIME => {
+                if length != 4 {
+                    return Err(Error::InvalidOptionLength);
+                }
+                rebinding_seconds = Some(u32::from_be_bytes(value.try_into().unwrap()));
+            }
             _ => {}
         }
         cursor = end;
@@ -336,6 +401,8 @@ pub fn parse_reply(
         router,
         dns_server,
         lease_seconds,
+        renewal_seconds,
+        rebinding_seconds,
     })
 }
 

@@ -42,6 +42,8 @@ use page_table::user_leaf_entry;
 #[allow(dead_code)]
 mod ata_pio;
 mod dhcp;
+#[cfg(northstar_fat16_boot)]
+mod dhcp_lifecycle;
 #[allow(dead_code)]
 mod dns;
 #[allow(dead_code)]
@@ -483,6 +485,8 @@ static mut OBSERVED_CHILD_SECOND_REAPED: bool = false;
 static mut PROCESS_TEST_FREE_FRAMES_BASELINE: usize = 0;
 #[unsafe(no_mangle)]
 static mut IDLE_CONTEXT_ACTIVE: bool = false;
+#[cfg(northstar_fat16_boot)]
+static mut OBSERVED_IDLE_NETWORK_PUMP: bool = false;
 
 static mut ELF_LOAD_SCRATCH: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
 static mut IDLE_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
@@ -1013,12 +1017,19 @@ fn task_id_from_raw(kernel: &Kernel, raw_id: u32) -> Option<TaskId> {
     kernel.lookup_task_id(raw_id)
 }
 
-fn cr3_for_task(index: usize) -> u64 {
-    unsafe { addr_of!(RUNTIME_TASKS).read()[index].cr3 }
+fn runtime_task(index: usize) -> RuntimeTask {
+    unsafe {
+        addr_of!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(index)
+            .read()
+    }
 }
-
+fn cr3_for_task(index: usize) -> u64 {
+    runtime_task(index).cr3
+}
 fn kernel_stack_for_task(index: usize) -> u64 {
-    unsafe { addr_of!(RUNTIME_TASKS).read()[index].kernel_stack_top }
+    runtime_task(index).kernel_stack_top
 }
 
 fn current_index() -> usize {
@@ -2136,7 +2147,7 @@ fn user_range_is_accessible(index: usize, address: u64, length: usize, writable:
     if (!in_image_window && !in_mmap_window) || end <= address {
         return false;
     }
-    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() || runtime.cr3 == 0 {
         return false;
     }
@@ -2237,7 +2248,7 @@ fn file_table_error_code(error: TableError) -> i64 {
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_open(index: usize, address: u64) -> i64 {
-    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
     }
@@ -2281,7 +2292,7 @@ fn handle_fs_open(index: usize, address: u64) -> i64 {
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_create(index: usize, address: u64) -> i64 {
-    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
     }
@@ -2325,7 +2336,7 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -> i64 {
-    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
     }
@@ -2389,7 +2400,7 @@ fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) -> i64 {
-    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
     }
@@ -2461,7 +2472,7 @@ fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) 
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
-    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
     }
@@ -2655,7 +2666,12 @@ fn spawn_fat16_child(
         let _ = release_owned_frames(&mut owned_frames);
         return Err(ABI_EXEC_FORMAT);
     }
-    let argument_virtual_address = USER_STACK_TOP - argument_length as u64;
+    let argument_virtual_address = USER_STACK_TOP.saturating_sub(argument_length as u64);
+    let initial_user_rsp = (argument_virtual_address & !0xf).saturating_sub(8);
+    if argument_virtual_address < USER_STACK_PAGE || initial_user_rsp < USER_STACK_PAGE + 8 {
+        let _ = release_owned_frames(&mut owned_frames);
+        return Err(ABI_ARGUMENT_LIST_TOO_LONG);
+    }
     if argument_length != 0 {
         unsafe {
             copy_nonoverlapping(
@@ -2663,10 +2679,6 @@ fn spawn_fat16_child(
                 (stack_frame + PAGE_SIZE as u64 - argument_length as u64) as *mut u8,
                 argument_length,
             );
-        }
-        if argument_virtual_address < USER_STACK_PAGE {
-            let _ = release_owned_frames(&mut owned_frames);
-            return Err(ABI_ARGUMENT_LIST_TOO_LONG);
         }
     }
     for runtime in &runtimes {
@@ -2762,6 +2774,7 @@ fn spawn_fat16_child(
             .add(child_slot)
             .write(runtime);
         let frame = make_initial_frame(child_slot, loaded.entry);
+        (*frame).rsp = initial_user_rsp;
         (*frame).rdi = if argument_length == 0 {
             0
         } else {
@@ -2769,7 +2782,7 @@ fn spawn_fat16_child(
         };
         (*frame).rsi = argument_length as u64;
         (*frame).rdx = task_id.get() as u64;
-        let mut child = addr_of!(RUNTIME_TASKS).read()[child_slot];
+        let mut child = runtime_task(child_slot);
         child.saved_frame = frame;
         addr_of_mut!(RUNTIME_TASKS)
             .cast::<RuntimeTask>()
@@ -2834,7 +2847,7 @@ fn clear_runtime_file_descriptors(runtime: &mut RuntimeTask, reason: &[u8]) -> u
 
 #[cfg(northstar_fat16_boot)]
 fn clear_task_file_descriptors(index: usize, reason: &[u8]) -> usize {
-    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let mut runtime = runtime_task(index);
     let count = clear_runtime_file_descriptors(&mut runtime, reason);
     unsafe {
         addr_of_mut!(RUNTIME_TASKS)
@@ -3156,9 +3169,7 @@ fn create_process_child(
     expected_reuse: Option<(&OwnedFrames, u32)>,
 ) -> Option<TaskId> {
     let slot = 2usize;
-    if slot >= MAX_RUNTIME_TASKS
-        || unsafe { addr_of!(RUNTIME_TASKS).read()[slot].task_id != ROOT_TASK_ID }
-    {
+    if slot >= MAX_RUNTIME_TASKS || runtime_task(slot).task_id != ROOT_TASK_ID {
         return None;
     }
 
@@ -3479,7 +3490,7 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
         if slot == current_slot {
             continue;
         }
-        let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[slot] };
+        let runtime = runtime_task(slot);
         if !runtime.dynamic_child {
             continue;
         }
@@ -3696,9 +3707,7 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
                         exit_qemu(0x11);
                     }
                 };
-            if replacement.get() != 5
-                || unsafe { addr_of!(RUNTIME_TASKS).read()[slot].task_id } != replacement
-            {
+            if replacement.get() != 5 || runtime_task(slot).task_id != replacement {
                 serial_write(b"NORTHSTAR_KERNEL_FAIL child_slot_reuse_identity\r\n");
                 exit_qemu(0x11);
             }
@@ -3719,7 +3728,7 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
                     }
                 };
             if replacement.get() != retired_id.get() + 1
-                || unsafe { addr_of!(RUNTIME_TASKS).read()[slot].task_id } != replacement
+                || runtime_task(slot).task_id != replacement
             {
                 serial_write(b"NORTHSTAR_KERNEL_FAIL fault_child_slot_reuse_identity\r\n");
                 exit_qemu(0x11);
@@ -3781,7 +3790,7 @@ fn install_tss_and_idt() {
 
 unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
     unsafe {
-        let runtime = addr_of!(RUNTIME_TASKS).read()[index];
+        let runtime = runtime_task(index);
         let stack_top = kernel_stack_for_task(index) as *mut u8;
         let frame = stack_top.sub(size_of::<TrapFrame>()).cast::<TrapFrame>();
         frame.write(TrapFrame {
@@ -3809,7 +3818,7 @@ unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
             rip: user_rip,
             cs: USER_CODE_SELECTOR,
             rflags: 0x202, // reserved bit + IF; IOPL=0 and DF=0
-            rsp: USER_STACK_TOP,
+            rsp: USER_STACK_TOP - 8,
             ss: USER_DATA_SELECTOR,
         });
         frame
@@ -3900,7 +3909,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         }
         #[cfg(northstar_brk_test)]
         (0, 40) => {
-            let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[0] };
+            let runtime = runtime_task(0);
             let page0 = runtime
                 .mmap_state
                 .physical_for_page(USER_MMAP_BASE)
@@ -4204,7 +4213,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         }
         #[cfg(northstar_brk_test)]
         (0, 42) => {
-            let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[0] };
+            let runtime = runtime_task(0);
             let child_reaped = unsafe { kernel_mut().lookup_task_id(4).is_none() };
             let counts = unsafe { addr_of!(OBSERVED_MMAP_FRAME_COUNTS).read() };
             if runtime.task_id.get() != 2
@@ -4337,12 +4346,9 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
 }
 
 fn start_ready_task(kernel: &mut Kernel, index: usize) -> Option<*mut TrapFrame> {
-    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let runtime = runtime_task(index);
     let task_id = runtime.task_id;
-    if !matches!(
-        root_dispatch(kernel, Syscall::StartTask { task_id }),
-        Ok(KernelReply::TaskStarted(_))
-    ) {
+    if unsafe { kernel.scheduler_start_task(task_id.get()) }.is_err() {
         serial_write(b"NORTHSTAR_KERNEL_FAIL scheduler_start_rejected\r\n");
         return None;
     }
@@ -4388,6 +4394,22 @@ fn enter_idle_context(all_user_tasks_blocked: bool) -> ! {
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn kernel_idle_network_service_once() {
+    #[cfg(northstar_fat16_boot)]
+    {
+        // The assembly idle loop enters with interrupts disabled; this bounded
+        // pump may touch e1000/DHCP state but never runs inside an IRQ handler.
+        os_network::service_once();
+        unsafe {
+            if !addr_of!(OBSERVED_IDLE_NETWORK_PUMP).read() {
+                addr_of_mut!(OBSERVED_IDLE_NETWORK_PUMP).write(true);
+                serial_write(b"NORTHSTAR_IDLE_NETWORK_PUMP cpl=0 irq=0 bounded_rx=1\r\n");
+            }
+        }
+    }
+}
+
 fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
     let previous = current_index();
     unsafe {
@@ -4406,7 +4428,7 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
     reap_inactive_process_children(kernel, previous);
     for offset in 1..MAX_RUNTIME_TASKS {
         let candidate = (previous + offset) % MAX_RUNTIME_TASKS;
-        let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[candidate] };
+        let runtime = runtime_task(candidate);
         if runtime.task_id == ROOT_TASK_ID || runtime.cr3 == 0 {
             continue;
         }
@@ -4420,7 +4442,7 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
     if kernel.has_blocked_user_tasks() {
         #[cfg(northstar_udp_user_api_test)]
         {
-            let root_task_id = unsafe { addr_of!(RUNTIME_TASKS).read()[0].task_id };
+            let root_task_id = runtime_task(0).task_id;
             if kernel.task_record(root_task_id).is_some_and(|task| {
                 task.principal_id == ROOT_PRINCIPAL_ID && task.state == TaskState::Exited
             }) {
@@ -4478,14 +4500,14 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
             (1..=2)
                 .map(|offset| (previous + offset) % 2)
                 .find(|&candidate| {
-                    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[candidate] };
+                    let runtime = runtime_task(candidate);
                     kernel
                         .task_record(runtime.task_id)
                         .is_some_and(|task| task.state == TaskState::Ready)
                 })
         };
         if let Some(index) = ready_index {
-            let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+            let runtime = runtime_task(index);
             if woken != 0 {
                 unsafe { addr_of_mut!(OBSERVED_IDLE_WAKE).write(true) };
                 serial_write(b"NORTHSTAR_IDLE_WAKE_EVENT source=PIT task=");
@@ -4503,10 +4525,16 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         return frame_ptr;
     }
 
+    // In DHCP-enabled OS_ROOT builds PIT is needed for idle wakeups, not to
+    // change the existing cooperative scheduling policy for running tasks.
+    if !cfg!(northstar_timer_preemption_test) {
+        return frame_ptr;
+    }
+
     let current = current_index();
     let next = (current + 1) % 2;
-    let current_runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[current] };
-    let next_runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[next] };
+    let current_runtime = runtime_task(current);
+    let next_runtime = runtime_task(next);
     let runnable_peer = {
         let kernel = unsafe { kernel_mut() };
         kernel
@@ -4541,7 +4569,7 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         exit_qemu(0x11);
     }
 
-    let selected = unsafe { addr_of!(RUNTIME_TASKS).read()[next] };
+    let selected = runtime_task(next);
     let preemptions = unsafe {
         let value = addr_of!(OBSERVED_TIMER_PREEMPTIONS)
             .read()
@@ -4581,7 +4609,7 @@ fn mapping_error_errno(error: MappingError) -> i64 {
 }
 
 fn handle_mmap(index: usize, task_id: u32, start: u64, length: u64) -> i64 {
-    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let mut runtime = runtime_task(index);
     if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
         return ABI_INVALID_ARGUMENT;
     }
@@ -4621,7 +4649,7 @@ fn handle_mmap(index: usize, task_id: u32, start: u64, length: u64) -> i64 {
 }
 
 fn handle_munmap(index: usize, task_id: u32, start: u64, length: u64) -> i64 {
-    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let mut runtime = runtime_task(index);
     if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
         return ABI_INVALID_ARGUMENT;
     }
@@ -4708,7 +4736,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     let _ = clear_task_file_descriptors(index, b"exit");
                     #[cfg(northstar_fat16_user_abi_test)]
                     if task_id == 3 {
-                        let runtime_after_exit = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+                        let runtime_after_exit = runtime_task(index);
                         if fs_exit_cleanup_count != 1 || runtime_after_exit.file_table.count() != 0
                         {
                             serial_write(b"NORTHSTAR_KERNEL_FAIL fs_exit_cleanup_state\r\n");
@@ -4976,7 +5004,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             }
         }
         SYS_BRK => {
-            let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+            let mut runtime = runtime_task(index);
             let previous = runtime.heap_break;
             let requested = frame.rdi;
             let mut status = b"invalid" as &[u8];
@@ -5395,11 +5423,8 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                             snapshot_size,
                         )
                     };
-                    frame.rax = if copy_to_user(index, frame.rdi, bytes) {
-                        0
-                    } else {
-                        ABI_BAD_ADDRESS
-                    } as u64;
+                    let copied = copy_to_user(index, frame.rdi, bytes);
+                    frame.rax = if copied { 0 } else { ABI_BAD_ADDRESS } as u64;
                 }
             }
             frame as *mut TrapFrame
@@ -5533,7 +5558,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                         frame.rax = ABI_INVALID_STATE as u64;
                         return frame as *mut TrapFrame;
                     };
-                    let mut child_runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[child_index] };
+                    let mut child_runtime = runtime_task(child_index);
                     if child_runtime.cr3 == 0 || child_runtime.owned_frames.count == 0 {
                         serial_write(b"NORTHSTAR_KERNEL_FAIL waited_child_missing_resources\r\n");
                         exit_qemu(0x11);
@@ -5614,7 +5639,7 @@ fn os_root_shell_network_authorized(index: usize, task_id: u32) -> bool {
     if index != 0 || index >= MAX_RUNTIME_TASKS {
         return false;
     }
-    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let runtime = runtime_task(index);
     if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
         return false;
     }
@@ -5632,7 +5657,7 @@ fn os_root_principal_network_authorized(index: usize, task_id: u32) -> bool {
     if index >= MAX_RUNTIME_TASKS {
         return false;
     }
-    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let runtime = runtime_task(index);
     if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
         return false;
     }
@@ -5650,7 +5675,7 @@ fn os_root_udp_api_authorized(index: usize, task_id: u32) -> bool {
     if index >= MAX_RUNTIME_TASKS {
         return false;
     }
-    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let runtime = runtime_task(index);
     if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
         return false;
     }
@@ -5687,7 +5712,7 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
         0
     };
     let index = current_index();
-    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    let mut runtime = runtime_task(index);
     if runtime.task_id.get() != task_id || task_id == ROOT_TASK_ID.get() {
         serial_write(b"NORTHSTAR_KERNEL_EXCEPTION invalid_faulting_task task=");
         serial_write_u32(task_id);
@@ -5776,7 +5801,7 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
     }
     #[cfg(northstar_fat16_user_abi_test)]
     if task_id == 2 {
-        let runtime_after_fault = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+        let runtime_after_fault = runtime_task(index);
         if fs_fault_cleanup_count != MAX_OPEN_FILES || runtime_after_fault.file_table.count() != 0 {
             serial_write(b"NORTHSTAR_KERNEL_FAIL fs_fault_cleanup_state\r\n");
             exit_qemu(0x11);
@@ -5803,6 +5828,10 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
         serial_write_hex(address);
         serial_write(b" error=");
         serial_write_hex(frame.error_code);
+        serial_write(b" rip=");
+        serial_write_hex(frame.rip);
+        serial_write(b" rsp=");
+        serial_write_hex(frame.rsp);
         serial_write(b"\r\n");
     }
     serial_write(b"NORTHSTAR_USER_FAULT task=");
@@ -5949,7 +5978,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         Some(tasks[1].task_id.get()),
         Outcome::Success,
     );
-    let fault_record = unsafe { addr_of!(RUNTIME_TASKS).read()[0].fault_record };
+    let fault_record = runtime_task(0).fault_record;
     let (expected_address, expected_error) = match env!("NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO") {
         "1" => (USER_BASE, 0x7),
         "2" => (USER_BASE + PAGE_SIZE as u64, 0x7),
@@ -6248,7 +6277,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
     let kernel = unsafe { kernel_mut() };
-    let root_task_id = unsafe { addr_of!(RUNTIME_TASKS).read()[0].task_id };
+    let root_task_id = runtime_task(0).task_id;
     let root_exited_successfully = kernel.task_record(root_task_id).is_some_and(|task| {
         task.principal_id == ROOT_PRINCIPAL_ID
             && task.state == TaskState::Exited
@@ -6621,7 +6650,7 @@ fn verify_frame_allocator_exhaustion(kernel: &mut Kernel) {
     let free_before = frame_allocator_mut().free_count();
     let partial_attempt = create_process_child(kernel, None);
     let free_after_partial = frame_allocator_mut().free_count();
-    let slot_empty = unsafe { addr_of!(RUNTIME_TASKS).read()[2].task_id == ROOT_TASK_ID };
+    let slot_empty = runtime_task(2).task_id == ROOT_TASK_ID;
     if partial_attempt.is_some()
         || free_after_partial != free_before
         || !slot_empty
@@ -6646,7 +6675,7 @@ fn verify_frame_allocator_exhaustion(kernel: &mut Kernel) {
     let exhausted_attempt = create_process_child(kernel, None);
     if exhausted_attempt.is_some()
         || frame_allocator_mut().free_count() != 0
-        || unsafe { addr_of!(RUNTIME_TASKS).read()[2].task_id != ROOT_TASK_ID }
+        || runtime_task(2).task_id != ROOT_TASK_ID
         || kernel.lookup_task_id(4).is_some()
     {
         serial_write(b"NORTHSTAR_KERNEL_FAIL frame_exhaustion_test\r\n");
@@ -6911,6 +6940,8 @@ extern "C" fn kernel_main() -> ! {
     initialize_frame_allocator();
     let (pci_functions, e1000_result) = unsafe { e1000::discover_and_initialize(map_pci_mmio) };
     report_pci_e1000(pci_functions, &e1000_result);
+    let network_timer_enabled =
+        cfg!(northstar_fat16_boot) && matches!(e1000_result.as_ref(), Ok(Some(_)));
     #[cfg(northstar_fat16_boot)]
     os_network::initialize(&e1000_result);
     #[cfg(northstar_udp_user_api_test)]
@@ -7075,10 +7106,16 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     install_tss_and_idt();
+    // Keep DHCP lifecycle work moving while every CPL3 task is blocked. PIT IRQs
+    // only wake/schedule; the idle loop performs network I/O with IRQs disabled.
     initialize_pic_pit(
-        cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test),
+        cfg!(northstar_timer_preemption_test)
+            || cfg!(northstar_idle_task_test)
+            || network_timer_enabled,
         cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
     );
+    #[cfg(northstar_fat16_boot)]
+    let _ = os_network::initialize_monotonic_clock();
     #[cfg(northstar_ata_pio_test)]
     run_ata_pio_boot_test(initialize_ata_primary_master());
     #[cfg(all(not(northstar_ata_pio_test), not(northstar_fat16_boot)))]
@@ -7127,7 +7164,7 @@ extern "C" fn kernel_main() -> ! {
         addr_of_mut!(KERNEL).write(MaybeUninit::new(kernel));
         addr_of_mut!(CURRENT_TASK_INDEX).write(first_task_index);
         addr_of_mut!(CURRENT_TASK_ID).write(first_task_id.get());
-        let first_entry = addr_of!(RUNTIME_TASKS).read()[first_task_index].user_entry;
+        let first_entry = runtime_task(first_task_index).user_entry;
         let frame = make_initial_frame(first_task_index, first_entry);
         let runtime = addr_of_mut!(RUNTIME_TASKS)
             .cast::<RuntimeTask>()
@@ -7144,7 +7181,7 @@ extern "C" fn kernel_main() -> ! {
     serial_write(b"NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=3 isolation=per_task_cr3 child_source=kernel_preloaded_elf64\r\n");
     #[cfg(not(any(northstar_process_lifecycle_test, northstar_user_fault_test)))]
     serial_write(b"NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=2 isolation=per_task_cr3\r\n");
-    let first_frame = unsafe { addr_of!(RUNTIME_TASKS).read()[first_task_index].saved_frame };
+    let first_frame = runtime_task(first_task_index).saved_frame;
     unsafe { enter_user_frame(first_frame) }
 }
 

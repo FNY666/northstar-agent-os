@@ -107,6 +107,9 @@ int main(void) {
     memset(&network_snapshot, 0, sizeof(network_snapshot));
     network_snapshot.version = NS_NETWORK_CONFIG_VERSION;
     network_snapshot.size_bytes = sizeof(network_snapshot);
+    network_snapshot.lease_seconds = 3600;
+    network_snapshot.lease_seconds_remaining = 3600;
+    network_snapshot.dhcp_state = NS_DHCP_STATE_BOUND;
     network_snapshot.flags = NS_NETWORK_CONFIG_CONFIGURED
                            | NS_NETWORK_CONFIG_HAS_DNS
                            | NS_NETWORK_CONFIG_SOURCE_DHCP;
@@ -132,6 +135,14 @@ int main(void) {
     network_snapshot.flags = NS_NETWORK_CONFIG_CONFIGURED
                            | NS_NETWORK_CONFIG_HAS_DNS
                            | NS_NETWORK_CONFIG_SOURCE_DHCP;
+    network_snapshot.lease_seconds_remaining = 0;
+    network_snapshot.dhcp_state = NS_DHCP_STATE_EXPIRED;
+    result = ns_dns_resolve_a(valid_name, address);
+    if (result != -6 || open_count != opened_before || close_count != 0) {
+        return fail("expired_lease_returns_before_socket_open");
+    }
+    network_snapshot.lease_seconds_remaining = 3600;
+    network_snapshot.dhcp_state = NS_DHCP_STATE_BOUND;
 
     address[0] = 0xaa;
     address[1] = 0xbb;
@@ -162,6 +173,6 @@ int main(void) {
         return fail("hostname_bound_rejects_before_socket_open");
     }
 
-    printf("NORTHSTAR_USER_DNS_RESOLVER_HOST_OK no_config_no_socket=1 no_dns_no_socket=1 close_error_visible=1 output_untouched=1 success=1 hostname_bound=1\n");
+    printf("NORTHSTAR_USER_DNS_RESOLVER_HOST_OK no_config_no_socket=1 no_dns_no_socket=1 expired_lease_no_socket=1 close_error_visible=1 output_untouched=1 success=1 hostname_bound=1\n");
     return 0;
 }

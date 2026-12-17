@@ -75,7 +75,12 @@ def dhcp_options(packet: bytes) -> dict[int, bytes]:
 def make_dhcp_reply(request: bytes, kind: int, *, xid_delta: int = 0,
                     server_identifier: bytes = SERVER_IP,
                     malformed_mask: bool = False,
-                    include_dns: bool = True) -> bytes:
+                    include_dns: bool = True,
+                    lease_seconds: int = 3600,
+                    renewal_seconds: int | None = None,
+                    rebinding_seconds: int | None = None,
+                    gateway: bytes = SERVER_IP,
+                    dns_server: bytes = SERVER_IP) -> bytes:
     packet = bytearray(300)
     packet[0:3] = bytes((2, 1, 6))
     xid = (int.from_bytes(request[4:8], "big") + xid_delta) & 0xffffffff
@@ -89,15 +94,20 @@ def make_dhcp_reply(request: bytes, kind: int, *, xid_delta: int = 0,
     def option(code: int, value: bytes):
         options.extend((code, len(value)))
         options.extend(value)
+    requested_options = set(dhcp_options(request).get(55, b""))
     option(53, bytes((kind,)))
     option(54, server_identifier)
     if kind != 6:
         option(1, bytes((255, 255, 0)) if malformed_mask else MASK)
         if not malformed_mask:
-            option(3, SERVER_IP)
+            option(3, gateway)
         if include_dns:
-            option(6, SERVER_IP + bytes((8, 8, 8, 8)))
-        option(51, (3600).to_bytes(4, "big"))
+            option(6, dns_server + bytes((8, 8, 8, 8)))
+        option(51, lease_seconds.to_bytes(4, "big"))
+        if renewal_seconds is not None and 58 in requested_options:
+            option(58, renewal_seconds.to_bytes(4, "big"))
+        if rebinding_seconds is not None and 59 in requested_options:
+            option(59, rebinding_seconds.to_bytes(4, "big"))
     options.append(255)
     packet[240:240 + len(options)] = options
     return bytes(packet)
@@ -112,11 +122,16 @@ class DhcpSocketPeer:
     """
 
     def __init__(self, connection: socket.socket, mode: str = "normal", dns_mode: str = "normal",
-                 include_dns: bool = True):
+                 include_dns: bool = True, *, lease_seconds: int = 3600,
+                 renewal_seconds: int | None = None,
+                 rebinding_seconds: int | None = None):
         self.connection = connection
         self.mode = mode
         self.dns_mode = dns_mode
         self.include_dns = include_dns
+        self.lease_seconds = lease_seconds
+        self.renewal_seconds = renewal_seconds
+        self.rebinding_seconds = rebinding_seconds
         self.connection.settimeout(0.5)
         self._stop = threading.Event()
         self._send_lock = threading.Lock()
@@ -124,6 +139,9 @@ class DhcpSocketPeer:
         self._event_lock = threading.Lock()
         self.discover_count = 0
         self.request_count = 0
+        self.dhcp_lifecycle_requests: list[dict[str, object]] = []
+        self.dora_option_traces: list[dict[str, object]] = []
+        self.lifecycle_ack_count = 0
         self.client_mac: bytes | None = None
         self.received_udp: list[tuple[bytes, int, int, bytes]] = []
         self.dns_queries: list[bytes] = []
@@ -222,7 +240,7 @@ class DhcpSocketPeer:
                 return
             udp_payload = payload[8:udp_length]
             if source_port == 68 and destination_port == 67:
-                self._handle_dhcp(udp_payload)
+                self._handle_dhcp(udp_payload, source_ip, destination_ip, source_mac, frame[:6])
             elif source_port == 53000 and destination_port == 53:
                 self._handle_dns(udp_payload, source_ip, destination_ip, source_mac)
             elif destination_port in (9000, 9003):
@@ -240,11 +258,80 @@ class DhcpSocketPeer:
             elif payload[0] == 0 and payload[1] == 0:
                 self._event("icmp_echo_reply").set()
 
-    def _handle_dhcp(self, request: bytes):
+    def _handle_dhcp(self, request: bytes, source_ip: bytes,
+                     destination_ip: bytes, source_mac: bytes,
+                     destination_mac: bytes):
         if len(request) < 240:
             return
         options = dhcp_options(request)
         kind = options.get(53, b"\x00")
+        if self.mode in ("lifecycle-ack-nak", "lifecycle-silent"):
+            if kind == b"\x01":
+                self.discover_count += 1
+                self._event("discover").set()
+                self._send_dhcp(
+                    request,
+                    make_dhcp_reply(
+                        request, 2, include_dns=self.include_dns,
+                        lease_seconds=self.lease_seconds,
+                        renewal_seconds=self.renewal_seconds,
+                        rebinding_seconds=self.rebinding_seconds,
+                    ),
+                )
+            elif kind == b"\x03":
+                self.request_count += 1
+                self._event("request").set()
+                if request[12:16] == bytes(4):
+                    self._send_dhcp(
+                        request,
+                        make_dhcp_reply(
+                            request, 5, include_dns=self.include_dns,
+                            lease_seconds=self.lease_seconds,
+                            renewal_seconds=self.renewal_seconds,
+                            rebinding_seconds=self.rebinding_seconds,
+                        ),
+                    )
+                else:
+                    broadcast = destination_ip == bytes((255, 255, 255, 255))
+                    event = {
+                        "time": time.monotonic(),
+                        "phase": "rebind" if broadcast else "renew",
+                        "source_ip": source_ip,
+                        "destination_ip": destination_ip,
+                        "source_mac": source_mac,
+                        "destination_mac": destination_mac,
+                        "ciaddr": request[12:16],
+                        "flags": int.from_bytes(request[10:12], "big"),
+                        "xid": int.from_bytes(request[4:8], "big"),
+                        "options": options,
+                    }
+                    self.dhcp_lifecycle_requests.append(event)
+                    self._event(f"lifecycle_{event['phase']}").set()
+                    self.send_udp(CLIENT_IP, 9001, b"lifecycle-tick")
+                    if self.mode == "lifecycle-ack-nak":
+                        if event["phase"] == "renew" and self.lifecycle_ack_count == 0:
+                            self.lifecycle_ack_count += 1
+                            time.sleep(0.08)
+                            packet = make_dhcp_reply(
+                                request, 5, include_dns=True, lease_seconds=600,
+                                renewal_seconds=4, rebinding_seconds=30,
+                                gateway=bytes((10, 55, 0, 2)),
+                                dns_server=bytes((10, 55, 0, 2)),
+                            )
+                            self._send_dhcp(
+                                request, packet, destination_ip=CLIENT_IP,
+                                destination_mac=source_mac,
+                            )
+                            self.send_udp(CLIENT_IP, 9001, b"renewal-ack-tick")
+                            self._event("lifecycle_ack").set()
+                        elif event["phase"] == "rebind":
+                            time.sleep(0.08)
+                            self._send_dhcp(
+                                request,
+                                make_dhcp_reply(request, 6),
+                            )
+                            self._event("lifecycle_nak").set()
+            return
         if kind == b"\x01":
             self.discover_count += 1
             self._event("discover").set()
@@ -324,9 +411,23 @@ class DhcpSocketPeer:
         frame = udp_frame(SERVER_MAC, source_mac, SERVER_IP, source_ip, 53, 53000, bytes(response))
         self.send_frame(frame)
 
-    def _send_dhcp(self, request: bytes, packet: bytes):
-        mac = request[28:34]
-        frame = udp_frame(SERVER_MAC, BROADCAST_MAC, SERVER_IP, bytes((255, 255, 255, 255)), 67, 68, packet)
+    def _send_dhcp(self, request: bytes, packet: bytes, *,
+                   destination_ip: bytes | None = None,
+                   destination_mac: bytes | None = None):
+        request_options = dhcp_options(request)
+        request_type = request_options.get(53)
+        if request_type in (b"\x01", b"\x03") and request[12:16] == bytes(4):
+            response_options = dhcp_options(packet)
+            self.dora_option_traces.append({
+                "message_type": request_type[0],
+                "parameter_request_list": request_options.get(55, b""),
+                "reply_timers": tuple(code for code in (58, 59) if code in response_options),
+            })
+        destination_ip = destination_ip or bytes((255, 255, 255, 255))
+        destination_mac = destination_mac or BROADCAST_MAC
+        frame = udp_frame(
+            SERVER_MAC, destination_mac, SERVER_IP, destination_ip, 67, 68, packet,
+        )
         # DHCP broadcast is link-layer broadcast regardless of whether packet body was valid.
         self.send_frame(frame)
 
