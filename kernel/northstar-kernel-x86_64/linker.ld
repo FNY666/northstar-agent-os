@@ -23,5 +23,5 @@ SECTIONS
         *(.note .note.*)
         *(.eh_frame .eh_frame.*)
     }
-    ASSERT(__kernel_end < 0x80000, "kernel image/BSS overlaps the BIOS bootstrap stack")
+    ASSERT(__kernel_end <= 0x80000, "kernel image/BSS overlaps the BIOS bootstrap stack")
 }

@@ -6,6 +6,7 @@ TARGET=x86_64-unknown-none
 COMPAT_BUILD=${NORTHSTAR_COMPAT_BUILD:-0}
 E1000_TEST=${NORTHSTAR_E1000_TEST:-0}
 TCP_USER_API_TEST=${NORTHSTAR_TCP_USER_API_TEST:-0}
+UDP_USER_API_TEST=${NORTHSTAR_UDP_USER_API_TEST:-0}
 case "$COMPAT_BUILD" in
   0|1) ;;
   *) echo "NORTHSTAR_COMPAT_BUILD must be 0 or 1" >&2; exit 1 ;;
@@ -18,6 +19,14 @@ case "$TCP_USER_API_TEST" in
   0|1) ;;
   *) echo "NORTHSTAR_TCP_USER_API_TEST must be 0 or 1" >&2; exit 1 ;;
 esac
+case "$UDP_USER_API_TEST" in
+  0|1) ;;
+  *) echo "NORTHSTAR_UDP_USER_API_TEST must be 0 or 1" >&2; exit 1 ;;
+esac
+if [ "$TCP_USER_API_TEST" = 1 ] && [ "$UDP_USER_API_TEST" = 1 ]; then
+  echo "TCP and UDP user API tests cannot be combined" >&2
+  exit 1
+fi
 if [ "$E1000_TEST" = 1 ]; then
   E1000_SCENARIO=${NORTHSTAR_E1000_TEST_SCENARIO:-pair}
   case "$E1000_SCENARIO" in
@@ -30,7 +39,8 @@ if [ "$COMPAT_BUILD" != 1 ]; then
   if [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
     || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_SERIAL_CONSOLE:-0}" = 1 ] \
-    || [ "$TCP_USER_API_TEST" = 1 ]; then
+    || [ "$TCP_USER_API_TEST" = 1 ] \
+    || [ "$UDP_USER_API_TEST" = 1 ]; then
     ROOT_SHELL_BUILD=1
   elif [ "${NORTHSTAR_FAT16_TEST+x}" = x ] \
     || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
@@ -275,9 +285,20 @@ if [ "$ROOT_SHELL_BUILD" = 1 ]; then
     ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
       -o "$TCP_CHILD_ELF" "$TCP_CHILD_OBJ"
   fi
+  UDP_CHILD_ELF=
+  if [ "$UDP_USER_API_TEST" = 1 ]; then
+    UDP_CHILD_OBJ="$BUILD_DIR/user-task-udp-api-child.o"
+    UDP_CHILD_ELF="$BUILD_DIR/northstar-udp-api-child.elf"
+    as --64 "$ROOT/src/user_task_udp_api_child.S" -o "$UDP_CHILD_OBJ"
+    ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+      -o "$UDP_CHILD_ELF" "$UDP_CHILD_OBJ"
+  fi
   set -- "$ROOT_DISK" "$USER_ELF" "$CHILD_ELF"
   if [ -n "$TCP_CHILD_ELF" ]; then
     set -- "$@" "$TCP_CHILD_ELF"
+  fi
+  if [ -n "$UDP_CHILD_ELF" ]; then
+    set -- "$@" "$UDP_CHILD_ELF"
   fi
   python3 - "$@" <<'PY'
 from pathlib import Path
@@ -291,8 +312,9 @@ files = [
     (b"INIT    ELF", init_path.read_bytes()),
     (b"CHILD   ELF", child_path.read_bytes()),
 ]
-if len(arguments) == 4:
-    files.append((b"TCPCHILDELF", arguments[3].read_bytes()))
+for child_elf in arguments[3:]:
+    child_name = b"UDPCHILDELF" if "udp" in child_elf.name.lower() else b"TCPCHILDELF"
+    files.append((child_name, child_elf.read_bytes()))
 files.append((b"README  TXT", b"Northstar OS_ROOT FAT16 volume.\r\n"))
 if any(not data for _, data in files):
     raise SystemExit("root volume files must not be empty")

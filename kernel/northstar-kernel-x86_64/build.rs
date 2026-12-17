@@ -96,6 +96,15 @@ fn main() {
     if tcp_user_api_test && (compat_build || !serial_shell_requested) {
         panic!("NORTHSTAR_TCP_USER_API_TEST requires the standard FAT16 OS_ROOT shell build");
     }
+    let udp_user_api_test = env::var("NORTHSTAR_UDP_USER_API_TEST").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_UDP_USER_API_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_UDP_USER_API_TEST must be 0 or 1");
+        }
+    }
+    if udp_user_api_test && (compat_build || !serial_shell_requested || tcp_user_api_test) {
+        panic!("NORTHSTAR_UDP_USER_API_TEST requires the standard FAT16 OS_ROOT shell build");
+    }
     let runtime_test_build = timer_test
         || idle_test
         || process_lifecycle_test
@@ -110,7 +119,8 @@ fn main() {
         || ata_pio_test.is_some()
         || fat16_test.is_some()
         || fat16_user_abi_test
-        || fat16_process_test;
+        || fat16_process_test
+        || udp_user_api_test;
     if bios_large_kernel_test && (compat_build || runtime_test_build) {
         panic!("NORTHSTAR_BIOS_LARGE_KERNEL_TEST requires the default OS_ROOT shell build");
     }
@@ -283,6 +293,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_CONSOLE");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_TCP_USER_API_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_UDP_USER_API_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_BOOT");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_COMPAT_BUILD");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
@@ -304,6 +315,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_shell)");
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_console)");
     println!("cargo:rustc-check-cfg=cfg(northstar_tcp_user_api_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_udp_user_api_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_boot)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
@@ -378,6 +390,9 @@ fn main() {
     }
     if tcp_user_api_test {
         println!("cargo:rustc-cfg=northstar_tcp_user_api_test");
+    }
+    if udp_user_api_test {
+        println!("cargo:rustc-cfg=northstar_udp_user_api_test");
     }
     println!(
         "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",

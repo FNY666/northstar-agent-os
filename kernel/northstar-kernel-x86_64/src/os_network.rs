@@ -34,10 +34,16 @@ const TCP_RETRY_POLL_LIMIT: u32 = 10_000_000;
 const TCP_MAX_RETRANSMISSIONS: u8 = 3;
 const TCP_CLOSE_POLL_LIMIT: u32 = 40_000_000;
 const TCP_LOCAL_PORT_BASE: u16 = 49_152;
+const USER_UDP_SEND_POLL_LIMIT: usize = 20_000_000;
+const USER_UDP_POLL_LIMIT: usize = 20_000_000;
 const USER_TCP_SOCKET_COUNT: usize = 2;
 const USER_TCP_HANDLE_MAGIC: u64 = 0x4e53_0000_0000_0000;
 const USER_TCP_HANDLE_GENERATION_MASK: u64 = 0x0000_00ff_ffff_ffff;
 const USER_TCP_LISTENER_HANDLE_TAG: u64 = 0x80;
+const USER_UDP_SOCKET_COUNT: usize = 2;
+const USER_UDP_HANDLE_MAGIC: u64 = 0x4e55_0000_0000_0000;
+const USER_UDP_HANDLE_GENERATION_MASK: u64 = 0x0000_00ff_ffff_ffff;
+const USER_UDP_MAX_DATAGRAM_BYTES: usize = 512;
 const PING_IDENTIFIER_PREFIX: u16 = 0x4e00;
 const PING_PAYLOAD: &[u8; 16] = b"NORTHSTAR-PING!!";
 
@@ -226,6 +232,46 @@ impl UserTcpListener {
 static mut USER_TCP_SOCKETS: [UserTcpSocket; USER_TCP_SOCKET_COUNT] =
     [UserTcpSocket::new(), UserTcpSocket::new()];
 static mut USER_TCP_LISTENER: UserTcpListener = UserTcpListener::new();
+
+#[derive(Clone, Copy)]
+struct UserUdpSocket {
+    owner_task: u32,
+    handle: u64,
+    generation: u64,
+    in_use: bool,
+    bound: bool,
+    local_ip: [u8; 4],
+    local_port: u16,
+    datagram_ready: bool,
+    source_ip: [u8; 4],
+    source_port: u16,
+    datagram_length: usize,
+    datagram_stored_length: usize,
+    datagram_payload: [u8; USER_UDP_MAX_DATAGRAM_BYTES],
+}
+
+impl UserUdpSocket {
+    const fn new() -> Self {
+        Self {
+            owner_task: 0,
+            handle: 0,
+            generation: 0,
+            in_use: false,
+            bound: false,
+            local_ip: [0; 4],
+            local_port: 0,
+            datagram_ready: false,
+            source_ip: [0; 4],
+            source_port: 0,
+            datagram_length: 0,
+            datagram_stored_length: 0,
+            datagram_payload: [0; USER_UDP_MAX_DATAGRAM_BYTES],
+        }
+    }
+}
+
+static mut USER_UDP_SOCKETS: [UserUdpSocket; USER_UDP_SOCKET_COUNT] =
+    [UserUdpSocket::new(), UserUdpSocket::new()];
 
 struct PendingUdpDatagram {
     ready: bool,
@@ -772,6 +818,378 @@ pub fn tcp_echo(index: usize, address: u64) -> i64 {
 /// Accept one bounded kernel-owned TCP/IPv4 echo connection on behalf of OS_ROOT.
 pub fn tcp_serve(index: usize, address: u64) -> i64 {
     tcp_server::serve(index, address)
+}
+
+fn user_udp_socket(index: usize) -> &'static UserUdpSocket {
+    unsafe {
+        &(*addr_of!(USER_UDP_SOCKETS)
+            .cast::<UserUdpSocket>()
+            .add(index))
+    }
+}
+
+fn user_udp_socket_mut(index: usize) -> &'static mut UserUdpSocket {
+    unsafe {
+        &mut (*addr_of_mut!(USER_UDP_SOCKETS)
+            .cast::<UserUdpSocket>()
+            .add(index))
+    }
+}
+
+fn user_udp_socket_index(owner_task: u32, handle: u64) -> Result<usize, i64> {
+    let slots = unsafe { &*addr_of!(USER_UDP_SOCKETS) };
+    let Some(index) = slots
+        .iter()
+        .position(|slot| slot.in_use && slot.handle == handle)
+    else {
+        return Err(ERROR_BAD_DESCRIPTOR);
+    };
+    if slots[index].owner_task != owner_task {
+        return Err(ERROR_BAD_DESCRIPTOR);
+    }
+    Ok(index)
+}
+
+fn user_udp_next_generation(previous: u64) -> u64 {
+    let next = (previous & USER_UDP_HANDLE_GENERATION_MASK) + 1;
+    if next > USER_UDP_HANDLE_GENERATION_MASK {
+        1
+    } else {
+        next
+    }
+}
+
+/// Reserve one of two kernel-owned UDP datagram slots for this task.
+pub fn udp_socket_open(owner_task: u32) -> i64 {
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        return ERROR_NO_DEVICE;
+    }
+    let Some(index) = (0..USER_UDP_SOCKET_COUNT).find(|index| !user_udp_socket(*index).in_use)
+    else {
+        return ERROR_TOO_MANY_OPEN_FILES;
+    };
+    let generation = user_udp_next_generation(user_udp_socket(index).generation);
+    let handle = USER_UDP_HANDLE_MAGIC | (generation << 8) | (index as u64 + 1);
+    *user_udp_socket_mut(index) = UserUdpSocket {
+        owner_task,
+        handle,
+        generation,
+        in_use: true,
+        ..UserUdpSocket::new()
+    };
+    crate::serial_write(b"NORTHSTAR_NET_UDP_USER_OPEN task=");
+    crate::serial_write_u32(owner_task);
+    crate::serial_write(b" slot=");
+    crate::serial_write_u32(index as u32);
+    crate::serial_write(b" handle=");
+    crate::serial_write_hex(handle);
+    crate::serial_write(b"\r\n");
+    handle as i64
+}
+
+/// Bind a task-owned UDP handle to the local address and one nonzero port.
+pub fn udp_socket_bind(owner_task: u32, handle: u64, requested_ip: [u8; 4], port: u16) -> i64 {
+    let index = match user_udp_socket_index(owner_task, handle) {
+        Ok(index) => index,
+        Err(error) => return error,
+    };
+    if port == 0 {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        return ERROR_NO_DEVICE;
+    }
+    if user_udp_socket(index).bound {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    let local_ip = unsafe { network_stack_mut().local_ip() };
+    if requested_ip != [0; 4] && requested_ip != local_ip {
+        return ERROR_ADDRESS_NOT_AVAILABLE;
+    }
+    if (0..USER_UDP_SOCKET_COUNT).any(|other| {
+        other != index
+            && user_udp_socket(other).in_use
+            && user_udp_socket(other).bound
+            && user_udp_socket(other).local_port == port
+    }) {
+        return ERROR_ADDRESS_IN_USE;
+    }
+    let socket = user_udp_socket_mut(index);
+    socket.bound = true;
+    socket.local_ip = local_ip;
+    socket.local_port = port;
+    crate::serial_write(b"NORTHSTAR_NET_UDP_USER_BIND task=");
+    crate::serial_write_u32(owner_task);
+    crate::serial_write(b" local=");
+    write_ipv4(local_ip);
+    crate::serial_write(b" port=");
+    crate::serial_write_u32(port as u32);
+    crate::serial_write(b"\r\n");
+    0
+}
+
+/// Send one datagram through a bound task-owned socket. Payload bytes are already
+/// copied into a fixed kernel buffer by the syscall dispatcher.
+pub fn udp_socket_sendto(
+    owner_task: u32,
+    handle: u64,
+    target: [u8; 4],
+    destination_port: u16,
+    payload: &[u8],
+) -> i64 {
+    if payload.len() > USER_UDP_MAX_DATAGRAM_BYTES {
+        return ERROR_MESSAGE_TOO_LARGE;
+    }
+    if target == [0; 4] || (224..=239).contains(&target[0]) || destination_port == 0 {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    let index = match user_udp_socket_index(owner_task, handle) {
+        Ok(index) => index,
+        Err(error) => return error,
+    };
+    if !user_udp_socket(index).bound {
+        return ERROR_INVALID_ARGUMENT;
+    }
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        return ERROR_NO_DEVICE;
+    }
+    let local_ip = user_udp_socket(index).local_ip;
+    let local_port = user_udp_socket(index).local_port;
+    let is_broadcast =
+        target == [255; 4] || target == unsafe { network_stack_mut().broadcast_ip() };
+    let next_hop = if is_broadcast {
+        target
+    } else {
+        match unsafe { network_stack_mut().route_next_hop(target) } {
+            Ok(next_hop) => next_hop,
+            Err(_) => return ERROR_NETWORK_UNREACHABLE,
+        }
+    };
+    crate::serial_write(b"NORTHSTAR_NET_UDP_USER_SEND_START task=");
+    crate::serial_write_u32(owner_task);
+    crate::serial_write(b" src=");
+    write_ipv4(local_ip);
+    crate::serial_write(b" dst=");
+    write_ipv4(target);
+    crate::serial_write(b" src_port=");
+    crate::serial_write_u32(local_port as u32);
+    crate::serial_write(b" dst_port=");
+    crate::serial_write_u32(destination_port as u32);
+    crate::serial_write(b" bytes=");
+    crate::serial_write_u32(payload.len() as u32);
+    crate::serial_write(b"\r\n");
+
+    let mut arp_requests = 0usize;
+    for poll in 0..USER_UDP_SEND_POLL_LIMIT {
+        let resolved =
+            is_broadcast || unsafe { network_stack_mut().arp_lookup(next_hop).is_some() };
+        if !resolved && poll % ARP_RETRY_POLLS == 0 && arp_requests < MAX_ARP_REQUESTS {
+            let length = match unsafe {
+                network_stack_mut().build_arp_request(next_hop, &mut *addr_of_mut!(TRANSMIT_BUFFER))
+            } {
+                Ok(length) => length,
+                Err(_) => return ERROR_IO,
+            };
+            if let Err(error) =
+                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+            {
+                report_udp_io_error(error);
+                return ERROR_IO;
+            }
+            arp_requests += 1;
+        }
+        if let Err(error) = poll_once() {
+            report_udp_io_error(error);
+            return ERROR_IO;
+        }
+        if is_broadcast || unsafe { network_stack_mut().arp_lookup(next_hop).is_some() } {
+            let length = match unsafe {
+                network_stack_mut().build_udp_datagram(
+                    target,
+                    local_port,
+                    destination_port,
+                    payload,
+                    &mut *addr_of_mut!(TRANSMIT_BUFFER),
+                )
+            } {
+                Ok(length) => length,
+                Err(network::ProtocolError::PayloadTooLarge)
+                | Err(network::ProtocolError::OutputBufferTooSmall) => {
+                    return ERROR_MESSAGE_TOO_LARGE;
+                }
+                Err(_) => return ERROR_IO,
+            };
+            if let Err(error) =
+                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+            {
+                report_udp_io_error(error);
+                return ERROR_IO;
+            }
+            crate::serial_write(b"NORTHSTAR_NET_UDP_USER_SENT bytes=");
+            crate::serial_write_u32(payload.len() as u32);
+            crate::serial_write(b" checksum=valid\r\n");
+            return payload.len() as i64;
+        }
+        core::hint::spin_loop();
+    }
+    crate::serial_write(b"NORTHSTAR_NET_UDP_USER_SEND_TIMEOUT dst=");
+    write_ipv4(target);
+    crate::serial_write(b" polls=");
+    crate::serial_write_u32(USER_UDP_SEND_POLL_LIMIT as u32);
+    crate::serial_write(b"\r\n");
+    ERROR_TIMEOUT
+}
+
+/// Receive one datagram from a bounded per-socket kernel queue. Oversized messages
+/// are consumed and reported as EMSGSIZE without copying a partial payload.
+pub fn udp_socket_receivefrom(
+    owner_task: u32,
+    handle: u64,
+    output: &mut [u8],
+) -> Result<([u8; 4], u16, usize), i64> {
+    if output.is_empty() {
+        return Err(ERROR_INVALID_ARGUMENT);
+    }
+    if output.len() > USER_UDP_MAX_DATAGRAM_BYTES {
+        return Err(ERROR_MESSAGE_TOO_LARGE);
+    }
+    let index = user_udp_socket_index(owner_task, handle)?;
+    if !user_udp_socket(index).bound {
+        return Err(ERROR_INVALID_ARGUMENT);
+    }
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        return Err(ERROR_NO_DEVICE);
+    }
+    for _ in 0..USER_UDP_POLL_LIMIT {
+        if user_udp_socket(index).datagram_ready {
+            let socket = user_udp_socket(index);
+            let original_length = socket.datagram_length;
+            if original_length > output.len()
+                || original_length > USER_UDP_MAX_DATAGRAM_BYTES
+                || socket.datagram_stored_length != original_length
+            {
+                let socket = user_udp_socket_mut(index);
+                socket.datagram_ready = false;
+                socket.datagram_length = 0;
+                socket.datagram_stored_length = 0;
+                crate::serial_write(b"NORTHSTAR_NET_UDP_USER_TRUNCATED task=");
+                crate::serial_write_u32(owner_task);
+                crate::serial_write(b" port=");
+                crate::serial_write_u32(socket.local_port as u32);
+                crate::serial_write(b" bytes=");
+                crate::serial_write_u32(original_length as u32);
+                crate::serial_write(b" capacity=");
+                crate::serial_write_u32(output.len() as u32);
+                crate::serial_write(b"\r\n");
+                return Err(ERROR_MESSAGE_TOO_LARGE);
+            }
+            let source_ip = socket.source_ip;
+            let source_port = socket.source_port;
+            let length = socket.datagram_stored_length;
+            output[..length].copy_from_slice(&socket.datagram_payload[..length]);
+            let socket = user_udp_socket_mut(index);
+            socket.datagram_ready = false;
+            socket.datagram_length = 0;
+            socket.datagram_stored_length = 0;
+            crate::serial_write(b"NORTHSTAR_NET_UDP_USER_RX task=");
+            crate::serial_write_u32(owner_task);
+            crate::serial_write(b" src=");
+            write_ipv4(source_ip);
+            crate::serial_write(b" src_port=");
+            crate::serial_write_u32(source_port as u32);
+            crate::serial_write(b" dst_port=");
+            crate::serial_write_u32(socket.local_port as u32);
+            crate::serial_write(b" bytes=");
+            crate::serial_write_u32(length as u32);
+            crate::serial_write(b" checksum=valid\r\n");
+            return Ok((source_ip, source_port, length));
+        }
+        if let Err(error) = poll_once() {
+            report_udp_io_error(error);
+            return Err(ERROR_IO);
+        }
+        core::hint::spin_loop();
+    }
+    crate::serial_write(b"NORTHSTAR_NET_UDP_USER_RECV_TIMEOUT task=");
+    crate::serial_write_u32(owner_task);
+    crate::serial_write(b" port=");
+    crate::serial_write_u32(user_udp_socket(index).local_port as u32);
+    crate::serial_write(b" polls=");
+    crate::serial_write_u32(USER_UDP_POLL_LIMIT as u32);
+    crate::serial_write(b"\r\n");
+    Err(ERROR_TIMEOUT)
+}
+
+/// Close one task-owned datagram handle and release its fixed slot.
+pub fn udp_socket_close(owner_task: u32, handle: u64) -> i64 {
+    let index = match user_udp_socket_index(owner_task, handle) {
+        Ok(index) => index,
+        Err(error) => return error,
+    };
+    let generation = user_udp_socket(index).generation;
+    *user_udp_socket_mut(index) = UserUdpSocket {
+        generation,
+        ..UserUdpSocket::new()
+    };
+    crate::serial_write(b"NORTHSTAR_NET_UDP_USER_CLOSE task=");
+    crate::serial_write_u32(owner_task);
+    crate::serial_write(b" slot=");
+    crate::serial_write_u32(index as u32);
+    crate::serial_write(b"\r\n");
+    0
+}
+
+/// Release all UDP handles and queued datagrams owned by an exiting/faulted task.
+pub fn udp_socket_cleanup(owner_task: u32) {
+    let mut released = 0usize;
+    for index in 0..USER_UDP_SOCKET_COUNT {
+        if user_udp_socket(index).in_use && user_udp_socket(index).owner_task == owner_task {
+            let generation = user_udp_socket(index).generation;
+            *user_udp_socket_mut(index) = UserUdpSocket {
+                generation,
+                ..UserUdpSocket::new()
+            };
+            released += 1;
+        }
+    }
+    if released != 0 {
+        crate::serial_write(b"NORTHSTAR_NET_UDP_USER_CLEANUP task=");
+        crate::serial_write_u32(owner_task);
+        crate::serial_write(b" sockets=");
+        crate::serial_write_u32(released as u32);
+        crate::serial_write(b" slots_free=");
+        crate::serial_write_byte(if udp_user_api_slots_free() {
+            b'1'
+        } else {
+            b'0'
+        });
+        crate::serial_write(b"\r\n");
+    }
+}
+
+pub fn udp_user_api_slots_free() -> bool {
+    (0..USER_UDP_SOCKET_COUNT).all(|index| !user_udp_socket(index).in_use)
+}
+
+#[cfg(northstar_udp_user_api_test)]
+pub fn udp_user_api_handle_guard_test(owner_task: u32) -> bool {
+    let previous = unsafe { addr_of!(USER_UDP_SOCKETS).read() };
+    let handle = USER_UDP_HANDLE_MAGIC | (1 << 8) | 1;
+    *user_udp_socket_mut(0) = UserUdpSocket {
+        owner_task,
+        handle,
+        generation: 1,
+        in_use: true,
+        ..UserUdpSocket::new()
+    };
+    let wrong_owner_rejected =
+        user_udp_socket_index(owner_task.wrapping_add(1), handle) == Err(ERROR_BAD_DESCRIPTOR);
+    let forged_handle_rejected =
+        user_udp_socket_index(owner_task, handle ^ (1 << 16)) == Err(ERROR_BAD_DESCRIPTOR);
+    let generation_advances = user_udp_next_generation(1) == 2
+        && user_udp_next_generation(USER_UDP_HANDLE_GENERATION_MASK) == 1;
+    unsafe { addr_of_mut!(USER_UDP_SOCKETS).write(previous) };
+    wrong_owner_rejected && forged_handle_rejected && generation_advances
 }
 
 fn user_tcp_socket(index: usize) -> &'static UserTcpSocket {
@@ -2553,7 +2971,7 @@ fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
             };
             if active_dns_reply {
                 crate::serial_write(b"NORTHSTAR_NET_DNS_RX candidate=1\r\n");
-            } else {
+            } else if !queue_user_udp(length) {
                 queue_pending_udp(length);
             }
         }
@@ -2570,6 +2988,43 @@ fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
         }
     }
     Ok(Some((length, outcome.kind)))
+}
+
+fn queue_user_udp(frame_length: usize) -> bool {
+    let receive = unsafe { &*addr_of!(RECEIVE_BUFFER) };
+    let Some(frame) = receive.get(..frame_length) else {
+        return false;
+    };
+    let Ok(ipv4) = network::parse_ipv4_packet(&frame[network::ETHERNET_HEADER_BYTES..]) else {
+        return false;
+    };
+    let Ok(udp) = network::parse_udp_packet(ipv4.source, ipv4.destination, ipv4.payload) else {
+        return false;
+    };
+    let Some(index) = (0..USER_UDP_SOCKET_COUNT).find(|index| {
+        let socket = user_udp_socket(*index);
+        socket.in_use
+            && socket.bound
+            && socket.local_port == udp.destination_port
+            && socket.local_ip == ipv4.destination
+    }) else {
+        return false;
+    };
+    let socket = user_udp_socket_mut(index);
+    if socket.datagram_ready {
+        crate::serial_write(b"NORTHSTAR_NET_UDP_USER_QUEUE_DROP reason=one_slot_full port=");
+        crate::serial_write_u32(udp.destination_port as u32);
+        crate::serial_write(b"\r\n");
+        return true;
+    }
+    let stored_length = udp.payload.len().min(USER_UDP_MAX_DATAGRAM_BYTES);
+    socket.source_ip = ipv4.source;
+    socket.source_port = udp.source_port;
+    socket.datagram_length = udp.payload.len();
+    socket.datagram_stored_length = stored_length;
+    socket.datagram_payload[..stored_length].copy_from_slice(&udp.payload[..stored_length]);
+    socket.datagram_ready = true;
+    true
 }
 
 fn is_active_dns_reply_candidate(frame_length: usize, server: [u8; 4]) -> bool {

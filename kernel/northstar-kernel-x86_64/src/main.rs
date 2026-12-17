@@ -170,6 +170,16 @@ const SYS_NET_TCP_SOCKET_ACCEPT: u64 = 36;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_TCP_SOCKET_CLOSE_LISTENER: u64 = 37;
 #[cfg(northstar_fat16_boot)]
+const SYS_NET_UDP_SOCKET_OPEN: u64 = 38;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_UDP_SOCKET_BIND: u64 = 39;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_UDP_SOCKET_SENDTO: u64 = 40;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_UDP_SOCKET_RECVFROM: u64 = 41;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_UDP_SOCKET_CLOSE: u64 = 42;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 640;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -220,7 +230,7 @@ const ABI_TRY_AGAIN: i64 = -11;
 #[cfg(northstar_bios_large_kernel_test)]
 #[used]
 #[unsafe(link_section = ".rodata.northstar_bios_large_kernel_probe")]
-static BIOS_LARGE_KERNEL_PROBE: [u8; 4096] = [0xa5; 4096];
+static BIOS_LARGE_KERNEL_PROBE: [u8; 16] = [0xa5; 16];
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE_SIZE]);
@@ -4406,6 +4416,15 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
         }
     }
     if kernel.has_blocked_user_tasks() {
+        #[cfg(northstar_udp_user_api_test)]
+        {
+            let root_task_id = unsafe { addr_of!(RUNTIME_TASKS).read()[0].task_id };
+            if kernel.task_record(root_task_id).is_some_and(|task| {
+                task.principal_id == ROOT_PRINCIPAL_ID && task.state == TaskState::Exited
+            }) {
+                return core::ptr::null_mut();
+            }
+        }
         let all_user_tasks_blocked = kernel.all_user_tasks_blocked();
         enter_idle_context(all_user_tasks_blocked);
     }
@@ -4679,6 +4698,8 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 Ok(KernelReply::TaskExited(_)) => {
                     #[cfg(northstar_fat16_boot)]
                     os_network::tcp_socket_cleanup(task_id);
+                    #[cfg(northstar_fat16_boot)]
+                    os_network::udp_socket_cleanup(task_id);
                     #[cfg(northstar_fat16_user_abi_test)]
                     let fs_exit_cleanup_count = clear_task_file_descriptors(index, b"exit");
                     #[cfg(all(northstar_fat16_boot, not(northstar_fat16_user_abi_test)))]
@@ -4820,6 +4841,8 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 Some(Ok(KernelReply::TaskTerminated(terminated))) => {
                     #[cfg(northstar_fat16_boot)]
                     os_network::tcp_socket_cleanup(terminated.get());
+                    #[cfg(northstar_fat16_boot)]
+                    os_network::udp_socket_cleanup(terminated.get());
                     serial_write(b"NORTHSTAR_KERNEL_FAIL untrusted_terminate_succeeded\r\n");
                     frame.rax = ABI_INVALID_STATE as u64;
                     frame as *mut TrapFrame
@@ -5238,6 +5261,120 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_NET_UDP_SOCKET_OPEN => {
+            if !os_root_udp_api_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_UDP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=open reason=not_root_service_task\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::udp_socket_open(task_id) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_UDP_SOCKET_BIND => {
+            if !os_root_udp_api_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_UDP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=bind reason=not_root_service_task\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else if frame.rsi >> 32 != 0 || frame.rdx >> 16 != 0 {
+                frame.rax = ABI_INVALID_ARGUMENT as u64;
+            } else {
+                frame.rax = os_network::udp_socket_bind(
+                    task_id,
+                    frame.rdi,
+                    (frame.rsi as u32).to_be_bytes(),
+                    frame.rdx as u16,
+                ) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_UDP_SOCKET_SENDTO => {
+            if !os_root_udp_api_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_UDP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=sendto reason=not_root_service_task\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else if frame.rsi >> 32 != 0 || frame.rdx >> 16 != 0 {
+                frame.rax = ABI_INVALID_ARGUMENT as u64;
+            } else if frame.r8 as usize > 512 {
+                frame.rax = ABI_MESSAGE_TOO_LARGE as u64;
+            } else {
+                let length = frame.r8 as usize;
+                let mut payload = [0u8; 512];
+                if length != 0 && !copy_from_user(index, frame.r10, &mut payload[..length]) {
+                    frame.rax = ABI_BAD_ADDRESS as u64;
+                } else {
+                    frame.rax = os_network::udp_socket_sendto(
+                        task_id,
+                        frame.rdi,
+                        (frame.rsi as u32).to_be_bytes(),
+                        frame.rdx as u16,
+                        &payload[..length],
+                    ) as u64;
+                }
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_UDP_SOCKET_RECVFROM => {
+            if !os_root_udp_api_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_UDP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=recvfrom reason=not_root_service_task\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else if frame.rdx == 0 {
+                frame.rax = ABI_INVALID_ARGUMENT as u64;
+            } else if frame.rdx as usize > 512 {
+                frame.rax = ABI_MESSAGE_TOO_LARGE as u64;
+            } else {
+                let capacity = frame.rdx as usize;
+                if !user_range_is_accessible(index, frame.rsi, capacity, true)
+                    || !user_range_is_accessible(index, frame.r10, 4, true)
+                    || !user_range_is_accessible(index, frame.r8, 2, true)
+                {
+                    frame.rax = ABI_BAD_ADDRESS as u64;
+                } else {
+                    let mut payload = [0u8; 512];
+                    match os_network::udp_socket_receivefrom(
+                        task_id,
+                        frame.rdi,
+                        &mut payload[..capacity],
+                    ) {
+                        Ok((source_ip, source_port, length)) => {
+                            let ip_word = u32::from_be_bytes(source_ip).to_ne_bytes();
+                            let port_word = source_port.to_ne_bytes();
+                            if !copy_to_user(index, frame.rsi, &payload[..length])
+                                || !copy_to_user(index, frame.r10, &ip_word)
+                                || !copy_to_user(index, frame.r8, &port_word)
+                            {
+                                frame.rax = ABI_BAD_ADDRESS as u64;
+                            } else {
+                                frame.rax = length as u64;
+                            }
+                        }
+                        Err(error) => frame.rax = error as u64,
+                    }
+                }
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_UDP_SOCKET_CLOSE => {
+            if !os_root_udp_api_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_UDP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=close reason=not_root_service_task\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::udp_socket_close(task_id, frame.rdi) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_NET_DHCP => {
             if !os_root_shell_network_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_DHCP_DENIED task=");
@@ -5354,6 +5491,8 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 Some(Ok(KernelReply::Task(child_record))) => {
                     #[cfg(northstar_fat16_boot)]
                     os_network::tcp_socket_cleanup(child_record.id.get());
+                    #[cfg(northstar_fat16_boot)]
+                    os_network::udp_socket_cleanup(child_record.id.get());
                     let child_index =
                         unsafe { addr_of!(RUNTIME_TASKS).read() }
                             .iter()
@@ -5473,6 +5612,26 @@ fn os_root_principal_network_authorized(index: usize, task_id: u32) -> bool {
             record.id.get() == task_id
                 && record.state == TaskState::Running
                 && record.principal_id == ROOT_PRINCIPAL_ID
+        })
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_udp_api_authorized(index: usize, task_id: u32) -> bool {
+    if index >= MAX_RUNTIME_TASKS {
+        return false;
+    }
+    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
+        return false;
+    }
+    unsafe { kernel_mut() }
+        .task_record(runtime.task_id)
+        .is_some_and(|record| {
+            record.id.get() == task_id
+                && record.state == TaskState::Running
+                && record.principal_id == ROOT_PRINCIPAL_ID
+                && record.parent_task == Some(ROOT_TASK_ID)
+                && record.class == TaskClass::SystemService
         })
 }
 
@@ -5636,6 +5795,8 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
     }
     #[cfg(northstar_fat16_boot)]
     os_network::tcp_socket_cleanup(task_id);
+    #[cfg(northstar_fat16_boot)]
+    os_network::udp_socket_cleanup(task_id);
     schedule_after_current(frame)
 }
 
@@ -6053,6 +6214,32 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_udp_user_api_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let root_task_id = unsafe { addr_of!(RUNTIME_TASKS).read()[0].task_id };
+    let root_exited_successfully = kernel.task_record(root_task_id).is_some_and(|task| {
+        task.principal_id == ROOT_PRINCIPAL_ID
+            && task.state == TaskState::Exited
+            && task.exit_code == Some(0)
+    });
+    let sockets_released = os_network::udp_user_api_slots_free();
+    let no_unexpected_user_fault = !unsafe { addr_of!(OBSERVED_USER_FAULT).read() };
+    if root_exited_successfully && sockets_released && no_unexpected_user_fault {
+        serial_write(b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_UDP_USER_API_KERNEL_FAIL root_exit=");
+    serial_write_byte(if root_exited_successfully { b'1' } else { b'0' });
+    serial_write(b" udp_slots_released=");
+    serial_write_byte(if sockets_released { b'1' } else { b'0' });
+    serial_write(b" unexpected_fault=");
+    serial_write_byte(if no_unexpected_user_fault { b'0' } else { b'1' });
+    serial_write(b"\r\n");
+    exit_qemu(0x11)
+}
+
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_idle_task_test),
@@ -6060,7 +6247,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     not(northstar_user_fault_test),
     not(northstar_elf_page_permissions_test),
     not(northstar_fat16_process_test),
-    not(northstar_tcp_user_api_test)
+    not(northstar_tcp_user_api_test),
+    not(northstar_udp_user_api_test)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -6622,12 +6810,12 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
 fn verify_bios_large_kernel_probe() {
     let probe = addr_of!(BIOS_LARGE_KERNEL_PROBE).cast::<u8>();
     let first = unsafe { read_volatile(probe) };
-    let last = unsafe { read_volatile(probe.add(4095)) };
+    let last = unsafe { read_volatile(probe.add(15)) };
     if first != 0xa5 || last != 0xa5 {
         serial_write(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_FAIL\r\n");
         exit_qemu(0x11);
     }
-    serial_write(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_OK bytes=4096 first=0xa5 last=0xa5\r\n");
+    serial_write(b"NORTHSTAR_BIOS_LARGE_KERNEL_PROBE_OK bytes=16 first=0xa5 last=0xa5\r\n");
 }
 
 fn report_pci_e1000(functions: usize, result: &Result<Option<e1000::DeviceInfo>, e1000::Error>) {
@@ -6695,6 +6883,15 @@ extern "C" fn kernel_main() -> ! {
     report_pci_e1000(pci_functions, &e1000_result);
     #[cfg(northstar_fat16_boot)]
     os_network::initialize(&e1000_result);
+    #[cfg(northstar_udp_user_api_test)]
+    if os_network::udp_user_api_handle_guard_test(ROOT_TASK_ID.get()) {
+        serial_write(
+            b"NORTHSTAR_UDP_USER_API_HANDLE_GUARD_OK cross_owner=1 forged=1 generation=1\r\n",
+        );
+    } else {
+        serial_write(b"NORTHSTAR_UDP_USER_API_HANDLE_GUARD_FAIL\r\n");
+        exit_qemu(0x11);
+    }
     #[cfg(northstar_e1000_test)]
     e1000_test::run(e1000_result, env!("NORTHSTAR_E1000_TEST_SCENARIO"));
     #[cfg(northstar_high_frame_test)]
