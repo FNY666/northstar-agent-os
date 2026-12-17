@@ -87,6 +87,15 @@ fn main() {
         || env::var("NORTHSTAR_SERIAL_SHELL").ok().as_deref() == Some("1")
         || serial_console_value.as_deref() == Some("1");
     let serial_shell_requested = serial_console || serial_shell_test;
+    let tcp_user_api_test = env::var("NORTHSTAR_TCP_USER_API_TEST").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_TCP_USER_API_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_TCP_USER_API_TEST must be 0 or 1");
+        }
+    }
+    if tcp_user_api_test && (compat_build || !serial_shell_requested) {
+        panic!("NORTHSTAR_TCP_USER_API_TEST requires the standard FAT16 OS_ROOT shell build");
+    }
     let runtime_test_build = timer_test
         || idle_test
         || process_lifecycle_test
@@ -138,7 +147,9 @@ fn main() {
             scenario,
             "valid" | "bad_volume" | "invalid_path" | "missing_file" | "volume_oob" | "no_device"
         ) {
-            panic!("NORTHSTAR_FAT16_TEST must be valid, bad_volume, invalid_path, missing_file, volume_oob, or no_device");
+            panic!(
+                "NORTHSTAR_FAT16_TEST must be valid, bad_volume, invalid_path, missing_file, volume_oob, or no_device"
+            );
         }
     }
     if let Some(phase) = ata_pio_test.as_deref() {
@@ -171,7 +182,9 @@ fn main() {
         panic!("kernel runtime test builds are mutually exclusive");
     }
     let boot_source = manifest.join("src/boot.S");
-    let user_source = manifest.join(if fat16_user_abi_test {
+    let user_source = manifest.join(if tcp_user_api_test {
+        "src/user_tasks_tcp_api.S"
+    } else if fat16_user_abi_test {
         "src/user_tasks_fat16_abi.S"
     } else if fat16_process_test {
         "src/user_tasks_fat16_process.S"
@@ -269,6 +282,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_CONSOLE");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_TCP_USER_API_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_BOOT");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_COMPAT_BUILD");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
@@ -289,6 +303,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_process_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_shell)");
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_console)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_tcp_user_api_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_boot)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
@@ -360,6 +375,9 @@ fn main() {
     }
     if serial_shell && serial_console {
         println!("cargo:rustc-cfg=northstar_serial_console");
+    }
+    if tcp_user_api_test {
+        println!("cargo:rustc-cfg=northstar_tcp_user_api_test");
     }
     println!(
         "cargo:rustc-env=NORTHSTAR_PROCESS_CHILD_ELF={}",

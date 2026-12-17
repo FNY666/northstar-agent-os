@@ -7,6 +7,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
@@ -52,6 +53,7 @@ class EthernetRelay:
         self.window_clamp_side = None
         self.window_clamp = None
         self.tcp_events = []
+        self.arp_events = []
         self._did_drop_data = False
         self._did_duplicate_data = False
         self._did_out_of_order_data = False
@@ -271,6 +273,21 @@ class EthernetRelay:
 
         def forward(frame: bytes, *, injected: bool = False):
             self._record_tcp(source_side, frame, forwarded=True, injected=injected)
+            if len(frame) >= 42 and frame[12:14] == b"\x08\x06":
+                arp = frame[14:42]
+                event = (
+                    time.time(),
+                    source_side,
+                    int.from_bytes(arp[6:8], "big"),
+                    frame[6:12].hex(),
+                    frame[0:6].hex(),
+                    arp[8:14].hex(),
+                    arp[18:24].hex(),
+                    ".".join(str(octet) for octet in arp[14:18]),
+                    ".".join(str(octet) for octet in arp[24:28]),
+                )
+                with self.lock:
+                    self.arp_events.append(event)
             destination.sendall(struct.pack("!I", len(frame)) + frame)
 
         try:

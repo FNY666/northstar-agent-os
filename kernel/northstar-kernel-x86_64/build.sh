@@ -5,6 +5,7 @@ BUILD_DIR=${NORTHSTAR_KERNEL_BUILD_DIR:-"$ROOT/build"}
 TARGET=x86_64-unknown-none
 COMPAT_BUILD=${NORTHSTAR_COMPAT_BUILD:-0}
 E1000_TEST=${NORTHSTAR_E1000_TEST:-0}
+TCP_USER_API_TEST=${NORTHSTAR_TCP_USER_API_TEST:-0}
 case "$COMPAT_BUILD" in
   0|1) ;;
   *) echo "NORTHSTAR_COMPAT_BUILD must be 0 or 1" >&2; exit 1 ;;
@@ -12,6 +13,10 @@ esac
 case "$E1000_TEST" in
   0|1) ;;
   *) echo "NORTHSTAR_E1000_TEST must be 0 or 1" >&2; exit 1 ;;
+esac
+case "$TCP_USER_API_TEST" in
+  0|1) ;;
+  *) echo "NORTHSTAR_TCP_USER_API_TEST must be 0 or 1" >&2; exit 1 ;;
 esac
 if [ "$E1000_TEST" = 1 ]; then
   E1000_SCENARIO=${NORTHSTAR_E1000_TEST_SCENARIO:-pair}
@@ -24,7 +29,8 @@ ROOT_SHELL_BUILD=0
 if [ "$COMPAT_BUILD" != 1 ]; then
   if [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
     || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ] \
-    || [ "${NORTHSTAR_SERIAL_CONSOLE:-0}" = 1 ]; then
+    || [ "${NORTHSTAR_SERIAL_CONSOLE:-0}" = 1 ] \
+    || [ "$TCP_USER_API_TEST" = 1 ]; then
     ROOT_SHELL_BUILD=1
   elif [ "${NORTHSTAR_FAT16_TEST+x}" = x ] \
     || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
@@ -261,24 +267,39 @@ if [ "$ROOT_SHELL_BUILD" = 1 ]; then
   as --64 "$ROOT/src/user_task_root_shell_child.S" -o "$CHILD_OBJ"
   ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
     -o "$CHILD_ELF" "$CHILD_OBJ"
-  python3 - "$ROOT_DISK" "$USER_ELF" "$CHILD_ELF" <<'PY'
+  TCP_CHILD_ELF=
+  if [ "$TCP_USER_API_TEST" = 1 ]; then
+    TCP_CHILD_OBJ="$BUILD_DIR/user-task-tcp-api-child.o"
+    TCP_CHILD_ELF="$BUILD_DIR/northstar-tcp-api-child.elf"
+    as --64 "$ROOT/src/user_task_tcp_api_child.S" -o "$TCP_CHILD_OBJ"
+    ld -m elf_x86_64 -T "$ROOT/user_elf.ld" --build-id=none \
+      -o "$TCP_CHILD_ELF" "$TCP_CHILD_OBJ"
+  fi
+  set -- "$ROOT_DISK" "$USER_ELF" "$CHILD_ELF"
+  if [ -n "$TCP_CHILD_ELF" ]; then
+    set -- "$@" "$TCP_CHILD_ELF"
+  fi
+  python3 - "$@" <<'PY'
 from pathlib import Path
 import math
 import struct
 import sys
 
-image_path, init_path, child_path = map(Path, sys.argv[1:])
+arguments = list(map(Path, sys.argv[1:]))
+image_path, init_path, child_path = arguments[:3]
 files = [
     (b"INIT    ELF", init_path.read_bytes()),
     (b"CHILD   ELF", child_path.read_bytes()),
-    (b"README  TXT", b"Northstar OS_ROOT FAT16 volume.\r\n"),
 ]
+if len(arguments) == 4:
+    files.append((b"TCPCHILDELF", arguments[3].read_bytes()))
+files.append((b"README  TXT", b"Northstar OS_ROOT FAT16 volume.\r\n"))
 if any(not data for _, data in files):
     raise SystemExit("root volume files must not be empty")
 if len(files[0][1]) > 120 * 512:
     raise SystemExit("INIT.ELF exceeds the BIOS staging limit")
-if len(files[1][1]) > 60 * 1024:
-    raise SystemExit("CHILD.ELF exceeds the process loader limit")
+if any(len(data) > 60 * 1024 for _, data in files[1:-1]):
+    raise SystemExit("child ELF exceeds the process loader limit")
 
 SECTOR = 512
 TOTAL_SECTORS = 32768
@@ -341,6 +362,7 @@ for copy in range(2):
     start = (1 + copy * FAT_SECTORS) * SECTOR
     image[start:start + len(fat)] = fat
 image_path.write_bytes(image)
-print(f"Default FAT16 root image: {image_path} ({TOTAL_SECTORS} sectors, files=INIT.ELF,CHILD.ELF,README.TXT)")
+file_names = ",".join(name.decode("ascii").strip() for name, _ in files)
+print(f"Default FAT16 root image: {image_path} ({TOTAL_SECTORS} sectors, files={file_names})")
 PY
 fi

@@ -154,6 +154,14 @@ const SYS_NET_TCP_ECHO: u64 = 28;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_TCP_SERVE: u64 = 29;
 #[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_CONNECT: u64 = 30;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_SEND: u64 = 31;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_RECV: u64 = 32;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_CLOSE: u64 = 33;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 640;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -170,6 +178,8 @@ const ABI_UNSUPPORTED: i64 = -38;
 const ABI_INVALID_ARGUMENT: i64 = -22;
 #[cfg(northstar_fat16_boot)]
 const ABI_BAD_ADDRESS: i64 = -14;
+#[cfg(northstar_fat16_boot)]
+const ABI_MESSAGE_TOO_LARGE: i64 = -90;
 #[cfg(northstar_fat16_boot)]
 const ABI_BAD_DESCRIPTOR: i64 = -9;
 #[cfg(northstar_fat16_boot)]
@@ -4659,6 +4669,8 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             };
             match result {
                 Ok(KernelReply::TaskExited(_)) => {
+                    #[cfg(northstar_fat16_boot)]
+                    os_network::tcp_socket_cleanup(task_id);
                     #[cfg(northstar_fat16_user_abi_test)]
                     let fs_exit_cleanup_count = clear_task_file_descriptors(index, b"exit");
                     #[cfg(all(northstar_fat16_boot, not(northstar_fat16_user_abi_test)))]
@@ -4797,8 +4809,14 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     frame.rax = ABI_PERMISSION_DENIED as u64;
                     frame as *mut TrapFrame
                 }
-                Some(Ok(_)) => {
+                Some(Ok(KernelReply::TaskTerminated(terminated))) => {
+                    #[cfg(northstar_fat16_boot)]
+                    os_network::tcp_socket_cleanup(terminated.get());
                     serial_write(b"NORTHSTAR_KERNEL_FAIL untrusted_terminate_succeeded\r\n");
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(_)) => {
                     frame.rax = ABI_INVALID_STATE as u64;
                     frame as *mut TrapFrame
                 }
@@ -5079,6 +5097,85 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_CONNECT => {
+            if !os_root_principal_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=connect reason=principal_not_os_root\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else if frame.rsi >> 16 != 0 {
+                frame.rax = ABI_INVALID_ARGUMENT as u64;
+            } else {
+                frame.rax = os_network::tcp_socket_connect(
+                    task_id,
+                    (frame.rdi as u32).to_be_bytes(),
+                    frame.rsi as u16,
+                ) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_SEND => {
+            if !os_root_principal_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=send reason=principal_not_os_root\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else if frame.rdx == 0 {
+                frame.rax = ABI_INVALID_ARGUMENT as u64;
+            } else if frame.rdx as usize > tcp::MAX_STREAM_BYTES {
+                frame.rax = ABI_MESSAGE_TOO_LARGE as u64;
+            } else {
+                let mut payload = [0u8; tcp::MAX_STREAM_BYTES];
+                let length = frame.rdx as usize;
+                if !copy_from_user(index, frame.rsi, &mut payload[..length]) {
+                    frame.rax = ABI_BAD_ADDRESS as u64;
+                } else {
+                    frame.rax =
+                        os_network::tcp_socket_send(task_id, frame.rdi, &payload[..length]) as u64;
+                }
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_RECV => {
+            if !os_root_principal_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=recv reason=principal_not_os_root\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else if frame.rdx as usize > tcp::MAX_STREAM_BYTES {
+                frame.rax = ABI_MESSAGE_TOO_LARGE as u64;
+            } else if frame.rdx == 0 {
+                frame.rax = 0;
+            } else if !user_range_is_accessible(index, frame.rsi, frame.rdx as usize, true) {
+                frame.rax = ABI_BAD_ADDRESS as u64;
+            } else {
+                let mut payload = [0u8; tcp::MAX_STREAM_BYTES];
+                let capacity = frame.rdx as usize;
+                let received =
+                    os_network::tcp_socket_receive(task_id, frame.rdi, &mut payload[..capacity]);
+                if received > 0 && !copy_to_user(index, frame.rsi, &payload[..received as usize]) {
+                    frame.rax = ABI_BAD_ADDRESS as u64;
+                } else {
+                    frame.rax = received as u64;
+                }
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_CLOSE => {
+            if !os_root_principal_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=close reason=principal_not_os_root\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::tcp_socket_close(task_id, frame.rdi) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_NET_DHCP => {
             if !os_root_shell_network_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_DHCP_DENIED task=");
@@ -5193,6 +5290,8 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     schedule_after_current(frame)
                 }
                 Some(Ok(KernelReply::Task(child_record))) => {
+                    #[cfg(northstar_fat16_boot)]
+                    os_network::tcp_socket_cleanup(child_record.id.get());
                     let child_index =
                         unsafe { addr_of!(RUNTIME_TASKS).read() }
                             .iter()
@@ -5294,6 +5393,22 @@ fn os_root_shell_network_authorized(index: usize, task_id: u32) -> bool {
             record.principal_id == ROOT_PRINCIPAL_ID
                 && record.parent_task == Some(ROOT_TASK_ID)
                 && record.class == TaskClass::SystemService
+        })
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_principal_network_authorized(index: usize, task_id: u32) -> bool {
+    if index >= MAX_RUNTIME_TASKS {
+        return false;
+    }
+    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
+        return false;
+    }
+    unsafe { kernel_mut() }
+        .task_record(runtime.task_id)
+        .is_some_and(|record| {
+            record.id.get() == task_id && record.principal_id == ROOT_PRINCIPAL_ID
         })
 }
 
@@ -5455,6 +5570,8 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
         serial_write(b"NORTHSTAR_KERNEL_FAIL could_not_contain_user_fault\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(northstar_fat16_boot)]
+    os_network::tcp_socket_cleanup(task_id);
     schedule_after_current(frame)
 }
 
@@ -5818,13 +5935,68 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_tcp_user_api_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let root_task_id = tasks[0].task_id;
+    let nonroot_task_id = tasks[1].task_id;
+    let root_exited_successfully = kernel.task_record(root_task_id).is_some_and(|task| {
+        task.principal_id == ROOT_PRINCIPAL_ID
+            && task.state == TaskState::Exited
+            && task.exit_code == Some(0)
+    });
+    let nonroot_exited_successfully = kernel.task_record(nonroot_task_id).is_some_and(|task| {
+        task.principal_id != ROOT_PRINCIPAL_ID
+            && task.state == TaskState::Exited
+            && task.exit_code == Some(0)
+    });
+    let child_reaped = kernel.lookup_task_id(4).is_none()
+        && audit_contains(
+            kernel,
+            Operation::ReapTask,
+            ROOT_TASK_ID.get(),
+            Some(4),
+            Outcome::Success,
+        );
+    let sockets_released = os_network::tcp_user_api_slots_free();
+    let no_unexpected_user_fault = !unsafe { addr_of!(OBSERVED_USER_FAULT).read() };
+    if root_exited_successfully
+        && nonroot_exited_successfully
+        && child_reaped
+        && sockets_released
+        && no_unexpected_user_fault
+    {
+        serial_write(b"NORTHSTAR_TCP_USER_API_KERNEL_OK root_exit=0 nonroot_exit=0 child_reaped=1 socket_slots_released=1 fault_contained=0\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_TCP_USER_API_KERNEL_FAIL root_exit=");
+    serial_write_byte(if root_exited_successfully { b'1' } else { b'0' });
+    serial_write(b" nonroot_exit=");
+    serial_write_byte(if nonroot_exited_successfully {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" child_reaped=");
+    serial_write_byte(if child_reaped { b'1' } else { b'0' });
+    serial_write(b" socket_slots_released=");
+    serial_write_byte(if sockets_released { b'1' } else { b'0' });
+    serial_write(b" unexpected_fault=");
+    serial_write_byte(if no_unexpected_user_fault { b'0' } else { b'1' });
+    serial_write(b"\r\n");
+    exit_qemu(0x11)
+}
+
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_idle_task_test),
     not(northstar_process_lifecycle_test),
     not(northstar_user_fault_test),
     not(northstar_elf_page_permissions_test),
-    not(northstar_fat16_process_test)
+    not(northstar_fat16_process_test),
+    not(northstar_tcp_user_api_test)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
