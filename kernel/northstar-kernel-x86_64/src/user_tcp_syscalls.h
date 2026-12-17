@@ -4,6 +4,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+static inline long ns_tcp_syscall0(long number) {
+    long result;
+    __asm__ volatile("int $0x80"
+                     : "=a"(result)
+                     : "0"(number)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
 static inline long ns_tcp_syscall3(long number, long first, long second, long third) {
     long result;
     __asm__ volatile("int $0x80"

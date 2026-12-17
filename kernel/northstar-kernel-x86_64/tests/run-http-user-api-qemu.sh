@@ -25,4 +25,8 @@ gcc -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/src" \
   "$TESTS/user_http_response_test.c" "$ROOT/src/user_http_response.c" \
   -o "$BUILD_DIR/user-http-response-tests"
 "$BUILD_DIR/user-http-response-tests"
+gcc -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/src" \
+  "$TESTS/user_http_url_test.c" "$ROOT/src/user_http_url.c" \
+  -o "$BUILD_DIR/user-http-url-tests"
+"$BUILD_DIR/user-http-url-tests"
 python3 "$TESTS/http_user_api_qemu.py" "$QEMU" "$BUILD_DIR"

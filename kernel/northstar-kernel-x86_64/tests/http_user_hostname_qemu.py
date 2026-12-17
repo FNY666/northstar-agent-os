@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+"""Exercise CPL3 HTTP hostname resolution across independent Northstar QEMU guests."""
+from __future__ import annotations
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+from pathlib import Path
+QEMU, BUILD_DIR_S = sys.argv[1:]
+BUILD_DIR = Path(BUILD_DIR_S)
+KERNEL_DIR = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS_DIR))
+sys.argv = [str(TESTS_DIR / "tcp_two_guest_qemu.py"), QEMU, str(BUILD_DIR)]
+import tcp_two_guest_qemu as tcp_pair  # noqa: E402
+from dhcp_qemu_support import dhcp_options, udp_frame  # noqa: E402
+shell = tcp_pair.shell
+CLIENT_IP = bytes((192, 0, 2, 100))
+DHCP_SERVER_IP = bytes((192, 0, 2, 4))
+DNS_IP = bytes((192, 0, 2, 3))
+HTTP_IP = bytes((192, 0, 2, 2))
+MASK = bytes((255, 255, 255, 0))
+BROADCAST_IP = bytes((255, 255, 255, 255))
+BROADCAST_MAC = b"\xff" * 6
+CLIENT_MAC = bytes.fromhex("525400123401")
+HTTP_MAC = bytes.fromhex("525400123402")
+DNS_MAC = bytes.fromhex("525400123403")
+DHCP_MAC = bytes.fromhex("525400123404")
+REQUEST_HOSTNAME = (
+    b"GET /northstar HTTP/1.0\r\n"
+    b"Host: northstar.test:8088\r\n"
+    b"Connection: close\r\n\r\n"
+)
+REQUEST_LITERAL = (
+    b"GET /northstar HTTP/1.0\r\n"
+    b"Host: 192.0.2.2:8088\r\n"
+    b"Connection: close\r\n\r\n"
+)
+HTTP_RESPONSE = (
+    b"HTTP/1.0 200 OK\r\n"
+    b"Content-Length: 22\r\n"
+    b"Content-Type: text/plain\r\n"
+    b"Connection: close\r\n\r\n"
+    b"Northstar says hello.\n"
+)
+def contains(output: bytes, marker: bytes, description: str) -> None:
+    if marker not in output:
+        raise RuntimeError(f"missing {description}: {marker!r}; serial tail={output[-7000:]!r}")
+def build_c_elf(name: str, source_names: tuple[str, ...],
+                defines: tuple[str, ...] = ()) -> Path:
+    build_dir = BUILD_DIR / f"http-{name}-elf-build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    flags = [
+        "-m64", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-pic",
+        "-fno-pie", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+        "-mno-red-zone", "-mno-mmx", "-mno-sse", "-mno-sse2",
+        "-I", str(KERNEL_DIR / "src"),
+        *(f"-D{define}" for define in defines),
+    ]
+    objects: list[Path] = []
+    for source_name in source_names:
+        source = KERNEL_DIR / "src" / source_name
+        object_file = build_dir / f"{source.stem}.o"
+        compile_flags = list(flags)
+        if source_name == "user_dns_resolver.c":
+            compile_flags.append("-DNORTHSTAR_DNS_RESOLVER_LIBRARY_ONLY=1")
+        subprocess.run(["gcc", *compile_flags, "-c", str(source), "-o", str(object_file)], check=True)
+        objects.append(object_file)
+    elf_path = build_dir / f"{name}.elf"
+    subprocess.run([
+        "ld", "-m", "elf_x86_64", "-s", "-z", "max-page-size=0x200",
+        "-T", str(KERNEL_DIR / "user_elf.ld"), "--build-id=none",
+        "-o", str(elf_path), *(str(item) for item in objects),
+    ], check=True)
+    contents = elf_path.read_bytes()
+    if not contents.startswith(b"\x7fELF") or len(contents) > 120 * 512:
+        raise RuntimeError(f"{name} ELF is invalid or exceeds BIOS/FAT16 INIT.ELF limit")
+    return elf_path
+def build_guest(name: str, user_elf: Path) -> tuple[Path, Path]:
+    build_dir = BUILD_DIR / f"http-{name}-image-build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    for key in tuple(env):
+        if key.startswith("NORTHSTAR_"):
+            env.pop(key, None)
+    env.update({
+        "NORTHSTAR_KERNEL_BUILD_DIR": str(build_dir),
+        "NORTHSTAR_UDP_USER_API_TEST": "1",
+        "NORTHSTAR_SERIAL_SHELL": "1",
+        "NORTHSTAR_USER_ELF": str(user_elf),
+    })
+    log_path = BUILD_DIR / f"http-{name}-build.log"
+    with log_path.open("wb") as log:
+        subprocess.run(["sh", str(KERNEL_DIR / "build.sh")], env=env,
+                       cwd=KERNEL_DIR, stdout=log, stderr=subprocess.STDOUT,
+                       check=True)
+    log = log_path.read_bytes()
+    match = re.search(rb"BIOS payload sectors: (\d+) \(kernel=(\d+), user_elf=(\d+)\)", log)
+    if not match:
+        raise RuntimeError(f"{name} image omitted BIOS load-window report")
+    payload_sectors, _, staged_user = map(int, match.groups())
+    if not 1 <= payload_sectors <= 896 or staged_user != 0:
+        raise RuntimeError(f"{name} image violates BIOS/FAT16 staging bounds: {match.groups()!r}")
+    if b"files=INIT    ELF" not in log:
+        raise RuntimeError(f"{name} FAT16 disk omitted the custom INIT.ELF")
+    image = build_dir / "northstar-kernel.img"
+    disk = build_dir / "northstar-fat16-root.img"
+    if not image.is_file() or not disk.is_file():
+        raise RuntimeError(f"{name} build did not produce BIOS image and FAT16 root disk")
+    return image, disk
+class HttpDhcpL2Switch:
+    """Three-port guest-only L2 switch plus DHCP DORA peer; never answers DNS/TCP."""
+    def __init__(self, *, include_dns: bool):
+        self.include_dns = include_dns
+        self.listeners: list[socket.socket] = []
+        for _ in range(3):
+            listener = socket.socket()
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(0.2)
+            self.listeners.append(listener)
+        self.ports = [listener.getsockname()[1] for listener in self.listeners]
+        self.peers: list[socket.socket | None] = [None, None, None]
+        self.write_locks = [threading.Lock() for _ in self.listeners]
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.threads: list[threading.Thread] = []
+        self.pumps_started = False
+        self.arp_events: list[dict[str, object]] = []
+        self.dhcp_events: list[str] = []
+        self.dhcp_xids: list[int] = []
+        self.dns_queries: list[tuple[bytes, bytes, int, int, bytes, int]] = []
+        self.dns_responses: list[tuple[bytes, bytes, int, int, bytes, int]] = []
+        self.tcp_events: list[dict[str, object]] = []
+        self.errors: list[str] = []
+        for side in range(3):
+            thread = threading.Thread(target=self._accept, args=(side,), daemon=True)
+            self.threads.append(thread)
+            thread.start()
+    @staticmethod
+    def _read_exact(peer: socket.socket, count: int) -> bytes | None:
+        data = bytearray()
+        while len(data) < count:
+            part = peer.recv(count - len(data))
+            if not part:
+                return None
+            data.extend(part)
+        return bytes(data)
+    def _accept(self, side: int) -> None:
+        while not self.stop_event.is_set():
+            try:
+                peer, _ = self.listeners[side].accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            peer.settimeout(None)
+            with self.lock:
+                self.peers[side] = peer
+                if all(item is not None for item in self.peers) and not self.pumps_started:
+                    self.pumps_started = True
+                    for source in range(3):
+                        thread = threading.Thread(target=self._pump, args=(source,), daemon=True)
+                        self.threads.append(thread)
+                        thread.start()
+            return
+    def _send(self, side: int, frame: bytes) -> None:
+        peer = self.peers[side]
+        if peer is None:
+            raise RuntimeError(f"relay side {side} is not connected")
+        with self.write_locks[side]:
+            peer.sendall(struct.pack("!I", len(frame)) + frame)
+    @staticmethod
+    def _ipv4_udp(frame: bytes):
+        if len(frame) < 42 or frame[12:14] != b"\x08\x00":
+            return None
+        ip = frame[14:]
+        ihl = (ip[0] & 0x0f) * 4
+        total = int.from_bytes(ip[2:4], "big")
+        if ip[0] >> 4 != 4 or ihl < 20 or total < ihl + 8 or 14 + total > len(frame):
+            return None
+        if ip[9] != 17:
+            return None
+        udp = ip[ihl:total]
+        source_port, destination_port, length = struct.unpack_from("!HHH", udp)
+        if length < 8 or length > len(udp):
+            return None
+        return ip[12:16], ip[16:20], source_port, destination_port, udp[8:length]
+    @staticmethod
+    def _tcp_metadata(frame: bytes):
+        if len(frame) < 54 or frame[12:14] != b"\x08\x00":
+            return None
+        ip_start = 14
+        ip = frame[ip_start:]
+        ihl = (ip[0] & 0x0f) * 4
+        total = int.from_bytes(ip[2:4], "big")
+        tcp_start = ip_start + ihl
+        if ip[0] >> 4 != 4 or ihl < 20 or total < ihl + 20 or 14 + total > len(frame):
+            return None
+        if ip[9] != 6 or len(frame) < tcp_start + 20:
+            return None
+        tcp_length = total - ihl
+        header_length = (frame[tcp_start + 12] >> 4) * 4
+        if header_length < 20 or tcp_length < header_length:
+            return None
+        return {
+            "source_ip": bytes(ip[12:16]),
+            "destination_ip": bytes(ip[16:20]),
+            "source_port": int.from_bytes(frame[tcp_start:tcp_start + 2], "big"),
+            "destination_port": int.from_bytes(frame[tcp_start + 2:tcp_start + 4], "big"),
+            "sequence": int.from_bytes(frame[tcp_start + 4:tcp_start + 8], "big"),
+            "flags": frame[tcp_start + 13],
+            "payload": bytes(frame[tcp_start + header_length:tcp_start + tcp_length]),
+            "source_side": None,
+        }
+    @staticmethod
+    def _dhcp_reply(request: bytes, kind: int, *, include_dns: bool) -> bytes:
+        if len(request) < 240 or request[236:240] != bytes((99, 130, 83, 99)):
+            raise ValueError("malformed DHCP request")
+        packet = bytearray(300)
+        packet[0:3] = bytes((2, 1, 6))
+        packet[4:8] = request[4:8]
+        packet[10:12] = request[10:12]
+        packet[16:20] = bytes(4) if kind == 6 else CLIENT_IP
+        packet[20:24] = DHCP_SERVER_IP
+        packet[28:34] = request[28:34]
+        packet[236:240] = bytes((99, 130, 83, 99))
+        options = bytearray()
+        def option(code: int, value: bytes) -> None:
+            options.extend((code, len(value)))
+            options.extend(value)
+        option(53, bytes((kind,)))
+        option(54, DHCP_SERVER_IP)
+        if kind != 6:
+            option(1, MASK)
+            option(3, DHCP_SERVER_IP)
+            if include_dns:
+                option(6, DNS_IP)
+            option(51, (3600).to_bytes(4, "big"))
+        options.append(255)
+        packet[240:240 + len(options)] = options
+        return udp_frame(DHCP_MAC, BROADCAST_MAC, DHCP_SERVER_IP, BROADCAST_IP,
+                         67, 68, bytes(packet))
+    @staticmethod
+    def _parse_dhcp_message(payload: bytes) -> int | None:
+        if len(payload) < 240 or payload[236:240] != bytes((99, 130, 83, 99)):
+            return None
+        return dhcp_options(payload).get(53, b"\x00")[0]
+    def _inspect(self, side: int, frame: bytes) -> None:
+        if len(frame) >= 42 and frame[12:14] == b"\x08\x06":
+            arp = frame[14:42]
+            if len(arp) >= 28:
+                self.arp_events.append({
+                    "side": side,
+                    "operation": int.from_bytes(arp[6:8], "big"),
+                    "sender_mac": bytes(arp[8:14]),
+                    "sender_ip": bytes(arp[14:18]),
+                    "target_mac": bytes(arp[18:24]),
+                    "target_ip": bytes(arp[24:28]),
+                })
+        udp = self._ipv4_udp(frame)
+        if udp is not None:
+            source_ip, destination_ip, source_port, destination_port, payload = udp
+            if destination_port == 53:
+                self.dns_queries.append((source_ip, destination_ip, source_port,
+                                         destination_port, payload, side))
+            if source_port == 53:
+                self.dns_responses.append((source_ip, destination_ip, source_port,
+                                           destination_port, payload, side))
+            if side == 0 and source_port == 68 and destination_port == 67:
+                kind = self._parse_dhcp_message(payload)
+                if kind in (1, 3):
+                    self.dhcp_events.append("discover" if kind == 1 else "request")
+                    self.dhcp_xids.append(int.from_bytes(payload[4:8], "big"))
+                    reply_kind = 2 if kind == 1 else 5
+                    self._send(0, self._dhcp_reply(payload, reply_kind,
+                                                   include_dns=self.include_dns))
+        metadata = self._tcp_metadata(frame)
+        if metadata is not None:
+            metadata["source_side"] = side
+            self.tcp_events.append(metadata)
+    def _pump(self, source_side: int) -> None:
+        source = self.peers[source_side]
+        if source is None:
+            return
+        try:
+            while not self.stop_event.is_set():
+                header = self._read_exact(source, 4)
+                if header is None:
+                    return
+                length = struct.unpack("!I", header)[0]
+                if not 14 <= length <= 1518:
+                    raise ValueError(f"invalid Ethernet frame size {length}")
+                frame = self._read_exact(source, length)
+                if frame is None:
+                    return
+                self._inspect(source_side, frame)
+                for destination_side in range(3):
+                    if destination_side != source_side:
+                        self._send(destination_side, frame)
+        except (OSError, RuntimeError, ValueError) as exc:
+            if not self.stop_event.is_set():
+                self.errors.append(f"side {source_side}: {exc!r}")
+    def close(self) -> None:
+        self.stop_event.set()
+        for listener in self.listeners:
+            try:
+                listener.close()
+            except OSError:
+                pass
+        for peer in self.peers:
+            if peer is not None:
+                try:
+                    peer.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    peer.close()
+                except OSError:
+                    pass
+        for thread in self.threads:
+            thread.join(timeout=2)
+def dhcp_checks(relay: HttpDhcpL2Switch, *, include_dns: bool) -> None:
+    if relay.dhcp_events.count("discover") < 1 or relay.dhcp_events.count("request") < 1:
+        raise RuntimeError(f"DHCP peer did not complete DORA: {relay.dhcp_events!r}")
+    if len(set(relay.dhcp_xids)) != 1:
+        raise RuntimeError(f"DHCP Discover/Request XID changed unexpectedly: {relay.dhcp_xids!r}")
+    if include_dns and not any(
+        src == CLIENT_IP and dst == DNS_IP and port == 53 and side == 0
+        and b"\x09northstar\x04test\x00\x00\x01\x00\x01" in payload
+        for src, dst, _sport, port, payload, side in relay.dns_queries
+    ):
+        raise RuntimeError(f"client did not use DHCP-provided DNS .3: {relay.dns_queries!r}")
+    if not include_dns and relay.dns_queries:
+        raise RuntimeError(f"client queried DNS despite missing option 6: {relay.dns_queries!r}")
+    if relay.errors:
+        raise RuntimeError(f"L2 relay errors: {relay.errors!r}")
+def guest_network(relay: HttpDhcpL2Switch, side: int, mac: bytes) -> list[str]:
+    return [
+        "-netdev", f"socket,id=net0,connect=127.0.0.1:{relay.ports[side]}",
+        "-device", f"e1000,netdev=net0,mac={mac.hex(':')}",
+    ]
+def get_tcp_payloads(relay: HttpDhcpL2Switch, *, source_side: int,
+                     source_ip: bytes, destination_ip: bytes, source_port: int | None,
+                     destination_port: int | None) -> list[dict[str, object]]:
+    return [event for event in relay.tcp_events
+            if event["source_side"] == source_side
+            and event["source_ip"] == source_ip
+            and event["destination_ip"] == destination_ip
+            and (source_port is None or event["source_port"] == source_port)
+            and (destination_port is None or event["destination_port"] == destination_port)]
+def reassemble_payload(events: list[dict[str, object]]) -> bytes:
+    data = [event for event in events if event["payload"]]
+    data.sort(key=lambda event: int(event["sequence"]))
+    return b"".join(event["payload"] for event in data)
+def run_three_guest_case(client_image: Path, client_disk: Path,
+                         dns_image: Path, dns_disk: Path,
+                         http_image: Path, http_disk: Path, *,
+                         scenario: str, include_dns: bool, expect_dns_response: bool) -> None:
+    test_dir = BUILD_DIR / f"http-{scenario}-three-guest-qemu"
+    test_dir.mkdir(parents=True, exist_ok=True)
+    relay = HttpDhcpL2Switch(include_dns=include_dns)
+    nodes = []
+    try:
+        dns = shell.launch(test_dir / "dns.serial", test_dir / "dns.qmp",
+                           dns_disk, dns_image, guest_network(relay, 1, DNS_MAC))
+        nodes.append(dns)
+        server = shell.launch(test_dir / "http.serial", test_dir / "http.qmp",
+                              http_disk, http_image, guest_network(relay, 2, HTTP_MAC))
+        nodes.append(server)
+        client = shell.launch(test_dir / "client.serial", test_dir / "client.qmp",
+                              client_disk, client_image, guest_network(relay, 0, CLIENT_MAC))
+        nodes.append(client)
+        shell.qmp_call(dns[1], "cont")
+        dns_cursor, dns_output = shell.wait_for(
+            dns[0], dns[2], b"NORTHSTAR_HTTP_DNS_RESPONDER_READY port=53 address=192.0.2.3 cpl3=1",
+            0, 90,
+        )
+        shell.qmp_call(server[1], "cont")
+        server_cursor, server_output = shell.wait_for(
+            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_READY port=8088", 0, 90,
+        )
+        shell.qmp_call(client[1], "cont")
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_START", 0, 90,
+        )
+        if scenario == "hostname":
+            client_cursor, client_output = shell.wait_for(
+                client[0], client[2], b"NORTHSTAR_HTTP_GET_DHCP_OK syscall=25 lease_snapshot=ready",
+                client_cursor, 180,
+            )
+            client_cursor, client_output = shell.wait_for(
+                client[0], client[2], b"NORTHSTAR_HTTP_GET_RESOLVED host=northstar.test address=192.0.2.2 source=dhcp_dns_snapshot",
+                client_cursor, 180,
+            )
+            client_cursor, client_output = shell.wait_for(
+                client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=22 body=",
+                client_cursor, 180,
+            )
+            server_cursor, server_output = shell.wait_for(
+                server[0], server[2], b"NORTHSTAR_HTTP_SERVER_SUCCESS", server_cursor, 120,
+            )
+            dns_cursor, dns_output = shell.wait_for(
+                dns[0], dns[2], b"NORTHSTAR_HTTP_DNS_RESPONDER_SUCCESS query=northstar.test A=192.0.2.2 cpl3=1",
+                dns_cursor, 120,
+            )
+            for output, marker, description in (
+                (client_output, b"NORTHSTAR_HTTP_GET_REQUEST bytes=73 host=northstar.test path=/northstar",
+                 "exact parsed hostname, port and path in client request"),
+                (client_output, b"Northstar says hello.\n", "exact HTTP response body"),
+                (server_output, b"NORTHSTAR_NET_TCP_USER_BIND task=2 local=192.0.2.2 port=8088",
+                 "CPL3 OS_ROOT HTTP listener at resolved guest address"),
+                (server_output, b"NORTHSTAR_NET_TCP_USER_ACCEPT task=2",
+                 "HTTP TCP connection accepted by Northstar CPL3 guest"),
+            ):
+                contains(output, marker, description)
+            client_user_tcp = get_tcp_payloads(relay, source_side=0, source_ip=CLIENT_IP,
+                                               destination_ip=HTTP_IP, source_port=None,
+                                               destination_port=8088)
+            server_user_tcp = get_tcp_payloads(relay, source_side=2, source_ip=HTTP_IP,
+                                               destination_ip=CLIENT_IP, source_port=8088,
+                                               destination_port=None)
+            client_data = [event for event in client_user_tcp if event["payload"]]
+            server_data = [event for event in server_user_tcp if event["payload"]]
+            if len(client_data) != 2 or reassemble_payload(client_data) != REQUEST_HOSTNAME:
+                raise RuntimeError(f"hostname GET was not two exact TCP MSS64 segments: {client_user_tcp!r}")
+            if len(server_data) != 2 or reassemble_payload(server_data) != HTTP_RESPONSE:
+                raise RuntimeError(f"HTTP response was not two exact TCP MSS64 segments: {server_user_tcp!r}")
+            if not any(event["flags"] & 0x02 for event in client_user_tcp):
+                raise RuntimeError("client did not open TCP to the DNS-resolved Northstar HTTP guest")
+            if not any(src == DNS_IP and dst == CLIENT_IP and side == 1 and sport == 53
+                       for src, dst, sport, _port, _payload, side in relay.dns_responses):
+                raise RuntimeError("DNS answer did not come from the separate Northstar .3 guest")
+            if not any(event["target_ip"] == DNS_IP and event["side"] == 0
+                       for event in relay.arp_events):
+                raise RuntimeError("client did not ARP for lease-provided DNS guest .3")
+            if not any(event["target_ip"] == HTTP_IP and event["side"] == 0
+                       for event in relay.arp_events):
+                raise RuntimeError("client did not ARP for DNS-resolved HTTP guest .2")
+            for node, output, description in (
+                (client, client_output, "client UDP handle cleanup"),
+                (dns, dns_output, "DNS responder UDP handle cleanup"),
+                (server, server_output, "HTTP server TCP/UDP task cleanup"),
+            ):
+                tail = shell.serial_bytes(node[2])
+                contains(tail, b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0",
+                         description)
+                if b"NORTHSTAR_KERNEL_FAIL" in tail:
+                    raise RuntimeError(f"{description} guest reported a kernel invariant failure")
+            contains(client_output, b"NORTHSTAR_NET_TCP_USER_TX bytes=73 segments=2 mss=64 acknowledged=all",
+                     "hostname GET TCP segmentation and acknowledgement")
+            tx = re.search(rb"NORTHSTAR_NET_TCP_USER_TX bytes=106 segments=(\d+) mss=64 acknowledged=all",
+                           server_output)
+            if tx is None or int(tx.group(1)) != 2:
+                raise RuntimeError("CPL3 HTTP responder did not split the 106-byte response into two MSS64 segments")
+            dhcp_checks(relay, include_dns=True)
+            print("PASS: three BIOS/FAT16 Northstar guests booted independent CPL3 OS_ROOT client, DNS server (.3), and HTTP responder (.2)")
+            print("PASS: client completed DHCP DORA, read DNS .3 from syscall 43 lease snapshot, queried the Northstar DNS guest, resolved northstar.test to .2, then sent the exact Host/path request")
+            print("PASS: Northstar HTTP guest returned exact HTTP/1.0 200 / Content-Length 22 body; 73-byte GET and 106-byte response each crossed two MSS64 segments")
+            print("NORTHSTAR_HTTP_HOSTNAME_QEMU_OK dhcp_dora=1 syscall43_dns=192.0.2.3 dns_guest=1 answer=192.0.2.2 http_guest=1 host_header=1 path=1 body=1 tcp_segments=2")
+        else:
+            client_cursor, client_output = shell.wait_for(
+                client[0], client[2], b"NORTHSTAR_HTTP_GET_EXPECTED_FAILURE", client_cursor, 180,
+            )
+            contains(client_output, b"NORTHSTAR_HTTP_GET_EXPECTED_FAILURE", "bounded expected failure")
+            if scenario == "no-dns":
+                contains(client_output, b"reason=dns_no_server udp_open=0 tcp_open=0",
+                         "missing DHCP DNS option returns before UDP/TCP socket creation")
+                dhcp_checks(relay, include_dns=False)
+                if relay.tcp_events:
+                    raise RuntimeError(f"HTTP TCP opened despite no DHCP DNS: {relay.tcp_events!r}")
+                print("PASS: DHCP lease without option 6 returned before DNS datagram and before TCP connection")
+            elif scenario == "nxdomain":
+                contains(client_output, b"reason=nxdomain udp_closed=1 tcp_open=0",
+                         "NXDOMAIN closed the DNS UDP handle before TCP connect")
+                dns_cursor, dns_output = shell.wait_for(
+                    dns[0], dns[2], b"NORTHSTAR_HTTP_DNS_RESPONDER_SUCCESS query=missing.northstar.test response=NXDOMAIN cpl3=1",
+                    dns_cursor, 120,
+                )
+                dhcp_checks(relay, include_dns=True)
+                if len(relay.dns_queries) != 1 or relay.tcp_events:
+                    raise RuntimeError(f"NXDOMAIN should produce one DNS query and zero TCP frames; queries={relay.dns_queries!r}, tcp={relay.tcp_events!r}")
+                contains(shell.serial_bytes(dns[2]),
+                         b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0",
+                         "NXDOMAIN responder UDP slot cleanup")
+                print("PASS: Northstar DNS guest returned NXDOMAIN; CPL3 resolver closed UDP and HTTP client opened no TCP socket")
+            elif scenario == "invalid-host":
+                contains(client_output, b"reason=invalid_target dns_open=0 tcp_open=0",
+                         "malformed host rejected before DHCP/DNS/TCP")
+                if relay.dhcp_events or relay.dns_queries or relay.tcp_events:
+                    raise RuntimeError("invalid host emitted DHCP, DNS or TCP traffic")
+                print("PASS: malformed bounded URL hostname was rejected before DHCP/DNS/TCP traffic")
+            else:
+                raise RuntimeError(f"unknown failure scenario {scenario}")
+            contains(shell.serial_bytes(client[2]),
+                     b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0",
+                     f"{scenario} client UDP handle cleanup")
+            if b"NORTHSTAR_KERNEL_FAIL" in shell.serial_bytes(client[2]):
+                raise RuntimeError(f"{scenario} client reported a kernel invariant failure")
+        if expect_dns_response and not relay.dns_responses:
+            raise RuntimeError("expected DNS response frame was not observed from guest network")
+    except Exception:
+        for index, node in enumerate(nodes):
+            output = shell.serial_bytes(node[2])
+            print(f"GUEST_{index}_SERIAL_TAIL:\n{output[-7000:].decode(errors='replace')}")
+        print("DHCP_TRACE:", relay.dhcp_events, relay.dhcp_xids)
+        print("DNS_QUERY_TRACE:", [(src.hex(), dst.hex(), port, len(payload), side)
+                                  for src, dst, _sport, port, payload, side in relay.dns_queries])
+        print("DNS_RESPONSE_TRACE:", [(src.hex(), dst.hex(), port, len(payload), side)
+                                     for src, dst, _sport, port, payload, side in relay.dns_responses])
+        print("TCP_TRACE:", relay.tcp_events)
+        print("ARP_TRACE:", relay.arp_events)
+        raise
+    finally:
+        shell.stop(nodes)
+        relay.close()
+def run_literal_pair(client_image: Path, client_disk: Path,
+                    server_image: Path, server_disk: Path) -> None:
+    test_dir = BUILD_DIR / "http-ipv4-literal-two-guest-qemu"
+    test_dir.mkdir(parents=True, exist_ok=True)
+    relay = tcp_pair.EthernetRelay()
+    nodes = []
+    try:
+        server_network = [
+            "-netdev", f"socket,id=net0,connect=127.0.0.1:{relay.ports[0]}",
+            "-device", "e1000,netdev=net0,mac=52:54:00:12:34:02",
+        ]
+        client_network = [
+            "-netdev", f"socket,id=net0,connect=127.0.0.1:{relay.ports[1]}",
+            "-device", "e1000,netdev=net0,mac=52:54:00:12:34:01",
+        ]
+        server = shell.launch(test_dir / "server.serial", test_dir / "server.qmp",
+                              server_disk, server_image, server_network)
+        nodes.append(server)
+        client = shell.launch(test_dir / "client.serial", test_dir / "client.qmp",
+                              client_disk, client_image, client_network)
+        nodes.append(client)
+        shell.qmp_call(server[1], "cont")
+        server_cursor, server_output = shell.wait_for(
+            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_READY port=8088", 0, 90,
+        )
+        shell.qmp_call(client[1], "cont")
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_START url=http://192.0.2.2:8088/northstar",
+            0, 90,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=22 body=",
+            client_cursor, 180,
+        )
+        server_cursor, server_output = shell.wait_for(
+            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_SUCCESS", server_cursor, 120,
+        )
+        contains(client_output, b"NORTHSTAR_HTTP_GET_REQUEST bytes=68 host=192.0.2.2 path=/northstar",
+                 "IPv4-literal GET request and Host port")
+        contains(server_output, b"NORTHSTAR_NET_TCP_USER_ACCEPT task=2",
+                 "IPv4-literal CPL3 responder accepted the GET")
+        client_data = [event for event in relay.tcp_events
+                       if event["source_ip"] == bytes((192, 0, 2, 1))
+                       and event["destination_ip"] == HTTP_IP
+                       and event["destination_port"] == 8088 and event["payload"]]
+        if len(client_data) != 2 or reassemble_payload(client_data) != REQUEST_LITERAL:
+            raise RuntimeError(f"existing IPv4-literal client path changed: {client_data!r}")
+        server_user_tcp = [event for event in relay.tcp_events
+                           if event["source_ip"] == HTTP_IP
+                           and event["destination_ip"] == bytes((192, 0, 2, 1))
+                           and event["source_port"] == 8088 and event["payload"]]
+        if len(server_user_tcp) != 2 or reassemble_payload(server_user_tcp) != HTTP_RESPONSE:
+            raise RuntimeError("IPv4-literal HTTP response bytes/segmentation changed")
+        for output in (client_output, server_output):
+            if b"NORTHSTAR_HTTP_GET_FAIL" in output or b"NORTHSTAR_HTTP_SERVER_FAIL" in output:
+                raise RuntimeError("IPv4-literal guest reported an application failure")
+        print("PASS: preserved IPv4-literal HTTP/1.0 client path across two Northstar BIOS/FAT16 CPL3 guests")
+        print("NORTHSTAR_HTTP_LITERAL_QEMU_OK direct_ipv4=192.0.2.2 host_header=1 path=1 status=200 body=1")
+    except Exception:
+        for index, node in enumerate(nodes):
+            output = shell.serial_bytes(node[2])
+            print(f"GUEST_{index}_SERIAL_TAIL:\n{output[-7000:].decode(errors='replace')}")
+        print("TCP_TRACE:", relay.tcp_events)
+        raise
+    finally:
+        shell.stop(nodes)
+        relay.close()
+def main() -> None:
+    client_sources = (
+        "user_http_get.c", "user_http_url.c", "user_http_response.c",
+        "user_dns_resolver.c", "user_dns_wire.c",
+    )
+    dns_sources = ("user_http_dns_responder.c", "user_dns_wire.c")
+    client_elf = build_c_elf("client-hostname", client_sources)
+    no_dns_elf = build_c_elf("client-no-dns", client_sources,
+                             ("NORTHSTAR_HTTP_NO_DNS_TEST=1",))
+    nxdomain_elf = build_c_elf("client-nxdomain", client_sources,
+                              ("NORTHSTAR_HTTP_NXDOMAIN_TEST=1",))
+    invalid_elf = build_c_elf("client-invalid-host", client_sources,
+                             ("NORTHSTAR_HTTP_INVALID_TARGET_TEST=1",))
+    literal_elf = build_c_elf("client-ipv4-literal", client_sources,
+                             ("NORTHSTAR_HTTP_LITERAL_TEST=1",))
+    server_elf = build_c_elf("server-hostname", ("user_http_responder.c",))
+    literal_server_elf = build_c_elf("server-ipv4-literal", ("user_http_responder.c",),
+                                    ("NORTHSTAR_HTTP_LITERAL_TEST=1",))
+    dns_a_elf = build_c_elf("dns-a", dns_sources)
+    dns_nx_elf = build_c_elf("dns-nxdomain", dns_sources,
+                            ("NORTHSTAR_HTTP_DNS_NXDOMAIN_TEST=1",))
+    print("PASS: HTTP URL/parser and DNS resolver library ELFs compile with freestanding -Werror flags")
+    client_image, client_disk = build_guest("client-hostname", client_elf)
+    no_dns_image, no_dns_disk = build_guest("client-no-dns", no_dns_elf)
+    nxdomain_image, nxdomain_disk = build_guest("client-nxdomain", nxdomain_elf)
+    invalid_image, invalid_disk = build_guest("client-invalid-host", invalid_elf)
+    literal_image, literal_disk = build_guest("client-ipv4-literal", literal_elf)
+    server_image, server_disk = build_guest("server-hostname", server_elf)
+    literal_server_image, literal_server_disk = build_guest("server-ipv4-literal", literal_server_elf)
+    dns_a_image, dns_a_disk = build_guest("dns-a", dns_a_elf)
+    dns_nx_image, dns_nx_disk = build_guest("dns-nxdomain", dns_nx_elf)
+    run_three_guest_case(client_image, client_disk, dns_a_image, dns_a_disk,
+                         server_image, server_disk, scenario="hostname",
+                         include_dns=True, expect_dns_response=True)
+    run_three_guest_case(no_dns_image, no_dns_disk, dns_a_image, dns_a_disk,
+                         server_image, server_disk, scenario="no-dns",
+                         include_dns=False, expect_dns_response=False)
+    run_three_guest_case(nxdomain_image, nxdomain_disk, dns_nx_image, dns_nx_disk,
+                         server_image, server_disk, scenario="nxdomain",
+                         include_dns=True, expect_dns_response=True)
+    run_three_guest_case(invalid_image, invalid_disk, dns_a_image, dns_a_disk,
+                         server_image, server_disk, scenario="invalid-host",
+                         include_dns=True, expect_dns_response=False)
+    run_literal_pair(literal_image, literal_disk, literal_server_image, literal_server_disk)
+    print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 oversize_url_path=unit_tests")
+if __name__ == "__main__":
+    main()

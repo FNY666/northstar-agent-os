@@ -4,7 +4,11 @@
 
 static const uint8_t expected_request[] =
     "GET /northstar HTTP/1.0\r\n"
-    "Host: 192.0.2.2\r\n"
+#ifdef NORTHSTAR_HTTP_LITERAL_TEST
+    "Host: 192.0.2.2:8088\r\n"
+#else
+    "Host: northstar.test:8088\r\n"
+#endif
     "Connection: close\r\n"
     "\r\n";
 static const uint8_t response[] =

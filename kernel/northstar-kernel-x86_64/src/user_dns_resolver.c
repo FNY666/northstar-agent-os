@@ -24,6 +24,7 @@
 
 static uint16_t transaction_sequence = 0x4e53u;
 
+#ifndef NORTHSTAR_DNS_RESOLVER_LIBRARY_ONLY
 static size_t text_length(const char *text) {
     size_t length = 0;
     while (text[length] != '\0') {
@@ -31,6 +32,7 @@ static size_t text_length(const char *text) {
     }
     return length;
 }
+#endif
 
 static size_t bounded_hostname_length(const char *text) {
     size_t length = 0;
@@ -40,6 +42,7 @@ static size_t bounded_hostname_length(const char *text) {
     return length;
 }
 
+#ifndef NORTHSTAR_DNS_RESOLVER_LIBRARY_ONLY
 static int bytes_equal(const uint8_t *left, const uint8_t *right, size_t length) {
     size_t index;
     for (index = 0; index < length; ++index) {
@@ -53,7 +56,9 @@ static int bytes_equal(const uint8_t *left, const uint8_t *right, size_t length)
 static void print_literal(const char *text) {
     (void)ns_tty_write(text, text_length(text));
 }
+#endif
 
+#ifndef NORTHSTAR_DNS_RESOLVER_LIBRARY_ONLY
 static int test_config_unconfigured_and_bounds(void) {
     ns_network_config_snapshot snapshot;
     uint8_t *bytes = (uint8_t *)&snapshot;
@@ -119,6 +124,7 @@ static int test_dhcp_snapshot(void) {
     }
     return 1;
 }
+#endif
 #endif
 
 long ns_dns_resolve_a(const char *name, uint8_t address_out[4]) {
@@ -225,6 +231,7 @@ close_socket:
     return result;
 }
 
+#ifndef NORTHSTAR_DNS_RESOLVER_LIBRARY_ONLY
 static int test_nonroot_and_bad_handle(void) {
     static const char child_path[] = "UDPCHILD.ELF";
     static const char hex[] = "0123456789abcdef";
@@ -409,3 +416,4 @@ void user_entry(void) {
     ns_exit(0);
 #endif
 }
+#endif
