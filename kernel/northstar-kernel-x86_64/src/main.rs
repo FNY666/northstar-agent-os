@@ -525,6 +525,7 @@ unsafe extern "C" {
     static isr_stub_table: [u64; 256];
     static mut gdt_tss_low: u64;
     static mut gdt_tss_high: u64;
+    static __kernel_start: u8;
     static __kernel_end: u8;
     static mut __pd: [u64; 512];
     static mut __pdpt: [u64; 512];
@@ -1730,6 +1731,7 @@ fn initialize_frame_allocator() {
             MAX_E820_ENTRIES * E820_ENTRY_SIZE,
         )
     };
+    let kernel_start = addr_of!(__kernel_start) as u64;
     let kernel_end = addr_of!(__kernel_end) as u64;
     // The low-MiB reservation covers IVT/BDA, BIOS/video/device space, the
     // boot sector, E820 staging/header, the 0x80000 ELF staging copy, the
@@ -1737,7 +1739,7 @@ fn initialize_frame_allocator() {
     // stack objects. Keep each named boot-owned area explicit as well.
     let reserved = [
         PhysicalRange::new(0, FRAME_POOL_START),
-        PhysicalRange::new(0x0001_0000, kernel_end),
+        PhysicalRange::new(kernel_start, kernel_end),
         PhysicalRange::new(
             E820_BUFFER_ADDR as u64,
             E820_BUFFER_ADDR as u64 + (MAX_E820_ENTRIES * E820_ENTRY_SIZE) as u64,

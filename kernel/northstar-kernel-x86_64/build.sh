@@ -209,7 +209,7 @@ STAGE2_SECTORS = 4
 STAGE2_BYTES = STAGE2_SECTORS * SECTOR
 STAGE2_LBA = 1
 KERNEL_LBA = STAGE2_LBA + STAGE2_SECTORS
-MAX_LOAD_SECTORS = 896  # physical range [0x10000, 0x80000)
+MAX_LOAD_SECTORS = 896  # physical range [0x0e000, 0x7e000)
 MAX_STAGED_USER_SECTORS = 120
 if len(boot) != SECTOR or boot[510:512] != b"\x55\xaa":
     raise SystemExit("invalid BIOS boot sector or signature")
@@ -267,7 +267,7 @@ if stage_user_elf:
 else:
     print(f"User ELF: {user_path} ({len(user_elf)} bytes, staged_from=fat16_root_only)")
 print(f"Image: {image_path}")
-print(f"Kernel payload bytes: {len(kernel)}; BIOS physical load window: {MAX_LOAD_SECTORS * SECTOR} bytes (0x10000..0x80000)")
+print(f"Kernel payload bytes: {len(kernel)}; BIOS physical load window: {MAX_LOAD_SECTORS * SECTOR} bytes (0x0e000..0x7e000)")
 PY
 
 if [ "$ROOT_SHELL_BUILD" = 1 ]; then

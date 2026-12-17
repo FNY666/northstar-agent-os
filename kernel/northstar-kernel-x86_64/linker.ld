@@ -3,7 +3,8 @@ ENTRY(_start)
 
 SECTIONS
 {
-    . = 0x10000;
+    . = 0xe000;
+    __kernel_start = .;
     .text : ALIGN(16) {
         KEEP(*(.text.boot))
         *(.text .text.*)
@@ -24,5 +25,5 @@ SECTIONS
         *(.note .note.*)
         *(.eh_frame .eh_frame.*)
     }
-    ASSERT(__kernel_end <= 0x80000, "kernel image/BSS overlaps the BIOS bootstrap stack")
+    ASSERT(__kernel_end <= 0x80000, "kernel image/BSS overlaps BIOS ELF staging at 0x80000")
 }

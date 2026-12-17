@@ -44,12 +44,12 @@ sizes_valid:
     movw stage2_kernel_sectors, %ax
     addw stage2_user_sectors, %ax
     jc invalid_size
-    cmpw $896, %ax                 /* 0x10000..0x80000 load window */
+    cmpw $896, %ax                 /* 0x0e000..0x7e000 load window */
     ja invalid_size
     movw %ax, stage2_payload_sectors
     movw %ax, stage2_original_payload_sectors
     movw $5, stage2_current_lba    /* four stage-2 sectors follow LBA 0 */
-    movw $0x1000, stage2_dest_segment
+    movw $0x0e00, stage2_dest_segment
     movb $3, stage2_retries
     sti
 
@@ -100,7 +100,7 @@ sector_read_ok:
     /* CRC-32 over the complete sector-padded payload catches corruption and
        zero-filled sectors returned by BIOS for a truncated raw floppy image. */
     movl $0xffffffff, %eax
-    movl $0x00010000, %esi
+    movl $0x0000e000, %esi
     movzwl stage2_original_payload_sectors, %ecx
     shll $9, %ecx
 crc_byte:
@@ -126,12 +126,12 @@ crc_no_xor:
     movl %eax, 0x0600
     movzwl stage2_kernel_sectors, %eax
     shll $9, %eax
-    addl $0x00010000, %eax
+    addl $0x0000e000, %eax
     movl %eax, 0x0604
     movb stage2_boot_drive, %al
     movb %al, 0x0608
     cli
-    ljmp $0x1000, $0x0000
+    ljmp $0x0e00, $0x0000
 
 invalid_size:
     movw $error_invalid_size, %si

@@ -50,7 +50,7 @@ if not sector_match:
     raise SystemExit("default build did not report BIOS payload sectors")
 payload_sectors, kernel_sectors, staged_user_sectors = map(int, sector_match.groups())
 if not 1 <= payload_sectors <= 896:
-    raise SystemExit(f"BIOS payload exceeds the 0x10000..0x80000 load window: {payload_sectors}")
+    raise SystemExit(f"BIOS payload exceeds the 0x0e000..0x7e000 load window: {payload_sectors}")
 if not re.search(rb"BIOS multistage layout: stage2=4 sectors \(LBA 1\), kernel_lba=5, crc32=0x[0-9a-f]{8}", (build_dir / "default-build.log").read_bytes()):
     raise SystemExit("default build did not use the four-sector CRC-checked BIOS stage 2")
 if staged_user_sectors != 0:

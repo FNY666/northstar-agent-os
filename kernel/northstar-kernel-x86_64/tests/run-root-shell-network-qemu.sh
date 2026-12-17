@@ -38,7 +38,7 @@ if not match:
     raise SystemExit("default build did not report BIOS payload sectors")
 payload, kernel, staged_user = map(int, match.groups())
 if not 1 <= payload <= 896:
-    raise SystemExit(f"BIOS payload exceeds the 0x10000..0x80000 load window: {payload}")
+    raise SystemExit(f"BIOS payload exceeds the 0x0e000..0x7e000 load window: {payload}")
 if staged_user != 0:
     raise SystemExit(f"FAT16 boot redundantly staged {staged_user} user ELF sectors")
 if not re.search(rb"BIOS multistage layout: stage2=4 sectors \(LBA 1\), kernel_lba=5, crc32=0x[0-9a-f]{8}", log):
