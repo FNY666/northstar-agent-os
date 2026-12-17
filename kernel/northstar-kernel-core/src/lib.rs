@@ -256,6 +256,12 @@ pub enum Syscall {
         required: CapabilityRights,
         io_bytes: u64,
     },
+    DelegateCapability {
+        target_task: TaskId,
+        parent: CapabilityHandle,
+        rights: CapabilityRights,
+        remaining_uses: u32,
+    },
     SetBudget {
         task_id: TaskId,
         step_limit: u64,
@@ -288,6 +294,7 @@ pub enum KernelReply {
     CapabilityIssued(CapabilityHandle),
     CapabilityRevoked(CapabilityHandle),
     CapabilityConsumed(CapabilityHandle),
+    CapabilityDelegated(CapabilityHandle),
     Budget(BudgetRecord),
     Contract {
         namespace: NamespaceId,
@@ -337,6 +344,7 @@ pub enum Operation {
     IssueCapability,
     RevokeCapability,
     ConsumeCapability,
+    DelegateCapability,
     SetBudget,
     ChargeBudget,
     QueryContract,
@@ -571,6 +579,7 @@ impl Kernel {
                 | KernelReply::CapabilityIssued(_)
                 | KernelReply::CapabilityRevoked(_)
                 | KernelReply::CapabilityConsumed(_)
+                | KernelReply::CapabilityDelegated(_)
                 | KernelReply::Contract { .. },
             ) => requested_target,
             Err(_) => requested_target,
@@ -734,6 +743,9 @@ impl Kernel {
             Syscall::IssueCapability { task_id, .. } => (Operation::IssueCapability, Some(task_id)),
             Syscall::RevokeCapability { .. } => (Operation::RevokeCapability, None),
             Syscall::ConsumeCapability { .. } => (Operation::ConsumeCapability, None),
+            Syscall::DelegateCapability { target_task, .. } => {
+                (Operation::DelegateCapability, Some(target_task))
+            }
             Syscall::SetBudget { task_id, .. } => (Operation::SetBudget, Some(task_id)),
             Syscall::ChargeBudget { .. } => (Operation::ChargeBudget, None),
             Syscall::QueryContract => (Operation::QueryContract, None),
@@ -971,6 +983,24 @@ impl Kernel {
                     io_bytes,
                 )?;
                 Ok(KernelReply::CapabilityConsumed(record.handle))
+            }
+            Syscall::DelegateCapability {
+                target_task,
+                parent,
+                rights,
+                remaining_uses,
+            } => {
+                self.task_slot(target_task)
+                    .ok_or(KernelError::TaskNotFound)?;
+                let handle = self.agent_contract.delegate_capability(
+                    caller_task_id,
+                    principal.id,
+                    parent,
+                    target_task,
+                    rights,
+                    remaining_uses,
+                )?;
+                Ok(KernelReply::CapabilityDelegated(handle))
             }
             Syscall::SetBudget {
                 task_id,

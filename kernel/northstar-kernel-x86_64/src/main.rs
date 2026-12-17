@@ -108,6 +108,7 @@ const SYS_CONSUME_CAPABILITY: u64 = 24;
 const SYS_SET_BUDGET: u64 = 25;
 const SYS_CHARGE_BUDGET: u64 = 26;
 const SYS_QUERY_CONTRACT: u64 = 27;
+const SYS_DELEGATE_CAPABILITY: u64 = 28;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_OPEN: u64 = 10;
 #[cfg(northstar_fat16_boot)]
@@ -4485,6 +4486,40 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     frame as *mut TrapFrame
                 }
                 _ => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_DELEGATE_CAPABILITY => {
+            let target = unsafe { kernel_mut() }.lookup_task_id(frame.rdi as u32);
+            let parent = CapabilityHandle::from_raw(frame.rsi as u32);
+            let result = match (target, parent) {
+                (Some(target_task), Some(parent)) => Some(unsafe { kernel_mut() }.dispatch(
+                    unsafe { SyscallContext::from_arch_current_task(task_id) },
+                    Syscall::DelegateCapability {
+                        target_task,
+                        parent,
+                        rights: CapabilityRights::from_bits(frame.rdx as u16),
+                        remaining_uses: frame.rcx as u32,
+                    },
+                )),
+                _ => None,
+            };
+            match result {
+                Some(Ok(KernelReply::CapabilityDelegated(handle))) => {
+                    frame.rax = handle.get() as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                None => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(_)) => {
                     frame.rax = ABI_INVALID_STATE as u64;
                     frame as *mut TrapFrame
                 }

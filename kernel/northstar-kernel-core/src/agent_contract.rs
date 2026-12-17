@@ -1,4 +1,4 @@
-use super::{KernelError, PrincipalId, TaskId, MAX_TASKS};
+use super::{KernelError, PrincipalId, TaskId, MAX_TASKS, ROOT_PRINCIPAL_ID};
 
 pub const MAX_NAMESPACES: usize = 32;
 pub const MAX_CAPABILITIES: usize = 128;
@@ -73,9 +73,13 @@ pub struct NamespaceRecord {
 pub struct CapabilityRecord {
     pub handle: CapabilityHandle,
     pub owner: TaskId,
+    pub issuer: PrincipalId,
+    pub parent: Option<CapabilityHandle>,
     pub namespace: NamespaceId,
     pub resource: u64,
     pub rights: CapabilityRights,
+    /// `u32::MAX` means unlimited uses; zero means exhausted.
+    pub remaining_uses: u32,
     pub revoked: bool,
 }
 
@@ -205,6 +209,27 @@ impl AgentContract {
         resource: u64,
         rights: CapabilityRights,
     ) -> Result<CapabilityHandle, KernelError> {
+        self.issue_capability_with_lineage(
+            owner,
+            ROOT_PRINCIPAL_ID,
+            None,
+            namespace,
+            resource,
+            rights,
+            u32::MAX,
+        )
+    }
+
+    pub fn issue_capability_with_lineage(
+        &mut self,
+        owner: TaskId,
+        issuer: PrincipalId,
+        parent: Option<CapabilityHandle>,
+        namespace: NamespaceId,
+        resource: u64,
+        rights: CapabilityRights,
+        remaining_uses: u32,
+    ) -> Result<CapabilityHandle, KernelError> {
         if self
             .namespaces
             .iter()
@@ -215,6 +240,23 @@ impl AgentContract {
         }
         if rights.bits() == 0 {
             return Err(KernelError::InvalidCapability);
+        }
+        if let Some(parent_handle) = parent {
+            let parent_record = self
+                .capabilities
+                .iter()
+                .flatten()
+                .find(|record| record.handle == parent_handle)
+                .ok_or(KernelError::CapabilityNotFound)?;
+            if parent_record.revoked
+                || parent_record.namespace != namespace
+                || !parent_record.rights.contains(rights)
+                || (parent_record.remaining_uses != u32::MAX
+                    && (remaining_uses == u32::MAX
+                        || remaining_uses > parent_record.remaining_uses))
+            {
+                return Err(KernelError::PermissionDenied);
+            }
         }
         let slot = self
             .capabilities
@@ -229,12 +271,55 @@ impl AgentContract {
         self.capabilities[slot] = Some(CapabilityRecord {
             handle,
             owner,
+            issuer,
+            parent,
             namespace,
             resource,
             rights,
+            remaining_uses,
             revoked: false,
         });
         Ok(handle)
+    }
+
+    pub fn delegate_capability(
+        &mut self,
+        caller: TaskId,
+        issuer: PrincipalId,
+        parent: CapabilityHandle,
+        owner: TaskId,
+        rights: CapabilityRights,
+        remaining_uses: u32,
+    ) -> Result<CapabilityHandle, KernelError> {
+        let parent_record = self
+            .capabilities
+            .iter()
+            .flatten()
+            .copied()
+            .find(|record| record.handle == parent)
+            .ok_or(KernelError::CapabilityNotFound)?;
+        if parent_record.revoked || parent_record.owner != caller {
+            return Err(KernelError::PermissionDenied);
+        }
+        let child = self.issue_capability_with_lineage(
+            owner,
+            issuer,
+            Some(parent),
+            parent_record.namespace,
+            parent_record.resource,
+            rights,
+            remaining_uses,
+        )?;
+        if parent_record.remaining_uses != u32::MAX {
+            let live_parent = self
+                .capabilities
+                .iter_mut()
+                .flatten()
+                .find(|record| record.handle == parent)
+                .ok_or(KernelError::CapabilityNotFound)?;
+            live_parent.remaining_uses = live_parent.remaining_uses.saturating_sub(1);
+        }
+        Ok(child)
     }
 
     pub fn revoke_capability(&mut self, handle: CapabilityHandle) -> Result<(), KernelError> {
@@ -267,6 +352,7 @@ impl AgentContract {
             || record.owner != task
             || record.namespace != self.task_namespaces[slot]
             || !record.rights.contains(required)
+            || record.remaining_uses == 0
         {
             return Err(KernelError::PermissionDenied);
         }
@@ -276,6 +362,15 @@ impl AgentContract {
         }
         budget.steps_used += 1;
         budget.io_used += io_bytes;
+        if record.remaining_uses != u32::MAX {
+            let live = self
+                .capabilities
+                .iter_mut()
+                .flatten()
+                .find(|live| live.handle == handle)
+                .ok_or(KernelError::CapabilityNotFound)?;
+            live.remaining_uses = live.remaining_uses.saturating_sub(1);
+        }
         Ok(record)
     }
 
@@ -362,6 +457,50 @@ mod tests {
         state.revoke_capability(handle).unwrap();
         assert_eq!(
             state.consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 0),
+            Err(KernelError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn delegation_is_attenuated_and_parent_one_shot_is_consumed() {
+        let mut state = AgentContract::boot(PrincipalId(1));
+        state.initialize_task(1, ROOT_NAMESPACE_ID);
+        state.initialize_task(2, ROOT_NAMESPACE_ID);
+        let parent = state
+            .issue_capability_with_lineage(
+                TaskId(2),
+                PrincipalId(1),
+                None,
+                ROOT_NAMESPACE_ID,
+                0x55,
+                CapabilityRights::READ,
+                1,
+            )
+            .unwrap();
+        let child = state
+            .delegate_capability(
+                TaskId(2),
+                PrincipalId(1),
+                parent,
+                TaskId(3),
+                CapabilityRights::READ,
+                1,
+            )
+            .unwrap();
+        let child_record = state
+            .consume_capability(2, TaskId(3), child, CapabilityRights::READ, 0)
+            .unwrap();
+        assert_eq!(child_record.parent, Some(parent));
+        assert_eq!(child_record.issuer, PrincipalId(1));
+        assert_eq!(
+            state.delegate_capability(
+                TaskId(2),
+                PrincipalId(1),
+                parent,
+                TaskId(3),
+                CapabilityRights::READ,
+                1,
+            ),
             Err(KernelError::PermissionDenied)
         );
     }
