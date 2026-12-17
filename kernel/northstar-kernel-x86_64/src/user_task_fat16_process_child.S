@@ -41,7 +41,7 @@ child_probe:
     cmpb $'e', 4(%r12)
     jne child_fail
 
-    /* Parent already owns fd 0; this new process must start with no fds. */
+    /* Parent owns its opaque handle; this process starts with no handles. */
     movq $11, %rax
     xorq %rdi, %rdi
     leaq child_buffer(%rip), %rsi
@@ -53,10 +53,11 @@ child_probe:
     movq $10, %rax
     leaq child_probe_path(%rip), %rdi
     int $0x80
-    cmpq $0, %rax
-    jne child_fail
+    testq %rax, %rax
+    jle child_fail
+    movq %rax, %r15
     movq $11, %rax
-    xorq %rdi, %rdi
+    movq %r15, %rdi
     leaq child_buffer(%rip), %rsi
     movq $40, %rdx
     int $0x80
@@ -69,7 +70,7 @@ child_probe:
     repe cmpsb
     jne child_fail
     movq $12, %rax
-    xorq %rdi, %rdi
+    movq %r15, %rdi
     int $0x80
     testq %rax, %rax
     jne child_fail
@@ -94,8 +95,8 @@ child_fault:
     movq $10, %rax
     leaq child_probe_path(%rip), %rdi
     int $0x80
-    cmpq $0, %rax
-    jne child_fail
+    testq %rax, %rax
+    jle child_fail
     /* UD2 from CPL3: exception containment must fault only this child. */
     ud2
     jmp child_hang

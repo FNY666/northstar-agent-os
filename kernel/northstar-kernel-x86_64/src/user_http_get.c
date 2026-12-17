@@ -3,15 +3,44 @@
 #include "user_dns_resolver.h"
 #include "user_tcp_syscalls.h"
 #if defined(NORTHSTAR_HTTP_LITERAL_TEST)
-static const char target[] = "http://192.0.2.2:8088/northstar";
+static const char target[] = "http://192.0.2.2:8088/INDEX.HTM";
 #elif defined(NORTHSTAR_HTTP_NXDOMAIN_TEST)
-static const char target[] = "http://missing.northstar.test:8088/northstar";
+static const char target[] = "http://missing.northstar.test:8088/INDEX.HTM";
 #elif defined(NORTHSTAR_HTTP_INVALID_TARGET_TEST)
-static const char target[] = "http://bad..northstar.test:8088/northstar";
+static const char target[] = "http://bad..northstar.test:8088/INDEX.HTM";
+#elif defined(NORTHSTAR_HTTP_TEST_404)
+static const char target[] = "http://northstar.test:8088/MISSING.TXT";
+#elif defined(NORTHSTAR_HTTP_TEST_EXTENSIONLESS)
+static const char target[] = "http://northstar.test:8088/README";
+#elif defined(NORTHSTAR_HTTP_TEST_TRAVERSAL)
+static const char target[] = "http://northstar.test:8088/../INDEX.HTM";
+#elif defined(NORTHSTAR_HTTP_TEST_INVALID_83)
+static const char target[] = "http://northstar.test:8088/TOOLONG99.TXT";
+#elif defined(NORTHSTAR_HTTP_TEST_TOO_LARGE)
+static const char target[] = "http://northstar.test:8088/LARGE.BIN";
+#elif defined(NORTHSTAR_HTTP_TEST_BOUNDARY)
+static const char target[] = "http://northstar.test:8088/BOUNDARY.BIN";
 #else
-static const char target[] = "http://northstar.test:8088/northstar";
+static const char target[] = "http://northstar.test:8088/INDEX.HTM";
 #endif
-static const uint8_t expected_body[] = "Northstar says hello.\n";
+#if defined(NORTHSTAR_HTTP_TEST_404)
+static const uint8_t expected_body[] = "Not Found\n";
+#define EXPECTED_STATUS 404u
+#elif defined(NORTHSTAR_HTTP_TEST_EXTENSIONLESS)
+static const uint8_t expected_body[] = "Extensionless FAT16 root file.\n";
+#define EXPECTED_STATUS 200u
+#elif defined(NORTHSTAR_HTTP_TEST_TRAVERSAL) || defined(NORTHSTAR_HTTP_TEST_INVALID_83)
+static const uint8_t expected_body[] = "Bad Request\n";
+#define EXPECTED_STATUS 400u
+#elif defined(NORTHSTAR_HTTP_TEST_TOO_LARGE)
+static const uint8_t expected_body[] = "Payload Too Large\n";
+#define EXPECTED_STATUS 413u
+#elif defined(NORTHSTAR_HTTP_TEST_BOUNDARY)
+#define EXPECTED_STATUS 200u
+#elif !defined(NORTHSTAR_HTTP_TEST_BOUNDARY)
+static const uint8_t expected_body[] = "FAT16 file bytes from disk, not fallback.\n";
+#define EXPECTED_STATUS 200u
+#endif
 static uint8_t response_bytes[NS_HTTP_MAX_RESPONSE_BYTES];
 static size_t text_length(const char *text) {
     size_t length = 0;
@@ -20,6 +49,7 @@ static size_t text_length(const char *text) {
     }
     return length;
 }
+#if !defined(NORTHSTAR_HTTP_TEST_BOUNDARY)
 static int bytes_equal(const uint8_t *left, const uint8_t *right, size_t length) {
     size_t index;
     for (index = 0; index < length; ++index) {
@@ -29,20 +59,24 @@ static int bytes_equal(const uint8_t *left, const uint8_t *right, size_t length)
     }
     return 1;
 }
+#endif
 static void write_text(const char *text) {
     (void)ns_tty_write(text, text_length(text));
 }
-static void write_u8(uint8_t value) {
-    char digits[3];
+static void write_u16(size_t value) {
+    char digits[5];
     size_t count = 0;
     do {
         digits[count++] = (char)('0' + (value % 10u));
-        value = (uint8_t)(value / 10u);
+        value /= 10u;
     } while (value != 0u && count < sizeof(digits));
     while (count > 0u) {
         char digit = digits[--count];
         (void)ns_tty_write(&digit, 1u);
     }
+}
+static void write_u8(uint8_t value) {
+    write_u16(value);
 }
 static void write_ipv4(const uint8_t address[4]) {
     size_t index;
@@ -75,12 +109,30 @@ static __attribute__((noreturn)) void expected_failure(const char *reason,
     ns_process_exit(0);
 }
 #endif
+static int response_body_matches(const struct ns_http_response *parsed) {
+#if defined(NORTHSTAR_HTTP_TEST_BOUNDARY)
+    size_t index;
+    if (parsed->body_length != NS_HTTP_MAX_BODY_BYTES) {
+        return 0;
+    }
+    for (index = 0; index < parsed->body_length; ++index) {
+        if (response_bytes[parsed->body_offset + index] != (uint8_t)index) {
+            return 0;
+        }
+    }
+    return 1;
+#else
+    return parsed->body_length == sizeof(expected_body) - 1u
+        && bytes_equal(response_bytes + parsed->body_offset, expected_body,
+                       sizeof(expected_body) - 1u);
+#endif
+}
 __attribute__((section(".text.entry"), noreturn))
 void user_entry(void) {
     struct ns_http_url url;
     struct ns_http_response parsed;
     uint8_t address[4] = {0, 0, 0, 0};
-    uint8_t request[NS_HTTP_MAX_REQUEST_BYTES];
+    uint8_t request[NS_HTTP_MAX_RESPONSE_BYTES];
     long socket_handle = -1;
     long request_length;
     long result;
@@ -158,16 +210,23 @@ void user_entry(void) {
     if (ns_http_parse_response(response_bytes, (size_t)result, &parsed) != NS_HTTP_PARSE_OK) {
         fail("response", socket_handle);
     }
-    if (parsed.status_code != 200u) {
-        fail("status", socket_handle);
+    if (parsed.status_code != EXPECTED_STATUS || !response_body_matches(&parsed)) {
+        fail("status_or_body", socket_handle);
     }
-    if (parsed.body_length != sizeof(expected_body) - 1u
-            || !bytes_equal(response_bytes + parsed.body_offset, expected_body,
-                            sizeof(expected_body) - 1u)) {
-        fail("body", socket_handle);
-    }
-    write_text("NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=22 body=");
+#if defined(NORTHSTAR_HTTP_TEST_404) || defined(NORTHSTAR_HTTP_TEST_TRAVERSAL) \
+    || defined(NORTHSTAR_HTTP_TEST_INVALID_83) || defined(NORTHSTAR_HTTP_TEST_TOO_LARGE) \
+    || defined(NORTHSTAR_HTTP_TEST_BOUNDARY) || defined(NORTHSTAR_HTTP_TEST_EXTENSIONLESS)
+    write_text("NORTHSTAR_HTTP_GET_RESPONSE_CHECK status=");
+    write_u16(parsed.status_code);
+    write_text(" content_length=");
+    write_u16(parsed.body_length);
+    write_text(" body_exact=1\r\n");
+#else
+    write_text("NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=");
+    write_u16(parsed.body_length);
+    write_text(" body=");
     (void)ns_tty_write(response_bytes + parsed.body_offset, parsed.body_length);
     write_text("\r\n");
+#endif
     ns_process_exit(0);
 }

@@ -821,15 +821,20 @@ fn file_table_keeps_writer_permissions_and_offsets_per_descriptor() {
     let readonly = volume.open_file(&mut disk, "INIT.ELF").unwrap();
     let writable = volume.create_file(&mut disk, "FDTEST.TXT").unwrap();
     let mut table = file_abi::FileTable::EMPTY;
-    assert_eq!(table.open(readonly, false), Ok(0));
-    assert_eq!(table.open(writable, true), Ok(1));
-    assert!(!table.get(0).unwrap().writable);
-    assert!(table.get(1).unwrap().writable);
+    let readonly_handle = table.open(2, readonly, false).unwrap();
+    let writable_handle = table.open(2, writable, true).unwrap();
+    assert!(readonly_handle > 0);
+    assert!(writable_handle > readonly_handle);
+    assert!(!table.get(2, readonly_handle).unwrap().writable);
+    assert!(table.get(2, writable_handle).unwrap().writable);
     assert_eq!(
-        table.complete_write(0, writable, 0),
+        table.complete_write(2, readonly_handle, writable, 0),
         Err(file_abi::TableError::NotWritable)
     );
-    assert_eq!(table.complete_write(1, writable, 0), Ok(()));
+    assert_eq!(
+        table.complete_write(2, writable_handle, writable, 0),
+        Ok(())
+    );
     assert_eq!(
         file_abi::checked_write_count(MAX_WRITE_BYTES as u64),
         Ok(MAX_WRITE_BYTES)
@@ -838,7 +843,41 @@ fn file_table_keeps_writer_permissions_and_offsets_per_descriptor() {
         file_abi::checked_write_count((MAX_WRITE_BYTES + 1) as u64),
         Err(file_abi::TableError::WriteTooLarge)
     );
-    assert_eq!(table.get(1).unwrap().offset, 0);
-    assert_eq!(table.close(0), Ok(()));
-    assert_eq!(table.get(1).unwrap().writable, true);
+    assert_eq!(table.get(2, writable_handle).unwrap().offset, 0);
+    assert_eq!(table.close(2, readonly_handle), Ok(()));
+    assert_eq!(table.get(2, writable_handle).unwrap().writable, true);
+}
+
+#[test]
+fn file_table_handles_are_task_bound_and_stale_generations_are_rejected() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let file = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    let mut root_table = file_abi::FileTable::EMPTY;
+    let mut other_table = file_abi::FileTable::EMPTY;
+    let root_handle = root_table.open(2, file, false).unwrap();
+    let other_handle = other_table.open(3, file, false).unwrap();
+    assert_ne!(root_handle, other_handle);
+    assert_eq!(
+        root_table.get(3, root_handle),
+        Err(file_abi::TableError::BadDescriptor)
+    );
+    assert_eq!(
+        other_table.get(3, root_handle),
+        Err(file_abi::TableError::BadDescriptor)
+    );
+    assert_eq!(
+        root_table.get(2, other_handle),
+        Err(file_abi::TableError::BadDescriptor)
+    );
+    assert_eq!(root_table.close(2, root_handle), Ok(()));
+    let replacement = root_table.open(2, file, false).unwrap();
+    assert_ne!(root_handle, replacement);
+    assert_eq!(
+        root_table.get(2, root_handle),
+        Err(file_abi::TableError::BadDescriptor)
+    );
+    root_table.clear();
+    let after_cleanup = root_table.open(2, file, false).unwrap();
+    assert_ne!(replacement, after_cleanup);
 }

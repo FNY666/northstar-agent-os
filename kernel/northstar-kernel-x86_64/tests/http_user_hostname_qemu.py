@@ -30,23 +30,34 @@ CLIENT_MAC = bytes.fromhex("525400123401")
 HTTP_MAC = bytes.fromhex("525400123402")
 DNS_MAC = bytes.fromhex("525400123403")
 DHCP_MAC = bytes.fromhex("525400123404")
-REQUEST_HOSTNAME = (
-    b"GET /northstar HTTP/1.0\r\n"
-    b"Host: northstar.test:8088\r\n"
-    b"Connection: close\r\n\r\n"
-)
-REQUEST_LITERAL = (
-    b"GET /northstar HTTP/1.0\r\n"
-    b"Host: 192.0.2.2:8088\r\n"
-    b"Connection: close\r\n\r\n"
-)
-HTTP_RESPONSE = (
-    b"HTTP/1.0 200 OK\r\n"
-    b"Content-Length: 22\r\n"
-    b"Content-Type: text/plain\r\n"
-    b"Connection: close\r\n\r\n"
-    b"Northstar says hello.\n"
-)
+FAT16_BODY = b"FAT16 file bytes from disk, not fallback.\n"
+BOUNDARY_BODY = bytes(range(256))
+TOO_LARGE_BODY = bytes(index & 0xFF for index in range(257))
+EXTENSIONLESS_BODY = b"Extensionless FAT16 root file.\n"
+
+def http_request(path: bytes, host: bytes) -> bytes:
+    return (b"GET " + path + b" HTTP/1.0\r\nHost: " + host
+            + b"\r\nConnection: close\r\n\r\n")
+
+def http_response(status: int, body: bytes) -> bytes:
+    reason = {200: b"OK", 400: b"Bad Request", 404: b"Not Found",
+              413: b"Payload Too Large"}[status]
+    return (b"HTTP/1.0 " + str(status).encode() + b" " + reason + b"\r\n"
+            + b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+            + b"Content-Type: application/octet-stream\r\n"
+            + b"Connection: close\r\n\r\n" + body)
+
+REQUEST_HOSTNAME = http_request(b"/INDEX.HTM", b"northstar.test:8088")
+REQUEST_LITERAL = http_request(b"/INDEX.HTM", b"192.0.2.2:8088")
+HTTP_RESPONSE = http_response(200, FAT16_BODY)
+HTTP_RESPONSE_CASES = {
+    "missing": (b"/MISSING.TXT", 404, b"Not Found\n"),
+    "extensionless": (b"/README", 200, EXTENSIONLESS_BODY),
+    "traversal": (b"/../INDEX.HTM", 400, b"Bad Request\n"),
+    "invalid-83": (b"/TOOLONG99.TXT", 400, b"Bad Request\n"),
+    "oversize": (b"/LARGE.BIN", 413, b"Payload Too Large\n"),
+    "boundary": (b"/BOUNDARY.BIN", 200, BOUNDARY_BODY),
+}
 def contains(output: bytes, marker: bytes, description: str) -> None:
     if marker not in output:
         raise RuntimeError(f"missing {description}: {marker!r}; serial tail={output[-7000:]!r}")
@@ -113,6 +124,71 @@ def build_guest(name: str, user_elf: Path) -> tuple[Path, Path]:
     if not image.is_file() or not disk.is_file():
         raise RuntimeError(f"{name} build did not produce BIOS image and FAT16 root disk")
     return image, disk
+
+def add_fat16_root_files(disk_path: Path) -> None:
+    image = bytearray(disk_path.read_bytes())
+    bytes_per_sector = struct.unpack_from("<H", image, 11)[0]
+    sectors_per_cluster = image[13]
+    reserved_sectors = struct.unpack_from("<H", image, 14)[0]
+    fat_count = image[16]
+    root_entries = struct.unpack_from("<H", image, 17)[0]
+    total_sectors = (struct.unpack_from("<H", image, 19)[0]
+                     or struct.unpack_from("<I", image, 32)[0])
+    sectors_per_fat = struct.unpack_from("<H", image, 22)[0]
+    if bytes_per_sector != 512 or sectors_per_cluster == 0 or fat_count < 2:
+        raise RuntimeError("HTTP server disk is not the expected FAT16 superfloppy")
+    root_start_sector = reserved_sectors + fat_count * sectors_per_fat
+    root_sectors = (root_entries * 32 + bytes_per_sector - 1) // bytes_per_sector
+    data_start_sector = root_start_sector + root_sectors
+    cluster_count = (total_sectors - data_start_sector) // sectors_per_cluster
+    cluster_bytes = bytes_per_sector * sectors_per_cluster
+    fat_offsets = [reserved_sectors * bytes_per_sector
+                   + copy * sectors_per_fat * bytes_per_sector
+                   for copy in range(fat_count)]
+    root_offset = root_start_sector * bytes_per_sector
+    root_length = root_sectors * bytes_per_sector
+    root = memoryview(image)[root_offset:root_offset + root_length]
+    files = {
+        "INDEX.HTM": FAT16_BODY,
+        "README": EXTENSIONLESS_BODY,
+        "BOUNDARY.BIN": BOUNDARY_BODY,
+        "LARGE.BIN": TOO_LARGE_BODY,
+    }
+    free_slots = [slot for slot in range(root_entries)
+                  if root[slot * 32] in (0x00, 0xE5)]
+    data_clusters = [cluster for cluster in range(2, cluster_count + 2)
+                     if struct.unpack_from("<H", image, fat_offsets[0] + cluster * 2)[0] == 0]
+    next_root_slot = iter(free_slots)
+    next_cluster = iter(data_clusters)
+    for filename, content in files.items():
+        match = re.fullmatch(r"([A-Z0-9_-]{1,8})(?:\.([A-Z0-9_-]{1,3}))?", filename)
+        if match is None:
+            raise RuntimeError(f"fixture name is not strict 8.3: {filename}")
+        cluster_total = (len(content) + cluster_bytes - 1) // cluster_bytes
+        try:
+            clusters = [next(next_cluster) for _ in range(cluster_total)]
+            slot = next(next_root_slot)
+        except StopIteration as exc:
+            raise RuntimeError("FAT16 HTTP fixture exhausted root entries or data clusters") from exc
+        name, extension = match.groups()
+        entry = bytearray(32)
+        entry[:8] = name.encode().ljust(8, b" ")
+        entry[8:11] = extension.encode().ljust(3, b" ") if extension else b"   "
+        entry[11] = 0x20
+        first_cluster = clusters[0] if clusters else 0
+        struct.pack_into("<H", entry, 26, first_cluster)
+        struct.pack_into("<I", entry, 28, len(content))
+        root[slot * 32:(slot + 1) * 32] = entry
+        for index, cluster in enumerate(clusters):
+            following = clusters[index + 1] if index + 1 < len(clusters) else 0xFFFF
+            for offset in fat_offsets:
+                struct.pack_into("<H", image, offset + cluster * 2, following)
+            chunk = content[index * cluster_bytes:(index + 1) * cluster_bytes]
+            data_offset = (data_start_sector + (cluster - 2) * sectors_per_cluster) * bytes_per_sector
+            image[data_offset:data_offset + len(chunk)] = chunk
+    disk_path.write_bytes(image)
+    print(f"FAT16 HTTP files injected: INDEX.HTM={len(FAT16_BODY)} bytes, README={len(EXTENSIONLESS_BODY)} bytes, BOUNDARY.BIN=256 bytes, LARGE.BIN=257 bytes")
+
 class HttpDhcpL2Switch:
     """Three-port guest-only L2 switch plus DHCP DORA peer; never answers DNS/TCP."""
     def __init__(self, *, include_dns: bool):
@@ -400,7 +476,7 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
                 client_cursor, 180,
             )
             client_cursor, client_output = shell.wait_for(
-                client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=22 body=",
+                client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=42 body=",
                 client_cursor, 180,
             )
             server_cursor, server_output = shell.wait_for(
@@ -411,9 +487,11 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
                 dns_cursor, 120,
             )
             for output, marker, description in (
-                (client_output, b"NORTHSTAR_HTTP_GET_REQUEST bytes=73 host=northstar.test path=/northstar",
+                (client_output, b"NORTHSTAR_HTTP_GET_REQUEST bytes=73 host=northstar.test path=/INDEX.HTM",
                  "exact parsed hostname, port and path in client request"),
-                (client_output, b"Northstar says hello.\n", "exact HTTP response body"),
+                (client_output, FAT16_BODY, "exact HTTP response body from FAT16"),
+                (server_output, b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=INDEX.HTM bytes=42 source=fat16_root",
+                 "HTTP body read from the server guest's FAT16 root volume"),
                 (server_output, b"NORTHSTAR_NET_TCP_USER_BIND task=2 local=192.0.2.2 port=8088",
                  "CPL3 OS_ROOT HTTP listener at resolved guest address"),
                 (server_output, b"NORTHSTAR_NET_TCP_USER_ACCEPT task=2",
@@ -430,8 +508,9 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
             server_data = [event for event in server_user_tcp if event["payload"]]
             if len(client_data) != 2 or reassemble_payload(client_data) != REQUEST_HOSTNAME:
                 raise RuntimeError(f"hostname GET was not two exact TCP MSS64 segments: {client_user_tcp!r}")
-            if len(server_data) != 2 or reassemble_payload(server_data) != HTTP_RESPONSE:
-                raise RuntimeError(f"HTTP response was not two exact TCP MSS64 segments: {server_user_tcp!r}")
+            expected_server_segments = (len(HTTP_RESPONSE) + 63) // 64
+            if len(server_data) != expected_server_segments or reassemble_payload(server_data) != HTTP_RESPONSE:
+                raise RuntimeError(f"HTTP response bytes/segments differ from FAT16 file: {server_user_tcp!r}")
             if not any(event["flags"] & 0x02 for event in client_user_tcp):
                 raise RuntimeError("client did not open TCP to the DNS-resolved Northstar HTTP guest")
             if not any(src == DNS_IP and dst == CLIENT_IP and side == 1 and sport == 53
@@ -455,15 +534,90 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
                     raise RuntimeError(f"{description} guest reported a kernel invariant failure")
             contains(client_output, b"NORTHSTAR_NET_TCP_USER_TX bytes=73 segments=2 mss=64 acknowledged=all",
                      "hostname GET TCP segmentation and acknowledgement")
-            tx = re.search(rb"NORTHSTAR_NET_TCP_USER_TX bytes=106 segments=(\d+) mss=64 acknowledged=all",
+            tx = re.search(rb"NORTHSTAR_NET_TCP_USER_TX bytes=(\d+) segments=(\d+) mss=64 acknowledged=all",
                            server_output)
-            if tx is None or int(tx.group(1)) != 2:
-                raise RuntimeError("CPL3 HTTP responder did not split the 106-byte response into two MSS64 segments")
+            if tx is None or (int(tx.group(1)), int(tx.group(2))) != (
+                len(HTTP_RESPONSE), expected_server_segments
+            ):
+                raise RuntimeError("CPL3 HTTP responder TX marker does not match bounded FAT16 response bytes")
             dhcp_checks(relay, include_dns=True)
             print("PASS: three BIOS/FAT16 Northstar guests booted independent CPL3 OS_ROOT client, DNS server (.3), and HTTP responder (.2)")
             print("PASS: client completed DHCP DORA, read DNS .3 from syscall 43 lease snapshot, queried the Northstar DNS guest, resolved northstar.test to .2, then sent the exact Host/path request")
-            print("PASS: Northstar HTTP guest returned exact HTTP/1.0 200 / Content-Length 22 body; 73-byte GET and 106-byte response each crossed two MSS64 segments")
-            print("NORTHSTAR_HTTP_HOSTNAME_QEMU_OK dhcp_dora=1 syscall43_dns=192.0.2.3 dns_guest=1 answer=192.0.2.2 http_guest=1 host_header=1 path=1 body=1 tcp_segments=2")
+            print(f"PASS: Northstar HTTP guest read INDEX.HTM from FAT16 and returned exact HTTP/1.0 200 / Content-Length {len(FAT16_BODY)} body in {expected_server_segments} MSS64 segments")
+            print("NORTHSTAR_HTTP_HOSTNAME_QEMU_OK dhcp_dora=1 syscall43_dns=192.0.2.3 dns_guest=1 answer=192.0.2.2 http_guest=1 fat16_file=1 host_header=1 path=1 body=1 tcp_segments=verified")
+        elif scenario in HTTP_RESPONSE_CASES:
+            path, status, body = HTTP_RESPONSE_CASES[scenario]
+            expected_request = http_request(path, b"northstar.test:8088")
+            expected_response = http_response(status, body)
+            client_cursor, client_output = shell.wait_for(
+                client[0], client[2],
+                f"NORTHSTAR_HTTP_GET_RESPONSE_CHECK status={status} content_length={len(body)} body_exact=1".encode(),
+                client_cursor, 180,
+            )
+            server_cursor, server_output = shell.wait_for(
+                server[0], server[2], b"NORTHSTAR_HTTP_SERVER_SUCCESS", server_cursor, 120,
+            )
+            dns_cursor, dns_output = shell.wait_for(
+                dns[0], dns[2], b"NORTHSTAR_HTTP_DNS_RESPONDER_SUCCESS query=northstar.test A=192.0.2.2 cpl3=1",
+                dns_cursor, 120,
+            )
+            client_user_tcp = get_tcp_payloads(relay, source_side=0, source_ip=CLIENT_IP,
+                                               destination_ip=HTTP_IP, source_port=None,
+                                               destination_port=8088)
+            server_user_tcp = get_tcp_payloads(relay, source_side=2, source_ip=HTTP_IP,
+                                               destination_ip=CLIENT_IP, source_port=8088,
+                                               destination_port=None)
+            client_data = [event for event in client_user_tcp if event["payload"]]
+            server_data = [event for event in server_user_tcp if event["payload"]]
+            if reassemble_payload(client_data) != expected_request:
+                raise RuntimeError(f"{scenario} sent an unexpected HTTP request: {client_user_tcp!r}")
+            expected_request_segments = (len(expected_request) + 63) // 64
+            if len(client_data) != expected_request_segments:
+                raise RuntimeError(f"{scenario} request TCP segmentation changed: {client_user_tcp!r}")
+            expected_response_segments = (len(expected_response) + 63) // 64
+            if reassemble_payload(server_data) != expected_response \
+                    or len(server_data) != expected_response_segments:
+                raise RuntimeError(f"{scenario} exact HTTP response/segments differ: {server_user_tcp!r}")
+            contains(server_output,
+                     f"NORTHSTAR_HTTP_SERVER_SUCCESS status={status} content_length={len(body)}".encode(),
+                     f"server response status and exact Content-Length for {scenario}")
+            if scenario in ("traversal", "invalid-83"):
+                contains(server_output, b"NORTHSTAR_HTTP_SERVER_PATH_REJECTED reason=invalid_or_traversal",
+                         f"strict 8.3 path rejection for {scenario}")
+            elif scenario == "missing":
+                contains(server_output, b"NORTHSTAR_HTTP_SERVER_FILE_MISSING file=MISSING.TXT status=404",
+                         "missing FAT16 file returns bounded 404")
+            elif scenario == "extensionless":
+                contains(server_output,
+                         f"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=README bytes={len(EXTENSIONLESS_BODY)} source=fat16_root".encode(),
+                         "valid extensionless 8.3 file was read from FAT16")
+            elif scenario == "oversize":
+                contains(server_output,
+                         b"NORTHSTAR_HTTP_SERVER_FILE_REJECTED reason=body_limit file=LARGE.BIN limit=256 probed=257",
+                         "257-byte file is rejected after a bounded 257-byte probe")
+            elif scenario == "boundary":
+                contains(server_output,
+                         b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=BOUNDARY.BIN bytes=256 source=fat16_root",
+                         "256-byte file boundary was read from FAT16")
+            cleanup_marker = b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0"
+            client_cursor, client_output = shell.wait_for(client[0], client[2], cleanup_marker,
+                                                          client_cursor, 60)
+            dns_cursor, dns_output = shell.wait_for(dns[0], dns[2], cleanup_marker,
+                                                    dns_cursor, 60)
+            server_cursor, server_output = shell.wait_for(server[0], server[2], cleanup_marker,
+                                                          server_cursor, 60)
+            for node, output, description in (
+                (client, client_output, f"{scenario} client UDP cleanup"),
+                (dns, dns_output, f"{scenario} DNS guest UDP cleanup"),
+                (server, server_output, f"{scenario} HTTP guest cleanup"),
+            ):
+                tail = shell.serial_bytes(node[2])
+                contains(tail, b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0",
+                         description)
+                if b"NORTHSTAR_KERNEL_FAIL" in tail:
+                    raise RuntimeError(f"{description} guest reported a kernel invariant failure")
+            dhcp_checks(relay, include_dns=True)
+            print(f"PASS: {scenario} returned exact status={status}, Content-Length={len(body)}, and body over TCP")
         else:
             client_cursor, client_output = shell.wait_for(
                 client[0], client[2], b"NORTHSTAR_HTTP_GET_EXPECTED_FAILURE", client_cursor, 180,
@@ -547,20 +701,22 @@ def run_literal_pair(client_image: Path, client_disk: Path,
         )
         shell.qmp_call(client[1], "cont")
         client_cursor, client_output = shell.wait_for(
-            client[0], client[2], b"NORTHSTAR_HTTP_GET_START url=http://192.0.2.2:8088/northstar",
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_START url=http://192.0.2.2:8088/INDEX.HTM",
             0, 90,
         )
         client_cursor, client_output = shell.wait_for(
-            client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=22 body=",
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=42 body=",
             client_cursor, 180,
         )
         server_cursor, server_output = shell.wait_for(
             server[0], server[2], b"NORTHSTAR_HTTP_SERVER_SUCCESS", server_cursor, 120,
         )
-        contains(client_output, b"NORTHSTAR_HTTP_GET_REQUEST bytes=68 host=192.0.2.2 path=/northstar",
+        contains(client_output, b"NORTHSTAR_HTTP_GET_REQUEST bytes=68 host=192.0.2.2 path=/INDEX.HTM",
                  "IPv4-literal GET request and Host port")
         contains(server_output, b"NORTHSTAR_NET_TCP_USER_ACCEPT task=2",
                  "IPv4-literal CPL3 responder accepted the GET")
+        contains(server_output, b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=INDEX.HTM bytes=42 source=fat16_root",
+                 "IPv4-literal responder read the custom FAT16 file")
         client_data = [event for event in relay.tcp_events
                        if event["source_ip"] == bytes((192, 0, 2, 1))
                        and event["destination_ip"] == HTTP_IP
@@ -571,8 +727,19 @@ def run_literal_pair(client_image: Path, client_disk: Path,
                            if event["source_ip"] == HTTP_IP
                            and event["destination_ip"] == bytes((192, 0, 2, 1))
                            and event["source_port"] == 8088 and event["payload"]]
-        if len(server_user_tcp) != 2 or reassemble_payload(server_user_tcp) != HTTP_RESPONSE:
-            raise RuntimeError("IPv4-literal HTTP response bytes/segmentation changed")
+        expected_server_segments = (len(HTTP_RESPONSE) + 63) // 64
+        if reassemble_payload(server_user_tcp) != HTTP_RESPONSE \
+                or len(server_user_tcp) != expected_server_segments:
+            raise RuntimeError("IPv4-literal HTTP response did not match the exact FAT16 file bytes")
+        tx = re.search(rb"NORTHSTAR_NET_TCP_USER_TX bytes=(\d+) segments=(\d+) mss=64 acknowledged=all",
+                       server_output)
+        if tx is None or (int(tx.group(1)), int(tx.group(2))) != (
+            len(HTTP_RESPONSE), expected_server_segments
+        ):
+            raise RuntimeError("IPv4-literal responder TCP segmentation marker changed")
+        contains(client_output, FAT16_BODY, "IPv4-literal HTTP client received exact FAT16 file bytes")
+        contains(server_output, b"NORTHSTAR_HTTP_SERVER_SUCCESS status=200 content_length=42",
+                 "IPv4-literal server returned exact Content-Length")
         for output in (client_output, server_output):
             if b"NORTHSTAR_HTTP_GET_FAIL" in output or b"NORTHSTAR_HTTP_SERVER_FAIL" in output:
                 raise RuntimeError("IPv4-literal guest reported an application failure")
@@ -602,6 +769,17 @@ def main() -> None:
                              ("NORTHSTAR_HTTP_INVALID_TARGET_TEST=1",))
     literal_elf = build_c_elf("client-ipv4-literal", client_sources,
                              ("NORTHSTAR_HTTP_LITERAL_TEST=1",))
+    response_test_elfs = {
+        name: build_c_elf(f"client-{name}", client_sources, (define,))
+        for name, define in (
+            ("missing", "NORTHSTAR_HTTP_TEST_404=1"),
+            ("extensionless", "NORTHSTAR_HTTP_TEST_EXTENSIONLESS=1"),
+            ("traversal", "NORTHSTAR_HTTP_TEST_TRAVERSAL=1"),
+            ("invalid-83", "NORTHSTAR_HTTP_TEST_INVALID_83=1"),
+            ("oversize", "NORTHSTAR_HTTP_TEST_TOO_LARGE=1"),
+            ("boundary", "NORTHSTAR_HTTP_TEST_BOUNDARY=1"),
+        )
+    }
     server_elf = build_c_elf("server-hostname", ("user_http_responder.c",))
     literal_server_elf = build_c_elf("server-ipv4-literal", ("user_http_responder.c",),
                                     ("NORTHSTAR_HTTP_LITERAL_TEST=1",))
@@ -614,8 +792,14 @@ def main() -> None:
     nxdomain_image, nxdomain_disk = build_guest("client-nxdomain", nxdomain_elf)
     invalid_image, invalid_disk = build_guest("client-invalid-host", invalid_elf)
     literal_image, literal_disk = build_guest("client-ipv4-literal", literal_elf)
+    response_test_guests = {
+        name: build_guest(f"client-{name}", elf)
+        for name, elf in response_test_elfs.items()
+    }
     server_image, server_disk = build_guest("server-hostname", server_elf)
     literal_server_image, literal_server_disk = build_guest("server-ipv4-literal", literal_server_elf)
+    add_fat16_root_files(server_disk)
+    add_fat16_root_files(literal_server_disk)
     dns_a_image, dns_a_disk = build_guest("dns-a", dns_a_elf)
     dns_nx_image, dns_nx_disk = build_guest("dns-nxdomain", dns_nx_elf)
     run_three_guest_case(client_image, client_disk, dns_a_image, dns_a_disk,
@@ -630,7 +814,11 @@ def main() -> None:
     run_three_guest_case(invalid_image, invalid_disk, dns_a_image, dns_a_disk,
                          server_image, server_disk, scenario="invalid-host",
                          include_dns=True, expect_dns_response=False)
+    for scenario, (test_image, test_disk) in response_test_guests.items():
+        run_three_guest_case(test_image, test_disk, dns_a_image, dns_a_disk,
+                             server_image, server_disk, scenario=scenario,
+                             include_dns=True, expect_dns_response=True)
     run_literal_pair(literal_image, literal_disk, literal_server_image, literal_server_disk)
-    print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 oversize_url_path=unit_tests")
+    print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 fat16_404=1 traversal=1 invalid_83=1 body_256=1 body_257_rejected=1")
 if __name__ == "__main__":
     main()

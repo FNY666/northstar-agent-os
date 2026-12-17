@@ -1,23 +1,20 @@
+#include "user_http_response.h"
 #include "user_tcp_syscalls.h"
 
 #define HTTP_PORT 8088u
+#define REQUEST_CAPACITY 256u
+#define FAT16_PROBE_READ_BYTES (NS_HTTP_MAX_BODY_BYTES + 1u)
 
-static const uint8_t expected_request[] =
-    "GET /northstar HTTP/1.0\r\n"
 #ifdef NORTHSTAR_HTTP_LITERAL_TEST
-    "Host: 192.0.2.2:8088\r\n"
+static const uint8_t expected_host[] = "Host: 192.0.2.2:8088\r\n";
 #else
-    "Host: northstar.test:8088\r\n"
+static const uint8_t expected_host[] = "Host: northstar.test:8088\r\n";
 #endif
-    "Connection: close\r\n"
-    "\r\n";
-static const uint8_t response[] =
-    "HTTP/1.0 200 OK\r\n"
-    "Content-Length: 22\r\n"
-    "Content-Type: text/plain\r\n"
-    "Connection: close\r\n"
-    "\r\n"
-    "Northstar says hello.\n";
+static const uint8_t request_tail[] = "Connection: close\r\n\r\n";
+static const uint8_t body_not_found[] = "Not Found\n";
+static const uint8_t body_bad_request[] = "Bad Request\n";
+static const uint8_t body_too_large[] = "Payload Too Large\n";
+static const uint8_t body_server_error[] = "Server Error\n";
 
 static size_t text_length(const char *text) {
     size_t length = 0;
@@ -31,6 +28,19 @@ static void write_text(const char *text) {
     (void)ns_tty_write(text, text_length(text));
 }
 
+static void write_u16(size_t value) {
+    char digits[5];
+    size_t count = 0;
+    do {
+        digits[count++] = (char)('0' + (value % 10u));
+        value /= 10u;
+    } while (value != 0u && count < sizeof(digits));
+    while (count > 0u) {
+        char digit = digits[--count];
+        (void)ns_tty_write(&digit, 1u);
+    }
+}
+
 static int bytes_equal(const uint8_t *left, const uint8_t *right, size_t length) {
     size_t index;
     for (index = 0; index < length; ++index) {
@@ -38,6 +48,179 @@ static int bytes_equal(const uint8_t *left, const uint8_t *right, size_t length)
             return 0;
         }
     }
+    return 1;
+}
+
+static int starts_with(const uint8_t *bytes, size_t length,
+                       const uint8_t *prefix, size_t prefix_length) {
+    return length >= prefix_length && bytes_equal(bytes, prefix, prefix_length);
+}
+
+static int short_name_char(uint8_t value) {
+    return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
+        || (value >= '0' && value <= '9') || value == '_' || value == '-';
+}
+
+/* Accept exactly one leading URL slash and one root-directory ASCII 8.3 name. */
+static int path_to_fat16_name(const uint8_t *path, size_t length, char output[13]) {
+    size_t index;
+    size_t base_length = 0;
+    size_t extension_length = 0;
+    int after_dot = 0;
+    int saw_dot = 0;
+    if (length < 2u || length > 13u || path[0] != '/') {
+        return 0;
+    }
+    for (index = 1u; index < length; ++index) {
+        uint8_t value = path[index];
+        if (value == '.' && !saw_dot) {
+            if (base_length == 0u) {
+                return 0;
+            }
+            saw_dot = 1;
+            after_dot = 1;
+            output[index - 1u] = '.';
+            continue;
+        }
+        if (!short_name_char(value)) {
+            return 0;
+        }
+        if (after_dot) {
+            if (++extension_length > 3u) {
+                return 0;
+            }
+        } else if (++base_length > 8u) {
+            return 0;
+        }
+        output[index - 1u] = (char)value;
+    }
+    if (saw_dot && extension_length == 0u) {
+        return 0;
+    }
+    output[length - 1u] = '\0';
+    return 1;
+}
+
+static int parse_request_path(const uint8_t *request, size_t length,
+                              char file_name[13]) {
+    static const uint8_t method[] = "GET ";
+    static const uint8_t version[] = " HTTP/1.0\r\n";
+    size_t line_end = 0;
+    size_t path_start = sizeof(method) - 1u;
+    size_t path_end;
+    size_t host_start;
+    size_t expected_host_length = sizeof(expected_host) - 1u;
+    size_t tail_length = sizeof(request_tail) - 1u;
+    size_t index;
+    if (!starts_with(request, length, method, sizeof(method) - 1u)) {
+        return 0;
+    }
+    while (line_end + 1u < length
+           && !(request[line_end] == '\r' && request[line_end + 1u] == '\n')) {
+        ++line_end;
+    }
+    if (line_end + 1u >= length || line_end < path_start + 1u) {
+        return 0;
+    }
+    path_end = path_start;
+    while (path_end < line_end && request[path_end] != ' ') {
+        ++path_end;
+    }
+    if (path_end == line_end || path_end + sizeof(version) - 1u != line_end + 2u
+        || !bytes_equal(request + path_end, version, sizeof(version) - 1u)) {
+        return 0;
+    }
+    host_start = line_end + 2u;
+    if (length < host_start + expected_host_length + tail_length
+        || !bytes_equal(request + host_start, expected_host, expected_host_length)) {
+        return 0;
+    }
+    host_start += expected_host_length;
+    if (length - host_start != tail_length
+        || !bytes_equal(request + host_start, request_tail, tail_length)) {
+        return 0;
+    }
+    if (!starts_with(request + path_start, path_end - path_start,
+                     (const uint8_t *)"/", 1u)) {
+        return 0;
+    }
+    for (index = path_start; index < path_end; ++index) {
+        if (request[index] == '\\' || request[index] == '%') {
+            return 0;
+        }
+    }
+    return path_to_fat16_name(request + path_start, path_end - path_start,
+                              file_name);
+}
+
+static int append_bytes(uint8_t *output, size_t capacity, size_t *length,
+                        const uint8_t *input, size_t input_length) {
+    size_t index;
+    if (*length > capacity || input_length > capacity - *length) {
+        return 0;
+    }
+    for (index = 0; index < input_length; ++index) {
+        output[(*length)++] = input[index];
+    }
+    return 1;
+}
+
+static int append_literal(uint8_t *output, size_t capacity, size_t *length,
+                          const char *text) {
+    return append_bytes(output, capacity, length, (const uint8_t *)text,
+                        text_length(text));
+}
+
+static int append_decimal(uint8_t *output, size_t capacity, size_t *length,
+                          size_t value) {
+    uint8_t digits[5];
+    size_t count = 0;
+    size_t index;
+    do {
+        digits[count++] = (uint8_t)('0' + (value % 10u));
+        value /= 10u;
+    } while (value != 0u && count < sizeof(digits));
+    if (*length > capacity || count > capacity - *length) {
+        return 0;
+    }
+    for (index = 0; index < count; ++index) {
+        output[(*length)++] = digits[count - index - 1u];
+    }
+    return 1;
+}
+
+static int build_response(unsigned status, const uint8_t *body, size_t body_length,
+                          uint8_t output[NS_HTTP_MAX_RESPONSE_BYTES],
+                          size_t *output_length) {
+    size_t length = 0;
+    size_t header_length;
+    const char *status_line;
+    if (status == 200u) {
+        status_line = "HTTP/1.0 200 OK\r\n";
+    } else if (status == 400u) {
+        status_line = "HTTP/1.0 400 Bad Request\r\n";
+    } else if (status == 404u) {
+        status_line = "HTTP/1.0 404 Not Found\r\n";
+    } else if (status == 413u) {
+        status_line = "HTTP/1.0 413 Payload Too Large\r\n";
+    } else {
+        status_line = "HTTP/1.0 500 Internal Server Error\r\n";
+    }
+    if (body_length > NS_HTTP_MAX_BODY_BYTES
+        || !append_literal(output, NS_HTTP_MAX_RESPONSE_BYTES, &length, status_line)
+        || !append_literal(output, NS_HTTP_MAX_RESPONSE_BYTES, &length, "Content-Length: ")
+        || !append_decimal(output, NS_HTTP_MAX_RESPONSE_BYTES, &length, body_length)
+        || !append_literal(output, NS_HTTP_MAX_RESPONSE_BYTES, &length,
+                           "\r\nContent-Type: application/octet-stream\r\n"
+                           "Connection: close\r\n\r\n")) {
+        return 0;
+    }
+    header_length = length;
+    if (header_length > NS_HTTP_MAX_HEADER_BYTES
+        || !append_bytes(output, NS_HTTP_MAX_RESPONSE_BYTES, &length, body, body_length)) {
+        return 0;
+    }
+    *output_length = length;
     return 1;
 }
 
@@ -59,7 +242,14 @@ static __attribute__((noreturn)) void fail(const char *reason) {
 
 __attribute__((section(".text.entry"), noreturn))
 void user_entry(void) {
-    uint8_t request[256];
+    uint8_t request[REQUEST_CAPACITY];
+    uint8_t file_bytes[FAT16_PROBE_READ_BYTES];
+    uint8_t response[NS_HTTP_MAX_RESPONSE_BYTES];
+    char file_name[13] = {0};
+    size_t response_length = 0;
+    size_t body_length = 0;
+    unsigned status = 200u;
+    long file_handle = -1;
     long result;
 
     write_text("NORTHSTAR_HTTP_SERVER_START port=8088\r\n");
@@ -77,12 +267,80 @@ void user_entry(void) {
         fail("accept");
     }
     result = ns_tcp_receive(socket_handle, request, sizeof(request));
-    if (result != (long)(sizeof(expected_request) - 1u) ||
-        !bytes_equal(request, expected_request, sizeof(expected_request) - 1u)) {
-        fail("request");
+    if (result <= 0 || (size_t)result > sizeof(request)) {
+        fail("request_read");
     }
-    if (ns_tcp_send(socket_handle, response, sizeof(response) - 1u) !=
-        (long)(sizeof(response) - 1u)) {
+    if (!parse_request_path(request, (size_t)result, file_name)) {
+        status = 400u;
+        file_bytes[0] = 'B'; file_bytes[1] = 'a'; file_bytes[2] = 'd';
+        file_bytes[3] = ' '; file_bytes[4] = 'R'; file_bytes[5] = 'e';
+        file_bytes[6] = 'q'; file_bytes[7] = 'u'; file_bytes[8] = 'e';
+        file_bytes[9] = 's'; file_bytes[10] = 't'; file_bytes[11] = '\n';
+        body_length = 12u;
+        write_text("NORTHSTAR_HTTP_SERVER_PATH_REJECTED reason=invalid_or_traversal\r\n");
+    } else {
+        file_handle = ns_fat16_open(file_name);
+        if (file_handle == -2) {
+            status = 404u;
+            for (body_length = 0; body_length < sizeof(body_not_found) - 1u; ++body_length) {
+                file_bytes[body_length] = body_not_found[body_length];
+            }
+        } else if (file_handle == -22) {
+            status = 400u;
+            for (body_length = 0; body_length < sizeof(body_bad_request) - 1u; ++body_length) {
+                file_bytes[body_length] = body_bad_request[body_length];
+            }
+        } else if (file_handle <= 0) {
+            status = 500u;
+            for (body_length = 0; body_length < sizeof(body_server_error) - 1u; ++body_length) {
+                file_bytes[body_length] = body_server_error[body_length];
+            }
+        } else {
+            result = ns_fat16_read(file_handle, file_bytes, sizeof(file_bytes));
+            if (ns_fat16_close(file_handle) != 0) {
+                file_handle = -1;
+                fail("file_close");
+            }
+            file_handle = -1;
+            if (result < 0) {
+                status = 500u;
+                for (body_length = 0; body_length < sizeof(body_server_error) - 1u; ++body_length) {
+                    file_bytes[body_length] = body_server_error[body_length];
+                }
+            } else if ((size_t)result > NS_HTTP_MAX_BODY_BYTES) {
+                status = 413u;
+                for (body_length = 0; body_length < sizeof(body_too_large) - 1u; ++body_length) {
+                    file_bytes[body_length] = body_too_large[body_length];
+                }
+                write_text("NORTHSTAR_HTTP_SERVER_FILE_REJECTED reason=body_limit file=");
+                write_text(file_name);
+                write_text(" limit=256 probed=257\r\n");
+            } else {
+                body_length = (size_t)result;
+                write_text("NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=");
+                write_text(file_name);
+                write_text(" bytes=");
+                write_u16(body_length);
+                write_text(" source=fat16_root\r\n");
+            }
+        }
+    }
+    if (status == 404u) {
+        body_length = sizeof(body_not_found) - 1u;
+        write_text("NORTHSTAR_HTTP_SERVER_FILE_MISSING file=");
+        write_text(file_name);
+        write_text(" status=404\r\n");
+    } else if (status == 400u && body_length == 0u) {
+        body_length = sizeof(body_bad_request) - 1u;
+    } else if (status == 413u) {
+        body_length = sizeof(body_too_large) - 1u;
+    } else if (status == 500u) {
+        body_length = sizeof(body_server_error) - 1u;
+    }
+    if (!build_response(status, file_bytes, body_length, response, &response_length)) {
+        fail("response_bounds");
+    }
+    if (ns_tcp_send(socket_handle, response, response_length) != (long)response_length) {
         fail("send");
     }
     if (ns_tcp_close(socket_handle) != 0) {
@@ -96,6 +354,16 @@ void user_entry(void) {
     }
     listener_handle = -1;
 
-    write_text("NORTHSTAR_HTTP_SERVER_SUCCESS cpl3_os_root=1 get_request_verified=1 response_status=200 content_length=22 close=1\r\n");
+    write_text("NORTHSTAR_HTTP_SERVER_SUCCESS status=");
+    write_u16(status);
+    write_text(" content_length=");
+    write_u16(body_length);
+    if (status == 200u) {
+        write_text(" file=");
+        write_text(file_name);
+    }
+    write_text(" response_bytes=");
+    write_u16(response_length);
+    write_text(" fat16=1 bounded=1 close=1\r\n");
     ns_process_exit(0);
 }

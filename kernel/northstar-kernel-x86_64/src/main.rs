@@ -433,6 +433,8 @@ static mut OBSERVED_FS_COLD_BOOT_READBACK: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_DESCRIPTOR_ISOLATION: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_NON_ROOT_DENIED: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_EXIT_CLEANUP: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_FAULT_CLEANUP: bool = false;
@@ -2248,6 +2250,9 @@ fn file_table_error_code(error: TableError) -> i64 {
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_open(index: usize, address: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
     let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
@@ -2276,7 +2281,7 @@ fn handle_fs_open(index: usize, address: u64) -> i64 {
         Ok(file) => file,
         Err(error) => return fat16_error_code(error),
     };
-    match runtime.file_table.open(file, false) {
+    match runtime.file_table.open(current_id(), file, false) {
         Ok(descriptor) => {
             unsafe {
                 addr_of_mut!(RUNTIME_TASKS)
@@ -2292,6 +2297,9 @@ fn handle_fs_open(index: usize, address: u64) -> i64 {
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_create(index: usize, address: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
     let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
@@ -2320,7 +2328,7 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
         Ok(file) => file,
         Err(error) => return fat16_error_code(error),
     };
-    match runtime.file_table.open(file, true) {
+    match runtime.file_table.open(current_id(), file, true) {
         Ok(descriptor) => {
             unsafe {
                 addr_of_mut!(RUNTIME_TASKS)
@@ -2336,11 +2344,14 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
     let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
     }
-    let descriptor_entry = match runtime.file_table.get(descriptor) {
+    let descriptor_entry = match runtime.file_table.get(current_id(), descriptor) {
         Ok(entry) => entry,
         Err(error) => return file_table_error_code(error),
     };
@@ -2384,7 +2395,7 @@ fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -
     };
     if runtime
         .file_table
-        .set_offset(descriptor, next_offset)
+        .set_offset(current_id(), descriptor, next_offset)
         .is_err()
     {
         return ABI_IO_ERROR;
@@ -2400,11 +2411,14 @@ fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
     let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
     }
-    let descriptor_entry = match runtime.file_table.get(descriptor) {
+    let descriptor_entry = match runtime.file_table.get(current_id(), descriptor) {
         Ok(entry) => entry,
         Err(error) => return file_table_error_code(error),
     };
@@ -2456,7 +2470,7 @@ fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) 
     };
     if runtime
         .file_table
-        .complete_write(descriptor, file, next_offset)
+        .complete_write(current_id(), descriptor, file, next_offset)
         .is_err()
     {
         return ABI_IO_ERROR;
@@ -2472,11 +2486,14 @@ fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) 
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
     let mut runtime = runtime_task(index);
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
     }
-    match runtime.file_table.close(descriptor) {
+    match runtime.file_table.close(current_id(), descriptor) {
         Ok(()) => {
             unsafe {
                 addr_of_mut!(RUNTIME_TASKS)
@@ -2492,6 +2509,9 @@ fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
 
 #[cfg(northstar_fat16_boot)]
 fn handle_fs_list(index: usize, address: u64, requested_entries: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
     let Ok(requested_entries) = usize::try_from(requested_entries) else {
         return ABI_READ_TOO_LARGE;
     };
@@ -3880,7 +3900,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 51) => {
             unsafe { addr_of_mut!(OBSERVED_FS_USER_READ).write(true) };
-            serial_write(b"NORTHSTAR_FS_USER_READ_OK task=2 file=PROBE.TXT bytes=40 eof=1 descriptor_close=1 bounds=1 errors=1\r\n");
+            serial_write(b"NORTHSTAR_FS_USER_READ_OK task=2 file=PROBE.TXT bytes=40 eof=1 opaque_handle=1 stale_generation_rejected=1 bounds=1 errors=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -3898,7 +3918,20 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_fat16_user_abi_test)]
         (1, 52) => {
             unsafe { addr_of_mut!(OBSERVED_FS_DESCRIPTOR_ISOLATION).write(true) };
-            serial_write(b"NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 fd=0 result=EBADF other_task_open=1\r\n");
+            serial_write(b"NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (1, 55) => {
+            let runtime = runtime_task(task_index);
+            if runtime.task_id.get() != current_id()
+                || os_root_filesystem_authorized(task_index, current_id())
+            {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL fat16_non_root_authorized\r\n");
+                exit_qemu(0x11);
+            }
+            unsafe { addr_of_mut!(OBSERVED_FS_NON_ROOT_DENIED).write(true) };
+            serial_write(b"NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_close result=EACCES\r\n");
             0
         }
         #[cfg(northstar_demand_paging_test)]
@@ -4737,14 +4770,14 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     #[cfg(northstar_fat16_user_abi_test)]
                     if task_id == 3 {
                         let runtime_after_exit = runtime_task(index);
-                        if fs_exit_cleanup_count != 1 || runtime_after_exit.file_table.count() != 0
+                        if fs_exit_cleanup_count != 0 || runtime_after_exit.file_table.count() != 0
                         {
                             serial_write(b"NORTHSTAR_KERNEL_FAIL fs_exit_cleanup_state\r\n");
                             exit_qemu(0x11);
                         }
                         unsafe { addr_of_mut!(OBSERVED_FS_EXIT_CLEANUP).write(true) };
                         serial_write(
-                            b"NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=1 remaining=0\r\n",
+                            b"NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0\r\n",
                         );
                     }
                     #[cfg(northstar_process_lifecycle_test)]
@@ -5671,6 +5704,24 @@ fn os_root_principal_network_authorized(index: usize, task_id: u32) -> bool {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn os_root_filesystem_authorized(index: usize, task_id: u32) -> bool {
+    if index >= MAX_RUNTIME_TASKS {
+        return false;
+    }
+    let runtime = runtime_task(index);
+    if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
+        return false;
+    }
+    unsafe { kernel_mut() }
+        .task_record(runtime.task_id)
+        .is_some_and(|record| {
+            record.id.get() == task_id
+                && record.state == TaskState::Running
+                && record.principal_id == ROOT_PRINCIPAL_ID
+        })
+}
+
+#[cfg(northstar_fat16_boot)]
 fn os_root_udp_api_authorized(index: usize, task_id: u32) -> bool {
     if index >= MAX_RUNTIME_TASKS {
         return false;
@@ -6315,12 +6366,20 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
     let task_a = kernel.task_record(tasks[0].task_id);
     let task_b = kernel.task_record(tasks[1].task_id);
-    #[cfg(not(northstar_brk_test))]
+    #[cfg(all(not(northstar_brk_test), not(northstar_fat16_user_abi_test)))]
     let denied = audit_contains(
         kernel,
         Operation::TerminateTask,
         tasks[0].task_id.get(),
         Some(tasks[1].task_id.get()),
+        Outcome::Denied,
+    );
+    #[cfg(all(northstar_fat16_user_abi_test, not(northstar_brk_test)))]
+    let denied = audit_contains(
+        kernel,
+        Operation::TerminateTask,
+        tasks[1].task_id.get(),
+        Some(tasks[0].task_id.get()),
         Outcome::Denied,
     );
     #[cfg(northstar_brk_test)]
@@ -6432,6 +6491,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
             && (addr_of!(OBSERVED_FS_USER_WRITE).read()
                 || addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read())
             && addr_of!(OBSERVED_FS_DESCRIPTOR_ISOLATION).read()
+            && addr_of!(OBSERVED_FS_NON_ROOT_DENIED).read()
             && addr_of!(OBSERVED_FS_EXIT_CLEANUP).read()
             && addr_of!(OBSERVED_FS_FAULT_CLEANUP).read()
     };
@@ -6476,7 +6536,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");
@@ -6962,6 +7022,7 @@ extern "C" fn kernel_main() -> ! {
     let root_task = kernel.root_task_id();
     #[cfg(any(
         northstar_fat16_process_test,
+        northstar_fat16_user_abi_test,
         northstar_serial_shell,
         northstar_brk_test
     ))]
@@ -6981,6 +7042,7 @@ extern "C" fn kernel_main() -> ! {
     };
     #[cfg(not(any(
         northstar_fat16_process_test,
+        northstar_fat16_user_abi_test,
         northstar_serial_shell,
         northstar_brk_test
     )))]
@@ -7047,6 +7109,26 @@ extern "C" fn kernel_main() -> ! {
         }
         serial_write(
             b"NORTHSTAR_OS_ROOT_SHELL_IDENTITY task=2 principal=1 class=system_service\r\n",
+        );
+    }
+    #[cfg(northstar_fat16_user_abi_test)]
+    {
+        let abi_parent_is_os_root = kernel.task_record(task_a).is_some_and(|record| {
+            record.principal_id == ROOT_PRINCIPAL_ID
+                && record.parent_task == Some(root_task)
+                && record.class == TaskClass::SystemService
+        });
+        let abi_worker_is_untrusted = kernel.task_record(task_b).is_some_and(|record| {
+            record.principal_id != ROOT_PRINCIPAL_ID
+                && record.parent_task == Some(root_task)
+                && record.class == TaskClass::UntrustedSkill
+        });
+        if !abi_parent_is_os_root || !abi_worker_is_untrusted {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL fat16_abi_task_principal_setup\r\n");
+            exit_qemu(0x11);
+        }
+        serial_write(
+            b"NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted\r\n",
         );
     }
 

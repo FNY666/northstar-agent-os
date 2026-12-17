@@ -95,12 +95,13 @@ user_entry:
     cmpq $28, %rax
     jne process_test_fail
 
-    /* Keep fd 0 open while a child starts with an independent empty table. */
+    /* Keep this opaque handle open while a child starts with an empty table. */
     movq $10, %rax
     leaq probe_path(%rip), %rdi
     int $0x80
-    cmpq $0, %rax
-    jne process_test_fail
+    testq %rax, %rax
+    jle process_test_fail
+    movq %rax, %r15
     movabsq $0x401fe000, %r11
     movb $0x41, (%r11)
 
@@ -122,7 +123,7 @@ user_entry:
     cmpb $0x41, (%r11)
     jne process_test_fail
     movq $11, %rax
-    xorq %rdi, %rdi
+    movq %r15, %rdi
     leaq parent_buffer(%rip), %rsi
     movq $40, %rdx
     int $0x80
@@ -135,7 +136,7 @@ user_entry:
     repe cmpsb
     jne process_test_fail
     movq $12, %rax
-    xorq %rdi, %rdi
+    movq %r15, %rdi
     int $0x80
     testq %rax, %rax
     jne process_test_fail

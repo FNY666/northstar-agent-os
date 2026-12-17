@@ -76,6 +76,19 @@ static inline long ns_tty_write(const void *data, size_t length) {
     return ns_tcp_syscall2(16, (long)data, (long)length);
 }
 
+/* Read-only FAT16 ABI: task-bound opaque handles; no user pointer is retained. */
+static inline long ns_fat16_open(const char *path) {
+    return ns_tcp_syscall1(10, (long)path);
+}
+
+static inline long ns_fat16_read(long handle, void *data, size_t length) {
+    return ns_tcp_syscall3(11, handle, (long)data, (long)length);
+}
+
+static inline long ns_fat16_close(long handle) {
+    return ns_tcp_syscall1(12, handle);
+}
+
 static inline __attribute__((noreturn)) void ns_process_exit(int status) {
     (void)ns_tcp_syscall1(3, status);
     for (;;) {

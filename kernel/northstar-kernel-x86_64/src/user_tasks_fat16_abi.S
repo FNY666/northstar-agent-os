@@ -14,30 +14,48 @@ user_b_image_start:
     int $0x80
     cmpq $-12, %rax
     je .Lreceive_message
-    movabsq $0x0123456789abcdef, %rbx
-    cmpq %rbx, %rax
-    jne user_b_unexpected_return
+    testq %rax, %rax
+    jle user_b_unexpected_return
+    movq %rax, %r12
     cmpq $2, %rdx
     jne user_b_unexpected_return
     cmpq $1, %rcx
     jne user_b_unexpected_return
 
-    /* Task A still owns fd 0. Task B must see its independent table as empty. */
+    /* A's opaque handle is not usable from task B; root-only ABI denies first. */
     movq $11, %rax
-    xorq %rdi, %rdi
+    movq %r12, %rdi
     movabsq $0x401fe000, %rsi
     movq $1, %rdx
     int $0x80
-    cmpq $-9, %rax
+    cmpq $-13, %rax
     jne user_b_unexpected_return
-    /* This task can independently open fd 0; leave it live until SYS_EXIT. */
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    cmpq $-13, %rax
+    jne user_b_unexpected_return
     movq $10, %rax
     leaq user_b_probe_path(%rip), %rdi
     int $0x80
-    cmpq $0, %rax
+    cmpq $-13, %rax
+    jne user_b_unexpected_return
+    movq $19, %rax
+    leaq user_b_probe_path(%rip), %rdi
+    int $0x80
+    cmpq $-13, %rax
+    jne user_b_unexpected_return
+    movq $4, %rax
+    movq $2, %rdi
+    movq $77, %rsi
+    int $0x80
+    cmpq $-2, %rax
     jne user_b_unexpected_return
     movq $1, %rax
     movq $52, %rdi
+    int $0x80
+    movq $1, %rax
+    movq $55, %rdi
     int $0x80
 
     movq $1, %rax

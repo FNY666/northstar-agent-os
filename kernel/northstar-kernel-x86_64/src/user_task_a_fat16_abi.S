@@ -34,12 +34,13 @@ user_entry:
     cmpq $-2, %rax
     jne user_a_unexpected_return
 
-    /* Open the known disk file; first descriptor is task-local fd 0. */
+    /* Open the known disk file and retain its task-bound opaque handle. */
     movq $10, %rax
     leaq probe_path(%rip), %rdi
     int $0x80
-    cmpq $0, %rax
-    jne user_a_unexpected_return
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r12
 
     /* Invalid descriptor, excessive count and bad output pointer are rejected. */
     movq $11, %rax
@@ -51,7 +52,7 @@ user_entry:
     jne user_a_unexpected_return
 
     movq $11, %rax
-    xorq %rdi, %rdi
+    movq %r12, %rdi
     leaq user_buffer(%rip), %rsi
     movq $4097, %rdx
     int $0x80
@@ -59,7 +60,7 @@ user_entry:
     jne user_a_unexpected_return
 
     movq $11, %rax
-    xorq %rdi, %rdi
+    movq %r12, %rdi
     movabsq $0x40002000, %rsi
     movq $1, %rdx
     int $0x80
@@ -68,7 +69,7 @@ user_entry:
 
     /* Read the 40-byte probe in two pieces, including sector-safe offsets. */
     movq $11, %rax
-    xorq %rdi, %rdi
+    movq %r12, %rdi
     leaq user_buffer(%rip), %rsi
     movq $7, %rdx
     int $0x80
@@ -82,7 +83,7 @@ user_entry:
     jne user_a_unexpected_return
 
     movq $11, %rax
-    xorq %rdi, %rdi
+    movq %r12, %rdi
     leaq user_buffer+7(%rip), %rsi
     movq $33, %rdx
     int $0x80
@@ -97,7 +98,7 @@ user_entry:
 
     /* A read exactly at EOF returns zero without changing the buffer. */
     movq $11, %rax
-    xorq %rdi, %rdi
+    movq %r12, %rdi
     leaq user_buffer(%rip), %rsi
     movq $1, %rdx
     int $0x80
@@ -120,8 +121,8 @@ user_entry:
     int $0x80
     cmpq $-17, %rax
     je user_a_cold_boot_readback
-    cmpq $1, %rax
-    jne user_a_unexpected_return
+    testq %rax, %rax
+    jle user_a_unexpected_return
     movq %rax, %r13
 
     /* Exclusive create must reject duplicates without consuming another fd. */
@@ -133,7 +134,7 @@ user_entry:
 
     /* Read-only descriptors, invalid pointers, and oversized writes are denied. */
     movq $18, %rax
-    xorq %rdi, %rdi
+    movq %r12, %rdi
     leaq write_text(%rip), %rsi
     movq $1, %rdx
     int $0x80
@@ -175,10 +176,11 @@ user_entry:
     movq $10, %rax
     leaq write_path(%rip), %rdi
     int $0x80
-    cmpq $1, %rax
-    jne user_a_unexpected_return
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
     movq $11, %rax
-    movq $1, %rdi
+    movq %r13, %rdi
     leaq user_buffer(%rip), %rsi
     movq $write_text_len, %rdx
     int $0x80
@@ -191,7 +193,7 @@ user_entry:
     repe cmpsb
     jne user_a_unexpected_return
     movq $12, %rax
-    movq $1, %rdi
+    movq %r13, %rdi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -205,10 +207,11 @@ user_a_cold_boot_readback:
     movq $10, %rax
     leaq write_path(%rip), %rdi
     int $0x80
-    cmpq $1, %rax
-    jne user_a_unexpected_return
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
     movq $11, %rax
-    movq $1, %rdi
+    movq %r13, %rdi
     leaq user_buffer(%rip), %rsi
     movq $write_text_len, %rdx
     int $0x80
@@ -221,7 +224,7 @@ user_a_cold_boot_readback:
     repe cmpsb
     jne user_a_unexpected_return
     movq $12, %rax
-    movq $1, %rdi
+    movq %r13, %rdi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -230,22 +233,53 @@ user_a_cold_boot_readback:
     int $0x80
 user_a_write_test_done:
 
-    /* Fill four slots; the fifth open is bounded, and close permits reuse. */
+    /* A closed generation stays stale even after its slot has been reused. */
+    movq %r13, %rbx
     movq $10, %rax
     leaq probe_path(%rip), %rdi
     int $0x80
-    cmpq $1, %rax
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    cmpq %rbx, %rax
+    je user_a_unexpected_return
+    movq %rax, %r13
+    movq $11, %rax
+    movq %rbx, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $-9, %rax
     jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %rbx, %rdi
+    int $0x80
+    cmpq $-9, %rax
+    jne user_a_unexpected_return
+
+    /* One live root handle plus three more fills all four slots. */
     movq $10, %rax
     leaq probe_path(%rip), %rdi
     int $0x80
-    cmpq $2, %rax
-    jne user_a_unexpected_return
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
     movq $10, %rax
     leaq probe_path(%rip), %rdi
     int $0x80
-    cmpq $3, %rax
-    jne user_a_unexpected_return
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $10, %rax
+    leaq probe_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r15
     movq $10, %rax
     leaq probe_path(%rip), %rdi
     int $0x80
@@ -253,12 +287,12 @@ user_a_write_test_done:
     jne user_a_unexpected_return
 
     movq $12, %rax
-    movq $1, %rdi
+    movq %r13, %rdi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
     movq $11, %rax
-    movq $1, %rdi
+    movq %r13, %rdi
     leaq user_buffer(%rip), %rsi
     movq $1, %rdx
     int $0x80
@@ -267,8 +301,11 @@ user_a_write_test_done:
     movq $10, %rax
     leaq probe_path(%rip), %rdi
     int $0x80
-    cmpq $1, %rax
-    jne user_a_unexpected_return
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    cmpq %r13, %rax
+    je user_a_unexpected_return
+    movq %rax, %r13
     movq $12, %rax
     movq $99, %rdi
     int $0x80
@@ -283,7 +320,7 @@ user_a_write_test_done:
     /* Wake task 3, let it test its own empty fd table, then resume and fault. */
     movq $5, %rax
     movq $3, %rdi
-    movabsq $0x0123456789abcdef, %rsi
+    movq %r12, %rsi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -293,12 +330,9 @@ user_a_write_test_done:
     movq $10, %rdi
     int $0x80
 
-    movq $4, %rax
-    movq $3, %rdi
-    movq $77, %rsi
+    /* Give the non-root worker CPU; it exits itself after the denial probes. */
+    movq $2, %rax
     int $0x80
-    cmpq $-2, %rax
-    jne user_a_unexpected_return
     movq $1, %rax
     movq $3, %rdi
     int $0x80
