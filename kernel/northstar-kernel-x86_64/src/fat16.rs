@@ -16,6 +16,9 @@ const FAT16_MAX_CLUSTERS: u32 = 65_524;
 const MAX_ROOT_ENTRIES: u16 = 4_096;
 const MAX_DIRECTORY_ENTRIES: usize = 4_096;
 const MAX_DIRECTORY_CLUSTERS_PER_SCAN: usize = MAX_DIRECTORY_ENTRIES / (SECTOR_SIZE / 32);
+const MAX_UNLINK_SCAN_ENTRIES: usize = 4_096;
+const MAX_UNLINK_DIRECTORIES: usize = 256;
+const MAX_UNLINK_DIRECTORY_CLUSTERS: usize = 512;
 const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR_SIZE;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const FAT16_EOC_MIN: u16 = 0xfff8;
@@ -65,6 +68,7 @@ pub enum Error<E> {
     DirectoryFull,
     NotDirectory,
     UnsupportedOperation,
+    CrossLinked,
 }
 
 impl<E> Error<E> {
@@ -104,6 +108,7 @@ impl<E> Error<E> {
             Self::DirectoryFull => "DirectoryFull",
             Self::NotDirectory => "NotDirectory",
             Self::UnsupportedOperation => "UnsupportedOperation",
+            Self::CrossLinked => "CrossLinked",
         }
     }
 }
@@ -167,6 +172,10 @@ impl File {
         self.size as usize
     }
 
+    pub const fn same_directory_entry(self, other: Self) -> bool {
+        self.directory_lba == other.directory_lba && self.directory_offset == other.directory_offset
+    }
+
     pub const fn is_empty(self) -> bool {
         self.size == 0
     }
@@ -174,6 +183,12 @@ impl File {
 
 struct ClusterChain {
     clusters: [u16; MAX_FILE_CLUSTERS],
+    count: usize,
+}
+
+struct UnlinkChain {
+    clusters: [u16; MAX_FILE_CLUSTERS],
+    old_values: [u16; MAX_FILE_CLUSTERS],
     count: usize,
 }
 
@@ -528,6 +543,384 @@ impl Volume {
         {
             self.rollback_fat_append(device, &[cluster], None);
             return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Remove one regular file after validating its complete allocation chain and references.
+    /// Directories are never removed. The entry is hidden before clusters are freed; a media
+    /// error restores the chain before attempting to restore the directory entry.
+    pub fn unlink_file<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (components, component_count) = short_path(path)?;
+        let short_name = components[component_count - 1];
+        let parent_directory =
+            self.resolve_components(device, &components[..component_count - 1])?;
+        let (start_cluster, size, attributes, directory_lba, directory_offset) =
+            self.find_entry_in_directory(device, parent_directory, &short_name)?;
+        if attributes & 0x10 != 0 {
+            return Err(Error::IsDirectory);
+        }
+        if attributes & 0x01 != 0 {
+            return Err(Error::ReadOnly);
+        }
+
+        let file = File {
+            start_cluster,
+            size,
+            directory_lba,
+            directory_offset,
+            short_name,
+            parent_directory,
+            created_for_write: false,
+        };
+        let chain = self.validate_complete_file_chain(device, file)?;
+        self.ensure_unlink_references(
+            device,
+            parent_directory,
+            short_name,
+            directory_lba,
+            directory_offset,
+            &chain,
+        )?;
+
+        let mut original_directory = [0u8; SECTOR_SIZE];
+        self.read_checked(device, directory_lba, &mut original_directory)?;
+        let offset = usize::from(directory_offset);
+        if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let entry = &original_directory[offset..offset + 32];
+        if entry[0] == 0
+            || entry[0] == 0xe5
+            || entry[11] & 0x19 != 0
+            || &entry[..11] != &short_name
+            || read_u16(entry, 26) != start_cluster
+            || read_u32(entry, 28) != size
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let mut deleted_directory = original_directory;
+        deleted_directory[offset] = 0xe5;
+        if let Err(error) = self.write_checked(device, directory_lba, &deleted_directory) {
+            let _ = self.write_checked(device, directory_lba, &original_directory);
+            return Err(error);
+        }
+
+        for index in 0..chain.count {
+            if let Err(error) = self.set_fat_entry_all(device, chain.clusters[index], 0) {
+                let mut chain_restored = true;
+                for restore_index in (0..chain.count).rev() {
+                    if self
+                        .set_fat_entry_all(
+                            device,
+                            chain.clusters[restore_index],
+                            chain.old_values[restore_index],
+                        )
+                        .is_err()
+                    {
+                        chain_restored = false;
+                    }
+                }
+                if chain_restored {
+                    let _ = self.write_checked(device, directory_lba, &original_directory);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_complete_file_chain<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        file: File,
+    ) -> Result<UnlinkChain, Error<D::Error>> {
+        if file.len() > MAX_FILE_BYTES {
+            return Err(Error::FileTooLarge);
+        }
+        let cluster_bytes = self
+            .sectors_per_cluster
+            .checked_mul(SECTOR_SIZE as u32)
+            .ok_or(Error::InvalidGeometry)?;
+        let needed = usize::try_from(
+            file.size
+                .checked_add(cluster_bytes - 1)
+                .ok_or(Error::FileTooLarge)?
+                / cluster_bytes,
+        )
+        .map_err(|_| Error::FileTooLarge)?;
+        let mut chain = UnlinkChain {
+            clusters: [0; MAX_FILE_CLUSTERS],
+            old_values: [0; MAX_FILE_CLUSTERS],
+            count: 0,
+        };
+        if file.start_cluster == 0 {
+            return if needed == 0 {
+                Ok(chain)
+            } else {
+                Err(Error::InvalidStartCluster)
+            };
+        }
+
+        let max_cluster = self.cluster_count + 1;
+        let mut current = file.start_cluster;
+        loop {
+            if current < 2 || u32::from(current) > max_cluster {
+                return Err(Error::ClusterOutOfRange);
+            }
+            if chain.clusters[..chain.count].contains(&current) {
+                return Err(Error::ClusterLoop);
+            }
+            if chain.count == MAX_FILE_CLUSTERS {
+                return Err(Error::FileTooLarge);
+            }
+            let index = chain.count;
+            chain.clusters[index] = current;
+            chain.old_values[index] = self.fat_entry_consistent(device, current)?;
+            chain.count += 1;
+            let next = chain.old_values[index];
+            if next >= FAT16_EOC_MIN {
+                if chain.count < needed {
+                    return Err(Error::ChainTooShort);
+                }
+                return Ok(chain);
+            }
+            self.validate_next_cluster(next, max_cluster, &chain.clusters[..chain.count])?;
+            current = next;
+        }
+    }
+
+    fn ensure_unlink_references<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        target_parent: DirectoryLocation,
+        target_name: [u8; 11],
+        target_lba: u32,
+        target_offset: u16,
+        chain: &UnlinkChain,
+    ) -> Result<(), Error<D::Error>> {
+        self.reject_fat_cross_links(device, chain)?;
+
+        let mut directories = [0u16; MAX_UNLINK_DIRECTORIES];
+        let mut directory_count = 0usize;
+        let mut directory_clusters = [0u16; MAX_UNLINK_DIRECTORY_CLUSTERS];
+        let mut directory_cluster_count = 0usize;
+        let mut scanned_entries = 0usize;
+        let mut target_matches = 0usize;
+
+        let mut root_scanned = 0u16;
+        'root: for sector_index in 0..self.root_dir_sectors {
+            let lba = self
+                .root_start
+                .checked_add(sector_index)
+                .ok_or(Error::InvalidGeometry)?;
+            let mut sector = [0u8; SECTOR_SIZE];
+            self.read_checked(device, lba, &mut sector)?;
+            for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                if root_scanned == self.root_entries || entry[0] == 0 {
+                    break 'root;
+                }
+                root_scanned += 1;
+                if scanned_entries == MAX_UNLINK_SCAN_ENTRIES {
+                    return Err(Error::DirectoryTooLarge);
+                }
+                scanned_entries += 1;
+                self.inspect_unlink_entry(
+                    entry,
+                    DirectoryLocation::Root,
+                    lba,
+                    (entry_index * 32) as u16,
+                    target_parent,
+                    target_name,
+                    target_lba,
+                    target_offset,
+                    chain,
+                    &mut directories,
+                    &mut directory_count,
+                    &mut target_matches,
+                )?;
+            }
+        }
+
+        let mut directory_index = 0usize;
+        while directory_index < directory_count {
+            let parent_cluster = directories[directory_index];
+            directory_index += 1;
+            let mut current = parent_cluster;
+            let mut local_chain = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
+            let mut local_count = 0usize;
+            let mut entries_done = false;
+            loop {
+                if current < 2 || u32::from(current) > self.cluster_count + 1 {
+                    return Err(Error::ClusterOutOfRange);
+                }
+                if local_chain[..local_count].contains(&current) {
+                    return Err(Error::ClusterLoop);
+                }
+                if local_count == local_chain.len() {
+                    return Err(Error::DirectoryTooLarge);
+                }
+                if directory_clusters[..directory_cluster_count].contains(&current) {
+                    return Err(Error::CrossLinked);
+                }
+                if directory_cluster_count == directory_clusters.len() {
+                    return Err(Error::DirectoryTooLarge);
+                }
+                if chain.clusters[..chain.count].contains(&current) {
+                    return Err(Error::CrossLinked);
+                }
+                local_chain[local_count] = current;
+                local_count += 1;
+                directory_clusters[directory_cluster_count] = current;
+                directory_cluster_count += 1;
+
+                if !entries_done {
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(current, sector_index)?;
+                        let mut sector = [0u8; SECTOR_SIZE];
+                        self.read_checked(device, lba, &mut sector)?;
+                        for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                            if entry[0] == 0 {
+                                entries_done = true;
+                                break;
+                            }
+                            if scanned_entries == MAX_UNLINK_SCAN_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            scanned_entries += 1;
+                            self.inspect_unlink_entry(
+                                entry,
+                                DirectoryLocation::Cluster(parent_cluster),
+                                lba,
+                                (entry_index * 32) as u16,
+                                target_parent,
+                                target_name,
+                                target_lba,
+                                target_offset,
+                                chain,
+                                &mut directories,
+                                &mut directory_count,
+                                &mut target_matches,
+                            )?;
+                        }
+                        if entries_done {
+                            break;
+                        }
+                    }
+                }
+
+                let next = self.fat_entry_consistent(device, current)?;
+                if next >= FAT16_EOC_MIN {
+                    break;
+                }
+                self.validate_next_cluster(
+                    next,
+                    self.cluster_count + 1,
+                    &local_chain[..local_count],
+                )?;
+                current = next;
+            }
+        }
+
+        if target_matches != 1 {
+            return Err(if target_matches == 0 {
+                Error::FileNotFound
+            } else {
+                Error::FileExists
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_unlink_entry<E>(
+        &self,
+        entry: &[u8],
+        parent: DirectoryLocation,
+        lba: u32,
+        offset: u16,
+        target_parent: DirectoryLocation,
+        target_name: [u8; 11],
+        target_lba: u32,
+        target_offset: u16,
+        chain: &UnlinkChain,
+        directories: &mut [u16; MAX_UNLINK_DIRECTORIES],
+        directory_count: &mut usize,
+        target_matches: &mut usize,
+    ) -> Result<(), Error<E>> {
+        if entry[0] == 0xe5 || entry[11] == 0x0f || entry[11] & 0x08 != 0 {
+            return Ok(());
+        }
+        let is_target = parent == target_parent && entry[..11] == target_name;
+        if is_target {
+            *target_matches += 1;
+            if lba != target_lba || offset != target_offset {
+                return Err(Error::FileExists);
+            }
+        }
+        if &entry[..11] == b".          " || &entry[..11] == b"..         " {
+            return Ok(());
+        }
+
+        let start_cluster = read_u16(entry, 26);
+        if entry[11] & 0x10 != 0 {
+            if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+                return Err(Error::InvalidStartCluster);
+            }
+            if chain.clusters[..chain.count].contains(&start_cluster) {
+                return Err(Error::CrossLinked);
+            }
+            if directories[..*directory_count].contains(&start_cluster) {
+                return Err(Error::CrossLinked);
+            }
+            if *directory_count == directories.len() {
+                return Err(Error::DirectoryTooLarge);
+            }
+            directories[*directory_count] = start_cluster;
+            *directory_count += 1;
+        } else if !is_target && chain.clusters[..chain.count].contains(&start_cluster) {
+            return Err(Error::CrossLinked);
+        }
+        Ok(())
+    }
+
+    fn reject_fat_cross_links<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        chain: &UnlinkChain,
+    ) -> Result<(), Error<D::Error>> {
+        let mut copies = [[0u8; SECTOR_SIZE]; 2];
+        for sector_index in 0..self.sectors_per_fat {
+            for copy in 0..self.fat_count as usize {
+                let lba = self
+                    .fat_start
+                    .checked_add((copy as u32) * self.sectors_per_fat)
+                    .and_then(|start| start.checked_add(sector_index))
+                    .ok_or(Error::InvalidGeometry)?;
+                self.read_checked(device, lba, &mut copies[copy])?;
+            }
+            if self.fat_count == 2 && copies[0] != copies[1] {
+                return Err(Error::InvalidFatTable);
+            }
+            let first_cluster = sector_index * (SECTOR_SIZE as u32 / 2);
+            for index in 0..SECTOR_SIZE / 2 {
+                let cluster = first_cluster + index as u32;
+                if cluster < 2 || cluster > self.cluster_count + 1 {
+                    continue;
+                }
+                if chain.clusters[..chain.count].contains(&(cluster as u16)) {
+                    continue;
+                }
+                let next = read_u16(&copies[0], index * 2);
+                if chain.clusters[..chain.count].contains(&next) {
+                    return Err(Error::CrossLinked);
+                }
+            }
         }
         Ok(())
     }
@@ -1656,6 +2049,20 @@ impl Volume {
         cluster: u16,
     ) -> Result<u16, Error<D::Error>> {
         self.fat_entry_copy(device, cluster, 0)
+    }
+
+    fn fat_entry_consistent<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cluster: u16,
+    ) -> Result<u16, Error<D::Error>> {
+        let first = self.fat_entry_copy(device, cluster, 0)?;
+        for copy in 1..self.fat_count {
+            if self.fat_entry_copy(device, cluster, copy)? != first {
+                return Err(Error::InvalidFatTable);
+            }
+        }
+        Ok(first)
     }
 
     fn fat_entry_copy<D: SectorDevice>(

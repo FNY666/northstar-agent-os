@@ -520,6 +520,99 @@ user_entry:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    /* unlink is root-only, path-bounded, and refuses a live descriptor. */
+    movq $46, %rax
+    movabsq $0x50002000, %rdi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $46, %rax
+    leaq invalid_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $46, %rax
+    leaq missing_unlink_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $46, %rax
+    leaq web_path(%rip), %rdi
+    int $0x80
+    cmpq $-21, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq unlink_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $46, %rax
+    leaq unlink_path(%rip), %rdi
+    int $0x80
+    cmpq $-16, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $46, %rax
+    leaq unlink_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $46, %rax
+    leaq unlink_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq root_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    xorq %r15, %r15
+user_a_unlink_enum_loop:
+    cmpq %r14, %r15
+    jae user_a_unlink_enum_done
+    movq %r15, %rbx
+    shlq $5, %rbx
+    leaq directory_buffer(%rip), %rdi
+    addq %rbx, %rdi
+    leaq unlink_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    je user_a_unexpected_return
+    incq %r15
+    jmp user_a_unlink_enum_loop
+user_a_unlink_enum_done:
+    movq $19, %rax
+    leaq unlink_reuse_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $18, %rax
+    movq %r14, %rdi
+    leaq unlink_test_text(%rip), %rsi
+    movq $unlink_test_text_len, %rdx
+    int $0x80
+    cmpq $unlink_test_text_len, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $62, %rdi
+    int $0x80
     movq $1, %rax
     movq $59, %rdi
     int $0x80
@@ -625,6 +718,35 @@ user_a_cold_boot_readback:
     leaq user_buffer(%rip), %rdi
     leaq write_text(%rip), %rsi
     movq $write_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq unlink_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq unlink_reuse_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $unlink_test_text_len, %rdx
+    int $0x80
+    cmpq $unlink_test_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq unlink_test_text(%rip), %rsi
+    movq $unlink_test_text_len, %rcx
     cld
     repe cmpsb
     jne user_a_unexpected_return
@@ -834,6 +956,38 @@ user_a_capacity_cold_read_loop:
     movq $1, %rax
     movq $58, %rdi
     int $0x80
+    /* With no free clusters, deleting NEW.TXT must free one for a replacement. */
+    movq $46, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $19, %rax
+    leaq unlink_after_full_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq unlink_test_text(%rip), %rsi
+    movq $unlink_test_text_len, %rdx
+    int $0x80
+    cmpq $unlink_test_text_len, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $63, %rdi
+    int $0x80
     movq $1, %rax
     movq $54, %rdi
     int $0x80
@@ -961,6 +1115,14 @@ user_a_unexpected_return:
 .section .rodata.probe,"a",@progbits
 probe_path:
     .asciz "PROBE.TXT"
+unlink_path:
+    .asciz "DELETE.TXT"
+unlink_reuse_path:
+    .asciz "REUSE.TXT"
+unlink_after_full_path:
+    .asciz "AFTER.TXT"
+missing_unlink_path:
+    .asciz "NOFILE.TXT"
 invalid_path:
     .asciz "../PROBE.TXT"
 missing_path:
@@ -981,6 +1143,8 @@ mkdir_bad_path:
     .asciz "WEB/../CREATED"
 mkdir_no_space_path:
     .asciz "WEB/ASSETS/NOSPACE"
+unlink_name:
+    .ascii "DELETE  TXT"
 root_path:
     .byte 0
 bigdir_path:
@@ -1014,6 +1178,9 @@ nested_write_text:
 mkdir_test_text:
     .ascii "mkdir nested file"
 .set mkdir_test_text_len, .-mkdir_test_text
+unlink_test_text:
+    .ascii "deleted cluster reused"
+.set unlink_test_text_len, .-unlink_test_text
 
 .section .data.probe,"aw",@progbits
 .align 8

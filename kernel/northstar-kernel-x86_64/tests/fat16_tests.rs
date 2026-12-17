@@ -1755,3 +1755,255 @@ fn bounds_a_directory_scan_to_4096_entries() {
     assert!(disk.requests.iter().all(|lba| *lba < disk.count));
     assert!(disk.writes.is_empty());
 }
+
+#[test]
+fn unlinks_a_multicluster_file_hides_it_and_reuses_its_clusters() {
+    let mut disk = MemoryDisk::new();
+    disk.set_root_entry_at(1, b"KEEP    TXT", 0x20, 4, 18);
+    disk.set_fat_entry(4, 0xffff);
+    let mut keep_data = [0u8; SECTOR_SIZE];
+    keep_data[..18].copy_from_slice(b"other file is safe");
+    disk.sectors.insert(DATA_START + 2, keep_data);
+    let volume = mounted(&mut disk);
+
+    volume.unlink_file(&mut disk, "INIT.ELF").unwrap();
+    for cluster in [2, 3] {
+        assert_eq!(disk.fat_value(0, cluster), 0);
+        assert_eq!(disk.fat_value(1, cluster), 0);
+    }
+    assert_eq!(disk.sectors[&ROOT_START][0], 0xe5);
+    let empty = DirectoryEntry {
+        name: [0; 11],
+        attributes: 0,
+        size: 0,
+    };
+    let mut entries = [empty; 4];
+    assert_eq!(volume.list_directory(&mut disk, "", &mut entries), Ok(1));
+    assert_eq!(&entries[0].name, b"KEEP    TXT");
+    assert_eq!(
+        volume.open_file(&mut disk, "INIT.ELF"),
+        Err(Error::FileNotFound)
+    );
+
+    let mut replacement = volume.create_file(&mut disk, "NEW.TXT").unwrap();
+    let replacement_data = [0x5a; 600];
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut replacement, 0, &replacement_data),
+        Ok(replacement_data.len())
+    );
+    assert_eq!(volume.open_file(&mut disk, "NEW.TXT").unwrap().len(), 600);
+    assert_eq!(disk.fat_value(0, 2), 3);
+    assert_eq!(disk.fat_value(1, 2), 3);
+    assert_eq!(disk.fat_value(0, 3), 0xffff);
+    assert_eq!(disk.fat_value(1, 3), 0xffff);
+    let mut keep_readback = [0u8; 32];
+    assert_eq!(
+        volume.read_file(&mut disk, "KEEP.TXT", &mut keep_readback),
+        Ok(18)
+    );
+    assert_eq!(&keep_readback[..18], b"other file is safe");
+}
+
+#[test]
+fn unlinks_empty_files_and_rejects_invalid_missing_directory_and_readonly_targets() {
+    let mut empty_disk = MemoryDisk::new();
+    empty_disk.set_root_entry_at(1, b"EMPTY   TXT", 0x20, 0, 0);
+    let empty_volume = mounted(&mut empty_disk);
+    empty_volume
+        .unlink_file(&mut empty_disk, "EMPTY.TXT")
+        .unwrap();
+    assert_eq!(empty_disk.sectors[&ROOT_START][32], 0xe5);
+
+    for path in ["../INIT.ELF", "INIT/../ELF", "", "BAD.NAME.TXT"] {
+        let mut disk = MemoryDisk::new();
+        let volume = mounted(&mut disk);
+        disk.clear_requests();
+        assert_eq!(
+            volume.unlink_file(&mut disk, path),
+            Err(Error::InvalidPath),
+            "{path}"
+        );
+        assert!(disk.requests.is_empty());
+        assert!(disk.writes.is_empty());
+    }
+
+    let mut missing_disk = MemoryDisk::new();
+    let missing_volume = mounted(&mut missing_disk);
+    assert_eq!(
+        missing_volume.unlink_file(&mut missing_disk, "MISSING.TXT"),
+        Err(Error::FileNotFound)
+    );
+    assert!(missing_disk.writes.is_empty());
+
+    let mut directory_disk = MemoryDisk::new();
+    directory_disk.set_root_entry_at(1, b"SUBDIR     ", 0x10, 4, 0);
+    directory_disk.set_fat_entry(4, 0xffff);
+    let directory_volume = mounted(&mut directory_disk);
+    assert_eq!(
+        directory_volume.unlink_file(&mut directory_disk, "SUBDIR"),
+        Err(Error::IsDirectory)
+    );
+    assert!(directory_disk.writes.is_empty());
+
+    let mut readonly_disk = MemoryDisk::new();
+    readonly_disk.set_root_entry_at(1, b"LOCKED  TXT", 0x21, 4, 0);
+    readonly_disk.set_fat_entry(4, 0xffff);
+    let readonly_volume = mounted(&mut readonly_disk);
+    assert_eq!(
+        readonly_volume.unlink_file(&mut readonly_disk, "LOCKED.TXT"),
+        Err(Error::ReadOnly)
+    );
+    assert!(readonly_disk.writes.is_empty());
+}
+
+#[test]
+fn refuses_duplicate_entries_malformed_chains_fat_mismatch_and_crosslinks() {
+    let mut duplicate_disk = MemoryDisk::new();
+    duplicate_disk.set_root_entry_at(1, b"DUP     TXT", 0x20, 4, 0);
+    duplicate_disk.set_root_entry_at(2, b"DUP     TXT", 0x20, 5, 0);
+    duplicate_disk.set_fat_entry(4, 0xffff);
+    duplicate_disk.set_fat_entry(5, 0xffff);
+    let duplicate_volume = mounted(&mut duplicate_disk);
+    assert_eq!(
+        duplicate_volume.unlink_file(&mut duplicate_disk, "DUP.TXT"),
+        Err(Error::FileExists)
+    );
+    assert!(duplicate_disk.writes.is_empty());
+
+    let mut free_disk = MemoryDisk::new();
+    free_disk.set_fat_entry(2, 0);
+    let free_volume = mounted(&mut free_disk);
+    assert_eq!(
+        free_volume.unlink_file(&mut free_disk, "INIT.ELF"),
+        Err(Error::FreeCluster)
+    );
+    assert!(free_disk.writes.is_empty());
+
+    let mut loop_disk = MemoryDisk::new();
+    loop_disk.set_fat_entry(3, 2);
+    let loop_volume = mounted(&mut loop_disk);
+    assert_eq!(
+        loop_volume.unlink_file(&mut loop_disk, "INIT.ELF"),
+        Err(Error::ClusterLoop)
+    );
+    assert!(loop_disk.writes.is_empty());
+
+    let mut short_disk = MemoryDisk::new();
+    short_disk.set_root_entry(b"INIT    ELF", 0x20, 2, 1024);
+    short_disk.set_fat_entry(2, 0xffff);
+    let short_volume = mounted(&mut short_disk);
+    assert_eq!(
+        short_volume.unlink_file(&mut short_disk, "INIT.ELF"),
+        Err(Error::ChainTooShort)
+    );
+    assert!(short_disk.writes.is_empty());
+
+    let mut mirror_disk = MemoryDisk::new();
+    mirror_disk.set_fat_entry_copy(1, 2, 0xffff);
+    let mirror_volume = mounted(&mut mirror_disk);
+    assert_eq!(
+        mirror_volume.unlink_file(&mut mirror_disk, "INIT.ELF"),
+        Err(Error::InvalidFatTable)
+    );
+    assert!(mirror_disk.writes.is_empty());
+
+    let mut entry_link_disk = MemoryDisk::new();
+    entry_link_disk.set_root_entry_at(1, b"ALIAS   TXT", 0x20, 2, 100);
+    let entry_link_volume = mounted(&mut entry_link_disk);
+    assert_eq!(
+        entry_link_volume.unlink_file(&mut entry_link_disk, "INIT.ELF"),
+        Err(Error::CrossLinked)
+    );
+    assert!(entry_link_disk.writes.is_empty());
+
+    let mut fat_link_disk = MemoryDisk::new();
+    fat_link_disk.set_root_entry_at(1, b"OTHER   TXT", 0x20, 4, 100);
+    fat_link_disk.set_fat_entry(4, 2);
+    let fat_link_volume = mounted(&mut fat_link_disk);
+    assert_eq!(
+        fat_link_volume.unlink_file(&mut fat_link_disk, "INIT.ELF"),
+        Err(Error::CrossLinked)
+    );
+    assert!(fat_link_disk.writes.is_empty());
+}
+
+#[test]
+fn failed_directory_and_fat_writes_restore_the_file_when_rollback_succeeds() {
+    let mut directory_disk = MemoryDisk::new();
+    let volume = mounted(&mut directory_disk);
+    let original_directory = directory_disk.sectors[&ROOT_START];
+    let original_fat = [
+        directory_disk.fat_value(0, 2),
+        directory_disk.fat_value(0, 3),
+    ];
+    directory_disk.fail_write_once_lba = Some(ROOT_START);
+    assert_eq!(
+        volume.unlink_file(&mut directory_disk, "INIT.ELF"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(directory_disk.sectors[&ROOT_START], original_directory);
+    assert_eq!(directory_disk.fat_value(0, 2), original_fat[0]);
+    assert_eq!(directory_disk.fat_value(0, 3), original_fat[1]);
+
+    let mut fat_disk = MemoryDisk::new();
+    let volume = mounted(&mut fat_disk);
+    let original_directory = fat_disk.sectors[&ROOT_START];
+    let original_fat = [
+        fat_disk.fat_value(0, 2),
+        fat_disk.fat_value(1, 2),
+        fat_disk.fat_value(0, 3),
+        fat_disk.fat_value(1, 3),
+    ];
+    fat_disk.fail_write_once_lba = Some(FAT_START + u32::from(FAT_SECTORS));
+    assert_eq!(
+        volume.unlink_file(&mut fat_disk, "INIT.ELF"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(fat_disk.sectors[&ROOT_START], original_directory);
+    assert_eq!(
+        [
+            fat_disk.fat_value(0, 2),
+            fat_disk.fat_value(1, 2),
+            fat_disk.fat_value(0, 3),
+            fat_disk.fat_value(1, 3)
+        ],
+        original_fat
+    );
+}
+
+#[test]
+fn bounds_unlink_directory_reference_scans_before_any_mutation() {
+    let mut disk = MemoryDisk::new();
+    for index in 0..257usize {
+        let cluster = 10 + index as u16;
+        let name = format!("D{index:07}").into_bytes();
+        let mut short_name = [b' '; 11];
+        short_name[..8].copy_from_slice(&name);
+        disk.set_root_entry_at(index + 1, &short_name, 0x10, cluster, 0);
+        disk.set_fat_entry(cluster, 0xffff);
+    }
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+    assert_eq!(
+        volume.unlink_file(&mut disk, "INIT.ELF"),
+        Err(Error::DirectoryTooLarge)
+    );
+    assert!(disk.writes.is_empty());
+    assert!(disk.requests.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn file_table_detects_and_releases_the_same_unlink_target_identity() {
+    let mut disk = MemoryDisk::new();
+    disk.set_root_entry_at(1, b"OTHER   TXT", 0x20, 4, 0);
+    disk.set_fat_entry(4, 0xffff);
+    let volume = mounted(&mut disk);
+    let target = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    let other = volume.open_file(&mut disk, "OTHER.TXT").unwrap();
+    let mut table = file_abi::FileTable::EMPTY;
+    let handle = table.open(2, target, false).unwrap();
+    assert!(table.has_open_file(target));
+    assert!(!table.has_open_file(other));
+    table.close(2, handle).unwrap();
+    assert!(!table.has_open_file(target));
+}

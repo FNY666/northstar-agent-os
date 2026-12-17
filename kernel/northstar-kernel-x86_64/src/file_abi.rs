@@ -130,6 +130,14 @@ impl FileTable {
     pub fn count(&self) -> usize {
         self.entries.iter().filter(|entry| entry.is_some()).count()
     }
+
+    pub fn has_open_file(&self, file: File) -> bool {
+        self.entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.file.same_directory_entry(file))
+    }
+
     fn entry_mut(&mut self, task_id: u32, descriptor: u64) -> Result<&mut OpenFile, TableError> {
         let (owner, generation, index) = decode_handle(descriptor)?;
         if task_id == 0 || owner != task_id || self.owner_task_id != Some(task_id) {
