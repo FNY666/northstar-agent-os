@@ -1,7 +1,7 @@
 //! One bounded, synchronous TCP/IPv4 echo listener for the OS_ROOT shell.
 //!
 //! The parent module owns the sole control block and packet buffers. This module
-//! only accepts one connection, buffers at most MAX_PAYLOAD_BYTES, and never keeps
+//! only accepts one connection, buffers at most MAX_STREAM_BYTES, and never keeps
 //! a user pointer or exposes a network buffer to a task.
 
 use core::ptr::{addr_of, addr_of_mut};
@@ -44,8 +44,10 @@ pub(super) fn serve(index: usize, address: u64) -> i64 {
     super::write_ipv4(local_ip);
     crate::serial_write(b" port=");
     crate::serial_write_u32(port as u32);
-    crate::serial_write(b" one_connection=1 max_payload=");
-    crate::serial_write_u32(tcp::MAX_PAYLOAD_BYTES as u32);
+    crate::serial_write(b" one_connection=1 max_stream=");
+    crate::serial_write_u32(tcp::MAX_STREAM_BYTES as u32);
+    crate::serial_write(b" mss=");
+    crate::serial_write_u32(tcp::MSS_BYTES as u32);
     crate::serial_write(b" poll_limit=");
     crate::serial_write_u32(TCP_SERVER_POLL_LIMIT);
     crate::serial_write(b"\r\n");
@@ -60,7 +62,7 @@ pub(super) fn serve(index: usize, address: u64) -> i64 {
     }
     let (payload, length) = unsafe {
         let connection = &*addr_of!(super::TCP_CONNECTION);
-        let mut payload = [0u8; tcp::MAX_PAYLOAD_BYTES];
+        let mut payload = [0u8; tcp::MAX_STREAM_BYTES];
         let length = connection.received_length;
         payload[..length].copy_from_slice(&connection.received_payload[..length]);
         (payload, length)
@@ -72,18 +74,17 @@ pub(super) fn serve(index: usize, address: u64) -> i64 {
     crate::serial_write_u32(length as u32);
     crate::serial_write(b" checksum=valid sequence=contiguous\r\n");
 
-    if let Err(failure) = super::tcp_queue_pending(tcp::PSH | tcp::ACK, &payload[..length]) {
-        return super::tcp_fail(failure, b"server_echo_queue");
-    }
-    if let Err(failure) = super::tcp_send_pending() {
-        return super::tcp_fail(failure, b"server_echo_send");
-    }
-    if let Err(failure) = super::tcp_wait_for_pending_clear() {
-        return super::tcp_fail(failure, b"server_echo_ack");
-    }
+    let sent_segments = match super::tcp_send_stream(&payload[..length]) {
+        Ok(segments) => segments,
+        Err(failure) => return super::tcp_fail(failure, b"server_echo_stream"),
+    };
     crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_TX bytes=");
     crate::serial_write_u32(length as u32);
-    crate::serial_write(b" acknowledged=1\r\n");
+    crate::serial_write(b" segments=");
+    crate::serial_write_u32(sent_segments as u32);
+    crate::serial_write(b" mss=");
+    crate::serial_write_u32(tcp::MSS_BYTES as u32);
+    crate::serial_write(b" acknowledged=all\r\n");
 
     if let Err(failure) = super::tcp_wait_for_peer_fin() {
         return super::tcp_fail(failure, b"server_peer_fin");
@@ -312,20 +313,21 @@ fn handle_segment(segment: tcp::Segment<'_>) {
                     && segment.payload.is_empty()
                 {
                     retransmit_syn_ack = true;
+                } else if segment.flags & (tcp::URG | 0xc0) != 0 {
+                    send_ack = true;
+                    drop_reason = Some(b"unsupported_flags");
                 } else if segment.flags & tcp::ACK == 0
                     || segment.sequence != connection.receive_next
                 {
-                    if !segment.payload.is_empty() || segment.flags & tcp::FIN != 0 {
-                        send_ack = true;
-                    }
-                    drop_reason = Some(b"sequence");
-                } else if segment.acknowledgement != connection.send_next
-                    && segment.acknowledgement != connection.send_unacknowledged
-                {
+                    send_ack = true;
+                    drop_reason = Some(if segment.flags & tcp::ACK == 0 {
+                        &b"ack_flag"[..]
+                    } else {
+                        super::tcp_sequence_drop_reason(segment.sequence, connection.receive_next)
+                    });
+                } else if !super::tcp_ack_is_valid(connection, segment.acknowledgement) {
                     send_ack = true;
                     drop_reason = Some(b"acknowledgement");
-                } else if segment.flags & (tcp::SYN | tcp::URG) != 0 {
-                    drop_reason = Some(b"unsupported_flags");
                 } else {
                     connection.peer_window = segment.window;
                     if segment.acknowledgement == connection.send_next && connection.pending {
@@ -339,36 +341,43 @@ fn handle_segment(segment: tcp::Segment<'_>) {
                             connection.state = TcpState::Closed;
                         }
                     }
-                    let remaining =
-                        tcp::MAX_PAYLOAD_BYTES.saturating_sub(connection.received_length);
-                    if segment.payload.len() > remaining {
+                    if connection.peer_fin
+                        && (!segment.payload.is_empty() || segment.flags & tcp::FIN != 0)
+                    {
                         send_ack = true;
-                        drop_reason = Some(b"receive_window");
+                        drop_reason = Some(b"after_fin");
                     } else {
-                        if !segment.payload.is_empty() {
-                            let start = connection.received_length;
-                            let end = start + segment.payload.len();
-                            connection.received_payload[start..end]
-                                .copy_from_slice(segment.payload);
-                            connection.received_length = end;
-                            connection.receive_next = connection
-                                .receive_next
-                                .wrapping_add(segment.payload.len() as u32);
+                        let remaining = tcp::MAX_STREAM_BYTES
+                            .saturating_sub(connection.received_length);
+                        if segment.payload.len() > remaining {
                             send_ack = true;
-                            if segment.flags & tcp::PSH != 0 {
-                                connection.message_ready = true;
+                            drop_reason = Some(b"receive_window");
+                        } else {
+                            if !segment.payload.is_empty() {
+                                let start = connection.received_length;
+                                let end = start + segment.payload.len();
+                                connection.received_payload[start..end]
+                                    .copy_from_slice(segment.payload);
+                                connection.received_length = end;
+                                connection.receive_next = connection
+                                    .receive_next
+                                    .wrapping_add(segment.payload.len() as u32);
+                                send_ack = true;
+                                if segment.flags & tcp::PSH != 0 {
+                                    connection.message_ready = true;
+                                }
                             }
-                        }
-                        if segment.flags & tcp::FIN != 0 {
-                            connection.receive_next = connection.receive_next.wrapping_add(1);
-                            connection.peer_fin = true;
-                            if connection.received_length != 0 {
-                                connection.message_ready = true;
+                            if segment.flags & tcp::FIN != 0 {
+                                connection.receive_next = connection.receive_next.wrapping_add(1);
+                                connection.peer_fin = true;
+                                if connection.received_length != 0 {
+                                    connection.message_ready = true;
+                                }
+                                if connection.state == TcpState::Established {
+                                    connection.state = TcpState::CloseWait;
+                                }
+                                send_ack = true;
                             }
-                            if connection.state == TcpState::Established {
-                                connection.state = TcpState::CloseWait;
-                            }
-                            send_ack = true;
                         }
                     }
                 }

@@ -43,6 +43,18 @@ class EthernetRelay:
         self.urg_next_syn = False
         self.inject_second_syn = False
         self.server_port = 0
+        self.drop_data_side = None
+        self.dropped_data = 0
+        self.duplicate_data_side = None
+        self.duplicated_data = 0
+        self.out_of_order_data_side = None
+        self.injected_out_of_order = 0
+        self.window_clamp_side = None
+        self.window_clamp = None
+        self.tcp_events = []
+        self._did_drop_data = False
+        self._did_duplicate_data = False
+        self._did_out_of_order_data = False
         self.pumps_started = False
         self.threads = [
             threading.Thread(target=self._accept, args=(side,), daemon=True)
@@ -74,7 +86,9 @@ class EthernetRelay:
 
     def set_faults(self, *, drop_synacks: int = 0, corrupt_syn: bool = False,
                    urg_syn: bool = False, second_syn: bool = False,
-                   server_port: int = 0):
+                   server_port: int = 0, drop_data_side=None,
+                   duplicate_data_side=None, out_of_order_data_side=None,
+                   window_clamp_side=None, window_clamp=None):
         with self.lock:
             self.drop_synack_limit = drop_synacks
             self.dropped_synacks = 0
@@ -82,6 +96,18 @@ class EthernetRelay:
             self.urg_next_syn = urg_syn
             self.inject_second_syn = second_syn
             self.server_port = server_port
+            self.drop_data_side = drop_data_side
+            self.dropped_data = 0
+            self.duplicate_data_side = duplicate_data_side
+            self.duplicated_data = 0
+            self.out_of_order_data_side = out_of_order_data_side
+            self.injected_out_of_order = 0
+            self.window_clamp_side = window_clamp_side
+            self.window_clamp = window_clamp
+            self.tcp_events = []
+            self._did_drop_data = False
+            self._did_duplicate_data = False
+            self._did_out_of_order_data = False
 
     @staticmethod
     def _read_exact(peer: socket.socket, length: int) -> bytes | None:
@@ -130,6 +156,53 @@ class EthernetRelay:
     def _is_data(cls, frame: bytes) -> bool:
         view = cls._tcp_view(frame)
         return view is not None and view[3] > view[4]
+
+    @classmethod
+    def _tcp_metadata(cls, frame: bytes):
+        view = cls._tcp_view(frame)
+        if view is None:
+            return None
+        ip_start, ihl, tcp_start, tcp_length, tcp_header_length = view
+        return {
+            "source_ip": bytes(frame[ip_start + 12:ip_start + 16]),
+            "destination_ip": bytes(frame[ip_start + 16:ip_start + 20]),
+            "source_port": int.from_bytes(frame[tcp_start:tcp_start + 2], "big"),
+            "destination_port": int.from_bytes(frame[tcp_start + 2:tcp_start + 4], "big"),
+            "sequence": int.from_bytes(frame[tcp_start + 4:tcp_start + 8], "big"),
+            "acknowledgement": int.from_bytes(frame[tcp_start + 8:tcp_start + 12], "big"),
+            "flags": frame[tcp_start + 13],
+            "window": int.from_bytes(frame[tcp_start + 14:tcp_start + 16], "big"),
+            "payload": bytes(frame[tcp_start + tcp_header_length:tcp_start + tcp_length]),
+        }
+
+    @classmethod
+    def _set_window(cls, frame: bytes, window: int) -> bytes:
+        changed = bytearray(frame)
+        view = cls._tcp_view(changed)
+        changed[view[2] + 14:view[2] + 16] = window.to_bytes(2, "big")
+        cls._refresh_tcp_checksum(changed)
+        return bytes(changed)
+
+    @classmethod
+    def _set_sequence(cls, frame: bytes, sequence: int) -> bytes:
+        changed = bytearray(frame)
+        view = cls._tcp_view(changed)
+        changed[view[2] + 4:view[2] + 8] = (sequence & 0xFFFFFFFF).to_bytes(4, "big")
+        cls._refresh_tcp_checksum(changed)
+        return bytes(changed)
+
+    def _record_tcp(self, source_side: int, frame: bytes, *, forwarded: bool,
+                    injected: bool = False):
+        metadata = self._tcp_metadata(frame)
+        if metadata is None:
+            return
+        with self.lock:
+            self.tcp_events.append({
+                "source_side": source_side,
+                "forwarded": forwarded,
+                "injected": injected,
+                **metadata,
+            })
 
     @staticmethod
     def _checksum(data: bytes) -> int:
@@ -195,6 +268,11 @@ class EthernetRelay:
         destination = self.peers[1 - source_side]
         if source is None or destination is None:
             return
+
+        def forward(frame: bytes, *, injected: bool = False):
+            self._record_tcp(source_side, frame, forwarded=True, injected=injected)
+            destination.sendall(struct.pack("!I", len(frame)) + frame)
+
         try:
             while not self.stop_event.is_set():
                 size_bytes = self._read_exact(source, 4)
@@ -206,6 +284,7 @@ class EthernetRelay:
                 frame = self._read_exact(source, size)
                 if frame is None:
                     return
+
                 if source_side == 1 and self._is_syn(frame):
                     with self.lock:
                         corrupt = self.corrupt_next_syn_checksum
@@ -216,6 +295,7 @@ class EthernetRelay:
                         frame = self._corrupt_tcp_checksum(frame)
                     elif add_urg:
                         frame = self._add_urg(frame)
+
                 if source_side == 1 and self._is_data(frame):
                     with self.lock:
                         inject = self.inject_second_syn
@@ -223,13 +303,61 @@ class EthernetRelay:
                         server_port = self.server_port
                     if inject:
                         second_syn = self._second_connection_syn(server_port)
-                        destination.sendall(struct.pack("!I", len(second_syn)) + second_syn)
+                        forward(second_syn, injected=True)
+
+                # Clamp the advertised receive window on the selected guest's
+                # outbound frames; the relay does not terminate TCP.
+                with self.lock:
+                    clamp = (self.window_clamp
+                             if self.window_clamp_side == source_side else None)
+                if clamp is not None and self._tcp_view(frame) is not None:
+                    frame = self._set_window(frame, clamp)
+
                 if source_side == 0 and self._is_syn_ack(frame):
                     with self.lock:
-                        if self.dropped_synacks < self.drop_synack_limit:
+                        drop_synack = self.dropped_synacks < self.drop_synack_limit
+                        if drop_synack:
                             self.dropped_synacks += 1
-                            continue
-                destination.sendall(struct.pack("!I", len(frame)) + frame)
+                    if drop_synack:
+                        self._record_tcp(source_side, frame, forwarded=False)
+                        continue
+
+                if self._is_data(frame):
+                    metadata = self._tcp_metadata(frame)
+                    with self.lock:
+                        should_drop = (self.drop_data_side == source_side
+                                       and not self._did_drop_data)
+                        if should_drop:
+                            self._did_drop_data = True
+                            self.dropped_data += 1
+                        inject_ooo = (not should_drop
+                                      and self.out_of_order_data_side == source_side
+                                      and not self._did_out_of_order_data)
+                        if inject_ooo:
+                            self._did_out_of_order_data = True
+                            self.injected_out_of_order += 1
+                        duplicate = (not should_drop
+                                     and self.duplicate_data_side == source_side
+                                     and not self._did_duplicate_data)
+                        if duplicate:
+                            self._did_duplicate_data = True
+                            self.duplicated_data += 1
+                    if should_drop:
+                        self._record_tcp(source_side, frame, forwarded=False)
+                        continue
+                    if inject_ooo and metadata is not None:
+                        # Skip one byte beyond this segment so the receiver sees
+                        # a genuine sequence gap before the original arrives.
+                        out_of_order = self._set_sequence(
+                            frame, metadata["sequence"] + len(metadata["payload"]) + 1,
+                        )
+                        forward(out_of_order, injected=True)
+                    forward(frame)
+                    if duplicate:
+                        forward(frame, injected=True)
+                    continue
+
+                forward(frame)
         except (OSError, RuntimeError):
             if not self.stop_event.is_set():
                 raise
@@ -256,6 +384,77 @@ class EthernetRelay:
 def assert_contains(output: bytes, marker: bytes, description: str):
     if marker not in output:
         raise RuntimeError(f"missing {description}: {marker!r}; serial tail={output[-3000:]!r}")
+
+
+
+def audit_data_stream(relay: EthernetRelay, sending_side: int, port: int,
+                      expected: bytes, max_segment: int, *, as_client: bool):
+    with relay.lock:
+        events = list(relay.tcp_events)
+    receiver_side = 1 - sending_side
+    if as_client:
+        data_events = [event for event in events
+                       if event["source_side"] == sending_side
+                       and event["destination_port"] == port]
+        receiver_acks = [event for event in events
+                         if event["source_side"] == receiver_side
+                         and event["source_port"] == port
+                         and event["flags"] & 0x10]
+    else:
+        data_events = [event for event in events
+                       if event["source_side"] == sending_side
+                       and event["source_port"] == port]
+        receiver_acks = [event for event in events
+                         if event["source_side"] == receiver_side
+                         and event["destination_port"] == port
+                         and event["flags"] & 0x10]
+
+    unique_segments = []
+    seen = {}
+    for event in data_events:
+        payload = event["payload"]
+        if not event["forwarded"] or event["injected"] or not payload:
+            continue
+        sequence = event["sequence"]
+        previous = seen.get(sequence)
+        if previous is not None:
+            if previous != payload:
+                raise RuntimeError("retransmitted TCP sequence carried different bytes")
+            continue
+        seen[sequence] = payload
+        unique_segments.append(event)
+
+    actual = b"".join(event["payload"] for event in unique_segments)
+    if actual != expected:
+        raise RuntimeError(
+            f"TCP stream mismatch side={sending_side} port={port}: "
+            f"got {len(actual)} bytes, expected {len(expected)}; "
+            f"segments={[len(event['payload']) for event in unique_segments]}"
+        )
+    if not unique_segments:
+        raise RuntimeError(f"no TCP data segments observed for port {port}")
+    if any(len(event["payload"]) > max_segment for event in unique_segments):
+        raise RuntimeError(f"TCP segment exceeded expected bound {max_segment}")
+
+    sequence = unique_segments[0]["sequence"]
+    boundaries = set()
+    acknowledged = {event["acknowledgement"] for event in receiver_acks}
+    total = 0
+    for event in unique_segments:
+        if event["sequence"] != sequence:
+            raise RuntimeError("TCP segment sequence boundaries are not contiguous")
+        total += len(event["payload"])
+        sequence = (sequence + len(event["payload"])) & 0xFFFFFFFF
+        boundaries.add(sequence)
+    missing = boundaries - acknowledged
+    if missing:
+        raise RuntimeError(f"receiver omitted cumulative ACK boundaries: {sorted(missing)}")
+    return [len(event["payload"]) for event in unique_segments]
+
+
+def stream_payload() -> str:
+    pattern = b"northstar stream 0123456789 "
+    return (pattern * ((512 + len(pattern) - 1) // len(pattern)))[:512].decode("ascii")
 
 
 def launch_pair(cases: Path):
@@ -290,40 +489,103 @@ def launch_pair(cases: Path):
 def run_exchange(server, client, server_cursor: int, client_cursor: int,
                  server_ip: str, client_ip: str, port: int, text: str,
                  relay: EthernetRelay, drop_synacks: int = 0,
-                 corrupt_syn: bool = False, second_syn: bool = False):
+                 corrupt_syn: bool = False, second_syn: bool = False,
+                 drop_data: bool = False, duplicate_data: bool = False,
+                 out_of_order_data: bool = False, advertised_window=None):
     payload = text.encode("ascii")
+    side_for_ip = {"192.0.2.1": 1, "192.0.2.2": 0}
+    client_side = side_for_ip[client_ip]
+    server_side = side_for_ip[server_ip]
     relay.set_faults(
         drop_synacks=drop_synacks,
         corrupt_syn=corrupt_syn,
         second_syn=second_syn,
         server_port=port,
+        drop_data_side=client_side if drop_data else None,
+        duplicate_data_side=client_side if duplicate_data else None,
+        out_of_order_data_side=client_side if out_of_order_data else None,
+        window_clamp_side=server_side if advertised_window is not None else None,
+        window_clamp=advertised_window,
     )
+    command = f"tcp-echo {server_ip} {port} {text}"
+    # Prepare the long PS/2 line without Enter so the listener's bounded
+    # accept timer starts only after QMP has finished typing the 512-byte text.
+    shell.type_text(client[1], command)
     shell.type_text(server[1], f"tcp-serve {port}\n")
     server_cursor, server_listening = shell.wait_for(
         server[0], server[2], b"NORTHSTAR_NET_TCP_LISTEN", server_cursor, 15,
     )
     assert_contains(server_listening, f"local={server_ip}".encode(), "server local IPv4")
-
-    command = f"tcp-echo {server_ip} {port} {text}"
-    client_cursor, client_output = shell.send_command(
-        client[1], client[0], client[2], client_cursor,
-        command, b"TCP echo verified and connection closed",
-    )
+    shell.type_text(client[1], "\n")
+    try:
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"TCP echo verified and connection closed",
+            client_cursor, seconds=120,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"northstar# ", client_cursor, seconds=15,
+        )
+    except Exception:
+        with relay.lock:
+            diagnostics = list(relay.tcp_events)
+        print("TCP relay trace:", [
+            (event["source_side"], event["source_port"], event["destination_port"],
+             hex(event["flags"]), event["sequence"], event["acknowledgement"],
+             event["window"], len(event["payload"]), event["forwarded"], event["injected"])
+            for event in diagnostics
+        ])
+        raise
     server_cursor, server_output = shell.wait_for(
-        server[0], server[2], b"NORTHSTAR_NET_TCP_SERVER_SUCCESS", server_cursor, 45,
+        server[0], server[2], b"NORTHSTAR_NET_TCP_SERVER_SUCCESS", server_cursor, 60,
     )
     server_cursor, server_output = shell.wait_for(
         server[0], server[2], b"northstar# ", server_cursor, 15,
     )
     expected = str(len(payload)).encode()
     assert_contains(client_output, b"NORTHSTAR_NET_TCP_CONNECTED state=established", "Northstar TCP client handshake")
-    assert_contains(client_output, b"NORTHSTAR_NET_TCP_SUCCESS bytes=" + expected + b" close=fin_ack_fin_ack", "Northstar TCP client payload and FIN close")
+    client_chunk = min(64, advertised_window or 64)
+    client_count = (len(payload) + client_chunk - 1) // client_chunk
+    server_count = (len(payload) + 63) // 64
+    assert_contains(
+        client_output,
+        b"NORTHSTAR_NET_TCP_TX bytes=" + expected
+        + b" segments=" + str(client_count).encode()
+        + b" mss=64 acknowledged=all",
+        "client segmented stream completion and cumulative ACK",
+    )
+    assert_contains(client_output, b"NORTHSTAR_NET_TCP_RX bytes=" + expected + b" checksum=valid sequence=contiguous", "client validated echo stream")
+    assert_contains(client_output, b"NORTHSTAR_NET_TCP_SUCCESS bytes=" + expected + b" close=fin_ack_fin_ack", "Northstar client FIN close")
     assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_ACCEPT peer=" + client_ip.encode(), "Northstar TCP server accepted peer")
     assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established checksum=valid", "Northstar TCP server handshake")
     assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_RX bytes=" + expected + b" checksum=valid sequence=contiguous", "Northstar server validated contiguous payload")
-    assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_TX bytes=" + expected + b" acknowledged=1", "Northstar server echo acknowledgement")
+    assert_contains(
+        server_output,
+        b"NORTHSTAR_NET_TCP_SERVER_TX bytes=" + expected
+        + b" segments=" + str(server_count).encode()
+        + b" mss=64 acknowledged=all",
+        "server segmented echo completion and cumulative ACK",
+    )
     assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=" + expected + b" close=fin_ack_fin_ack", "Northstar TCP server FIN close")
     assert_contains(server_output, b"TCP server echoed one connection and closed", "OS_ROOT shell server completion")
+
+    client_limit = advertised_window or 64
+    client_segments = audit_data_stream(
+        relay, client_side, port, payload, client_limit, as_client=True,
+    )
+    server_segments = audit_data_stream(
+        relay, server_side, port, payload, 64, as_client=False,
+    )
+    if advertised_window is not None:
+        with relay.lock:
+            syn_acks = [event for event in relay.tcp_events
+                        if event["source_side"] == server_side
+                        and event["source_port"] == port
+                        and event["flags"] & 0x12 == 0x12]
+        if not syn_acks or any(event["window"] != advertised_window for event in syn_acks):
+            raise RuntimeError("peer did not advertise the configured bounded receive window")
+        if max(client_segments) != advertised_window:
+            raise RuntimeError("sender did not segment to the advertised peer window")
+
     if corrupt_syn:
         assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_DROP reason=checksum", "server rejected a corrupt SYN checksum")
     if second_syn:
@@ -331,11 +593,31 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
     if drop_synacks:
         if relay.dropped_synacks != drop_synacks:
             raise RuntimeError(f"relay dropped {relay.dropped_synacks} SYN-ACKs; expected {drop_synacks}")
-        if b"NORTHSTAR_NET_TCP_SERVER_DUPLICATE_SYN retransmit=syn_ack" not in server_output:
-            raise RuntimeError(f"server did not report duplicate-SYN response; serial tail={server_output[-3000:]!r}")
-        print(f"PASS: L2 relay dropped {relay.dropped_synacks} SYN-ACKs; Northstar server rejected a bad checksum and second connection, handled duplicate SYN, then completed TCP")
-    else:
-        print(f"PASS: Northstar {client_ip} client <-> {server_ip} server echoed {len(payload)} bytes and completed FIN close")
+        assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_DUPLICATE_SYN retransmit=syn_ack", "server retransmitted duplicate-SYN response")
+    if drop_data:
+        if relay.dropped_data != 1:
+            raise RuntimeError(f"relay dropped {relay.dropped_data} data segments; expected exactly one")
+        assert_contains(client_output, b"NORTHSTAR_NET_TCP_RETRANSMIT retry=1 flags=16", "client recovered a lost data segment")
+    if duplicate_data:
+        if relay.duplicated_data != 1:
+            raise RuntimeError(f"relay duplicated {relay.duplicated_data} data segments; expected one")
+        assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_DROP reason=duplicate_data", "server rejected duplicate data")
+    if out_of_order_data:
+        if relay.injected_out_of_order != 1:
+            raise RuntimeError(f"relay injected {relay.injected_out_of_order} out-of-order segments; expected one")
+        assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_DROP reason=out_of_order", "server rejected out-of-order data")
+
+    print(
+        f"PASS: Northstar {client_ip} <-> {server_ip} exchanged {len(payload)} bytes; "
+        f"client segments={client_segments}, server segments={server_segments}, "
+        f"cumulative ACKs and FIN close verified"
+    )
+    if drop_data or duplicate_data or out_of_order_data or advertised_window is not None:
+        print(
+            f"PASS: transparent L2 relay fault injection loss={relay.dropped_data}, "
+            f"duplicate={relay.duplicated_data}, out_of_order={relay.injected_out_of_order}, "
+            f"advertised_window={advertised_window}"
+        )
     return server_cursor, client_cursor
 
 
@@ -349,19 +631,59 @@ def main():
     relay = None
     try:
         nodes, cursors, relay = launch_pair(cases)
-        # Guest .1 is the TCP client; inject a bad SYN, drop two SYN-ACKs, and
-        # inject a second connection attempt during the bounded echo transaction.
+        # Guest .1 is the client; this 512-byte exchange also injects checksum,
+        # SYN-ACK loss, a busy second connection, one data loss, a duplicate,
+        # an out-of-order segment, and a small advertised receive window.
         cursors[0], cursors[1] = run_exchange(
             nodes[0], nodes[1], cursors[0], cursors[1],
-            "192.0.2.2", "192.0.2.1", 8080, "northstar guest tcp server",
+            "192.0.2.2", "192.0.2.1", 8080, stream_payload(),
             relay, drop_synacks=2, corrupt_syn=True, second_syn=True,
+            drop_data=True, duplicate_data=True, out_of_order_data=True,
+            advertised_window=32,
         )
-        # Reverse roles over the same two Northstar stacks without fault injection.
+        # Reverse roles; both Northstar guests send and receive a >MSS stream.
         cursors[1], cursors[0] = run_exchange(
             nodes[1], nodes[0], cursors[1], cursors[0],
-            "192.0.2.1", "192.0.2.2", 8081, "reverse role exchange",
+            "192.0.2.1", "192.0.2.2", 8081, stream_payload(),
             relay,
         )
+
+        # A zero peer window must apply backpressure, then terminate within the
+        # kernel's bounded wait and clear the client/server control blocks.
+        relay.set_faults(window_clamp_side=0, window_clamp=0, server_port=8083)
+        shell.type_text(nodes[0][1], "tcp-serve 8083\n")
+        cursors[0], zero_listen_output = shell.wait_for(
+            nodes[0][0], nodes[0][2], b"NORTHSTAR_NET_TCP_LISTEN", cursors[0], 15,
+        )
+        cursors[1], zero_client_output = shell.send_command(
+            nodes[1][1], nodes[1][0], nodes[1][2], cursors[1],
+            "tcp-echo 192.0.2.2 8083 x",
+            b"error: TCP peer timed out or did not complete the bounded exchange",
+        )
+        cursors[0], zero_server_output = shell.wait_for(
+            nodes[0][0], nodes[0][2], b"error: TCP listener or peer timed out",
+            cursors[0], 120,
+        )
+        cursors[0], zero_server_output = shell.wait_for(
+            nodes[0][0], nodes[0][2], b"northstar# ", cursors[0], 15,
+        )
+        assert_contains(zero_client_output, b"NORTHSTAR_NET_TCP_FAILURE phase=stream_send reason=timeout", "client timeout at zero peer window")
+        assert_contains(zero_server_output, b"NORTHSTAR_NET_TCP_FAILURE phase=server_receive reason=timeout", "server receive timeout after backpressure")
+        assert_contains(zero_listen_output, b"max_stream=512 mss=64", "bounded listener configuration")
+        with relay.lock:
+            zero_window_synacks = [event for event in relay.tcp_events
+                                   if event["source_side"] == 0
+                                   and event["source_port"] == 8083
+                                   and event["flags"] & 0x12 == 0x12]
+            zero_window_data = [event for event in relay.tcp_events
+                                if event["source_side"] == 1
+                                and event["destination_port"] == 8083
+                                and event["payload"]]
+        if not zero_window_synacks or any(event["window"] != 0 for event in zero_window_synacks):
+            raise RuntimeError("server failed to advertise the zero receive window")
+        if zero_window_data:
+            raise RuntimeError("client transmitted data despite the zero advertised window")
+        print("PASS: zero-window backpressure sent no payload; bounded client/server timeouts cleaned up the connection")
 
         relay.set_faults(urg_syn=True, server_port=8082)
         shell.type_text(nodes[0][1], "tcp-serve 8082\n")
@@ -407,7 +729,7 @@ def main():
         assert_contains(timeout_output, b"NORTHSTAR_NET_TCP_FAILURE phase=server_accept reason=timeout", "bounded idle listener timeout")
         assert_contains(timeout_output, b"NORTHSTAR_NET_TCP_LISTEN", "listener startup before timeout")
         print("PASS: invalid server port rejected and idle listener returned after its bounded poll timeout")
-        print("NORTHSTAR_TCP_TWO_GUEST_QEMU_OK northstar_client=1 northstar_server=1 bidirectional=1 fin_close=1 duplicate_syn=1 lost_synack=2 bad_checksum=1 second_connection_reset=1 unsupported_flags=1 invalid_port=1 server_timeout=1 python_tcp_endpoint=0")
+        print("NORTHSTAR_TCP_TWO_GUEST_QEMU_OK northstar_client=1 northstar_server=1 bidirectional_512=1 mss_boundaries=1 cumulative_ack=1 data_retransmit=1 duplicate_data=1 out_of_order=1 small_window=32 zero_window=1 fin_close=1 duplicate_syn=1 lost_synack=2 bad_checksum=1 second_connection_reset=1 unsupported_flags=1 invalid_port=1 server_timeout=1 python_tcp_endpoint=0")
     finally:
         shell.stop(nodes)
         if relay is not None:

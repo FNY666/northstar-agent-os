@@ -134,7 +134,7 @@ def wait_for(proc: subprocess.Popen, serial: Path, marker: bytes, start: int = 0
 
 
 def wait_shell(proc: subprocess.Popen, serial: Path, cursor: int = 0):
-    cursor, _ = wait_for(proc, serial, b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", cursor, 45)
+    cursor, _ = wait_for(proc, serial, b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", cursor, 45)
     cursor, _ = wait_for(proc, serial, b"northstar# ", cursor, 45)
     return cursor
 

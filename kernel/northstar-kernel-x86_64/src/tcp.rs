@@ -3,6 +3,10 @@
 pub const HEADER_BYTES: usize = 20;
 pub const MAX_PAYLOAD_BYTES: usize = 96;
 pub const MAX_SEGMENT_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES;
+/// Northstar's fixed send MSS; smaller peer windows further reduce each segment.
+pub const MSS_BYTES: usize = 64;
+/// Maximum application byte stream held by the single kernel-owned TCP control block.
+pub const MAX_STREAM_BYTES: usize = 512;
 
 pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
@@ -157,6 +161,25 @@ mod tests {
         assert_eq!(FIN, 0x01);
         assert_eq!(RST, 0x04);
         assert_eq!(URG, 0x20);
+    }
+
+    #[test]
+    fn bounded_stream_and_mss_constants_match_segment_capacity() {
+        assert_eq!(MSS_BYTES, 64);
+        assert_eq!(MAX_STREAM_BYTES, 512);
+        assert_eq!(MAX_SEGMENT_BYTES, HEADER_BYTES + MAX_PAYLOAD_BYTES);
+        assert!(MSS_BYTES <= MAX_PAYLOAD_BYTES);
+        assert!(MAX_STREAM_BYTES >= MSS_BYTES);
+
+        let payload = [0x5a; MSS_BYTES];
+        let mut output = [0u8; MAX_SEGMENT_BYTES];
+        let length = build_segment(
+            CLIENT, SERVER, 49152, 8080, 100, 200, PSH | ACK, 512,
+            &payload, &mut output,
+        ).unwrap();
+        let parsed = parse_segment(CLIENT, SERVER, &output[..length]).unwrap();
+        assert_eq!(parsed.payload, &payload);
+        assert_eq!(parsed.payload.len(), MSS_BYTES);
     }
 
     #[test]

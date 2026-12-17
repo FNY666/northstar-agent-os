@@ -16,7 +16,7 @@ shell_prompt:
     call tty_write
 shell_read_line:
     leaq input_buffer(%rip), %rdi
-    movq $128, %rsi
+    movq $640, %rsi
     movq $15, %rax
     int $0x80
     cmpq $-7, %rax
@@ -1008,9 +1008,9 @@ help_text:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
-    .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 96 bytes); no general sockets, congestion control, or IPv6.\r\n"
-    .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 96 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
-    .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
+    .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
+    .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
+    .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 640 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_rest_len, .-help_text_rest
 child_status_prefix:
@@ -1022,7 +1022,7 @@ write_success_text:
     .ascii "file created and text written\r\n"
 .set write_success_text_len, .-write_success_text
 line_too_long_text:
-    .ascii "error: input line too long (limit 128); discarded\r\n"
+    .ascii "error: input line too long (limit 640); discarded\r\n"
 .set line_too_long_text_len, .-line_too_long_text
 input_error_text:
     .ascii "error: terminal input failed\r\n"
@@ -1157,7 +1157,7 @@ tcp_echo_success_text:
     .ascii "TCP echo verified and connection closed\r\n"
 .set tcp_echo_success_text_len, .-tcp_echo_success_text
 tcp_echo_usage_text:
-    .ascii "usage: tcp-echo IPv4 PORT TEXT (one echo exchange, up to 96 ASCII bytes)\r\n"
+    .ascii "usage: tcp-echo IPv4 PORT TEXT (one echo exchange, up to 512 ASCII bytes; MSS 64)\r\n"
 .set tcp_echo_usage_text_len, .-tcp_echo_usage_text
 tcp_echo_timeout_text:
     .ascii "error: TCP peer timed out or did not complete the bounded exchange\r\n"
@@ -1169,7 +1169,7 @@ tcp_echo_reset_text:
     .ascii "error: TCP peer reset the connection\r\n"
 .set tcp_echo_reset_text_len, .-tcp_echo_reset_text
 tcp_echo_too_large_text:
-    .ascii "error: TCP echo text exceeds the 96-byte bound\r\n"
+    .ascii "error: TCP echo text exceeds the 512-byte bound\r\n"
 .set tcp_echo_too_large_text_len, .-tcp_echo_too_large_text
 tcp_echo_invalid_arguments_text:
     .ascii "error: invalid TCP IPv4 address, port, or text\r\n"
@@ -1181,7 +1181,7 @@ tcp_serve_success_text:
     .ascii "TCP server echoed one connection and closed\r\n"
 .set tcp_serve_success_text_len, .-tcp_serve_success_text
 tcp_serve_usage_text:
-    .ascii "usage: tcp-serve PORT (one connection, up to 96 bytes)\r\n"
+    .ascii "usage: tcp-serve PORT (one connection, up to 512 bytes; MSS 64)\r\n"
 .set tcp_serve_usage_text_len, .-tcp_serve_usage_text
 tcp_serve_no_device_text:
     .ascii "error: TCP network device is unavailable\r\n"
@@ -1193,7 +1193,7 @@ tcp_serve_reset_text:
     .ascii "error: TCP peer reset the connection\r\n"
 .set tcp_serve_reset_text_len, .-tcp_serve_reset_text
 tcp_serve_too_large_text:
-    .ascii "error: TCP server message exceeds the 96-byte limit\r\n"
+    .ascii "error: TCP server message exceeds the 512-byte limit\r\n"
 .set tcp_serve_too_large_text_len, .-tcp_serve_too_large_text
 tcp_serve_invalid_arguments_text:
     .ascii "error: invalid TCP listening port\r\n"
@@ -1241,7 +1241,7 @@ dns_invalid_name_text:
 .section .bss.root_shell,"aw",@nobits
 .align 16
 input_buffer:
-    .skip 129
+    .skip 641
 root_names:
     .skip 32 * 11
 list_name_buffer:

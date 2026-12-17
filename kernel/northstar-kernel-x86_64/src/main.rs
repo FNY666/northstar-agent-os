@@ -154,7 +154,7 @@ const SYS_NET_TCP_ECHO: u64 = 28;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_TCP_SERVE: u64 = 29;
 #[cfg(northstar_fat16_boot)]
-const MAX_TTY_LINE_BYTES: usize = 128;
+const MAX_TTY_LINE_BYTES: usize = 640;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
 #[cfg(northstar_fat16_boot)]
@@ -609,7 +609,7 @@ fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool) {
         serial_write(b"NORTHSTAR_TIMER_MASKED reason=deterministic_ipc_block\r\n");
     }
     if keyboard_ready {
-        serial_write(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128\r\n");
+        serial_write(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640\r\n");
     } else if keyboard_enabled {
         serial_write(b"NORTHSTAR_KEYBOARD_UNAVAILABLE reason=controller_timeout\r\n");
     }

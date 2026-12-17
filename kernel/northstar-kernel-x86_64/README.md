@@ -6,9 +6,9 @@
 
 需要 Rust stable、`x86_64-unknown-none`、GNU binutils、Python 3 和 QEMU x86 系统模拟器：
 
-默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；默认 shell 使用 VGA 80×25 文本控制台和 PS/2 键盘，串口同步镜像输出用于诊断。`run-qemu.sh` 默认把两张镜像都接入 QEMU。shell 提供 `help`、`list`、`cat FILE.TXT`、`write FILE.TXT TEXT`、`run NAME.ELF`、`ping IPv4`、`udp-send IPv4 SOURCE_PORT DESTINATION_PORT TEXT`、`udp-recv PORT` 和 `tcp-echo IPv4 PORT TEXT`。`cat` 以 512 字节块读取固定根目录文件，文件上限为 61,440 字节；`write` 只接受非空 ASCII 文本与 FAT16 8.3 名称，整行最多 128 字节，最长 12 字符的文件名下正文最多 109 字节。它只独占创建新文件，不会覆盖或截断同名文件；若创建后写入遇到磁盘空间耗尽，会明确报错且新文件可能保留为空。缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed；FAT16 不支持分区扫描、子目录或 LFN。
+默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；默认 shell 使用 VGA 80×25 文本控制台和 PS/2 键盘，串口同步镜像输出用于诊断。`run-qemu.sh` 默认把两张镜像都接入 QEMU。shell 提供 `help`、`list`、`cat FILE.TXT`、`write FILE.TXT TEXT`、`run NAME.ELF`、`ping IPv4`、`udp-send IPv4 SOURCE_PORT DESTINATION_PORT TEXT`、`udp-recv PORT`、`tcp-echo IPv4 PORT TEXT` 和 `tcp-serve PORT`。`cat` 以 512 字节块读取固定根目录文件，文件上限为 61,440 字节；`write` 只接受非空 ASCII 文本与 FAT16 8.3 名称，整行最多 128 字节，最长 12 字符的文件名下正文最多 109 字节。它只独占创建新文件，不会覆盖或截断同名文件；若创建后写入遇到磁盘空间耗尽，会明确报错且新文件可能保留为空。缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed；FAT16 不支持分区扫描、子目录或 LFN。
 
-`NORTHSTAR_SERIAL_SHELL=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 可启用串口交互后端作兼容/诊断用途。VGA/PS/2 默认路径使用 set-1 扫描码、有界 64-byte 键盘队列及 128-byte 行编辑器；队列饱和会丢弃新字节并让当前行丢弃到 Enter 后恢复。
+`NORTHSTAR_SERIAL_SHELL=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 可启用串口交互后端作兼容/诊断用途。VGA/PS/2 默认路径使用 set-1 扫描码、有界 64-byte 键盘队列及 640-byte 行编辑器；队列饱和会丢弃新字节并让当前行丢弃到 Enter 后恢复。
 
 旧的软盘 ELF 与双不可信任务 smoke 路径保留为显式兼容模式：`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/build.sh` 构建它，`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 运行原 smoke 验收。兼容模式不包含 OS_ROOT shell 或 FAT16 启动逻辑。
 
@@ -87,12 +87,12 @@ FAT16 默认启动时，内核先为 OS_ROOT shell 配置静态 `192.0.2.0/24` �
 
 ### 有界 TCP/IPv4 echo
 
-`src/tcp.rs` 负责 TCP segment 的固定容量解析、构造和 IPv4 伪首部 checksum。`tcp-echo IPv4 PORT TEXT` 通过窄范围 syscall 28，在内核中维护唯一活动客户端控制块、序号/ACK/对端窗口和有界缓冲；用户命令先复制到内核缓冲区，不保存 CPL3 指针，也不向 child task 授予网络权限。演示建立一条连接，发送一个最多 96-byte 的可打印 ASCII payload，按严格顺序校验并比对完整回显字节流，再执行 FIN 关闭。每次仅允许一个未确认段，重传最多 3 次，邻居解析、连接和关闭均有固定 polling 上限；RST、错误 ACK/序号及坏 checksum 会被拒绝。
+`src/tcp.rs` 负责 TCP segment 的固定容量解析、构造和 IPv4 伪首部 checksum。`tcp-echo IPv4 PORT TEXT` 通过窄范围 syscall 28，在内核中维护唯一活动客户端控制块、序号、累计 ACK、对端窗口和固定大小缓冲；用户命令先复制到内核缓冲区，不保存 CPL3 指针，也不向 child task 授予网络权限。`tcp-serve PORT` 由同一 OS_ROOT-only 边界进入唯一监听器，最多接受一条连接并回显一个完整消息。应用流上限为 512 bytes，固定 MSS 为 64 bytes（parser 允许的单段 payload 上限仍为 96 bytes）；发送端每次只保留一个未确认段，并按 MSS、剩余字节和对端广告窗口三者的最小值分段。接收端只按严格的下一个序号写入内核流缓冲区，ACK 仅接受当前累计边界或其前一边界；重复段和超序段不会追加到流中，并会收到当前累计 ACK。广告接收窗口按剩余缓冲空间计算，零窗口等待和 ACK/FIN 处理都有固定 polling 上限。数据都得到累计确认后才排队 FIN；每个待处理段最多重传 3 次，RST、超时及协议错误会清理连接控制块。
 
-这不是完整或生产级 TCP：没有监听端/服务端、任意 userland sockets、congestion control、滑动窗口、多段传输、乱序重组、IPv6 或完整 TCP option 协商；这里只提供单连接、单段 echo 演示。
+该实现是可实测的有界 TCP 子集，不是完整或生产级 TCP：仍只有一个监听器/一条活动连接，不提供通用 userland sockets、congestion control、滑动窗口、乱序重组、IPv6 或完整 TCP option 协商；超序数据会拒收而不是排队重组。
 
 `tests/run-pci-network-tests.sh` 的 host cases 覆盖 mechanism-1、多功能枚举、bus 255、Ethernet 边界、IPv4 version/IHL/总长/头 checksum/分片、ICMP 与 UDP checksum、UDP 长度/端口/伪首部、ARP 字段、邻居缓存、动态子网广播、DHCP 固定缓冲区编码/解析、无路由与网关 next-hop 构帧，以及身份与选项错误。`tests/run-e1000-qemu.sh` 运行 BIOS/QEMU 驱动集成矩阵：无网卡 absent；双实例通过 socket netdev 交换 raw frame 并验证 DMA rings 回绕、ARP/ICMP 收发与错误帧丢弃；另验收未解析邻居和链路 down 的有界超时。`tests/run-root-shell-network-qemu.sh` 还启动双 QEMU 网段：Northstar 客户端经 DHCP 收到地址/掩码/网关/DNS，测试 peer 拒绝坏掩码和异网段网关，再将远端 ICMP 和 UDP 经网关转发到另一台 Northstar QEMU 并验证返回/校验和，同时确认直连 ICMP 使用目标主机 MAC；另测无默认路由、网关 ARP 超时和 `route` 查询。该软件路由 peer 是集成测试设施，不是 Northstar 内核功能。原有 PS/2/QMP 静态与动态 ping/UDP、DHCP 重试/错误/NAK、广播、DNS、畸形包、无 NIC 和 BIOS 装载窗口回归仍一并运行。
-网络 runner 还执行 `tests/tcp_qemu_peer.py`：真实 QEMU e1000 通过 socket netdev 与明确标注的 host Python raw-Ethernet peer 交换 ARP/IPv4/TCP 帧，使用 QMP 键入 shell 命令，实测握手、字节流 payload、丢 SYN 后的重传、坏 checksum/ACK/序号拒绝、RST 拒绝端口、静默 peer 超时和 FIN 关闭。Python peer 仅是测试设施，不是 Northstar 内核 TCP 服务。
+同一网络 runner 还执行 `tests/tcp_qemu_peer.py` 与 `tests/tcp_two_guest_qemu.py`。前者通过真实 QEMU e1000 与明确标注的 host Python raw-Ethernet peer 验证握手、字节流、重传、坏 checksum/ACK/序号、RST、超时和 FIN；后者用两个 Northstar QEMU guest 通过 PS/2/QMP 双向交换 512-byte stream，检查分段长度/顺序、累计 ACK、短窗口分段、丢包重传、重复/超序拒收、零窗口背压、FIN 和有界超时清理。双机脚本中的 Ethernet relay 只透明转发帧和注入测试故障，不终止 TCP、不是 Northstar 协议端点或内核功能。
 
 
 DNS 解析作为独立的 OS_ROOT shell 能力，通过 `dns HOSTNAME`（syscall 26）查询 DHCP option 6 提供的 DNS server，只接受单个 A/IN 问题和直接 A 答案；DNS 目的在直连网段外时使用已安装的 DHCP 默认网关。协议 parser 使用固定 512-byte DNS 报文、253-byte 名称、32 条资源记录和 16 跳压缩指针上限；验证事务 ID、问题名称/类型/类、完整资源记录边界及压缩循环，并区分 NXDOMAIN、SERVFAIL/不支持 RCODE、畸形响应、超长响应和有界超时。CNAME 遍历、DNS over TCP、IPv6、通用多跳路由及任意 URL 请求均未实现；无路由的 DNS server 会明确返回不可达。DNS response 不交给通用 UDP 接收槽；该 syscall 与既有网络 syscall 一样仅授权 OS_ROOT shell runtime slot 0。

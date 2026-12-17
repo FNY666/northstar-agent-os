@@ -318,11 +318,11 @@ def run_matrix():
             b"TCP echo verified and connection closed", timeout=150,
         )
         shell.assert_contains(output, b"NORTHSTAR_NET_TCP_CONNECTED state=established", "completed TCP three-way handshake")
-        shell.assert_contains(output, b"NORTHSTAR_NET_TCP_TX bytes=21 acknowledged=1", "acknowledged TCP application bytes")
+        shell.assert_contains(output, b"NORTHSTAR_NET_TCP_TX bytes=21 segments=1 mss=64 acknowledged=all", "segmented TCP application bytes cumulatively acknowledged")
         shell.assert_contains(output, b"NORTHSTAR_NET_TCP_RX bytes=21 checksum=valid sequence=contiguous", "validated contiguous echo byte stream")
         shell.assert_contains(output, b"NORTHSTAR_NET_TCP_SUCCESS bytes=21 close=fin_ack_fin_ack", "four-way FIN close")
         shell.assert_contains(output, b"NORTHSTAR_NET_TCP_RETRANSMIT retry=1 flags=2", "SYN retransmission after deliberate packet loss")
-        for reason in (b"checksum", b"sequence", b"acknowledgement"):
+        for reason in (b"checksum", b"out_of_order", b"acknowledgement"):
             shell.assert_contains(output, b"NORTHSTAR_NET_TCP_DROP reason=" + reason, f"rejected TCP {reason.decode()} violation")
         if not any(item == command_text.encode() for item in peer.received_payloads):
             raise RuntimeError(f"Python peer did not receive the exact application byte stream: {peer.received_payloads!r}")

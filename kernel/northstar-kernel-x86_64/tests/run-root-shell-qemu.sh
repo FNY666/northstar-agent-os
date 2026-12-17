@@ -190,7 +190,7 @@ def wait_for(marker, start=0, seconds=20):
 
 try:
     connect_qmp()
-    cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", seconds=45)
+    cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", seconds=45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
 
     # Exercise make/break decoding and backspace through the real PS/2 IRQ path.
@@ -239,8 +239,8 @@ try:
     cursor, _ = wait_for(b"error: file not found", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
-    # Exercise the independent 128-byte line-editing limit using real key events.
-    type_text("x" * 140 + "\n")
+    # Exercise the independent 640-byte line-editing limit using real key events.
+    type_text("x" * 641 + "\n")
     cursor, _ = wait_for(b"error: input line too long", cursor, 30)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
@@ -260,7 +260,7 @@ try:
         b"NORTHSTAR_FAT16_FILE_LOADED name=INIT.ELF",
         b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=fat16_root",
         b"NORTHSTAR_CPL3_ENTER task=2 cpl=3",
-        b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128",
+        b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640",
         b"NORTHSTAR_KEYBOARD_INPUT_SOURCE irq1=1 queue=bounded",
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
@@ -327,7 +327,7 @@ proc = subprocess.Popen(
 )
 try:
     connect_qmp()
-    cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", seconds=60)
+    cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", seconds=60)
     cursor, _ = wait_for(b"NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1", cursor, 45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
     type_text("cat PERSIST1.TXT\n")
@@ -370,7 +370,7 @@ proc = subprocess.Popen(
 )
 try:
     connect_qmp()
-    cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", seconds=45)
+    cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", seconds=45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
     type_text("write FULLDISK.TXT payload\n")
     line_end, _ = wait_for(b"\r\n", cursor)

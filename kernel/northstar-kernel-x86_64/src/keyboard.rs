@@ -1,5 +1,5 @@
 pub const KEY_QUEUE_CAPACITY: usize = 64;
-pub const MAX_LINE_BYTES: usize = 128;
+pub const MAX_LINE_BYTES: usize = 640;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScanCodeDecoder {
@@ -336,10 +336,10 @@ mod tests {
     fn long_or_overflowed_line_is_discarded_until_enter_then_recovers() {
         let mut editor = LineEditor::new();
         for _ in 0..MAX_LINE_BYTES {
-            assert_eq!(editor.feed(b'x', 128), EditAction::Echo(b'x'));
+            assert_eq!(editor.feed(b'x', MAX_LINE_BYTES), EditAction::Echo(b'x'));
         }
-        assert_eq!(editor.feed(b'x', 128), EditAction::Bell);
-        assert_eq!(editor.feed(b'\n', 128), EditAction::TooLong);
+        assert_eq!(editor.feed(b'x', MAX_LINE_BYTES), EditAction::Bell);
+        assert_eq!(editor.feed(b'\n', MAX_LINE_BYTES), EditAction::TooLong);
         editor.clear();
         editor.mark_overflow();
         assert_eq!(editor.feed(b'l', 128), EditAction::Bell);
