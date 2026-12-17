@@ -43,6 +43,27 @@ shell_read_line:
     movq $4, %rcx
     repe cmpsb
     je list_files
+check_dhcp_command:
+    cmpq $4, %r12
+    jne check_ping_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq dhcp_literal(%rip), %rsi
+    movq $4, %rcx
+    repe cmpsb
+    jne check_ping_prefix
+    movq $25, %rax
+    int $0x80
+    testq %rax, %rax
+    jz dhcp_success
+    cmpq $-19, %rax
+    je dhcp_no_device
+    cmpq $-110, %rax
+    je dhcp_timeout
+    cmpq $-113, %rax
+    je dhcp_rejected
+    cmpq $-2, %rax
+    je ping_denied
+    jmp dhcp_error
 check_ping_prefix:
     cmpq $4, %r12
     jb check_cat_prefix
@@ -487,6 +508,31 @@ udp_io_error:
     movq $udp_io_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
+dhcp_success:
+    leaq dhcp_success_text(%rip), %rdi
+    movq $dhcp_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dhcp_no_device:
+    leaq udp_no_device_text(%rip), %rdi
+    movq $udp_no_device_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dhcp_timeout:
+    leaq dhcp_timeout_text(%rip), %rdi
+    movq $dhcp_timeout_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dhcp_rejected:
+    leaq dhcp_rejected_text(%rip), %rdi
+    movq $dhcp_rejected_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+dhcp_error:
+    leaq dhcp_error_text(%rip), %rdi
+    movq $dhcp_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 
 input_too_long:
     leaq line_too_long_text(%rip), %rdi
@@ -683,11 +729,13 @@ udp_send_literal:
     .ascii "udp-send"
 udp_recv_literal:
     .ascii "udp-recv"
+dhcp_literal:
+    .ascii "dhcp"
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT\r\n"
-    .ascii "Network uses static 192.0.2.0/24 on-link IPv4; ping is ICMP, UDP commands send text or wait for one datagram (no DHCP/routing).\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT\r\n"
+    .ascii "Network starts at 192.0.2.0/24; dhcp obtains a lease. ping/UDP support same-subnet peers and UDP broadcast; gateway forwarding is not implemented.\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_len, .-help_text
@@ -787,7 +835,7 @@ ping_no_device_text:
     .ascii "error: no network device is available\r\n"
 .set ping_no_device_text_len, .-ping_no_device_text
 ping_same_link_text:
-    .ascii "error: ping supports only the static 192.0.2.0/24 link; no routing\r\n"
+    .ascii "error: ping supports only unicast peers on the configured subnet; no routing\r\n"
 .set ping_same_link_text_len, .-ping_same_link_text
 ping_invalid_address_text:
     .ascii "error: invalid IPv4 address\r\n"
@@ -817,7 +865,7 @@ udp_timeout_text:
     .ascii "error: UDP peer or receive timed out\r\n"
 .set udp_timeout_text_len, .-udp_timeout_text
 udp_unreachable_text:
-    .ascii "error: UDP supports only the static 192.0.2.0/24 link; no routing\r\n"
+    .ascii "error: UDP supports only peers on the configured subnet or broadcast; no routing\r\n"
 .set udp_unreachable_text_len, .-udp_unreachable_text
 udp_too_large_text:
     .ascii "error: UDP payload exceeds the bounded IPv4/MTU limit\r\n"
@@ -831,6 +879,18 @@ udp_invalid_arguments_text:
 udp_io_error_text:
     .ascii "error: UDP network device I/O failed\r\n"
 .set udp_io_error_text_len, .-udp_io_error_text
+dhcp_success_text:
+    .ascii "DHCP lease installed\r\n"
+.set dhcp_success_text_len, .-dhcp_success_text
+dhcp_timeout_text:
+    .ascii "error: DHCP server did not complete a lease within bounded retries\r\n"
+.set dhcp_timeout_text_len, .-dhcp_timeout_text
+dhcp_rejected_text:
+    .ascii "error: DHCP server rejected the requested lease\r\n"
+.set dhcp_rejected_text_len, .-dhcp_rejected_text
+dhcp_error_text:
+    .ascii "error: DHCP reply or lease configuration was invalid\r\n"
+.set dhcp_error_text_len, .-dhcp_error_text
 
 .section .bss.root_shell,"aw",@nobits
 .align 16

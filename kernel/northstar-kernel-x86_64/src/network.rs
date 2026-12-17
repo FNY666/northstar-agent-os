@@ -289,6 +289,7 @@ pub enum FrameKind {
     IcmpEchoRequest,
     IcmpEchoReply,
     UdpDatagram,
+    DhcpDatagram,
     OtherIpv4,
 }
 
@@ -372,6 +373,9 @@ impl Default for ArpCache {
 pub struct NetworkStack {
     local_mac: [u8; 6],
     local_ip: [u8; 4],
+    netmask: [u8; 4],
+    broadcast_ip: [u8; 4],
+    gateway: Option<[u8; 4]>,
     arp: ArpCache,
 }
 
@@ -380,6 +384,9 @@ impl NetworkStack {
         Self {
             local_mac,
             local_ip,
+            netmask: [255, 255, 255, 0],
+            broadcast_ip: [local_ip[0], local_ip[1], local_ip[2], 255],
+            gateway: None,
             arp: ArpCache::new(),
         }
     }
@@ -390,6 +397,41 @@ impl NetworkStack {
 
     pub const fn local_ip(&self) -> [u8; 4] {
         self.local_ip
+    }
+
+    pub const fn netmask(&self) -> [u8; 4] {
+        self.netmask
+    }
+
+    pub const fn broadcast_ip(&self) -> [u8; 4] {
+        self.broadcast_ip
+    }
+
+    pub const fn gateway(&self) -> Option<[u8; 4]> {
+        self.gateway
+    }
+
+    /// Install one already-validated IPv4 lease and invalidate neighbors from the old link.
+    pub fn configure_ipv4(&mut self, address: [u8; 4], netmask: [u8; 4], gateway: Option<[u8; 4]>) {
+        self.local_ip = address;
+        self.netmask = netmask;
+        self.broadcast_ip = subnet_broadcast(address, netmask);
+        self.gateway = gateway;
+        self.arp = ArpCache::new();
+    }
+
+    /// Whether `target` is a usable unicast neighbor on the configured subnet.
+    pub fn is_on_link_unicast(&self, target: [u8; 4]) -> bool {
+        target != self.local_ip
+            && target != [0; 4]
+            && target != [255; 4]
+            && target[0] != 0
+            && target[0] != 127
+            && !(224..=239).contains(&target[0])
+            && (ipv4_as_u32(target) & ipv4_as_u32(self.netmask))
+                == (ipv4_as_u32(self.local_ip) & ipv4_as_u32(self.netmask))
+            && target != subnet_network(self.local_ip, self.netmask)
+            && target != self.broadcast_ip
     }
 
     pub fn arp_lookup(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
@@ -462,10 +504,13 @@ impl NetworkStack {
         payload: &[u8],
         output: &mut [u8],
     ) -> Result<usize, ProtocolError> {
-        let destination_mac = self
-            .arp
-            .lookup(target_ip)
-            .ok_or(ProtocolError::ArpCacheMiss)?;
+        let destination_mac = if target_ip == [255; 4] || target_ip == self.broadcast_ip {
+            BROADCAST_MAC
+        } else {
+            self.arp
+                .lookup(target_ip)
+                .ok_or(ProtocolError::ArpCacheMiss)?
+        };
         build_udp_frame(
             self.local_mac,
             destination_mac,
@@ -473,6 +518,24 @@ impl NetworkStack {
             target_ip,
             source_port,
             destination_port,
+            payload,
+            output,
+        )
+    }
+
+    /// Build DHCP client traffic from 0.0.0.0:68 to 255.255.255.255:67.
+    pub fn build_dhcp_datagram(
+        &self,
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, ProtocolError> {
+        build_udp_frame(
+            self.local_mac,
+            BROADCAST_MAC,
+            [0; 4],
+            [255; 4],
+            68,
+            67,
             payload,
             output,
         )
@@ -529,11 +592,13 @@ impl NetworkStack {
                 }
             }
             ETHERNET_TYPE_IPV4 => {
-                if ethernet.destination != self.local_mac {
+                if ethernet.destination != self.local_mac && ethernet.destination != BROADCAST_MAC {
                     return Ok(ProcessOutcome::ignored());
                 }
                 let ipv4 = parse_ipv4_packet(body)?;
-                if ipv4.destination != self.local_ip {
+                let ipv4_broadcast =
+                    ipv4.destination == [255; 4] || ipv4.destination == self.broadcast_ip;
+                if ipv4.destination != self.local_ip && !ipv4_broadcast {
                     return Ok(ProcessOutcome::ignored());
                 }
                 if ipv4.protocol == 17 {
@@ -543,11 +608,20 @@ impl NetworkStack {
                     {
                         return Err(ProtocolError::ArpInvalidSourceIp);
                     }
-                    let _udp = parse_udp_packet(ipv4.source, ipv4.destination, ipv4.payload)?;
+                    let udp = parse_udp_packet(ipv4.source, ipv4.destination, ipv4.payload)?;
+                    if ipv4_broadcast && udp.source_port == 67 && udp.destination_port == 68 {
+                        return Ok(ProcessOutcome {
+                            kind: FrameKind::DhcpDatagram,
+                            response_len: None,
+                        });
+                    }
                     return Ok(ProcessOutcome {
                         kind: FrameKind::UdpDatagram,
                         response_len: None,
                     });
+                }
+                if ipv4.destination != self.local_ip {
+                    return Ok(ProcessOutcome::ignored());
                 }
                 if ipv4.protocol != 1 {
                     return Ok(ProcessOutcome {
@@ -594,6 +668,18 @@ impl NetworkStack {
 
 fn is_unicast_mac(mac: [u8; 6]) -> bool {
     mac != [0; 6] && mac != BROADCAST_MAC && mac[0] & 1 == 0
+}
+
+fn ipv4_as_u32(address: [u8; 4]) -> u32 {
+    u32::from_be_bytes(address)
+}
+
+fn subnet_network(address: [u8; 4], netmask: [u8; 4]) -> [u8; 4] {
+    (ipv4_as_u32(address) & ipv4_as_u32(netmask)).to_be_bytes()
+}
+
+fn subnet_broadcast(address: [u8; 4], netmask: [u8; 4]) -> [u8; 4] {
+    ((ipv4_as_u32(address) & ipv4_as_u32(netmask)) | !ipv4_as_u32(netmask)).to_be_bytes()
 }
 
 fn padded_frame_length(length: usize) -> usize {

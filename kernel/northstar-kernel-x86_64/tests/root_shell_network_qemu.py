@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+from dhcp_qemu_support import BROADCAST_IP, CLIENT_IP, DhcpSocketPeer
+
 QEMU, BUILD_DIR_S = sys.argv[1:]
 BUILD_DIR = Path(BUILD_DIR_S)
 IMAGE = BUILD_DIR / "northstar-kernel.img"
@@ -348,6 +350,12 @@ def run_no_device():
             b"error: no network device is available",
         )
         assert_contains(output, b"NORTHSTAR_NET_UDP_RECV_NO_DEVICE", "UDP no-device syscall report")
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor,
+            "dhcp",
+            b"error: no network device is available",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DHCP_NO_DEVICE", "DHCP no-device syscall report")
         print("PASS: default shell reports no network device when QEMU has no NIC")
         print(f"NO_DEVICE_SERIAL_TAIL:\n{serial_bytes(node[2])[-1600:].decode(errors='replace')}")
     finally:
@@ -392,14 +400,140 @@ def run_udp_malformed_and_truncation():
         stop([node])
 
 
+def launch_dhcp_case(cases: Path, label: str, mode: str):
+    disk = cases / f"{label}-fat16.img"
+    image = cases / f"{label}-boot.img"
+    shutil.copyfile(DISK, disk)
+    shutil.copyfile(IMAGE, image)
+    port = choose_port()
+    node = launch(
+        cases / f"{label}.serial", cases / f"{label}.qmp", disk, image,
+        ["-netdev", f"socket,id=net0,listen=127.0.0.1:{port}",
+         "-device", "e1000,netdev=net0,mac=52:54:00:12:34:01"],
+    )
+    connection = socket.create_connection(("127.0.0.1", port), timeout=10)
+    peer = DhcpSocketPeer(connection, mode)
+    qmp_call(node[1], "cont")
+    cursor = wait_shell(node[0], node[2])
+    assert_contains(serial_bytes(node[2]), b"NORTHSTAR_NET_OS_READY device=e1000", "DHCP test e1000 initialization")
+    return node, peer, cursor
+
+
+def run_dhcp_protocol():
+    cases = RUNS / "dhcp-protocol"
+    cases.mkdir(exist_ok=True)
+    node = None
+    peer = None
+    try:
+        node, peer, cursor = launch_dhcp_case(cases, "leased", "normal")
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dhcp", b"DHCP lease installed",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DHCP_ACK address=10.55.0.100", "installed DHCP address")
+        assert_contains(output, b"netmask=255.255.255.0 broadcast=10.55.0.255 gateway=10.55.0.1 lease_seconds=3600 routing=0", "lease mask, broadcast, gateway and duration")
+        assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=transaction_mismatch", "wrong transaction ID rejection")
+        assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=invalid_option_length", "malformed option rejection")
+        assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=offer_server_identity_mismatch", "server identifier/source mismatch rejection")
+        assert_contains(output, b"DHCP lease acquired: address 10.55.0.100 mask 255.255.255.0 broadcast 10.55.0.255 gateway 10.55.0.1 lease 3600s (routing not implemented)", "shell lease display")
+        if peer.discover_count < 2 or peer.request_count < 1:
+            raise RuntimeError(f"DHCP retries/request were not exercised: discovers={peer.discover_count} requests={peer.request_count}")
+        print("PASS: real OS_ROOT shell DHCP completed after a dropped Discover and rejected wrong-XID, malformed-option and mismatched-server replies")
+
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor,
+            "ping 10.55.0.1", b"reply from 10.55.0.1: ICMP echo reply received",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_PING_START src=10.55.0.100 dst=10.55.0.1", "leased-address outbound ICMP")
+        peer.send_echo_request()
+        peer.wait_event("icmp_echo_reply")
+        print("PASS: leased address performed outbound ICMP and answered an inbound ICMP echo request")
+
+        type_text(node[1], "udp-recv 9001\n")
+        cursor, _ = wait_for(node[0], node[2], b"NORTHSTAR_NET_UDP_RECV_START port=9001", cursor)
+        peer.send_udp(CLIENT_IP, 9001, b"peer-to-lease")
+        cursor, output = wait_for(node[0], node[2], b"UDP datagram received: peer-to-lease", cursor)
+        cursor, output = wait_for(node[0], node[2], b"northstar# ", cursor)
+        assert_contains(output, b"NORTHSTAR_NET_UDP_RX src=10.55.0.1 src_port=9000 dst_port=9001", "inbound UDP to leased address")
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor,
+            "udp-send 10.55.0.1 13000 9000 lease-to-peer",
+            b"UDP datagram sent (no delivery acknowledgement)",
+        )
+        peer.wait_event("udp_9000")
+        if not any(item[3] == b"lease-to-peer" for item in peer.received_udp):
+            raise RuntimeError(f"peer did not receive leased-address UDP payload: {peer.received_udp!r}")
+        print("PASS: UDP was received by the leased OS_ROOT shell and sent back to its peer")
+
+        type_text(node[1], "udp-recv 9002\n")
+        cursor, _ = wait_for(node[0], node[2], b"NORTHSTAR_NET_UDP_RECV_START port=9002", cursor)
+        peer.send_udp(BROADCAST_IP, 9002, b"broadcast-to-lease")
+        cursor, output = wait_for(node[0], node[2], b"UDP datagram received: broadcast-to-lease", cursor)
+        cursor, _ = wait_for(node[0], node[2], b"northstar# ", cursor)
+        assert_contains(output, b"NORTHSTAR_NET_UDP_RX src=10.55.0.1", "broadcast UDP ingress")
+        cursor, _ = send_command(
+            node[1], node[0], node[2], cursor,
+            "udp-send 255.255.255.255 13001 9003 broadcast-from-lease",
+            b"UDP datagram sent (no delivery acknowledgement)",
+        )
+        peer.wait_event("udp_9003")
+        if not any(item[0] == bytes((255, 255, 255, 255)) and item[3] == b"broadcast-from-lease" for item in peer.received_udp):
+            raise RuntimeError(f"peer did not receive limited-broadcast UDP: {peer.received_udp!r}")
+        print("PASS: UDP broadcast worked in both directions on the dynamically configured subnet")
+        print(f"DHCP_SERIAL_TAIL:\n{serial_bytes(node[2])[-2200:].decode(errors='replace')}")
+    finally:
+        if peer:
+            peer.close()
+        stop([node])
+
+
+def run_dhcp_bounded_failures():
+    cases = RUNS / "dhcp-failures"
+    cases.mkdir(exist_ok=True)
+    for label, mode in (
+        ("no-server", "silent"),
+        ("wrong-transaction", "mismatch"),
+        ("server-nak", "nak"),
+    ):
+        node = None
+        peer = None
+        try:
+            node, peer, cursor = launch_dhcp_case(cases, label, mode)
+            if mode == "nak":
+                cursor, output = send_command(
+                    node[1], node[0], node[2], cursor, "dhcp",
+                    b"error: DHCP server rejected the requested lease",
+                )
+                assert_contains(output, b"NORTHSTAR_NET_DHCP_NAK server=10.55.0.1", "server NAK handling")
+                if peer.request_count != 1:
+                    raise RuntimeError(f"DHCP NAK case did not send exactly one Request: {peer.request_count}")
+                print("PASS: DHCP server NAK was reported distinctly after a valid Offer/Request exchange")
+                continue
+            cursor, output = send_command(
+                node[1], node[0], node[2], cursor, "dhcp",
+                b"error: DHCP server did not complete a lease within bounded retries",
+            )
+            assert_contains(output, b"NORTHSTAR_NET_DHCP_TIMEOUT phase=offer retries=3", f"bounded {label} timeout")
+            if output.count(b"NORTHSTAR_NET_DHCP_DISCOVER attempt=") != 3:
+                raise RuntimeError(f"DHCP did not stop after three Discover attempts for {label}")
+            if mode == "mismatch":
+                assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=transaction_mismatch", "wrong transaction IDs ignored")
+            print(f"PASS: {label} DHCP path returned after exactly three bounded attempts")
+        finally:
+            if peer:
+                peer.close()
+            stop([node])
+
+
 def main():
     for required in (IMAGE, DISK):
         if not required.is_file():
             raise SystemExit(f"missing default-build artifact: {required}")
     run_pair()
     run_udp_malformed_and_truncation()
+    run_dhcp_protocol()
+    run_dhcp_bounded_failures()
     run_no_device()
-    print("NORTHSTAR_ROOT_SHELL_NETWORK_QEMU_OK interactive_ps2=1 bidirectional_ping=1 bidirectional_udp=1 idle_echo=1 arp_timeout=1 udp_timeout=1 malformed_udp=1 truncation=1 no_device=1")
+    print("NORTHSTAR_ROOT_SHELL_NETWORK_QEMU_OK interactive_ps2=1 bidirectional_ping=1 bidirectional_udp=1 idle_echo=1 arp_timeout=1 udp_timeout=1 malformed_udp=1 truncation=1 dhcp_lease=1 dynamic_icmp=1 dynamic_udp=1 broadcast_udp=1 dhcp_no_server_timeout=1 dhcp_mismatch_timeout=1 dhcp_nak=1 no_device=1")
 
 
 if __name__ == "__main__":

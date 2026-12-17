@@ -41,6 +41,7 @@ mod page_table;
 use page_table::user_leaf_entry;
 #[allow(dead_code)]
 mod ata_pio;
+mod dhcp;
 #[allow(dead_code)]
 mod e1000;
 #[cfg(northstar_e1000_test)]
@@ -138,6 +139,8 @@ const SYS_NET_PING: u64 = 22;
 const SYS_NET_UDP_SEND: u64 = 23;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_UDP_RECV: u64 = 24;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_DHCP: u64 = 25;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
@@ -5036,6 +5039,18 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else {
                 frame.rax = os_network::udp_receive(index, frame.rdi, frame.rsi, frame.rdx) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_DHCP => {
+            if !os_root_shell_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_DHCP_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" reason=not_os_root_shell\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::dhcp() as u64;
             }
             frame as *mut TrapFrame
         }

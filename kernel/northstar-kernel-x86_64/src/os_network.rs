@@ -7,6 +7,7 @@
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut};
 
+use crate::dhcp::{self, MessageType};
 use crate::e1000::{self, DeviceInfo};
 use crate::network::{self, FrameKind, NetworkStack, MAX_ETHERNET_FRAME_BYTES};
 
@@ -14,6 +15,8 @@ const PING_POLL_LIMIT: usize = 2_000_000;
 const ARP_RETRY_POLLS: usize = 250_000;
 const MAX_ARP_REQUESTS: usize = 4;
 const UDP_POLL_LIMIT: usize = 2_000_000;
+const DHCP_POLL_LIMIT: usize = 2_000_000;
+const DHCP_MAX_RETRIES: usize = 3;
 const MAX_UDP_COMMAND_BYTES: usize = 128;
 const MAX_UDP_RECEIVE_BYTES: usize = 512;
 const PING_IDENTIFIER_PREFIX: u16 = 0x4e00;
@@ -27,12 +30,16 @@ pub const ERROR_MESSAGE_TOO_LARGE: i64 = -90;
 const ERROR_INVALID_ARGUMENT: i64 = -22;
 const ERROR_BAD_ADDRESS: i64 = -14;
 const ERROR_TOO_LARGE: i64 = -7;
+const ERROR_DHCP_REJECTED: i64 = -113;
+const ERROR_DHCP_PROTOCOL: i64 = -71;
+const ERROR_DHCP_ADDRESS: i64 = -99;
 
 static mut NETWORK_STACK: MaybeUninit<NetworkStack> = MaybeUninit::uninit();
 static mut NETWORK_READY: bool = false;
 static mut RECEIVE_BUFFER: [u8; MAX_ETHERNET_FRAME_BYTES] = [0; MAX_ETHERNET_FRAME_BYTES];
 static mut TRANSMIT_BUFFER: [u8; MAX_ETHERNET_FRAME_BYTES] = [0; MAX_ETHERNET_FRAME_BYTES];
 static mut PING_SEQUENCE: u16 = 0;
+static mut DHCP_SEQUENCE: u32 = 0;
 
 struct PendingUdpDatagram {
     ready: bool,
@@ -69,7 +76,9 @@ pub fn initialize(result: &Result<Option<DeviceInfo>, e1000::Error>) {
             }
             crate::serial_write(b"NORTHSTAR_NET_OS_READY device=e1000 ipv4=");
             write_ipv4(local_ip);
-            crate::serial_write(b" prefix=24 routing=0 dhcp=0 protocols=arp,ipv4,icmpv4,udp\r\n");
+            crate::serial_write(
+                b" prefix=24 routing=0 dhcp=client protocols=arp,ipv4,icmpv4,udp\r\n",
+            );
         }
         Ok(None) => {
             crate::serial_write(b"NORTHSTAR_NET_OS_UNAVAILABLE reason=no_device\r\n");
@@ -99,16 +108,10 @@ pub fn ping(index: usize, address: u64) -> i64 {
     }
 
     let local_ip = unsafe { network_stack_mut() }.local_ip();
-    if target[0] != 192
-        || target[1] != 0
-        || target[2] != 2
-        || target[3] == 0
-        || target[3] == 255
-        || target == local_ip
-    {
+    if !unsafe { network_stack_mut().is_on_link_unicast(target) } {
         crate::serial_write(b"NORTHSTAR_NET_PING_UNREACHABLE dst=");
         write_ipv4(target);
-        crate::serial_write(b" reason=static_same_link_only\r\n");
+        crate::serial_write(b" reason=same_subnet_only\r\n");
         return ERROR_NETWORK_UNREACHABLE;
     }
 
@@ -226,10 +229,12 @@ pub fn udp_send(index: usize, address: u64) -> i64 {
     }
 
     let local_ip = unsafe { network_stack_mut() }.local_ip();
-    if !is_static_same_link_peer(target, local_ip) {
+    let is_broadcast =
+        target == [255; 4] || target == unsafe { network_stack_mut().broadcast_ip() };
+    if !is_broadcast && !unsafe { network_stack_mut().is_on_link_unicast(target) } {
         crate::serial_write(b"NORTHSTAR_NET_UDP_SEND_UNREACHABLE dst=");
         write_ipv4(target);
-        crate::serial_write(b" reason=static_same_link_only\r\n");
+        crate::serial_write(b" reason=same_subnet_only\r\n");
         return ERROR_NETWORK_UNREACHABLE;
     }
     crate::serial_write(b"NORTHSTAR_NET_UDP_SEND_START src=");
@@ -246,7 +251,7 @@ pub fn udp_send(index: usize, address: u64) -> i64 {
 
     let mut arp_requests = 0usize;
     for poll in 0..UDP_POLL_LIMIT {
-        let resolved = unsafe { network_stack_mut().arp_lookup(target).is_some() };
+        let resolved = is_broadcast || unsafe { network_stack_mut().arp_lookup(target).is_some() };
         if !resolved && poll % ARP_RETRY_POLLS == 0 && arp_requests < MAX_ARP_REQUESTS {
             let length = match unsafe {
                 network_stack_mut().build_arp_request(target, &mut *addr_of_mut!(TRANSMIT_BUFFER))
@@ -266,7 +271,7 @@ pub fn udp_send(index: usize, address: u64) -> i64 {
             report_udp_io_error(error);
             return ERROR_IO;
         }
-        if unsafe { network_stack_mut().arp_lookup(target).is_some() } {
+        if is_broadcast || unsafe { network_stack_mut().arp_lookup(target).is_some() } {
             let length = match unsafe {
                 network_stack_mut().build_udp_datagram(
                     target,
@@ -359,6 +364,350 @@ pub fn udp_receive(index: usize, port_address: u64, output_address: u64, capacit
     ERROR_TIMEOUT
 }
 
+/// Acquire and install one bounded DHCPv4 lease. All packets and protocol state stay in CPL0.
+pub fn dhcp() -> i64 {
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_NO_DEVICE\r\n");
+        return ERROR_NO_DEVICE;
+    }
+    let mac = unsafe { network_stack_mut().local_mac() };
+    let transaction_id = unsafe {
+        let sequence = addr_of!(DHCP_SEQUENCE).read().wrapping_add(1);
+        addr_of_mut!(DHCP_SEQUENCE).write(sequence);
+        (u32::from_be_bytes(mac[..4].try_into().unwrap())
+            ^ u16::from_be_bytes([mac[4], mac[5]]) as u32
+            ^ 0x4e53_0000)
+            .wrapping_add(sequence)
+    };
+    crate::serial_write(b"NORTHSTAR_NET_DHCP_START xid=");
+    crate::serial_write_u32(transaction_id);
+    crate::serial_write(b" retries=");
+    crate::serial_write_u32(DHCP_MAX_RETRIES as u32);
+    crate::serial_write(b" polls_per_phase=");
+    crate::serial_write_u32(DHCP_POLL_LIMIT as u32);
+    crate::serial_write(b"\r\n");
+
+    let mut payload = [0u8; dhcp::DHCP_PACKET_BYTES];
+    let mut offered: Option<(dhcp::Reply, [u8; 4])> = None;
+    for attempt in 1..=DHCP_MAX_RETRIES {
+        if dhcp::build_discover(&mut payload, transaction_id, mac).is_err() {
+            return ERROR_DHCP_PROTOCOL;
+        }
+        if let Err(error) = send_dhcp_packet(&payload) {
+            report_udp_io_error(error);
+            return ERROR_IO;
+        }
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_DISCOVER attempt=");
+        crate::serial_write_u32(attempt as u32);
+        crate::serial_write(b"\r\n");
+        for _ in 0..DHCP_POLL_LIMIT {
+            match poll_once() {
+                Ok(Some((length, FrameKind::DhcpDatagram))) => {
+                    match read_dhcp_reply(length, transaction_id, mac) {
+                        Ok((reply, source_ip)) if reply.message_type == MessageType::Offer => {
+                            if source_ip != reply.server_identifier.unwrap_or([0; 4]) {
+                                report_dhcp_ignore(b"offer_server_identity_mismatch");
+                                continue;
+                            }
+                            match validate_lease(&reply) {
+                                Ok(_) => {
+                                    crate::serial_write(b"NORTHSTAR_NET_DHCP_OFFER address=");
+                                    write_ipv4(reply.offered_address);
+                                    crate::serial_write(b" server=");
+                                    write_ipv4(reply.server_identifier.unwrap());
+                                    crate::serial_write(b"\r\n");
+                                    offered = Some((reply, source_ip));
+                                    break;
+                                }
+                                Err(reason) => report_dhcp_ignore(reason),
+                            }
+                        }
+                        Ok((_, _)) => report_dhcp_ignore(b"unexpected_message_type"),
+                        Err(error) => report_dhcp_ignore(error.name()),
+                    }
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(error) => {
+                    report_udp_io_error(error);
+                    return ERROR_IO;
+                }
+            }
+            core::hint::spin_loop();
+        }
+        if offered.is_some() {
+            break;
+        }
+    }
+    let Some((offer, offer_source)) = offered else {
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_TIMEOUT phase=offer retries=");
+        crate::serial_write_u32(DHCP_MAX_RETRIES as u32);
+        crate::serial_write(b"\r\n");
+        return ERROR_TIMEOUT;
+    };
+    let server_identifier = offer.server_identifier.unwrap();
+    let requested_address = offer.offered_address;
+    let mut acknowledged: Option<dhcp::Reply> = None;
+    for attempt in 1..=DHCP_MAX_RETRIES {
+        if dhcp::build_request(
+            &mut payload,
+            transaction_id,
+            mac,
+            requested_address,
+            server_identifier,
+        )
+        .is_err()
+        {
+            return ERROR_DHCP_PROTOCOL;
+        }
+        if let Err(error) = send_dhcp_packet(&payload) {
+            report_udp_io_error(error);
+            return ERROR_IO;
+        }
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_REQUEST attempt=");
+        crate::serial_write_u32(attempt as u32);
+        crate::serial_write(b"\r\n");
+        for _ in 0..DHCP_POLL_LIMIT {
+            match poll_once() {
+                Ok(Some((length, FrameKind::DhcpDatagram))) => {
+                    match read_dhcp_reply(length, transaction_id, mac) {
+                        Ok((reply, source_ip))
+                            if reply.server_identifier == Some(server_identifier)
+                                && source_ip == server_identifier =>
+                        {
+                            match reply.message_type {
+                                MessageType::Nak => {
+                                    crate::serial_write(b"NORTHSTAR_NET_DHCP_NAK server=");
+                                    write_ipv4(server_identifier);
+                                    crate::serial_write(b"\r\n");
+                                    return ERROR_DHCP_REJECTED;
+                                }
+                                MessageType::Ack => {
+                                    if reply.offered_address != requested_address {
+                                        report_dhcp_ignore(b"ack_address_mismatch");
+                                        continue;
+                                    }
+                                    match validate_lease(&reply) {
+                                        Ok(lease) => {
+                                            acknowledged = Some(reply);
+                                            // Preserve the validated ACK configuration until the
+                                            // commit below; the helper re-validates it there.
+                                            let _ = lease;
+                                            break;
+                                        }
+                                        Err(reason) => report_dhcp_ignore(reason),
+                                    }
+                                }
+                                MessageType::Offer => {
+                                    report_dhcp_ignore(b"unexpected_offer_during_request")
+                                }
+                            }
+                        }
+                        Ok(_) => report_dhcp_ignore(b"request_server_identity_mismatch"),
+                        Err(error) => report_dhcp_ignore(error.name()),
+                    }
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(error) => {
+                    report_udp_io_error(error);
+                    return ERROR_IO;
+                }
+            }
+            core::hint::spin_loop();
+        }
+        if acknowledged.is_some() {
+            break;
+        }
+    }
+    let Some(ack) = acknowledged else {
+        crate::serial_write(b"NORTHSTAR_NET_DHCP_TIMEOUT phase=ack retries=");
+        crate::serial_write_u32(DHCP_MAX_RETRIES as u32);
+        crate::serial_write(b"\r\n");
+        return ERROR_TIMEOUT;
+    };
+    if offer_source != server_identifier {
+        report_dhcp_ignore(b"selected_server_identity_mismatch");
+        return ERROR_DHCP_PROTOCOL;
+    }
+    let lease = match validate_lease(&ack) {
+        Ok(lease) => lease,
+        Err(reason) => {
+            report_dhcp_ignore(reason);
+            return ERROR_DHCP_ADDRESS;
+        }
+    };
+    unsafe {
+        network_stack_mut().configure_ipv4(lease.address, lease.netmask, lease.gateway);
+    }
+    crate::serial_write(b"NORTHSTAR_NET_DHCP_ACK address=");
+    write_ipv4(lease.address);
+    crate::serial_write(b" netmask=");
+    write_ipv4(lease.netmask);
+    crate::serial_write(b" broadcast=");
+    write_ipv4(lease.broadcast);
+    crate::serial_write(b" gateway=");
+    write_ipv4(lease.gateway.unwrap_or([0; 4]));
+    crate::serial_write(b" lease_seconds=");
+    crate::serial_write_u32(lease.lease_seconds);
+    crate::serial_write(b" routing=0\r\n");
+
+    crate::console_write(b"DHCP lease acquired: address ");
+    console_write_ipv4(lease.address);
+    crate::console_write(b" mask ");
+    console_write_ipv4(lease.netmask);
+    crate::console_write(b" broadcast ");
+    console_write_ipv4(lease.broadcast);
+    crate::console_write(b" gateway ");
+    console_write_ipv4(lease.gateway.unwrap_or([0; 4]));
+    crate::console_write(b" lease ");
+    console_write_u32(lease.lease_seconds);
+    crate::console_write(b"s (routing not implemented)\r\n");
+    0
+}
+
+#[derive(Clone, Copy)]
+struct DhcpLease {
+    address: [u8; 4],
+    netmask: [u8; 4],
+    broadcast: [u8; 4],
+    gateway: Option<[u8; 4]>,
+    lease_seconds: u32,
+}
+
+fn validate_lease(reply: &dhcp::Reply) -> Result<DhcpLease, &'static [u8]> {
+    if !matches!(reply.message_type, MessageType::Offer | MessageType::Ack) {
+        return Err(b"not_offer_or_ack");
+    }
+    let server = reply
+        .server_identifier
+        .ok_or(&b"missing_server_identifier"[..])?;
+    if !dhcp::is_unicast_ipv4(server) {
+        return Err(b"invalid_server_identifier");
+    }
+    if !dhcp::is_unicast_ipv4(reply.offered_address) {
+        return Err(b"invalid_offered_address");
+    }
+    let netmask = reply.subnet_mask.ok_or(&b"missing_subnet_mask"[..])?;
+    if !dhcp::is_usable_subnet_mask(netmask) {
+        return Err(b"invalid_subnet_mask");
+    }
+    let lease_seconds = reply.lease_seconds.ok_or(&b"missing_lease_time"[..])?;
+    if lease_seconds == 0 {
+        return Err(b"zero_lease_time");
+    }
+    let broadcast = subnet_broadcast(reply.offered_address, netmask);
+    let network = subnet_network(reply.offered_address, netmask);
+    if reply.offered_address == network || reply.offered_address == broadcast {
+        return Err(b"offered_network_or_broadcast_address");
+    }
+    let gateway = if let Some(router) = reply.router {
+        if !dhcp::is_unicast_ipv4(router)
+            || router == reply.offered_address
+            || router == network
+            || router == broadcast
+            || !same_subnet(router, reply.offered_address, netmask)
+        {
+            return Err(b"invalid_router_option");
+        }
+        Some(router)
+    } else {
+        None
+    };
+    Ok(DhcpLease {
+        address: reply.offered_address,
+        netmask,
+        broadcast,
+        gateway,
+        lease_seconds,
+    })
+}
+
+fn send_dhcp_packet(payload: &[u8]) -> Result<(), e1000::Error> {
+    let frame_length = match unsafe {
+        network_stack_mut().build_dhcp_datagram(payload, &mut *addr_of_mut!(TRANSMIT_BUFFER))
+    } {
+        Ok(length) => length,
+        Err(_) => {
+            return Err(e1000::Error::Frame(
+                network::FrameError::DestinationBufferTooSmall,
+            ))
+        }
+    };
+    e1000::send_frame(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..frame_length] })
+}
+
+fn read_dhcp_reply(
+    frame_length: usize,
+    transaction_id: u32,
+    mac: [u8; 6],
+) -> Result<(dhcp::Reply, [u8; 4]), dhcp::Error> {
+    let receive = unsafe { &*addr_of!(RECEIVE_BUFFER) };
+    let frame = receive
+        .get(..frame_length)
+        .ok_or(dhcp::Error::PacketTooShort)?;
+    let ipv4 = network::parse_ipv4_packet(&frame[network::ETHERNET_HEADER_BYTES..])
+        .map_err(|_| dhcp::Error::PacketTooShort)?;
+    let udp = network::parse_udp_packet(ipv4.source, ipv4.destination, ipv4.payload)
+        .map_err(|_| dhcp::Error::PacketTooShort)?;
+    if udp.source_port != dhcp::DHCP_SERVER_PORT
+        || udp.destination_port != dhcp::DHCP_CLIENT_PORT
+        || (ipv4.destination != [255; 4]
+            && ipv4.destination != unsafe { network_stack_mut().broadcast_ip() })
+    {
+        return Err(dhcp::Error::InvalidHardware);
+    }
+    let reply = dhcp::parse_reply(udp.payload, transaction_id, mac)?;
+    Ok((reply, ipv4.source))
+}
+
+fn report_dhcp_ignore(reason: &[u8]) {
+    crate::serial_write(b"NORTHSTAR_NET_DHCP_IGNORE reason=");
+    crate::serial_write(reason);
+    crate::serial_write(b"\r\n");
+}
+
+fn subnet_network(address: [u8; 4], netmask: [u8; 4]) -> [u8; 4] {
+    let address = u32::from_be_bytes(address);
+    let mask = u32::from_be_bytes(netmask);
+    (address & mask).to_be_bytes()
+}
+
+fn subnet_broadcast(address: [u8; 4], netmask: [u8; 4]) -> [u8; 4] {
+    let address = u32::from_be_bytes(address);
+    let mask = u32::from_be_bytes(netmask);
+    ((address & mask) | !mask).to_be_bytes()
+}
+
+fn same_subnet(left: [u8; 4], right: [u8; 4], netmask: [u8; 4]) -> bool {
+    (u32::from_be_bytes(left) & u32::from_be_bytes(netmask))
+        == (u32::from_be_bytes(right) & u32::from_be_bytes(netmask))
+}
+
+fn console_write_ipv4(address: [u8; 4]) {
+    for (index, octet) in address.into_iter().enumerate() {
+        if index != 0 {
+            crate::console_write(b".");
+        }
+        console_write_u32(octet as u32);
+    }
+}
+
+fn console_write_u32(mut value: u32) {
+    let mut digits = [0u8; 10];
+    let mut length = 0usize;
+    loop {
+        digits[length] = b'0' + (value % 10) as u8;
+        length += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    while length != 0 {
+        length -= 1;
+        crate::console_write(&digits[length..length + 1]);
+    }
+}
+
 fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
     if !unsafe { addr_of!(NETWORK_READY).read() } {
         return Ok(None);
@@ -388,6 +737,9 @@ fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
         FrameKind::UdpDatagram => {
             crate::serial_write(b"NORTHSTAR_NET_OS_RX kind=udp_datagram\r\n");
             queue_pending_udp(length);
+        }
+        FrameKind::DhcpDatagram => {
+            crate::serial_write(b"NORTHSTAR_NET_OS_RX kind=dhcp_datagram\r\n");
         }
         FrameKind::Ignored | FrameKind::OtherIpv4 => {}
     }
@@ -613,15 +965,6 @@ fn parse_udp_port(text: &[u8]) -> Option<u16> {
         port = port.checked_mul(10)?.checked_add((byte - b'0') as u16)?;
     }
     (port != 0).then_some(port)
-}
-
-fn is_static_same_link_peer(target: [u8; 4], local_ip: [u8; 4]) -> bool {
-    target[0] == 192
-        && target[1] == 0
-        && target[2] == 2
-        && target[3] != 0
-        && target[3] != 255
-        && target != local_ip
 }
 
 unsafe fn network_stack_mut() -> &'static mut NetworkStack {

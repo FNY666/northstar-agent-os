@@ -1,3 +1,5 @@
+#[path = "../src/dhcp.rs"]
+mod dhcp;
 #[path = "../src/network.rs"]
 mod network;
 #[path = "../src/pci.rs"]
@@ -693,5 +695,258 @@ fn ipv4_and_ethernet_egress_reject_oversize_and_short_output_buffers() {
     assert_eq!(
         stack.build_echo_request(peer_ip, 1, 1, &too_large_payload, &mut output),
         Err(network::ProtocolError::PayloadTooLarge)
+    );
+}
+
+fn dhcp_server_reply(
+    transaction_id: u32,
+    client_mac: [u8; 6],
+    kind: u8,
+    offered_ip: [u8; 4],
+    server_id: [u8; 4],
+    mask: [u8; 4],
+    router: [u8; 4],
+    lease_seconds: u32,
+) -> Vec<u8> {
+    let mut packet = vec![0u8; dhcp::DHCP_PACKET_BYTES];
+    packet[0] = 2;
+    packet[1] = 1;
+    packet[2] = 6;
+    packet[4..8].copy_from_slice(&transaction_id.to_be_bytes());
+    packet[16..20].copy_from_slice(&offered_ip);
+    packet[28..34].copy_from_slice(&client_mac);
+    packet[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    let mut cursor = dhcp::DHCP_OPTIONS_OFFSET;
+    for (code, value) in [
+        (53, vec![kind]),
+        (54, server_id.to_vec()),
+        (1, mask.to_vec()),
+        (3, router.to_vec()),
+        (51, lease_seconds.to_be_bytes().to_vec()),
+    ] {
+        packet[cursor] = code;
+        packet[cursor + 1] = value.len() as u8;
+        packet[cursor + 2..cursor + 2 + value.len()].copy_from_slice(&value);
+        cursor += 2 + value.len();
+    }
+    packet[cursor] = 255;
+    packet
+}
+
+fn dhcp_end_option_offset(packet: &[u8]) -> usize {
+    let mut cursor = dhcp::DHCP_OPTIONS_OFFSET;
+    loop {
+        let code = packet[cursor];
+        if code == 255 {
+            return cursor;
+        }
+        if code == 0 {
+            cursor += 1;
+        } else {
+            cursor += 2 + packet[cursor + 1] as usize;
+        }
+    }
+}
+
+#[test]
+fn dhcp_builders_emit_bounded_broadcast_discover_and_selected_request() {
+    let mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let xid = 0x1234_5678;
+    let mut packet = [0u8; dhcp::DHCP_PACKET_BYTES];
+    assert_eq!(dhcp::build_discover(&mut packet, xid, mac), Ok(300));
+    assert_eq!(&packet[0..4], &[1, 1, 6, 0]);
+    assert_eq!(u32::from_be_bytes(packet[4..8].try_into().unwrap()), xid);
+    assert_eq!(&packet[10..12], &0x8000u16.to_be_bytes());
+    assert_eq!(&packet[28..34], &mac);
+    assert_eq!(&packet[236..240], &[99, 130, 83, 99]);
+
+    let stack = network::NetworkStack::new(mac, [192, 0, 2, 1]);
+    let mut frame = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    let frame_length = stack.build_dhcp_datagram(&packet, &mut frame).unwrap();
+    let ethernet = network::parse_ethernet_header(&frame[..frame_length]).unwrap();
+    assert_eq!(ethernet.destination, network::BROADCAST_MAC);
+    let ip = network::parse_ipv4_packet(&frame[14..frame_length]).unwrap();
+    assert_eq!(
+        (ip.source, ip.destination, ip.protocol),
+        ([0; 4], [255; 4], 17)
+    );
+    let udp = network::parse_udp_packet(ip.source, ip.destination, ip.payload).unwrap();
+    assert_eq!((udp.source_port, udp.destination_port), (68, 67));
+    assert_eq!(udp.payload, packet);
+
+    assert_eq!(
+        dhcp::build_request(&mut packet, xid, mac, [10, 55, 0, 100], [10, 55, 0, 1]),
+        Ok(300)
+    );
+    assert_eq!(&packet[10..12], &0x8000u16.to_be_bytes());
+    let mut short = [0xa5u8; 299];
+    assert_eq!(
+        dhcp::build_discover(&mut short, xid, mac),
+        Err(dhcp::Error::BufferTooSmall)
+    );
+    assert!(short.iter().all(|byte| *byte == 0xa5));
+}
+
+#[test]
+fn dhcp_parser_accepts_valid_offer_ack_and_rejects_identity_and_tlv_corruption() {
+    let mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let server = [10, 55, 0, 1];
+    let address = [10, 55, 0, 100];
+    let mask = [255, 255, 255, 0];
+    let xid = 0x7654_3210;
+    let offer = dhcp_server_reply(xid, mac, 2, address, server, mask, server, 3600);
+    let parsed = dhcp::parse_reply(&offer, xid, mac).unwrap();
+    assert_eq!(parsed.message_type, dhcp::MessageType::Offer);
+    assert_eq!(parsed.offered_address, address);
+    assert_eq!(parsed.server_identifier, Some(server));
+    assert_eq!(parsed.subnet_mask, Some(mask));
+    assert_eq!(parsed.router, Some(server));
+    assert_eq!(parsed.lease_seconds, Some(3600));
+    let ack = dhcp_server_reply(xid, mac, 5, address, server, mask, server, 3600);
+    assert_eq!(
+        dhcp::parse_reply(&ack, xid, mac).unwrap().message_type,
+        dhcp::MessageType::Ack
+    );
+    let nak = dhcp_server_reply(xid, mac, 6, address, server, mask, server, 3600);
+    assert_eq!(
+        dhcp::parse_reply(&nak, xid, mac).unwrap().message_type,
+        dhcp::MessageType::Nak
+    );
+
+    assert_eq!(
+        dhcp::parse_reply(&offer, xid + 1, mac),
+        Err(dhcp::Error::TransactionMismatch)
+    );
+    assert_eq!(
+        dhcp::parse_reply(&offer, xid, [0x52, 0x54, 0, 0x12, 0x34, 2]),
+        Err(dhcp::Error::HardwareAddressMismatch)
+    );
+    assert_eq!(
+        dhcp::parse_reply(&offer[..239], xid, mac),
+        Err(dhcp::Error::PacketTooShort)
+    );
+    let mut bad = offer.clone();
+    bad[236] ^= 1;
+    assert_eq!(
+        dhcp::parse_reply(&bad, xid, mac),
+        Err(dhcp::Error::InvalidCookie)
+    );
+    bad = offer.clone();
+    let end = dhcp_end_option_offset(&bad);
+    bad[end] = 0;
+    assert_eq!(
+        dhcp::parse_reply(&bad, xid, mac),
+        Err(dhcp::Error::MissingEnd)
+    );
+    bad = offer.clone();
+    let end = dhcp_end_option_offset(&bad);
+    bad[end] = 200;
+    bad[end + 1] = 255;
+    assert_eq!(
+        dhcp::parse_reply(&bad, xid, mac),
+        Err(dhcp::Error::TruncatedOption)
+    );
+    bad = offer.clone();
+    let mut cursor = dhcp_end_option_offset(&bad);
+    bad[cursor] = 53;
+    bad[cursor + 1] = 1;
+    bad[cursor + 2] = 2;
+    cursor += 3;
+    bad[cursor] = 255;
+    assert_eq!(
+        dhcp::parse_reply(&bad, xid, mac),
+        Err(dhcp::Error::DuplicateOption)
+    );
+    bad = offer.clone();
+    bad[dhcp::DHCP_OPTIONS_OFFSET + 1] = 2;
+    assert_eq!(
+        dhcp::parse_reply(&bad, xid, mac),
+        Err(dhcp::Error::InvalidOptionLength)
+    );
+    bad = offer.clone();
+    let end = dhcp_end_option_offset(&bad);
+    bad[end + 1] = 1;
+    assert_eq!(
+        dhcp::parse_reply(&bad, xid, mac),
+        Err(dhcp::Error::NonzeroTrailingData)
+    );
+    let mut tiny = [0u8; dhcp::DHCP_OPTIONS_OFFSET];
+    tiny[..4].copy_from_slice(&[2, 1, 6, 0]);
+    tiny[4..8].copy_from_slice(&xid.to_be_bytes());
+    tiny[28..34].copy_from_slice(&mac);
+    tiny[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    assert_eq!(
+        dhcp::parse_reply(&tiny, xid, mac),
+        Err(dhcp::Error::MissingEnd)
+    );
+    assert!(dhcp::is_usable_subnet_mask(mask));
+    assert!(dhcp::is_usable_subnet_mask([255, 255, 255, 252]));
+    assert!(!dhcp::is_usable_subnet_mask([255, 255, 255, 254]));
+    assert!(!dhcp::is_usable_subnet_mask([255, 255, 255, 255]));
+    assert!(!dhcp::is_usable_subnet_mask([255, 0, 255, 0]));
+    assert!(!dhcp::is_usable_subnet_mask([0; 4]));
+    assert!(!dhcp::is_unicast_ipv4([224, 0, 0, 1]));
+    assert!(!dhcp::is_unicast_ipv4([240, 0, 0, 1]));
+    assert!(!dhcp::is_unicast_ipv4([255, 0, 0, 1]));
+}
+
+#[test]
+fn dynamic_ipv4_configuration_updates_subnet_broadcast_and_clears_old_arp() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let old_peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let old_peer = [192, 0, 2, 2];
+    let mut stack = network::NetworkStack::new(local_mac, [192, 0, 2, 1]);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    stack
+        .process_frame(
+            &valid_arp(1, old_peer_mac, old_peer, [0; 6], [192, 0, 2, 1]),
+            &mut output,
+        )
+        .unwrap();
+    assert_eq!(stack.arp_lookup(old_peer), Some(old_peer_mac));
+
+    let address = [10, 55, 0, 100];
+    let gateway = [10, 55, 0, 1];
+    stack.configure_ipv4(address, [255, 255, 255, 0], Some(gateway));
+    assert_eq!(stack.local_ip(), address);
+    assert_eq!(stack.netmask(), [255, 255, 255, 0]);
+    assert_eq!(stack.broadcast_ip(), [10, 55, 0, 255]);
+    assert_eq!(stack.gateway(), Some(gateway));
+    assert_eq!(stack.arp_lookup(old_peer), None);
+    assert!(stack.is_on_link_unicast(gateway));
+    assert!(!stack.is_on_link_unicast([10, 55, 1, 1]));
+    assert!(!stack.is_on_link_unicast([10, 55, 0, 255]));
+
+    let frame_length = stack
+        .build_udp_datagram([10, 55, 0, 255], 12000, 9000, b"broadcast", &mut output)
+        .unwrap();
+    let ethernet = network::parse_ethernet_header(&output[..frame_length]).unwrap();
+    assert_eq!(ethernet.destination, network::BROADCAST_MAC);
+    let ip = network::parse_ipv4_packet(&output[14..frame_length]).unwrap();
+    assert_eq!((ip.source, ip.destination), (address, [10, 55, 0, 255]));
+
+    let udp = valid_udp(address, [10, 55, 0, 255], 9000, 9001, b"incoming broadcast");
+    let ip = valid_ipv4(address, [10, 55, 0, 255], 17, &udp);
+    let incoming = ethernet_frame(
+        network::BROADCAST_MAC,
+        old_peer_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &ip,
+    );
+    assert_eq!(
+        stack.process_frame(&incoming, &mut output).unwrap().kind,
+        network::FrameKind::UdpDatagram
+    );
+    let dhcp_udp = valid_udp([10, 55, 0, 1], [255; 4], 67, 68, b"reply");
+    let dhcp_ip = valid_ipv4([10, 55, 0, 1], [255; 4], 17, &dhcp_udp);
+    let dhcp_frame = ethernet_frame(
+        network::BROADCAST_MAC,
+        old_peer_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &dhcp_ip,
+    );
+    assert_eq!(
+        stack.process_frame(&dhcp_frame, &mut output).unwrap().kind,
+        network::FrameKind::DhcpDatagram
     );
 }
