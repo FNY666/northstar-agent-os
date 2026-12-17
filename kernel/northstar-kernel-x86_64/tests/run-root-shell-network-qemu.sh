@@ -46,3 +46,4 @@ print(f"Verified BIOS load window: {payload} sectors (kernel={kernel}, user_elf=
 subprocess.run([sys.executable, script, qemu, str(build_dir)], check=True)
 PY
 python3 "$ROOT/tests/root_shell_routing_qemu.py" "$QEMU" "$BUILD_DIR"
+python3 "$ROOT/tests/tcp_qemu_peer.py" "$QEMU" "$BUILD_DIR"

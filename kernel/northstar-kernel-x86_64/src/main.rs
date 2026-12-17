@@ -52,6 +52,8 @@ mod network;
 #[cfg(northstar_fat16_boot)]
 mod os_network;
 mod pci;
+#[allow(dead_code)]
+mod tcp;
 use ata_pio::{AtaError, DeviceInfo};
 #[allow(dead_code)]
 mod fat16;
@@ -147,6 +149,8 @@ const SYS_NET_DHCP: u64 = 25;
 const SYS_NET_DNS_RESOLVE_A: u64 = 26;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_ROUTE_STATUS: u64 = 27;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_ECHO: u64 = 28;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
@@ -5045,6 +5049,18 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else {
                 frame.rax = os_network::udp_receive(index, frame.rdi, frame.rsi, frame.rdx) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_ECHO => {
+            if !os_root_shell_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" reason=not_os_root_shell\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::tcp_echo(index, frame.rdi) as u64;
             }
             frame as *mut TrapFrame
         }

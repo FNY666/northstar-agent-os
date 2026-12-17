@@ -203,11 +203,11 @@ check_udp_recv_prefix:
     leaq udp_recv_literal(%rip), %rsi
     movq $8, %rcx
     repe cmpsb
-    jne check_cat_prefix
+    jne check_tcp_echo_prefix
     cmpq $8, %r12
     je udp_recv_usage
     cmpb $' ', input_buffer+8(%rip)
-    jne unknown_command
+    jne check_cat_prefix
     cmpq $10, %r12
     jb udp_recv_usage
     movq $24, %rax
@@ -230,6 +230,42 @@ check_udp_recv_prefix:
     cmpq $-2, %rax
     je ping_denied
     jmp udp_io_error
+check_tcp_echo_prefix:
+    cmpq $8, %r12
+    jb check_cat_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq tcp_echo_literal(%rip), %rsi
+    movq $8, %rcx
+    repe cmpsb
+    jne check_cat_prefix
+    cmpq $8, %r12
+    je tcp_echo_usage
+    cmpb $' ', input_buffer+8(%rip)
+    jne unknown_command
+    cmpq $10, %r12
+    jb tcp_echo_usage
+    movq $28, %rax
+    leaq input_buffer+9(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jz tcp_echo_success
+    cmpq $-19, %rax
+    je tcp_echo_no_device
+    cmpq $-110, %rax
+    je tcp_echo_timeout
+    cmpq $-101, %rax
+    je tcp_echo_unreachable
+    cmpq $-111, %rax
+    je tcp_echo_refused
+    cmpq $-104, %rax
+    je tcp_echo_reset
+    cmpq $-90, %rax
+    je tcp_echo_too_large
+    cmpq $-22, %rax
+    je tcp_echo_invalid_arguments
+    cmpq $-2, %rax
+    je ping_denied
+    jmp tcp_echo_io_error
 check_cat_prefix:
     cmpq $3, %r12
     jb check_write_prefix
@@ -565,6 +601,56 @@ udp_io_error:
     movq $udp_io_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
+tcp_echo_success:
+    leaq tcp_echo_success_text(%rip), %rdi
+    movq $tcp_echo_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_echo_usage:
+    leaq tcp_echo_usage_text(%rip), %rdi
+    movq $tcp_echo_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_echo_no_device:
+    leaq udp_no_device_text(%rip), %rdi
+    movq $udp_no_device_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_echo_timeout:
+    leaq tcp_echo_timeout_text(%rip), %rdi
+    movq $tcp_echo_timeout_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_echo_unreachable:
+    leaq udp_unreachable_text(%rip), %rdi
+    movq $udp_unreachable_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_echo_refused:
+    leaq tcp_echo_refused_text(%rip), %rdi
+    movq $tcp_echo_refused_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_echo_reset:
+    leaq tcp_echo_reset_text(%rip), %rdi
+    movq $tcp_echo_reset_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_echo_too_large:
+    leaq tcp_echo_too_large_text(%rip), %rdi
+    movq $tcp_echo_too_large_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_echo_invalid_arguments:
+    leaq tcp_echo_invalid_arguments_text(%rip), %rdi
+    movq $tcp_echo_invalid_arguments_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_echo_io_error:
+    leaq tcp_echo_io_error_text(%rip), %rdi
+    movq $tcp_echo_io_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 dhcp_success:
     leaq dhcp_success_text(%rip), %rdi
     movq $dhcp_success_text_len, %rsi
@@ -826,6 +912,8 @@ udp_send_literal:
     .ascii "udp-send"
 udp_recv_literal:
     .ascii "udp-recv"
+tcp_echo_literal:
+    .ascii "tcp-echo"
 dns_literal:
     .ascii "dns"
 dhcp_literal:
@@ -835,9 +923,9 @@ route_literal:
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
-    .ascii "IPv4 uses one connected subnet and an optional DHCP default gateway; DNS is A/UDP only. TCP and IPv6 are not implemented.\r\n"
+    .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 96 bytes); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_len, .-help_text
@@ -981,6 +1069,30 @@ udp_invalid_arguments_text:
 udp_io_error_text:
     .ascii "error: UDP network device I/O failed\r\n"
 .set udp_io_error_text_len, .-udp_io_error_text
+tcp_echo_success_text:
+    .ascii "TCP echo verified and connection closed\r\n"
+.set tcp_echo_success_text_len, .-tcp_echo_success_text
+tcp_echo_usage_text:
+    .ascii "usage: tcp-echo IPv4 PORT TEXT (one echo exchange, up to 96 ASCII bytes)\r\n"
+.set tcp_echo_usage_text_len, .-tcp_echo_usage_text
+tcp_echo_timeout_text:
+    .ascii "error: TCP peer timed out or did not complete the bounded exchange\r\n"
+.set tcp_echo_timeout_text_len, .-tcp_echo_timeout_text
+tcp_echo_refused_text:
+    .ascii "error: TCP connection was refused by the peer\r\n"
+.set tcp_echo_refused_text_len, .-tcp_echo_refused_text
+tcp_echo_reset_text:
+    .ascii "error: TCP peer reset the connection\r\n"
+.set tcp_echo_reset_text_len, .-tcp_echo_reset_text
+tcp_echo_too_large_text:
+    .ascii "error: TCP echo text exceeds the 96-byte bound\r\n"
+.set tcp_echo_too_large_text_len, .-tcp_echo_too_large_text
+tcp_echo_invalid_arguments_text:
+    .ascii "error: invalid TCP IPv4 address, port, or text\r\n"
+.set tcp_echo_invalid_arguments_text_len, .-tcp_echo_invalid_arguments_text
+tcp_echo_io_error_text:
+    .ascii "error: TCP network device I/O failed\r\n"
+.set tcp_echo_io_error_text_len, .-tcp_echo_io_error_text
 dhcp_success_text:
     .ascii "DHCP lease installed\r\n"
 .set dhcp_success_text_len, .-dhcp_success_text

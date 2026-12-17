@@ -11,6 +11,7 @@ use crate::dhcp::{self, MessageType};
 use crate::dns;
 use crate::e1000::{self, DeviceInfo};
 use crate::network::{self, FrameKind, NetworkStack, MAX_ETHERNET_FRAME_BYTES};
+use crate::tcp::{self, Segment as TcpSegment};
 
 const PING_POLL_LIMIT: usize = 2_000_000;
 const ARP_RETRY_POLLS: usize = 250_000;
@@ -24,6 +25,11 @@ const DNS_SERVER_PORT: u16 = 53;
 const DNS_CLIENT_PORT: u16 = 53_000;
 const MAX_UDP_COMMAND_BYTES: usize = 128;
 const MAX_UDP_RECEIVE_BYTES: usize = 512;
+const MAX_TCP_COMMAND_BYTES: usize = 128;
+const TCP_RETRY_POLL_LIMIT: u32 = 10_000_000;
+const TCP_MAX_RETRANSMISSIONS: u8 = 3;
+const TCP_CLOSE_POLL_LIMIT: u32 = 40_000_000;
+const TCP_LOCAL_PORT_BASE: u16 = 49_152;
 const PING_IDENTIFIER_PREFIX: u16 = 0x4e00;
 const PING_PAYLOAD: &[u8; 16] = b"NORTHSTAR-PING!!";
 
@@ -41,6 +47,8 @@ const ERROR_DHCP_ADDRESS: i64 = -99;
 const ERROR_DNS_NO_SERVER: i64 = -6;
 const ERROR_DNS_NAME_NOT_FOUND: i64 = -68;
 const ERROR_DNS_PROTOCOL: i64 = -71;
+const ERROR_CONNECTION_RESET: i64 = -104;
+const ERROR_CONNECTION_REFUSED: i64 = -111;
 
 static mut NETWORK_STACK: MaybeUninit<NetworkStack> = MaybeUninit::uninit();
 static mut NETWORK_READY: bool = false;
@@ -49,9 +57,94 @@ static mut TRANSMIT_BUFFER: [u8; MAX_ETHERNET_FRAME_BYTES] = [0; MAX_ETHERNET_FR
 static mut PING_SEQUENCE: u16 = 0;
 static mut DHCP_SEQUENCE: u32 = 0;
 static mut DNS_SEQUENCE: u32 = 0;
+static mut TCP_SEQUENCE: u16 = 0;
 static mut DNS_SERVER: Option<[u8; 4]> = None;
 static mut DNS_QUERY_ACTIVE: bool = false;
 static mut DNS_QUERY_SERVER: [u8; 4] = [0; 4];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TcpState {
+    Closed,
+    SynSent,
+    Established,
+    FinWait1,
+    FinWait2,
+    CloseWait,
+    Closing,
+    LastAck,
+    TimeWait,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TcpFailure {
+    Refused,
+    Reset,
+    Timeout,
+    Protocol,
+    Io,
+}
+
+/// One kernel-owned client connection. It is used only by the authorized OS_ROOT
+/// shell syscall; user memory is copied into these fixed buffers and never retained.
+struct TcpControlBlock {
+    state: TcpState,
+    local_ip: [u8; 4],
+    remote_ip: [u8; 4],
+    next_hop: [u8; 4],
+    local_port: u16,
+    remote_port: u16,
+    send_unacknowledged: u32,
+    send_next: u32,
+    receive_next: u32,
+    peer_window: u16,
+    pending: bool,
+    pending_sequence: u32,
+    pending_flags: u8,
+    pending_length: usize,
+    pending_payload: [u8; tcp::MAX_PAYLOAD_BYTES],
+    pending_since: u32,
+    retries: u8,
+    polls: u32,
+    application_length: usize,
+    application_payload: [u8; tcp::MAX_PAYLOAD_BYTES],
+    received_length: usize,
+    received_payload: [u8; tcp::MAX_PAYLOAD_BYTES],
+    peer_fin: bool,
+    failure: Option<TcpFailure>,
+}
+
+impl TcpControlBlock {
+    const fn new() -> Self {
+        Self {
+            state: TcpState::Closed,
+            local_ip: [0; 4],
+            remote_ip: [0; 4],
+            next_hop: [0; 4],
+            local_port: 0,
+            remote_port: 0,
+            send_unacknowledged: 0,
+            send_next: 0,
+            receive_next: 0,
+            peer_window: 0,
+            pending: false,
+            pending_sequence: 0,
+            pending_flags: 0,
+            pending_length: 0,
+            pending_payload: [0; tcp::MAX_PAYLOAD_BYTES],
+            pending_since: 0,
+            retries: 0,
+            polls: 0,
+            application_length: 0,
+            application_payload: [0; tcp::MAX_PAYLOAD_BYTES],
+            received_length: 0,
+            received_payload: [0; tcp::MAX_PAYLOAD_BYTES],
+            peer_fin: false,
+            failure: None,
+        }
+    }
+}
+
+static mut TCP_CONNECTION: TcpControlBlock = TcpControlBlock::new();
 
 struct PendingUdpDatagram {
     ready: bool,
@@ -89,7 +182,7 @@ pub fn initialize(result: &Result<Option<DeviceInfo>, e1000::Error>) {
             crate::serial_write(b"NORTHSTAR_NET_OS_READY device=e1000 ipv4=");
             write_ipv4(local_ip);
             crate::serial_write(
-                b" prefix=24 routing=dhcp_default_gateway dhcp=client protocols=arp,ipv4,icmpv4,udp\r\n",
+                b" prefix=24 routing=dhcp_default_gateway dhcp=client protocols=arp,ipv4,icmpv4,udp,tcp\r\n",
             );
         }
         Ok(None) => {
@@ -440,6 +533,614 @@ pub fn udp_receive(index: usize, port_address: u64, output_address: u64, capacit
     crate::serial_write_u32(UDP_POLL_LIMIT as u32);
     crate::serial_write(b"\r\n");
     ERROR_TIMEOUT
+}
+
+/// Open one bounded kernel-owned TCP/IPv4 client connection, send one short byte
+/// stream, verify the peer's echo, and close with FIN. No socket handle or user
+/// pointer survives this OS_ROOT-only syscall.
+pub fn tcp_echo(index: usize, address: u64) -> i64 {
+    let mut arguments = [0u8; MAX_TCP_COMMAND_BYTES];
+    let length = match read_user_text(index, address, &mut arguments) {
+        Ok(length) => length,
+        Err(error) => return error,
+    };
+    let Some((target, destination_port, payload)) = parse_tcp_echo_arguments(&arguments[..length])
+    else {
+        return ERROR_INVALID_ARGUMENT;
+    };
+    if payload.len() > tcp::MAX_PAYLOAD_BYTES {
+        return ERROR_MESSAGE_TOO_LARGE;
+    }
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_NO_DEVICE\r\n");
+        return ERROR_NO_DEVICE;
+    }
+
+    let next_hop = match unsafe { network_stack_mut().route_next_hop(target) } {
+        Ok(next_hop) => next_hop,
+        Err(_) => {
+            crate::serial_write(b"NORTHSTAR_NET_TCP_UNREACHABLE dst=");
+            write_ipv4(target);
+            crate::serial_write(b" reason=no_route\r\n");
+            return ERROR_NETWORK_UNREACHABLE;
+        }
+    };
+    if let Err(error) = tcp_resolve_neighbor(next_hop) {
+        return error;
+    }
+
+    let local_ip = unsafe { network_stack_mut().local_ip() };
+    let local_port = unsafe {
+        let sequence = addr_of!(TCP_SEQUENCE).read().wrapping_add(1);
+        addr_of_mut!(TCP_SEQUENCE).write(sequence);
+        TCP_LOCAL_PORT_BASE + (sequence & 0x3fff)
+    };
+    let initial_sequence = 0x4e53_0000u32
+        ^ u32::from_be_bytes(local_ip)
+        ^ ((local_port as u32) << 8)
+        ^ destination_port as u32;
+    unsafe {
+        let connection = &mut *addr_of_mut!(TCP_CONNECTION);
+        *connection = TcpControlBlock::new();
+        connection.state = TcpState::SynSent;
+        connection.local_ip = local_ip;
+        connection.remote_ip = target;
+        connection.next_hop = next_hop;
+        connection.local_port = local_port;
+        connection.remote_port = destination_port;
+        connection.send_unacknowledged = initial_sequence;
+        connection.send_next = initial_sequence;
+        connection.application_length = payload.len();
+        connection.application_payload[..payload.len()].copy_from_slice(payload);
+    }
+
+    crate::serial_write(b"NORTHSTAR_NET_TCP_CONNECT_START local=");
+    write_ipv4(local_ip);
+    crate::serial_write(b" remote=");
+    write_ipv4(target);
+    crate::serial_write(b" local_port=");
+    crate::serial_write_u32(local_port as u32);
+    crate::serial_write(b" remote_port=");
+    crate::serial_write_u32(destination_port as u32);
+    crate::serial_write(b" payload_bytes=");
+    crate::serial_write_u32(payload.len() as u32);
+    crate::serial_write(b" retry_poll_limit=");
+    crate::serial_write_u32(TCP_RETRY_POLL_LIMIT);
+    crate::serial_write(b"\r\n");
+
+    if let Err(failure) = tcp_queue_pending(tcp::SYN, &[]) {
+        return tcp_fail(failure, b"syn_queue");
+    }
+    if let Err(failure) = tcp_send_pending() {
+        return tcp_fail(failure, b"syn_send");
+    }
+    if let Err(failure) = tcp_wait_for_state(TcpState::Established) {
+        return tcp_fail(failure, b"handshake");
+    }
+    crate::serial_write(b"NORTHSTAR_NET_TCP_CONNECTED state=established checksum=valid\r\n");
+
+    if let Err(failure) = tcp_wait_for_window(payload.len()) {
+        return tcp_fail(failure, b"peer_window");
+    }
+    if let Err(failure) = tcp_queue_pending(tcp::PSH | tcp::ACK, payload) {
+        return tcp_fail(failure, b"data_queue");
+    }
+    if let Err(failure) = tcp_send_pending() {
+        return tcp_fail(failure, b"data_send");
+    }
+    if let Err(failure) = tcp_wait_for_pending_clear() {
+        return tcp_fail(failure, b"data_ack");
+    }
+    crate::serial_write(b"NORTHSTAR_NET_TCP_TX bytes=");
+    crate::serial_write_u32(payload.len() as u32);
+    crate::serial_write(b" acknowledged=1\r\n");
+
+    let state = unsafe { (*addr_of!(TCP_CONNECTION)).state };
+    let fin_state = if state == TcpState::CloseWait {
+        TcpState::LastAck
+    } else {
+        TcpState::FinWait1
+    };
+    unsafe { (*addr_of_mut!(TCP_CONNECTION)).state = fin_state };
+    if let Err(failure) = tcp_queue_pending(tcp::FIN | tcp::ACK, &[]) {
+        return tcp_fail(failure, b"fin_queue");
+    }
+    if let Err(failure) = tcp_send_pending() {
+        return tcp_fail(failure, b"fin_send");
+    }
+    if let Err(failure) = tcp_wait_for_pending_clear() {
+        return tcp_fail(failure, b"fin_ack");
+    }
+    if let Err(failure) = tcp_wait_for_peer_fin() {
+        return tcp_fail(failure, b"peer_fin");
+    }
+
+    let (received_length, matches_echo) = unsafe {
+        let connection = &*addr_of!(TCP_CONNECTION);
+        (
+            connection.received_length,
+            connection.received_length == connection.application_length
+                && connection.received_payload[..connection.received_length]
+                    == connection.application_payload[..connection.application_length],
+        )
+    };
+    if !matches_echo {
+        return tcp_fail(TcpFailure::Protocol, b"echo_mismatch");
+    }
+
+    crate::serial_write(b"NORTHSTAR_NET_TCP_RX bytes=");
+    crate::serial_write_u32(received_length as u32);
+    crate::serial_write(b" checksum=valid sequence=contiguous\r\n");
+    crate::serial_write(b"NORTHSTAR_NET_TCP_SUCCESS bytes=");
+    crate::serial_write_u32(received_length as u32);
+    crate::serial_write(b" close=fin_ack_fin_ack\r\n");
+    crate::console_write(b"TCP echo response: ");
+    crate::console_write(unsafe {
+        &(&(*addr_of!(TCP_CONNECTION)).received_payload)[..received_length]
+    });
+    crate::console_write(b"\r\n");
+    unsafe { addr_of_mut!(TCP_CONNECTION).write(TcpControlBlock::new()) };
+    0
+}
+
+#[derive(Clone, Copy)]
+enum TcpWaitCondition {
+    State(TcpState),
+    PendingClear,
+    Window(usize),
+    PeerFin,
+}
+
+fn tcp_resolve_neighbor(next_hop: [u8; 4]) -> Result<(), i64> {
+    let mut requests = 0usize;
+    for poll in 0..PING_POLL_LIMIT {
+        if unsafe { network_stack_mut().arp_lookup(next_hop).is_some() } {
+            return Ok(());
+        }
+        if poll % ARP_RETRY_POLLS == 0 && requests < MAX_ARP_REQUESTS {
+            let length = match unsafe {
+                network_stack_mut().build_arp_request(next_hop, &mut *addr_of_mut!(TRANSMIT_BUFFER))
+            } {
+                Ok(length) => length,
+                Err(_) => return Err(ERROR_IO),
+            };
+            if let Err(error) =
+                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+            {
+                report_tcp_io_error(error);
+                return Err(ERROR_IO);
+            }
+            requests += 1;
+        }
+        if let Err(error) = poll_once() {
+            report_tcp_io_error(error);
+            return Err(ERROR_IO);
+        }
+        core::hint::spin_loop();
+    }
+    crate::serial_write(b"NORTHSTAR_NET_TCP_ARP_TIMEOUT next_hop=");
+    write_ipv4(next_hop);
+    crate::serial_write(b" requests=");
+    crate::serial_write_u32(requests as u32);
+    crate::serial_write(b"\r\n");
+    Err(ERROR_TIMEOUT)
+}
+
+fn tcp_queue_pending(flags: u8, payload: &[u8]) -> Result<(), TcpFailure> {
+    if payload.len() > tcp::MAX_PAYLOAD_BYTES {
+        return Err(TcpFailure::Protocol);
+    }
+    unsafe {
+        let connection = &mut *addr_of_mut!(TCP_CONNECTION);
+        if connection.state == TcpState::Closed || connection.pending {
+            return Err(TcpFailure::Protocol);
+        }
+        let mut consumed = payload.len() as u32;
+        if flags & tcp::SYN != 0 {
+            consumed = consumed.wrapping_add(1);
+        }
+        if flags & tcp::FIN != 0 {
+            consumed = consumed.wrapping_add(1);
+        }
+        connection.pending = true;
+        connection.pending_sequence = connection.send_next;
+        connection.pending_flags = flags;
+        connection.pending_length = payload.len();
+        connection.pending_payload[..payload.len()].copy_from_slice(payload);
+        connection.send_next = connection.send_next.wrapping_add(consumed);
+        connection.pending_since = connection.polls;
+        connection.retries = 0;
+    }
+    Ok(())
+}
+
+fn tcp_send_pending() -> Result<(), TcpFailure> {
+    let (sequence, acknowledgement, flags, window, payload, length) = unsafe {
+        let connection = &*addr_of!(TCP_CONNECTION);
+        if !connection.pending {
+            return Err(TcpFailure::Protocol);
+        }
+        let mut payload = [0u8; tcp::MAX_PAYLOAD_BYTES];
+        payload[..connection.pending_length]
+            .copy_from_slice(&connection.pending_payload[..connection.pending_length]);
+        (
+            connection.pending_sequence,
+            if connection.pending_flags & tcp::ACK != 0 {
+                connection.receive_next
+            } else {
+                0
+            },
+            connection.pending_flags,
+            tcp_receive_window(connection),
+            payload,
+            connection.pending_length,
+        )
+    };
+    tcp_send_packet(sequence, acknowledgement, flags, window, &payload[..length])
+}
+
+fn tcp_send_ack() -> Result<(), TcpFailure> {
+    let (sequence, acknowledgement, window) = unsafe {
+        let connection = &*addr_of!(TCP_CONNECTION);
+        (
+            connection.send_next,
+            connection.receive_next,
+            tcp_receive_window(connection),
+        )
+    };
+    tcp_send_packet(sequence, acknowledgement, tcp::ACK, window, &[])
+}
+
+fn tcp_receive_window(connection: &TcpControlBlock) -> u16 {
+    tcp::MAX_PAYLOAD_BYTES
+        .saturating_sub(connection.received_length)
+        .min(u16::MAX as usize) as u16
+}
+
+fn tcp_send_packet(
+    sequence: u32,
+    acknowledgement: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> Result<(), TcpFailure> {
+    let (local_ip, remote_ip, next_hop, local_port, remote_port) = unsafe {
+        let connection = &*addr_of!(TCP_CONNECTION);
+        (
+            connection.local_ip,
+            connection.remote_ip,
+            connection.next_hop,
+            connection.local_port,
+            connection.remote_port,
+        )
+    };
+    let (local_mac, remote_mac) = {
+        let stack = unsafe { network_stack_mut() };
+        let Some(remote_mac) = stack.arp_lookup(next_hop) else {
+            return Err(TcpFailure::Protocol);
+        };
+        (stack.local_mac(), remote_mac)
+    };
+    let output = unsafe { &mut *addr_of_mut!(TRANSMIT_BUFFER) };
+    let tcp_start = network::ETHERNET_HEADER_BYTES + network::IPV4_HEADER_BYTES;
+    output[..tcp_start].fill(0);
+    let tcp_length = tcp::build_segment(
+        local_ip,
+        remote_ip,
+        local_port,
+        remote_port,
+        sequence,
+        acknowledgement,
+        flags,
+        window,
+        payload,
+        &mut output[tcp_start..],
+    )
+    .map_err(|_| TcpFailure::Protocol)?;
+    let ip_length = network::IPV4_HEADER_BYTES + tcp_length;
+    let frame_length =
+        (network::ETHERNET_HEADER_BYTES + ip_length).max(network::MIN_ETHERNET_FRAME_BYTES);
+    if frame_length > output.len() || ip_length > network::ETHERNET_MTU {
+        return Err(TcpFailure::Protocol);
+    }
+    output[tcp_start + tcp_length..frame_length].fill(0);
+    output[..6].copy_from_slice(&remote_mac);
+    output[6..12].copy_from_slice(&local_mac);
+    output[12..14].copy_from_slice(&network::ETHERNET_TYPE_IPV4.to_be_bytes());
+    let ip =
+        &mut output[network::ETHERNET_HEADER_BYTES..network::ETHERNET_HEADER_BYTES + ip_length];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_length as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&(sequence as u16).to_be_bytes());
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&local_ip);
+    ip[16..20].copy_from_slice(&remote_ip);
+    let checksum = network::internet_checksum(&ip[..network::IPV4_HEADER_BYTES]);
+    ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+    e1000::send_frame(&output[..frame_length]).map_err(|error| {
+        report_tcp_io_error(error);
+        TcpFailure::Io
+    })
+}
+
+fn tcp_wait_for(condition: TcpWaitCondition) -> Result<(), TcpFailure> {
+    for _ in 0..TCP_CLOSE_POLL_LIMIT {
+        let (failure, ready) = unsafe {
+            let connection = &*addr_of!(TCP_CONNECTION);
+            let ready = match condition {
+                TcpWaitCondition::State(state) => connection.state == state,
+                TcpWaitCondition::PendingClear => !connection.pending,
+                TcpWaitCondition::Window(bytes) => connection.peer_window as usize >= bytes,
+                TcpWaitCondition::PeerFin => connection.peer_fin,
+            };
+            (connection.failure, ready)
+        };
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        if ready {
+            return Ok(());
+        }
+        tcp_poll_step()?;
+    }
+    Err(TcpFailure::Timeout)
+}
+
+fn tcp_wait_for_state(state: TcpState) -> Result<(), TcpFailure> {
+    tcp_wait_for(TcpWaitCondition::State(state))
+}
+
+fn tcp_wait_for_pending_clear() -> Result<(), TcpFailure> {
+    tcp_wait_for(TcpWaitCondition::PendingClear)
+}
+
+fn tcp_wait_for_window(bytes: usize) -> Result<(), TcpFailure> {
+    tcp_wait_for(TcpWaitCondition::Window(bytes))
+}
+
+fn tcp_wait_for_peer_fin() -> Result<(), TcpFailure> {
+    tcp_wait_for(TcpWaitCondition::PeerFin)
+}
+
+fn tcp_poll_step() -> Result<(), TcpFailure> {
+    let retry = unsafe {
+        let connection = &mut *addr_of_mut!(TCP_CONNECTION);
+        connection.polls = connection.polls.wrapping_add(1);
+        if let Some(failure) = connection.failure {
+            return Err(failure);
+        }
+        if connection.pending
+            && connection.polls.wrapping_sub(connection.pending_since) >= TCP_RETRY_POLL_LIMIT
+        {
+            if connection.retries >= TCP_MAX_RETRANSMISSIONS {
+                connection.failure = Some(TcpFailure::Timeout);
+                return Err(TcpFailure::Timeout);
+            }
+            connection.retries += 1;
+            connection.pending_since = connection.polls;
+            Some((connection.retries, connection.pending_flags))
+        } else {
+            None
+        }
+    };
+    if let Some((retries, flags)) = retry {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_RETRANSMIT retry=");
+        crate::serial_write_u32(retries as u32);
+        crate::serial_write(b" flags=");
+        crate::serial_write_u32(flags as u32);
+        crate::serial_write(b"\r\n");
+        tcp_send_pending()?;
+    }
+    if let Err(error) = poll_once() {
+        report_tcp_io_error(error);
+        unsafe { (*addr_of_mut!(TCP_CONNECTION)).failure = Some(TcpFailure::Io) };
+        return Err(TcpFailure::Io);
+    }
+    Ok(())
+}
+
+fn tcp_service_frame(frame_length: usize) {
+    let receive = unsafe { &*addr_of!(RECEIVE_BUFFER) };
+    let Some(frame) = receive.get(..frame_length) else {
+        return;
+    };
+    let Ok(ethernet) = network::parse_ethernet_header(frame) else {
+        return;
+    };
+    if ethernet.ether_type != network::ETHERNET_TYPE_IPV4 {
+        return;
+    }
+    let Ok(ipv4) = network::parse_ipv4_packet(&frame[network::ETHERNET_HEADER_BYTES..]) else {
+        return;
+    };
+    if ipv4.protocol != 6 {
+        return;
+    }
+    crate::serial_write(b"NORTHSTAR_NET_TCP_RX_FRAME\r\n");
+    let (local_ip, remote_ip, next_hop, local_port, remote_port, active) = unsafe {
+        let connection = &*addr_of!(TCP_CONNECTION);
+        (
+            connection.local_ip,
+            connection.remote_ip,
+            connection.next_hop,
+            connection.local_port,
+            connection.remote_port,
+            connection.state != TcpState::Closed,
+        )
+    };
+    if !active {
+        return;
+    }
+    if ipv4.source != remote_ip || ipv4.destination != local_ip {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=connection_tuple\r\n");
+        return;
+    }
+    let expected_mac = unsafe { network_stack_mut().arp_lookup(next_hop) };
+    if expected_mac != Some(ethernet.source) {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=neighbor_mac\r\n");
+        return;
+    }
+    let segment = match tcp::parse_segment(ipv4.source, ipv4.destination, ipv4.payload) {
+        Ok(segment) => segment,
+        Err(tcp::Error::InvalidChecksum) => {
+            crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=checksum\r\n");
+            return;
+        }
+        Err(_) => {
+            crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=malformed_segment\r\n");
+            return;
+        }
+    };
+    if segment.source_port != remote_port || segment.destination_port != local_port {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=ports\r\n");
+        return;
+    }
+    tcp_handle_segment(segment);
+}
+
+fn tcp_handle_segment(segment: TcpSegment<'_>) {
+    let mut send_ack = false;
+    let mut drop_reason: Option<&'static [u8]> = None;
+    unsafe {
+        let connection = &mut *addr_of_mut!(TCP_CONNECTION);
+        if connection.state == TcpState::SynSent {
+            if segment.flags & tcp::RST != 0 {
+                if segment.flags & tcp::ACK != 0 && segment.acknowledgement == connection.send_next
+                {
+                    connection.failure = Some(TcpFailure::Refused);
+                }
+                return;
+            }
+            if segment.flags & (tcp::SYN | tcp::ACK | tcp::FIN) == (tcp::SYN | tcp::ACK)
+                && segment.acknowledgement == connection.send_next
+                && segment.payload.is_empty()
+            {
+                connection.send_unacknowledged = segment.acknowledgement;
+                connection.pending = false;
+                connection.retries = 0;
+                connection.receive_next = segment.sequence.wrapping_add(1);
+                connection.peer_window = segment.window;
+                connection.state = TcpState::Established;
+                send_ack = true;
+            } else {
+                drop_reason = Some(b"handshake");
+            }
+        } else if connection.state == TcpState::Closed {
+            return;
+        } else if segment.flags & tcp::RST != 0 {
+            if segment.sequence == connection.receive_next {
+                connection.failure = Some(TcpFailure::Reset);
+            } else {
+                drop_reason = Some(b"sequence");
+            }
+        } else if segment.flags & tcp::SYN != 0 {
+            if segment.flags & tcp::ACK != 0
+                && segment.sequence.wrapping_add(1) == connection.receive_next
+                && segment.acknowledgement == connection.send_next
+            {
+                send_ack = true;
+            } else {
+                drop_reason = Some(b"sequence");
+            }
+        } else if segment.flags & tcp::ACK == 0 || segment.sequence != connection.receive_next {
+            if !segment.payload.is_empty() || segment.flags & tcp::FIN != 0 {
+                send_ack = true;
+            }
+            drop_reason = Some(b"sequence");
+        } else if segment.acknowledgement != connection.send_next
+            && segment.acknowledgement != connection.send_unacknowledged
+        {
+            send_ack = true;
+            drop_reason = Some(b"acknowledgement");
+        } else {
+            connection.peer_window = segment.window;
+            if segment.acknowledgement == connection.send_next && connection.pending {
+                let acknowledged_flags = connection.pending_flags;
+                connection.send_unacknowledged = segment.acknowledgement;
+                connection.pending = false;
+                connection.retries = 0;
+                if acknowledged_flags & tcp::FIN != 0 {
+                    connection.state = match connection.state {
+                        TcpState::FinWait1 if connection.peer_fin => TcpState::TimeWait,
+                        TcpState::FinWait1 => TcpState::FinWait2,
+                        TcpState::Closing => TcpState::TimeWait,
+                        TcpState::LastAck => TcpState::Closed,
+                        state => state,
+                    };
+                }
+            }
+            if !segment.payload.is_empty() {
+                let remaining = tcp::MAX_PAYLOAD_BYTES.saturating_sub(connection.received_length);
+                if segment.payload.len() > remaining {
+                    drop_reason = Some(b"receive_window");
+                    send_ack = true;
+                } else {
+                    let start = connection.received_length;
+                    let end = start + segment.payload.len();
+                    connection.received_payload[start..end].copy_from_slice(segment.payload);
+                    connection.received_length = end;
+                    connection.receive_next = connection
+                        .receive_next
+                        .wrapping_add(segment.payload.len() as u32);
+                    send_ack = true;
+                }
+            }
+            if drop_reason.is_none() && segment.flags & tcp::FIN != 0 {
+                connection.receive_next = connection.receive_next.wrapping_add(1);
+                connection.peer_fin = true;
+                connection.state = match connection.state {
+                    TcpState::Established => TcpState::CloseWait,
+                    TcpState::FinWait1 => TcpState::Closing,
+                    TcpState::FinWait2 | TcpState::Closing => TcpState::TimeWait,
+                    TcpState::LastAck | TcpState::CloseWait => connection.state,
+                    state => state,
+                };
+                send_ack = true;
+            }
+        }
+    }
+    if let Some(reason) = drop_reason {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=");
+        crate::serial_write(reason);
+        crate::serial_write(b"\r\n");
+    }
+    if send_ack {
+        if let Err(failure) = tcp_send_ack() {
+            unsafe { (*addr_of_mut!(TCP_CONNECTION)).failure = Some(failure) };
+        }
+    }
+}
+
+fn tcp_fail(failure: TcpFailure, phase: &[u8]) -> i64 {
+    crate::serial_write(b"NORTHSTAR_NET_TCP_FAILURE phase=");
+    crate::serial_write(phase);
+    crate::serial_write(b" reason=");
+    match failure {
+        TcpFailure::Refused => crate::serial_write(b"refused"),
+        TcpFailure::Reset => crate::serial_write(b"reset"),
+        TcpFailure::Timeout => crate::serial_write(b"timeout"),
+        TcpFailure::Protocol => crate::serial_write(b"protocol"),
+        TcpFailure::Io => crate::serial_write(b"io"),
+    }
+    let (retries, polls) = unsafe {
+        let connection = &*addr_of!(TCP_CONNECTION);
+        (connection.retries, connection.polls)
+    };
+    crate::serial_write(b" retries=");
+    crate::serial_write_u32(retries as u32);
+    crate::serial_write(b" polls=");
+    crate::serial_write_u32(polls);
+    crate::serial_write(b"\r\n");
+    unsafe { addr_of_mut!(TCP_CONNECTION).write(TcpControlBlock::new()) };
+    match failure {
+        TcpFailure::Refused => ERROR_CONNECTION_REFUSED,
+        TcpFailure::Reset => ERROR_CONNECTION_RESET,
+        TcpFailure::Timeout => ERROR_TIMEOUT,
+        TcpFailure::Protocol => ERROR_DNS_PROTOCOL,
+        TcpFailure::Io => ERROR_IO,
+    }
 }
 
 /// Acquire and install one bounded DHCPv4 lease. All packets and protocol state stay in CPL0.
@@ -1112,7 +1813,8 @@ fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
         FrameKind::DhcpDatagram => {
             crate::serial_write(b"NORTHSTAR_NET_OS_RX kind=dhcp_datagram\r\n");
         }
-        FrameKind::Ignored | FrameKind::OtherIpv4 => {}
+        FrameKind::OtherIpv4 => tcp_service_frame(length),
+        FrameKind::Ignored => {}
     }
     if let Some(response_length) = outcome.response_len {
         e1000::send_frame(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..response_length] })?;
@@ -1340,6 +2042,20 @@ fn parse_udp_send_arguments<'a>(text: &'a [u8]) -> Option<([u8; 4], u16, u16, &'
     Some((parse_ipv4(address)?, source_port, destination_port, payload))
 }
 
+fn parse_tcp_echo_arguments(text: &[u8]) -> Option<([u8; 4], u16, &[u8])> {
+    let mut cursor = 0usize;
+    let address = parse_ipv4(take_udp_token(text, &mut cursor)?)?;
+    let destination_port = parse_udp_port(take_udp_token(text, &mut cursor)?)?;
+    while cursor < text.len() && text[cursor] == b' ' {
+        cursor += 1;
+    }
+    let payload = text.get(cursor..)?;
+    if payload.is_empty() || payload.iter().any(|byte| !(0x20..=0x7e).contains(byte)) {
+        return None;
+    }
+    Some((address, destination_port, payload))
+}
+
 fn take_udp_token<'a>(text: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
     while *cursor < text.len() && text[*cursor] == b' ' {
         *cursor += 1;
@@ -1386,6 +2102,12 @@ fn report_io_error(error: e1000::Error) {
 
 fn report_udp_io_error(error: e1000::Error) {
     crate::serial_write(b"NORTHSTAR_NET_UDP_IO_ERROR reason=");
+    crate::serial_write(e1000::error_name(error));
+    crate::serial_write(b"\r\n");
+}
+
+fn report_tcp_io_error(error: e1000::Error) {
+    crate::serial_write(b"NORTHSTAR_NET_TCP_IO_ERROR reason=");
     crate::serial_write(e1000::error_name(error));
     crate::serial_write(b"\r\n");
 }
