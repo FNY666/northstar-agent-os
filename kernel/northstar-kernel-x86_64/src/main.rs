@@ -2590,50 +2590,55 @@ fn handle_fs_list(index: usize, address: u64, requested_entries: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
-fn handle_fs_readdir(index: usize, path_address: u64, output_address: u64, requested: u64) -> i64 {
+fn handle_fs_readdir(
+    index: usize,
+    path_address: u64,
+    output_address: u64,
+    requested: u64,
+    cursor: u64,
+) -> Result<(i64, u64), i64> {
     if !os_root_filesystem_authorized(index, current_id()) {
-        return ABI_NOT_WRITABLE;
+        return Err(ABI_NOT_WRITABLE);
     }
     let Ok(requested) = usize::try_from(requested) else {
-        return ABI_READ_TOO_LARGE;
+        return Err(ABI_READ_TOO_LARGE);
     };
     if requested == 0 || requested > MAX_FS_LIST_ENTRIES {
-        return ABI_READ_TOO_LARGE;
+        return Err(ABI_READ_TOO_LARGE);
     }
+    let Ok(cursor) = usize::try_from(cursor) else {
+        return Err(ABI_READ_TOO_LARGE);
+    };
     let Some(output_length) = requested.checked_mul(size_of::<fat16::DirectoryEntry>()) else {
-        return ABI_READ_TOO_LARGE;
+        return Err(ABI_READ_TOO_LARGE);
     };
     if !user_range_is_accessible(index, output_address, output_length, true) {
-        return ABI_BAD_ADDRESS;
+        return Err(ABI_BAD_ADDRESS);
     }
     let (path_bytes, path_len) = match read_user_directory_path(index, path_address) {
         Ok(path) => path,
-        Err(error) => return error,
+        Err(error) => return Err(error),
     };
     let path = match core::str::from_utf8(&path_bytes[..path_len]) {
         Ok(path) => path,
-        Err(_) => return ABI_INVALID_ARGUMENT,
+        Err(_) => return Err(ABI_INVALID_ARGUMENT),
     };
     let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
     if sector_count == 0 {
-        return ABI_IO_ERROR;
+        return Err(ABI_IO_ERROR);
     }
     let mut device = AtaFatDisk { sector_count };
-    let volume = match fat16::Volume::mount(&mut device) {
-        Ok(volume) => volume,
-        Err(error) => return fat16_error_code(error),
-    };
+    let volume = fat16::Volume::mount(&mut device).map_err(fat16_error_code)?;
     let entries = unsafe { &mut *addr_of_mut!(FAT16_DIRECTORY_LIST_SCRATCH) };
-    let count = match volume.list_directory(&mut device, path, &mut entries[..requested]) {
-        Ok(count) => count,
-        Err(error) => return fat16_error_code(error),
-    };
-    let byte_length = count * size_of::<fat16::DirectoryEntry>();
+    let page = volume
+        .list_directory_page(&mut device, path, cursor, &mut entries[..requested])
+        .map_err(fat16_error_code)?;
+    let byte_length = page.count * size_of::<fat16::DirectoryEntry>();
     let bytes = unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), byte_length) };
     if !copy_to_user(index, output_address, bytes) {
-        return ABI_BAD_ADDRESS;
+        return Err(ABI_BAD_ADDRESS);
     }
-    count as i64
+    Ok((page.count as i64, page.next_cursor as u64))
 }
 
 #[cfg(northstar_fat16_boot)]
@@ -3995,7 +4000,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 56) => {
             unsafe { addr_of_mut!(OBSERVED_FS_USER_READDIR).write(true) };
-            serial_write(b"NORTHSTAR_FS_USER_READDIR_OK task=2 root=1 nested=WEB/ASSETS entries=short83+attributes+size traversal_rejected=1 bounds=1\r\n");
+            serial_write(b"NORTHSTAR_FS_USER_READDIR_OK task=2 nested=WEB/ASSETS entries=short83+attributes+size BIGDIR=40 pages=32+8+eof cursor=visible_ordinal traversal_rejected=1 bounds=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -5600,7 +5605,13 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_FS_READDIR => {
-            frame.rax = handle_fs_readdir(index, frame.rdi, frame.rsi, frame.rdx) as u64;
+            match handle_fs_readdir(index, frame.rdi, frame.rsi, frame.rdx, frame.rcx) {
+                Ok((count, next_cursor)) => {
+                    frame.rax = count as u64;
+                    frame.rcx = next_cursor;
+                }
+                Err(error) => frame.rax = error as u64,
+            }
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]

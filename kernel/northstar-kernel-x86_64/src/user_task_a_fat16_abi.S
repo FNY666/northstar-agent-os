@@ -39,6 +39,7 @@ user_entry:
     leaq root_path(%rip), %rdi
     leaq directory_buffer(%rip), %rsi
     movq $32, %rdx
+    xorq %rcx, %rcx
     int $0x80
     cmpq $3, %rax
     jb user_a_unexpected_return
@@ -54,9 +55,49 @@ user_entry:
     jne user_a_unexpected_return
 
     movq $44, %rax
+    leaq bigdir_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $32, %rax
+    jne user_a_unexpected_return
+    cmpq $32, %rcx
+    jne user_a_unexpected_return
+
+    movq $44, %rax
+    leaq bigdir_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    movq $32, %rcx
+    int $0x80
+    cmpq $8, %rax
+    jne user_a_unexpected_return
+    cmpq $40, %rcx
+    jne user_a_unexpected_return
+    leaq directory_buffer(%rip), %rdi
+    leaq page_two_first_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+
+    movq $44, %rax
+    leaq bigdir_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    movq $40, %rcx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $40, %rcx
+    jne user_a_unexpected_return
+
+    movq $44, %rax
     leaq web_path(%rip), %rdi
     leaq directory_buffer(%rip), %rsi
     movq $32, %rdx
+    xorq %rcx, %rcx
     int $0x80
     cmpq $2, %rax
     jne user_a_unexpected_return
@@ -83,6 +124,7 @@ user_entry:
     leaq assets_path(%rip), %rdi
     leaq directory_buffer(%rip), %rsi
     movq $32, %rdx
+    xorq %rcx, %rcx
     int $0x80
     cmpq $1, %rax
     jne user_a_unexpected_return
@@ -102,6 +144,7 @@ user_entry:
     leaq bad_directory_path(%rip), %rdi
     leaq directory_buffer(%rip), %rsi
     movq $32, %rdx
+    xorq %rcx, %rcx
     int $0x80
     cmpq $-22, %rax
     jne user_a_unexpected_return
@@ -109,6 +152,7 @@ user_entry:
     leaq web_path(%rip), %rdi
     movabsq $0x40002000, %rsi
     movq $1, %rdx
+    xorq %rcx, %rcx
     int $0x80
     cmpq $-14, %rax
     jne user_a_unexpected_return
@@ -116,6 +160,7 @@ user_entry:
     leaq web_path(%rip), %rdi
     leaq directory_buffer(%rip), %rsi
     xorq %rdx, %rdx
+    xorq %rcx, %rcx
     int $0x80
     cmpq $-7, %rax
     jne user_a_unexpected_return
@@ -123,13 +168,49 @@ user_entry:
     leaq web_path(%rip), %rdi
     leaq directory_buffer(%rip), %rsi
     movq $1, %rdx
+    xorq %rcx, %rcx
     int $0x80
-    cmpq $-7, %rax
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    cmpq $1, %rcx
+    jne user_a_unexpected_return
+    leaq directory_buffer(%rip), %rdi
+    leaq assets_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq web_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    cmpq $2, %rcx
+    jne user_a_unexpected_return
+    leaq directory_buffer(%rip), %rdi
+    leaq hello_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq web_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $1, %rdx
+    movq $2, %rcx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $2, %rcx
     jne user_a_unexpected_return
     movq $44, %rax
     leaq web_path(%rip), %rdi
     leaq directory_buffer(%rip), %rsi
     movq $33, %rdx
+    xorq %rcx, %rcx
     int $0x80
     cmpq $-7, %rax
     jne user_a_unexpected_return
@@ -469,6 +550,8 @@ write_path:
     .asciz "NEW.TXT"
 root_path:
     .byte 0
+bigdir_path:
+    .asciz "BIGDIR"
 web_path:
     .asciz "WEB"
 assets_path:
@@ -477,6 +560,8 @@ bad_directory_path:
     .asciz "WEB/../ASSETS"
 web_name:
     .ascii "WEB        "
+page_two_first_name:
+    .ascii "F0000032TXT"
 assets_name:
     .ascii "ASSETS     "
 hello_name:

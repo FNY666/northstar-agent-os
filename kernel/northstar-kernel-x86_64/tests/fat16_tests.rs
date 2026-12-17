@@ -414,6 +414,77 @@ fn lists_root_and_nested_directories_with_short_names_and_metadata() {
 }
 
 #[test]
+fn directory_pages_resume_at_the_next_visible_entry_and_stop_at_eof() {
+    let mut disk = MemoryDisk::new();
+    for index in 0..40usize {
+        let name: [u8; 11] = format!("F{index:07}TXT").into_bytes().try_into().unwrap();
+        disk.set_root_entry_at(index + 1, &name, 0x20, 0, index as u32);
+    }
+    let volume = mounted(&mut disk);
+    let empty = DirectoryEntry {
+        name: [0xa5; 11],
+        attributes: 0xa5,
+        size: 0xa5a5_a5a5,
+    };
+    let mut output = [empty; 32];
+
+    let first = volume
+        .list_directory_page(&mut disk, "", 0, &mut output)
+        .unwrap();
+    assert_eq!(first.count, 32);
+    assert_eq!(first.next_cursor, 32);
+    assert_eq!(output[0].name, *b"INIT    ELF");
+    assert_eq!(output[31].name, *b"F0000030TXT");
+    assert_eq!(output[31].size, 30);
+
+    output.fill(empty);
+    let second = volume
+        .list_directory_page(&mut disk, "", first.next_cursor, &mut output)
+        .unwrap();
+    assert_eq!(second.count, 9);
+    assert_eq!(second.next_cursor, 41);
+    assert_eq!(output[0].name, *b"F0000031TXT");
+    assert_eq!(output[8].name, *b"F0000039TXT");
+    assert_eq!(
+        output[9], empty,
+        "entries beyond the returned count stay untouched"
+    );
+
+    let end = volume
+        .list_directory_page(&mut disk, "", second.next_cursor, &mut output)
+        .unwrap();
+    assert_eq!(end.count, 0);
+    assert_eq!(end.next_cursor, 41);
+    assert!(disk.writes.is_empty(), "pagination must remain read-only");
+}
+
+#[test]
+fn directory_pages_reject_unbounded_cursors_and_empty_output_before_disk_io() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+    assert_eq!(
+        volume.list_directory_page(
+            &mut disk,
+            "",
+            4_097,
+            &mut [DirectoryEntry {
+                name: [0; 11],
+                attributes: 0,
+                size: 0,
+            }; 1]
+        ),
+        Err(Error::DirectoryTooLarge)
+    );
+    assert_eq!(
+        volume.list_directory_page(&mut disk, "", 0, &mut []),
+        Err(Error::DirectoryOutputTooSmall)
+    );
+    assert!(disk.requests.is_empty());
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
 fn directory_listing_rejects_bad_paths_files_small_buffers_and_cluster_loops() {
     let mut disk = MemoryDisk::new();
     install_nested_fixture(&mut disk);

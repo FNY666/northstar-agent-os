@@ -141,6 +141,12 @@ pub struct DirectoryEntry {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectoryPage {
+    pub count: usize,
+    pub next_cursor: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DirectoryLocation {
     Root,
     Cluster(u16),
@@ -409,6 +415,38 @@ impl Volume {
         path: &str,
         output: &mut [DirectoryEntry],
     ) -> Result<usize, Error<D::Error>> {
+        let directory = self.resolve_directory(device, path)?;
+        self.list_directory_entries(device, directory, output)
+    }
+
+    /// Read one bounded page from a directory using a visible-entry ordinal cursor.
+    ///
+    /// Pass `next_cursor` from a successful call into the next call. A zero-entry page marks
+    /// the end. Each call begins at the directory start and remains bounded to
+    /// `MAX_DIRECTORY_ENTRIES` scanned entries; output may contain a partial directory page
+    /// when more visible entries remain.
+    pub fn list_directory_page<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+        cursor: usize,
+        output: &mut [DirectoryEntry],
+    ) -> Result<DirectoryPage, Error<D::Error>> {
+        if cursor > MAX_DIRECTORY_ENTRIES {
+            return Err(Error::DirectoryTooLarge);
+        }
+        if output.is_empty() {
+            return Err(Error::DirectoryOutputTooSmall);
+        }
+        let directory = self.resolve_directory(device, path)?;
+        self.list_directory_entries_from(device, directory, cursor, output, true)
+    }
+
+    fn resolve_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<DirectoryLocation, Error<D::Error>> {
         let (components, component_count) = if path.is_empty() {
             ([[b' '; 11]; MAX_PATH_COMPONENTS], 0)
         } else {
@@ -426,7 +464,7 @@ impl Volume {
             }
             directory = DirectoryLocation::Cluster(start_cluster);
         }
-        self.list_directory_entries(device, directory, output)
+        Ok(directory)
     }
 
     /// Create a regular file in the fixed root directory; existing names are rejected.
@@ -943,7 +981,21 @@ impl Volume {
         directory: DirectoryLocation,
         output: &mut [DirectoryEntry],
     ) -> Result<usize, Error<D::Error>> {
+        Ok(self
+            .list_directory_entries_from(device, directory, 0, output, false)?
+            .count)
+    }
+
+    fn list_directory_entries_from<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        cursor: usize,
+        output: &mut [DirectoryEntry],
+        paginate: bool,
+    ) -> Result<DirectoryPage, Error<D::Error>> {
         let mut count = 0usize;
+        let mut visible_seen = 0usize;
         match directory {
             DirectoryLocation::Root => {
                 let mut sector = [0u8; SECTOR_SIZE];
@@ -956,20 +1008,44 @@ impl Volume {
                     self.read_checked(device, lba, &mut sector)?;
                     for entry in sector.chunks_exact(32) {
                         if scanned == self.root_entries || entry[0] == 0 {
-                            return Ok(count);
+                            return Ok(DirectoryPage {
+                                count,
+                                next_cursor: visible_seen,
+                            });
                         }
                         scanned += 1;
                         if !visible_directory_entry(entry) {
                             continue;
                         }
+                        if visible_seen < cursor {
+                            visible_seen += 1;
+                            continue;
+                        }
                         if count == output.len() {
-                            return Err(Error::DirectoryOutputTooSmall);
+                            return if paginate {
+                                Ok(DirectoryPage {
+                                    count,
+                                    next_cursor: cursor + count,
+                                })
+                            } else {
+                                Err(Error::DirectoryOutputTooSmall)
+                            };
                         }
                         output[count] = directory_entry(entry);
                         count += 1;
+                        visible_seen += 1;
+                        if paginate && count == output.len() {
+                            return Ok(DirectoryPage {
+                                count,
+                                next_cursor: cursor + count,
+                            });
+                        }
                     }
                 }
-                Ok(count)
+                Ok(DirectoryPage {
+                    count,
+                    next_cursor: visible_seen,
+                })
             }
             DirectoryLocation::Cluster(start_cluster) => {
                 let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
@@ -1002,22 +1078,46 @@ impl Volume {
                             }
                             scanned += 1;
                             if entry[0] == 0 {
-                                return Ok(count);
+                                return Ok(DirectoryPage {
+                                    count,
+                                    next_cursor: visible_seen,
+                                });
                             }
                             if !visible_directory_entry(entry) {
                                 continue;
                             }
+                            if visible_seen < cursor {
+                                visible_seen += 1;
+                                continue;
+                            }
                             if count == output.len() {
-                                return Err(Error::DirectoryOutputTooSmall);
+                                return if paginate {
+                                    Ok(DirectoryPage {
+                                        count,
+                                        next_cursor: cursor + count,
+                                    })
+                                } else {
+                                    Err(Error::DirectoryOutputTooSmall)
+                                };
                             }
                             output[count] = directory_entry(entry);
                             count += 1;
+                            visible_seen += 1;
+                            if paginate && count == output.len() {
+                                return Ok(DirectoryPage {
+                                    count,
+                                    next_cursor: cursor + count,
+                                });
+                            }
                         }
                     }
 
                     let next = self.fat_entry(device, current)?;
                     if next >= FAT16_EOC_MIN {
-                        return Ok(count);
+                        return Ok(DirectoryPage {
+                            count,
+                            next_cursor: visible_seen,
+                        });
                     }
                     self.validate_next_cluster(
                         next,
