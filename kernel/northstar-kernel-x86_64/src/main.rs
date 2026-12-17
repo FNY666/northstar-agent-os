@@ -145,6 +145,8 @@ const SYS_FS_CREATE: u64 = 19;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_READDIR: u64 = 44;
 #[cfg(northstar_fat16_boot)]
+const SYS_FS_MKDIR: u64 = 45;
+#[cfg(northstar_fat16_boot)]
 const SYS_NET_PING: u64 = 22;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_UDP_SEND: u64 = 23;
@@ -384,11 +386,13 @@ static mut PROCESS_ELF_SCRATCH: [u8; MAX_PROCESS_ELF_BYTES] = [0; MAX_PROCESS_EL
 ))]
 static mut TTY_LINE_SCRATCH: [u8; MAX_TTY_LINE_BYTES] = [0; MAX_TTY_LINE_BYTES];
 #[cfg(northstar_fat16_boot)]
+#[unsafe(link_section = ".bss.early_scratch")]
 static mut TTY_WRITE_SCRATCH: [u8; MAX_TTY_WRITE_BYTES] = [0; MAX_TTY_WRITE_BYTES];
 #[cfg(northstar_fat16_boot)]
 static mut FAT16_ROOT_LIST_SCRATCH: [[u8; 11]; MAX_FS_LIST_ENTRIES] =
     [[0; 11]; MAX_FS_LIST_ENTRIES];
 #[cfg(northstar_fat16_boot)]
+#[unsafe(link_section = ".bss.early_scratch")]
 static mut FAT16_DIRECTORY_LIST_SCRATCH: [fat16::DirectoryEntry; MAX_FS_LIST_ENTRIES] =
     [fat16::DirectoryEntry {
         name: [0; 11],
@@ -448,6 +452,12 @@ static mut OBSERVED_FS_USER_WRITE: bool = false;
 static mut OBSERVED_FS_USER_WRITE_CAPACITY: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_USER_NO_SPACE: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_MKDIR: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_MKDIR_COLD_BOOT: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_MKDIR_NOSPACE: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_COLD_BOOT_READBACK: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
@@ -2398,6 +2408,37 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn handle_fs_mkdir(index: usize, address: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    if runtime_task(index).task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let (path_bytes, path_len) = match read_user_path(index, address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    match volume.create_directory(&mut device, path) {
+        Ok(()) => 0,
+        Err(error) => fat16_error_code(error),
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
 fn handle_fs_read(index: usize, descriptor: u64, address: u64, requested: u64) -> i64 {
     if !os_root_filesystem_authorized(index, current_id()) {
         return ABI_NOT_WRITABLE;
@@ -4041,6 +4082,24 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
+        (0, 59) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_MKDIR).write(true) };
+            serial_write(b"NORTHSTAR_FS_USER_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED list=1 nested_file=readback dot_entries=hidden\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 60) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_MKDIR_COLD_BOOT).write(true) };
+            serial_write(b"NORTHSTAR_FS_COLD_BOOT_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED file=NOTE.TXT exact=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 61) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_MKDIR_NOSPACE).write(true) };
+            serial_write(b"NORTHSTAR_FS_USER_MKDIR_NOSPACE_OK task=2 parent=WEB/ASSETS enospc=-28 parent_listing=unchanged\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
         (1, 52) => {
             unsafe { addr_of_mut!(OBSERVED_FS_DESCRIPTOR_ISOLATION).write(true) };
             serial_write(b"NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES\r\n");
@@ -4056,7 +4115,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 exit_qemu(0x11);
             }
             unsafe { addr_of_mut!(OBSERVED_FS_NON_ROOT_DENIED).write(true) };
-            serial_write(b"NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_write_close_readdir result=EACCES\r\n");
+            serial_write(b"NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_close_readdir result=EACCES\r\n");
             0
         }
         #[cfg(northstar_demand_paging_test)]
@@ -5650,6 +5709,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_FS_MKDIR => {
+            frame.rax = handle_fs_mkdir(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_PROCESS_SPAWN => {
             #[cfg(northstar_fat16_process_test)]
             let free_before = frame_allocator_mut().free_count();
@@ -6626,10 +6690,13 @@ extern "C" fn kernel_schedule_finished() -> ! {
         addr_of!(OBSERVED_FS_USER_READDIR).read()
             && addr_of!(OBSERVED_FS_USER_READ).read()
             && addr_of!(OBSERVED_FS_USER_WRITE_CAPACITY).read()
+            && (addr_of!(OBSERVED_FS_MKDIR).read() || addr_of!(OBSERVED_FS_MKDIR_COLD_BOOT).read())
             && (addr_of!(OBSERVED_FS_USER_WRITE).read()
                 || addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read())
             && (!addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read()
                 || addr_of!(OBSERVED_FS_USER_NO_SPACE).read())
+            && (!addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read()
+                || addr_of!(OBSERVED_FS_MKDIR_NOSPACE).read())
             && addr_of!(OBSERVED_FS_DESCRIPTOR_ISOLATION).read()
             && addr_of!(OBSERVED_FS_NON_ROOT_DENIED).read()
             && addr_of!(OBSERVED_FS_EXIT_CLEANUP).read()
@@ -6676,7 +6743,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 nested_write=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_close root_only=1 nested_write=1 mkdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");

@@ -14,7 +14,7 @@ SECTIONS
         *(.rodata .rodata.*)
     } :text
     . = ALIGN(0x1000);
-    .data 0x40001000 : AT(LOADADDR(.text) + SIZEOF(.text)) {
+    .data : AT(LOADADDR(.text) + SIZEOF(.text)) {
         *(.data .data.*)
     } :data
     .bss : ALIGN(16) {

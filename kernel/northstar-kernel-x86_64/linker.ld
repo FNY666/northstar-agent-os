@@ -13,6 +13,9 @@ SECTIONS
     .rodata : ALIGN(16) { *(.rodata .rodata.*) }
     .data : ALIGN(16) { *(.data .data.*) }
     __bss_start = .;
+    .bss_early (NOLOAD) : ALIGN(16) {
+        KEEP(*(.bss.early_scratch))
+    }
     .bss (NOLOAD) : ALIGN(16) {
         KEEP(*(.bss.boot_tables))
         *(COMMON)

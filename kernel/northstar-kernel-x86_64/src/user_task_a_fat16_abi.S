@@ -128,7 +128,7 @@ user_entry:
     int $0x80
     cmpq $1, %rax
     jb user_a_unexpected_return
-    cmpq $2, %rax
+    cmpq $3, %rax
     ja user_a_unexpected_return
     leaq directory_buffer(%rip), %rdi
     leaq note_name(%rip), %rsi
@@ -438,6 +438,92 @@ user_entry:
     testq %rax, %rax
     jne user_a_unexpected_return
 
+    /* mkdir creates one 8.3 directory; list it and write/read a child file. */
+    movq $45, %rax
+    leaq mkdir_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $45, %rax
+    leaq mkdir_path(%rip), %rdi
+    int $0x80
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+    movq $45, %rax
+    leaq mkdir_bad_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq assets_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $3, %rax
+    jne user_a_unexpected_return
+    leaq directory_buffer+32(%rip), %rdi
+    leaq created_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0x10, directory_buffer+43(%rip)
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq mkdir_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $19, %rax
+    leaq mkdir_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq mkdir_test_text(%rip), %rsi
+    movq $mkdir_test_text_len, %rdx
+    int $0x80
+    cmpq $mkdir_test_text_len, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq mkdir_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $mkdir_test_text_len, %rdx
+    int $0x80
+    cmpq $mkdir_test_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq mkdir_test_text(%rip), %rsi
+    movq $mkdir_test_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $59, %rdi
+    int $0x80
+
     /* The exact file limit is writable in bounded chunks; one more byte is EFBIG. */
     movq $19, %rax
     leaq capacity_path(%rip), %rdi
@@ -571,6 +657,68 @@ user_a_cold_boot_readback:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    movq $45, %rax
+    leaq mkdir_path(%rip), %rdi
+    int $0x80
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq assets_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $3, %rax
+    jne user_a_unexpected_return
+    leaq directory_buffer+32(%rip), %rdi
+    leaq created_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0x10, directory_buffer+43(%rip)
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq mkdir_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    leaq directory_buffer(%rip), %rdi
+    leaq note_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq mkdir_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $mkdir_test_text_len, %rdx
+    int $0x80
+    cmpq $mkdir_test_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq mkdir_test_text(%rip), %rsi
+    movq $mkdir_test_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $60, %rdi
+    int $0x80
     /* Cold reboot retains the exact maximum size, and its EOF stays exact. */
     movq $10, %rax
     leaq capacity_path(%rip), %rdi
@@ -614,6 +762,37 @@ user_a_capacity_cold_read_loop:
     jne user_a_unexpected_return
     movq $1, %rax
     movq $57, %rdi
+    int $0x80
+    /* Cluster exhaustion must not publish a partial directory entry. */
+    movq $45, %rax
+    leaq mkdir_no_space_path(%rip), %rdi
+    int $0x80
+    cmpq $-28, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq assets_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $3, %rax
+    jne user_a_unexpected_return
+    leaq directory_buffer+32(%rip), %rdi
+    leaq created_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq mkdir_no_space_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $61, %rdi
     int $0x80
     /* With free clusters exhausted, failed append must leave an empty file. */
     movq $19, %rax
@@ -794,6 +973,14 @@ no_space_path:
     .asciz "WEB/ASSETS/NOSPACE.TXT"
 nested_write_path:
     .asciz "WEB/ASSETS/NESTED.TXT"
+mkdir_path:
+    .asciz "WEB/ASSETS/CREATED"
+mkdir_file_path:
+    .asciz "WEB/ASSETS/CREATED/NOTE.TXT"
+mkdir_bad_path:
+    .asciz "WEB/../CREATED"
+mkdir_no_space_path:
+    .asciz "WEB/ASSETS/NOSPACE"
 root_path:
     .byte 0
 bigdir_path:
@@ -814,6 +1001,8 @@ hello_name:
     .ascii "HELLO   TXT"
 note_name:
     .ascii "NOTE    TXT"
+created_name:
+    .ascii "CREATED    "
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
 write_text:
@@ -822,6 +1011,9 @@ write_text:
 nested_write_text:
     .ascii "Nested FAT16 append survives a cold reboot.\n"
 .set nested_write_text_len, .-nested_write_text
+mkdir_test_text:
+    .ascii "mkdir nested file"
+.set mkdir_test_text_len, .-mkdir_test_text
 
 .section .data.probe,"aw",@progbits
 .align 8

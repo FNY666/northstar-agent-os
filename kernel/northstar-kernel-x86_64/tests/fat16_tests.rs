@@ -952,6 +952,205 @@ fn creates_and_appends_in_nested_and_chained_directories_without_touching_siblin
 }
 
 #[test]
+fn creates_a_directory_in_an_existing_nested_parent_and_supports_nested_file_io() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+
+    assert_eq!(
+        volume.create_directory(&mut disk, "WEB/ASSETS/CREATED"),
+        Ok(())
+    );
+    let mut assets = [DirectoryEntry {
+        name: [0; 11],
+        attributes: 0,
+        size: 0,
+    }; 16];
+    assert_eq!(
+        volume.list_directory(&mut disk, "WEB/ASSETS", &mut assets),
+        Ok(2)
+    );
+    assert_eq!(assets[1].name, *b"CREATED    ");
+    assert_eq!(assets[1].attributes, 0x10);
+
+    let assets_lba = DATA_START + 3;
+    let assets_sector = disk.sectors.get(&assets_lba).unwrap();
+    let child_cluster =
+        u16::from_le_bytes([assets_sector[3 * 32 + 26], assets_sector[3 * 32 + 27]]);
+    assert!(child_cluster >= 2);
+    assert_eq!(disk.fat_value(0, child_cluster), 0xffff);
+    assert_eq!(disk.fat_value(1, child_cluster), 0xffff);
+    let child_lba = DATA_START + u32::from(child_cluster) - 2;
+    let child_sector = disk.sectors.get(&child_lba).unwrap();
+    assert_eq!(&child_sector[..11], b".          ");
+    assert_eq!(child_sector[11], 0x10);
+    assert_eq!(
+        u16::from_le_bytes([child_sector[26], child_sector[27]]),
+        child_cluster
+    );
+    assert_eq!(&child_sector[32..43], b"..         ");
+    assert_eq!(child_sector[43], 0x10);
+    assert_eq!(u16::from_le_bytes([child_sector[58], child_sector[59]]), 5);
+
+    let mut created = volume
+        .create_file(&mut disk, "WEB/ASSETS/CREATED/NOTE.TXT")
+        .unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, 0, b"mkdir nested file"),
+        Ok(17)
+    );
+    let reopened = volume
+        .open_file(&mut disk, "WEB/ASSETS/CREATED/NOTE.TXT")
+        .unwrap();
+    let mut readback = [0u8; 32];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut readback),
+        Ok(17)
+    );
+    assert_eq!(&readback[..17], b"mkdir nested file");
+
+    let mut child_entries = [assets[0]; 4];
+    assert_eq!(
+        volume.list_directory(&mut disk, "WEB/ASSETS/CREATED", &mut child_entries),
+        Ok(1),
+        "dot and dotdot entries are hidden from visible directory listings"
+    );
+    assert_eq!(child_entries[0].name, *b"NOTE    TXT");
+    assert_eq!(child_entries[0].attributes, 0x20);
+    assert!(disk.writes.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn directory_creation_rejects_bad_names_duplicates_missing_or_file_parents_before_writing() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+
+    for path in [
+        "",
+        "/NEW",
+        "WEB//NEW",
+        "WEB/./NEW",
+        "WEB/../NEW",
+        "WEB/TOOLONG99",
+        "WEB/NEW.TOOLONG",
+        "A/B/C/D/E",
+        "WEB/NEW/",
+    ] {
+        assert_eq!(
+            volume.create_directory(&mut disk, path),
+            Err(Error::InvalidPath),
+            "path={path}"
+        );
+    }
+    assert!(
+        disk.requests.is_empty(),
+        "invalid paths must not read the disk"
+    );
+    assert_eq!(
+        volume.create_directory(&mut disk, "WEB/ASSETS/NOTE.TXT"),
+        Err(Error::FileExists)
+    );
+    assert_eq!(
+        volume.create_directory(&mut disk, "WEB/ASSETS"),
+        Err(Error::FileExists)
+    );
+    assert_eq!(
+        volume.create_directory(&mut disk, "WEB/MISSING/CHILD"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.create_directory(&mut disk, "WEB/ASSETS/NOTE.TXT/CHILD"),
+        Err(Error::NotDirectory)
+    );
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
+fn directory_creation_returns_enospc_or_parent_full_without_modifying_parent_or_fat() {
+    let mut full_disk = MemoryDisk::new();
+    let root_before = *full_disk.sectors.get(&ROOT_START).unwrap();
+    for cluster in 2..=4_928 {
+        full_disk.set_fat_entry(cluster, 0xfff7);
+    }
+    let full_volume = mounted(&mut full_disk);
+    full_disk.clear_requests();
+    assert_eq!(
+        full_volume.create_directory(&mut full_disk, "NOSPACE"),
+        Err(Error::NoSpace)
+    );
+    assert!(full_disk.writes.is_empty());
+    assert_eq!(*full_disk.sectors.get(&ROOT_START).unwrap(), root_before);
+
+    let mut parent_full_disk = MemoryDisk::new();
+    for slot in 0..512usize {
+        let name: [u8; 11] = format!("R{slot:07}TXT").into_bytes().try_into().unwrap();
+        parent_full_disk.set_root_entry_at(slot, &name, 0x20, 0, 0);
+    }
+    let parent_before = *parent_full_disk.sectors.get(&ROOT_START).unwrap();
+    let parent_full_volume = mounted(&mut parent_full_disk);
+    parent_full_disk.clear_requests();
+    assert_eq!(
+        parent_full_volume.create_directory(&mut parent_full_disk, "FRESH"),
+        Err(Error::RootDirectoryFull)
+    );
+    assert!(parent_full_disk.writes.is_empty());
+    assert_eq!(
+        *parent_full_disk.sectors.get(&ROOT_START).unwrap(),
+        parent_before
+    );
+    assert_eq!(parent_full_disk.fat_value(0, 4), 0);
+    assert_eq!(parent_full_disk.fat_value(1, 4), 0);
+}
+
+#[test]
+fn directory_creation_rolls_back_fat_and_parent_on_cluster_or_metadata_write_failure() {
+    for failed_lba in [DATA_START + 2, FAT_START + FAT_SECTORS as u32, ROOT_START] {
+        let mut disk = MemoryDisk::new();
+        let root_before = *disk.sectors.get(&ROOT_START).unwrap();
+        disk.fail_write_once_lba = Some(failed_lba);
+        let volume = mounted(&mut disk);
+        assert_eq!(
+            volume.create_directory(&mut disk, "NEW"),
+            Err(Error::DeviceWrite(DeviceError::Io)),
+            "failed_lba={failed_lba}"
+        );
+        assert_eq!(*disk.sectors.get(&ROOT_START).unwrap(), root_before);
+        assert_eq!(disk.fat_value(0, 4), 0);
+        assert_eq!(disk.fat_value(1, 4), 0);
+        assert!(disk.writes.iter().all(|lba| *lba < disk.count));
+    }
+}
+
+#[test]
+fn directory_creation_accepts_a_four_component_path_with_existing_parents() {
+    let mut disk = MemoryDisk::new();
+    disk.set_root_entry_at(1, b"DIRNAME1EXT", 0x10, 8, 0);
+    for cluster in 8..=10 {
+        disk.set_fat_entry(cluster, 0xffff);
+    }
+    disk.set_cluster_entry_at(8, 0, b".          ", 0x10, 8, 0);
+    disk.set_cluster_entry_at(8, 1, b"..         ", 0x10, 0, 0);
+    disk.set_cluster_entry_at(8, 2, b"DIRNAME2EXT", 0x10, 9, 0);
+    disk.set_cluster_entry_at(9, 0, b".          ", 0x10, 9, 0);
+    disk.set_cluster_entry_at(9, 1, b"..         ", 0x10, 8, 0);
+    disk.set_cluster_entry_at(9, 2, b"DIRNAME3EXT", 0x10, 10, 0);
+    disk.set_cluster_entry_at(10, 0, b".          ", 0x10, 10, 0);
+    disk.set_cluster_entry_at(10, 1, b"..         ", 0x10, 9, 0);
+    let volume = mounted(&mut disk);
+    let path = "DIRNAME1.EXT/DIRNAME2.EXT/DIRNAME3.EXT/DIRNAME4.EXT";
+    assert_eq!(path.len(), fat16::MAX_PATH_BYTES);
+    assert_eq!(volume.create_directory(&mut disk, path), Ok(()));
+    let mut child = [DirectoryEntry {
+        name: [0; 11],
+        attributes: 0,
+        size: 0,
+    }; 2];
+    assert_eq!(volume.list_directory(&mut disk, path, &mut child), Ok(0));
+}
+
+#[test]
 fn nested_create_keeps_end_marker_ahead_of_stale_entries() {
     let mut disk = MemoryDisk::new();
     install_nested_fixture(&mut disk);

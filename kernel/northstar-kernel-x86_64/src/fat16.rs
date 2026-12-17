@@ -155,6 +155,13 @@ enum DirectoryLocation {
     Cluster(u16),
 }
 
+#[derive(Clone, Copy)]
+struct DirectorySlot {
+    lba: u32,
+    offset: u16,
+    following: Option<(u32, u16)>,
+}
+
 impl File {
     pub const fn len(self) -> usize {
         self.size as usize
@@ -456,8 +463,16 @@ impl Volume {
         } else {
             short_path(path)?
         };
+        self.resolve_components(device, &components[..component_count])
+    }
+
+    fn resolve_components<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        components: &[[u8; 11]],
+    ) -> Result<DirectoryLocation, Error<D::Error>> {
         let mut directory = DirectoryLocation::Root;
-        for component in &components[..component_count] {
+        for component in components {
             let (start_cluster, _, attributes, _, _) =
                 self.find_entry_in_directory(device, directory, component)?;
             if attributes & 0x10 == 0 {
@@ -479,19 +494,68 @@ impl Volume {
     ) -> Result<File, Error<D::Error>> {
         let (components, component_count) = short_path(path)?;
         let short_name = components[component_count - 1];
-        let mut parent_directory = DirectoryLocation::Root;
-        for component in &components[..component_count - 1] {
-            let (start_cluster, _, attributes, _, _) =
-                self.find_entry_in_directory(device, parent_directory, component)?;
-            if attributes & 0x10 == 0 {
-                return Err(Error::NotDirectory);
-            }
-            if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
-                return Err(Error::InvalidStartCluster);
-            }
-            parent_directory = DirectoryLocation::Cluster(start_cluster);
-        }
+        let parent_directory =
+            self.resolve_components(device, &components[..component_count - 1])?;
         self.create_entry_in_directory(device, parent_directory, short_name)
+    }
+
+    /// Create one short-name directory under the root or an existing directory.
+    /// The parent path may be nested, but each call creates only its final component.
+    pub fn create_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (components, component_count) = short_path(path)?;
+        let short_name = components[component_count - 1];
+        let parent_directory =
+            self.resolve_components(device, &components[..component_count - 1])?;
+
+        let slot = match self.find_creation_slot(device, parent_directory, short_name) {
+            Ok(slot) => slot,
+            Err(Error::IsDirectory) => return Err(Error::FileExists),
+            Err(error) => return Err(error),
+        };
+        let free_clusters = self.find_free_clusters(device, 1)?;
+        let cluster = free_clusters[0];
+        self.initialize_directory_cluster(device, cluster, parent_directory)?;
+        if let Err(error) = self.set_fat_entry_all(device, cluster, u16::MAX) {
+            self.rollback_fat_append(device, &[cluster], None);
+            return Err(error);
+        }
+        if let Err(error) =
+            self.write_new_entry(device, parent_directory, short_name, slot, 0x10, cluster)
+        {
+            self.rollback_fat_append(device, &[cluster], None);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn initialize_directory_cluster<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cluster: u16,
+        parent_directory: DirectoryLocation,
+    ) -> Result<(), Error<D::Error>> {
+        let parent_cluster = match parent_directory {
+            DirectoryLocation::Root => 0,
+            DirectoryLocation::Cluster(start_cluster) => start_cluster,
+        };
+        for sector_index in 0..self.sectors_per_cluster {
+            let mut sector = [0u8; SECTOR_SIZE];
+            if sector_index == 0 {
+                sector[..11].copy_from_slice(b".          ");
+                sector[11] = 0x10;
+                sector[26..28].copy_from_slice(&cluster.to_le_bytes());
+                sector[32..43].copy_from_slice(b"..         ");
+                sector[43] = 0x10;
+                sector[58..60].copy_from_slice(&parent_cluster.to_le_bytes());
+            }
+            let lba = self.cluster_sector_lba(cluster, sector_index)?;
+            self.write_checked(device, lba, &sector)?;
+        }
+        Ok(())
     }
 
     fn create_entry_in_directory<D: SectorDevice>(
@@ -500,6 +564,16 @@ impl Volume {
         parent_directory: DirectoryLocation,
         short_name: [u8; 11],
     ) -> Result<File, Error<D::Error>> {
+        let slot = self.find_creation_slot(device, parent_directory, short_name)?;
+        self.write_new_entry(device, parent_directory, short_name, slot, 0x20, 0)
+    }
+
+    fn find_creation_slot<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        short_name: [u8; 11],
+    ) -> Result<DirectorySlot, Error<D::Error>> {
         if let DirectoryLocation::Cluster(start_cluster) = parent_directory {
             self.validate_directory_chain(device, start_cluster)?;
         }
@@ -520,7 +594,7 @@ impl Volume {
                         }
                         let offset = (entry_index * 32) as u16;
                         if entry[0] == 0 {
-                            let following_slot = if reusable_slot.is_some() {
+                            let following = if reusable_slot.is_some() {
                                 None
                             } else if let Some(next_index) = scanned
                                 .checked_add(1)
@@ -536,15 +610,12 @@ impl Volume {
                             } else {
                                 None
                             };
-                            let (entry_lba, entry_offset) = reusable_slot.unwrap_or((lba, offset));
-                            return self.write_new_entry(
-                                device,
-                                parent_directory,
-                                short_name,
-                                entry_lba,
-                                entry_offset,
-                                following_slot,
-                            );
+                            let (slot_lba, slot_offset) = reusable_slot.unwrap_or((lba, offset));
+                            return Ok(DirectorySlot {
+                                lba: slot_lba,
+                                offset: slot_offset,
+                                following,
+                            });
                         }
                         scanned += 1;
                         if entry[0] == 0xe5 {
@@ -566,15 +637,12 @@ impl Volume {
                         break;
                     }
                 }
-                let (entry_lba, entry_offset) = reusable_slot.ok_or(Error::RootDirectoryFull)?;
-                self.write_new_entry(
-                    device,
-                    parent_directory,
-                    short_name,
-                    entry_lba,
-                    entry_offset,
-                    None,
-                )
+                let (lba, offset) = reusable_slot.ok_or(Error::RootDirectoryFull)?;
+                Ok(DirectorySlot {
+                    lba,
+                    offset,
+                    following: None,
+                })
             }
             DirectoryLocation::Cluster(start_cluster) => {
                 let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
@@ -607,7 +675,7 @@ impl Volume {
                             }
                             let offset = (entry_index * 32) as u16;
                             if entry[0] == 0 {
-                                let following_slot = if reusable_slot.is_some() {
+                                let following = if reusable_slot.is_some() {
                                     None
                                 } else if usize::from(offset) + 32 < SECTOR_SIZE {
                                     Some((lba, offset + 32))
@@ -626,16 +694,13 @@ impl Volume {
                                         Some((self.cluster_sector_lba(next, 0)?, 0))
                                     }
                                 };
-                                let (entry_lba, entry_offset) =
+                                let (slot_lba, slot_offset) =
                                     reusable_slot.unwrap_or((lba, offset));
-                                return self.write_new_entry(
-                                    device,
-                                    parent_directory,
-                                    short_name,
-                                    entry_lba,
-                                    entry_offset,
-                                    following_slot,
-                                );
+                                return Ok(DirectorySlot {
+                                    lba: slot_lba,
+                                    offset: slot_offset,
+                                    following,
+                                });
                             }
                             scanned += 1;
                             if entry[0] == 0xe5 {
@@ -666,15 +731,12 @@ impl Volume {
                     )?;
                     current = next;
                 }
-                let (entry_lba, entry_offset) = reusable_slot.ok_or(Error::DirectoryFull)?;
-                self.write_new_entry(
-                    device,
-                    parent_directory,
-                    short_name,
-                    entry_lba,
-                    entry_offset,
-                    None,
-                )
+                let (lba, offset) = reusable_slot.ok_or(Error::DirectoryFull)?;
+                Ok(DirectorySlot {
+                    lba,
+                    offset,
+                    following: None,
+                })
             }
         }
     }
@@ -684,24 +746,24 @@ impl Volume {
         device: &mut D,
         parent_directory: DirectoryLocation,
         short_name: [u8; 11],
-        directory_lba: u32,
-        directory_offset: u16,
-        following_slot: Option<(u32, u16)>,
+        slot: DirectorySlot,
+        attributes: u8,
+        start_cluster: u16,
     ) -> Result<File, Error<D::Error>> {
         let mut sector = [0u8; SECTOR_SIZE];
-        self.read_checked(device, directory_lba, &mut sector)?;
-        let offset = usize::from(directory_offset);
+        self.read_checked(device, slot.lba, &mut sector)?;
+        let offset = usize::from(slot.offset);
         if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
             return Err(Error::InvalidGeometry);
         }
         let original = sector;
         let mut following_original = None;
-        if let Some((following_lba, following_offset)) = following_slot {
+        if let Some((following_lba, following_offset)) = slot.following {
             let following_offset = usize::from(following_offset);
             if following_offset > SECTOR_SIZE - 32 || following_offset % 32 != 0 {
                 return Err(Error::InvalidGeometry);
             }
-            if following_lba == directory_lba {
+            if following_lba == slot.lba {
                 if following_offset <= offset {
                     return Err(Error::InvalidGeometry);
                 }
@@ -727,9 +789,10 @@ impl Volume {
         }
         entry.fill(0);
         entry[..11].copy_from_slice(&short_name);
-        entry[11] = 0x20;
-        if let Err(error) = self.write_checked(device, directory_lba, &sector) {
-            let _ = self.write_checked(device, directory_lba, &original);
+        entry[11] = attributes;
+        entry[26..28].copy_from_slice(&start_cluster.to_le_bytes());
+        if let Err(error) = self.write_checked(device, slot.lba, &sector) {
+            let _ = self.write_checked(device, slot.lba, &original);
             if let Some((following_lba, original_following)) = following_original {
                 let _ = self.write_checked(device, following_lba, &original_following);
             }
@@ -738,8 +801,8 @@ impl Volume {
         Ok(File {
             start_cluster: 0,
             size: 0,
-            directory_lba,
-            directory_offset,
+            directory_lba: slot.lba,
+            directory_offset: slot.offset,
             short_name,
             parent_directory,
             created_for_write: true,
