@@ -9,13 +9,17 @@ use core::ptr::read_volatile;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
-#[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
+#[cfg(all(
+    not(northstar_timer_preemption_test),
+    not(northstar_user_fault_test),
+    not(northstar_agent_contract_test)
+))]
 use northstar_kernel_core::AuditRecord;
 use northstar_kernel_core::{
     Kernel, KernelError, KernelReply, Syscall, SyscallContext, TaskClass, TaskId, TaskState,
     ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
 };
-#[cfg(not(northstar_timer_preemption_test))]
+#[cfg(all(not(northstar_timer_preemption_test), not(northstar_agent_contract_test)))]
 use northstar_kernel_core::{Operation, Outcome};
 mod trap_frame;
 use trap_frame::{normalized_error_slot_valid, TrapFrame};
@@ -3756,6 +3760,26 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_test)]
+        (0, 63) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_CONSUME_OK task=2 handle=1 rights=read io=16 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 64) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_CONSUME_OK task=3 handle=2 rights=read io=16 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (0, 65) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=2 reason=root_admin_only fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 66) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=3 reason=root_admin_only fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
         (0, 62) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=2 reason=unknown_handle fail_closed=1 trap=int80\r\n");
             0
@@ -6023,6 +6047,38 @@ extern "C" fn kernel_main() -> ! {
     if task_a.get() != 2 || task_b.get() != 3 || root_principal != 1 || root_task.get() != 1 {
         serial_write(b"NORTHSTAR_KERNEL_FAIL unexpected_root_or_task_identity\r\n");
         exit_qemu(0x11);
+    }
+    #[cfg(northstar_agent_contract_test)]
+    {
+        let seeded_a = root_dispatch(
+            &mut kernel,
+            Syscall::IssueCapability {
+                task_id: task_a,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xA11CE,
+                rights: CapabilityRights::from_bits(1),
+            },
+        );
+        let seeded_b = root_dispatch(
+            &mut kernel,
+            Syscall::IssueCapability {
+                task_id: task_b,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xA11CF,
+                rights: CapabilityRights::from_bits(1),
+            },
+        );
+        if !matches!(
+            seeded_a,
+            Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 1
+        ) || !matches!(
+            seeded_b,
+            Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 2
+        ) {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_seed_capability\r\n");
+            exit_qemu(0x11);
+        }
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2 rights=read\r\n");
     }
     #[cfg(northstar_serial_shell)]
     {

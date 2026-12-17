@@ -34,10 +34,36 @@ user_b_image_start:
     movq $61, %rdi
     int $0x80
 
-    /* SYS_DELEGATE_CAPABILITY=28: forged handle 1 must fail closed. */
-    movq $28, %rax
+    /* SYS_CONSUME_CAPABILITY=24: task 3 receives seeded handle 2. */
+    movq $24, %rax
     movq $2, %rdi
     movq $1, %rsi
+    movq $16, %rdx
+    int $0x80
+    cmpq $2, %rax
+    jne agent_contract_fail
+
+    /* SYS_REPORT=1, marker 64: capability use crossed the trap boundary. */
+    movq $1, %rax
+    movq $64, %rdi
+    int $0x80
+
+    /* SYS_REVOKE_CAPABILITY=23: CPL3 task must not administer caps. */
+    movq $23, %rax
+    movq $2, %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+
+    /* SYS_REPORT=1, marker 66: revoke remained root-admin-only. */
+    movq $1, %rax
+    movq $66, %rdi
+    int $0x80
+
+    /* SYS_DELEGATE_CAPABILITY=28: unknown handle 99 must fail closed. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $99, %rsi
     movq $1, %rdx
     movq $1, %rcx
     int $0x80

@@ -29,9 +29,31 @@ user_entry:
     movq $61, %rdi
     int $0x80
 
+    movq $24, %rax
+    movq $1, %rdi
+    movq $1, %rsi
+    movq $16, %rdx
+    int $0x80
+    cmpq $1, %rax
+    jne agent_contract_fail
+
+    movq $1, %rax
+    movq $63, %rdi
+    int $0x80
+
+    movq $23, %rax
+    movq $1, %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+
+    movq $1, %rax
+    movq $65, %rdi
+    int $0x80
+
     movq $28, %rax
     movq $2, %rdi
-    movq $1, %rsi
+    movq $99, %rsi
     movq $1, %rdx
     movq $1, %rcx
     int $0x80
