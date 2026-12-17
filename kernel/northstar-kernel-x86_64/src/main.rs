@@ -78,6 +78,9 @@ const USER_STACK_TOP: u64 = USER_BASE + USER_WINDOW_SIZE;
 const USER_HEAP_START: u64 = USER_PRIVATE_PAGE - (MAX_DEMAND_PAGES as u64 * PAGE_SIZE as u64);
 const USER_HEAP_END: u64 = USER_PRIVATE_PAGE;
 const USER_ELF_WINDOW_END: u64 = USER_HEAP_START;
+#[cfg(northstar_fat16_boot)]
+const USER_ELF_PHYS_BASE: u64 = 0x0008_1000;
+#[cfg(not(northstar_fat16_boot))]
 const USER_ELF_PHYS_BASE: u64 = 0x0008_0000;
 const USER_ELF_MAX_BYTES: usize = 120 * 512;
 #[cfg(northstar_fat16_boot)]
@@ -1734,9 +1737,11 @@ fn initialize_frame_allocator() {
     let kernel_start = addr_of!(__kernel_start) as u64;
     let kernel_end = addr_of!(__kernel_end) as u64;
     // The low-MiB reservation covers IVT/BDA, BIOS/video/device space, the
-    // boot sector, E820 staging/header, the 0x80000 ELF staging copy, the
-    // 0x90000..0xA0000 transition stack, and all kernel/BSS static paging and
-    // stack objects. Keep each named boot-owned area explicit as well.
+    // boot sector, E820 staging/header, the mode-specific user ELF buffer, the
+    // 0x90000..0xA0000 transition stack, and kernel/BSS static paging/stack
+    // objects. Staged builds use 0x80000; FAT16-loaded builds use 0x81000.
+    let user_elf_buffer_start = USER_ELF_PHYS_BASE;
+    let user_elf_buffer_end = user_elf_buffer_start + USER_ELF_MAX_BYTES as u64;
     let reserved = [
         PhysicalRange::new(0, FRAME_POOL_START),
         PhysicalRange::new(kernel_start, kernel_end),
@@ -1746,7 +1751,7 @@ fn initialize_frame_allocator() {
         ),
         PhysicalRange::new(0x0000_0700, 0x0000_0718),
         PhysicalRange::new(0x0000_7c00, 0x0000_7e00),
-        PhysicalRange::new(0x0008_0000, 0x0008_f000),
+        PhysicalRange::new(user_elf_buffer_start, user_elf_buffer_end),
         PhysicalRange::new(0x0009_0000, 0x000a_0000),
     ];
     let test_limit = if cfg!(northstar_frame_allocator_test) {
@@ -2272,7 +2277,9 @@ fn fat16_error_code(error: fat16::Error<AtaError>) -> i64 {
         fat16::Error::FileNotFound => ABI_FILE_NOT_FOUND,
         fat16::Error::FileExists => ABI_FILE_EXISTS,
         fat16::Error::ReadOnly => ABI_NOT_WRITABLE,
-        fat16::Error::NoSpace | fat16::Error::RootDirectoryFull => ABI_NO_SPACE,
+        fat16::Error::NoSpace | fat16::Error::RootDirectoryFull | fat16::Error::DirectoryFull => {
+            ABI_NO_SPACE
+        }
         fat16::Error::IsDirectory => ABI_IS_DIRECTORY,
         fat16::Error::NotDirectory => ABI_NOT_DIRECTORY,
         fat16::Error::FileTooLarge => ABI_FILE_TOO_LARGE,
@@ -2352,8 +2359,8 @@ fn handle_fs_create(index: usize, address: u64) -> i64 {
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
     }
-    if runtime.file_table.count() == MAX_OPEN_FILES {
-        return ABI_TOO_MANY_FILES;
+    if let Err(error) = runtime.file_table.check_open_available(current_id()) {
+        return file_table_error_code(error);
     }
     let (path_bytes, path_len) = match read_user_path(index, address) {
         Ok(path) => path,
@@ -4012,7 +4019,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 53) => {
             unsafe { addr_of_mut!(OBSERVED_FS_USER_WRITE).write(true) };
-            serial_write(b"NORTHSTAR_FS_USER_WRITE_OK task=2 create=exclusive append=1 readonly_denied=1 user_copy_before_io=1\r\n");
+            serial_write(b"NORTHSTAR_FS_USER_WRITE_OK task=2 create=exclusive append=1 nested=WEB/ASSETS readonly_denied=1 user_copy_before_io=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -4024,13 +4031,13 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 58) => {
             unsafe { addr_of_mut!(OBSERVED_FS_USER_NO_SPACE).write(true) };
-            serial_write(b"NORTHSTAR_FS_USER_WRITE_NOSPACE_OK task=2 create=exclusive enospc=-28 empty_readback=1\r\n");
+            serial_write(b"NORTHSTAR_FS_USER_WRITE_NOSPACE_OK task=2 nested=WEB/ASSETS enospc=-28 empty_readback=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 54) => {
             unsafe { addr_of_mut!(OBSERVED_FS_COLD_BOOT_READBACK).write(true) };
-            serial_write(b"NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT exact=1\r\n");
+            serial_write(b"NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT nested=WEB/ASSETS/NESTED.TXT exact=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -6669,7 +6676,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 nested_write=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");

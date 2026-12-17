@@ -37,10 +37,20 @@ impl FileTable {
         owner_task_id: None,
         next_generation: 1,
     };
-    pub fn open(&mut self, task_id: u32, file: File, writable: bool) -> Result<u64, TableError> {
+    pub fn check_open_available(&self, task_id: u32) -> Result<(), TableError> {
         if task_id == 0 || self.owner_task_id.is_some_and(|owner| owner != task_id) {
             return Err(TableError::BadDescriptor);
         }
+        if self.entries.iter().all(Option::is_some)
+            || self.next_generation == 0
+            || self.next_generation > MAX_HANDLE_GENERATION
+        {
+            return Err(TableError::TooManyOpenFiles);
+        }
+        Ok(())
+    }
+    pub fn open(&mut self, task_id: u32, file: File, writable: bool) -> Result<u64, TableError> {
+        self.check_open_available(task_id)?;
         let Some((index, entry)) = self
             .entries
             .iter_mut()
@@ -49,9 +59,6 @@ impl FileTable {
         else {
             return Err(TableError::TooManyOpenFiles);
         };
-        if self.next_generation == 0 || self.next_generation > MAX_HANDLE_GENERATION {
-            return Err(TableError::TooManyOpenFiles);
-        }
         let generation = self.next_generation;
         self.next_generation += 1;
         self.owner_task_id = Some(task_id);

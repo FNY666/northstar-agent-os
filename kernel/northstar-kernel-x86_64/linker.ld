@@ -25,5 +25,8 @@ SECTIONS
         *(.note .note.*)
         *(.eh_frame .eh_frame.*)
     }
-    ASSERT(__kernel_end <= 0x80000, "kernel image/BSS overlaps BIOS ELF staging at 0x80000")
+    ASSERT(((DEFINED(__northstar_bios_user_elf_staged) && __northstar_bios_user_elf_staged == 0)
+        ? (__kernel_end <= 0x81000)
+        : (__kernel_end <= 0x80000)),
+        "kernel image/BSS overlaps the user ELF staging/load buffer")
 }

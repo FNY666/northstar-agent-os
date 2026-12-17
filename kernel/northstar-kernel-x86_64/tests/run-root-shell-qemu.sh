@@ -230,7 +230,7 @@ try:
     cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
-    type_text("write BAD/NAME.TXT invalid\n")
+    type_text("write BAD//NAME.TXT invalid\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)

@@ -401,6 +401,10 @@ fn main() {
     println!("cargo:rustc-link-arg={}", boot_object.display());
     println!("cargo:rustc-link-arg={}", user_object.display());
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());
+    println!(
+        "cargo:rustc-link-arg=--defsym=__northstar_bios_user_elf_staged={}",
+        if fat16_boot { 0 } else { 1 }
+    );
     println!("cargo:rustc-link-arg=-nostdlib");
     println!("cargo:rustc-link-arg=-static");
     println!("cargo:rustc-link-arg=-no-pie");

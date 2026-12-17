@@ -1,8 +1,8 @@
-//! A bounded FAT16 superfloppy reader and fixed-root file writer.
+//! A bounded FAT16 superfloppy reader and file writer.
 //!
-//! This intentionally supports only 512-byte sectors, ASCII 8.3 names, and
-//! bounded read-only subdirectory traversal. Writes remain limited to regular
-//! files in the fixed root directory. It does not parse MBR partitions or LFN.
+//! This intentionally supports only 512-byte sectors, ASCII 8.3 names, bounded
+//! subdirectory traversal, and writes to regular files in existing directories.
+//! It does not parse MBR partitions or LFN.
 //! All calculations are checked against both the BPB-declared volume and the
 //! block device's reported capacity.
 
@@ -62,6 +62,7 @@ pub enum Error<E> {
     ClusterOutOfRange,
     ClusterLoop,
     RootDirectoryFull,
+    DirectoryFull,
     NotDirectory,
     UnsupportedOperation,
 }
@@ -100,6 +101,7 @@ impl<E> Error<E> {
             Self::ClusterOutOfRange => "ClusterOutOfRange",
             Self::ClusterLoop => "ClusterLoop",
             Self::RootDirectoryFull => "RootDirectoryFull",
+            Self::DirectoryFull => "DirectoryFull",
             Self::NotDirectory => "NotDirectory",
             Self::UnsupportedOperation => "UnsupportedOperation",
         }
@@ -128,7 +130,8 @@ pub struct File {
     directory_lba: u32,
     directory_offset: u16,
     short_name: [u8; 11],
-    directory_is_root: bool,
+    parent_directory: DirectoryLocation,
+    created_for_write: bool,
 }
 
 /// One visible FAT16 directory entry in the stable 16-byte user ABI layout.
@@ -388,7 +391,8 @@ impl Volume {
                     directory_lba,
                     directory_offset,
                     short_name: *short_name,
-                    directory_is_root: directory == DirectoryLocation::Root,
+                    parent_directory: directory,
+                    created_for_write: false,
                 };
                 let _ = self.validate_file_chain(device, file)?;
                 return Ok(file);
@@ -467,65 +471,222 @@ impl Volume {
         Ok(directory)
     }
 
-    /// Create a regular file in the fixed root directory; existing names are rejected.
+    /// Exclusively create a regular file in the root or an existing subdirectory.
     pub fn create_file<D: SectorDevice>(
         &self,
         device: &mut D,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
-        let short_name = short_name(path)?;
-        let mut sector = [0u8; SECTOR_SIZE];
-        let mut scanned = 0u16;
-        let mut reusable_slot = None;
-        for sector_index in 0..self.root_dir_sectors {
-            let lba = self
-                .root_start
-                .checked_add(sector_index)
-                .ok_or(Error::InvalidGeometry)?;
-            self.read_checked(device, lba, &mut sector)?;
-            for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
-                if scanned == self.root_entries {
-                    break;
-                }
-                let offset = (entry_index * 32) as u16;
-                if entry[0] == 0 {
-                    let (directory_lba, directory_offset) = reusable_slot.unwrap_or((lba, offset));
-                    return self.write_new_root_entry(
-                        device,
-                        short_name,
-                        directory_lba,
-                        directory_offset,
-                    );
-                }
-                scanned += 1;
-                if entry[0] == 0xe5 {
-                    reusable_slot.get_or_insert((lba, offset));
-                    continue;
-                }
-                if entry[11] == 0x0f || entry[11] & 0x08 != 0 {
-                    continue;
-                }
-                if &entry[..11] == short_name {
-                    if entry[11] & 0x10 != 0 {
-                        return Err(Error::IsDirectory);
-                    }
-                    return Err(Error::FileExists);
-                }
+        let (components, component_count) = short_path(path)?;
+        let short_name = components[component_count - 1];
+        let mut parent_directory = DirectoryLocation::Root;
+        for component in &components[..component_count - 1] {
+            let (start_cluster, _, attributes, _, _) =
+                self.find_entry_in_directory(device, parent_directory, component)?;
+            if attributes & 0x10 == 0 {
+                return Err(Error::NotDirectory);
             }
-            if scanned == self.root_entries {
-                break;
+            if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+                return Err(Error::InvalidStartCluster);
             }
+            parent_directory = DirectoryLocation::Cluster(start_cluster);
         }
-        let (directory_lba, directory_offset) = reusable_slot.ok_or(Error::RootDirectoryFull)?;
-        self.write_new_root_entry(device, short_name, directory_lba, directory_offset)
+        self.create_entry_in_directory(device, parent_directory, short_name)
     }
 
-    fn write_new_root_entry<D: SectorDevice>(
+    fn create_entry_in_directory<D: SectorDevice>(
         &self,
         device: &mut D,
+        parent_directory: DirectoryLocation,
+        short_name: [u8; 11],
+    ) -> Result<File, Error<D::Error>> {
+        if let DirectoryLocation::Cluster(start_cluster) = parent_directory {
+            self.validate_directory_chain(device, start_cluster)?;
+        }
+        let mut reusable_slot = None;
+        match parent_directory {
+            DirectoryLocation::Root => {
+                let mut sector = [0u8; SECTOR_SIZE];
+                let mut scanned = 0u16;
+                for sector_index in 0..self.root_dir_sectors {
+                    let lba = self
+                        .root_start
+                        .checked_add(sector_index)
+                        .ok_or(Error::InvalidGeometry)?;
+                    self.read_checked(device, lba, &mut sector)?;
+                    for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                        if scanned == self.root_entries {
+                            break;
+                        }
+                        let offset = (entry_index * 32) as u16;
+                        if entry[0] == 0 {
+                            let following_slot = if reusable_slot.is_some() {
+                                None
+                            } else if let Some(next_index) = scanned
+                                .checked_add(1)
+                                .filter(|next| *next < self.root_entries)
+                            {
+                                let entries_per_sector = (SECTOR_SIZE / 32) as u16;
+                                let next_lba = self
+                                    .root_start
+                                    .checked_add(u32::from(next_index / entries_per_sector))
+                                    .ok_or(Error::InvalidGeometry)?;
+                                let next_offset = usize::from(next_index % entries_per_sector) * 32;
+                                Some((next_lba, next_offset as u16))
+                            } else {
+                                None
+                            };
+                            let (entry_lba, entry_offset) = reusable_slot.unwrap_or((lba, offset));
+                            return self.write_new_entry(
+                                device,
+                                parent_directory,
+                                short_name,
+                                entry_lba,
+                                entry_offset,
+                                following_slot,
+                            );
+                        }
+                        scanned += 1;
+                        if entry[0] == 0xe5 {
+                            reusable_slot.get_or_insert((lba, offset));
+                            continue;
+                        }
+                        if entry[11] == 0x0f || entry[11] & 0x08 != 0 {
+                            continue;
+                        }
+                        if &entry[..11] == short_name {
+                            return Err(if entry[11] & 0x10 != 0 {
+                                Error::IsDirectory
+                            } else {
+                                Error::FileExists
+                            });
+                        }
+                    }
+                    if scanned == self.root_entries {
+                        break;
+                    }
+                }
+                let (entry_lba, entry_offset) = reusable_slot.ok_or(Error::RootDirectoryFull)?;
+                self.write_new_entry(
+                    device,
+                    parent_directory,
+                    short_name,
+                    entry_lba,
+                    entry_offset,
+                    None,
+                )
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
+                let mut visited_count = 0usize;
+                let mut scanned = 0usize;
+                let mut current = start_cluster;
+                loop {
+                    if scanned >= MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    if current < 2 || u32::from(current) > self.cluster_count + 1 {
+                        return Err(Error::ClusterOutOfRange);
+                    }
+                    if visited[..visited_count].contains(&current) {
+                        return Err(Error::ClusterLoop);
+                    }
+                    if visited_count == visited.len() {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    visited[visited_count] = current;
+                    visited_count += 1;
+
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(current, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                            if scanned == MAX_DIRECTORY_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            let offset = (entry_index * 32) as u16;
+                            if entry[0] == 0 {
+                                let following_slot = if reusable_slot.is_some() {
+                                    None
+                                } else if usize::from(offset) + 32 < SECTOR_SIZE {
+                                    Some((lba, offset + 32))
+                                } else if sector_index + 1 < self.sectors_per_cluster {
+                                    Some((self.cluster_sector_lba(current, sector_index + 1)?, 0))
+                                } else {
+                                    let next = self.fat_entry(device, current)?;
+                                    if next >= FAT16_EOC_MIN {
+                                        None
+                                    } else {
+                                        self.validate_next_cluster(
+                                            next,
+                                            self.cluster_count + 1,
+                                            &visited[..visited_count],
+                                        )?;
+                                        Some((self.cluster_sector_lba(next, 0)?, 0))
+                                    }
+                                };
+                                let (entry_lba, entry_offset) =
+                                    reusable_slot.unwrap_or((lba, offset));
+                                return self.write_new_entry(
+                                    device,
+                                    parent_directory,
+                                    short_name,
+                                    entry_lba,
+                                    entry_offset,
+                                    following_slot,
+                                );
+                            }
+                            scanned += 1;
+                            if entry[0] == 0xe5 {
+                                reusable_slot.get_or_insert((lba, offset));
+                                continue;
+                            }
+                            if entry[11] == 0x0f || entry[11] & 0x08 != 0 {
+                                continue;
+                            }
+                            if &entry[..11] == short_name {
+                                return Err(if entry[11] & 0x10 != 0 {
+                                    Error::IsDirectory
+                                } else {
+                                    Error::FileExists
+                                });
+                            }
+                        }
+                    }
+
+                    let next = self.fat_entry(device, current)?;
+                    if next >= FAT16_EOC_MIN {
+                        break;
+                    }
+                    self.validate_next_cluster(
+                        next,
+                        self.cluster_count + 1,
+                        &visited[..visited_count],
+                    )?;
+                    current = next;
+                }
+                let (entry_lba, entry_offset) = reusable_slot.ok_or(Error::DirectoryFull)?;
+                self.write_new_entry(
+                    device,
+                    parent_directory,
+                    short_name,
+                    entry_lba,
+                    entry_offset,
+                    None,
+                )
+            }
+        }
+    }
+
+    fn write_new_entry<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
         short_name: [u8; 11],
         directory_lba: u32,
         directory_offset: u16,
+        following_slot: Option<(u32, u16)>,
     ) -> Result<File, Error<D::Error>> {
         let mut sector = [0u8; SECTOR_SIZE];
         self.read_checked(device, directory_lba, &mut sector)?;
@@ -534,8 +695,34 @@ impl Volume {
             return Err(Error::InvalidGeometry);
         }
         let original = sector;
+        let mut following_original = None;
+        if let Some((following_lba, following_offset)) = following_slot {
+            let following_offset = usize::from(following_offset);
+            if following_offset > SECTOR_SIZE - 32 || following_offset % 32 != 0 {
+                return Err(Error::InvalidGeometry);
+            }
+            if following_lba == directory_lba {
+                if following_offset <= offset {
+                    return Err(Error::InvalidGeometry);
+                }
+                sector[following_offset] = 0;
+            } else {
+                let mut following_sector = [0u8; SECTOR_SIZE];
+                self.read_checked(device, following_lba, &mut following_sector)?;
+                let original_following = following_sector;
+                following_sector[following_offset] = 0;
+                if let Err(error) = self.write_checked(device, following_lba, &following_sector) {
+                    let _ = self.write_checked(device, following_lba, &original_following);
+                    return Err(error);
+                }
+                following_original = Some((following_lba, original_following));
+            }
+        }
         let entry = &mut sector[offset..offset + 32];
         if entry[0] != 0 && entry[0] != 0xe5 {
+            if let Some((following_lba, original_following)) = following_original {
+                let _ = self.write_checked(device, following_lba, &original_following);
+            }
             return Err(Error::FileExists);
         }
         entry.fill(0);
@@ -543,6 +730,9 @@ impl Volume {
         entry[11] = 0x20;
         if let Err(error) = self.write_checked(device, directory_lba, &sector) {
             let _ = self.write_checked(device, directory_lba, &original);
+            if let Some((following_lba, original_following)) = following_original {
+                let _ = self.write_checked(device, following_lba, &original_following);
+            }
             return Err(error);
         }
         Ok(File {
@@ -551,7 +741,8 @@ impl Volume {
             directory_lba,
             directory_offset,
             short_name,
-            directory_is_root: true,
+            parent_directory,
+            created_for_write: true,
         })
     }
 
@@ -757,11 +948,15 @@ impl Volume {
         device: &mut D,
         file: File,
     ) -> Result<(), Error<D::Error>> {
-        if !file.directory_is_root
-            || file.directory_lba < self.root_start
-            || file.directory_lba >= self.root_start + self.root_dir_sectors
+        if (file.parent_directory != DirectoryLocation::Root && !file.created_for_write)
             || usize::from(file.directory_offset) > SECTOR_SIZE - 32
             || usize::from(file.directory_offset) % 32 != 0
+            || !self.directory_slot_is_reachable(
+                device,
+                file.parent_directory,
+                file.directory_lba,
+                file.directory_offset,
+            )?
         {
             return Err(Error::UnsupportedOperation);
         }
@@ -783,6 +978,114 @@ impl Volume {
             });
         }
         Ok(())
+    }
+
+    fn validate_directory_chain<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        start_cluster: u16,
+    ) -> Result<(), Error<D::Error>> {
+        let max_cluster = self.cluster_count + 1;
+        let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
+        let mut visited_count = 0usize;
+        let mut current = start_cluster;
+        loop {
+            if current < 2 || u32::from(current) > max_cluster {
+                return Err(Error::ClusterOutOfRange);
+            }
+            if visited[..visited_count].contains(&current) {
+                return Err(Error::ClusterLoop);
+            }
+            if visited_count == visited.len() {
+                return Err(Error::DirectoryTooLarge);
+            }
+            visited[visited_count] = current;
+            visited_count += 1;
+
+            let next = self.fat_entry(device, current)?;
+            if next >= FAT16_EOC_MIN {
+                return Ok(());
+            }
+            self.validate_next_cluster(next, max_cluster, &visited[..visited_count])?;
+            current = next;
+        }
+    }
+
+    fn directory_slot_is_reachable<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        wanted_lba: u32,
+        wanted_offset: u16,
+    ) -> Result<bool, Error<D::Error>> {
+        if let DirectoryLocation::Cluster(start_cluster) = directory {
+            self.validate_directory_chain(device, start_cluster)?;
+        }
+        match directory {
+            DirectoryLocation::Root => {
+                if wanted_lba < self.root_start
+                    || wanted_lba >= self.root_start + self.root_dir_sectors
+                {
+                    return Ok(false);
+                }
+                let slot = (wanted_lba - self.root_start)
+                    .checked_mul((SECTOR_SIZE / 32) as u32)
+                    .and_then(|base| base.checked_add(u32::from(wanted_offset / 32)))
+                    .ok_or(Error::InvalidGeometry)?;
+                Ok(slot < u32::from(self.root_entries))
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
+                let mut visited_count = 0usize;
+                let mut scanned = 0usize;
+                let mut current = start_cluster;
+                loop {
+                    if scanned >= MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    if current < 2 || u32::from(current) > self.cluster_count + 1 {
+                        return Err(Error::ClusterOutOfRange);
+                    }
+                    if visited[..visited_count].contains(&current) {
+                        return Err(Error::ClusterLoop);
+                    }
+                    if visited_count == visited.len() {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    visited[visited_count] = current;
+                    visited_count += 1;
+
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(current, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                            if scanned == MAX_DIRECTORY_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            if lba == wanted_lba && entry_index * 32 == usize::from(wanted_offset) {
+                                return Ok(entry[0] != 0);
+                            }
+                            if entry[0] == 0 {
+                                return Ok(false);
+                            }
+                            scanned += 1;
+                        }
+                    }
+
+                    let next = self.fat_entry(device, current)?;
+                    if next >= FAT16_EOC_MIN {
+                        return Ok(false);
+                    }
+                    self.validate_next_cluster(
+                        next,
+                        self.cluster_count + 1,
+                        &visited[..visited_count],
+                    )?;
+                    current = next;
+                }
+            }
+        }
     }
 
     fn write_file_data<D: SectorDevice>(

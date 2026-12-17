@@ -576,11 +576,10 @@ fn distinguishes_missing_files_directories_and_non_directory_intermediate_compon
         volume.open_file(&mut disk, "INIT.ELF/CHILD.TXT"),
         Err(Error::NotDirectory)
     );
-    assert_eq!(
-        volume.create_file(&mut disk, "WEB/NEW.TXT"),
-        Err(Error::InvalidPath),
-        "file creation remains fixed-root only"
-    );
+    let created = volume
+        .create_file(&mut disk, "WEB/NEW.TXT")
+        .expect("creation is allowed in an existing subdirectory");
+    assert!(created.is_empty());
 }
 
 #[test]
@@ -594,7 +593,7 @@ fn rejects_nested_writes_and_malformed_directory_clusters_without_out_of_range_i
     assert_eq!(
         volume.write_file_at(&mut disk, &mut write_target, 21, b"no"),
         Err(Error::UnsupportedOperation),
-        "a read-opened subdirectory file cannot enter the root-only writer"
+        "a read-opened subdirectory file cannot enter the append writer"
     );
     assert!(disk.writes.is_empty());
 
@@ -879,6 +878,260 @@ fn creates_and_appends_a_file_across_clusters_without_changing_siblings() {
 }
 
 #[test]
+fn creates_and_appends_in_nested_and_chained_directories_without_touching_siblings() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    disk.set_cluster_entry_at(5, 3, b"DUP     TXT", 0x20, 0, 0);
+    disk.set_cluster_entry_at(5, 4, b"DUP     TXT", 0x20, 0, 0);
+    disk.sectors.get_mut(&(DATA_START + 3)).unwrap()[3 * 32] = 0xe5;
+    let volume = mounted(&mut disk);
+
+    disk.clear_requests();
+    assert_eq!(
+        volume.create_file(&mut disk, "WEB/ASSETS/DUP.TXT"),
+        Err(Error::FileExists),
+        "duplicate search must continue past a deleted slot"
+    );
+    assert!(disk.writes.is_empty());
+
+    let mut created = volume
+        .create_file(&mut disk, "web/assets/write.txt")
+        .unwrap();
+    assert!(created.is_empty());
+    let first = (0..700).map(|n| (n * 13) as u8).collect::<Vec<_>>();
+    let second = (0..300).map(|n| (255 - n) as u8).collect::<Vec<_>>();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, 0, &first),
+        Ok(first.len())
+    );
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, first.len(), &second),
+        Ok(second.len())
+    );
+
+    let reopened = volume.open_file(&mut disk, "WEB/ASSETS/WRITE.TXT").unwrap();
+    let mut readback = vec![0xa5; reopened.len()];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut readback),
+        Ok(readback.len())
+    );
+    assert_eq!(&readback[..first.len()], first);
+    assert_eq!(&readback[first.len()..], second);
+    let mut read_open = reopened;
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut read_open, reopened.len(), b"denied"),
+        Err(Error::UnsupportedOperation),
+        "a read-open nested file must not inherit the create handle's write authority"
+    );
+
+    let mut chained = volume.create_file(&mut disk, "WEB/CHAIN.TXT").unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut chained, 0, b"chain"),
+        Ok(5)
+    );
+    let chained_read = volume.open_file(&mut disk, "WEB/CHAIN.TXT").unwrap();
+    let mut chain_bytes = [0; 5];
+    assert_eq!(
+        volume.read_file_at(&mut disk, chained_read, 0, &mut chain_bytes),
+        Ok(5)
+    );
+    assert_eq!(&chain_bytes, b"chain");
+
+    let note = volume.open_file(&mut disk, "WEB/ASSETS/NOTE.TXT").unwrap();
+    let mut note_bytes = [0; 21];
+    assert_eq!(
+        volume.read_file_at(&mut disk, note, 0, &mut note_bytes),
+        Ok(21)
+    );
+    assert_eq!(&note_bytes, b"nested directory data");
+    let assets = disk.sectors.get(&(DATA_START + 3)).unwrap();
+    assert_eq!(&assets[3 * 32..3 * 32 + 11], b"WRITE   TXT");
+    assert_eq!(disk.fat_value(0, 8), disk.fat_value(1, 8));
+    assert_eq!(disk.fat_value(0, 9), disk.fat_value(1, 9));
+    assert!(disk.writes.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn nested_create_keeps_end_marker_ahead_of_stale_entries() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    disk.set_cluster_entry_at(5, 4, b"HIDDEN  TXT", 0x20, 0, 0);
+    let volume = mounted(&mut disk);
+
+    let _created = volume.create_file(&mut disk, "WEB/ASSETS/NEW.TXT").unwrap();
+    let assets_lba = DATA_START + 3;
+    assert_eq!(disk.sectors.get(&assets_lba).unwrap()[4 * 32], 0);
+    assert!(matches!(
+        volume.open_file(&mut disk, "WEB/ASSETS/HIDDEN.TXT"),
+        Err(Error::FileNotFound)
+    ));
+    assert!(volume
+        .create_file(&mut disk, "WEB/ASSETS/HIDDEN.TXT")
+        .is_ok());
+}
+
+#[test]
+fn nested_create_preserves_end_marker_across_directory_cluster_boundary() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let first_cluster_lba = DATA_START + 4 - 2;
+    disk.sectors.get_mut(&first_cluster_lba).unwrap()[15 * 32] = 0;
+    disk.set_cluster_entry_at(7, 0, b"HIDDEN  TXT", 0x20, 0, 0);
+    let volume = mounted(&mut disk);
+
+    let _created = volume.create_file(&mut disk, "WEB/NEW.TXT").unwrap();
+    let following_cluster_lba = DATA_START + 7 - 2;
+    assert_eq!(disk.sectors.get(&following_cluster_lba).unwrap()[0], 0);
+    assert!(matches!(
+        volume.open_file(&mut disk, "WEB/HIDDEN.TXT"),
+        Err(Error::FileNotFound)
+    ));
+}
+
+#[test]
+fn creates_appends_and_reads_back_at_the_maximum_four_component_path_length() {
+    let mut disk = MemoryDisk::new();
+    disk.set_root_entry_at(1, b"DIRNAME1EXT", 0x10, 8, 0);
+    for cluster in 8..=10 {
+        disk.set_fat_entry(cluster, 0xffff);
+    }
+    disk.set_cluster_entry_at(8, 0, b".          ", 0x10, 8, 0);
+    disk.set_cluster_entry_at(8, 1, b"..         ", 0x10, 0, 0);
+    disk.set_cluster_entry_at(8, 2, b"DIRNAME2EXT", 0x10, 9, 0);
+    disk.set_cluster_entry_at(9, 0, b".          ", 0x10, 9, 0);
+    disk.set_cluster_entry_at(9, 1, b"..         ", 0x10, 8, 0);
+    disk.set_cluster_entry_at(9, 2, b"DIRNAME3EXT", 0x10, 10, 0);
+    disk.set_cluster_entry_at(10, 0, b".          ", 0x10, 10, 0);
+    disk.set_cluster_entry_at(10, 1, b"..         ", 0x10, 9, 0);
+    let volume = mounted(&mut disk);
+    let path = "DIRNAME1.EXT/DIRNAME2.EXT/DIRNAME3.EXT/FILE1234.TXT";
+    assert_eq!(path.len(), 51);
+
+    let mut file = volume.create_file(&mut disk, path).unwrap();
+    let first = b"four-level ";
+    let second = b"append works";
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, first),
+        Ok(first.len())
+    );
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, first.len(), second),
+        Ok(second.len())
+    );
+    let reopened = volume.open_file(&mut disk, path).unwrap();
+    let mut contents = vec![0u8; first.len() + second.len()];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut contents),
+        Ok(contents.len())
+    );
+    assert_eq!(&contents, b"four-level append works");
+}
+
+#[test]
+fn nested_create_rejects_bad_paths_and_append_rejects_stale_parent_chain_locations() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+    for path in [
+        "/WEB/NEW.TXT",
+        "WEB//NEW.TXT",
+        "WEB/./NEW.TXT",
+        "WEB/../NEW.TXT",
+        "A/B/C/D/E.TXT",
+        "WEB/NOTE.",
+        "WEB/NEW.TXT/",
+    ] {
+        assert_eq!(
+            volume.create_file(&mut disk, path),
+            Err(Error::InvalidPath),
+            "path={path}"
+        );
+    }
+    assert!(
+        disk.requests.is_empty(),
+        "invalid paths must cause no disk I/O"
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(
+        volume.create_file(&mut disk, "WEB/ASSETS/NOTE.TXT/CHILD.TXT"),
+        Err(Error::NotDirectory)
+    );
+
+    let mut file = volume.create_file(&mut disk, "WEB/CHAIN.TXT").unwrap();
+    disk.set_fat_entry(4, 0xffff);
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, b"stale"),
+        Err(Error::UnsupportedOperation),
+        "a recorded entry in a detached continuation cluster must not be writable"
+    );
+    assert!(disk.writes.is_empty());
+    assert!(disk.requests.iter().all(|lba| *lba < disk.count));
+
+    let mut looping_disk = MemoryDisk::new();
+    install_nested_fixture(&mut looping_disk);
+    looping_disk.set_fat_entry(4, 4);
+    let looping_volume = mounted(&mut looping_disk);
+    looping_disk.clear_requests();
+    assert_eq!(
+        looping_volume.create_file(&mut looping_disk, "WEB/LOOP.TXT"),
+        Err(Error::ClusterLoop)
+    );
+    assert!(looping_disk.writes.is_empty());
+}
+
+#[test]
+fn nested_create_and_append_reject_a_free_parent_directory_cluster() {
+    let mut create_disk = MemoryDisk::new();
+    install_nested_fixture(&mut create_disk);
+    create_disk.set_fat_entry(5, 0);
+    let create_volume = mounted(&mut create_disk);
+    create_disk.clear_requests();
+    assert_eq!(
+        create_volume.create_file(&mut create_disk, "WEB/ASSETS/NEW.TXT"),
+        Err(Error::FreeCluster)
+    );
+    assert!(create_disk.writes.is_empty());
+
+    let mut append_disk = MemoryDisk::new();
+    install_nested_fixture(&mut append_disk);
+    let append_volume = mounted(&mut append_disk);
+    let mut file = append_volume
+        .create_file(&mut append_disk, "WEB/ASSETS/APPEND.TXT")
+        .unwrap();
+    append_disk.set_fat_entry(5, 0);
+    append_disk.clear_requests();
+    assert_eq!(
+        append_volume.write_file_at(&mut append_disk, &mut file, 0, b"must not overwrite"),
+        Err(Error::FreeCluster)
+    );
+    assert!(append_disk.writes.is_empty());
+    assert!(file.is_empty());
+}
+
+#[test]
+fn nested_directory_full_and_missing_parent_errors_do_not_write() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    for slot in 3..16 {
+        let name: [u8; 11] = format!("F{:07}TXT", slot).into_bytes().try_into().unwrap();
+        disk.set_cluster_entry_at(5, slot, &name, 0x20, 0, 0);
+    }
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+    assert_eq!(
+        volume.create_file(&mut disk, "WEB/ASSETS/EXTRA.TXT"),
+        Err(Error::DirectoryFull)
+    );
+    assert_eq!(
+        volume.create_file(&mut disk, "WEB/MISSING/EXTRA.TXT"),
+        Err(Error::FileNotFound)
+    );
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
 fn writes_the_full_file_limit_in_bounded_chunks_and_rejects_one_more_byte() {
     let mut disk = MemoryDisk::new();
     let volume = mounted(&mut disk);
@@ -906,6 +1159,81 @@ fn writes_the_full_file_limit_in_bounded_chunks_and_rejects_one_more_byte() {
     );
     assert!(disk.writes.is_empty());
     assert!(disk.requests.is_empty());
+}
+
+#[test]
+fn nested_writes_preserve_size_limit_enospc_and_parent_sector_rollback() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    let mut file = volume
+        .create_file(&mut disk, "WEB/ASSETS/LIMIT.TXT")
+        .unwrap();
+    let chunk = vec![0x35; MAX_WRITE_BYTES];
+    for offset in (0..MAX_FILE_BYTES).step_by(MAX_WRITE_BYTES) {
+        assert_eq!(
+            volume.write_file_at(&mut disk, &mut file, offset, &chunk),
+            Ok(MAX_WRITE_BYTES)
+        );
+    }
+    assert_eq!(file.len(), MAX_FILE_BYTES);
+    let reopened = volume.open_file(&mut disk, "WEB/ASSETS/LIMIT.TXT").unwrap();
+    let mut readback = vec![0; MAX_FILE_BYTES];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut readback),
+        Ok(MAX_FILE_BYTES)
+    );
+    assert!(readback.iter().all(|byte| *byte == 0x35));
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, MAX_FILE_BYTES, b"x"),
+        Err(Error::FileTooLarge)
+    );
+    assert!(disk.writes.is_empty());
+    assert!(disk.requests.is_empty());
+
+    let mut full_disk = MemoryDisk::new();
+    install_nested_fixture(&mut full_disk);
+    let full_volume = mounted(&mut full_disk);
+    let mut empty = full_volume
+        .create_file(&mut full_disk, "WEB/ASSETS/FULL.TXT")
+        .unwrap();
+    for cluster in 8..=4_928 {
+        full_disk.set_fat_entry(cluster, 0xfff8);
+    }
+    full_disk.clear_requests();
+    assert_eq!(
+        full_volume.write_file_at(&mut full_disk, &mut empty, 0, b"no space"),
+        Err(Error::NoSpace)
+    );
+    assert!(full_disk.writes.is_empty());
+    assert!(full_volume
+        .open_file(&mut full_disk, "WEB/ASSETS/FULL.TXT")
+        .unwrap()
+        .is_empty());
+
+    let mut failure_disk = MemoryDisk::new();
+    install_nested_fixture(&mut failure_disk);
+    let failure_volume = mounted(&mut failure_disk);
+    let mut rollback = failure_volume
+        .create_file(&mut failure_disk, "WEB/ASSETS/ROLLBACK.TXT")
+        .unwrap();
+    let original_parent = *failure_disk.sectors.get(&(DATA_START + 3)).unwrap();
+    failure_disk.fail_write_once_lba = Some(DATA_START + 3);
+    assert_eq!(
+        failure_volume.write_file_at(&mut failure_disk, &mut rollback, 0, b"not published"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(
+        *failure_disk.sectors.get(&(DATA_START + 3)).unwrap(),
+        original_parent
+    );
+    assert_eq!(failure_disk.fat_value(0, 8), 0);
+    assert_eq!(failure_disk.fat_value(1, 8), 0);
+    assert!(failure_volume
+        .open_file(&mut failure_disk, "WEB/ASSETS/ROLLBACK.TXT")
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

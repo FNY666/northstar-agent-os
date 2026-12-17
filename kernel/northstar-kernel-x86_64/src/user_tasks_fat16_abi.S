@@ -92,5 +92,5 @@ user_b_image_start:
 user_b_unexpected_return:
     jmp user_b_unexpected_return
 user_b_probe_path:
-    .asciz "PROBE.TXT"
+    .asciz "WEB/ASSETS/UNTRUST.TXT"
 user_b_image_end:

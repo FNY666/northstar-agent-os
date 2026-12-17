@@ -127,7 +127,9 @@ user_entry:
     xorq %rcx, %rcx
     int $0x80
     cmpq $1, %rax
-    jne user_a_unexpected_return
+    jb user_a_unexpected_return
+    cmpq $2, %rax
+    ja user_a_unexpected_return
     leaq directory_buffer(%rip), %rdi
     leaq note_name(%rip), %rsi
     movq $11, %rcx
@@ -384,6 +386,58 @@ user_entry:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+
+    /* The same append API must create and read back a file in an existing subdirectory. */
+    movq $19, %rax
+    leaq nested_write_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq nested_write_text(%rip), %rsi
+    movq $11, %rdx
+    int $0x80
+    cmpq $11, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq nested_write_text+11(%rip), %rsi
+    movq $nested_write_text_len-11, %rdx
+    int $0x80
+    cmpq $nested_write_text_len-11, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq nested_write_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $nested_write_text_len, %rdx
+    int $0x80
+    cmpq $nested_write_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq nested_write_text(%rip), %rsi
+    movq $nested_write_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
     /* The exact file limit is writable in bounded chunks; one more byte is EFBIG. */
     movq $19, %rax
     leaq capacity_path(%rip), %rdi
@@ -485,6 +539,30 @@ user_a_cold_boot_readback:
     leaq user_buffer(%rip), %rdi
     leaq write_text(%rip), %rsi
     movq $write_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq nested_write_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $nested_write_text_len, %rdx
+    int $0x80
+    cmpq $nested_write_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq nested_write_text(%rip), %rsi
+    movq $nested_write_text_len, %rcx
     cld
     repe cmpsb
     jne user_a_unexpected_return
@@ -713,7 +791,9 @@ write_path:
 capacity_path:
     .asciz "CAPACITY.TXT"
 no_space_path:
-    .asciz "NOSPACE.TXT"
+    .asciz "WEB/ASSETS/NOSPACE.TXT"
+nested_write_path:
+    .asciz "WEB/ASSETS/NESTED.TXT"
 root_path:
     .byte 0
 bigdir_path:
@@ -739,6 +819,9 @@ probe_text:
 write_text:
     .ascii "Northstar ATA write survives a cold reboot.\n"
 .set write_text_len, .-write_text
+nested_write_text:
+    .ascii "Nested FAT16 append survives a cold reboot.\n"
+.set nested_write_text_len, .-nested_write_text
 
 .section .data.probe,"aw",@progbits
 .align 8
