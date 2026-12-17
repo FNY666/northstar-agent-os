@@ -26,20 +26,25 @@ be sampled as if it were, which is how a busy host turned the probe's verdict
 into noise; such a sample is now retried and, if it never lands, reported as
 a failure instead of a timing.
 
-## Unreleased — review future mcp-server-git trust-model pins
+## Unreleased — require review for unpinned mcp-server-git
 
-Upstream's `v2/main` has merged changes from [the trusted-repository
-threat-model decision](https://github.com/modelcontextprotocol/servers/issues/5839)
-that remove program-execution and repository-content hardening. Those changes
-are not in the latest published `mcp-server-git` release (`2026.12.5`);
-upstream still has a release-note follow-up open
-([#5846](https://github.com/modelcontextprotocol/servers/issues/5846)).
+The official [MCP Servers v2.8.0 release](https://github.com/modelcontextprotocol/servers/releases/tag/v2.8.0)
+published `mcp-server-git` `2026.12.11` with the trusted-repository model:
+the release notes say it removes repository-content and program-execution
+hardening. Northstar's last reviewed release remains `2026.12.5`. The
+released `2026.12.11` source also matches the behavior reported in open
+upstream issues [#5972](https://github.com/modelcontextprotocol/servers/issues/5972)
+through [#5974](https://github.com/modelcontextprotocol/servers/issues/5974);
+those reports are not published security advisories and do not state a fixed
+version.
 
-Northstar now gives exact PyPI pins newer than `2026.12.5` a high-severity
-review finding. It uses the existing audited admission path to require
-per-tool approval until the published release's behavior and repository trust
-boundary are reviewed. This is a forward-looking review warning, not a claim
-that upstream has published a vulnerable version.
+Northstar now gives exact PyPI pins newer than `2026.12.5`, and PyPI
+`mcp-server-git` specs with no exact version, a high-severity review finding.
+The existing raise-only admission gate records the change and requires
+per-tool approval until an exact release and its repository trust boundary are
+reviewed. Unpinned specs cannot prove which release is being reviewed. This is
+a forward-looking trust review, not a claim that upstream has published a
+vulnerable version.
 
 ## Unreleased — refuse affected mcp-server-git pins
 

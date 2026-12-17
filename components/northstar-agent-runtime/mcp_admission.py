@@ -68,7 +68,7 @@ from typing import Any, Mapping, Sequence
 #: records the rule version it ran under, so "no findings" from an older rule
 #: set is reported as drift rather than trusted (same habit as
 #: ``skill_audit.RULES_VERSION``).
-RULES_VERSION = "mcp-admission-rules/5"
+RULES_VERSION = "mcp-admission-rules/6"
 
 #: Identity of admission decisions, reported in scan/policy dicts so a log line
 #: can say which rules produced it.
@@ -427,9 +427,11 @@ def _mcp_server_git_is_affected(spec: _PackageSpec) -> bool:
 
 
 def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
-    """Whether an exact pin is newer than the last release reviewed for repo trust."""
+    """Whether a PyPI mcp-server-git spec cannot be shown to match reviewed trust."""
+    if spec.ecosystem != "pypi" or spec.name != "mcp-server-git":
+        return False
     version = _mcp_server_git_version(spec)
-    return version is not None and version > MCP_SERVER_GIT_LAST_REVIEWED_VERSION
+    return version is None or version > MCP_SERVER_GIT_LAST_REVIEWED_VERSION
 def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFinding, ...]:
     """Scan one server entry. Pure function: no IO, no network, no model."""
     findings: list[AdmissionFinding] = []
@@ -502,16 +504,23 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                         severity="high",
                         server=name,
                         message=(
-                            f'server "{name}" pins mcp-server-git@{spec.version}, newer than the '
-                            "latest reviewed upstream release 2026.12.5; the upstream v2/main "
-                            "line has adopted a trusted-repository model and removed repository-content "
-                            "and program-execution hardening"
+                            f'server "{name}" uses mcp-server-git'
+                            + (
+                                f"@{spec.version}, newer than the latest reviewed upstream release 2026.12.5"
+                                if _mcp_server_git_version(spec) is not None
+                                else f" selector {spec.version!r} without an exact reviewed release"
+                                if spec.version is not None
+                                else " without an exact PyPI version pin"
+                            )
+                            + "; the published upstream line uses a trusted-repository model and "
+                            "removed repository-content and program-execution hardening"
                         ),
                         recommendation=(
-                            "Review this exact release and its trust boundary before admission. "
-                            "This is a forward-looking review warning, not a published vulnerability "
-                            "claim. For untrusted repositories, require host approval and process-level "
-                            "filesystem isolation before use."
+                            "Pin and review the exact release and its trust boundary before admission. "
+                            "An unpinned or non-exact selector cannot establish that review. This is a "
+                            "forward-looking review warning, not a published vulnerability claim. For "
+                            "untrusted repositories, require host approval and process-level filesystem "
+                            "isolation before use."
                         ),
                     )
                 )

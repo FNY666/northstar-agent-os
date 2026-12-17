@@ -259,30 +259,38 @@ class ScannerTests(unittest.TestCase):
                 self.assertIn("2026.12.5", hit[0].message)
                 self.assertIn("not a published vulnerability claim", hit[0].recommendation)
 
-        # The last reviewed release is not reported; malformed or non-exact
-        # selectors cannot be assigned a CalVer trust-model boundary.
+        # The reviewed release is not reported. Newer exact pins and
+        # non-exact selectors cannot be matched to that reviewed trust boundary.
         for version in ("2026.12.5", "2026.12.6rc1", "2026.13.1", "latest"):
             with self.subTest(version=version):
                 findings = scan_server(
                     "git",
                     {"command": "uvx", "args": [f"mcp-server-git=={version}"]},
                 )
-                self.assertNotIn(
-                    "MCP_SERVER_GIT_TRUST_MODEL_REVIEW",
-                    {finding.rule for finding in findings},
-                )
+                hit = [
+                    finding for finding in findings
+                    if finding.rule == "MCP_SERVER_GIT_TRUST_MODEL_REVIEW"
+                ]
+                if version == "2026.12.5":
+                    self.assertEqual(hit, [])
+                else:
+                    self.assertEqual(len(hit), 1)
+                    self.assertEqual(hit[0].severity, "high")
 
-        for command, args in (
-            ("uvx", ["mcp-server-git"]),
-            ("uvx", ["mcp-server-git>=2026.12.6"]),
-            ("npx", ["mcp-server-git@2026.12.6"]),
+        for command, args, expected in (
+            ("uvx", ["mcp-server-git"], True),
+            ("uvx", ["mcp-server-git>=2026.12.6"], True),
+            ("npx", ["mcp-server-git@2026.12.6"], False),
         ):
             with self.subTest(command=command, args=args):
                 findings = scan_server("git", {"command": command, "args": args})
-                self.assertNotIn(
-                    "MCP_SERVER_GIT_TRUST_MODEL_REVIEW",
-                    {finding.rule for finding in findings},
-                )
+                hit = [
+                    finding for finding in findings
+                    if finding.rule == "MCP_SERVER_GIT_TRUST_MODEL_REVIEW"
+                ]
+                self.assertEqual(bool(hit), expected)
+                if hit:
+                    self.assertEqual(hit[0].severity, "high")
 
     def test_mcp_server_git_trust_review_tightens_to_auth_and_is_ledgered(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -291,6 +299,26 @@ class ScannerTests(unittest.TestCase):
                 workspace,
                 ".mcp.json",
                 {"git": {"command": "uvx", "args": ["mcp-server-git==2026.12.6"]}},
+            )
+            report = scan_workspace(workspace)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.worst_for("git"), "high")
+
+            policy = AdmissionPolicy()
+            changes = auto_tighten(policy, workspace, report)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(changes[0].after, AdmissionLevel.auth)
+            self.assertEqual(changes[0].entry.decision, "applied")
+            self.assertEqual(policy.level_for("git"), AdmissionLevel.auth)
+            self.assertTrue(verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0])
+
+    def test_mcp_server_git_unpinned_trust_review_tightens_to_auth_and_is_ledgered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            write_config(
+                workspace,
+                ".mcp.json",
+                {"git": {"command": "uvx", "args": ["mcp-server-git"]}},
             )
             report = scan_workspace(workspace)
             self.assertFalse(report.ok)
