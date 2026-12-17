@@ -15,9 +15,7 @@ use super::{TcpControlBlock, TcpFailure, TcpState};
 const MAX_SERVER_ARGUMENT_BYTES: usize = 16;
 const TCP_SERVER_MAX_SLOTS: usize = 2;
 const TCP_SERVER_POLL_LIMIT: u32 = 40_000_000;
-const TCP_SERVER_IDLE_POLL_LIMIT: u32 = 5_000_000;
-const TCP_RETRY_POLL_LIMIT: u32 = 10_000_000;
-const TCP_MAX_RETRANSMISSIONS: u8 = 3;
+const TCP_SERVER_IDLE_POLL_LIMIT: u32 = tcp::SERVER_IDLE_POLL_LIMIT;
 
 static mut SERVER_CONNECTIONS: [TcpControlBlock; TCP_SERVER_MAX_SLOTS] = [
     TcpControlBlock::new(),
@@ -144,10 +142,9 @@ pub(super) fn service_user_pending() -> Result<(), TcpFailure> {
         }
         let retry = {
             let peer = connection(slot);
-            if peer.pending
-                && peer.polls.wrapping_sub(peer.pending_since) >= TCP_RETRY_POLL_LIMIT
+            if peer.pending && peer.polls.wrapping_sub(peer.pending_since) >= tcp::RETRY_POLL_LIMIT
             {
-                if peer.retries >= TCP_MAX_RETRANSMISSIONS {
+                if peer.retries >= tcp::MAX_RETRANSMISSIONS {
                     Some(Err(TcpFailure::Timeout))
                 } else {
                     let retry_count = peer.retries + 1;
@@ -699,10 +696,9 @@ fn service_connections() -> Result<(), TcpFailure> {
 
         let retry = {
             let peer = connection(slot);
-            if peer.pending
-                && peer.polls.wrapping_sub(peer.pending_since) >= TCP_RETRY_POLL_LIMIT
+            if peer.pending && peer.polls.wrapping_sub(peer.pending_since) >= tcp::RETRY_POLL_LIMIT
             {
-                if peer.retries >= TCP_MAX_RETRANSMISSIONS {
+                if peer.retries >= tcp::MAX_RETRANSMISSIONS {
                     Some(Err(TcpFailure::Timeout))
                 } else {
                     let retry_count = peer.retries + 1;

@@ -615,6 +615,9 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         if relay.dropped_data != 1:
             raise RuntimeError(f"relay dropped {relay.dropped_data} data segments; expected exactly one")
         assert_contains(client_output, b"NORTHSTAR_NET_TCP_RETRANSMIT retry=1 flags=16", "client recovered a lost data segment")
+        if b"NORTHSTAR_NET_TCP_SERVER_SLOT_END" in server_output:
+            raise RuntimeError("server expired its accepted connection before the client retry")
+        print("PASS: server retained the accepted connection through the client's data retry")
     if duplicate_data:
         if relay.duplicated_data != 1:
             raise RuntimeError(f"relay duplicated {relay.duplicated_data} data segments; expected one")

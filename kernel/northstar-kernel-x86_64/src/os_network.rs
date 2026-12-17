@@ -31,8 +31,6 @@ const DNS_CLIENT_PORT: u16 = 53_000;
 const MAX_UDP_COMMAND_BYTES: usize = 128;
 const MAX_UDP_RECEIVE_BYTES: usize = 512;
 const MAX_TCP_COMMAND_BYTES: usize = 640;
-const TCP_RETRY_POLL_LIMIT: u32 = 10_000_000;
-const TCP_MAX_RETRANSMISSIONS: u8 = 3;
 const TCP_CLOSE_POLL_LIMIT: u32 = 40_000_000;
 const TCP_LOCAL_PORT_BASE: u16 = 49_152;
 const USER_UDP_SEND_POLL_LIMIT: usize = 20_000_000;
@@ -1093,7 +1091,7 @@ pub fn tcp_echo(index: usize, address: u64) -> i64 {
     crate::serial_write(b" max_stream=");
     crate::serial_write_u32(tcp::MAX_STREAM_BYTES as u32);
     crate::serial_write(b" retry_poll_limit=");
-    crate::serial_write_u32(TCP_RETRY_POLL_LIMIT);
+    crate::serial_write_u32(tcp::RETRY_POLL_LIMIT);
     crate::serial_write(b"\r\n");
 
     if let Err(failure) = tcp_queue_pending(tcp::SYN, &[]) {
@@ -2339,9 +2337,9 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
             return Err(failure);
         }
         if connection.pending
-            && connection.polls.wrapping_sub(connection.pending_since) >= TCP_RETRY_POLL_LIMIT
+            && connection.polls.wrapping_sub(connection.pending_since) >= tcp::RETRY_POLL_LIMIT
         {
-            if connection.retries >= TCP_MAX_RETRANSMISSIONS {
+            if connection.retries >= tcp::MAX_RETRANSMISSIONS {
                 connection.failure = Some(TcpFailure::Timeout);
                 return Err(TcpFailure::Timeout);
             }

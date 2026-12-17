@@ -3,6 +3,13 @@
 pub const HEADER_BYTES: usize = 20;
 pub const MAX_PAYLOAD_BYTES: usize = 96;
 pub const MAX_SEGMENT_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES;
+/// Polls between retransmissions and the maximum number of retransmissions.
+pub const RETRY_POLL_LIMIT: u32 = 10_000_000;
+pub const MAX_RETRANSMISSIONS: u8 = 3;
+/// Allows one client retry plus scheduling skew before an accepted idle slot expires.
+pub const SERVER_IDLE_POLL_LIMIT: u32 = RETRY_POLL_LIMIT + RETRY_POLL_LIMIT / 2;
+/// Maximum client wait from the initial send through the final retry timeout.
+pub const MAX_RETRY_LIFETIME_POLL_LIMIT: u32 = RETRY_POLL_LIMIT * (MAX_RETRANSMISSIONS as u32 + 1);
 /// Northstar's fixed send MSS; smaller peer windows further reduce each segment.
 pub const MSS_BYTES: usize = 64;
 /// Maximum application byte stream held by the single kernel-owned TCP control block.
@@ -180,6 +187,16 @@ mod tests {
         let parsed = parse_segment(CLIENT, SERVER, &output[..length]).unwrap();
         assert_eq!(parsed.payload, &payload);
         assert_eq!(parsed.payload.len(), MSS_BYTES);
+    }
+
+    #[test]
+    fn peer_lifetime_covers_the_complete_retransmission_budget() {
+        assert_eq!(RETRY_POLL_LIMIT, 10_000_000);
+        assert_eq!(MAX_RETRANSMISSIONS, 3);
+        assert_eq!(SERVER_IDLE_POLL_LIMIT, 15_000_000);
+        assert_eq!(MAX_RETRY_LIFETIME_POLL_LIMIT, 40_000_000);
+        assert!(SERVER_IDLE_POLL_LIMIT > RETRY_POLL_LIMIT);
+        assert!(SERVER_IDLE_POLL_LIMIT < MAX_RETRY_LIFETIME_POLL_LIMIT);
     }
 
     #[test]
