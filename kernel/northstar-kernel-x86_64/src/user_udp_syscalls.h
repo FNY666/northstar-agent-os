@@ -1,0 +1,92 @@
+#ifndef NORTHSTAR_USER_UDP_SYSCALLS_H
+#define NORTHSTAR_USER_UDP_SYSCALLS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+static inline long ns_syscall0(long number) {
+    long result;
+    __asm__ volatile("int $0x80"
+                     : "=a"(result)
+                     : "0"(number)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+static inline long ns_syscall1(long number, long first) {
+    long result;
+    __asm__ volatile("int $0x80"
+                     : "=a"(result)
+                     : "0"(number), "D"(first)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+static inline long ns_syscall2(long number, long first, long second) {
+    long result;
+    __asm__ volatile("int $0x80"
+                     : "=a"(result)
+                     : "0"(number), "D"(first), "S"(second)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+static inline long ns_syscall3(long number, long first, long second, long third) {
+    long result;
+    __asm__ volatile("int $0x80"
+                     : "=a"(result)
+                     : "0"(number), "D"(first), "S"(second), "d"(third)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+static inline long ns_syscall5(long number, long first, long second, long third,
+                               long fourth, long fifth) {
+    long result;
+    register long fourth_register __asm__("r10") = fourth;
+    register long fifth_register __asm__("r8") = fifth;
+    __asm__ volatile("int $0x80"
+                     : "=a"(result)
+                     : "0"(number), "D"(first), "S"(second), "d"(third),
+                       "r"(fourth_register), "r"(fifth_register)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+static inline long ns_udp_open(void) {
+    return ns_syscall0(38);
+}
+
+static inline long ns_udp_bind(uint64_t handle, uint32_t local_ipv4, uint16_t port) {
+    return ns_syscall3(39, (long)handle, (long)local_ipv4, (long)port);
+}
+
+static inline long ns_udp_sendto(uint64_t handle, uint32_t remote_ipv4,
+                                 uint16_t remote_port, const void *data,
+                                 size_t length) {
+    return ns_syscall5(40, (long)handle, (long)remote_ipv4, (long)remote_port,
+                       (long)data, (long)length);
+}
+
+static inline long ns_udp_recvfrom(uint64_t handle, void *data, size_t capacity,
+                                   uint32_t *source_ipv4, uint16_t *source_port) {
+    return ns_syscall5(41, (long)handle, (long)data, (long)capacity,
+                       (long)source_ipv4, (long)source_port);
+}
+
+static inline long ns_udp_close(uint64_t handle) {
+    return ns_syscall1(42, (long)handle);
+}
+
+static inline long ns_tty_write(const void *data, size_t length) {
+    return ns_syscall2(16, (long)data, (long)length);
+}
+
+static inline __attribute__((noreturn)) void ns_exit(int status) {
+    (void)ns_syscall1(3, status);
+    for (;;) {
+        __asm__ volatile("pause");
+    }
+}
+
+#endif

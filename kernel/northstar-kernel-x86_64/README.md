@@ -4,7 +4,7 @@
 
 ## 构建与 QEMU 验收
 
-需要 Rust stable、`x86_64-unknown-none`、GNU binutils、Python 3 和 QEMU x86 系统模拟器：
+需要 Rust stable、`x86_64-unknown-none`、GNU binutils、GCC、Python 3 和 QEMU x86 系统模拟器：
 
 默认构建会生成 BIOS floppy 内核镜像和 16 MiB FAT16 primary-master IDE 根盘镜像，后者包含 `INIT.ELF`（OS_ROOT shell）、`CHILD.ELF`（用于验证启动后执行）和 `README.TXT`。内核从 FAT16 固定根目录只读加载 `INIT.ELF`，由同一个 ELF64 loader 验证并运行；默认 shell 使用 VGA 80×25 文本控制台和 PS/2 键盘，串口同步镜像输出用于诊断。`run-qemu.sh` 默认把两张镜像都接入 QEMU。shell 提供 `help`、`list`、`cat FILE.TXT`、`write FILE.TXT TEXT`、`run NAME.ELF`、`ping IPv4`、`udp-send IPv4 SOURCE_PORT DESTINATION_PORT TEXT`、`udp-recv PORT`、`tcp-echo IPv4 PORT TEXT` 和 `tcp-serve PORT [PEERS 1|2]`；监听器默认只接收一条连接，`tcp-serve PORT 2` 请求最多两个并发 peer。`cat` 以 512 字节块读取固定根目录文件，文件上限为 61,440 字节；`write` 只接受非空 ASCII 文本与 FAT16 8.3 名称，整行最多 128 字节，最长 12 字符的文件名下正文最多 109 字节。它只独占创建新文件，不会覆盖或截断同名文件；若创建后写入遇到磁盘空间耗尽，会明确报错且新文件可能保留为空。缺盘、坏卷或缺少 `INIT.ELF` 会明确拒绝启动并 fail-closed；FAT16 不支持分区扫描、子目录或 LFN。
 
@@ -42,6 +42,8 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-pci-network-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-tcp-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-e1000-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-udp-user-api-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-user-dns-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-root-shell-network-qemu.sh
 ```
 
@@ -98,6 +100,8 @@ FAT16 默认启动时，内核先为 OS_ROOT shell 配置静态 `192.0.2.0/24` �
 DNS 解析作为独立的 OS_ROOT shell 能力，通过 `dns HOSTNAME`（syscall 26）查询 DHCP option 6 提供的 DNS server，只接受单个 A/IN 问题和直接 A 答案；DNS 目的在直连网段外时使用已安装的 DHCP 默认网关。协议 parser 使用固定 512-byte DNS 报文、253-byte 名称、32 条资源记录和 16 跳压缩指针上限；验证事务 ID、问题名称/类型/类、完整资源记录边界及压缩循环，并区分 NXDOMAIN、SERVFAIL/不支持 RCODE、畸形响应、超长响应和有界超时。CNAME 遍历、DNS over TCP、IPv6、通用多跳路由及任意 URL 请求均未实现；无路由的 DNS server 会明确返回不可达。DNS response 不交给通用 UDP 接收槽；该 syscall 与既有网络 syscall 一样仅授权 OS_ROOT shell runtime slot 0。
 
 网络验收脚本还使用真实 QEMU PS/2/QMP 键盘输入查询合成 `northstar.test` A 记录，覆盖 DHCP DNS server 安装、成功解析、NXDOMAIN、缺少 option 6、畸形压缩、超过 512 bytes、错误 RCODE、错事务 ID/问题名与静默 server 超时；新增双 QEMU 路由场景验证真实 e1000 帧出口、测试 peer 双向转发和 IPv4/ICMP/UDP checksum，既有 DHCP、ICMP、UDP/广播以及 BIOS 载入窗口检查继续运行。
+
+独立的 CPL3 用户态 C library 位于 `src/user_dns_resolver.{h,c}`，用 UDP socket syscall 38–42 查询显式指定的 DNS IPv4 地址；当前 CPL3 syscall ABI 未提供 DHCP option 6 的读取接口，因此调用方须配置 DNS server。wire parser `src/user_dns_wire.{h,c}` 固定限制 DNS 包 512 bytes、名称 253 bytes、资源记录 32 条与压缩指针 16 跳，严格校验 transaction ID、单个 A/IN question、来源地址/端口、响应标志、RCODE、记录边界与压缩指针；只接受直接 A 记录，不追踪 CNAME、不回退 DNS/TCP、不解析 IPv6，也不提供 URL fetch。resolver 将 NXDOMAIN 返回为 `-68`、协议/畸形/不匹配返回 `-71`，UDP timeout 保留为 `-110`，每条路径都关闭 task-owned socket。`tests/run-user-dns-qemu.sh` 先编译并运行 host wire parser tests，再用两个真实 Northstar QEMU guest：FAT16 启动 CPL3 resolver ELF 和 CPL3 DNS responder ELF，二者只通过内核 UDP API 与 L2-only Ethernet relay 互通；覆盖 `northstar.test → 10.55.0.42`、NXDOMAIN、错 XID/问题名、越界压缩/错误 A RDLENGTH、静默超时、invalid handle、non-root task syscall 拒绝及 socket/task 退出清理。该 runner 与 `tests/run-udp-user-api-qemu.sh` 是独立回归；shell 现有 kernel resolver 的 QEMU 覆盖仍由 `tests/run-root-shell-network-qemu.sh` 运行。
 
 ## 硬件加载与隔离路径
 
