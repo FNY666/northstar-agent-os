@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HEX -- CHAIN VERIFY: 35-slice whole-chain verification (2026-12-16).
+"""HEX -- CHAIN VERIFY: 38-slice whole-chain verification (2026-12-17).
 
 Advisor ruling P1 acceptance: capability matrix for all slices;
 normal / failure / insufficient-evidence complete runs on a local
@@ -25,7 +25,8 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "ownership_gate", "verify_loop", "attachment_pipeline",
           "terminal_evidence", "request_replay", "blind_oracle",
           "wordlist_tool", "login_diag", "run_limits", "llm_probe",
-          "binary_triage", "auto_solve"]
+          "binary_triage", "auto_solve", "platform_bridge",
+          "range_helpers", "evidence_ledger"]
 
 
 def capability_matrix():
@@ -211,6 +212,76 @@ def verify():
     import auto_solve as asv
     checks["auto_solve_flag_extract"] = \
         asv.AutoSolve.extract_flag("x flag{a} y") == "flag{a}"
+
+    # 10. slices 36-38: platform bridge three interfaces against a
+    #     local mock platform (real CyLab session wiring still owed),
+    #     range helpers, evidence ledger submit guards.
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs
+    import platform_bridge as pb
+    import range_helpers as rh
+    import evidence_ledger as el
+    mock_flag = "flag{chain_bridge}"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, body):
+            data = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self._send("challenge: sqli easy")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            data = parse_qs(self.rfile.read(length).decode())
+            if self.path.endswith("/instance"):
+                self._send("instance started")
+            elif self.path.endswith("/submit"):
+                self._send("correct" if data.get("flag") == [mock_flag]
+                           else "wrong")
+            else:
+                self._send("ok")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        bridge = pb.PlatformBridge(
+            "http://127.0.0.1:%d" % server.server_address[1],
+            cookies={"session": "chain-verify"})
+        checks["bridge_read_challenge"] = \
+            "sqli" in bridge.read_challenge("1")["body"]
+        checks["bridge_start_instance"] = \
+            "started" in bridge.start_instance("1")["body"]
+        checks["bridge_submit_gated"] = \
+            not bridge.submit_flag("1", mock_flag)["submitted"]
+        ledger = el.EvidenceLedger()
+        ledger.append("read_challenge", "1", ts=100)
+        checks["ledger_submit_allowed"] = \
+            ledger.guard_submit("1", mock_flag, now=101)["allowed"]
+        submitted = bridge.submit_flag("1", mock_flag,
+                                       human_confirmed=True)
+        checks["bridge_submit_confirmed"] = \
+            submitted["submitted"] and submitted["body"] == "correct"
+        checks["ledger_duplicate_refused"] = \
+            not ledger.guard_submit("1", mock_flag, now=102)["allowed"]
+        checks["ledger_expired_refused"] = not ledger.guard_submit(
+            "2", "flag{b}", instance_expires_at=50, now=100)["allowed"]
+        checks["ledger_chain_verified"] = ledger.verify()
+        ledger.entries[0]["detail"] = "tampered"
+        checks["ledger_tamper_detected"] = not ledger.verify()
+    finally:
+        server.shutdown()
+    checks["range_helpers_sane"] = \
+        rh.flag_sanity(mock_flag)["sane"] and \
+        not rh.flag_sanity("flag{has space}")["sane"] and \
+        rh.preflight_classify(502) == "range_down_retry_later"
 
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
