@@ -273,7 +273,7 @@ def run_pair():
             nodes[0][1], nodes[0][0], nodes[0][2], cursors[0],
             "ping 192.0.2.254", b"request timed out from 192.0.2.254",
         )
-        assert_contains(out_a, b"NORTHSTAR_NET_PING_TIMEOUT dst=192.0.2.254 arp_requests=4", "bounded unresolved-peer timeout")
+        assert_contains(out_a, b"NORTHSTAR_NET_PING_TIMEOUT dst=192.0.2.254 next_hop=192.0.2.254 arp_requests=4", "bounded unresolved-peer timeout")
         print("PASS: unresolved same-link peer timed out after the bounded ARP retries")
 
         type_text(nodes[1][1], "udp-recv 9000\n")
@@ -307,7 +307,7 @@ def run_pair():
             "udp-send 192.0.2.254 14000 9002 no-peer",
             b"error: UDP peer or receive timed out",
         )
-        assert_contains(out_a, b"NORTHSTAR_NET_UDP_SEND_TIMEOUT dst=192.0.2.254 arp_requests=4", "UDP unresolved peer timeout")
+        assert_contains(out_a, b"NORTHSTAR_NET_UDP_SEND_TIMEOUT dst=192.0.2.254 next_hop=192.0.2.254 arp_requests=4", "UDP unresolved peer timeout")
         cursors[1], out_b = send_command(
             nodes[1][1], nodes[1][0], nodes[1][2], cursors[1],
             "udp-recv 9400",
@@ -356,6 +356,11 @@ def run_no_device():
             b"error: no network device is available",
         )
         assert_contains(output, b"NORTHSTAR_NET_DHCP_NO_DEVICE", "DHCP no-device syscall report")
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor,
+            "route", b"IPv4 network unavailable (no device)",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_ROUTE_STATUS unavailable=no_device", "route no-device syscall report")
         print("PASS: default shell reports no network device when QEMU has no NIC")
         print(f"NO_DEVICE_SERIAL_TAIL:\n{serial_bytes(node[2])[-1600:].decode(errors='replace')}")
     finally:
@@ -436,11 +441,11 @@ def run_dhcp_protocol():
             node[1], node[0], node[2], cursor, "dhcp", b"DHCP lease installed",
         )
         assert_contains(output, b"NORTHSTAR_NET_DHCP_ACK address=10.55.0.100", "installed DHCP address")
-        assert_contains(output, b"netmask=255.255.255.0 broadcast=10.55.0.255 gateway=10.55.0.1 dns=10.55.0.1 lease_seconds=3600 routing=0", "lease mask, broadcast, gateway, DNS server and duration")
+        assert_contains(output, b"netmask=255.255.255.0 broadcast=10.55.0.255 gateway=10.55.0.1 dns=10.55.0.1 lease_seconds=3600 routing=default_via_gateway", "lease mask, broadcast, gateway, DNS server and duration")
         assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=transaction_mismatch", "wrong transaction ID rejection")
         assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=invalid_option_length", "malformed option rejection")
         assert_contains(output, b"NORTHSTAR_NET_DHCP_IGNORE reason=offer_server_identity_mismatch", "server identifier/source mismatch rejection")
-        assert_contains(output, b"DHCP lease acquired: address 10.55.0.100 mask 255.255.255.0 broadcast 10.55.0.255 gateway 10.55.0.1 DNS 10.55.0.1 lease 3600s (routing not implemented)", "shell lease display")
+        assert_contains(output, b"DHCP lease acquired: address 10.55.0.100 mask 255.255.255.0 broadcast 10.55.0.255 gateway 10.55.0.1 DNS 10.55.0.1 lease 3600s (default route installed)", "shell lease display")
         if peer.discover_count < 2 or peer.request_count < 1:
             raise RuntimeError(f"DHCP retries/request were not exercised: discovers={peer.discover_count} requests={peer.request_count}")
         print("PASS: real OS_ROOT shell DHCP completed after a dropped Discover and rejected wrong-XID, malformed-option and mismatched-server replies")

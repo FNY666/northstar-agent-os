@@ -45,3 +45,4 @@ if not re.search(rb"BIOS multistage layout: stage2=4 sectors \(LBA 1\), kernel_l
 print(f"Verified BIOS load window: {payload} sectors (kernel={kernel}, user_elf={staged_user})")
 subprocess.run([sys.executable, script, qemu, str(build_dir)], check=True)
 PY
+python3 "$ROOT/tests/root_shell_routing_qemu.py" "$QEMU" "$BUILD_DIR"

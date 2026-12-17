@@ -71,7 +71,7 @@ static mut PENDING_UDP: PendingUdpDatagram = PendingUdpDatagram {
     payload: [0; network::MAX_UDP_PAYLOAD_BYTES],
 };
 
-/// Configure an RFC 5737 documentation-space address without DHCP or routing.
+/// Configure an RFC 5737 documentation-space address before DHCP installs a default route.
 /// QEMU's paired integration MACs use .1 and .2; all other NICs default to .1.
 pub fn initialize(result: &Result<Option<DeviceInfo>, e1000::Error>) {
     match result {
@@ -89,7 +89,7 @@ pub fn initialize(result: &Result<Option<DeviceInfo>, e1000::Error>) {
             crate::serial_write(b"NORTHSTAR_NET_OS_READY device=e1000 ipv4=");
             write_ipv4(local_ip);
             crate::serial_write(
-                b" prefix=24 routing=0 dhcp=client protocols=arp,ipv4,icmpv4,udp\r\n",
+                b" prefix=24 routing=dhcp_default_gateway dhcp=client protocols=arp,ipv4,icmpv4,udp\r\n",
             );
         }
         Ok(None) => {
@@ -101,6 +101,49 @@ pub fn initialize(result: &Result<Option<DeviceInfo>, e1000::Error>) {
             crate::serial_write(b"\r\n");
         }
     }
+}
+
+/// Report the kernel-owned connected subnet and optional DHCP default route.
+pub fn route_status() -> i64 {
+    if !unsafe { addr_of!(NETWORK_READY).read() } {
+        crate::serial_write(b"NORTHSTAR_NET_ROUTE_STATUS unavailable=no_device\r\n");
+        crate::console_write(b"IPv4 network unavailable (no device)\r\n");
+        return 0;
+    }
+    let stack = unsafe { network_stack_mut() };
+    let local_ip = stack.local_ip();
+    let netmask = stack.netmask();
+    let gateway = stack.gateway();
+    let dns_server = unsafe { addr_of!(DNS_SERVER).read() };
+
+    crate::serial_write(b"NORTHSTAR_NET_ROUTE_STATUS local=");
+    write_ipv4(local_ip);
+    crate::serial_write(b" netmask=");
+    write_ipv4(netmask);
+    crate::serial_write(b" gateway=");
+    write_ipv4(gateway.unwrap_or([0; 4]));
+    crate::serial_write(b" dns=");
+    write_ipv4(dns_server.unwrap_or([0; 4]));
+    crate::serial_write(b"\r\n");
+
+    crate::console_write(b"IPv4 address ");
+    console_write_ipv4(local_ip);
+    crate::console_write(b" mask ");
+    console_write_ipv4(netmask);
+    crate::console_write(b"; default via ");
+    if let Some(gateway) = gateway {
+        console_write_ipv4(gateway);
+    } else {
+        crate::console_write(b"none");
+    }
+    crate::console_write(b"; DNS ");
+    if let Some(server) = dns_server {
+        console_write_ipv4(server);
+    } else {
+        crate::console_write(b"none");
+    }
+    crate::console_write(b"\r\n");
+    0
 }
 
 /// Service at most one RX descriptor; called while the shell waits for input.
@@ -119,13 +162,16 @@ pub fn ping(index: usize, address: u64) -> i64 {
         return ERROR_NO_DEVICE;
     }
 
+    let next_hop = match unsafe { network_stack_mut().route_next_hop(target) } {
+        Ok(next_hop) => next_hop,
+        Err(_) => {
+            crate::serial_write(b"NORTHSTAR_NET_PING_UNREACHABLE dst=");
+            write_ipv4(target);
+            crate::serial_write(b" reason=no_route\r\n");
+            return ERROR_NETWORK_UNREACHABLE;
+        }
+    };
     let local_ip = unsafe { network_stack_mut() }.local_ip();
-    if !unsafe { network_stack_mut().is_on_link_unicast(target) } {
-        crate::serial_write(b"NORTHSTAR_NET_PING_UNREACHABLE dst=");
-        write_ipv4(target);
-        crate::serial_write(b" reason=same_subnet_only\r\n");
-        return ERROR_NETWORK_UNREACHABLE;
-    }
 
     let sequence = unsafe {
         let next = addr_of!(PING_SEQUENCE).read().wrapping_add(1);
@@ -145,10 +191,10 @@ pub fn ping(index: usize, address: u64) -> i64 {
     crate::serial_write(b"\r\n");
 
     for poll in 0..PING_POLL_LIMIT {
-        let resolved = unsafe { network_stack_mut().arp_lookup(target).is_some() };
+        let resolved = unsafe { network_stack_mut().arp_lookup(next_hop).is_some() };
         if !resolved && poll % ARP_RETRY_POLLS == 0 && arp_requests < MAX_ARP_REQUESTS {
             let length = match unsafe {
-                network_stack_mut().build_arp_request(target, &mut *addr_of_mut!(TRANSMIT_BUFFER))
+                network_stack_mut().build_arp_request(next_hop, &mut *addr_of_mut!(TRANSMIT_BUFFER))
             } {
                 Ok(length) => length,
                 Err(_) => return ERROR_IO,
@@ -165,7 +211,9 @@ pub fn ping(index: usize, address: u64) -> i64 {
         match poll_once() {
             Ok(Some((length, FrameKind::IcmpEchoReply))) => {
                 if !echo_sent
-                    || !matches_expected_reply(length, target, local_ip, identifier, sequence)
+                    || !matches_expected_reply(
+                        length, target, next_hop, local_ip, identifier, sequence,
+                    )
                 {
                     continue;
                 }
@@ -185,7 +233,7 @@ pub fn ping(index: usize, address: u64) -> i64 {
             }
         }
 
-        if !echo_sent && unsafe { network_stack_mut().arp_lookup(target).is_some() } {
+        if !echo_sent && unsafe { network_stack_mut().arp_lookup(next_hop).is_some() } {
             let length = match unsafe {
                 network_stack_mut().build_echo_request(
                     target,
@@ -211,6 +259,8 @@ pub fn ping(index: usize, address: u64) -> i64 {
 
     crate::serial_write(b"NORTHSTAR_NET_PING_TIMEOUT dst=");
     write_ipv4(target);
+    crate::serial_write(b" next_hop=");
+    write_ipv4(next_hop);
     crate::serial_write(b" arp_requests=");
     crate::serial_write_u32(arp_requests as u32);
     crate::serial_write(b" polls=");
@@ -243,16 +293,27 @@ pub fn udp_send(index: usize, address: u64) -> i64 {
     let local_ip = unsafe { network_stack_mut() }.local_ip();
     let is_broadcast =
         target == [255; 4] || target == unsafe { network_stack_mut().broadcast_ip() };
-    if !is_broadcast && !unsafe { network_stack_mut().is_on_link_unicast(target) } {
-        crate::serial_write(b"NORTHSTAR_NET_UDP_SEND_UNREACHABLE dst=");
-        write_ipv4(target);
-        crate::serial_write(b" reason=same_subnet_only\r\n");
-        return ERROR_NETWORK_UNREACHABLE;
-    }
+    let next_hop = if is_broadcast {
+        target
+    } else {
+        match unsafe { network_stack_mut().route_next_hop(target) } {
+            Ok(next_hop) => next_hop,
+            Err(_) => {
+                crate::serial_write(b"NORTHSTAR_NET_UDP_SEND_UNREACHABLE dst=");
+                write_ipv4(target);
+                crate::serial_write(b" reason=no_route\r\n");
+                return ERROR_NETWORK_UNREACHABLE;
+            }
+        }
+    };
     crate::serial_write(b"NORTHSTAR_NET_UDP_SEND_START src=");
     write_ipv4(local_ip);
     crate::serial_write(b" dst=");
     write_ipv4(target);
+    if !is_broadcast {
+        crate::serial_write(b" via=");
+        write_ipv4(next_hop);
+    }
     crate::serial_write(b" src_port=");
     crate::serial_write_u32(source_port as u32);
     crate::serial_write(b" dst_port=");
@@ -263,10 +324,11 @@ pub fn udp_send(index: usize, address: u64) -> i64 {
 
     let mut arp_requests = 0usize;
     for poll in 0..UDP_POLL_LIMIT {
-        let resolved = is_broadcast || unsafe { network_stack_mut().arp_lookup(target).is_some() };
+        let resolved =
+            is_broadcast || unsafe { network_stack_mut().arp_lookup(next_hop).is_some() };
         if !resolved && poll % ARP_RETRY_POLLS == 0 && arp_requests < MAX_ARP_REQUESTS {
             let length = match unsafe {
-                network_stack_mut().build_arp_request(target, &mut *addr_of_mut!(TRANSMIT_BUFFER))
+                network_stack_mut().build_arp_request(next_hop, &mut *addr_of_mut!(TRANSMIT_BUFFER))
             } {
                 Ok(length) => length,
                 Err(_) => return ERROR_IO,
@@ -283,7 +345,7 @@ pub fn udp_send(index: usize, address: u64) -> i64 {
             report_udp_io_error(error);
             return ERROR_IO;
         }
-        if is_broadcast || unsafe { network_stack_mut().arp_lookup(target).is_some() } {
+        if is_broadcast || unsafe { network_stack_mut().arp_lookup(next_hop).is_some() } {
             let length = match unsafe {
                 network_stack_mut().build_udp_datagram(
                     target,
@@ -316,6 +378,10 @@ pub fn udp_send(index: usize, address: u64) -> i64 {
 
     crate::serial_write(b"NORTHSTAR_NET_UDP_SEND_TIMEOUT dst=");
     write_ipv4(target);
+    if !is_broadcast {
+        crate::serial_write(b" next_hop=");
+        write_ipv4(next_hop);
+    }
     crate::serial_write(b" arp_requests=");
     crate::serial_write_u32(arp_requests as u32);
     crate::serial_write(b" polls=");
@@ -563,7 +629,11 @@ pub fn dhcp() -> i64 {
     write_ipv4(lease.dns_server.unwrap_or([0; 4]));
     crate::serial_write(b" lease_seconds=");
     crate::serial_write_u32(lease.lease_seconds);
-    crate::serial_write(b" routing=0\r\n");
+    if lease.gateway.is_some() {
+        crate::serial_write(b" routing=default_via_gateway\r\n");
+    } else {
+        crate::serial_write(b" routing=no_default_gateway\r\n");
+    }
 
     crate::console_write(b"DHCP lease acquired: address ");
     console_write_ipv4(lease.address);
@@ -577,7 +647,11 @@ pub fn dhcp() -> i64 {
     console_write_ipv4(lease.dns_server.unwrap_or([0; 4]));
     crate::console_write(b" lease ");
     console_write_u32(lease.lease_seconds);
-    crate::console_write(b"s (routing not implemented)\r\n");
+    if lease.gateway.is_some() {
+        crate::console_write(b"s (default route installed)\r\n");
+    } else {
+        crate::console_write(b"s (no default route)\r\n");
+    }
     0
 }
 
@@ -598,12 +672,15 @@ pub fn resolve_a(index: usize, address: u64) -> i64 {
         crate::serial_write(b"NORTHSTAR_NET_DNS_NO_SERVER reason=no_dhcp_dns_option\r\n");
         return ERROR_DNS_NO_SERVER;
     };
-    if !unsafe { network_stack_mut().is_on_link_unicast(server) } {
-        crate::serial_write(b"NORTHSTAR_NET_DNS_UNREACHABLE server=");
-        write_ipv4(server);
-        crate::serial_write(b" reason=same_subnet_only\r\n");
-        return ERROR_NETWORK_UNREACHABLE;
-    }
+    let next_hop = match unsafe { network_stack_mut().route_next_hop(server) } {
+        Ok(next_hop) => next_hop,
+        Err(_) => {
+            crate::serial_write(b"NORTHSTAR_NET_DNS_UNREACHABLE server=");
+            write_ipv4(server);
+            crate::serial_write(b" reason=no_route\r\n");
+            return ERROR_NETWORK_UNREACHABLE;
+        }
+    };
     let local_ip = unsafe { network_stack_mut().local_ip() };
     let mac = unsafe { network_stack_mut().local_mac() };
     let transaction_id = unsafe {
@@ -631,6 +708,7 @@ pub fn resolve_a(index: usize, address: u64) -> i64 {
 
     match resolve_dns_query(
         server,
+        next_hop,
         local_ip,
         transaction_id,
         name,
@@ -736,6 +814,7 @@ fn validate_lease(reply: &dhcp::Reply) -> Result<DhcpLease, &'static [u8]> {
 
 fn resolve_dns_query(
     server: [u8; 4],
+    next_hop: [u8; 4],
     local_ip: [u8; 4],
     transaction_id: u16,
     name: &[u8],
@@ -743,12 +822,12 @@ fn resolve_dns_query(
 ) -> Result<[u8; 4], i64> {
     let mut arp_requests = 0usize;
     for poll in 0..DNS_POLL_LIMIT {
-        if unsafe { network_stack_mut().arp_lookup(server).is_some() } {
+        if unsafe { network_stack_mut().arp_lookup(next_hop).is_some() } {
             break;
         }
         if poll % ARP_RETRY_POLLS == 0 && arp_requests < MAX_ARP_REQUESTS {
             let length = match unsafe {
-                network_stack_mut().build_arp_request(server, &mut *addr_of_mut!(TRANSMIT_BUFFER))
+                network_stack_mut().build_arp_request(next_hop, &mut *addr_of_mut!(TRANSMIT_BUFFER))
             } {
                 Ok(length) => length,
                 Err(_) => return Err(ERROR_IO),
@@ -767,9 +846,11 @@ fn resolve_dns_query(
         }
         core::hint::spin_loop();
     }
-    if unsafe { network_stack_mut().arp_lookup(server).is_none() } {
+    if unsafe { network_stack_mut().arp_lookup(next_hop).is_none() } {
         crate::serial_write(b"NORTHSTAR_NET_DNS_ARP_TIMEOUT server=");
         write_ipv4(server);
+        crate::serial_write(b" next_hop=");
+        write_ipv4(next_hop);
         crate::serial_write(b" requests=");
         crate::serial_write_u32(arp_requests as u32);
         crate::serial_write(b"\r\n");
@@ -877,7 +958,8 @@ fn parse_dns_response_frame(
     let receive = unsafe { &*addr_of!(RECEIVE_BUFFER) };
     let frame = receive.get(..frame_length)?;
     let ethernet = network::parse_ethernet_header(frame).ok()?;
-    let expected_mac = unsafe { network_stack_mut().arp_lookup(server) }?;
+    let next_hop = unsafe { network_stack_mut().route_next_hop(server).ok() }?;
+    let expected_mac = unsafe { network_stack_mut().arp_lookup(next_hop) }?;
     let local_mac = unsafe { network_stack_mut().local_mac() };
     if ethernet.ether_type != network::ETHERNET_TYPE_IPV4
         || ethernet.destination != local_mac
@@ -1135,6 +1217,7 @@ fn take_pending_udp(index: usize, port: u16, output_address: u64, capacity: usiz
 fn matches_expected_reply(
     length: usize,
     target: [u8; 4],
+    next_hop: [u8; 4],
     local_ip: [u8; 4],
     identifier: u16,
     sequence: u16,
@@ -1147,7 +1230,7 @@ fn matches_expected_reply(
         return false;
     };
     if ethernet.ether_type != network::ETHERNET_TYPE_IPV4
-        || unsafe { network_stack_mut().arp_lookup(target) } != Some(ethernet.source)
+        || unsafe { network_stack_mut().arp_lookup(next_hop) } != Some(ethernet.source)
     {
         return false;
     }

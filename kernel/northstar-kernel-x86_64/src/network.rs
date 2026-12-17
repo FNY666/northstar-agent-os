@@ -83,6 +83,7 @@ pub enum ProtocolError {
     UdpChecksum,
     OutputBufferTooSmall,
     ArpCacheMiss,
+    NetworkUnreachable,
     PayloadTooLarge,
 }
 
@@ -422,16 +423,32 @@ impl NetworkStack {
 
     /// Whether `target` is a usable unicast neighbor on the configured subnet.
     pub fn is_on_link_unicast(&self, target: [u8; 4]) -> bool {
-        target != self.local_ip
-            && target != [0; 4]
-            && target != [255; 4]
-            && target[0] != 0
-            && target[0] != 127
-            && !(224..=239).contains(&target[0])
+        is_unicast_ipv4(target)
+            && target != self.local_ip
             && (ipv4_as_u32(target) & ipv4_as_u32(self.netmask))
                 == (ipv4_as_u32(self.local_ip) & ipv4_as_u32(self.netmask))
             && target != subnet_network(self.local_ip, self.netmask)
             && target != self.broadcast_ip
+    }
+
+    /// Resolve a destination through the connected subnet or the single DHCP default gateway.
+    /// The returned address is the ARP next hop; packet builders retain `target` as the IP destination.
+    pub fn route_next_hop(&self, target: [u8; 4]) -> Result<[u8; 4], ProtocolError> {
+        if !is_unicast_ipv4(target)
+            || target == self.local_ip
+            || target == subnet_network(self.local_ip, self.netmask)
+            || target == self.broadcast_ip
+            || is_subnet_directed_broadcast(target, self.netmask)
+        {
+            return Err(ProtocolError::NetworkUnreachable);
+        }
+        if self.is_on_link_unicast(target) {
+            return Ok(target);
+        }
+        match self.gateway {
+            Some(gateway) if self.is_on_link_unicast(gateway) => Ok(gateway),
+            _ => Err(ProtocolError::NetworkUnreachable),
+        }
     }
 
     pub fn arp_lookup(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
@@ -478,9 +495,10 @@ impl NetworkStack {
         payload: &[u8],
         output: &mut [u8],
     ) -> Result<usize, ProtocolError> {
+        let next_hop = self.route_next_hop(target_ip)?;
         let destination_mac = self
             .arp
-            .lookup(target_ip)
+            .lookup(next_hop)
             .ok_or(ProtocolError::ArpCacheMiss)?;
         build_echo_frame(
             self.local_mac,
@@ -507,8 +525,9 @@ impl NetworkStack {
         let destination_mac = if target_ip == [255; 4] || target_ip == self.broadcast_ip {
             BROADCAST_MAC
         } else {
+            let next_hop = self.route_next_hop(target_ip)?;
             self.arp
-                .lookup(target_ip)
+                .lookup(next_hop)
                 .ok_or(ProtocolError::ArpCacheMiss)?
         };
         build_udp_frame(
@@ -668,6 +687,19 @@ impl NetworkStack {
 
 fn is_unicast_mac(mac: [u8; 6]) -> bool {
     mac != [0; 6] && mac != BROADCAST_MAC && mac[0] & 1 == 0
+}
+
+fn is_unicast_ipv4(address: [u8; 4]) -> bool {
+    address != [0; 4]
+        && address != [255; 4]
+        && address[0] != 0
+        && address[0] != 127
+        && !(224..=255).contains(&address[0])
+}
+
+fn is_subnet_directed_broadcast(address: [u8; 4], netmask: [u8; 4]) -> bool {
+    let host_mask = !ipv4_as_u32(netmask);
+    host_mask != 0 && ipv4_as_u32(address) & host_mask == host_mask
 }
 
 fn ipv4_as_u32(address: [u8; 4]) -> u32 {

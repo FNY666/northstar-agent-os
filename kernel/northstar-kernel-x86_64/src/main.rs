@@ -146,6 +146,8 @@ const SYS_NET_DHCP: u64 = 25;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_DNS_RESOLVE_A: u64 = 26;
 #[cfg(northstar_fat16_boot)]
+const SYS_NET_ROUTE_STATUS: u64 = 27;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -5067,6 +5069,18 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else {
                 frame.rax = os_network::resolve_a(index, frame.rdi) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_ROUTE_STATUS => {
+            if !os_root_shell_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_ROUTE_STATUS_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" reason=not_os_root_shell\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::route_status() as u64;
             }
             frame as *mut TrapFrame
         }

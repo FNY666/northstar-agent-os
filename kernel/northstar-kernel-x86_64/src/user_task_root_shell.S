@@ -32,7 +32,7 @@ shell_read_line:
     jz shell_prompt
 
     cmpq $4, %r12
-    jne check_dns_prefix
+    jne check_route_command
     leaq input_buffer(%rip), %rdi
     leaq help_literal(%rip), %rsi
     movq $4, %rcx
@@ -45,12 +45,12 @@ shell_read_line:
     je list_files
 check_dhcp_command:
     cmpq $4, %r12
-    jne check_dns_prefix
+    jne check_route_command
     leaq input_buffer(%rip), %rdi
     leaq dhcp_literal(%rip), %rsi
     movq $4, %rcx
     repe cmpsb
-    jne check_dns_prefix
+    jne check_route_command
     movq $25, %rax
     int $0x80
     testq %rax, %rax
@@ -64,6 +64,21 @@ check_dhcp_command:
     cmpq $-2, %rax
     je ping_denied
     jmp dhcp_error
+check_route_command:
+    cmpq $5, %r12
+    jne check_dns_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq route_literal(%rip), %rsi
+    movq $5, %rcx
+    repe cmpsb
+    jne check_dns_prefix
+    movq $27, %rax
+    int $0x80
+    testq %rax, %rax
+    jz shell_prompt
+    cmpq $-2, %rax
+    je ping_denied
+    jmp ping_io_error
 check_dns_prefix:
     cmpq $3, %r12
     jb check_ping_prefix
@@ -815,12 +830,14 @@ dns_literal:
     .ascii "dns"
 dhcp_literal:
     .ascii "dhcp"
+route_literal:
+    .ascii "route"
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT\r\n"
-    .ascii "Network starts at 192.0.2.0/24; dhcp obtains a lease and DNS server. DNS resolves direct A records over UDP; routing/TCP/IPv6 are not implemented.\r\n"
-    .ascii "ping/UDP support same-subnet peers and UDP broadcast; gateway forwarding is not implemented.\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT\r\n"
+    .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
+    .ascii "IPv4 uses one connected subnet and an optional DHCP default gateway; DNS is A/UDP only. TCP and IPv6 are not implemented.\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_len, .-help_text
@@ -920,7 +937,7 @@ ping_no_device_text:
     .ascii "error: no network device is available\r\n"
 .set ping_no_device_text_len, .-ping_no_device_text
 ping_same_link_text:
-    .ascii "error: ping supports only unicast peers on the configured subnet; no routing\r\n"
+    .ascii "error: no IPv4 route to destination (run dhcp for a default gateway)\r\n"
 .set ping_same_link_text_len, .-ping_same_link_text
 ping_invalid_address_text:
     .ascii "error: invalid IPv4 address\r\n"
@@ -950,7 +967,7 @@ udp_timeout_text:
     .ascii "error: UDP peer or receive timed out\r\n"
 .set udp_timeout_text_len, .-udp_timeout_text
 udp_unreachable_text:
-    .ascii "error: UDP supports only peers on the configured subnet or broadcast; no routing\r\n"
+    .ascii "error: no IPv4 route to destination (run dhcp for a default gateway)\r\n"
 .set udp_unreachable_text_len, .-udp_unreachable_text
 udp_too_large_text:
     .ascii "error: UDP payload exceeds the bounded IPv4/MTU limit\r\n"
@@ -995,7 +1012,7 @@ dns_protocol_text:
     .ascii "error: DNS response was malformed or used an unsupported response code\r\n"
 .set dns_protocol_text_len, .-dns_protocol_text
 dns_unreachable_text:
-    .ascii "error: DNS server is off-link; gateway routing is not implemented\r\n"
+    .ascii "error: no IPv4 route to DNS server (run dhcp for a default gateway)\r\n"
 .set dns_unreachable_text_len, .-dns_unreachable_text
 dns_invalid_name_text:
     .ascii "error: invalid DNS hostname (ASCII letters, digits and hyphens only)\r\n"

@@ -452,6 +452,7 @@ fn network_test_error(error: NetworkTestError) -> ! {
             crate::network::ProtocolError::UdpChecksum => b"udp_checksum",
             crate::network::ProtocolError::OutputBufferTooSmall => b"output_small",
             crate::network::ProtocolError::ArpCacheMiss => b"arp_cache_miss",
+            crate::network::ProtocolError::NetworkUnreachable => b"network_unreachable",
             crate::network::ProtocolError::PayloadTooLarge => b"payload_oversize",
         }),
     }

@@ -977,3 +977,107 @@ fn dynamic_ipv4_configuration_updates_subnet_broadcast_and_clears_old_arp() {
         network::FrameKind::DhcpDatagram
     );
 }
+
+#[test]
+fn ipv4_route_uses_dhcp_gateway_mac_without_rewriting_destination_ip() {
+    let client_mac = [0x52, 0x54, 0, 0x12, 0x34, 4];
+    let gateway_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let on_link_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let address = [10, 55, 0, 100];
+    let gateway = [10, 55, 0, 1];
+    let on_link = [10, 55, 0, 2];
+    let remote = [198, 51, 100, 42];
+    let mut stack = network::NetworkStack::new(client_mac, [192, 0, 2, 1]);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+
+    assert_eq!(
+        stack.route_next_hop(remote),
+        Err(network::ProtocolError::NetworkUnreachable)
+    );
+    stack.configure_ipv4(address, [255, 255, 255, 0], Some(gateway));
+    assert_eq!(stack.route_next_hop(on_link), Ok(on_link));
+    assert_eq!(stack.route_next_hop(remote), Ok(gateway));
+    for unroutable in [
+        address,
+        [10, 55, 0, 0],
+        [10, 55, 0, 255],
+        [198, 51, 100, 255],
+    ] {
+        assert_eq!(
+            stack.route_next_hop(unroutable),
+            Err(network::ProtocolError::NetworkUnreachable)
+        );
+    }
+    assert_eq!(
+        stack.route_next_hop([224, 0, 0, 1]),
+        Err(network::ProtocolError::NetworkUnreachable)
+    );
+
+    stack
+        .process_frame(
+            &valid_arp(1, gateway_mac, gateway, [0; 6], address),
+            &mut output,
+        )
+        .unwrap();
+    stack
+        .process_frame(
+            &valid_arp(1, on_link_mac, on_link, [0; 6], address),
+            &mut output,
+        )
+        .unwrap();
+
+    let length = stack
+        .build_echo_request(remote, 0x4e53, 7, b"routed-echo", &mut output)
+        .unwrap();
+    let ethernet = network::parse_ethernet_header(&output[..length]).unwrap();
+    assert_eq!(
+        (ethernet.destination, ethernet.source),
+        (gateway_mac, client_mac)
+    );
+    let ip = network::parse_ipv4_packet(&output[14..length]).unwrap();
+    assert_eq!((ip.source, ip.destination), (address, remote));
+    assert_eq!(network::internet_checksum(&output[14..34]), 0);
+    assert_eq!(network::internet_checksum(ip.payload), 0);
+
+    let length = stack
+        .build_udp_datagram(remote, 12000, 9000, b"routed-udp", &mut output)
+        .unwrap();
+    let ethernet = network::parse_ethernet_header(&output[..length]).unwrap();
+    assert_eq!(
+        (ethernet.destination, ethernet.source),
+        (gateway_mac, client_mac)
+    );
+    let ip = network::parse_ipv4_packet(&output[14..length]).unwrap();
+    assert_eq!((ip.source, ip.destination), (address, remote));
+    assert_eq!(network::internet_checksum(&output[14..34]), 0);
+    assert_eq!(
+        network::parse_udp_packet(ip.source, ip.destination, ip.payload)
+            .unwrap()
+            .payload,
+        b"routed-udp"
+    );
+
+    let length = stack
+        .build_echo_request(on_link, 0x4e53, 8, b"direct-echo", &mut output)
+        .unwrap();
+    let ethernet = network::parse_ethernet_header(&output[..length]).unwrap();
+    assert_eq!(ethernet.destination, on_link_mac);
+    let ip = network::parse_ipv4_packet(&output[14..length]).unwrap();
+    assert_eq!(ip.destination, on_link);
+}
+
+#[test]
+fn ipv4_route_without_gateway_keeps_on_link_and_broadcast_paths_only() {
+    let mut stack = network::NetworkStack::new([0x52, 0x54, 0, 0x12, 0x34, 4], [10, 55, 0, 100]);
+    stack.configure_ipv4([10, 55, 0, 100], [255, 255, 255, 0], None);
+    assert_eq!(stack.route_next_hop([10, 55, 0, 2]), Ok([10, 55, 0, 2]));
+    assert_eq!(
+        stack.route_next_hop([198, 51, 100, 42]),
+        Err(network::ProtocolError::NetworkUnreachable)
+    );
+    stack.configure_ipv4([10, 55, 0, 100], [255, 255, 255, 0], Some([10, 55, 1, 1]));
+    assert_eq!(
+        stack.route_next_hop([198, 51, 100, 42]),
+        Err(network::ProtocolError::NetworkUnreachable)
+    );
+}
