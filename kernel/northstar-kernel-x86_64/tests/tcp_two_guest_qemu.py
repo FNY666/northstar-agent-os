@@ -566,7 +566,7 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         "server segmented echo completion and cumulative ACK",
     )
     assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=" + expected + b" close=fin_ack_fin_ack", "Northstar TCP server FIN close")
-    assert_contains(server_output, b"TCP server echoed one connection and closed", "OS_ROOT shell server completion")
+    assert_contains(server_output, b"TCP server completed requested peers and closed", "OS_ROOT shell server completion")
 
     client_limit = advertised_window or 64
     client_segments = audit_data_stream(
@@ -589,7 +589,7 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
     if corrupt_syn:
         assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_DROP reason=checksum", "server rejected a corrupt SYN checksum")
     if second_syn:
-        assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_REJECT reason=busy_one_connection", "server reset a second connection while busy")
+        assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_REJECT reason=backlog_full", "server reset a second connection while its one-slot backlog was full")
     if drop_synacks:
         if relay.dropped_synacks != drop_synacks:
             raise RuntimeError(f"relay dropped {relay.dropped_synacks} SYN-ACKs; expected {drop_synacks}")

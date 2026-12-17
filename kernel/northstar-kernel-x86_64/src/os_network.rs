@@ -68,7 +68,6 @@ static mut DNS_QUERY_SERVER: [u8; 4] = [0; 4];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TcpState {
     Closed,
-    Listen,
     SynSent,
     SynReceived,
     Established,
@@ -118,6 +117,11 @@ struct TcpControlBlock {
     received_payload: [u8; tcp::MAX_STREAM_BYTES],
     message_ready: bool,
     peer_fin: bool,
+    server_echo_offset: usize,
+    server_echo_segments: usize,
+    server_rx_reported: bool,
+    server_tx_reported: bool,
+    last_activity_poll: u32,
     failure: Option<TcpFailure>,
 }
 
@@ -150,6 +154,11 @@ impl TcpControlBlock {
             received_payload: [0; tcp::MAX_STREAM_BYTES],
             message_ready: false,
             peer_fin: false,
+            server_echo_offset: 0,
+            server_echo_segments: 0,
+            server_rx_reported: false,
+            server_tx_reported: false,
+            last_activity_poll: 0,
             failure: None,
         }
     }
@@ -180,8 +189,12 @@ static mut PENDING_UDP: PendingUdpDatagram = PendingUdpDatagram {
 pub fn initialize(result: &Result<Option<DeviceInfo>, e1000::Error>) {
     match result {
         Ok(Some(info)) => {
-            let local_ip = if info.mac[..5] == [0x52, 0x54, 0x00, 0x12, 0x34] && info.mac[5] == 2 {
-                [192, 0, 2, 2]
+            let local_ip = if info.mac[..5] == [0x52, 0x54, 0x00, 0x12, 0x34] {
+                match info.mac[5] {
+                    2 => [192, 0, 2, 2],
+                    3 => [192, 0, 2, 3],
+                    _ => [192, 0, 2, 1],
+                }
             } else {
                 [192, 0, 2, 1]
             };
@@ -705,7 +718,6 @@ enum TcpWaitCondition {
     State(TcpState),
     PendingClear,
     Window(usize),
-    MessageReady,
     PeerFin,
 }
 
@@ -891,7 +903,6 @@ fn tcp_wait_for(condition: TcpWaitCondition) -> Result<(), TcpFailure> {
                 TcpWaitCondition::State(state) => connection.state == state,
                 TcpWaitCondition::PendingClear => !connection.pending,
                 TcpWaitCondition::Window(bytes) => connection.peer_window as usize >= bytes,
-                TcpWaitCondition::MessageReady => connection.message_ready,
                 TcpWaitCondition::PeerFin => connection.peer_fin,
             };
             (connection.failure, ready)
@@ -990,7 +1001,7 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
 }
 
 fn tcp_service_frame(frame_length: usize) {
-    if unsafe { (*addr_of!(TCP_CONNECTION)).server_side } {
+    if tcp_server::is_active() {
         tcp_server::service_frame(frame_length);
         return;
     }

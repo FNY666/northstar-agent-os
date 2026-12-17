@@ -48,3 +48,4 @@ PY
 python3 "$ROOT/tests/root_shell_routing_qemu.py" "$QEMU" "$BUILD_DIR"
 python3 "$ROOT/tests/tcp_qemu_peer.py" "$QEMU" "$BUILD_DIR"
 python3 "$ROOT/tests/tcp_two_guest_qemu.py" "$QEMU" "$BUILD_DIR"
+python3 "$ROOT/tests/tcp_three_guest_qemu.py" "$QEMU" "$BUILD_DIR"

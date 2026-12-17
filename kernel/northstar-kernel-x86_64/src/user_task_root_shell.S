@@ -1004,7 +1004,7 @@ route_literal:
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
@@ -1178,10 +1178,10 @@ tcp_echo_io_error_text:
     .ascii "error: TCP network device I/O failed\r\n"
 .set tcp_echo_io_error_text_len, .-tcp_echo_io_error_text
 tcp_serve_success_text:
-    .ascii "TCP server echoed one connection and closed\r\n"
+    .ascii "TCP server completed requested peers and closed\r\n"
 .set tcp_serve_success_text_len, .-tcp_serve_success_text
 tcp_serve_usage_text:
-    .ascii "usage: tcp-serve PORT (one connection, up to 512 bytes; MSS 64)\r\n"
+    .ascii "usage: tcp-serve PORT [PEERS 1|2] (fixed two-slot maximum; each stream up to 512 bytes, MSS 64)\r\n"
 .set tcp_serve_usage_text_len, .-tcp_serve_usage_text
 tcp_serve_no_device_text:
     .ascii "error: TCP network device is unavailable\r\n"

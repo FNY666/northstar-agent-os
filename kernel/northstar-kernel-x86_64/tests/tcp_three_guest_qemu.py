@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""Exercise two concurrent Northstar TCP peers in three real QEMU guests.
+
+The test switch only forwards Ethernet frames and applies explicit fault probes;
+it does not route IP or terminate TCP.
+"""
+from __future__ import annotations
+import json
+import shutil
+import socket
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+QEMU, BUILD_DIR_S = sys.argv[1:]
+BUILD_DIR = Path(BUILD_DIR_S)
+IMAGE = BUILD_DIR / "northstar-kernel.img"
+DISK = BUILD_DIR / "northstar-fat16-root.img"
+RUNS = BUILD_DIR / "tcp-three-guest-qemu"
+RUNS.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(TESTS))
+sys.argv = [str(TESTS / "root_shell_network_qemu.py"), QEMU, str(BUILD_DIR)]
+import root_shell_network_qemu as shell  # noqa: E402
+
+SERVER_IP = "192.0.2.2"
+CLIENT_A_IP = "192.0.2.1"
+CLIENT_B_IP = "192.0.2.3"
+SERVER_MAC = bytes.fromhex("525400123402")
+CLIENT_A_MAC = bytes.fromhex("525400123401")
+CLIENT_B_MAC = bytes.fromhex("525400123403")
+THIRD_PROBE_PORT = 45_678
+THIRD_PROBE_SEQUENCE = 0x1357_2468
+
+
+def checksum(data: bytes) -> int:
+    if len(data) & 1:
+        data += b"\x00"
+    total = sum((data[i] << 8) | data[i + 1] for i in range(0, len(data), 2))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def tcp_view(frame: bytes):
+    if len(frame) < 54 or frame[12:14] != b"\x08\x00":
+        return None
+    ip = 14
+    ihl = (frame[ip] & 0x0F) * 4
+    tcp = ip + ihl
+    ip_len = int.from_bytes(frame[ip + 2:ip + 4], "big")
+    if ihl < 20 or ip_len < ihl + 20 or len(frame) < tcp + 20 or frame[ip + 9] != 6:
+        return None
+    tcp_len = ip_len - ihl
+    hdr_len = (frame[tcp + 12] >> 4) * 4
+    if hdr_len < 20 or tcp_len < hdr_len:
+        return None
+    return ip, ihl, tcp, tcp_len, hdr_len
+
+
+def metadata(frame: bytes):
+    view = tcp_view(frame)
+    if view is None:
+        return None
+    ip, _, tcp, tcp_len, hdr = view
+    return {
+        "source_ip": socket.inet_ntoa(frame[ip + 12:ip + 16]),
+        "destination_ip": socket.inet_ntoa(frame[ip + 16:ip + 20]),
+        "source_port": int.from_bytes(frame[tcp:tcp + 2], "big"),
+        "destination_port": int.from_bytes(frame[tcp + 2:tcp + 4], "big"),
+        "sequence": int.from_bytes(frame[tcp + 4:tcp + 8], "big"),
+        "acknowledgement": int.from_bytes(frame[tcp + 8:tcp + 12], "big"),
+        "flags": frame[tcp + 13],
+        "window": int.from_bytes(frame[tcp + 14:tcp + 16], "big"),
+        "payload": bytes(frame[tcp + hdr:tcp + tcp_len]),
+    }
+
+
+def rewrite(frame: bytes, *, source_port: int | None = None,
+            sequence: int | None = None, acknowledgement: int | None = None,
+            flags: int | None = None) -> bytes:
+    changed = bytearray(frame)
+    view = tcp_view(changed)
+    if view is None:
+        raise ValueError("cannot rewrite non-TCP frame")
+    tcp = view[2]
+    if source_port is not None:
+        changed[tcp:tcp + 2] = source_port.to_bytes(2, "big")
+    if sequence is not None:
+        changed[tcp + 4:tcp + 8] = (sequence & 0xFFFFFFFF).to_bytes(4, "big")
+    if acknowledgement is not None:
+        changed[tcp + 8:tcp + 12] = (acknowledgement & 0xFFFFFFFF).to_bytes(4, "big")
+    if flags is not None:
+        changed[tcp + 13] = flags
+    ip, _, tcp, tcp_len, _ = view
+    changed[tcp + 16:tcp + 18] = b"\x00\x00"
+    pseudo = bytes(changed[ip + 12:ip + 20]) + b"\x00\x06" + tcp_len.to_bytes(2, "big")
+    value = checksum(pseudo + bytes(changed[tcp:tcp + tcp_len]))
+    changed[tcp + 16:tcp + 18] = value.to_bytes(2, "big")
+    return bytes(changed)
+
+
+def make_tcp_frame(source_ip: str, destination_ip: str, source_mac: bytes,
+                   destination_mac: bytes, source_port: int, destination_port: int,
+                   sequence: int, acknowledgement: int, flags: int) -> bytes:
+    src = socket.inet_aton(source_ip)
+    dst = socket.inet_aton(destination_ip)
+    tcp = bytearray(20)
+    struct.pack_into("!HHII", tcp, 0, source_port, destination_port,
+                     sequence & 0xFFFFFFFF, acknowledgement & 0xFFFFFFFF)
+    tcp[12] = 5 << 4
+    tcp[13] = flags
+    struct.pack_into("!H", tcp, 14, 512)
+    pseudo = src + dst + struct.pack("!BBH", 0, 6, len(tcp))
+    struct.pack_into("!H", tcp, 16, checksum(pseudo + tcp))
+    ip = bytearray(20)
+    ip[0] = 0x45
+    struct.pack_into("!H", ip, 2, 40)
+    struct.pack_into("!H", ip, 6, 0x4000)
+    ip[8] = 64
+    ip[9] = 6
+    ip[12:16] = src
+    ip[16:20] = dst
+    struct.pack_into("!H", ip, 10, checksum(ip))
+    frame = destination_mac + source_mac + struct.pack("!H", 0x0800) + ip + tcp
+    return frame + bytes(max(0, 60 - len(frame)))
+
+
+class EthernetSwitch:
+    """Three-port L2-only frame forwarder with explicit test fault controls."""
+    def __init__(self):
+        self.listeners = []
+        for _ in range(3):
+            listener = socket.socket()
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(0.2)
+            self.listeners.append(listener)
+        self.ports = [item.getsockname()[1] for item in self.listeners]
+        self.peers: list[socket.socket | None] = [None, None, None]
+        self.send_locks = [threading.Lock() for _ in range(3)]
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.threads = [threading.Thread(target=self._accept, args=(i,), daemon=True)
+                        for i in range(3)]
+        self.pumps_started = False
+        self.events = []
+        self.hold_client_sides: set[int] = set()
+        self.held_client_frames: list[tuple[int, bytes]] = []
+        self.hold_server_ips: set[str] = set()
+        self.held_server_frames: list[tuple[str, bytes]] = []
+        self.attack_stream = False
+        self.attack_clones_sent = False
+        self.drop_sequence: int | None = None
+        self.dropped_data = 0
+        self.bad_ack_enabled = False
+        self.bad_ack_sent = False
+        self.server_data_end: dict[tuple[str, int], int] = {}
+        self.syn_isn: dict[tuple[str, int], int] = {}
+        self.client_isn: dict[tuple[str, int], int] = {}
+        for thread in self.threads:
+            thread.start()
+
+    def _accept(self, side: int):
+        while not self.stop_event.is_set():
+            try:
+                peer, _ = self.listeners[side].accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            peer.settimeout(None)
+            with self.lock:
+                self.peers[side] = peer
+                if all(item is not None for item in self.peers) and not self.pumps_started:
+                    self.pumps_started = True
+                    for source in range(3):
+                        thread = threading.Thread(target=self._pump, args=(source,), daemon=True)
+                        self.threads.append(thread)
+                        thread.start()
+            return
+
+    @staticmethod
+    def _read_exact(peer: socket.socket, length: int) -> bytes | None:
+        data = bytearray()
+        while len(data) < length:
+            part = peer.recv(length - len(data))
+            if not part:
+                return None
+            data.extend(part)
+        return bytes(data)
+
+    def _pump(self, source: int):
+        peer = self.peers[source]
+        if peer is None:
+            return
+        try:
+            while not self.stop_event.is_set():
+                prefix = self._read_exact(peer, 4)
+                if prefix is None:
+                    return
+                size = struct.unpack("!I", prefix)[0]
+                if not 14 <= size <= 1518:
+                    raise RuntimeError(f"invalid Ethernet frame length {size}")
+                frame = self._read_exact(peer, size)
+                if frame is None:
+                    return
+                meta = metadata(frame)
+                if meta is not None and meta["payload"]:
+                    with self.lock:
+                        if source in self.hold_client_sides:
+                            self.held_client_frames.append((source, frame))
+                            continue
+                        if source == 0 and meta["destination_ip"] in self.hold_server_ips:
+                            self.held_server_frames.append((meta["destination_ip"], frame))
+                            continue
+                self._route(source, frame)
+        except (OSError, RuntimeError):
+            if not self.stop_event.is_set():
+                raise
+
+    def _record(self, source: int, frame: bytes, *, forwarded: bool, injected: bool = False):
+        meta = metadata(frame)
+        if meta is None:
+            return
+        with self.lock:
+            self.events.append({"source_side": source, "forwarded": forwarded,
+                                "injected": injected, **meta})
+
+    def _forward(self, source: int, frame: bytes, *, injected: bool = False):
+        self._record(source, frame, forwarded=True, injected=injected)
+        packet = struct.pack("!I", len(frame)) + frame
+        for destination in range(3):
+            if destination == source:
+                continue
+            target = self.peers[destination]
+            if target is None:
+                continue
+            with self.send_locks[destination]:
+                target.sendall(packet)
+
+    def _route(self, source: int, frame: bytes, *, injected: bool = False):
+        meta = metadata(frame)
+        if meta is None:
+            self._forward(source, frame, injected=injected)
+            return
+        with self.lock:
+            if source in (1, 2) and meta["flags"] & 0x02 and not meta["flags"] & 0x10:
+                self.client_isn[(meta["source_ip"], meta["source_port"])] = meta["sequence"]
+            if source == 0 and meta["flags"] & 0x12 == 0x12:
+                self.syn_isn[(meta["destination_ip"], meta["destination_port"])] = meta["sequence"]
+            if source == 0 and meta["payload"]:
+                key = (meta["destination_ip"], meta["destination_port"])
+                self.server_data_end[key] = (meta["sequence"] + len(meta["payload"])) & 0xFFFFFFFF
+
+            if (self.attack_stream and source == 1 and meta["payload"]
+                    and not self.attack_clones_sent):
+                self.attack_clones_sent = True
+                self.drop_sequence = (meta["sequence"] + 128) & 0xFFFFFFFF
+                wrong_tuple = rewrite(frame, source_port=(meta["source_port"] + 1000) & 0xFFFF)
+                wrong_sequence = rewrite(
+                    frame, sequence=meta["sequence"] + len(meta["payload"]) + 1,
+                )
+                self._forward(source, wrong_tuple, injected=True)
+                self._forward(source, wrong_sequence, injected=True)
+
+            if (source == 1 and meta["payload"] and self.drop_sequence is not None
+                    and meta["sequence"] == self.drop_sequence and self.dropped_data == 0):
+                self.dropped_data += 1
+                self._record(source, frame, forwarded=False)
+                return
+
+            if (self.bad_ack_enabled and source == 1 and not meta["payload"]
+                    and meta["flags"] & 0x10 and not meta["flags"] & 0x05
+                    and not self.bad_ack_sent):
+                end = self.server_data_end.get((CLIENT_A_IP, meta["source_port"]))
+                if end is not None and meta["acknowledgement"] == end:
+                    self.bad_ack_sent = True
+                    invalid_ack = rewrite(frame, acknowledgement=end + 1)
+                    self._forward(source, invalid_ack, injected=True)
+
+        self._forward(source, frame, injected=injected)
+
+    def release_client_frames(self):
+        with self.lock:
+            held = list(self.held_client_frames)
+            self.held_client_frames.clear()
+            self.hold_client_sides.clear()
+        for side, frame in held:
+            self._route(side, frame)
+
+    def release_server_ip(self, destination_ip: str):
+        with self.lock:
+            self.hold_server_ips.discard(destination_ip)
+            ready = [(ip, frame) for ip, frame in self.held_server_frames if ip == destination_ip]
+            self.held_server_frames = [item for item in self.held_server_frames if item[0] != destination_ip]
+        for _, frame in ready:
+            self._route(0, frame)
+
+    def inject_third_syn(self, server_port: int):
+        frame = make_tcp_frame(
+            CLIENT_B_IP, SERVER_IP, CLIENT_B_MAC, SERVER_MAC,
+            THIRD_PROBE_PORT, server_port, THIRD_PROBE_SEQUENCE, 0, 0x02,
+        )
+        self._forward(2, frame, injected=True)
+
+    def wait_backlog_reset(self, server_port: int, timeout: float = 5):
+        expected_ack = (THIRD_PROBE_SEQUENCE + 1) & 0xFFFFFFFF
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                reset = next((event for event in self.events
+                              if event["source_ip"] == SERVER_IP
+                              and event["destination_ip"] == CLIENT_B_IP
+                              and event["source_port"] == server_port
+                              and event["destination_port"] == THIRD_PROBE_PORT
+                              and event["flags"] & 0x14 == 0x14
+                              and event["acknowledgement"] == expected_ack
+                              and not event["injected"]), None)
+            if reset is not None:
+                return reset
+            time.sleep(0.02)
+        raise TimeoutError("server did not emit the expected RST/ACK for a full listener")
+
+    def wait_held(self, *, client_count: int = 0, client_sides: set[int] | None = None,
+                  server_ips: set[str] | None = None, timeout: float = 20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                held_sides = {side for side, _ in self.held_client_frames}
+                clients_ready = (len(self.held_client_frames) >= client_count
+                                 and (not client_sides or client_sides.issubset(held_sides)))
+                destinations = {ip for ip, _ in self.held_server_frames}
+                servers_ready = not server_ips or server_ips.issubset(destinations)
+            if clients_ready and servers_ready:
+                return
+            time.sleep(0.02)
+        with self.lock:
+            raise TimeoutError(
+                f"relay hold timeout: client_frames={len(self.held_client_frames)} "
+                f"server_ips={[ip for ip, _ in self.held_server_frames]}"
+            )
+
+    def release_rst_from_client_a(self):
+        with self.lock:
+            item = next(((side, frame) for side, frame in self.held_client_frames
+                         if side == 1 and (metadata(frame) or {}).get("payload")), None)
+            if item is None:
+                raise RuntimeError("no held client-A payload frame to convert to RST")
+            self.held_client_frames.remove(item)
+            self.hold_client_sides.discard(1)
+            meta = metadata(item[1])
+            server_isn = self.syn_isn.get((CLIENT_A_IP, meta["source_port"]))
+            if server_isn is None:
+                raise RuntimeError("missing server SYN-ACK sequence for client A")
+            client_expected = meta["sequence"]
+        reset = rewrite(item[1], flags=(meta["flags"] | 0x04))
+        self._forward(1, reset, injected=True)
+        reply = make_tcp_frame(
+            SERVER_IP, CLIENT_A_IP, SERVER_MAC, CLIENT_A_MAC,
+            meta["destination_port"], meta["source_port"],
+            server_isn + 1, client_expected, 0x14,
+        )
+        self._forward(0, reply, injected=True)
+
+    def release_remaining_client_frames(self):
+        with self.lock:
+            held = list(self.held_client_frames)
+            self.held_client_frames.clear()
+            self.hold_client_sides.clear()
+        for side, frame in held:
+            self._route(side, frame)
+
+    def close(self):
+        self.stop_event.set()
+        for listener in self.listeners:
+            try:
+                listener.close()
+            except OSError:
+                pass
+        for peer in self.peers:
+            if peer is not None:
+                try:
+                    peer.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    peer.close()
+                except OSError:
+                    pass
+
+
+def patterned(byte: int, count: int = 512) -> str:
+    return (bytes((byte,)) * count).decode("ascii")
+
+
+def wait_marker(node, marker: bytes, cursor: int, seconds: float = 30):
+    return shell.wait_for(node[0], node[2], marker, cursor, seconds)
+
+
+def wait_two_markers(node, marker: bytes, cursor: int, seconds: float = 40):
+    cursor, output = wait_marker(node, marker, cursor, seconds)
+    cursor, output = wait_marker(node, marker, cursor, seconds)
+    return cursor, output
+
+
+def launch_three(cases: Path, relay: EthernetSwitch):
+    nodes = []
+    configs = [
+        ("server", 2, 0),
+        ("client-a", 1, 1),
+        ("client-b", 3, 2),
+    ]
+    for name, suffix, side in configs:
+        disk = cases / f"{name}-fat16.img"
+        image = cases / f"{name}-boot.img"
+        shutil.copyfile(DISK, disk)
+        shutil.copyfile(IMAGE, image)
+        nodes.append(shell.launch(
+            cases / f"{name}.serial", cases / f"{name}.qmp", disk, image,
+            ["-netdev", f"socket,id=net0,connect=127.0.0.1:{relay.ports[side]}",
+             "-device", f"e1000,netdev=net0,mac=52:54:00:12:34:{suffix:02x}"],
+        ))
+    for proc, qmp, _ in nodes:
+        shell.qmp_call(qmp, "cont")
+    cursors = [shell.wait_shell(node[0], node[2]) for node in nodes]
+    return nodes, cursors
+
+
+def audit_stream(relay: EthernetSwitch, source_ip: str, destination_ip: str,
+                 port: int, expected: bytes):
+    with relay.lock:
+        events = list(relay.events)
+    selected = [event for event in events
+                if event["source_ip"] == source_ip
+                and event["destination_ip"] == destination_ip
+                and (event["source_port"] == port if source_ip == SERVER_IP
+                     else event["destination_port"] == port)
+                and event["payload"] and event["forwarded"] and not event["injected"]]
+    unique = []
+    seen = set()
+    for event in selected:
+        if event["sequence"] not in seen:
+            seen.add(event["sequence"])
+            unique.append(event)
+    actual = b"".join(event["payload"] for event in unique)
+    if actual != expected:
+        raise RuntimeError(
+            f"stream {source_ip}->{destination_ip}:{port} mismatch {len(actual)} != {len(expected)}"
+        )
+    if not unique or any(len(item["payload"]) > 64 for item in unique):
+        raise RuntimeError("stream missing or exceeded the 64-byte MSS")
+    seq = unique[0]["sequence"]
+    boundaries = set()
+    for item in unique:
+        if item["sequence"] != seq:
+            raise RuntimeError("stream sequence boundaries were not contiguous")
+        seq = (seq + len(item["payload"])) & 0xFFFFFFFF
+        boundaries.add(seq)
+    receiver_acks = [event for event in events
+                     if event["source_ip"] == destination_ip
+                     and event["destination_ip"] == source_ip
+                     and (event["source_port"] == port if destination_ip == SERVER_IP
+                          else event["destination_port"] == port)
+                     and event["flags"] & 0x10]
+    acknowledged = {item["acknowledgement"] for item in receiver_acks}
+    if boundaries - acknowledged:
+        raise RuntimeError(f"missing cumulative ACK boundaries: {sorted(boundaries - acknowledged)}")
+    return [len(item["payload"]) for item in unique]
+
+
+def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
+    server, client_a, client_b = nodes
+    c_server, c_a, c_b = cursors
+    port = 8080
+    payload_a = patterned(ord("a")).encode()
+    payload_b = patterned(ord("b")).encode()
+    relay.hold_client_sides = {1, 2}
+    relay.hold_server_ips = {CLIENT_A_IP, CLIENT_B_IP}
+    relay.attack_stream = True
+    relay.bad_ack_enabled = True
+
+    shell.type_text(server[1], f"tcp-serve {port} 2\n")
+    c_server, listen = wait_marker(server, b"NORTHSTAR_NET_TCP_LISTEN", c_server, 15)
+    shell.assert_contains(listen, b"max_connections=2 requested_peers=2", "two-slot OS_ROOT listener")
+    shell.type_text(client_a[1], f"tcp-echo {SERVER_IP} {port} {payload_a.decode()}")
+    shell.type_text(client_b[1], f"tcp-echo {SERVER_IP} {port} {payload_b.decode()}")
+    shell.type_text(client_a[1], "\n")
+    c_server, _ = wait_marker(
+        server, b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established", c_server, 20,
+    )
+    shell.type_text(client_b[1], "\n")
+    c_server, _ = wait_marker(
+        server, b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established", c_server, 20,
+    )
+    relay.wait_held(client_count=2, client_sides={1, 2})
+
+    # The two real OS clients occupy both slots; a separate raw SYN probe from
+    # this L2-only switch verifies that the fixed backlog rejects a third tuple.
+    relay.inject_third_syn(port)
+    c_server, full_output = wait_marker(
+        server, b"NORTHSTAR_NET_TCP_SERVER_REJECT reason=backlog_full", c_server, 15,
+    )
+    shell.assert_contains(full_output, b"reason=backlog_full",
+                          "third SYN probe was reset while both Northstar peer slots were occupied")
+    relay.wait_backlog_reset(port)
+
+    relay.release_client_frames()
+    c_server, _ = wait_two_markers(
+        server, b"NORTHSTAR_NET_TCP_SERVER_RX bytes=512", c_server, 60,
+    )
+    relay.wait_held(server_ips={CLIENT_A_IP, CLIENT_B_IP}, timeout=20)
+
+    # Let peer A complete its FIN close while peer B's echo response is held.
+    relay.release_server_ip(CLIENT_A_IP)
+    c_a, output_a = wait_marker(
+        client_a, b"TCP echo verified and connection closed", c_a, 150,
+    )
+    c_a, output_a = wait_marker(client_a, b"northstar# ", c_a, 15)
+    c_server, server_after_a = wait_marker(
+        server, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=512", c_server, 30,
+    )
+    if b"TCP echo verified and connection closed" in shell.serial_bytes(client_b[2])[c_b:]:
+        raise RuntimeError("peer B closed before its held response was released")
+    relay.release_server_ip(CLIENT_B_IP)
+    c_b, output_b = wait_marker(
+        client_b, b"TCP echo verified and connection closed", c_b, 150,
+    )
+    c_b, output_b = wait_marker(client_b, b"northstar# ", c_b, 15)
+    c_server, output_server = wait_marker(
+        server, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=512", c_server, 60,
+    )
+    c_server, output_server = wait_marker(server, b"northstar# ", c_server, 15)
+
+    for output, payload, label in ((output_a, payload_a, "peer A"),
+                                   (output_b, payload_b, "peer B")):
+        shell.assert_contains(output, b"NORTHSTAR_NET_TCP_RX bytes=512 checksum=valid sequence=contiguous",
+                              f"{label} exact echoed stream validation")
+        shell.assert_contains(output, b"TCP echo response: " + payload,
+                              f"{label} received its own distinct payload")
+    client_a_segments = audit_stream(relay, CLIENT_A_IP, SERVER_IP, port, payload_a)
+    client_b_segments = audit_stream(relay, CLIENT_B_IP, SERVER_IP, port, payload_b)
+    echo_a_segments = audit_stream(relay, SERVER_IP, CLIENT_A_IP, port, payload_a)
+    echo_b_segments = audit_stream(relay, SERVER_IP, CLIENT_B_IP, port, payload_b)
+    if relay.dropped_data != 1:
+        raise RuntimeError(f"expected exactly one client-A dropped segment, got {relay.dropped_data}")
+    shell.assert_contains(output_a, b"NORTHSTAR_NET_TCP_RETRANSMIT retry=1 flags=16",
+                          "client A retransmitted its deliberately lost segment")
+    shell.assert_contains(output_server, b"reason=out_of_order", "server rejected wrong-sequence probe")
+    shell.assert_contains(output_server, b"reason=acknowledgement", "server rejected wrong-ACK probe")
+    shell.assert_contains(output_server, b"reason=connection_tuple", "server rejected wrong-tuple probe")
+    shell.assert_contains(full_output, b"reason=backlog_full", "third connection was rejected at capacity")
+    shell.assert_contains(server_after_a, b"close=fin_ack_fin_ack", "peer A completed FIN while peer B stayed open")
+    if not relay.bad_ack_sent:
+        raise RuntimeError("wrong-ACK probe did not reach the active peer tuple")
+    print(
+        "PASS: three Northstar QEMU guests; two simultaneous distinct 512-byte streams "
+        f"client_segments={client_a_segments}/{client_b_segments} "
+        f"echo_segments={echo_a_segments}/{echo_b_segments}; loss/retransmit, wrong tuple/sequence/ACK, "
+        "backlog-full third SYN and independent FIN close verified"
+    )
+    print("PASS: L2-only test switch transparently forwarded/injected controlled frames; it did not route or terminate TCP")
+    return c_server, c_a, c_b
+
+
+def rst_and_reuse_case(nodes, cursors, relay: EthernetSwitch):
+    server, client_a, client_b = nodes
+    c_server, c_a, c_b = cursors
+    port = 8089
+    relay.hold_client_sides = {1, 2}
+    relay.attack_stream = False
+    relay.bad_ack_enabled = False
+    shell.type_text(server[1], f"tcp-serve {port} 2\n")
+    c_server, _ = wait_marker(server, b"NORTHSTAR_NET_TCP_LISTEN", c_server, 15)
+    shell.type_text(client_a[1], f"tcp-echo {SERVER_IP} {port} {patterned(ord('r'), 128)}")
+    shell.type_text(client_b[1], f"tcp-echo {SERVER_IP} {port} {patterned(ord('h'), 128)}")
+    shell.type_text(client_a[1], "\n")
+    c_server, _ = wait_marker(server, b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established", c_server, 20)
+    shell.type_text(client_b[1], "\n")
+    c_server, _ = wait_marker(server, b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established", c_server, 20)
+    relay.wait_held(client_count=2, client_sides={1, 2})
+
+    # Inject a sequence-valid RST for A at both ends of its connection. B remains
+    # established with its first data segment held, so its slot must stay healthy.
+    relay.release_rst_from_client_a()
+    c_server, reset_slot = wait_marker(
+        server, b"NORTHSTAR_NET_TCP_SERVER_SLOT_END", c_server, 20,
+    )
+    shell.assert_contains(reset_slot, b"reason=reset", "server isolated a peer RST to its own slot")
+    c_a, reset_output = wait_marker(client_a, b"error: TCP peer reset the connection", c_a, 20)
+    c_a, _ = wait_marker(client_a, b"northstar# ", c_a, 15)
+    relay.release_remaining_client_frames()
+    c_b, output_b = wait_marker(client_b, b"TCP echo verified and connection closed", c_b, 100)
+    c_b, output_b = wait_marker(client_b, b"northstar# ", c_b, 15)
+    c_server, success_b = wait_marker(server, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=128", c_server, 40)
+    shell.assert_contains(output_b, b"TCP echo response: " + patterned(ord("h"), 128).encode(),
+                          "healthy peer B completed after peer A reset")
+
+    # Reuse the released slot for a fresh peer; the listener is still serving its
+    # second requested successful peer.
+    replacement = patterned(ord("s"), 192)
+    shell.type_text(client_a[1], f"tcp-echo {SERVER_IP} {port} {replacement}\n")
+    c_a, replacement_output = wait_marker(
+        client_a, b"TCP echo verified and connection closed", c_a, 100,
+    )
+    c_a, replacement_output = wait_marker(client_a, b"northstar# ", c_a, 15)
+    c_server, output_server = wait_marker(server, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=192", c_server, 40)
+    c_server, output_server = wait_marker(server, b"northstar# ", c_server, 15)
+    shell.assert_contains(reset_output, b"NORTHSTAR_NET_TCP_FAILURE phase=", "RST peer exited its client syscall")
+    shell.assert_contains(success_b, b"peer=192.0.2.3", "other slot remained attached to peer B")
+    shell.assert_contains(replacement_output, b"TCP echo response: " + replacement.encode(),
+                          "reused slot returned the replacement peer's exact bytes")
+    print("PASS: sequence-valid RST cleared only peer A; peer B completed FIN close, then the freed slot served a replacement connection")
+    return c_server, c_a, c_b
+
+
+def idle_timeout_and_reuse_case(nodes, cursors, relay: EthernetSwitch):
+    server, client_a, client_b = nodes
+    c_server, c_a, c_b = cursors
+    port = 8090
+    relay.hold_client_sides = {1}
+    relay.attack_stream = False
+    relay.bad_ack_enabled = False
+    shell.type_text(server[1], f"tcp-serve {port}\n")
+    c_server, _ = wait_marker(server, b"NORTHSTAR_NET_TCP_LISTEN", c_server, 15)
+    shell.type_text(client_a[1], f"tcp-echo {SERVER_IP} {port} idle-held-data\n")
+    c_server, _ = wait_marker(server, b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established", c_server, 20)
+    relay.wait_held(client_count=1)
+    c_server, timeout_output = wait_marker(
+        server, b"NORTHSTAR_NET_TCP_SERVER_SLOT_END", c_server, 90,
+    )
+    shell.assert_contains(timeout_output, b"reason=timeout", "an idle established slot timed out independently")
+    relay.release_remaining_client_frames()
+    c_a, client_reset = wait_marker(client_a, b"error: TCP peer reset the connection", c_a, 40)
+    c_a, _ = wait_marker(client_a, b"northstar# ", c_a, 15)
+
+    reuse = patterned(ord("i"), 96)
+    shell.type_text(client_b[1], f"tcp-echo {SERVER_IP} {port} {reuse}\n")
+    c_b, output_b = wait_marker(client_b, b"TCP echo verified and connection closed", c_b, 90)
+    c_b, output_b = wait_marker(client_b, b"northstar# ", c_b, 15)
+    c_server, output_server = wait_marker(server, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=96", c_server, 40)
+    c_server, output_server = wait_marker(server, b"northstar# ", c_server, 15)
+    shell.assert_contains(output_b, b"TCP echo response: " + reuse.encode(),
+                          "a new peer reused the idle-timeout slot")
+    shell.assert_contains(client_reset, b"TCP peer reset the connection", "stale timed-out peer was reset")
+    print("PASS: established idle slot timed out; stale data was rejected and the same bounded slot accepted a fresh echo peer")
+    return c_server, c_a, c_b
+
+
+def main():
+    for artifact in (IMAGE, DISK):
+        if not artifact.is_file():
+            raise SystemExit(f"missing default build artifact: {artifact}")
+    cases = RUNS / "three-guests"
+    cases.mkdir(parents=True, exist_ok=True)
+    relay = EthernetSwitch()
+    nodes = []
+    try:
+        nodes, cursors = launch_three(cases, relay)
+        for index, expected_ip in ((0, SERVER_IP), (1, CLIENT_A_IP), (2, CLIENT_B_IP)):
+            serial = shell.serial_bytes(nodes[index][2])
+            if f"ipv4={expected_ip}".encode() not in serial:
+                raise RuntimeError(f"guest {index} did not boot with expected test address {expected_ip}")
+        # launch_three starts all three real QEMU guests and waits for their shells.
+    except Exception:
+        shell.stop(nodes)
+        relay.close()
+        raise
+    try:
+        cursors = primary_two_peer_case(nodes, cursors, relay)
+        cursors = rst_and_reuse_case(nodes, cursors, relay)
+        cursors = idle_timeout_and_reuse_case(nodes, cursors, relay)
+        print("NORTHSTAR_TCP_THREE_GUEST_QEMU_OK northstar_guests=3 simultaneous_peers=2 distinct_512_byte_streams=1 interleaved_polling=1 loss_retransmit=1 wrong_tuple=1 wrong_sequence=1 wrong_ack=1 third_rejected=1 rst_isolation=1 fin_independence=1 slot_reuse=1 idle_timeout=1 l2_router=0 python_tcp_endpoint=0")
+    finally:
+        shell.stop(nodes)
+        relay.close()
+
+
+if __name__ == "__main__":
+    main()
