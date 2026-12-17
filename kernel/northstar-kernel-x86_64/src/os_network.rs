@@ -77,6 +77,75 @@ static mut DHCP_SEQUENCE: u32 = 0;
 static mut DNS_SEQUENCE: u32 = 0;
 static mut TCP_SEQUENCE: u16 = 0;
 static mut DNS_SERVER: Option<[u8; 4]> = None;
+pub const NETWORK_CONFIG_VERSION: u32 = 1;
+pub const NETWORK_CONFIG_CONFIGURED: u32 = 1 << 0;
+pub const NETWORK_CONFIG_HAS_GATEWAY: u32 = 1 << 1;
+pub const NETWORK_CONFIG_HAS_DNS: u32 = 1 << 2;
+pub const NETWORK_CONFIG_SOURCE_DHCP: u32 = 1 << 3;
+
+/// Fixed CPL3 snapshot ABI. IPv4 values are network-order octets; absent
+/// values and reserved bytes are zero. This record contains no kernel pointers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NetworkConfigSnapshot {
+    pub version: u32,
+    pub size_bytes: u32,
+    pub flags: u32,
+    pub ipv4_address: [u8; 4],
+    pub subnet_mask: [u8; 4],
+    pub prefix_length: u8,
+    pub reserved: [u8; 3],
+    pub default_gateway: [u8; 4],
+    pub dns_server: [u8; 4],
+    pub dhcp_server: [u8; 4],
+    pub lease_seconds: u32,
+}
+
+impl NetworkConfigSnapshot {
+    const SIZE_BYTES: u32 = 40;
+
+    const fn unconfigured() -> Self {
+        Self {
+            version: NETWORK_CONFIG_VERSION,
+            size_bytes: Self::SIZE_BYTES,
+            flags: 0,
+            ipv4_address: [0; 4],
+            subnet_mask: [0; 4],
+            prefix_length: 0,
+            reserved: [0; 3],
+            default_gateway: [0; 4],
+            dns_server: [0; 4],
+            dhcp_server: [0; 4],
+            lease_seconds: 0,
+        }
+    }
+
+    fn from_lease(lease: DhcpLease) -> Self {
+        let mut flags = NETWORK_CONFIG_CONFIGURED | NETWORK_CONFIG_SOURCE_DHCP;
+        if lease.gateway.is_some() {
+            flags |= NETWORK_CONFIG_HAS_GATEWAY;
+        }
+        if lease.dns_server.is_some() {
+            flags |= NETWORK_CONFIG_HAS_DNS;
+        }
+        Self {
+            version: NETWORK_CONFIG_VERSION,
+            size_bytes: Self::SIZE_BYTES,
+            flags,
+            ipv4_address: lease.address,
+            subnet_mask: lease.netmask,
+            prefix_length: lease.prefix_length,
+            reserved: [0; 3],
+            default_gateway: lease.gateway.unwrap_or([0; 4]),
+            dns_server: lease.dns_server.unwrap_or([0; 4]),
+            dhcp_server: lease.dhcp_server,
+            lease_seconds: lease.lease_seconds,
+        }
+    }
+}
+
+const _: [(); 40] = [(); core::mem::size_of::<NetworkConfigSnapshot>()];
+static mut NETWORK_CONFIG: NetworkConfigSnapshot = NetworkConfigSnapshot::unconfigured();
 static mut DNS_QUERY_ACTIVE: bool = false;
 static mut DNS_QUERY_SERVER: [u8; 4] = [0; 4];
 
@@ -325,6 +394,11 @@ pub fn initialize(result: &Result<Option<DeviceInfo>, e1000::Error>) {
             crate::serial_write(b"\r\n");
         }
     }
+}
+
+/// Return a kernel-owned value copy of the current DHCP configuration.
+pub fn network_config_snapshot() -> NetworkConfigSnapshot {
+    unsafe { addr_of!(NETWORK_CONFIG).read() }
 }
 
 /// Report the kernel-owned connected subnet and optional DHCP default route.
@@ -2482,6 +2556,7 @@ pub fn dhcp() -> i64 {
     unsafe {
         network_stack_mut().configure_ipv4(lease.address, lease.netmask, lease.gateway);
         addr_of_mut!(DNS_SERVER).write(lease.dns_server);
+        addr_of_mut!(NETWORK_CONFIG).write(NetworkConfigSnapshot::from_lease(lease));
     }
     crate::serial_write(b"NORTHSTAR_NET_DHCP_ACK address=");
     write_ipv4(lease.address);
@@ -2615,9 +2690,11 @@ pub fn resolve_a(index: usize, address: u64) -> i64 {
 struct DhcpLease {
     address: [u8; 4],
     netmask: [u8; 4],
+    prefix_length: u8,
     broadcast: [u8; 4],
     gateway: Option<[u8; 4]>,
     dns_server: Option<[u8; 4]>,
+    dhcp_server: [u8; 4],
     lease_seconds: u32,
 }
 
@@ -2671,9 +2748,11 @@ fn validate_lease(reply: &dhcp::Reply) -> Result<DhcpLease, &'static [u8]> {
     Ok(DhcpLease {
         address: reply.offered_address,
         netmask,
+        prefix_length: netmask.iter().map(|octet| octet.count_ones()).sum::<u32>() as u8,
         broadcast,
         gateway,
         dns_server,
+        dhcp_server: server,
         lease_seconds,
     })
 }

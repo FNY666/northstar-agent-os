@@ -69,6 +69,13 @@ child_add_nibble:
     cmpq $-2, %rax
     jne child_fail
 
+    movq $43, %rax
+    leaq child_config(%rip), %rdi
+    movq $40, %rsi
+    int $0x80
+    cmpq $-2, %rax
+    jne child_fail
+
     leaq child_success_marker(%rip), %rdi
     movq $child_success_marker_len, %rsi
     movq $16, %rax
@@ -92,7 +99,7 @@ child_fail:
 hex_digits:
     .ascii "0123456789abcdef"
 child_success_marker:
-    .ascii "NORTHSTAR_CPL3_UDP_CHILD_DENIED open=1 bind=1 sendto=1 recvfrom=1 close=1 root_task_boundary=1\r\n"
+    .ascii "NORTHSTAR_CPL3_UDP_CHILD_DENIED open=1 bind=1 sendto=1 recvfrom=1 close=1 config=1 root_task_boundary=1\r\n"
 .set child_success_marker_len, . - child_success_marker
 child_fail_marker:
     .ascii "NORTHSTAR_CPL3_UDP_NONROOT_FAIL\r\n"
@@ -107,3 +114,5 @@ child_source_ip:
     .skip 4
 child_source_port:
     .skip 2
+child_config:
+    .skip 40

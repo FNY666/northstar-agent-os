@@ -78,6 +78,36 @@ static inline long ns_udp_close(uint64_t handle) {
     return ns_syscall1(42, (long)handle);
 }
 
+enum {
+    NS_NETWORK_CONFIG_VERSION = 1,
+    NS_NETWORK_CONFIG_CONFIGURED = 1u << 0,
+    NS_NETWORK_CONFIG_HAS_GATEWAY = 1u << 1,
+    NS_NETWORK_CONFIG_HAS_DNS = 1u << 2,
+    NS_NETWORK_CONFIG_SOURCE_DHCP = 1u << 3,
+};
+
+typedef struct ns_network_config_snapshot {
+    uint32_t version;
+    uint32_t size_bytes;
+    uint32_t flags;
+    uint8_t ipv4_address[4];
+    uint8_t subnet_mask[4];
+    uint8_t prefix_length;
+    uint8_t reserved[3];
+    uint8_t default_gateway[4];
+    uint8_t dns_server[4];
+    uint8_t dhcp_server[4];
+    uint32_t lease_seconds;
+} ns_network_config_snapshot;
+
+_Static_assert(sizeof(ns_network_config_snapshot) == 40,
+               "Northstar network config syscall 43 ABI size changed");
+
+static inline long ns_network_config_get(ns_network_config_snapshot *output,
+                                         size_t capacity) {
+    return ns_syscall2(43, (long)output, (long)capacity);
+}
+
 static inline long ns_tty_write(const void *data, size_t length) {
     return ns_syscall2(16, (long)data, (long)length);
 }

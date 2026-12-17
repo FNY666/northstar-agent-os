@@ -28,7 +28,8 @@ cc -std=c11 -Wall -Wextra -Werror -O2 \
 cc -std=c11 -Wall -Wextra -Werror -O2 -ffunction-sections -fdata-sections \
   -DNS_DNS_UDP_OPEN=mock_udp_open -DNS_DNS_UDP_BIND=mock_udp_bind \
   -DNS_DNS_UDP_SENDTO=mock_udp_sendto -DNS_DNS_UDP_RECVFROM=mock_udp_recvfrom \
-  -DNS_DNS_UDP_CLOSE=mock_udp_close -include "$TESTS/user_dns_mock_syscalls.h" \
+  -DNS_DNS_UDP_CLOSE=mock_udp_close -DNS_DNS_NETWORK_CONFIG_GET=mock_network_config_get \
+  -include "$TESTS/user_dns_mock_syscalls.h" \
   "$TESTS/user_dns_resolver_test.c" "$ROOT/src/user_dns_resolver.c" \
   "$ROOT/src/user_dns_wire.c" -Wl,--gc-sections \
   -o "$BUILD_DIR/user_dns_resolver_test"

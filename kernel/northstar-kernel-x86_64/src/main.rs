@@ -180,6 +180,8 @@ const SYS_NET_UDP_SOCKET_RECVFROM: u64 = 41;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_UDP_SOCKET_CLOSE: u64 = 42;
 #[cfg(northstar_fat16_boot)]
+const SYS_NET_CONFIG_SNAPSHOT: u64 = 43;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 640;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -5371,6 +5373,34 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else {
                 frame.rax = os_network::udp_socket_close(task_id, frame.rdi) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_CONFIG_SNAPSHOT => {
+            if !os_root_udp_api_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_CONFIG_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" reason=not_root_service_task\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                let snapshot_size = size_of::<os_network::NetworkConfigSnapshot>();
+                if frame.rsi < snapshot_size as u64 {
+                    frame.rax = ABI_INVALID_ARGUMENT as u64;
+                } else {
+                    let snapshot = os_network::network_config_snapshot();
+                    let bytes = unsafe {
+                        from_raw_parts(
+                            (&snapshot as *const os_network::NetworkConfigSnapshot).cast::<u8>(),
+                            snapshot_size,
+                        )
+                    };
+                    frame.rax = if copy_to_user(index, frame.rdi, bytes) {
+                        0
+                    } else {
+                        ABI_BAD_ADDRESS
+                    } as u64;
+                }
             }
             frame as *mut TrapFrame
         }

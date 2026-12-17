@@ -1,8 +1,8 @@
 #include "user_dns_wire.h"
 #include "user_udp_syscalls.h"
 
-#define SERVER_IPV4 0xc0000202u
-#define EXPECTED_CLIENT_IPV4 0xc0000201u
+#define SERVER_IPV4 0xc0000203u
+#define EXPECTED_CLIENT_IPV4 0xc0000264u
 #define SERVER_PORT 53u
 #define ERROR_PROTOCOL (-71L)
 

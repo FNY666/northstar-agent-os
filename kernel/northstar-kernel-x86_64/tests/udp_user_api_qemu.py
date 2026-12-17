@@ -128,7 +128,7 @@ def run_pair(server_image: Path, server_disk: Path,
         for marker, description in (
             (b"NORTHSTAR_NET_UDP_USER_BIND task=2 local=192.0.2.2 port=9000", "server bind under OS_ROOT CPL3 task"),
             (b"NORTHSTAR_NET_UDP_USER_TRUNCATED task=2 port=9000 bytes=8 capacity=4", "atomic oversized receive rejection"),
-            (b"NORTHSTAR_CPL3_UDP_CHILD_DENIED open=1 bind=1 sendto=1 recvfrom=1 close=1 root_task_boundary=1", "root-spawned child denied all five API calls"),
+            (b"NORTHSTAR_CPL3_UDP_CHILD_DENIED open=1 bind=1 sendto=1 recvfrom=1 close=1 config=1 root_task_boundary=1", "root-spawned child denied all five UDP calls and config snapshot"),
             (b"operation=open reason=not_root_service_task", "child open denied before socket allocation"),
             (b"operation=bind reason=not_root_service_task", "child bind denied before handle lookup"),
             (b"operation=sendto reason=not_root_service_task", "child sendto denied before user copy"),
