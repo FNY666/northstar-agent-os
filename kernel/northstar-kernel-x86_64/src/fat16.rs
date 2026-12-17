@@ -52,6 +52,7 @@ pub enum Error<E> {
     WriteTooLarge,
     RootDirectoryTooLarge,
     DirectoryTooLarge,
+    DirectoryOutputTooSmall,
     InvalidStartCluster,
     InvalidFatTable,
     FreeCluster,
@@ -89,6 +90,7 @@ impl<E> Error<E> {
             Self::WriteTooLarge => "WriteTooLarge",
             Self::RootDirectoryTooLarge => "RootDirectoryTooLarge",
             Self::DirectoryTooLarge => "DirectoryTooLarge",
+            Self::DirectoryOutputTooSmall => "DirectoryOutputTooSmall",
             Self::InvalidStartCluster => "InvalidStartCluster",
             Self::InvalidFatTable => "InvalidFatTable",
             Self::FreeCluster => "FreeCluster",
@@ -127,6 +129,15 @@ pub struct File {
     directory_offset: u16,
     short_name: [u8; 11],
     directory_is_root: bool,
+}
+
+/// One visible FAT16 directory entry in the stable 16-byte user ABI layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectoryEntry {
+    pub name: [u8; 11],
+    pub attributes: u8,
+    pub size: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -385,6 +396,37 @@ impl Volume {
             directory = DirectoryLocation::Cluster(start_cluster);
         }
         Err(Error::InvalidPath)
+    }
+
+    /// List visible short-name entries in a directory path, or the root for an empty path.
+    ///
+    /// The operation is read-only and bounded to MAX_DIRECTORY_ENTRIES. It skips deleted,
+    /// long-name, volume-label, and dot entries; an undersized output is an error, not a
+    /// truncated listing.
+    pub fn list_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+        output: &mut [DirectoryEntry],
+    ) -> Result<usize, Error<D::Error>> {
+        let (components, component_count) = if path.is_empty() {
+            ([[b' '; 11]; MAX_PATH_COMPONENTS], 0)
+        } else {
+            short_path(path)?
+        };
+        let mut directory = DirectoryLocation::Root;
+        for component in &components[..component_count] {
+            let (start_cluster, _, attributes, _, _) =
+                self.find_entry_in_directory(device, directory, component)?;
+            if attributes & 0x10 == 0 {
+                return Err(Error::NotDirectory);
+            }
+            if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+                return Err(Error::InvalidStartCluster);
+            }
+            directory = DirectoryLocation::Cluster(start_cluster);
+        }
+        self.list_directory_entries(device, directory, output)
     }
 
     /// Create a regular file in the fixed root directory; existing names are rejected.
@@ -895,6 +937,99 @@ impl Volume {
         Ok(count)
     }
 
+    fn list_directory_entries<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        output: &mut [DirectoryEntry],
+    ) -> Result<usize, Error<D::Error>> {
+        let mut count = 0usize;
+        match directory {
+            DirectoryLocation::Root => {
+                let mut sector = [0u8; SECTOR_SIZE];
+                let mut scanned = 0u16;
+                for sector_index in 0..self.root_dir_sectors {
+                    let lba = self
+                        .root_start
+                        .checked_add(sector_index)
+                        .ok_or(Error::InvalidGeometry)?;
+                    self.read_checked(device, lba, &mut sector)?;
+                    for entry in sector.chunks_exact(32) {
+                        if scanned == self.root_entries || entry[0] == 0 {
+                            return Ok(count);
+                        }
+                        scanned += 1;
+                        if !visible_directory_entry(entry) {
+                            continue;
+                        }
+                        if count == output.len() {
+                            return Err(Error::DirectoryOutputTooSmall);
+                        }
+                        output[count] = directory_entry(entry);
+                        count += 1;
+                    }
+                }
+                Ok(count)
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
+                let mut visited_count = 0usize;
+                let mut scanned = 0usize;
+                let mut current = start_cluster;
+                loop {
+                    if scanned >= MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    if current < 2 || u32::from(current) > self.cluster_count + 1 {
+                        return Err(Error::ClusterOutOfRange);
+                    }
+                    if visited[..visited_count].contains(&current) {
+                        return Err(Error::ClusterLoop);
+                    }
+                    if visited_count == visited.len() {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    visited[visited_count] = current;
+                    visited_count += 1;
+
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(current, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for entry in sector.chunks_exact(32) {
+                            if scanned == MAX_DIRECTORY_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            scanned += 1;
+                            if entry[0] == 0 {
+                                return Ok(count);
+                            }
+                            if !visible_directory_entry(entry) {
+                                continue;
+                            }
+                            if count == output.len() {
+                                return Err(Error::DirectoryOutputTooSmall);
+                            }
+                            output[count] = directory_entry(entry);
+                            count += 1;
+                        }
+                    }
+
+                    let next = self.fat_entry(device, current)?;
+                    if next >= FAT16_EOC_MIN {
+                        return Ok(count);
+                    }
+                    self.validate_next_cluster(
+                        next,
+                        self.cluster_count + 1,
+                        &visited[..visited_count],
+                    )?;
+                    current = next;
+                }
+            }
+        }
+    }
+
     fn validate_file_chain<D: SectorDevice>(
         &self,
         device: &mut D,
@@ -1234,6 +1369,24 @@ fn matching_directory_entry(
         lba,
         directory_offset,
     ))
+}
+
+fn visible_directory_entry(entry: &[u8]) -> bool {
+    entry[0] != 0xe5
+        && entry[11] != 0x0f
+        && entry[11] & 0x08 == 0
+        && &entry[..11] != b".          "
+        && &entry[..11] != b"..         "
+}
+
+fn directory_entry(entry: &[u8]) -> DirectoryEntry {
+    let mut name = [0u8; 11];
+    name.copy_from_slice(&entry[..11]);
+    DirectoryEntry {
+        name,
+        attributes: entry[11],
+        size: read_u32(entry, 28),
+    }
 }
 
 fn is_short_name_character(byte: u8) -> bool {

@@ -100,29 +100,55 @@ for index in range(init_clusters):
     set_fat(cluster, cluster + 1 if index + 1 < init_clusters else 0xFFFF)
 probe_cluster = init_clusters + 2
 set_fat(probe_cluster, 0xFFFF)
+web_cluster = init_clusters + 3
+assets_cluster = init_clusters + 4
+note_cluster = init_clusters + 5
+if note_cluster > CLUSTER_COUNT + 1:
+    raise SystemExit("nested directory fixture exceeds FAT16 data region")
+for cluster in (web_cluster, assets_cluster, note_cluster):
+    set_fat(cluster, 0xFFFF)
 for copy in range(2):
     start = (1 + copy * FAT_SECTORS) * SECTOR
     image[start:start + len(fat)] = fat
 
 root_start = (1 + 2 * FAT_SECTORS) * SECTOR
 root = memoryview(image)[root_start:root_start + ROOT_SECTORS * SECTOR]
-def root_entry(slot, name, cluster, size):
+def root_entry(slot, name, cluster, size, attributes=0x20):
     offset = slot * 32
     root[offset:offset + 11] = name
-    root[offset + 11] = 0x20
+    root[offset + 11] = attributes
     struct.pack_into("<H", root, offset + 26, cluster)
     struct.pack_into("<I", root, offset + 28, size)
 
 root_entry(0, b"INIT    ELF", 2, len(init_elf))
 root_entry(1, b"PROBE   TXT", probe_cluster, len(probe))
+root_entry(2, b"WEB        ", web_cluster, 0, 0x10)
+
+def directory_entry(cluster, slot, name, attributes, start_cluster, size):
+    cluster_offset = (DATA_START + cluster - 2) * SECTOR
+    offset = cluster_offset + slot * 32
+    image[offset:offset + 11] = name
+    image[offset + 11] = attributes
+    struct.pack_into("<H", image, offset + 26, start_cluster)
+    struct.pack_into("<I", image, offset + 28, size)
+
+directory_entry(web_cluster, 0, b".          ", 0x10, web_cluster, 0)
+directory_entry(web_cluster, 1, b"..         ", 0x10, 0, 0)
+directory_entry(web_cluster, 2, b"ASSETS     ", 0x10, assets_cluster, 0)
+directory_entry(web_cluster, 3, b"HELLO   TXT", 0x20, note_cluster, 6)
+directory_entry(assets_cluster, 0, b".          ", 0x10, assets_cluster, 0)
+directory_entry(assets_cluster, 1, b"..         ", 0x10, web_cluster, 0)
+directory_entry(assets_cluster, 2, b"NOTE    TXT", 0x20, note_cluster, 4)
 for index in range(init_sectors):
     chunk = init_elf[index * SECTOR:(index + 1) * SECTOR]
     offset = (DATA_START + index) * SECTOR
     image[offset:offset + len(chunk)] = chunk
 probe_offset = (DATA_START + probe_cluster - 2) * SECTOR
 image[probe_offset:probe_offset + len(probe)] = probe
+note_offset = (DATA_START + note_cluster - 2) * SECTOR
+image[note_offset:note_offset + 4] = b"note"
 image_path.write_bytes(image)
-print(f"FAT16 disk created: INIT.ELF={len(init_elf)} bytes, PROBE.TXT={len(probe)} bytes")
+print(f"FAT16 disk created: INIT.ELF={len(init_elf)} bytes, PROBE.TXT={len(probe)} bytes, nested=WEB/ASSETS/NOTE.TXT")
 PY
 
 set +e
@@ -151,14 +177,15 @@ fi
 required_markers='NORTHSTAR_FAT16_FILE_LOADED name=INIT.ELF
 NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=fat16_root entry=0x0000000040000000
 NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted
+NORTHSTAR_FS_USER_READDIR_OK task=2 root=1 nested=WEB/ASSETS entries=short83+attributes+size traversal_rejected=1 bounds=1
 NORTHSTAR_FS_USER_READ_OK task=2 file=PROBE.TXT bytes=40 eof=1 opaque_handle=1 stale_generation_rejected=1 bounds=1 errors=1
 NORTHSTAR_FS_USER_WRITE_OK task=2 create=exclusive append=1 readonly_denied=1 user_copy_before_io=1
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_close result=EACCES
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
 NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial"; then
     echo "required QEMU evidence missing: $marker" >&2
@@ -196,12 +223,13 @@ if [ "$status" -ne 33 ]; then
 fi
 required_cold_markers='NORTHSTAR_FAT16_FILE_LOADED name=INIT.ELF
 NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT exact=1
+NORTHSTAR_FS_USER_READDIR_OK task=2 root=1 nested=WEB/ASSETS entries=short83+attributes+size traversal_rejected=1 bounds=1
 NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_close result=EACCES
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_write_close root_only=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
 printf '%s\n' "$required_cold_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial2"; then
     echo "cold-reboot persistence evidence missing: $marker" >&2

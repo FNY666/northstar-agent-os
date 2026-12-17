@@ -34,6 +34,112 @@ user_entry:
     cmpq $-2, %rax
     jne user_a_unexpected_return
 
+    /* Read-only enumeration exposes root and nested short-name metadata. */
+    movq $44, %rax
+    leaq root_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    int $0x80
+    cmpq $3, %rax
+    jb user_a_unexpected_return
+    cmpq $32, %rax
+    ja user_a_unexpected_return
+    leaq directory_buffer+32(%rip), %rdi
+    leaq web_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0x10, directory_buffer+43(%rip)
+    jne user_a_unexpected_return
+
+    movq $44, %rax
+    leaq web_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    int $0x80
+    cmpq $2, %rax
+    jne user_a_unexpected_return
+    leaq directory_buffer(%rip), %rdi
+    leaq assets_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0x10, directory_buffer+11(%rip)
+    jne user_a_unexpected_return
+    leaq directory_buffer+16(%rip), %rdi
+    leaq hello_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0x20, directory_buffer+27(%rip)
+    jne user_a_unexpected_return
+    cmpl $6, directory_buffer+28(%rip)
+    jne user_a_unexpected_return
+
+    movq $44, %rax
+    leaq assets_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    leaq directory_buffer(%rip), %rdi
+    leaq note_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0x20, directory_buffer+11(%rip)
+    jne user_a_unexpected_return
+    cmpl $4, directory_buffer+12(%rip)
+    jne user_a_unexpected_return
+
+    /* Invalid traversal, output addresses and unbounded requests fail closed. */
+    movq $44, %rax
+    leaq bad_directory_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq web_path(%rip), %rdi
+    movabsq $0x40002000, %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq web_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq web_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq web_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $33, %rdx
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+
+    movq $1, %rax
+    movq $56, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
     /* Open the known disk file and retain its task-bound opaque handle. */
     movq $10, %rax
     leaq probe_path(%rip), %rdi
@@ -361,6 +467,22 @@ missing_path:
     .asciz "MISSING.TXT"
 write_path:
     .asciz "NEW.TXT"
+root_path:
+    .byte 0
+web_path:
+    .asciz "WEB"
+assets_path:
+    .asciz "WEB/ASSETS"
+bad_directory_path:
+    .asciz "WEB/../ASSETS"
+web_name:
+    .ascii "WEB        "
+assets_name:
+    .ascii "ASSETS     "
+hello_name:
+    .ascii "HELLO   TXT"
+note_name:
+    .ascii "NOTE    TXT"
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
 write_text:
@@ -376,3 +498,5 @@ user_data_probe:
 .align 16
 user_buffer:
     .skip 64
+directory_buffer:
+    .skip 32*16

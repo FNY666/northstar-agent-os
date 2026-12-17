@@ -139,3 +139,10 @@ DNS 解析作为独立的 OS_ROOT shell 能力，通过 `dns HOSTNAME`（syscall
 - `src/user_tasks.S`：task B 的内置回归镜像。
 - `src/main.rs`：启动介质映射、页表权限映射、受限 syscall、异常隔离、调度、VGA/PS2 与串口控制台。
 - `build.sh` / `run-qemu.sh`：软盘镜像构建及正向 QEMU 验收；`tests/run-elf-rejection-qemu.sh`：负向拒绝验证。
+
+
+## CPL3 FAT16 目录枚举
+
+新增 `RAX=44` 的只读 `readdir`：`RDI` 指向 NUL 结尾路径，空字符串表示 FAT16 根目录；非空路径沿用 `open` 的 ASCII 8.3 规则（最多 4 个组件、51 字节，不接受 `.`/`..`、重复分隔符或 LFN）。`RSI` 指向用户态记录数组，`RDX` 为请求记录数（1–32），每条 `#[repr(C)] DirectoryEntry` 为 16 字节：`name[11]`、`attributes:u8`、`size:u32`。返回写入记录数或负 errno；缓冲区必须容纳全部请求记录，不足时返回 `-7`，不截断。每个目录最多扫描 4,096 个目录项；输出过滤删除项、LFN、卷标及 `.`/`..`。该 syscall 仅授权给精确的 `OS_ROOT` task，不创建或改变文件句柄，不增加任何写入能力；越权返回 `-13`，无效指针返回 `-14`，非法路径返回 `-22`。`tests/run-fat16-user-abi-qemu.sh` 以 BIOS 启动真实 FAT16 镜像，在 CPL3 验证根目录与嵌套目录、元数据、容量边界、无效输入和非 root 拒绝，并进行冷重启回归。
+
+`readdir` 当前没有游标或分页；调用方需要一次请求覆盖整个目录的可见条目（单次最多 32 条）。若可见条目数超过请求容量，返回 `-7`，不会复制部分清单到用户缓冲区。

@@ -5,7 +5,9 @@ mod fat16;
 #[path = "../src/file_abi.rs"]
 mod file_abi;
 
-use fat16::{Error, SectorDevice, Volume, MAX_FILE_BYTES, MAX_WRITE_BYTES, SECTOR_SIZE};
+use fat16::{
+    DirectoryEntry, Error, SectorDevice, Volume, MAX_FILE_BYTES, MAX_WRITE_BYTES, SECTOR_SIZE,
+};
 use std::collections::BTreeMap;
 
 const DEVICE_SECTORS: u32 = 5_000;
@@ -372,6 +374,86 @@ fn opens_a_multilevel_path_through_a_chained_subdirectory_and_reads_exact_bytes(
     assert!(disk.requests.contains(&(DATA_START + 2)));
     assert!(disk.requests.contains(&(DATA_START + 5)));
     assert!(disk.requests.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn lists_root_and_nested_directories_with_short_names_and_metadata() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    let empty = DirectoryEntry {
+        name: [0xa5; 11],
+        attributes: 0xa5,
+        size: 0xa5a5_a5a5,
+    };
+    let mut root = [empty; 16];
+    assert_eq!(volume.list_directory(&mut disk, "", &mut root), Ok(2));
+    assert_eq!(root[0].name, *b"INIT    ELF");
+    assert_eq!(root[0].attributes, 0x20);
+    assert_eq!(root[0].size, 600);
+    assert_eq!(root[1].name, *b"WEB        ");
+    assert_eq!(root[1].attributes, 0x10);
+    assert_eq!(root[1].size, 0);
+    assert_eq!(root[2], empty, "entries beyond count stay untouched");
+
+    let mut web = [empty; 16];
+    assert_eq!(volume.list_directory(&mut disk, "web", &mut web), Ok(15));
+    assert_eq!(web[0].name, *b"OTHER   TXT");
+    assert_eq!(web[14].name, *b"ASSETS     ");
+    assert_eq!(web[14].attributes, 0x10);
+
+    let mut assets = [empty; 4];
+    assert_eq!(
+        volume.list_directory(&mut disk, "WEB/ASSETS", &mut assets),
+        Ok(1)
+    );
+    assert_eq!(assets[0].name, *b"NOTE    TXT");
+    assert_eq!(assets[0].attributes, 0x20);
+    assert_eq!(assets[0].size, 21);
+    assert!(disk.writes.is_empty(), "directory listing is read-only");
+}
+
+#[test]
+fn directory_listing_rejects_bad_paths_files_small_buffers_and_cluster_loops() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    let mut entries = [DirectoryEntry {
+        name: [0; 11],
+        attributes: 0,
+        size: 0,
+    }; 32];
+    disk.clear_requests();
+    assert_eq!(
+        volume.list_directory(&mut disk, "WEB/../INIT.ELF", &mut entries),
+        Err(Error::InvalidPath)
+    );
+    assert!(disk.requests.is_empty(), "invalid paths must cause no I/O");
+    assert_eq!(
+        volume.list_directory(&mut disk, "INIT.ELF", &mut entries),
+        Err(Error::NotDirectory)
+    );
+
+    let mut too_small = [entries[0]; 1];
+    assert_eq!(
+        volume.list_directory(&mut disk, "WEB", &mut too_small),
+        Err(Error::DirectoryOutputTooSmall)
+    );
+    assert!(disk.writes.is_empty());
+
+    let mut looping_disk = MemoryDisk::new();
+    install_nested_fixture(&mut looping_disk);
+    looping_disk.set_fat_entry(4, 4);
+    let looping_volume = mounted(&mut looping_disk);
+    assert_eq!(
+        looping_volume.list_directory(&mut looping_disk, "WEB", &mut entries),
+        Err(Error::ClusterLoop)
+    );
+    assert!(looping_disk
+        .requests
+        .iter()
+        .all(|lba| *lba < looping_disk.count));
+    assert!(looping_disk.writes.is_empty());
 }
 
 #[test]
@@ -1059,6 +1141,17 @@ fn bounds_a_directory_scan_to_4096_entries() {
 
     assert_eq!(
         volume.open_file(&mut disk, "WEB/MISSING.TXT"),
+        Err(Error::DirectoryTooLarge)
+    );
+    let empty = DirectoryEntry {
+        name: [0; 11],
+        attributes: 0,
+        size: 0,
+    };
+    let mut output = vec![empty; 4_097];
+    disk.clear_requests();
+    assert_eq!(
+        volume.list_directory(&mut disk, "WEB", &mut output),
         Err(Error::DirectoryTooLarge)
     );
     assert!(disk.requests.iter().all(|lba| *lba < disk.count));
