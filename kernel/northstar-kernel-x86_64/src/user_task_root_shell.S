@@ -32,7 +32,7 @@ shell_read_line:
     jz shell_prompt
 
     cmpq $4, %r12
-    jne check_cat_prefix
+    jne check_ping_prefix
     leaq input_buffer(%rip), %rdi
     leaq help_literal(%rip), %rsi
     movq $4, %rcx
@@ -43,6 +43,45 @@ shell_read_line:
     movq $4, %rcx
     repe cmpsb
     je list_files
+check_ping_prefix:
+    cmpq $4, %r12
+    jb check_cat_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq ping_literal(%rip), %rsi
+    movq $4, %rcx
+    repe cmpsb
+    jne check_cat_prefix
+    cmpq $4, %r12
+    je ping_usage
+    cmpb $' ', input_buffer+4(%rip)
+    jne unknown_command
+    cmpq $5, %r12
+    jbe ping_usage
+    leaq input_buffer+5(%rip), %r13
+    movq %r12, %rcx
+    subq $5, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je ping_usage
+    movq $22, %rax
+    leaq input_buffer+5(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jz ping_success
+    cmpq $-19, %rax
+    je ping_no_device
+    cmpq $-110, %rax
+    je ping_timeout
+    cmpq $-101, %rax
+    je ping_same_link_only
+    cmpq $-22, %rax
+    je ping_invalid_address
+    cmpq $-14, %rax
+    je ping_invalid_address
+    cmpq $-2, %rax
+    je ping_denied
+    jmp ping_io_error
 check_cat_prefix:
     cmpq $3, %r12
     jb check_write_prefix
@@ -262,6 +301,61 @@ list_line_end:
     incq %r13
     jmp list_entry
 
+ping_success:
+    leaq ping_reply_prefix(%rip), %rdi
+    movq $ping_reply_prefix_len, %rsi
+    call tty_write
+    leaq input_buffer+5(%rip), %rdi
+    movq %r12, %rsi
+    subq $5, %rsi
+    call tty_write
+    leaq ping_reply_suffix(%rip), %rdi
+    movq $ping_reply_suffix_len, %rsi
+    call tty_write
+    jmp shell_prompt
+ping_timeout:
+    leaq ping_timeout_prefix(%rip), %rdi
+    movq $ping_timeout_prefix_len, %rsi
+    call tty_write
+    leaq input_buffer+5(%rip), %rdi
+    movq %r12, %rsi
+    subq $5, %rsi
+    call tty_write
+    leaq line_break(%rip), %rdi
+    movq $2, %rsi
+    call tty_write
+    jmp shell_prompt
+ping_usage:
+    leaq ping_usage_text(%rip), %rdi
+    movq $ping_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+ping_no_device:
+    leaq ping_no_device_text(%rip), %rdi
+    movq $ping_no_device_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+ping_same_link_only:
+    leaq ping_same_link_text(%rip), %rdi
+    movq $ping_same_link_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+ping_invalid_address:
+    leaq ping_invalid_address_text(%rip), %rdi
+    movq $ping_invalid_address_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+ping_denied:
+    leaq ping_denied_text(%rip), %rdi
+    movq $ping_denied_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+ping_io_error:
+    leaq ping_io_error_text(%rip), %rdi
+    movq $ping_io_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+
 input_too_long:
     leaq line_too_long_text(%rip), %rdi
     movq $line_too_long_text_len, %rsi
@@ -451,10 +545,13 @@ cat_literal:
     .ascii "cat"
 write_literal:
     .ascii "write"
+ping_literal:
+    .ascii "ping"
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, ping IPv4\r\n"
+    .ascii "ping uses static 192.0.2.0/24 on-link IPv4 and ICMP echo only (no DHCP or routing).\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_len, .-help_text
@@ -538,6 +635,33 @@ missing_program_text:
 unknown_command_text:
     .ascii "unknown command; type help\r\n"
 .set unknown_command_text_len, .-unknown_command_text
+ping_reply_prefix:
+    .ascii "reply from "
+.set ping_reply_prefix_len, .-ping_reply_prefix
+ping_reply_suffix:
+    .ascii ": ICMP echo reply received\r\n"
+.set ping_reply_suffix_len, .-ping_reply_suffix
+ping_timeout_prefix:
+    .ascii "request timed out from "
+.set ping_timeout_prefix_len, .-ping_timeout_prefix
+ping_usage_text:
+    .ascii "usage: ping IPv4 (for example, ping 192.0.2.2)\r\n"
+.set ping_usage_text_len, .-ping_usage_text
+ping_no_device_text:
+    .ascii "error: no network device is available\r\n"
+.set ping_no_device_text_len, .-ping_no_device_text
+ping_same_link_text:
+    .ascii "error: ping supports only the static 192.0.2.0/24 link; no routing\r\n"
+.set ping_same_link_text_len, .-ping_same_link_text
+ping_invalid_address_text:
+    .ascii "error: invalid IPv4 address\r\n"
+.set ping_invalid_address_text_len, .-ping_invalid_address_text
+ping_denied_text:
+    .ascii "error: network access is restricted to the OS_ROOT shell\r\n"
+.set ping_denied_text_len, .-ping_denied_text
+ping_io_error_text:
+    .ascii "error: network device I/O failed\r\n"
+.set ping_io_error_text_len, .-ping_io_error_text
 
 .section .bss.root_shell,"aw",@nobits
 .align 16

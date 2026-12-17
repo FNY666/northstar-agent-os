@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Exercise the default OS_ROOT shell network path with real QMP PS/2 input."""
+from __future__ import annotations
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+QEMU, BUILD_DIR_S = sys.argv[1:]
+BUILD_DIR = Path(BUILD_DIR_S)
+IMAGE = BUILD_DIR / "northstar-kernel.img"
+DISK = BUILD_DIR / "northstar-fat16-root.img"
+RUNS = BUILD_DIR / "network-shell-qemu"
+RUNS.mkdir(parents=True, exist_ok=True)
+TIMEOUT = 55
+
+
+def qmp_connect(proc: subprocess.Popen, path: Path, timeout: float = 30.0):
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            error = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+            raise RuntimeError(f"QEMU exited before QMP became ready: {proc.returncode}; stderr={error}")
+        try:
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.connect(str(path))
+            stream = connection.makefile("rwb", buffering=0)
+            greeting = json.loads(stream.readline())
+            if "QMP" not in greeting:
+                raise RuntimeError(f"invalid QMP greeting: {greeting!r}")
+            client = [connection, stream, 0]
+            qmp_call(client, "qmp_capabilities")
+            return client
+        except (OSError, json.JSONDecodeError) as exc:
+            last_error = exc
+            try:
+                connection.close()
+            except UnboundLocalError:
+                pass
+            time.sleep(0.05)
+    raise TimeoutError(f"QMP did not become ready: {last_error}")
+
+
+def qmp_call(client, execute: str, arguments: dict | None = None):
+    connection, stream, request_id = client
+    request_id += 1
+    client[2] = request_id
+    request = {"execute": execute, "id": request_id}
+    if arguments is not None:
+        request["arguments"] = arguments
+    stream.write((json.dumps(request) + "\r\n").encode())
+    while True:
+        line = stream.readline()
+        if not line:
+            raise RuntimeError(f"QMP closed during {execute}")
+        response = json.loads(line)
+        if response.get("id") != request_id:
+            continue
+        if "error" in response:
+            raise RuntimeError(f"QMP {execute} failed: {response['error']!r}")
+        return response.get("return")
+
+
+def qcode_event(qcode: str, down: bool):
+    return {"type": "key", "data": {"key": {"type": "qcode", "data": qcode}, "down": down}}
+
+
+def send_key(client, qcode: str):
+    qmp_call(client, "input-send-event", {"events": [qcode_event(qcode, True), qcode_event(qcode, False)]})
+    time.sleep(0.003)
+
+
+def type_text(client, text: str):
+    for char in text:
+        if char == "\n":
+            send_key(client, "ret")
+        elif char == ".":
+            send_key(client, "dot")
+        elif char == " ":
+            send_key(client, "spc")
+        else:
+            send_key(client, char)
+
+
+def qemu_args(serial: Path, qmp: Path, disk: Path, image: Path, network: list[str] | None = None):
+    args = [
+        QEMU, "-machine", "pc", "-accel", "tcg,thread=multi", "-cpu", "max", "-m", "64M",
+        "-drive", f"file={image},format=raw,if=floppy",
+        "-drive", f"file={disk},format=raw,if=ide,index=0",
+        "-boot", "order=a", "-serial", f"file:{serial}",
+        "-qmp", f"unix:{qmp},server=on,wait=off", "-monitor", "none",
+        "-display", "none", "-no-reboot", "-no-shutdown", "-S",
+    ]
+    if network:
+        args += network
+    else:
+        args += ["-nic", "none"]
+    return args
+
+
+def launch(serial: Path, qmp: Path, disk: Path, image: Path, network: list[str] | None = None):
+    proc = subprocess.Popen(qemu_args(serial, qmp, disk, image, network), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    client = qmp_connect(proc, qmp)
+    return proc, client, serial
+
+
+def serial_bytes(serial: Path) -> bytes:
+    try:
+        return serial.read_bytes() if serial.exists() else b""
+    except OSError:
+        return b""
+
+
+def wait_for(proc: subprocess.Popen, serial: Path, marker: bytes, start: int = 0, seconds: float = TIMEOUT):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        output = serial_bytes(serial)
+        found = output.find(marker, start)
+        if found >= 0:
+            return found + len(marker), output
+        if proc.poll() is not None:
+            raise RuntimeError(f"QEMU exited with {proc.returncode}; serial tail={output[-2500:]!r}")
+        time.sleep(0.03)
+    raise TimeoutError(f"timed out waiting for {marker!r}; serial tail={serial_bytes(serial)[-3500:]!r}")
+
+
+def wait_shell(proc: subprocess.Popen, serial: Path, cursor: int = 0):
+    cursor, _ = wait_for(proc, serial, b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=128", cursor, 45)
+    cursor, _ = wait_for(proc, serial, b"northstar# ", cursor, 45)
+    return cursor
+
+
+def send_command(client, proc, serial, cursor: int, command: str, marker: bytes):
+    type_text(client, command + "\n")
+    cursor, output = wait_for(proc, serial, marker, cursor)
+    cursor, output = wait_for(proc, serial, b"northstar# ", cursor)
+    return cursor, output
+
+
+def choose_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def stop(items):
+    for item in items:
+        if not item:
+            continue
+        proc, client, _ = item
+        try:
+            client[1].close()
+            client[0].close()
+        except (OSError, IndexError, TypeError):
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def assert_contains(output: bytes, marker: bytes, description: str):
+    if marker not in output:
+        raise RuntimeError(f"missing {description}: {marker!r}; serial tail={output[-2500:]!r}")
+
+
+def run_pair():
+    cases = RUNS / "pair"
+    cases.mkdir(exist_ok=True)
+    port = choose_port()
+    nodes = []
+    disk_a = cases / "node-a-fat16.img"
+    disk_b = cases / "node-b-fat16.img"
+    image_a = cases / "node-a-boot.img"
+    image_b = cases / "node-b-boot.img"
+    shutil.copyfile(DISK, disk_a)
+    shutil.copyfile(DISK, disk_b)
+    shutil.copyfile(IMAGE, image_a)
+    shutil.copyfile(IMAGE, image_b)
+    try:
+        nodes.append(launch(
+            cases / "node-a.serial", cases / "node-a.qmp", disk_a, image_a,
+            ["-netdev", f"socket,id=net0,listen=127.0.0.1:{port}",
+             "-device", "e1000,netdev=net0,mac=52:54:00:12:34:01",
+             "-object", f"filter-dump,id=dump0,netdev=net0,file={cases / 'node-a.pcap'}"],
+        ))
+        nodes.append(launch(
+            cases / "node-b.serial", cases / "node-b.qmp", disk_b, image_b,
+            ["-netdev", f"socket,id=net0,connect=127.0.0.1:{port}",
+             "-device", "e1000,netdev=net0,mac=52:54:00:12:34:02",
+             "-object", f"filter-dump,id=dump0,netdev=net0,file={cases / 'node-b.pcap'}"],
+        ))
+        for proc, client, _ in nodes:
+            qmp_call(client, "cont")
+        cursors = [wait_shell(node[0], node[2]) for node in nodes]
+
+        cursors[0], out_a = send_command(
+            nodes[0][1], nodes[0][0], nodes[0][2], cursors[0],
+            "ping 192.0.2.2", b"reply from 192.0.2.2: ICMP echo reply received",
+        )
+        out_b = serial_bytes(nodes[1][2])
+        assert_contains(out_a, b"NORTHSTAR_NET_PING_START src=192.0.2.1 dst=192.0.2.2", "node A outbound ping evidence")
+        assert_contains(out_a, b"NORTHSTAR_NET_PING_REPLY from=192.0.2.2", "node A validated reply evidence")
+        assert_contains(out_b, b"NORTHSTAR_NET_ECHO_SERVED", "idle node B automatic echo responder evidence")
+        print("PASS: PS/2/QMP ping A(192.0.2.1) -> B(192.0.2.2); B replied while its shell was idle")
+
+        cursors[1], out_b = send_command(
+            nodes[1][1], nodes[1][0], nodes[1][2], cursors[1],
+            "ping 192.0.2.1", b"reply from 192.0.2.1: ICMP echo reply received",
+        )
+        out_a = serial_bytes(nodes[0][2])
+        assert_contains(out_b, b"NORTHSTAR_NET_PING_START src=192.0.2.2 dst=192.0.2.1", "node B outbound ping evidence")
+        assert_contains(out_b, b"NORTHSTAR_NET_PING_REPLY from=192.0.2.1", "node B validated reply evidence")
+        assert_contains(out_a, b"NORTHSTAR_NET_ECHO_SERVED", "idle node A automatic echo responder evidence")
+        print("PASS: PS/2/QMP ping B(192.0.2.2) -> A(192.0.2.1); A replied while its shell was idle")
+
+        cursors[0], out_a = send_command(
+            nodes[0][1], nodes[0][0], nodes[0][2], cursors[0],
+            "ping 192.0.2.254", b"request timed out from 192.0.2.254",
+        )
+        assert_contains(out_a, b"NORTHSTAR_NET_PING_TIMEOUT dst=192.0.2.254 arp_requests=4", "bounded unresolved-peer timeout")
+        print("PASS: unresolved same-link peer timed out after the bounded ARP retries")
+        for index, node in enumerate(nodes):
+            print(f"NODE_{index}_SERIAL_TAIL:\n{serial_bytes(node[2])[-1800:].decode(errors='replace')}")
+    finally:
+        stop(nodes)
+
+
+def run_no_device():
+    cases = RUNS / "no-device"
+    cases.mkdir(exist_ok=True)
+    disk = cases / "no-device-fat16.img"
+    image = cases / "no-device-boot.img"
+    shutil.copyfile(DISK, disk)
+    shutil.copyfile(IMAGE, image)
+    node = None
+    try:
+        node = launch(cases / "no-device.serial", cases / "no-device.qmp", disk, image)
+        qmp_call(node[1], "cont")
+        cursor = wait_shell(node[0], node[2])
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor,
+            "ping 192.0.2.2", b"error: no network device is available",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_OS_UNAVAILABLE reason=no_device", "boot-time no-device report")
+        assert_contains(output, b"NORTHSTAR_NET_PING_NO_DEVICE", "no-device syscall report")
+        print("PASS: default shell reports no network device when QEMU has no NIC")
+        print(f"NO_DEVICE_SERIAL_TAIL:\n{serial_bytes(node[2])[-1600:].decode(errors='replace')}")
+    finally:
+        stop([node])
+
+
+def main():
+    for required in (IMAGE, DISK):
+        if not required.is_file():
+            raise SystemExit(f"missing default-build artifact: {required}")
+    run_pair()
+    run_no_device()
+    print("NORTHSTAR_ROOT_SHELL_NETWORK_QEMU_OK interactive_ps2=1 bidirectional=1 idle_echo=1 timeout=1 no_device=1")
+
+
+if __name__ == "__main__":
+    main()

@@ -47,6 +47,8 @@ mod e1000;
 mod e1000_test;
 mod network;
 mod pci;
+#[cfg(northstar_fat16_boot)]
+mod os_network;
 use ata_pio::{AtaError, DeviceInfo};
 #[allow(dead_code)]
 mod fat16;
@@ -130,6 +132,8 @@ const SYS_FS_LIST: u64 = 17;
 const SYS_FS_WRITE: u64 = 18;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_CREATE: u64 = 19;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_PING: u64 = 22;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
@@ -735,6 +739,7 @@ fn console_write(text: &[u8]) {
 ))]
 fn serial_read_byte() -> u8 {
     loop {
+        os_network::service_once();
         if port_in(0x3fd) & 0x01 != 0 {
             return port_in(0x3f8);
         }
@@ -821,6 +826,7 @@ fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
         return ABI_BAD_ADDRESS;
     }
 
+    os_network::service_once();
     // The syscall gate has IF clear: the IRQ producer cannot race this bounded
     // consumer, and the call returns to CPL3 whenever no complete line exists.
     let queue = unsafe { &mut *addr_of_mut!(KEYBOARD_QUEUE) };
@@ -4994,6 +5000,18 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_NET_PING => {
+            if !os_root_shell_network_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_PING_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" reason=not_os_root_shell\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::ping(index, frame.rdi) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_FS_LIST => {
             frame.rax = handle_fs_list(index, frame.rdi, frame.rsi) as u64;
             frame as *mut TrapFrame
@@ -5156,6 +5174,22 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
     }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_shell_network_authorized(index: usize, task_id: u32) -> bool {
+    if index != 0 || index >= MAX_RUNTIME_TASKS {
+        return false;
+    }
+    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
+        return false;
+    }
+    unsafe { kernel_mut() }.task_record(runtime.task_id).is_some_and(|record| {
+        record.principal_id == ROOT_PRINCIPAL_ID
+            && record.parent_task == Some(ROOT_TASK_ID)
+            && record.class == TaskClass::SystemService
+    })
 }
 
 fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
@@ -6318,6 +6352,8 @@ extern "C" fn kernel_main() -> ! {
     initialize_frame_allocator();
     let (pci_functions, e1000_result) = unsafe { e1000::discover_and_initialize(map_pci_mmio) };
     report_pci_e1000(pci_functions, &e1000_result);
+    #[cfg(northstar_fat16_boot)]
+    os_network::initialize(&e1000_result);
     #[cfg(northstar_e1000_test)]
     e1000_test::run(e1000_result, env!("NORTHSTAR_E1000_TEST_SCENARIO"));
     #[cfg(northstar_high_frame_test)]
