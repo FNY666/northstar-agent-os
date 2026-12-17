@@ -9,6 +9,7 @@ pub const SYN: u8 = 0x02;
 pub const RST: u8 = 0x04;
 pub const PSH: u8 = 0x08;
 pub const ACK: u8 = 0x10;
+pub const URG: u8 = 0x20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -155,6 +156,7 @@ mod tests {
     fn control_flags_use_standard_wire_bits() {
         assert_eq!(FIN, 0x01);
         assert_eq!(RST, 0x04);
+        assert_eq!(URG, 0x20);
     }
 
     #[test]

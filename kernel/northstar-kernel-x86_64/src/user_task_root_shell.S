@@ -237,7 +237,7 @@ check_tcp_echo_prefix:
     leaq tcp_echo_literal(%rip), %rsi
     movq $8, %rcx
     repe cmpsb
-    jne check_cat_prefix
+    jne check_tcp_serve_prefix
     cmpq $8, %r12
     je tcp_echo_usage
     cmpb $' ', input_buffer+8(%rip)
@@ -266,6 +266,42 @@ check_tcp_echo_prefix:
     cmpq $-2, %rax
     je ping_denied
     jmp tcp_echo_io_error
+check_tcp_serve_prefix:
+    cmpq $9, %r12
+    jb check_cat_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq tcp_serve_literal(%rip), %rsi
+    movq $9, %rcx
+    repe cmpsb
+    jne check_cat_prefix
+    cmpq $9, %r12
+    je tcp_serve_usage
+    cmpb $' ', input_buffer+9(%rip)
+    jne unknown_command
+    cmpq $11, %r12
+    jb tcp_serve_usage
+    movq $29, %rax
+    leaq input_buffer+10(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jz tcp_serve_success
+    cmpq $-19, %rax
+    je tcp_serve_no_device
+    cmpq $-110, %rax
+    je tcp_serve_timeout
+    cmpq $-104, %rax
+    je tcp_serve_reset
+    cmpq $-90, %rax
+    je tcp_serve_too_large
+    cmpq $-22, %rax
+    je tcp_serve_invalid_arguments
+    cmpq $-14, %rax
+    je tcp_serve_invalid_arguments
+    cmpq $-7, %rax
+    je tcp_serve_too_large
+    cmpq $-2, %rax
+    je ping_denied
+    jmp tcp_serve_io_error
 check_cat_prefix:
     cmpq $3, %r12
     jb check_write_prefix
@@ -425,7 +461,10 @@ format_status:
 
 show_help:
     leaq help_text(%rip), %rdi
-    movq $help_text_len, %rsi
+    movq $help_text_first_len, %rsi
+    call tty_write
+    leaq help_text_rest(%rip), %rdi
+    movq $help_text_rest_len, %rsi
     call tty_write
     jmp shell_prompt
 
@@ -649,6 +688,46 @@ tcp_echo_invalid_arguments:
 tcp_echo_io_error:
     leaq tcp_echo_io_error_text(%rip), %rdi
     movq $tcp_echo_io_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_serve_success:
+    leaq tcp_serve_success_text(%rip), %rdi
+    movq $tcp_serve_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_serve_usage:
+    leaq tcp_serve_usage_text(%rip), %rdi
+    movq $tcp_serve_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_serve_no_device:
+    leaq tcp_serve_no_device_text(%rip), %rdi
+    movq $tcp_serve_no_device_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_serve_timeout:
+    leaq tcp_serve_timeout_text(%rip), %rdi
+    movq $tcp_serve_timeout_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_serve_reset:
+    leaq tcp_serve_reset_text(%rip), %rdi
+    movq $tcp_serve_reset_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_serve_too_large:
+    leaq tcp_serve_too_large_text(%rip), %rdi
+    movq $tcp_serve_too_large_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_serve_invalid_arguments:
+    leaq tcp_serve_invalid_arguments_text(%rip), %rdi
+    movq $tcp_serve_invalid_arguments_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+tcp_serve_io_error:
+    leaq tcp_serve_io_error_text(%rip), %rdi
+    movq $tcp_serve_io_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
 dhcp_success:
@@ -914,6 +993,8 @@ udp_recv_literal:
     .ascii "udp-recv"
 tcp_echo_literal:
     .ascii "tcp-echo"
+tcp_serve_literal:
+    .ascii "tcp-serve"
 dns_literal:
     .ascii "dns"
 dhcp_literal:
@@ -923,12 +1004,15 @@ route_literal:
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
+.set help_text_first_len, .-help_text
+help_text_rest:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 96 bytes); no general sockets, congestion control, or IPv6.\r\n"
+    .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 96 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
-.set help_text_len, .-help_text
+.set help_text_rest_len, .-help_text_rest
 child_status_prefix:
     .ascii "child exit code: "
 .set child_status_prefix_len, .-child_status_prefix
@@ -1093,6 +1177,30 @@ tcp_echo_invalid_arguments_text:
 tcp_echo_io_error_text:
     .ascii "error: TCP network device I/O failed\r\n"
 .set tcp_echo_io_error_text_len, .-tcp_echo_io_error_text
+tcp_serve_success_text:
+    .ascii "TCP server echoed one connection and closed\r\n"
+.set tcp_serve_success_text_len, .-tcp_serve_success_text
+tcp_serve_usage_text:
+    .ascii "usage: tcp-serve PORT (one connection, up to 96 bytes)\r\n"
+.set tcp_serve_usage_text_len, .-tcp_serve_usage_text
+tcp_serve_no_device_text:
+    .ascii "error: TCP network device is unavailable\r\n"
+.set tcp_serve_no_device_text_len, .-tcp_serve_no_device_text
+tcp_serve_timeout_text:
+    .ascii "error: TCP listener or peer timed out\r\n"
+.set tcp_serve_timeout_text_len, .-tcp_serve_timeout_text
+tcp_serve_reset_text:
+    .ascii "error: TCP peer reset the connection\r\n"
+.set tcp_serve_reset_text_len, .-tcp_serve_reset_text
+tcp_serve_too_large_text:
+    .ascii "error: TCP server message exceeds the 96-byte limit\r\n"
+.set tcp_serve_too_large_text_len, .-tcp_serve_too_large_text
+tcp_serve_invalid_arguments_text:
+    .ascii "error: invalid TCP listening port\r\n"
+.set tcp_serve_invalid_arguments_text_len, .-tcp_serve_invalid_arguments_text
+tcp_serve_io_error_text:
+    .ascii "error: TCP network device I/O failed\r\n"
+.set tcp_serve_io_error_text_len, .-tcp_serve_io_error_text
 dhcp_success_text:
     .ascii "DHCP lease installed\r\n"
 .set dhcp_success_text_len, .-dhcp_success_text

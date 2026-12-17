@@ -13,6 +13,9 @@ use crate::e1000::{self, DeviceInfo};
 use crate::network::{self, FrameKind, NetworkStack, MAX_ETHERNET_FRAME_BYTES};
 use crate::tcp::{self, Segment as TcpSegment};
 
+#[path = "tcp_server.rs"]
+mod tcp_server;
+
 const PING_POLL_LIMIT: usize = 2_000_000;
 const ARP_RETRY_POLLS: usize = 250_000;
 const MAX_ARP_REQUESTS: usize = 4;
@@ -65,7 +68,9 @@ static mut DNS_QUERY_SERVER: [u8; 4] = [0; 4];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TcpState {
     Closed,
+    Listen,
     SynSent,
+    SynReceived,
     Established,
     FinWait1,
     FinWait2,
@@ -88,6 +93,8 @@ enum TcpFailure {
 /// shell syscall; user memory is copied into these fixed buffers and never retained.
 struct TcpControlBlock {
     state: TcpState,
+    server_side: bool,
+    initial_sequence: u32,
     local_ip: [u8; 4],
     remote_ip: [u8; 4],
     next_hop: [u8; 4],
@@ -109,6 +116,7 @@ struct TcpControlBlock {
     application_payload: [u8; tcp::MAX_PAYLOAD_BYTES],
     received_length: usize,
     received_payload: [u8; tcp::MAX_PAYLOAD_BYTES],
+    message_ready: bool,
     peer_fin: bool,
     failure: Option<TcpFailure>,
 }
@@ -117,6 +125,8 @@ impl TcpControlBlock {
     const fn new() -> Self {
         Self {
             state: TcpState::Closed,
+            server_side: false,
+            initial_sequence: 0,
             local_ip: [0; 4],
             remote_ip: [0; 4],
             next_hop: [0; 4],
@@ -138,6 +148,7 @@ impl TcpControlBlock {
             application_payload: [0; tcp::MAX_PAYLOAD_BYTES],
             received_length: 0,
             received_payload: [0; tcp::MAX_PAYLOAD_BYTES],
+            message_ready: false,
             peer_fin: false,
             failure: None,
         }
@@ -583,6 +594,7 @@ pub fn tcp_echo(index: usize, address: u64) -> i64 {
         let connection = &mut *addr_of_mut!(TCP_CONNECTION);
         *connection = TcpControlBlock::new();
         connection.state = TcpState::SynSent;
+        connection.initial_sequence = initial_sequence;
         connection.local_ip = local_ip;
         connection.remote_ip = target;
         connection.next_hop = next_hop;
@@ -683,11 +695,17 @@ pub fn tcp_echo(index: usize, address: u64) -> i64 {
     0
 }
 
+/// Accept one bounded kernel-owned TCP/IPv4 echo connection on behalf of OS_ROOT.
+pub fn tcp_serve(index: usize, address: u64) -> i64 {
+    tcp_server::serve(index, address)
+}
+
 #[derive(Clone, Copy)]
 enum TcpWaitCondition {
     State(TcpState),
     PendingClear,
     Window(usize),
+    MessageReady,
     PeerFin,
 }
 
@@ -873,6 +891,7 @@ fn tcp_wait_for(condition: TcpWaitCondition) -> Result<(), TcpFailure> {
                 TcpWaitCondition::State(state) => connection.state == state,
                 TcpWaitCondition::PendingClear => !connection.pending,
                 TcpWaitCondition::Window(bytes) => connection.peer_window as usize >= bytes,
+                TcpWaitCondition::MessageReady => connection.message_ready,
                 TcpWaitCondition::PeerFin => connection.peer_fin,
             };
             (connection.failure, ready)
@@ -942,6 +961,10 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
 }
 
 fn tcp_service_frame(frame_length: usize) {
+    if unsafe { (*addr_of!(TCP_CONNECTION)).server_side } {
+        tcp_server::service_frame(frame_length);
+        return;
+    }
     let receive = unsafe { &*addr_of!(RECEIVE_BUFFER) };
     let Some(frame) = receive.get(..frame_length) else {
         return;
