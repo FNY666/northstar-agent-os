@@ -4,6 +4,8 @@
 #define HTTP_PORT 8088u
 #define REQUEST_CAPACITY 256u
 #define FAT16_PROBE_READ_BYTES (NS_HTTP_MAX_BODY_BYTES + 1u)
+#define FAT16_MAX_PATH_BYTES 51u
+#define FAT16_MAX_PATH_COMPONENTS 4u
 
 #ifdef NORTHSTAR_HTTP_LITERAL_TEST
 static const uint8_t expected_host[] = "Host: 192.0.2.2:8088\r\n";
@@ -22,6 +24,16 @@ static size_t text_length(const char *text) {
         ++length;
     }
     return length;
+}
+
+static int path_is_nested(const char *path) {
+    size_t index;
+    for (index = 0; path[index] != '\0'; ++index) {
+        if (path[index] == '/') {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void write_text(const char *text) {
@@ -61,25 +73,23 @@ static int short_name_char(uint8_t value) {
         || (value >= '0' && value <= '9') || value == '_' || value == '-';
 }
 
-/* Accept exactly one leading URL slash and one root-directory ASCII 8.3 name. */
-static int path_to_fat16_name(const uint8_t *path, size_t length, char output[13]) {
+static int valid_short_component(const uint8_t *component, size_t length) {
     size_t index;
     size_t base_length = 0;
     size_t extension_length = 0;
     int after_dot = 0;
     int saw_dot = 0;
-    if (length < 2u || length > 13u || path[0] != '/') {
+    if (length == 0u || length > 12u) {
         return 0;
     }
-    for (index = 1u; index < length; ++index) {
-        uint8_t value = path[index];
+    for (index = 0; index < length; ++index) {
+        uint8_t value = component[index];
         if (value == '.' && !saw_dot) {
             if (base_length == 0u) {
                 return 0;
             }
             saw_dot = 1;
             after_dot = 1;
-            output[index - 1u] = '.';
             continue;
         }
         if (!short_name_char(value)) {
@@ -92,17 +102,50 @@ static int path_to_fat16_name(const uint8_t *path, size_t length, char output[13
         } else if (++base_length > 8u) {
             return 0;
         }
-        output[index - 1u] = (char)value;
     }
-    if (saw_dot && extension_length == 0u) {
+    if (base_length == 0u || (saw_dot && extension_length == 0u)) {
         return 0;
     }
-    output[length - 1u] = '\0';
     return 1;
 }
 
+/* Strip the URL slash and accept at most four non-empty ASCII 8.3 components. */
+static int path_to_fat16_name(const uint8_t *path, size_t length,
+                              char output[FAT16_MAX_PATH_BYTES + 1u]) {
+    size_t index;
+    size_t component_start = 1u;
+    size_t output_length = 0u;
+    size_t component_count = 0u;
+    if (length < 2u || length > FAT16_MAX_PATH_BYTES + 1u || path[0] != '/') {
+        return 0;
+    }
+    for (index = 1u; index <= length; ++index) {
+        if (index == length || path[index] == '/') {
+            size_t component_length = index - component_start;
+            size_t component_index;
+            if (component_count == FAT16_MAX_PATH_COMPONENTS
+                || !valid_short_component(path + component_start, component_length)) {
+                return 0;
+            }
+            if (component_count != 0u) {
+                output[output_length++] = '/';
+            }
+            for (component_index = 0; component_index < component_length;
+                 ++component_index) {
+                output[output_length++] = (char)path[component_start + component_index];
+            }
+            ++component_count;
+            component_start = index + 1u;
+        } else if (path[index] != '.' && !short_name_char(path[index])) {
+            return 0;
+        }
+    }
+    output[output_length] = '\0';
+    return component_count != 0u;
+}
+
 static int parse_request_path(const uint8_t *request, size_t length,
-                              char file_name[13]) {
+                              char file_name[FAT16_MAX_PATH_BYTES + 1u]) {
     static const uint8_t method[] = "GET ";
     static const uint8_t version[] = " HTTP/1.0\r\n";
     size_t line_end = 0;
@@ -245,7 +288,7 @@ void user_entry(void) {
     uint8_t request[REQUEST_CAPACITY];
     uint8_t file_bytes[FAT16_PROBE_READ_BYTES];
     uint8_t response[NS_HTTP_MAX_RESPONSE_BYTES];
-    char file_name[13] = {0};
+    char file_name[FAT16_MAX_PATH_BYTES + 1u] = {0};
     size_t response_length = 0;
     size_t body_length = 0;
     unsigned status = 200u;
@@ -321,7 +364,9 @@ void user_entry(void) {
                 write_text(file_name);
                 write_text(" bytes=");
                 write_u16(body_length);
-                write_text(" source=fat16_root\r\n");
+                write_text(" source=fat16_");
+                write_text(path_is_nested(file_name) ? "subdirectory" : "root");
+                write_text("\r\n");
             }
         }
     }

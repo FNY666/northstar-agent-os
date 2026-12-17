@@ -1,17 +1,21 @@
 //! A bounded FAT16 superfloppy reader and fixed-root file writer.
 //!
-//! This intentionally supports only 512-byte sectors, a fixed root directory,
-//! and ASCII 8.3 names. It does not parse MBR partitions, subdirectories, LFN,
-//! or update volume data outside regular files in the fixed root directory.
+//! This intentionally supports only 512-byte sectors, ASCII 8.3 names, and
+//! bounded read-only subdirectory traversal. Writes remain limited to regular
+//! files in the fixed root directory. It does not parse MBR partitions or LFN.
 //! All calculations are checked against both the BPB-declared volume and the
 //! block device's reported capacity.
 
 pub const SECTOR_SIZE: usize = 512;
 pub const MAX_FILE_BYTES: usize = 120 * SECTOR_SIZE;
 pub const MAX_WRITE_BYTES: usize = 4 * 1024;
+pub const MAX_PATH_COMPONENTS: usize = 4;
+pub const MAX_PATH_BYTES: usize = MAX_PATH_COMPONENTS * 12 + MAX_PATH_COMPONENTS - 1;
 const FAT16_MIN_CLUSTERS: u32 = 4_085;
 const FAT16_MAX_CLUSTERS: u32 = 65_524;
 const MAX_ROOT_ENTRIES: u16 = 4_096;
+const MAX_DIRECTORY_ENTRIES: usize = 4_096;
+const MAX_DIRECTORY_CLUSTERS_PER_SCAN: usize = MAX_DIRECTORY_ENTRIES / (SECTOR_SIZE / 32);
 const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR_SIZE;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const FAT16_EOC_MIN: u16 = 0xfff8;
@@ -47,6 +51,7 @@ pub enum Error<E> {
     FileTooLarge,
     WriteTooLarge,
     RootDirectoryTooLarge,
+    DirectoryTooLarge,
     InvalidStartCluster,
     InvalidFatTable,
     FreeCluster,
@@ -56,6 +61,7 @@ pub enum Error<E> {
     ClusterOutOfRange,
     ClusterLoop,
     RootDirectoryFull,
+    NotDirectory,
     UnsupportedOperation,
 }
 
@@ -82,6 +88,7 @@ impl<E> Error<E> {
             Self::FileTooLarge => "FileTooLarge",
             Self::WriteTooLarge => "WriteTooLarge",
             Self::RootDirectoryTooLarge => "RootDirectoryTooLarge",
+            Self::DirectoryTooLarge => "DirectoryTooLarge",
             Self::InvalidStartCluster => "InvalidStartCluster",
             Self::InvalidFatTable => "InvalidFatTable",
             Self::FreeCluster => "FreeCluster",
@@ -91,6 +98,7 @@ impl<E> Error<E> {
             Self::ClusterOutOfRange => "ClusterOutOfRange",
             Self::ClusterLoop => "ClusterLoop",
             Self::RootDirectoryFull => "RootDirectoryFull",
+            Self::NotDirectory => "NotDirectory",
             Self::UnsupportedOperation => "UnsupportedOperation",
         }
     }
@@ -118,6 +126,13 @@ pub struct File {
     directory_lba: u32,
     directory_offset: u16,
     short_name: [u8; 11],
+    directory_is_root: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectoryLocation {
+    Root,
+    Cluster(u16),
 }
 
 impl File {
@@ -335,24 +350,41 @@ impl Volume {
         Ok(written)
     }
 
-    /// Open and validate a fixed-root 8.3 file, including its complete FAT chain.
+    /// Open and validate a bounded 8.3 path, including its complete file FAT chain.
     pub fn open_file<D: SectorDevice>(
         &self,
         device: &mut D,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
-        let short_name = short_name(path)?;
-        let (start_cluster, size, directory_lba, directory_offset) =
-            self.find_root_file(device, &short_name)?;
-        let file = File {
-            start_cluster,
-            size,
-            directory_lba,
-            directory_offset,
-            short_name,
-        };
-        let _ = self.validate_file_chain(device, file)?;
-        Ok(file)
+        let (components, component_count) = short_path(path)?;
+        let mut directory = DirectoryLocation::Root;
+        for (index, short_name) in components[..component_count].iter().enumerate() {
+            let (start_cluster, size, attributes, directory_lba, directory_offset) =
+                self.find_entry_in_directory(device, directory, short_name)?;
+            if index + 1 == component_count {
+                if attributes & 0x10 != 0 {
+                    return Err(Error::IsDirectory);
+                }
+                let file = File {
+                    start_cluster,
+                    size,
+                    directory_lba,
+                    directory_offset,
+                    short_name: *short_name,
+                    directory_is_root: directory == DirectoryLocation::Root,
+                };
+                let _ = self.validate_file_chain(device, file)?;
+                return Ok(file);
+            }
+            if attributes & 0x10 == 0 {
+                return Err(Error::NotDirectory);
+            }
+            if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+                return Err(Error::InvalidStartCluster);
+            }
+            directory = DirectoryLocation::Cluster(start_cluster);
+        }
+        Err(Error::InvalidPath)
     }
 
     /// Create a regular file in the fixed root directory; existing names are rejected.
@@ -439,6 +471,7 @@ impl Volume {
             directory_lba,
             directory_offset,
             short_name,
+            directory_is_root: true,
         })
     }
 
@@ -644,7 +677,8 @@ impl Volume {
         device: &mut D,
         file: File,
     ) -> Result<(), Error<D::Error>> {
-        if file.directory_lba < self.root_start
+        if !file.directory_is_root
+            || file.directory_lba < self.root_start
             || file.directory_lba >= self.root_start + self.root_dir_sectors
             || usize::from(file.directory_offset) > SECTOR_SIZE - 32
             || usize::from(file.directory_offset) % 32 != 0
@@ -916,43 +950,103 @@ impl Volume {
         Ok(chain)
     }
 
+    fn find_entry_in_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        wanted: &[u8; 11],
+    ) -> Result<(u16, u32, u8, u32, u16), Error<D::Error>> {
+        match directory {
+            DirectoryLocation::Root => {
+                let mut sector = [0u8; SECTOR_SIZE];
+                let mut scanned = 0u16;
+                for sector_index in 0..self.root_dir_sectors {
+                    let lba = self
+                        .root_start
+                        .checked_add(sector_index)
+                        .ok_or(Error::InvalidGeometry)?;
+                    self.read_checked(device, lba, &mut sector)?;
+                    for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                        if scanned == self.root_entries || entry[0] == 0 {
+                            return Err(Error::FileNotFound);
+                        }
+                        scanned += 1;
+                        let offset = (entry_index * 32) as u16;
+                        if let Some(found) = matching_directory_entry(entry, wanted, lba, offset) {
+                            return Ok(found);
+                        }
+                    }
+                }
+                Err(Error::FileNotFound)
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
+                let mut visited_count = 0usize;
+                let mut scanned = 0usize;
+                let mut current = start_cluster;
+                loop {
+                    if scanned >= MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    if current < 2 || u32::from(current) > self.cluster_count + 1 {
+                        return Err(Error::ClusterOutOfRange);
+                    }
+                    if visited[..visited_count].contains(&current) {
+                        return Err(Error::ClusterLoop);
+                    }
+                    if visited_count == visited.len() {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    visited[visited_count] = current;
+                    visited_count += 1;
+
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(current, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                            if scanned == MAX_DIRECTORY_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            scanned += 1;
+                            if entry[0] == 0 {
+                                return Err(Error::FileNotFound);
+                            }
+                            let offset = (entry_index * 32) as u16;
+                            if let Some(found) =
+                                matching_directory_entry(entry, wanted, lba, offset)
+                            {
+                                return Ok(found);
+                            }
+                        }
+                    }
+
+                    let next = self.fat_entry(device, current)?;
+                    if next >= FAT16_EOC_MIN {
+                        return Err(Error::FileNotFound);
+                    }
+                    self.validate_next_cluster(
+                        next,
+                        self.cluster_count + 1,
+                        &visited[..visited_count],
+                    )?;
+                    current = next;
+                }
+            }
+        }
+    }
+
     fn find_root_file<D: SectorDevice>(
         &self,
         device: &mut D,
         wanted: &[u8; 11],
     ) -> Result<(u16, u32, u32, u16), Error<D::Error>> {
-        let mut sector = [0u8; SECTOR_SIZE];
-        let mut scanned = 0u16;
-        for sector_index in 0..self.root_dir_sectors {
-            let lba = self
-                .root_start
-                .checked_add(sector_index)
-                .ok_or(Error::InvalidGeometry)?;
-            self.read_checked(device, lba, &mut sector)?;
-            for entry in sector.chunks_exact(32) {
-                if scanned == self.root_entries {
-                    return Err(Error::FileNotFound);
-                }
-                scanned += 1;
-                if entry[0] == 0 {
-                    return Err(Error::FileNotFound);
-                }
-                if entry[0] == 0xe5 || entry[11] == 0x0f || entry[11] & 0x08 != 0 {
-                    continue;
-                }
-                if &entry[..11] != wanted {
-                    continue;
-                }
-                if entry[11] & 0x10 != 0 {
-                    return Err(Error::IsDirectory);
-                }
-                let start_cluster = read_u16(entry, 26);
-                let file_size = read_u32(entry, 28);
-                let directory_offset = (entry.as_ptr() as usize - sector.as_ptr() as usize) as u16;
-                return Ok((start_cluster, file_size, lba, directory_offset));
-            }
+        let (start_cluster, file_size, attributes, directory_lba, directory_offset) =
+            self.find_entry_in_directory(device, DirectoryLocation::Root, wanted)?;
+        if attributes & 0x10 != 0 {
+            return Err(Error::IsDirectory);
         }
-        Err(Error::FileNotFound)
+        Ok((start_cluster, file_size, directory_lba, directory_offset))
     }
 
     fn fat_entry<D: SectorDevice>(
@@ -1099,6 +1193,47 @@ fn short_name<E>(path: &str) -> Result<[u8; 11], Error<E>> {
         return Err(Error::InvalidPath);
     }
     Ok(result)
+}
+
+fn short_path<E>(path: &str) -> Result<([[u8; 11]; MAX_PATH_COMPONENTS], usize), Error<E>> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_PATH_BYTES || !bytes.is_ascii() {
+        return Err(Error::InvalidPath);
+    }
+    let mut components = [[b' '; 11]; MAX_PATH_COMPONENTS];
+    let mut count = 0usize;
+    for component in path.split('/') {
+        if component.is_empty() || count == MAX_PATH_COMPONENTS {
+            return Err(Error::InvalidPath);
+        }
+        components[count] = short_name(component)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(Error::InvalidPath);
+    }
+    Ok((components, count))
+}
+
+fn matching_directory_entry(
+    entry: &[u8],
+    wanted: &[u8; 11],
+    lba: u32,
+    directory_offset: u16,
+) -> Option<(u16, u32, u8, u32, u16)> {
+    if entry[0] == 0xe5 || entry[11] == 0x0f || entry[11] & 0x08 != 0 {
+        return None;
+    }
+    if &entry[..11] != wanted {
+        return None;
+    }
+    Some((
+        read_u16(entry, 26),
+        read_u32(entry, 28),
+        entry[11],
+        lba,
+        directory_offset,
+    ))
 }
 
 fn is_short_name_character(byte: u8) -> bool {

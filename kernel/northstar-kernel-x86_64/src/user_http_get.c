@@ -12,8 +12,10 @@ static const char target[] = "http://bad..northstar.test:8088/INDEX.HTM";
 static const char target[] = "http://northstar.test:8088/MISSING.TXT";
 #elif defined(NORTHSTAR_HTTP_TEST_EXTENSIONLESS)
 static const char target[] = "http://northstar.test:8088/README";
+#elif defined(NORTHSTAR_HTTP_TEST_NESTED)
+static const char target[] = "http://northstar.test:8088/WEB/ASSETS/NOTE.TXT";
 #elif defined(NORTHSTAR_HTTP_TEST_TRAVERSAL)
-static const char target[] = "http://northstar.test:8088/../INDEX.HTM";
+static const char target[] = "http://northstar.test:8088/WEB/../INDEX.HTM";
 #elif defined(NORTHSTAR_HTTP_TEST_INVALID_83)
 static const char target[] = "http://northstar.test:8088/TOOLONG99.TXT";
 #elif defined(NORTHSTAR_HTTP_TEST_TOO_LARGE)
@@ -28,6 +30,9 @@ static const uint8_t expected_body[] = "Not Found\n";
 #define EXPECTED_STATUS 404u
 #elif defined(NORTHSTAR_HTTP_TEST_EXTENSIONLESS)
 static const uint8_t expected_body[] = "Extensionless FAT16 root file.\n";
+#define EXPECTED_STATUS 200u
+#elif defined(NORTHSTAR_HTTP_TEST_NESTED)
+static const uint8_t expected_body[] = "Nested file bytes from FAT16 WEB/ASSETS, not fallback.\n";
 #define EXPECTED_STATUS 200u
 #elif defined(NORTHSTAR_HTTP_TEST_TRAVERSAL) || defined(NORTHSTAR_HTTP_TEST_INVALID_83)
 static const uint8_t expected_body[] = "Bad Request\n";
@@ -215,7 +220,8 @@ void user_entry(void) {
     }
 #if defined(NORTHSTAR_HTTP_TEST_404) || defined(NORTHSTAR_HTTP_TEST_TRAVERSAL) \
     || defined(NORTHSTAR_HTTP_TEST_INVALID_83) || defined(NORTHSTAR_HTTP_TEST_TOO_LARGE) \
-    || defined(NORTHSTAR_HTTP_TEST_BOUNDARY) || defined(NORTHSTAR_HTTP_TEST_EXTENSIONLESS)
+    || defined(NORTHSTAR_HTTP_TEST_BOUNDARY) || defined(NORTHSTAR_HTTP_TEST_EXTENSIONLESS) \
+    || defined(NORTHSTAR_HTTP_TEST_NESTED)
     write_text("NORTHSTAR_HTTP_GET_RESPONSE_CHECK status=");
     write_u16(parsed.status_code);
     write_text(" content_length=");

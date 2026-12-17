@@ -223,6 +223,8 @@ const ABI_FILE_EXISTS: i64 = -17;
 #[cfg(northstar_fat16_boot)]
 const ABI_IS_DIRECTORY: i64 = -21;
 #[cfg(northstar_fat16_boot)]
+const ABI_NOT_DIRECTORY: i64 = -20;
+#[cfg(northstar_fat16_boot)]
 const ABI_IO_ERROR: i64 = -5;
 #[cfg(northstar_fat16_boot)]
 const ABI_EXEC_FORMAT: i64 = -8;
@@ -2198,8 +2200,8 @@ fn copy_to_user(index: usize, address: u64, input: &[u8]) -> bool {
 }
 
 #[cfg(northstar_fat16_boot)]
-fn read_user_path(index: usize, address: u64) -> Result<([u8; 12], usize), i64> {
-    let mut path = [0u8; 12];
+fn read_user_path(index: usize, address: u64) -> Result<([u8; fat16::MAX_PATH_BYTES], usize), i64> {
+    let mut path = [0u8; fat16::MAX_PATH_BYTES];
     for offset in 0..=path.len() {
         let source = address.checked_add(offset as u64).ok_or(ABI_BAD_ADDRESS)?;
         let mut byte = [0u8; 1];
@@ -2229,7 +2231,9 @@ fn fat16_error_code(error: fat16::Error<AtaError>) -> i64 {
         fat16::Error::ReadOnly => ABI_NOT_WRITABLE,
         fat16::Error::NoSpace | fat16::Error::RootDirectoryFull => ABI_NO_SPACE,
         fat16::Error::IsDirectory => ABI_IS_DIRECTORY,
+        fat16::Error::NotDirectory => ABI_NOT_DIRECTORY,
         fat16::Error::FileTooLarge => ABI_FILE_TOO_LARGE,
+        fat16::Error::DirectoryTooLarge => ABI_READ_TOO_LARGE,
         fat16::Error::WriteTooLarge => ABI_READ_TOO_LARGE,
         fat16::Error::UnsupportedOperation => ABI_UNSUPPORTED,
         _ => ABI_IO_ERROR,

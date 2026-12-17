@@ -34,6 +34,7 @@ FAT16_BODY = b"FAT16 file bytes from disk, not fallback.\n"
 BOUNDARY_BODY = bytes(range(256))
 TOO_LARGE_BODY = bytes(index & 0xFF for index in range(257))
 EXTENSIONLESS_BODY = b"Extensionless FAT16 root file.\n"
+NESTED_BODY = b"Nested file bytes from FAT16 WEB/ASSETS, not fallback.\n"
 
 def http_request(path: bytes, host: bytes) -> bytes:
     return (b"GET " + path + b" HTTP/1.0\r\nHost: " + host
@@ -53,7 +54,8 @@ HTTP_RESPONSE = http_response(200, FAT16_BODY)
 HTTP_RESPONSE_CASES = {
     "missing": (b"/MISSING.TXT", 404, b"Not Found\n"),
     "extensionless": (b"/README", 200, EXTENSIONLESS_BODY),
-    "traversal": (b"/../INDEX.HTM", 400, b"Bad Request\n"),
+    "nested": (b"/WEB/ASSETS/NOTE.TXT", 200, NESTED_BODY),
+    "traversal": (b"/WEB/../INDEX.HTM", 400, b"Bad Request\n"),
     "invalid-83": (b"/TOOLONG99.TXT", 400, b"Bad Request\n"),
     "oversize": (b"/LARGE.BIN", 413, b"Payload Too Large\n"),
     "boundary": (b"/BOUNDARY.BIN", 200, BOUNDARY_BODY),
@@ -186,8 +188,59 @@ def add_fat16_root_files(disk_path: Path) -> None:
             chunk = content[index * cluster_bytes:(index + 1) * cluster_bytes]
             data_offset = (data_start_sector + (cluster - 2) * sectors_per_cluster) * bytes_per_sector
             image[data_offset:data_offset + len(chunk)] = chunk
+
+    def make_entry(short_name: bytes, attributes: int,
+                   first_cluster: int, file_size: int) -> bytearray:
+        if len(short_name) != 11:
+            raise RuntimeError(f"FAT16 fixture short name must be 11 bytes: {short_name!r}")
+        entry = bytearray(32)
+        entry[:11] = short_name
+        entry[11] = attributes
+        struct.pack_into("<H", entry, 26, first_cluster)
+        struct.pack_into("<I", entry, 28, file_size)
+        return entry
+
+    def allocate_cluster() -> int:
+        try:
+            return next(next_cluster)
+        except StopIteration as exc:
+            raise RuntimeError("FAT16 HTTP fixture exhausted data clusters") from exc
+
+    def write_fat_entry(cluster: int, following: int) -> None:
+        for fat_offset in fat_offsets:
+            struct.pack_into("<H", image, fat_offset + cluster * 2, following)
+
+    def write_directory(cluster: int, entries: list[bytearray]) -> None:
+        if len(entries) > cluster_bytes // 32:
+            raise RuntimeError("FAT16 HTTP directory fixture exceeds one cluster")
+        content = bytearray(cluster_bytes)
+        for index, entry in enumerate(entries):
+            content[index * 32:(index + 1) * 32] = entry
+        write_fat_entry(cluster, 0xFFFF)
+        offset = (data_start_sector + (cluster - 2) * sectors_per_cluster) * bytes_per_sector
+        image[offset:offset + cluster_bytes] = content
+
+    web_cluster = allocate_cluster()
+    assets_cluster = allocate_cluster()
+    nested_file_cluster = allocate_cluster()
+    root_slot = next(next_root_slot)
+    root_entry = make_entry(b"WEB        ", 0x10, web_cluster, 0)
+    root[root_slot * 32:(root_slot + 1) * 32] = root_entry
+    write_directory(web_cluster, [
+        make_entry(b".          ", 0x10, web_cluster, 0),
+        make_entry(b"..         ", 0x10, 0, 0),
+        make_entry(b"ASSETS     ", 0x10, assets_cluster, 0),
+    ])
+    write_directory(assets_cluster, [
+        make_entry(b".          ", 0x10, assets_cluster, 0),
+        make_entry(b"..         ", 0x10, web_cluster, 0),
+        make_entry(b"NOTE    TXT", 0x20, nested_file_cluster, len(NESTED_BODY)),
+    ])
+    write_fat_entry(nested_file_cluster, 0xFFFF)
+    nested_offset = (data_start_sector + (nested_file_cluster - 2) * sectors_per_cluster) * bytes_per_sector
+    image[nested_offset:nested_offset + len(NESTED_BODY)] = NESTED_BODY
     disk_path.write_bytes(image)
-    print(f"FAT16 HTTP files injected: INDEX.HTM={len(FAT16_BODY)} bytes, README={len(EXTENSIONLESS_BODY)} bytes, BOUNDARY.BIN=256 bytes, LARGE.BIN=257 bytes")
+    print(f"FAT16 HTTP files injected: INDEX.HTM={len(FAT16_BODY)} bytes, README={len(EXTENSIONLESS_BODY)} bytes, WEB/ASSETS/NOTE.TXT={len(NESTED_BODY)} bytes, BOUNDARY.BIN=256 bytes, LARGE.BIN=257 bytes")
 
 class HttpDhcpL2Switch:
     """Three-port guest-only L2 switch plus DHCP DORA peer; never answers DNS/TCP."""
@@ -522,6 +575,13 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
             if not any(event["target_ip"] == HTTP_IP and event["side"] == 0
                        for event in relay.arp_events):
                 raise RuntimeError("client did not ARP for DNS-resolved HTTP guest .2")
+            cleanup_marker = b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0"
+            client_cursor, client_output = shell.wait_for(client[0], client[2], cleanup_marker,
+                                                          client_cursor, 60)
+            dns_cursor, dns_output = shell.wait_for(dns[0], dns[2], cleanup_marker,
+                                                    dns_cursor, 60)
+            server_cursor, server_output = shell.wait_for(server[0], server[2], cleanup_marker,
+                                                          server_cursor, 60)
             for node, output, description in (
                 (client, client_output, "client UDP handle cleanup"),
                 (dns, dns_output, "DNS responder UDP handle cleanup"),
@@ -599,6 +659,10 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
                 contains(server_output,
                          b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=BOUNDARY.BIN bytes=256 source=fat16_root",
                          "256-byte file boundary was read from FAT16")
+            elif scenario == "nested":
+                contains(server_output,
+                         f"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=WEB/ASSETS/NOTE.TXT bytes={len(NESTED_BODY)} source=fat16_subdirectory".encode(),
+                         "three-component file was read from FAT16 subdirectories")
             cleanup_marker = b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0"
             client_cursor, client_output = shell.wait_for(client[0], client[2], cleanup_marker,
                                                           client_cursor, 60)
@@ -640,9 +704,10 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
                 dhcp_checks(relay, include_dns=True)
                 if len(relay.dns_queries) != 1 or relay.tcp_events:
                     raise RuntimeError(f"NXDOMAIN should produce one DNS query and zero TCP frames; queries={relay.dns_queries!r}, tcp={relay.tcp_events!r}")
-                contains(shell.serial_bytes(dns[2]),
-                         b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0",
-                         "NXDOMAIN responder UDP slot cleanup")
+                cleanup_marker = b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0"
+                dns_cursor, dns_output = shell.wait_for(dns[0], dns[2], cleanup_marker,
+                                                        dns_cursor, 60)
+                contains(dns_output, cleanup_marker, "NXDOMAIN responder UDP slot cleanup")
                 print("PASS: Northstar DNS guest returned NXDOMAIN; CPL3 resolver closed UDP and HTTP client opened no TCP socket")
             elif scenario == "invalid-host":
                 contains(client_output, b"reason=invalid_target dns_open=0 tcp_open=0",
@@ -652,9 +717,10 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
                 print("PASS: malformed bounded URL hostname was rejected before DHCP/DNS/TCP traffic")
             else:
                 raise RuntimeError(f"unknown failure scenario {scenario}")
-            contains(shell.serial_bytes(client[2]),
-                     b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0",
-                     f"{scenario} client UDP handle cleanup")
+            cleanup_marker = b"NORTHSTAR_UDP_USER_API_KERNEL_OK root_exit=0 udp_slots_released=1 fault_contained=0"
+            client_cursor, client_output = shell.wait_for(client[0], client[2], cleanup_marker,
+                                                          client_cursor, 60)
+            contains(client_output, cleanup_marker, f"{scenario} client UDP handle cleanup")
             if b"NORTHSTAR_KERNEL_FAIL" in shell.serial_bytes(client[2]):
                 raise RuntimeError(f"{scenario} client reported a kernel invariant failure")
         if expect_dns_response and not relay.dns_responses:
@@ -774,6 +840,7 @@ def main() -> None:
         for name, define in (
             ("missing", "NORTHSTAR_HTTP_TEST_404=1"),
             ("extensionless", "NORTHSTAR_HTTP_TEST_EXTENSIONLESS=1"),
+            ("nested", "NORTHSTAR_HTTP_TEST_NESTED=1"),
             ("traversal", "NORTHSTAR_HTTP_TEST_TRAVERSAL=1"),
             ("invalid-83", "NORTHSTAR_HTTP_TEST_INVALID_83=1"),
             ("oversize", "NORTHSTAR_HTTP_TEST_TOO_LARGE=1"),
@@ -819,6 +886,6 @@ def main() -> None:
                              server_image, server_disk, scenario=scenario,
                              include_dns=True, expect_dns_response=True)
     run_literal_pair(literal_image, literal_disk, literal_server_image, literal_server_disk)
-    print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 fat16_404=1 traversal=1 invalid_83=1 body_256=1 body_257_rejected=1")
+    print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 fat16_404=1 nested_fat16=1 traversal=1 invalid_83=1 body_256=1 body_257_rejected=1")
 if __name__ == "__main__":
     main()

@@ -106,6 +106,25 @@ impl MemoryDisk {
         put_u32(sector, offset + 28, size);
     }
 
+    fn set_cluster_entry_at(
+        &mut self,
+        cluster: u16,
+        slot: usize,
+        name: &[u8; 11],
+        attributes: u8,
+        start_cluster: u16,
+        size: u32,
+    ) {
+        let lba = DATA_START + u32::from(cluster) - 2 + (slot * 32 / SECTOR_SIZE) as u32;
+        let sector = self.sectors.entry(lba).or_insert([0; SECTOR_SIZE]);
+        let offset = slot * 32 % SECTOR_SIZE;
+        sector[offset..offset + 32].fill(0);
+        sector[offset..offset + 11].copy_from_slice(name);
+        sector[offset + 11] = attributes;
+        put_u16(sector, offset + 26, start_cluster);
+        put_u32(sector, offset + 28, size);
+    }
+
     fn set_fat_entry(&mut self, cluster: u16, value: u16) {
         self.set_fat_entry_copy(0, cluster, value);
         self.set_fat_entry_copy(1, cluster, value);
@@ -191,6 +210,32 @@ fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
 
 fn mounted(disk: &mut MemoryDisk) -> Volume {
     Volume::mount(disk).expect("fixture is a valid FAT16 volume")
+}
+
+fn install_nested_fixture(disk: &mut MemoryDisk) {
+    disk.set_root_entry_at(1, b"WEB        ", 0x10, 4, 0);
+    disk.set_fat_entry(4, 7);
+    disk.set_fat_entry(7, 0xffff);
+    disk.set_fat_entry(5, 0xffff);
+    disk.set_fat_entry(6, 0xffff);
+
+    disk.set_cluster_entry_at(4, 0, b".          ", 0x10, 4, 0);
+    disk.set_cluster_entry_at(4, 1, b"..         ", 0x10, 0, 0);
+    for slot in 2..16 {
+        disk.set_cluster_entry_at(4, slot, b"OTHER   TXT", 0x20, 0, 0);
+    }
+    disk.set_cluster_entry_at(7, 0, b".          ", 0x10, 4, 0);
+    disk.set_cluster_entry_at(7, 1, b"..         ", 0x10, 0, 0);
+    disk.set_cluster_entry_at(7, 2, b"ASSETS     ", 0x0f, 0, 0);
+    disk.set_cluster_entry_at(7, 3, b"ASSETS     ", 0x08, 0, 0);
+    disk.set_cluster_entry_at(7, 4, b"ASSETS     ", 0x10, 5, 0);
+
+    disk.set_cluster_entry_at(5, 0, b".          ", 0x10, 5, 0);
+    disk.set_cluster_entry_at(5, 1, b"..         ", 0x10, 4, 0);
+    disk.set_cluster_entry_at(5, 2, b"NOTE    TXT", 0x20, 6, 21);
+    let mut data = [0u8; SECTOR_SIZE];
+    data[..21].copy_from_slice(b"nested directory data");
+    disk.sectors.insert(DATA_START + 4, data);
 }
 
 #[test]
@@ -307,6 +352,123 @@ fn rejects_invalid_paths_before_scanning_the_root_directory() {
         disk.requests.is_empty(),
         "bad paths must cause no disk reads"
     );
+}
+
+#[test]
+fn opens_a_multilevel_path_through_a_chained_subdirectory_and_reads_exact_bytes() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+
+    let file = volume
+        .open_file(&mut disk, "web/assets/note.txt")
+        .expect("nested lowercase path resolves case-insensitively");
+    assert_eq!(file.len(), 21);
+    let mut output = [0xa5; 24];
+    assert_eq!(volume.read_file_at(&mut disk, file, 0, &mut output), Ok(21));
+    assert_eq!(&output[..21], b"nested directory data");
+    assert_eq!(&output[21..], &[0xa5; 3]);
+    assert!(disk.requests.contains(&(DATA_START + 2)));
+    assert!(disk.requests.contains(&(DATA_START + 5)));
+    assert!(disk.requests.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn rejects_traversal_empty_components_and_paths_deeper_than_the_bound_before_io() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+    for path in [
+        "/INIT.ELF",
+        "WEB//NOTE.TXT",
+        "WEB/./NOTE.TXT",
+        "WEB/../INIT.ELF",
+        "WEB/NOTE.",
+        "WEB/TOOLONG99.TXT",
+        "A/B/C/D/E.TXT",
+        "WEB/NOTE.TXT/",
+        "WEB/é.TXT",
+    ] {
+        assert_eq!(
+            volume.open_file(&mut disk, path),
+            Err(Error::InvalidPath),
+            "path={path}"
+        );
+    }
+    assert!(
+        disk.requests.is_empty(),
+        "invalid paths must cause no disk reads"
+    );
+
+    let maximum = "12345678.ABC/12345678.ABC/12345678.ABC/12345678.ABC";
+    assert_eq!(maximum.len(), fat16::MAX_PATH_BYTES);
+    assert_eq!(
+        volume.open_file(&mut disk, maximum),
+        Err(Error::FileNotFound)
+    );
+}
+
+#[test]
+fn distinguishes_missing_files_directories_and_non_directory_intermediate_components() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    assert_eq!(
+        volume.open_file(&mut disk, "WEB/MISSING.TXT"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(volume.open_file(&mut disk, "WEB"), Err(Error::IsDirectory));
+    assert_eq!(
+        volume.open_file(&mut disk, "INIT.ELF/CHILD.TXT"),
+        Err(Error::NotDirectory)
+    );
+    assert_eq!(
+        volume.create_file(&mut disk, "WEB/NEW.TXT"),
+        Err(Error::InvalidPath),
+        "file creation remains fixed-root only"
+    );
+}
+
+#[test]
+fn rejects_nested_writes_and_malformed_directory_clusters_without_out_of_range_io() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    let file = volume.open_file(&mut disk, "WEB/ASSETS/NOTE.TXT").unwrap();
+    disk.clear_requests();
+    let mut write_target = file;
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut write_target, 21, b"no"),
+        Err(Error::UnsupportedOperation),
+        "a read-opened subdirectory file cannot enter the root-only writer"
+    );
+    assert!(disk.writes.is_empty());
+
+    for (fat_value, expected) in [
+        (0, Error::FreeCluster),
+        (0xfff0, Error::ReservedCluster),
+        (0xfff7, Error::BadCluster),
+        (6_000, Error::ClusterOutOfRange),
+        (4, Error::ClusterLoop),
+        (0xffff, Error::FileNotFound),
+    ] {
+        let mut disk = MemoryDisk::new();
+        disk.set_root_entry_at(1, b"WEB        ", 0x10, 4, 0);
+        for slot in 0..16 {
+            disk.set_cluster_entry_at(4, slot, b"OTHER   TXT", 0x20, 0, 0);
+        }
+        disk.set_fat_entry(4, fat_value);
+        let volume = mounted(&mut disk);
+        disk.clear_requests();
+        assert_eq!(
+            volume.open_file(&mut disk, "WEB/MISSING.TXT"),
+            Err(expected),
+            "FAT[4]={fat_value:#06x}"
+        );
+        assert!(disk.requests.iter().all(|lba| *lba < disk.count));
+        assert!(disk.writes.is_empty());
+    }
 }
 
 #[test]
@@ -880,4 +1042,25 @@ fn file_table_handles_are_task_bound_and_stale_generations_are_rejected() {
     root_table.clear();
     let after_cleanup = root_table.open(2, file, false).unwrap();
     assert_ne!(replacement, after_cleanup);
+}
+
+#[test]
+fn bounds_a_directory_scan_to_4096_entries() {
+    let mut disk = MemoryDisk::new();
+    disk.set_root_entry_at(1, b"WEB        ", 0x10, 4, 0);
+    for cluster in 4u16..260 {
+        for slot in 0..16 {
+            disk.set_cluster_entry_at(cluster, slot, b"OTHER   TXT", 0x20, 0, 0);
+        }
+        disk.set_fat_entry(cluster, cluster + 1);
+    }
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+
+    assert_eq!(
+        volume.open_file(&mut disk, "WEB/MISSING.TXT"),
+        Err(Error::DirectoryTooLarge)
+    );
+    assert!(disk.requests.iter().all(|lba| *lba < disk.count));
+    assert!(disk.writes.is_empty());
 }
