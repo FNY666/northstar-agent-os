@@ -268,6 +268,10 @@ impl AgentContract {
             if parent_record.revoked
                 || parent_record.namespace != namespace
                 || !parent_record.rights.contains(rights)
+                || parent_record
+                    .expires_at_step
+                    .zip(expires_at_step)
+                    .is_some_and(|(parent_expiry, child_expiry)| child_expiry > parent_expiry)
                 || (parent_record.remaining_uses != u32::MAX
                     && (remaining_uses == u32::MAX
                         || remaining_uses > parent_record.remaining_uses))
@@ -308,6 +312,7 @@ impl AgentContract {
         owner: TaskId,
         rights: CapabilityRights,
         remaining_uses: u32,
+        now_step: u64,
     ) -> Result<CapabilityHandle, KernelError> {
         let parent_record = self
             .capabilities
@@ -316,10 +321,16 @@ impl AgentContract {
             .copied()
             .find(|record| record.handle == parent)
             .ok_or(KernelError::CapabilityNotFound)?;
-        if parent_record.revoked || parent_record.owner != caller {
+        if parent_record.revoked
+            || parent_record.owner != caller
+            || parent_record
+                .expires_at_step
+                .is_some_and(|expires_at| now_step >= expires_at)
+        {
             return Err(KernelError::PermissionDenied);
         }
-        let child = self.issue_capability_with_lineage(
+        let child_expiry = parent_record.expires_at_step;
+        let child = self.issue_capability_with_lineage_and_expiry(
             owner,
             issuer,
             Some(parent),
@@ -327,6 +338,7 @@ impl AgentContract {
             parent_record.resource,
             rights,
             remaining_uses,
+            child_expiry,
         )?;
         if parent_record.remaining_uses != u32::MAX {
             let live_parent = self
@@ -348,6 +360,30 @@ impl AgentContract {
             .find(|record| record.handle == handle)
             .ok_or(KernelError::CapabilityNotFound)?;
         record.revoked = true;
+        loop {
+            let mut changed = false;
+            for index in 0..self.capabilities.len() {
+                let should_revoke = self.capabilities[index].is_some_and(|candidate| {
+                    !candidate.revoked
+                        && candidate.parent.is_some_and(|parent| {
+                            self.capabilities
+                                .iter()
+                                .flatten()
+                                .any(|ancestor| ancestor.handle == parent && ancestor.revoked)
+                        })
+                });
+                if should_revoke {
+                    self.capabilities[index]
+                        .as_mut()
+                        .expect("capability record checked above")
+                        .revoked = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -540,6 +576,97 @@ mod tests {
     }
 
     #[test]
+    fn delegation_inherits_parent_expiry_and_rejects_extension() {
+        let mut state = AgentContract::boot(PrincipalId(1));
+        state.initialize_task(1, ROOT_NAMESPACE_ID);
+        let parent = state
+            .issue_capability_with_lineage_and_expiry(
+                TaskId(2),
+                PrincipalId(1),
+                None,
+                ROOT_NAMESPACE_ID,
+                0x99,
+                CapabilityRights::READ,
+                u32::MAX,
+                Some(5),
+            )
+            .unwrap();
+        assert_eq!(
+            state.issue_capability_with_lineage_and_expiry(
+                TaskId(3),
+                PrincipalId(1),
+                Some(parent),
+                ROOT_NAMESPACE_ID,
+                0x99,
+                CapabilityRights::READ,
+                1,
+                Some(6),
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        let child = state
+            .delegate_capability(
+                TaskId(2),
+                PrincipalId(1),
+                parent,
+                TaskId(3),
+                CapabilityRights::READ,
+                1,
+                0,
+            )
+            .unwrap();
+        let child_record = state
+            .capabilities
+            .iter()
+            .flatten()
+            .find(|record| record.handle == child)
+            .copied()
+            .unwrap();
+        assert_eq!(child_record.expires_at_step, Some(5));
+    }
+
+    #[test]
+    fn revoking_parent_recursively_revokes_descendants() {
+        let mut state = AgentContract::boot(PrincipalId(1));
+        let parent = state
+            .issue_capability(TaskId(2), ROOT_NAMESPACE_ID, 0xAA, CapabilityRights::READ)
+            .unwrap();
+        let child = state
+            .issue_capability_with_lineage(
+                TaskId(3),
+                PrincipalId(1),
+                Some(parent),
+                ROOT_NAMESPACE_ID,
+                0xAA,
+                CapabilityRights::READ,
+                u32::MAX,
+            )
+            .unwrap();
+        let grandchild = state
+            .issue_capability_with_lineage(
+                TaskId(4),
+                PrincipalId(1),
+                Some(child),
+                ROOT_NAMESPACE_ID,
+                0xAA,
+                CapabilityRights::READ,
+                u32::MAX,
+            )
+            .unwrap();
+        state.revoke_capability(parent).unwrap();
+        for handle in [parent, child, grandchild] {
+            assert!(
+                state
+                    .capabilities
+                    .iter()
+                    .flatten()
+                    .find(|record| record.handle == handle)
+                    .is_some_and(|record| record.revoked)
+            );
+        }
+    }
+
+    #[test]
     fn delegation_is_attenuated_and_parent_one_shot_is_consumed() {
         let mut state = AgentContract::boot(PrincipalId(1));
         state.initialize_task(1, ROOT_NAMESPACE_ID);
@@ -563,6 +690,7 @@ mod tests {
                 TaskId(3),
                 CapabilityRights::READ,
                 1,
+                0,
             )
             .unwrap();
         let child_record = state
@@ -578,6 +706,7 @@ mod tests {
                 TaskId(3),
                 CapabilityRights::READ,
                 1,
+                0,
             ),
             Err(KernelError::PermissionDenied)
         );

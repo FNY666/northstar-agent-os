@@ -3793,6 +3793,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_test)]
+        (1, 70) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DESCENDANT_REVOKED_DENIED task=3 handle=6 parent=5 fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
         (1, 66) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=3 reason=root_admin_only fail_closed=1 trap=int80\r\n");
             0
@@ -5378,7 +5383,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && task_b.is_some_and(|task| task.state == TaskState::Exited);
     if both_exited {
         serial_write(
-            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 delegation_fail_closed=1 trap=int80\r\n",
+            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delegation_fail_closed=1 trap=int80\r\n",
         );
         exit_qemu(0x10);
     }
@@ -6077,6 +6082,7 @@ extern "C" fn kernel_main() -> ! {
                 rights: CapabilityRights::from_bits(1),
                 remaining_uses: 1,
                 expires_at_step: None,
+                parent: None,
             },
         );
         let seeded_b = root_dispatch(
@@ -6097,6 +6103,7 @@ extern "C" fn kernel_main() -> ! {
                 rights: CapabilityRights::from_bits(1),
                 remaining_uses: u32::MAX,
                 expires_at_step: Some(1),
+                parent: None,
             },
         );
         let seeded_revoked = root_dispatch(
@@ -6114,6 +6121,41 @@ extern "C" fn kernel_main() -> ! {
                 exit_qemu(0x11);
             }
         }
+        let seeded_parent = root_dispatch(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: task_a,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xA11D2,
+                rights: CapabilityRights::from_bits(1),
+                remaining_uses: u32::MAX,
+                expires_at_step: Some(4),
+                parent: None,
+            },
+        );
+        let seeded_child = root_dispatch(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: task_b,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xA11D2,
+                rights: CapabilityRights::from_bits(1),
+                remaining_uses: u32::MAX,
+                expires_at_step: Some(4),
+                parent: Some(CapabilityHandle::from_raw(5).unwrap()),
+            },
+        );
+        if root_dispatch(
+            &mut kernel,
+            Syscall::RevokeCapability {
+                handle: CapabilityHandle::from_raw(5).unwrap(),
+            },
+        )
+        .is_err()
+        {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_seed_parent_revoke\r\n");
+            exit_qemu(0x11);
+        }
         if !matches!(
             seeded_a,
             Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 1
@@ -6126,11 +6168,17 @@ extern "C" fn kernel_main() -> ! {
         ) || !matches!(
             seeded_revoked,
             Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 4
+        ) || !matches!(
+            seeded_parent,
+            Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 5
+        ) || !matches!(
+            seeded_child,
+            Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 6
         ) {
             serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_seed_capability\r\n");
             exit_qemu(0x11);
         }
-        serial_write(b"NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2,3,4 rights=read one_shot=1 expiry_step=1 revoked=4\r\n");
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2,3,4,5,6 rights=read one_shot=1 expiry_step=1 revoked=4,5 descendants=6\r\n");
     }
     #[cfg(northstar_serial_shell)]
     {

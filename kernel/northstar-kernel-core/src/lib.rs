@@ -255,6 +255,7 @@ pub enum Syscall {
         rights: CapabilityRights,
         remaining_uses: u32,
         expires_at_step: Option<u64>,
+        parent: Option<CapabilityHandle>,
     },
     RevokeCapability {
         handle: CapabilityHandle,
@@ -974,6 +975,7 @@ impl Kernel {
                 rights,
                 remaining_uses,
                 expires_at_step,
+                parent,
             } => {
                 if caller_task_id != ROOT_TASK_ID
                     || !principal
@@ -988,7 +990,7 @@ impl Kernel {
                     .issue_capability_with_lineage_and_expiry(
                         task_id,
                         ROOT_PRINCIPAL_ID,
-                        None,
+                        parent,
                         namespace,
                         resource,
                         rights,
@@ -1042,6 +1044,12 @@ impl Kernel {
                     target_task,
                     rights,
                     remaining_uses,
+                    self.agent_contract
+                        .budget_for(
+                            self.task_slot(caller_task_id)
+                                .ok_or(KernelError::InvalidCaller)?,
+                        )
+                        .steps_used,
                 )?;
                 Ok(KernelReply::CapabilityDelegated(handle))
             }
