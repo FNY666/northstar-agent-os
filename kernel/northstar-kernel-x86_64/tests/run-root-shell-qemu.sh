@@ -203,11 +203,15 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("cp\n")
     cursor, _ = wait_for(b"usage: cp SRC DST (FAT16 8.3 paths; new destination only)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("append\n")
+    cursor, _ = wait_for(b"usage: append FILE TEXT (existing writable FAT16 8.3 file; text is the rest of the line)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("list\n")
@@ -259,6 +263,9 @@ try:
     type_text("cat SOURCE.TXT\n")
     cursor, _ = wait_for(b"error: file not found", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("append MISSING.TXT x\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
 
     persistence_text = "this file survives a cold reboot"
     type_text(f"write PERSIST1.TXT {persistence_text}\n")
@@ -277,6 +284,14 @@ try:
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("append PERSIST1.TXT tail\n")
+    cursor, _ = wait_for(b"text appended", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    persistence_text += "tail"
+    type_text("cat PERSIST1.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("write BAD//NAME.TXT invalid\n")
     line_end, _ = wait_for(b"\r\n", cursor)
@@ -289,6 +304,9 @@ try:
 
     type_text("mkdir WORK\n")
     cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("append WORK x\n")
+    cursor, _ = wait_for(b"error: path is a directory; rm removes files only", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat WORK\n")
     cursor, _ = wait_for(b"directory\r\n", cursor)
@@ -308,6 +326,15 @@ try:
     type_text("stat WORK/ARCHIVE/DEEP/END.TXT\n")
     cursor, _ = wait_for(b"file size: 1\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("append WORK/ARCHIVE/DEEP/END.TXT y\n")
+    cursor, _ = wait_for(b"text appended", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat WORK/ARCHIVE/DEEP/END.TXT\n")
+    cursor, _ = wait_for(b"file size: 2\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat WORK/ARCHIVE/DEEP/END.TXT\n")
+    cursor, _ = wait_for(b"xy\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat WORK/ARCHIVE/DEEP/END/TOO.TXT\n")
     cursor, _ = wait_for(b"usage: stat PATH (FAT16 8.3 file or directory path)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
@@ -326,7 +353,7 @@ try:
     cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat WORK/ARCHIVE/PERSIST1.TXT\n")
-    cursor, _ = wait_for(b"file size: 32\r\n", cursor)
+    cursor, _ = wait_for(f"file size: {len(persistence_text)}\r\n".encode(), cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat WORK/ARCHIVE/MISSING.TXT\n")
     cursor, _ = wait_for(b"error: file not found", cursor)
@@ -431,10 +458,11 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
+        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
-        b"file size: 33", b"file size: 32", b"file size: 1", b"directory",
-        b"file created and text written", b"file copied", persistence_text.encode(),
+        b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
+        b"file created and text written", b"file copied", b"text appended", persistence_text.encode(),
+        b"usage: append FILE TEXT", b"error: path is a directory; rm removes files only",
         b"error: destination already exists; it was not changed",
         b"error: file already exists; it was not changed",
         b"directory created", b"file moved", b"file removed", b"directory removed",
@@ -462,7 +490,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/write/mkdir/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/write/append root+nested, append errors and cold-reboot persistence, mkdir/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -686,7 +714,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

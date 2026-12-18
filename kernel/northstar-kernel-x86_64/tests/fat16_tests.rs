@@ -1452,6 +1452,10 @@ fn fat_read_only_attribute_blocks_writes_through_the_filesystem_api() {
     let offset = file.len();
 
     assert_eq!(
+        volume.open_file_for_append(&mut disk, "INIT.ELF"),
+        Err(Error::ReadOnly)
+    );
+    assert_eq!(
         volume.write_file_at(&mut disk, &mut file, offset, b"denied"),
         Err(Error::ReadOnly)
     );
@@ -1684,6 +1688,17 @@ fn file_table_keeps_writer_permissions_and_offsets_per_descriptor() {
         table.complete_write(2, writable_handle, writable, 0),
         Ok(())
     );
+    let mut append_target = volume.create_file(&mut disk, "APPEND.TXT").unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut append_target, 0, b"base"),
+        Ok(4)
+    );
+    let append_file = volume
+        .open_file_for_append(&mut disk, "APPEND.TXT")
+        .unwrap();
+    let append_handle = table.open_append(2, append_file).unwrap();
+    assert!(table.get(2, append_handle).unwrap().writable);
+    assert_eq!(table.get(2, append_handle).unwrap().offset, 4);
     assert_eq!(
         file_abi::checked_write_count(MAX_WRITE_BYTES as u64),
         Ok(MAX_WRITE_BYTES)

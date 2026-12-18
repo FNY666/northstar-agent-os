@@ -131,7 +131,10 @@ user_entry:
     cmpb $0x20, directory_buffer+11(%rip)
     jne user_a_unexpected_return
     cmpl $4, directory_buffer+12(%rip)
+    je user_a_assets_note_size_ok
+    cmpl $6, directory_buffer+12(%rip)
     jne user_a_unexpected_return
+user_a_assets_note_size_ok:
 
     /* Invalid traversal, output addresses and unbounded requests fail closed. */
     movq $44, %rax
@@ -244,6 +247,71 @@ user_a_open_moved_probe:
     movq $2, rename_cold_mode(%rip)
 user_a_probe_opened:
     movq %rax, %r12
+
+    /* Append-open is root-only, existing-file-only, and starts at the exact EOF. */
+    movq $49, %rax
+    leaq missing_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $49, %rax
+    leaq web_path(%rip), %rdi
+    int $0x80
+    cmpq $-21, %rax
+    jne user_a_unexpected_return
+    movq $49, %rax
+    leaq read_only_path(%rip), %rdi
+    int $0x80
+    cmpq $-13, %rax
+    jne user_a_unexpected_return
+    cmpq $0, rename_cold_mode(%rip)
+    jne user_a_append_readback
+    movq $49, %rax
+    leaq nested_note_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq append_tail(%rip), %rsi
+    movq $2, %rdx
+    int $0x80
+    cmpq $2, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+user_a_append_readback:
+    movq $10, %rax
+    leaq nested_note_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $6, %rdx
+    int $0x80
+    cmpq $6, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq append_expected(%rip), %rsi
+    movq $6, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $68, %rdi
+    int $0x80
 
     /* Invalid descriptor, excessive count and bad output pointer are rejected. */
     movq $11, %rax
@@ -928,6 +996,24 @@ user_a_capacity_write_loop:
     int $0x80
     cmpq $-27, %rax
     jne user_a_unexpected_return
+    movq $49, %rax
+    leaq capacity_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $18, %rax
+    movq %r14, %rdi
+    leaq append_tail(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $-27, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movq $12, %rax
     movq %r13, %rdi
     int $0x80
@@ -1514,6 +1600,8 @@ user_a_unexpected_return:
 .section .rodata.probe,"a",@progbits
 probe_path:
     .asciz "PROBE.TXT"
+read_only_path:
+    .asciz "READONLY.TXT"
 persist_path:
     .asciz "PERSIST.TXT"
 nested_persist_path:
@@ -1586,6 +1674,10 @@ created_name:
     .ascii "CREATED    "
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
+append_tail:
+    .ascii "++"
+append_expected:
+    .ascii "note++"
 write_text:
     .ascii "Northstar ATA write survives a cold reboot.\n"
 .set write_text_len, .-write_text

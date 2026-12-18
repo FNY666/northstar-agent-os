@@ -653,12 +653,12 @@ check_tcp_serve_prefix:
     jmp tcp_serve_io_error
 check_cat_prefix:
     cmpq $3, %r12
-    jb check_write_prefix
+    jb check_append_prefix
     leaq input_buffer(%rip), %rdi
     leaq cat_literal(%rip), %rsi
     movq $3, %rcx
     repe cmpsb
-    jne check_write_prefix
+    jne check_append_prefix
     cmpq $3, %r12
     je cat_missing_path
     cmpb $' ', input_buffer+3(%rip)
@@ -703,6 +703,60 @@ cat_eof:
     js cat_close_failed
     leaq line_break(%rip), %rdi
     movq $2, %rsi
+    call tty_write
+    jmp shell_prompt
+check_append_prefix:
+    cmpq $6, %r12
+    jb check_write_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq append_literal(%rip), %rsi
+    movq $6, %rcx
+    repe cmpsb
+    jne check_write_prefix
+    cmpq $6, %r12
+    je append_usage
+    cmpb $' ', input_buffer+6(%rip)
+    jne unknown_command
+    cmpq $10, %r12
+    jb append_usage
+    leaq input_buffer+7(%rip), %r13
+    movq %r12, %rcx
+    subq $7, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    jne append_usage
+    leaq -1(%rdi), %rax
+    cmpq %r13, %rax
+    je append_usage
+    movb $0, -1(%rdi)
+    movq %rdi, %r15
+    leaq input_buffer(%rip), %rax
+    addq %r12, %rax
+    movq %rax, %r14
+    subq %r15, %r14
+    testq %r14, %r14
+    jz append_usage
+    movq $49, %rax
+    leaq input_buffer+7(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    js append_open_failed
+    movq %rax, %rbx
+    movq $18, %rax
+    movq %rbx, %rdi
+    movq %r15, %rsi
+    movq %r14, %rdx
+    int $0x80
+    cmpq %r14, %rax
+    jne append_write_failed
+    movq $12, %rax
+    movq %rbx, %rdi
+    int $0x80
+    testq %rax, %rax
+    js append_close_failed
+    leaq append_success_text(%rip), %rdi
+    movq $append_success_text_len, %rsi
     call tty_write
     jmp shell_prompt
 check_write_prefix:
@@ -1477,6 +1531,36 @@ cat_io_failed:
     movq $cat_io_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
+append_usage:
+    leaq append_usage_text(%rip), %rdi
+    movq $append_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+append_open_failed:
+    jmp fileop_failed
+append_write_failed:
+    movq %rax, %r15
+    movq $12, %rax
+    movq %rbx, %rdi
+    int $0x80
+    cmpq $-27, %r15
+    je append_file_too_large
+    cmpq $-28, %r15
+    je fileop_no_space
+    leaq fileop_io_error_text(%rip), %rdi
+    movq $fileop_io_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+append_file_too_large:
+    leaq append_too_large_text(%rip), %rdi
+    movq $append_too_large_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+append_close_failed:
+    leaq file_close_error_text(%rip), %rdi
+    movq $file_close_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 write_missing_arguments:
     leaq write_usage_text(%rip), %rdi
     movq $write_usage_text_len, %rsi
@@ -1607,6 +1691,8 @@ stat_literal:
     .ascii "stat"
 cat_literal:
     .ascii "cat"
+append_literal:
+    .ascii "append"
 write_literal:
     .ascii "write"
 ping_literal:
@@ -1638,13 +1724,14 @@ rm_literal:
 mv_literal:
     .ascii "mv"
 help_text:
-    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
     .ascii "write creates a new FAT16 8.3 file in the root or an existing subdirectory and never overwrites; each input line is limited to 640 bytes.\r\n"
+    .ascii "append adds text to an existing writable FAT16 8.3 file, including nested paths; it never creates or replaces a file.\r\n"
     .ascii "cp streams FAT16 files up to 61440 bytes between 8.3 paths; the destination must not exist, and partial copies are removed on failure.\r\n"
     .ascii "mkdir, rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
@@ -1655,6 +1742,15 @@ child_status_prefix:
 .set child_status_prefix_len, .-child_status_prefix
 line_break:
     .ascii "\r\n"
+append_success_text:
+    .ascii "text appended\r\n"
+.set append_success_text_len, .-append_success_text
+append_usage_text:
+    .ascii "usage: append FILE TEXT (existing writable FAT16 8.3 file; text is the rest of the line)\r\n"
+.set append_usage_text_len, .-append_usage_text
+append_too_large_text:
+    .ascii "error: append exceeds FAT16 file limit; file unchanged\r\n"
+.set append_too_large_text_len, .-append_too_large_text
 cp_success_text:
     .ascii "file copied\r\n"
 .set cp_success_text_len, .-cp_success_text

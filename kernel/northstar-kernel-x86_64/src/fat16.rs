@@ -139,7 +139,7 @@ pub struct File {
     directory_offset: u16,
     short_name: [u8; 11],
     parent_directory: DirectoryLocation,
-    created_for_write: bool,
+    write_authorized: bool,
 }
 
 /// One visible FAT16 directory entry in the stable 16-byte user ABI layout.
@@ -417,7 +417,7 @@ impl Volume {
                     directory_offset,
                     short_name: *short_name,
                     parent_directory: directory,
-                    created_for_write: false,
+                    write_authorized: false,
                 };
                 let _ = self.validate_file_chain(device, file)?;
                 return Ok(file);
@@ -431,6 +431,19 @@ impl Volume {
             directory = DirectoryLocation::Cluster(start_cluster);
         }
         Err(Error::InvalidPath)
+    }
+
+    /// Open an existing writable regular file at its current end for append-only writes.
+    /// The complete FAT chain and directory record are revalidated before authorization.
+    pub fn open_file_for_append<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<File, Error<D::Error>> {
+        let mut file = self.open_file(device, path)?;
+        file.write_authorized = true;
+        self.validate_file_record(device, file)?;
+        Ok(file)
     }
 
     /// List visible short-name entries in a directory path, or the root for an empty path.
@@ -578,7 +591,7 @@ impl Volume {
             directory_offset,
             short_name,
             parent_directory,
-            created_for_write: false,
+            write_authorized: false,
         };
         let chain = self.validate_complete_file_chain(device, file)?;
         self.ensure_unlink_references(
@@ -757,7 +770,7 @@ impl Volume {
             directory_offset,
             short_name: old_name,
             parent_directory: old_parent,
-            created_for_write: false,
+            write_authorized: false,
         };
         let _ = self.validate_file_chain(device, file)?;
         if old_parent == new_parent && old_name == new_name {
@@ -1563,7 +1576,7 @@ impl Volume {
             directory_offset: slot.offset,
             short_name,
             parent_directory,
-            created_for_write: true,
+            write_authorized: true,
         })
     }
 
@@ -1769,7 +1782,7 @@ impl Volume {
         device: &mut D,
         file: File,
     ) -> Result<(), Error<D::Error>> {
-        if (file.parent_directory != DirectoryLocation::Root && !file.created_for_write)
+        if (file.parent_directory != DirectoryLocation::Root && !file.write_authorized)
             || usize::from(file.directory_offset) > SECTOR_SIZE - 32
             || usize::from(file.directory_offset) % 32 != 0
             || !self.directory_slot_is_reachable(

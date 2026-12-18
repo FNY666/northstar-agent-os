@@ -50,6 +50,21 @@ impl FileTable {
         Ok(())
     }
     pub fn open(&mut self, task_id: u32, file: File, writable: bool) -> Result<u64, TableError> {
+        self.open_at(task_id, file, writable, 0)
+    }
+    pub fn open_append(&mut self, task_id: u32, file: File) -> Result<u64, TableError> {
+        self.open_at(task_id, file, true, file.len())
+    }
+    fn open_at(
+        &mut self,
+        task_id: u32,
+        file: File,
+        writable: bool,
+        offset: usize,
+    ) -> Result<u64, TableError> {
+        if offset > file.len() {
+            return Err(TableError::OffsetOutOfRange);
+        }
         self.check_open_available(task_id)?;
         let Some((index, entry)) = self
             .entries
@@ -64,7 +79,7 @@ impl FileTable {
         self.owner_task_id = Some(task_id);
         *entry = Some(OpenFile {
             file,
-            offset: 0,
+            offset,
             writable,
             generation,
         });
