@@ -68,7 +68,7 @@ from typing import Any, Mapping, Sequence
 #: records the rule version it ran under, so "no findings" from an older rule
 #: set is reported as drift rather than trusted (same habit as
 #: ``skill_audit.RULES_VERSION``).
-RULES_VERSION = "mcp-admission-rules/6"
+RULES_VERSION = "mcp-admission-rules/7"
 
 #: Identity of admission decisions, reported in scan/policy dicts so a log line
 #: can say which rules produced it.
@@ -171,6 +171,17 @@ MCP_SERVER_GIT_CRITICAL_ADVISORIES: tuple[str, ...] = (
 #: Upstream threat-model decision: https://github.com/modelcontextprotocol/servers/issues/5839
 #: Release-note follow-up: https://github.com/modelcontextprotocol/servers/issues/5846
 MCP_SERVER_GIT_LAST_REVIEWED_VERSION = (2026, 12, 5)
+
+#: The v2.9.0 release explicitly marks 2026.11.4 through 2026.12.11 as
+#: affected by GHSA-3vc8-qc33-7g2j and 2026.12.18 as fixed. Keep this record
+#: separate from the five critical advisories above; the published range is
+#: narrower and the upstream release does not state its severity.
+MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_ADVISORY = "GHSA-3vc8-qc33-7g2j"
+MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_RANGE = (
+    (2026, 11, 4),
+    (2026, 12, 11),
+)
+MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_FIXED_VERSION = (2026, 12, 18)
 
 #: Env var names that look like forwarded credentials (same shape as
 #: supply-chain-guard's CREDENTIAL_ENV_REGEX).
@@ -438,6 +449,17 @@ def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
         return False
     version = _mcp_server_git_version(spec)
     return version is None or version > MCP_SERVER_GIT_LAST_REVIEWED_VERSION
+
+
+def _mcp_server_git_credential_disclosure_affected(spec: _PackageSpec) -> bool:
+    """Whether an exact PyPI pin falls in the v2.9.0 GHSA affected range."""
+    version = _mcp_server_git_version(spec)
+    if version is None:
+        return False
+    first, last = MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_RANGE
+    return first <= version <= last
+
+
 def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFinding, ...]:
     """Scan one server entry. Pure function: no IO, no network, no model."""
     findings: list[AdmissionFinding] = []
@@ -530,6 +552,27 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                         ),
                     )
                 )
+            if _mcp_server_git_credential_disclosure_affected(spec):
+                findings.append(
+                    AdmissionFinding(
+                        rule="MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE",
+                        severity="high",
+                        server=name,
+                        message=(
+                            f'server "{name}" pins mcp-server-git@{spec.version}, within the affected '
+                            f"range for {MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_ADVISORY}; upstream "
+                            "release notes say git_remote could expose credentials in ext:: remote "
+                            "command lines"
+                        ),
+                        recommendation=(
+                            f"Upgrade the exact PyPI pin to mcp-server-git "
+                            f"{'.'.join(map(str, MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_FIXED_VERSION))}; "
+                            "the upstream v2.9.0 release identifies that release as fixed. This "
+                            "finding preserves the separate affected ranges of the five earlier advisories."
+                        ),
+                    )
+                )
+
             bad_versions = KNOWN_BAD_PACKAGES.get(spec.name)
             if bad_versions is not None and (spec.version is None or spec.version in bad_versions):
                 pinned = f"@{spec.version}" if spec.version else " (unpinned: cannot prove a clean version)"

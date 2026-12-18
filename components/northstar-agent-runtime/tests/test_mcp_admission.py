@@ -229,6 +229,63 @@ class ScannerTests(unittest.TestCase):
                     {finding.rule for finding in findings},
                 )
 
+    def test_mcp_server_git_credential_disclosure_matches_only_published_range(self):
+        rule = "MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE"
+        for version in ("2026.11.4", "2026.12.4", "2026.12.5", "2026.12.11"):
+            with self.subTest(version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": "uvx", "args": [f"mcp-server-git=={version}"]},
+                )
+                hits = [finding for finding in findings if finding.rule == rule]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].severity, "high")
+                self.assertIn("GHSA-3vc8-qc33-7g2j", hits[0].message)
+                self.assertIn("2026.12.18", hits[0].recommendation)
+
+        for version in ("2026.11.3", "2026.12.12", "2026.12.18", "latest"):
+            with self.subTest(version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": "uvx", "args": [f"mcp-server-git=={version}"]},
+                )
+                self.assertNotIn(rule, {finding.rule for finding in findings})
+
+        # A range selector or unpinned package does not prove an exact version.
+        for args in (["mcp-server-git>=2026.11.4"], ["mcp-server-git"]):
+            with self.subTest(args=args):
+                findings = scan_server("git", {"command": "uvx", "args": args})
+                self.assertNotIn(rule, {finding.rule for finding in findings})
+
+        # The new advisory stays separate from the earlier five critical CVEs.
+        findings = scan_server(
+            "git",
+            {"command": "uvx", "args": ["mcp-server-git==2026.12.4"]},
+        )
+        rules = {finding.rule: finding.severity for finding in findings}
+        self.assertEqual(rules["MCP_VULNERABLE_SERVER_PACKAGE"], "critical")
+        self.assertEqual(rules[rule], "high")
+
+    def test_mcp_server_git_credential_disclosure_tightens_to_auth_and_is_ledgered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            write_config(
+                workspace,
+                ".mcp.json",
+                {"git": {"command": "uvx", "args": ["mcp-server-git==2026.12.11"]}},
+            )
+            report = scan_workspace(workspace)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.worst_for("git"), "high")
+
+            policy = AdmissionPolicy()
+            changes = auto_tighten(policy, workspace, report)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(changes[0].after, AdmissionLevel.auth)
+            self.assertEqual(changes[0].entry.decision, "applied")
+            self.assertEqual(policy.level_for("git"), AdmissionLevel.auth)
+            self.assertTrue(verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0])
+
     def test_mcp_server_git_critical_finding_blocks_through_the_audited_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)

@@ -26,6 +26,20 @@ be sampled as if it were, which is how a busy host turned the probe's verdict
 into noise; such a sample is now retried and, if it never lands, reported as
 a failure instead of a timing.
 
+## Unreleased — detect the mcp-server-git credential disclosure range
+
+The official [MCP Servers v2.9.0 release](https://github.com/modelcontextprotocol/servers/releases/tag/v2.9.0)
+states that `mcp-server-git` `2026.11.4` through `2026.12.11` are affected by
+[GHSA-3vc8-qc33-7g2j](https://github.com/modelcontextprotocol/servers/security/advisories/GHSA-3vc8-qc33-7g2j),
+and identifies `2026.12.18` as fixed. Its release notes describe credentials
+being exposed through `git_remote` output for `ext::` command remotes.
+
+Northstar now emits a separate high-severity finding for exact PyPI pins in
+that published range, with the fixed release as its remediation. The existing
+five-advisory critical rule and affected range remain unchanged. The finding
+uses the existing raise-only admission gate, so `mcp scan --apply-tightening`
+records `auth` in the audit ledger and requires per-tool approval.
+
 ## Unreleased — require review for unpinned mcp-server-git
 
 The official [MCP Servers v2.8.0 release](https://github.com/modelcontextprotocol/servers/releases/tag/v2.8.0)
