@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HEX -- CHAIN VERIFY: 45-slice whole-chain verification (2026-12-18).
+"""HEX -- CHAIN VERIFY: 46-slice whole-chain verification (2026-12-18).
 
 Advisor ruling P1 acceptance: capability matrix for all slices;
 normal / failure / insufficient-evidence complete runs on a local
@@ -28,7 +28,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "binary_triage", "auto_solve", "platform_bridge",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
-          "protocol_helpers", "evidence_refs", "spa_enum"]
+          "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum"]
 
 
 def capability_matrix():
@@ -314,6 +314,12 @@ def verify():
     js = 'fetch("/api/user/cart"); x="/api/products"; y="/api/admin/config"'
     checks["spa_enum_probe_plan"] = \
         len(se.probe_plan(js)) == 3 and "/api/admin/config" in se.enum_apis(js)
+    import auth_enum as ae
+    plan = ae.full_plan()
+    checks["auth_enum_full_plan"] = len(plan) == 15 and \
+        {p["kind"] for p in plan} == {"probe", "mutate", "upload"}
+    checks["auth_enum_idor_paths"] = \
+        [p["path"] for p in ae.idor_plan("/api/order/{id}", [7])] == ["/api/order/7"]
 
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
