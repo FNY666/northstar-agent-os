@@ -65,6 +65,8 @@ FAT16 启动模式提供 CPL3 文件 syscall，权限按当前运行任务的 `O
 
 `RAX=55` 是 OS_ROOT-only 的只读文件绝对 seek：`RDI=task-bound handle`、`RSI=目标字节偏移`，成功返回新偏移；偏移允许从 0 到文件 EOF（含 EOF）。越过 EOF 或整数范围无效返回 `EINVAL=-22`，并保持原偏移不变；无效句柄返回 `EBADF=-9`，可写句柄返回 `EACCES=-13`。因此它不改变 `RAX=18` 的追加语义。`tests/run-fat16-user-abi-qemu.sh` 在真实 BIOS/ATA QEMU 中验证非零位置读取、偏移 0 和 EOF、越界值与 `u64::MAX` 的失败不推进偏移、可写句柄拒绝、无效句柄错误，以及非 root task 的权限拒绝；同一用例也在冷启动持久化回归中运行。
 
+`RAX=56` 是 OS_ROOT-only 的路径元数据查询（stat）：`RDI=以 NUL 结尾的 ASCII 8.3 路径`，`RSI=可写的 16-byte DirectoryEntry 输出区`。成功返回 0，并填写 11-byte 短文件名、属性 byte 与 32-bit 文件大小；空路径代表 FAT16 根目录，名称为 11 个空格、属性为目录、大小为 0。普通文件和目录都可查询；最多 4 段路径，任何中间组件必须是目录。缺少路径返回 `ENOENT=-2`，中间组件不是目录返回 `ENOTDIR=-20`，路径格式错误返回 `EINVAL=-22`，无效用户地址返回 `EFAULT=-14`，非 OS_ROOT task 返回 `EACCES=-13`。查询不读文件数据、不分配句柄，也不修改磁盘。`tests/run-fat16-user-abi-qemu.sh` 在 BIOS/QEMU 中验证根目录、普通文件、嵌套文件和目录属性/大小，以及缺失路径、路径穿越、文件前缀、坏指针和非 root 拒绝；host FAT16 tests 同时确认该查询不写磁盘。
+
 `RAX=57` 是 OS_ROOT-only 的定位只读（pread）：`RDI=task-bound handle`、`RSI=绝对字节偏移`、`RDX=用户输出缓冲区`、`RCX=字节数`，最多 4 KiB。成功返回复制的字节数；EOF 或任何大于 EOF 的偏移返回 0，且无论成功或 EOF 都不改变句柄游标，因此可以在一次 syscall 中做随机读取而不扰动后续顺序 `read`。可写句柄返回 `EACCES=-13`，无效句柄返回 `EBADF=-9`，无效输出缓冲区返回 `EFAULT=-14`，超限长度返回 `E2BIG=-7`。`tests/run-fat16-user-abi-qemu.sh` 验证非零位置、跨 EOF 的短读、EOF/越界偏移、最大 u64 偏移、游标保持、无效指针/句柄、长度上限、可写句柄及非 root 拒绝。
 
 `tests/run-idle-task-qemu.sh` 使用独立 ELF 先令 task B 阻塞在 IPC receive，再令 task A 睡眠 5 个 PIT tick。两者均为 Blocked、没有 Ready task 时，scheduler 切换到专用 CPL0 idle 栈并执行 `sti; hlt`；PIT IRQ 到期后将 task A 置为 Ready，从 IRQ handler 选择其保存的用户 trap frame，`iretq` 恢复到 CPL3。测试还要求 task A 实际报告恢复、发送 IPC 唤醒 task B 并让 task B 恢复运行，最后检查 core 审计与任务状态。

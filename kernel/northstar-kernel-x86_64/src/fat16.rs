@@ -507,6 +507,48 @@ impl Volume {
         Err(Error::InvalidPath)
     }
 
+    /// Return metadata for one visible short-name path without reading file data.
+    /// An empty path reports the FAT16 root directory using a space-padded name.
+    pub fn stat_path<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<DirectoryEntry, Error<D::Error>> {
+        if path.is_empty() {
+            return Ok(DirectoryEntry {
+                name: [b' '; 11],
+                attributes: 0x10,
+                size: 0,
+            });
+        }
+        let (components, component_count) = short_path(path)?;
+        let mut directory = DirectoryLocation::Root;
+        for (index, short_name) in components[..component_count].iter().enumerate() {
+            let (start_cluster, size, attributes, _, _) =
+                self.find_entry_in_directory(device, directory, short_name)?;
+            if index + 1 == component_count {
+                if attributes & 0x10 != 0
+                    && (start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1)
+                {
+                    return Err(Error::InvalidStartCluster);
+                }
+                return Ok(DirectoryEntry {
+                    name: *short_name,
+                    attributes,
+                    size,
+                });
+            }
+            if attributes & 0x10 == 0 {
+                return Err(Error::NotDirectory);
+            }
+            if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+                return Err(Error::InvalidStartCluster);
+            }
+            directory = DirectoryLocation::Cluster(start_cluster);
+        }
+        Err(Error::InvalidPath)
+    }
+
     /// Open an existing writable regular file at its current end for append-only writes.
     /// The complete FAT chain and directory record are revalidated before authorization.
     pub fn open_file_for_append<D: SectorDevice>(

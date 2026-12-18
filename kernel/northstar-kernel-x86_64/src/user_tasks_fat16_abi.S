@@ -68,6 +68,12 @@ user_b_image_start:
     int $0x80
     cmpq $-13, %rax
     jne user_b_unexpected_return
+    movq $56, %rax
+    movabsq $0x50002000, %rdi
+    movabsq $0x50002000, %rsi
+    int $0x80
+    cmpq $-13, %rax
+    jne user_b_unexpected_return
     movq $19, %rax
     leaq user_b_probe_path(%rip), %rdi
     int $0x80

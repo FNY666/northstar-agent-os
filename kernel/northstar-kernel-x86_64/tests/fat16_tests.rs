@@ -434,6 +434,52 @@ fn lists_root_and_nested_directories_with_short_names_and_metadata() {
 }
 
 #[test]
+fn stats_root_directories_and_nested_files_without_writing() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+
+    let root = volume.stat_path(&mut disk, "").unwrap();
+    assert_eq!(root.name, *b"           ");
+    assert_eq!(root.attributes, 0x10);
+    assert_eq!(root.size, 0);
+
+    let web = volume.stat_path(&mut disk, "web").unwrap();
+    assert_eq!(web.name, *b"WEB        ");
+    assert_eq!(web.attributes, 0x10);
+    assert_eq!(web.size, 0);
+
+    let note = volume.stat_path(&mut disk, "web/assets/note.txt").unwrap();
+    assert_eq!(note.name, *b"NOTE    TXT");
+    assert_eq!(note.attributes, 0x20);
+    assert_eq!(note.size, 21);
+    assert!(disk.writes.is_empty(), "stat must remain read-only");
+}
+
+#[test]
+fn stat_rejects_traversal_missing_paths_and_non_directory_prefixes() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+
+    assert_eq!(
+        volume.stat_path(&mut disk, "WEB/../NOTE.TXT"),
+        Err(Error::InvalidPath)
+    );
+    assert!(disk.requests.is_empty(), "invalid paths must cause no I/O");
+    assert_eq!(
+        volume.stat_path(&mut disk, "WEB/MISSING.TXT"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.stat_path(&mut disk, "INIT.ELF/CHILD.TXT"),
+        Err(Error::NotDirectory)
+    );
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
 fn directory_pages_resume_at_the_next_visible_entry_and_stop_at_eof() {
     let mut disk = MemoryDisk::new();
     for index in 0..40usize {
