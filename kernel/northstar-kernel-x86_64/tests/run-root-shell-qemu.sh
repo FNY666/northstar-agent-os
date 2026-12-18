@@ -199,6 +199,20 @@ def wait_for(marker, start=0, seconds=20):
         time.sleep(0.03)
     raise TimeoutError(f"timed out waiting for {marker!r}; serial tail={read_serial()[-3000:]!r}")
 
+def run_df(cursor):
+    start = cursor
+    type_text("df\n")
+    end, output = wait_for(b" clusters free\r\n", cursor, 30)
+    match = re.search(
+        rb"FAT16 data: (\d+) bytes free / (\d+) bytes total; (\d+) clusters free\r\n",
+        output[start:end],
+    )
+    if not match:
+        raise RuntimeError(f"df output was malformed: {output[start:end]!r}")
+    values = tuple(map(int, match.groups()))
+    cursor, _ = wait_for(b"northstar# ", end)
+    return cursor, values
+
 try:
     connect_qmp()
     cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", seconds=45)
@@ -208,9 +222,27 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"a full nested destination parent may grow to the 4096-entry scan limit.", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+
+    cluster_bytes = bytes_per_sector * sectors_per_cluster
+    expected_data_bytes = cluster_count * cluster_bytes
+    cursor, initial_df = run_df(cursor)
+    if initial_df[1] != expected_data_bytes or initial_df[0] != initial_df[2] * cluster_bytes:
+        raise RuntimeError(f"df reported inconsistent initial capacity: {initial_df!r}")
+    type_text("write DFCHECK.TXT x\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    cursor, allocated_df = run_df(cursor)
+    if allocated_df[0] != initial_df[0] - cluster_bytes or allocated_df[2] != initial_df[2] - 1:
+        raise RuntimeError(f"df did not account for one allocated cluster: {initial_df!r} -> {allocated_df!r}")
+    type_text("rm DFCHECK.TXT\n")
+    cursor, _ = wait_for(b"file removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    cursor, restored_df = run_df(cursor)
+    if restored_df != initial_df:
+        raise RuntimeError(f"df did not restore free capacity after unlink: {initial_df!r} -> {restored_df!r}")
 
     type_text("cp\n")
     cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (FAT16 8.3 paths; new destination only)", cursor)
@@ -675,7 +707,8 @@ try:
     cursor, _ = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
     cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
     cursor, final_output = wait_for(b"northstar# ", cursor, 30)
-    transcript = final_output
+    cursor, pre_reboot_df = run_df(cursor)
+    transcript = read_serial()
 
     required = [
         b"NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1",
@@ -688,7 +721,8 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
+        b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
+        b"FAT16 data: ",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
         b"file created and text written", b"empty file created", b"usage: touch PATH", b"error: path already exists; touch creates new files only", b"file copied", b"directory tree copied", b"error: recursive copy failed; partial destination may remain after a media-write failure", b"text appended", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(), b"root-copy", b"nested-copy",
@@ -722,7 +756,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/cp-r nested-tree copy/readback/no-overwrite/self-nesting rejection, multi-cluster directory growth/copy, touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/df capacity and allocation-release deltas/list/stat root+nested/40-entry paging/cat/cp/cp-r nested-tree copy/readback/no-overwrite/self-nesting rejection, multi-cluster directory growth/copy, touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -762,6 +796,9 @@ try:
     cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", seconds=60)
     cursor, _ = wait_for(b"NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1", cursor, 45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
+    cursor, cold_boot_df = run_df(cursor)
+    if cold_boot_df != pre_reboot_df:
+        raise RuntimeError(f"df changed across a read-only cold boot: {pre_reboot_df!r} -> {cold_boot_df!r}")
     type_text("cat WORK/ARCHIVE/PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
@@ -854,6 +891,21 @@ try:
     connect_qmp()
     cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", seconds=45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
+    cursor, full_disk_df = run_df(cursor)
+    if full_disk_df[0] != cluster_bytes or full_disk_df[1] != initial_df[1] or full_disk_df[2] != 1:
+        raise RuntimeError(f"df did not report the single reserved cluster: {full_disk_df!r}")
+    type_text("write FILL.TXT x\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    cursor, exhausted_df = run_df(cursor)
+    if exhausted_df != (0, full_disk_df[1], 0):
+        raise RuntimeError(f"df did not report zero capacity after the last cluster was allocated: {exhausted_df!r}")
+    type_text("rm FILL.TXT\n")
+    cursor, _ = wait_for(b"file removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    cursor, restored_df = run_df(cursor)
+    if restored_df != full_disk_df:
+        raise RuntimeError(f"df did not restore the single free cluster after unlink: {full_disk_df!r} -> {restored_df!r}")
     type_text("write FULLDISK.TXT " + "x" * 600 + "\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(b"error: disk full; new file remains empty", line_end)
@@ -1024,7 +1076,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

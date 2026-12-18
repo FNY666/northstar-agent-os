@@ -3477,3 +3477,60 @@ fn copy_tree_removes_partial_destination_after_write_failure_and_reports_failed_
         .open_file(&mut cleanup_failure, "TREE/FILE.TXT")
         .is_ok());
 }
+
+#[test]
+fn free_space_counts_allocatable_clusters_and_tracks_write_and_unlink() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+
+    let initial = volume.free_space(&mut disk).unwrap();
+    assert_eq!(initial.total_clusters, 4_927);
+    assert_eq!(initial.free_clusters, 4_925);
+    assert_eq!(initial.cluster_bytes, 512);
+    assert_eq!(initial.total_bytes, 4_927 * 512);
+    assert_eq!(initial.free_bytes, 4_925 * 512);
+    assert_eq!(disk.requests.len(), usize::from(FAT_SECTORS) * 2);
+    for sector in 0..u32::from(FAT_SECTORS) {
+        assert!(disk.requests.contains(&(FAT_START + sector)));
+        assert!(disk
+            .requests
+            .contains(&(FAT_START + u32::from(FAT_SECTORS) + sector)));
+    }
+
+    let mut file = volume.create_file(&mut disk, "SPACE.TXT").unwrap();
+    volume.write_file_at(&mut disk, &mut file, 0, b"x").unwrap();
+    let allocated = volume.free_space(&mut disk).unwrap();
+    assert_eq!(allocated.free_clusters, initial.free_clusters - 1);
+    assert_eq!(
+        allocated.free_bytes,
+        initial.free_bytes - u64::from(initial.cluster_bytes)
+    );
+
+    volume.unlink_file(&mut disk, "SPACE.TXT").unwrap();
+    let released = volume.free_space(&mut disk).unwrap();
+    assert_eq!(released, initial);
+}
+
+#[test]
+fn free_space_rejects_disagreeing_fat_mirrors_without_writing() {
+    let mut disk = MemoryDisk::new();
+    disk.set_fat_entry_copy(1, 4, 0xfff7);
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+
+    assert_eq!(volume.free_space(&mut disk), Err(Error::InvalidFatTable));
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
+fn free_space_propagates_fat_sector_read_errors() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    disk.fail_lba = Some(FAT_START + 3);
+
+    assert_eq!(
+        volume.free_space(&mut disk),
+        Err(Error::Device(DeviceError::Io))
+    );
+}

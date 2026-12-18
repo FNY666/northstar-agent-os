@@ -8,6 +8,13 @@ user_b_image_start:
     movq $1, %rax
     movq $2, %rdi
     int $0x80
+    movq $54, %rax
+    int $0x80
+    cmpq $-13, %rax
+    jne user_b_unexpected_return
+    movq $1, %rax
+    movq $74, %rdi
+    int $0x80
 
 .Lreceive_message:
     movq $6, %rax

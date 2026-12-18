@@ -166,6 +166,15 @@ pub struct DirectoryPage {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpaceInfo {
+    pub total_clusters: u32,
+    pub free_clusters: u32,
+    pub cluster_bytes: u32,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DirectoryLocation {
     Root,
     Cluster(u16),
@@ -309,6 +318,63 @@ impl Volume {
         // Ensure the final metadata sector is inside both the volume and disk.
         volume.check_lba(device_sectors, data_start - 1)?;
         Ok(volume)
+    }
+
+    /// Count allocatable data clusters after checking every FAT mirror entry.
+    pub fn free_space<D: SectorDevice>(
+        &self,
+        device: &mut D,
+    ) -> Result<SpaceInfo, Error<D::Error>> {
+        let mut free_clusters = 0u32;
+        let mut copies = [[0u8; SECTOR_SIZE]; 2];
+        for sector_index in 0..self.sectors_per_fat {
+            for copy in 0..self.fat_count as usize {
+                let lba = self
+                    .fat_start
+                    .checked_add(
+                        (copy as u32)
+                            .checked_mul(self.sectors_per_fat)
+                            .ok_or(Error::InvalidGeometry)?,
+                    )
+                    .and_then(|start| start.checked_add(sector_index))
+                    .ok_or(Error::InvalidGeometry)?;
+                self.read_checked(device, lba, &mut copies[copy])?;
+            }
+            let first_cluster = sector_index * (SECTOR_SIZE as u32 / 2);
+            for index in 0..SECTOR_SIZE / 2 {
+                let cluster = first_cluster + index as u32;
+                if cluster < 2 || cluster > self.cluster_count + 1 {
+                    continue;
+                }
+                let offset = index * 2;
+                let entry = read_u16(&copies[0], offset);
+                if (1..self.fat_count as usize).any(|copy| read_u16(&copies[copy], offset) != entry)
+                {
+                    return Err(Error::InvalidFatTable);
+                }
+                if entry == 0 {
+                    free_clusters = free_clusters.checked_add(1).ok_or(Error::InvalidGeometry)?;
+                }
+            }
+        }
+
+        let cluster_bytes = self
+            .sectors_per_cluster
+            .checked_mul(SECTOR_SIZE as u32)
+            .ok_or(Error::InvalidGeometry)?;
+        let total_bytes = u64::from(self.cluster_count)
+            .checked_mul(u64::from(cluster_bytes))
+            .ok_or(Error::InvalidGeometry)?;
+        let free_bytes = u64::from(free_clusters)
+            .checked_mul(u64::from(cluster_bytes))
+            .ok_or(Error::InvalidGeometry)?;
+        Ok(SpaceInfo {
+            total_clusters: self.cluster_count,
+            free_clusters,
+            cluster_bytes,
+            total_bytes,
+            free_bytes,
+        })
     }
 
     /// Read an ASCII 8.3 file from the fixed root directory into caller storage.

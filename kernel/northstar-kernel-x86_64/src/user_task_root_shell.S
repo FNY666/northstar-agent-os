@@ -219,7 +219,7 @@ cp_cleanup_failed:
     jmp shell_prompt
 check_basic_commands:
     cmpq $4, %r12
-    jne check_list_path
+    jne check_df_command
     leaq input_buffer(%rip), %rdi
     leaq help_literal(%rip), %rsi
     movq $4, %rcx
@@ -230,6 +230,45 @@ check_basic_commands:
     movq $4, %rcx
     repe cmpsb
     je list_root
+check_df_command:
+    cmpq $2, %r12
+    jne check_list_path
+    leaq input_buffer(%rip), %rdi
+    leaq df_literal(%rip), %rsi
+    movq $2, %rcx
+    repe cmpsb
+    jne check_list_path
+    movq $54, %rax
+    int $0x80
+    testq %rax, %rax
+    js df_unavailable
+    movq %rax, %r12
+    movq %rdx, %r13
+    movq %rcx, %r14
+    leaq df_prefix(%rip), %rdi
+    movq $df_prefix_len, %rsi
+    call tty_write
+    movq %r12, %rax
+    call df_write_u64
+    leaq df_middle(%rip), %rdi
+    movq $df_middle_len, %rsi
+    call tty_write
+    movq %r13, %rax
+    call df_write_u64
+    leaq df_cluster_prefix(%rip), %rdi
+    movq $df_cluster_prefix_len, %rsi
+    call tty_write
+    movq %r14, %rax
+    call df_write_u64
+    leaq df_suffix(%rip), %rdi
+    movq $df_suffix_len, %rsi
+    call tty_write
+    jmp shell_prompt
+df_unavailable:
+    leaq df_error_text(%rip), %rdi
+    movq $df_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 check_list_path:
     cmpq $5, %r12
     jb check_stat_command
@@ -1980,6 +2019,22 @@ tty_write:
     int $0x80
     ret
 
+df_write_u64:
+    leaq stat_number_buffer+20(%rip), %rdi
+    movq $10, %r10
+df_format_u64_loop:
+    xorq %rdx, %rdx
+    divq %r10
+    addb $'0', %dl
+    decq %rdi
+    movb %dl, (%rdi)
+    testq %rax, %rax
+    jne df_format_u64_loop
+    leaq stat_number_buffer+20(%rip), %rsi
+    subq %rdi, %rsi
+    call tty_write
+    ret
+
 .section .rodata.root_shell,"a",@progbits
 shell_banner:
     .ascii "Northstar OS_ROOT shell ready. Type help.\r\n"
@@ -1989,6 +2044,8 @@ prompt_text:
 .set prompt_text_len, .-prompt_text
 help_literal:
     .ascii "help"
+df_literal:
+    .ascii "df"
 list_literal:
     .ascii "list"
 list_root_path:
@@ -2036,7 +2093,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
 .set help_text_command_len, .-help_text
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
@@ -2061,6 +2118,7 @@ help_text_rest_4:
 help_text_rest_5:
     .ascii "rm, rm -r, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
+    .ascii "df reports allocatable FAT16 data bytes and free clusters after checking all FAT copies.\r\n"
     .ascii "run launches an ELF.\r\n"
 .set help_text_rest_5_len, .-help_text_rest_5
 child_status_prefix:
@@ -2221,6 +2279,21 @@ stat_directory_text:
 stat_size_prefix:
     .ascii "file size: "
 .set stat_size_prefix_len, .-stat_size_prefix
+df_prefix:
+    .ascii "FAT16 data: "
+.set df_prefix_len, .-df_prefix
+df_middle:
+    .ascii " bytes free / "
+.set df_middle_len, .-df_middle
+df_cluster_prefix:
+    .ascii " bytes total; "
+.set df_cluster_prefix_len, .-df_cluster_prefix
+df_suffix:
+    .ascii " clusters free\r\n"
+.set df_suffix_len, .-df_suffix
+df_error_text:
+    .ascii "error: FAT16 space query failed (I/O or FAT mirror mismatch)\r\n"
+.set df_error_text_len, .-df_error_text
 list_usage_text:
     .ascii "usage: list [PATH] (FAT16 8.3 directory path)\r\n"
 .set list_usage_text_len, .-list_usage_text
@@ -2447,7 +2520,7 @@ root_names:
 list_name_buffer:
     .skip 16
 stat_number_buffer:
-    .skip 12
+    .skip 20
 cat_buffer:
     .skip 512
 cp_buffer:
