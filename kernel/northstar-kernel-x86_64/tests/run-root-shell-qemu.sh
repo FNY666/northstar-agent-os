@@ -208,11 +208,14 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("cp\n")
-    cursor, _ = wait_for(b"usage: cp SRC DST (FAT16 8.3 paths; new destination only)", cursor)
+    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (FAT16 8.3 paths; new destination only)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cp -r\n")
+    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (FAT16 8.3 paths; new destination only)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("append\n")
@@ -312,6 +315,33 @@ try:
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat COPY.TXT\n")
     cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir CTREE\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write CTREE/ROOT.TXT root-copy\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir CTREE/SUB\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write CTREE/SUB/DEEP.TXT nested-copy\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cp -r CTREE DCTREE\n")
+    cursor, _ = wait_for(b"directory tree copied", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat DCTREE/ROOT.TXT\n")
+    cursor, _ = wait_for(b"root-copy\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat DCTREE/SUB/DEEP.TXT\n")
+    cursor, _ = wait_for(b"nested-copy\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cp -r CTREE DCTREE\n")
+    cursor, _ = wait_for(b"error: destination already exists; it was not changed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cp -r CTREE CTREE/SUB/CHILD\n")
+    cursor, _ = wait_for(b"error: recursive copy failed; partial destination may remain after a media-write failure", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cp MISSING.TXT SOURCE.TXT\n")
     cursor, _ = wait_for(b"error: file not found", cursor)
@@ -590,10 +620,10 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
+        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
-        b"file created and text written", b"empty file created", b"usage: touch PATH", b"error: path already exists; touch creates new files only", b"file copied", b"text appended", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(),
+        b"file created and text written", b"empty file created", b"usage: touch PATH", b"error: path already exists; touch creates new files only", b"file copied", b"directory tree copied", b"error: recursive copy failed; partial destination may remain after a media-write failure", b"text appended", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(), b"root-copy", b"nested-copy",
         b"usage: append FILE TEXT", b"usage: truncate PATH", b"usage: chmod +w|-w PATH", b"error: truncate requires a regular file", b"error: path is a directory; rm removes files only",
         b"error: destination already exists; it was not changed",
         b"error: file already exists; it was not changed",
@@ -623,7 +653,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/cp-r nested-tree copy/readback/no-overwrite/self-nesting rejection/touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -667,6 +697,9 @@ try:
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat DCTREE/SUB/DEEP.TXT\n")
+    cursor, _ = wait_for(b"nested-copy\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat EMPTY.TXT\n")
     cursor, _ = wait_for(b"file size: 0\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
@@ -706,7 +739,7 @@ finally:
         stderr = proc.stderr.read()
         if proc.returncode not in (0, -15, 143) and stderr:
             sys.stderr.write(stderr.decode("utf-8", errors="replace"))
-print("QEMU cold reboot with the same IDE FAT16 image: created text and root/nested empty-file entries persisted")
+print("QEMU cold reboot with the same IDE FAT16 image: cp -r DCTREE/SUB/DEEP.TXT data, created text and root/nested empty-file entries persisted")
 
 # Exercise the real no-free-cluster write path on the disposable full-volume copy.
 serial = build_dir / "full-disk.serial"
@@ -750,11 +783,17 @@ try:
     type_text("stat FULL\n")
     cursor, _ = wait_for(b"directory\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cp -r FULL FULLCOPY\n")
+    cursor, _ = wait_for(b"error: recursive copy failed because the disk is full; no destination was created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat FULLCOPY\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat FULL/CHILD\n")
     cursor, _ = wait_for(b"error: file not found", cursor)
     cursor, copy_output = wait_for(b"northstar# ", cursor)
     if b"NORTHSTAR_KERNEL_FAIL" in copy_output or b"NORTHSTAR_KERNEL_PANIC" in copy_output:
-        raise RuntimeError("kernel failure appeared during the disk-full mkdir-p test")
+        raise RuntimeError("kernel failure appeared during the disk-full recursive-copy preflight test")
 finally:
     if qmp_file:
         qmp_file.close()
@@ -808,7 +847,7 @@ for fat_index in range(fat_count):
     value = int.from_bytes(full_bytes[entry_offset:entry_offset + 2], "little")
     if not 0xFFF8 <= value <= 0xFFFF:
         raise SystemExit(f"FULL directory cluster {prefix_cluster} is not allocated in FAT {fat_index}")
-print("QEMU QMP PS/2 keyboard: disk-full write stayed empty; cp removed its partial target, then mkdir-p reused the released cluster for the FULL prefix and preserved it after child ENOSPC")
+print("QEMU QMP PS/2 keyboard: cp -r full-disk preflight returned ENOSPC without creating FULLCOPY or changing FULL/CHILD; disk-full write stayed empty; cp removed its partial target, then mkdir-p reused the released cluster for the FULL prefix and preserved it after child ENOSPC")
 
 # The default kernel must fail closed and name the failure when its root disk is absent.
 missing_serial = build_dir / "missing-disk.serial"
@@ -890,7 +929,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

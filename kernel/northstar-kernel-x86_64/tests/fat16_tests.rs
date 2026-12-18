@@ -2959,3 +2959,195 @@ fn remove_tree_rejects_invalid_targets_and_enforces_its_entry_bound_without_writ
     );
     assert!(disk.writes.is_empty());
 }
+
+#[test]
+fn copy_tree_duplicates_nested_files_and_directories_without_touching_source_or_siblings() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume
+        .create_directories(&mut disk, "TREE/SUB/LEAF")
+        .unwrap();
+    volume.create_directory(&mut disk, "KEEP").unwrap();
+    let root_payload = b"root payload";
+    let mut root_file = volume.create_file(&mut disk, "TREE/ROOT.TXT").unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut root_file, 0, root_payload),
+        Ok(root_payload.len())
+    );
+    let deep_payload: Vec<u8> = (0..700).map(|index| (index * 13) as u8).collect();
+    let mut deep_file = volume
+        .create_file(&mut disk, "TREE/SUB/LEAF/DEEP.TXT")
+        .unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut deep_file, 0, &deep_payload),
+        Ok(deep_payload.len())
+    );
+    volume
+        .create_file(&mut disk, "TREE/SUB/LEAF/EMPTY.TXT")
+        .unwrap();
+    let mut safe_file = volume.create_file(&mut disk, "KEEP/SAFE.TXT").unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut safe_file, 0, b"keep me"),
+        Ok(7)
+    );
+
+    volume
+        .copy_tree(&mut disk, "TREE", "CLONE", |_| false)
+        .expect("validated tree should be copied");
+
+    for (path, expected) in [
+        ("CLONE/ROOT.TXT", &root_payload[..]),
+        ("CLONE/SUB/LEAF/DEEP.TXT", &deep_payload[..]),
+        ("TREE/ROOT.TXT", &root_payload[..]),
+        ("TREE/SUB/LEAF/DEEP.TXT", &deep_payload[..]),
+        ("KEEP/SAFE.TXT", &b"keep me"[..]),
+    ] {
+        let file = volume.open_file(&mut disk, path).unwrap();
+        assert_eq!(file.len(), expected.len(), "path={path}");
+        let mut contents = vec![0; expected.len()];
+        assert_eq!(
+            volume.read_file_at(&mut disk, file, 0, &mut contents),
+            Ok(expected.len()),
+            "path={path}"
+        );
+        assert_eq!(contents, expected, "path={path}");
+    }
+    assert!(volume
+        .open_file(&mut disk, "CLONE/SUB/LEAF/EMPTY.TXT")
+        .unwrap()
+        .is_empty());
+
+    let mut cloned_root = [DirectoryEntry {
+        name: [0; 11],
+        attributes: 0,
+        size: 0,
+    }; 8];
+    let count = volume
+        .list_directory(&mut disk, "CLONE", &mut cloned_root)
+        .unwrap();
+    assert_eq!(count, 2);
+    assert!(cloned_root[..count]
+        .iter()
+        .any(|entry| entry.name == *b"ROOT    TXT"));
+    assert!(cloned_root[..count]
+        .iter()
+        .any(|entry| entry.name == *b"SUB        " && entry.attributes & 0x10 != 0));
+}
+
+#[test]
+fn copy_tree_preflights_open_files_and_insufficient_clusters_without_writes() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume.create_directory(&mut disk, "TREE").unwrap();
+    let mut file = volume.create_file(&mut disk, "TREE/FILE.TXT").unwrap();
+    volume
+        .write_file_at(&mut disk, &mut file, 0, b"payload")
+        .unwrap();
+
+    disk.clear_requests();
+    assert_eq!(
+        volume.copy_tree(&mut disk, "TREE", "OPCLONE", |_| true),
+        Err(Error::Busy)
+    );
+    assert!(disk.writes.is_empty());
+
+    for cluster in 2..=5_000u16 {
+        if disk.fat_value(0, cluster) == 0 && disk.fat_value(1, cluster) == 0 {
+            disk.set_fat_entry(cluster, 0xfff7);
+        }
+    }
+    disk.clear_requests();
+    assert_eq!(
+        volume.copy_tree(&mut disk, "TREE", "FULLCLON", |_| false),
+        Err(Error::NoSpace)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(
+        volume.open_file(&mut disk, "FULLCLON"),
+        Err(Error::FileNotFound)
+    );
+    assert!(volume.open_file(&mut disk, "TREE/FILE.TXT").is_ok());
+}
+
+#[test]
+fn copy_tree_rejects_existing_targets_self_nesting_files_and_invalid_paths_without_writes() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume.create_directories(&mut disk, "TREE/SUB").unwrap();
+    volume.create_directory(&mut disk, "EXISTS").unwrap();
+    disk.clear_requests();
+
+    assert_eq!(
+        volume.copy_tree(&mut disk, "TREE", "EXISTS", |_| false),
+        Err(Error::FileExists)
+    );
+    assert_eq!(
+        volume.copy_tree(&mut disk, "TREE", "TREE/CHILD", |_| false),
+        Err(Error::UnsupportedOperation)
+    );
+    assert_eq!(
+        volume.copy_tree(&mut disk, "INIT.ELF", "CLONE", |_| false),
+        Err(Error::NotDirectory)
+    );
+    assert_eq!(
+        volume.copy_tree(&mut disk, "MISSING", "CLONE", |_| false),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.copy_tree(&mut disk, "TREE", "BAD//NAME", |_| false),
+        Err(Error::InvalidPath)
+    );
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
+fn copy_tree_removes_partial_destination_after_write_failure_and_reports_failed_cleanup() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume.create_directory(&mut disk, "TREE").unwrap();
+    let mut file = volume.create_file(&mut disk, "TREE/FILE.TXT").unwrap();
+    volume
+        .write_file_at(&mut disk, &mut file, 0, b"payload")
+        .unwrap();
+    disk.fail_write_once_lba = Some(DATA_START + 5);
+
+    assert_eq!(
+        volume.copy_tree(&mut disk, "TREE", "CLONE", |_| false),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(
+        volume.open_file(&mut disk, "CLONE"),
+        Err(Error::FileNotFound)
+    );
+    let source = volume.open_file(&mut disk, "TREE/FILE.TXT").unwrap();
+    let mut source_bytes = [0; 7];
+    assert_eq!(
+        volume.read_file_at(&mut disk, source, 0, &mut source_bytes),
+        Ok(7)
+    );
+    assert_eq!(&source_bytes, b"payload");
+
+    let mut cleanup_failure = MemoryDisk::new();
+    let volume = mounted(&mut cleanup_failure);
+    volume
+        .create_directory(&mut cleanup_failure, "TREE")
+        .unwrap();
+    let mut file = volume
+        .create_file(&mut cleanup_failure, "TREE/FILE.TXT")
+        .unwrap();
+    volume
+        .write_file_at(&mut cleanup_failure, &mut file, 0, b"payload")
+        .unwrap();
+    cleanup_failure.fail_write_once_lba = Some(DATA_START + 5);
+    cleanup_failure.fail_write_from_nth_lba = Some((DATA_START + 4, 3));
+
+    assert_eq!(
+        volume.copy_tree(&mut cleanup_failure, "TREE", "CLONE", |_| false),
+        Err(Error::PartialCopy),
+        "writes by LBA: {:?}",
+        cleanup_failure.write_counts
+    );
+    assert!(volume
+        .open_file(&mut cleanup_failure, "TREE/FILE.TXT")
+        .is_ok());
+}

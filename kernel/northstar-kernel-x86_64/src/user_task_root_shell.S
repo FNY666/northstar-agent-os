@@ -44,9 +44,25 @@ check_copy_command:
     jne unknown_command
     cmpq $6, %r12
     jb cp_usage
+    cmpb $'-', input_buffer+3(%rip)
+    je cp_recursive_parse
+    movq $0, %r15
     leaq input_buffer+3(%rip), %r13
-    movq %r12, %rcx
-    subq $3, %rcx
+    jmp cp_parse_arguments
+cp_recursive_parse:
+    cmpq $9, %r12
+    jb cp_usage
+    cmpb $'r', input_buffer+4(%rip)
+    jne cp_usage
+    cmpb $' ', input_buffer+5(%rip)
+    jne cp_usage
+    movq $1, %r15
+    leaq input_buffer+6(%rip), %r13
+cp_parse_arguments:
+    leaq input_buffer(%rip), %rax
+    addq %r12, %rax
+    movq %rax, %rcx
+    subq %r13, %rcx
     movq %r13, %rdi
     movb $' ', %al
     repne scasb
@@ -66,6 +82,8 @@ check_copy_command:
     movb $' ', %al
     repne scasb
     je cp_usage
+    testq %r15, %r15
+    jnz cp_recursive_run
     movq $10, %rax
     movq %r13, %rdi
     int $0x80
@@ -109,6 +127,28 @@ cp_copy_complete:
     js cp_close_failed
     leaq cp_success_text(%rip), %rdi
     movq $cp_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_recursive_run:
+    movq $74, %rax
+    movq %r13, %rdi
+    movq %rbx, %rsi
+    int $0x80
+    testq %rax, %rax
+    js cp_recursive_failed
+    leaq cp_tree_success_text(%rip), %rdi
+    movq $cp_tree_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_recursive_failed:
+    cmpq $-17, %rax
+    je cp_destination_exists
+    cmpq $-28, %rax
+    je cp_tree_disk_full
+    cmpq $-27, %rax
+    je cp_too_large
+    leaq cp_tree_error_text(%rip), %rdi
+    movq $cp_tree_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
 cp_source_open_failed:
@@ -155,6 +195,11 @@ cp_destination_exists:
 cp_disk_full:
     leaq cp_disk_full_text(%rip), %rdi
     movq $cp_disk_full_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_tree_disk_full:
+    leaq cp_tree_disk_full_text(%rip), %rdi
+    movq $cp_tree_disk_full_text_len, %rsi
     call tty_write
     jmp shell_prompt
 cp_too_large:
@@ -1335,7 +1380,10 @@ fileop_no_space:
 
 show_help:
     leaq help_text(%rip), %rdi
-    movq $help_text_first_len, %rsi
+    movq $help_text_command_len, %rsi
+    call tty_write
+    leaq help_text_network(%rip), %rdi
+    movq $help_text_network_len, %rsi
     call tty_write
     leaq help_text_rest(%rip), %rdi
     movq $help_text_rest_len, %rsi
@@ -1969,9 +2017,11 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+.set help_text_command_len, .-help_text
+help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
-.set help_text_first_len, .-help_text
+.set help_text_network_len, .-help_text_network
 help_text_rest:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
@@ -1980,7 +2030,7 @@ help_text_rest:
     .ascii "append adds text to an existing writable FAT16 8.3 file, including nested paths; it never creates or replaces a file.\r\n"
     .ascii "truncate empties a closed writable FAT16 8.3 file in place, preserving its directory entry and freeing its cluster chain.\r\n"
     .ascii "chmod +w/-w toggles the FAT16 read-only flag on a closed regular file without changing its data or other metadata.\r\n"
-    .ascii "cp streams FAT16 files up to 61440 bytes between 8.3 paths; the destination must not exist, and partial copies are removed on failure.\r\n"
+    .ascii "cp copies FAT16 files up to 61440 bytes; cp -r copies up to 256 entries of nested directories and files. Destinations must be new; recursive copy uses up to four path components and each copied directory must fit one cluster.\r\n"
     .ascii "mkdir PATH creates one directory; mkdir -p PATH creates missing FAT16 8.3 directories and reuses existing ones (up to four components).\r\n"
     .ascii "rm, rm -r, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
@@ -2030,15 +2080,24 @@ truncate_is_directory_text:
 cp_success_text:
     .ascii "file copied\r\n"
 .set cp_success_text_len, .-cp_success_text
+cp_tree_success_text:
+    .ascii "directory tree copied\r\n"
+.set cp_tree_success_text_len, .-cp_tree_success_text
 cp_usage_text:
-    .ascii "usage: cp SRC DST (FAT16 8.3 paths; new destination only)\r\n"
+    .ascii "usage: cp SRC DST | cp -r SRC DST (FAT16 8.3 paths; new destination only)\r\n"
 .set cp_usage_text_len, .-cp_usage_text
+cp_tree_error_text:
+    .ascii "error: recursive copy failed; partial destination may remain after a media-write failure\r\n"
+.set cp_tree_error_text_len, .-cp_tree_error_text
 cp_exists_text:
     .ascii "error: destination already exists; it was not changed\r\n"
 .set cp_exists_text_len, .-cp_exists_text
 cp_disk_full_text:
     .ascii "error: copy failed because the disk is full; partial destination removed\r\n"
 .set cp_disk_full_text_len, .-cp_disk_full_text
+cp_tree_disk_full_text:
+    .ascii "error: recursive copy failed because the disk is full; no destination was created\r\n"
+.set cp_tree_disk_full_text_len, .-cp_tree_disk_full_text
 cp_too_large_text:
     .ascii "error: file exceeds the FAT16 copy limit; partial destination removed\r\n"
 .set cp_too_large_text_len, .-cp_too_large_text

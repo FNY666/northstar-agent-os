@@ -20,6 +20,7 @@ const MAX_UNLINK_SCAN_ENTRIES: usize = 4_096;
 const MAX_UNLINK_DIRECTORIES: usize = 256;
 const MAX_UNLINK_DIRECTORY_CLUSTERS: usize = 512;
 const MAX_REMOVE_TREE_ENTRIES: usize = 256;
+const MAX_COPY_TREE_ENTRIES: usize = 256;
 const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR_SIZE;
 const MAX_UNLINK_CHAIN_CLUSTERS: usize = MAX_DIRECTORY_CLUSTERS_PER_SCAN;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
@@ -73,6 +74,7 @@ pub enum Error<E> {
     UnsupportedOperation,
     CrossLinked,
     Busy,
+    PartialCopy,
 }
 
 impl<E> Error<E> {
@@ -115,6 +117,7 @@ impl<E> Error<E> {
             Self::UnsupportedOperation => "UnsupportedOperation",
             Self::CrossLinked => "CrossLinked",
             Self::Busy => "Busy",
+            Self::PartialCopy => "PartialCopy",
         }
     }
 }
@@ -958,6 +961,368 @@ impl Volume {
             component_count,
             &mut remaining,
         )
+    }
+
+    /// Copy a directory tree to a new 8.3 path after validating the whole source first.
+    /// The destination must be absent and its parent must already exist. Traversal is
+    /// limited to 256 entries and four path components; each copied directory must fit
+    /// in one cluster. On a write failure, the partial destination is removed when possible.
+    pub fn copy_tree<D, F>(
+        &self,
+        device: &mut D,
+        source: &str,
+        destination: &str,
+        mut is_open: F,
+    ) -> Result<(), Error<D::Error>>
+    where
+        D: SectorDevice,
+        F: FnMut(File) -> bool,
+    {
+        let (mut source_components, source_count) = short_path(source)?;
+        let (mut destination_components, destination_count) = short_path(destination)?;
+        if destination_count >= source_count
+            && destination_components[..source_count] == source_components[..source_count]
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let source_parent =
+            self.resolve_components(device, &source_components[..source_count - 1])?;
+        let destination_parent =
+            self.resolve_components(device, &destination_components[..destination_count - 1])?;
+        let source_name = source_components[source_count - 1];
+        let destination_name = destination_components[destination_count - 1];
+        let (source_cluster, _, source_attributes, _, _) =
+            self.find_entry_in_directory(device, source_parent, &source_name)?;
+        if source_attributes & 0x10 == 0 {
+            return Err(Error::NotDirectory);
+        }
+        match self.find_entry_in_directory(device, destination_parent, &destination_name) {
+            Ok(_) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let _ = self.find_creation_slot(device, destination_parent, destination_name)?;
+
+        let mut entries_remaining = MAX_COPY_TREE_ENTRIES;
+        let mut required_clusters = 0usize;
+        self.validate_copy_tree_entry(
+            device,
+            source_parent,
+            source_name,
+            &mut source_components,
+            source_count,
+            &mut destination_components,
+            destination_count,
+            &mut entries_remaining,
+            &mut required_clusters,
+            &mut is_open,
+        )?;
+        self.ensure_free_clusters_available(device, required_clusters)?;
+
+        let source_directory = DirectoryLocation::Cluster(source_cluster);
+        let destination_cluster =
+            self.create_directory_in_directory(device, destination_parent, destination_name)?;
+        let mut entries_remaining = MAX_COPY_TREE_ENTRIES - 1;
+        if let Err(error) = self.copy_tree_contents(
+            device,
+            source_parent,
+            source_directory,
+            DirectoryLocation::Cluster(destination_cluster),
+            &mut source_components,
+            source_count,
+            &mut destination_components,
+            destination_count,
+            &mut entries_remaining,
+        ) {
+            if self.remove_tree(device, destination, |_| false).is_err() {
+                return Err(Error::PartialCopy);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn validate_copy_tree_entry<D, F>(
+        &self,
+        device: &mut D,
+        parent: DirectoryLocation,
+        name: [u8; 11],
+        source_components: &mut [[u8; 11]; MAX_PATH_COMPONENTS],
+        source_count: usize,
+        destination_components: &mut [[u8; 11]; MAX_PATH_COMPONENTS],
+        destination_count: usize,
+        entries_remaining: &mut usize,
+        required_clusters: &mut usize,
+        is_open: &mut F,
+    ) -> Result<(), Error<D::Error>>
+    where
+        D: SectorDevice,
+        F: FnMut(File) -> bool,
+    {
+        if source_count == 0
+            || source_count > MAX_PATH_COMPONENTS
+            || destination_count == 0
+            || destination_count > MAX_PATH_COMPONENTS
+            || *entries_remaining == 0
+        {
+            return Err(Error::DirectoryTooLarge);
+        }
+        *entries_remaining -= 1;
+        let (start_cluster, size, attributes, directory_lba, directory_offset) =
+            self.find_entry_in_directory(device, parent, &name)?;
+        if attributes & 0x10 == 0 {
+            if attributes & 0x18 != 0 || attributes & 0xc0 != 0 {
+                return Err(Error::UnsupportedOperation);
+            }
+            let file = File {
+                start_cluster,
+                size,
+                directory_lba,
+                directory_offset,
+                short_name: name,
+                parent_directory: parent,
+                write_authorized: false,
+            };
+            let _ = self.validate_complete_file_chain(device, file)?;
+            if is_open(file) {
+                return Err(Error::Busy);
+            }
+            let cluster_bytes = usize::try_from(
+                self.sectors_per_cluster
+                    .checked_mul(SECTOR_SIZE as u32)
+                    .ok_or(Error::InvalidGeometry)?,
+            )
+            .map_err(|_| Error::InvalidGeometry)?;
+            let file_clusters = size
+                .checked_add(cluster_bytes as u32 - 1)
+                .ok_or(Error::FileTooLarge)? as usize
+                / cluster_bytes;
+            *required_clusters = required_clusters
+                .checked_add(file_clusters)
+                .ok_or(Error::NoSpace)?;
+            return Ok(());
+        }
+
+        if attributes & 0x08 != 0 || attributes & 0xc0 != 0 || size != 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+        if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+            return Err(Error::InvalidStartCluster);
+        }
+        let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+        self.validate_directory_dots(device, parent, start_cluster, &chain)?;
+        *required_clusters = required_clusters.checked_add(1).ok_or(Error::NoSpace)?;
+
+        let entries_per_cluster = usize::try_from(
+            self.sectors_per_cluster
+                .checked_mul((SECTOR_SIZE / 32) as u32)
+                .ok_or(Error::InvalidGeometry)?,
+        )
+        .map_err(|_| Error::InvalidGeometry)?;
+        let mut child_count = 0usize;
+        let mut scanned = 0usize;
+        let mut finished = false;
+        for &cluster in &chain.clusters[..chain.count] {
+            for sector_index in 0..self.sectors_per_cluster {
+                let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_checked(device, lba, &mut sector)?;
+                for entry in sector.chunks_exact(32) {
+                    if scanned == MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    scanned += 1;
+                    if entry[0] == 0 {
+                        finished = true;
+                        break;
+                    }
+                    if entry[0] == 0xe5
+                        || &entry[..11] == b".          "
+                        || &entry[..11] == b"..         "
+                    {
+                        continue;
+                    }
+                    if entry[11] == 0x0f || entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    child_count = child_count.checked_add(1).ok_or(Error::DirectoryTooLarge)?;
+                    if child_count > entries_per_cluster.saturating_sub(2) {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    if source_count == MAX_PATH_COMPONENTS
+                        || destination_count == MAX_PATH_COMPONENTS
+                    {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    let child_name = normalized_short_name(&entry[..11])?;
+                    source_components[source_count] = child_name;
+                    destination_components[destination_count] = child_name;
+                    let mut checked_path = [0u8; MAX_PATH_BYTES];
+                    let _ = format_short_path(
+                        &source_components[..source_count + 1],
+                        &mut checked_path,
+                    )?;
+                    let _ = format_short_path(
+                        &destination_components[..destination_count + 1],
+                        &mut checked_path,
+                    )?;
+                    self.validate_copy_tree_entry(
+                        device,
+                        DirectoryLocation::Cluster(start_cluster),
+                        child_name,
+                        source_components,
+                        source_count + 1,
+                        destination_components,
+                        destination_count + 1,
+                        entries_remaining,
+                        required_clusters,
+                        is_open,
+                    )?;
+                }
+                if finished {
+                    break;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_tree_contents<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        source_parent: DirectoryLocation,
+        source_directory: DirectoryLocation,
+        destination_directory: DirectoryLocation,
+        source_components: &mut [[u8; 11]; MAX_PATH_COMPONENTS],
+        source_count: usize,
+        destination_components: &mut [[u8; 11]; MAX_PATH_COMPONENTS],
+        destination_count: usize,
+        entries_remaining: &mut usize,
+    ) -> Result<(), Error<D::Error>> {
+        let start_cluster = match source_directory {
+            DirectoryLocation::Cluster(cluster) => cluster,
+            DirectoryLocation::Root => return Err(Error::NotDirectory),
+        };
+        let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+        self.validate_directory_dots(device, source_parent, start_cluster, &chain)?;
+        let mut scanned = 0usize;
+        let mut finished = false;
+        for &cluster in &chain.clusters[..chain.count] {
+            for sector_index in 0..self.sectors_per_cluster {
+                let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_checked(device, lba, &mut sector)?;
+                for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                    if scanned == MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    scanned += 1;
+                    if entry[0] == 0 {
+                        finished = true;
+                        break;
+                    }
+                    if entry[0] == 0xe5
+                        || &entry[..11] == b".          "
+                        || &entry[..11] == b"..         "
+                    {
+                        continue;
+                    }
+                    if entry[11] == 0x0f || entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    if *entries_remaining == 0
+                        || source_count == MAX_PATH_COMPONENTS
+                        || destination_count == MAX_PATH_COMPONENTS
+                    {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    *entries_remaining -= 1;
+                    let name = normalized_short_name(&entry[..11])?;
+                    source_components[source_count] = name;
+                    destination_components[destination_count] = name;
+                    let source_start = read_u16(entry, 26);
+                    let size = read_u32(entry, 28);
+                    if entry[11] & 0x10 != 0 {
+                        if entry[11] & 0x08 != 0 || size != 0 {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        if source_start < 2 || u32::from(source_start) > self.cluster_count + 1 {
+                            return Err(Error::InvalidStartCluster);
+                        }
+                        let destination_start = self.create_directory_in_directory(
+                            device,
+                            destination_directory,
+                            name,
+                        )?;
+                        self.copy_tree_contents(
+                            device,
+                            source_directory,
+                            DirectoryLocation::Cluster(source_start),
+                            DirectoryLocation::Cluster(destination_start),
+                            source_components,
+                            source_count + 1,
+                            destination_components,
+                            destination_count + 1,
+                            entries_remaining,
+                        )?;
+                    } else {
+                        if entry[11] & 0x18 != 0 {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        if size as usize > MAX_FILE_BYTES {
+                            return Err(Error::FileTooLarge);
+                        }
+                        let source_file = File {
+                            start_cluster: source_start,
+                            size,
+                            directory_lba: lba,
+                            directory_offset: (entry_index * 32) as u16,
+                            short_name: name,
+                            parent_directory: source_directory,
+                            write_authorized: false,
+                        };
+                        let _ = self.validate_complete_file_chain(device, source_file)?;
+                        let mut destination_file =
+                            self.create_entry_in_directory(device, destination_directory, name)?;
+                        self.copy_file_contents(device, source_file, &mut destination_file)?;
+                    }
+                }
+                if finished {
+                    break;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn copy_file_contents<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        source: File,
+        destination: &mut File,
+    ) -> Result<(), Error<D::Error>> {
+        let mut buffer = [0u8; MAX_WRITE_BYTES];
+        let mut offset = 0usize;
+        while offset < source.len() {
+            let amount = self.read_file_at(device, source, offset, &mut buffer)?;
+            if amount == 0 {
+                return Err(Error::ChainTooShort);
+            }
+            let written = self.write_file_at(device, destination, offset, &buffer[..amount])?;
+            if written != amount {
+                return Err(Error::UnsupportedOperation);
+            }
+            offset = offset.checked_add(amount).ok_or(Error::FileTooLarge)?;
+        }
+        Ok(())
     }
 
     fn validate_remove_tree_entry<D, F>(
@@ -2457,6 +2822,46 @@ impl Volume {
         cluster_lba
             .checked_add(sector_index)
             .ok_or(Error::InvalidGeometry)
+    }
+
+    fn ensure_free_clusters_available<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        needed: usize,
+    ) -> Result<(), Error<D::Error>> {
+        if needed == 0 {
+            return Ok(());
+        }
+        if needed > self.cluster_count as usize {
+            return Err(Error::NoSpace);
+        }
+        let mut free_count = 0usize;
+        let mut copies = [[0u8; SECTOR_SIZE]; 2];
+        for sector_index in 0..self.sectors_per_fat {
+            for copy in 0..self.fat_count as usize {
+                let lba = self
+                    .fat_start
+                    .checked_add((copy as u32) * self.sectors_per_fat)
+                    .and_then(|start| start.checked_add(sector_index))
+                    .ok_or(Error::InvalidGeometry)?;
+                self.read_checked(device, lba, &mut copies[copy])?;
+            }
+            let first_cluster = sector_index * (SECTOR_SIZE as u32 / 2);
+            for index in 0..SECTOR_SIZE / 2 {
+                let cluster = first_cluster + index as u32;
+                if cluster < 2 || cluster > self.cluster_count + 1 {
+                    continue;
+                }
+                let offset = index * 2;
+                if (0..self.fat_count as usize).all(|copy| read_u16(&copies[copy], offset) == 0) {
+                    free_count += 1;
+                    if free_count >= needed {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(Error::NoSpace)
     }
 
     fn find_free_clusters<D: SectorDevice>(
