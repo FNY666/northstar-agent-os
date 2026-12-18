@@ -737,9 +737,9 @@ user_a_rename_busy_checked:
     jne user_a_unexpected_return
     movq $48, %rax
     leaq web_path(%rip), %rdi
-    leaq persist_path(%rip), %rsi
+    leaq assets_path(%rip), %rsi
     int $0x80
-    cmpq $-21, %rax
+    cmpq $-40, %rax
     jne user_a_unexpected_return
     movq $48, %rax
     leaq probe_path(%rip), %rdi

@@ -7,6 +7,10 @@ QEMU=${QEMU:-qemu-system-x86_64}
 TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-30s}
 STAGING_ELF="$BUILD_DIR/staging-user-a.elf"
 ABI_ELF="$BUILD_DIR/fat16-user-abi.elf"
+ABI_SOURCE="$ROOT/src/user_task_a_fat16_abi.S"
+if [ "${NORTHSTAR_FAT16_ABI_EARLY_EXIT_PROBE:-0}" = 1 ]; then
+  ABI_SOURCE="$ROOT/tests/fat16-user-abi-early-exit.S"
+fi
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 
 for tool in "$QEMU" timeout python3; do
@@ -24,7 +28,7 @@ unset NORTHSTAR_USER_ELF NORTHSTAR_ATA_PIO_TEST NORTHSTAR_TIMER_PREEMPTION_TEST 
   NORTHSTAR_FAT16_BOOT || true
 
 sh "$ROOT/tests/build-fat16-staging-elf.sh" "$STAGING_ELF"
-as --64 "$ROOT/src/user_task_a_fat16_abi.S" -o "$BUILD_DIR/fat16-user-abi.o"
+as --64 "$ABI_SOURCE" -o "$BUILD_DIR/fat16-user-abi.o"
 ld -m elf_x86_64 -s -z max-page-size=0x200 \
   -T "$ROOT/user_elf_compact.ld" --build-id=none \
   -o "$ABI_ELF" "$BUILD_DIR/fat16-user-abi.o"
@@ -209,6 +213,22 @@ set -e
 
 printf 'QEMU FAT16 user ABI serial output:\n'
 cat "$serial"
+if [ "${NORTHSTAR_FAT16_ABI_EARLY_EXIT_PROBE:-0}" = 1 ]; then
+  if [ "$status" -ne 35 ]; then
+    echo "early-exit QEMU returned status $status (expected 35 from fail-fast isa-debug-exit)" >&2
+    exit 1
+  fi
+  if ! grep -Fq 'NORTHSTAR_FAT16_ABI_EARLY_EXIT task=2 code=99' "$serial"; then
+    echo "early-exit fail-fast evidence missing from QEMU serial output" >&2
+    exit 1
+  fi
+  if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)' "$serial"; then
+    echo "kernel reported an invariant failure during early-exit regression" >&2
+    exit 1
+  fi
+  echo "Verified unexpected CPL3 task exit fails fast with status 35 instead of idling until timeout"
+  exit 0
+fi
 if [ "$status" -ne 33 ]; then
   echo "QEMU exited with status $status (expected 33 from isa-debug-exit)" >&2
   exit 1
@@ -225,7 +245,7 @@ NORTHSTAR_FS_USER_MKDIR_OK task=2 syscall=45,52 nested=WEB/ASSETS/CREATED/SUB li
 NORTHSTAR_FS_REMOVE_TREE_OK task=2 syscall=53 nested=1 deleted=1 sibling_preserved=1
 NORTHSTAR_FS_USER_UNLINK_OK task=2 file=DELETE.TXT root_only=1 busy=-16 invalid=-22 missing=-2 directory=-21 deleted=1 enumeration_absent=1 cluster_reuse=1
 NORTHSTAR_FS_USER_RMDIR_OK task=2 root_only=1 empty=1 nested=1 nonempty=-39 file=-20 invalid=-22 missing=-2 enumeration_absent=1
-NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 cross_directory_move=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory=-21 source_hidden=1 data_preserved=1
+NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 cross_directory_move=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory_cycle=-40 source_hidden=1 data_preserved=1
 NORTHSTAR_FS_USER_WRITE_CAPACITY_OK task=2 max_file=61440 max_write=4096 efbig=-27 readback=exact
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
 NORTHSTAR_FS_TRUNCATE_OK task=2 syscall=50 root_only=1 multi_cluster=1 entry_preserved=1 empty_readback=1 busy=-16 readonly=-13 missing=-2 directory=-21 invalid=-22 cluster_reuse=1

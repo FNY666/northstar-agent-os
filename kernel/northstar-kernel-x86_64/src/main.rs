@@ -4555,7 +4555,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 66) => {
             unsafe { addr_of_mut!(OBSERVED_FS_RENAME).write(true) };
-            serial_write(b"NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 cross_directory_move=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory=-21 source_hidden=1 data_preserved=1\r\n");
+            serial_write(b"NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 cross_directory_move=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory_cycle=-40 source_hidden=1 data_preserved=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -5456,6 +5456,13 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             };
             match result {
                 Ok(KernelReply::TaskExited(_)) => {
+                    #[cfg(northstar_fat16_user_abi_test)]
+                    if task_id == 2 {
+                        serial_write(b"NORTHSTAR_FAT16_ABI_EARLY_EXIT task=2 code=");
+                        serial_write_u32(frame.rdi as u32);
+                        serial_write(b"\r\n");
+                        exit_qemu(0x11);
+                    }
                     #[cfg(northstar_fat16_boot)]
                     os_network::tcp_socket_cleanup(task_id);
                     #[cfg(northstar_fat16_boot)]
