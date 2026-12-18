@@ -197,7 +197,7 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF", cursor)
+    cursor, _ = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("list\n")
@@ -239,6 +239,56 @@ try:
     cursor, _ = wait_for(b"error: file not found", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
+    type_text("mkdir WORK\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir WORK/ARCHIVE\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir WORK/ARCHIVE\n")
+    cursor, _ = wait_for(b"error: path already exists", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("mv PERSIST1.TXT WORK/ARCHIVE/PERSIST1.TXT\n")
+    cursor, _ = wait_for(b"file moved", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat WORK/ARCHIVE/PERSIST1.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat PERSIST1.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(b"error: file not found", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mv README.TXT WORK/ARCHIVE/PERSIST1.TXT\n")
+    cursor, _ = wait_for(b"error: path already exists", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat README.TXT\n")
+    cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("mkdir TEMP\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write TEMP/GONE.TXT temporary\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rmdir TEMP\n")
+    cursor, _ = wait_for(b"error: directory is not empty", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rm TEMP\n")
+    cursor, _ = wait_for(b"error: path is a directory", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rm TEMP/GONE.TXT\n")
+    cursor, _ = wait_for(b"file removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rm TEMP/GONE.TXT\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rmdir TEMP\n")
+    cursor, _ = wait_for(b"directory removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
     # Exercise the independent 640-byte line-editing limit using real key events.
     type_text("x" * 641 + "\n")
     cursor, _ = wait_for(b"error: input line too long", cursor, 30)
@@ -265,10 +315,13 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF",
+        b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file created and text written", persistence_text.encode(),
         b"error: file already exists; it was not changed",
+        b"directory created", b"file moved", b"file removed", b"directory removed",
+        b"error: path already exists", b"error: path is a directory",
+        b"error: directory is not empty",
         b"error: invalid FAT16 8.3 filename", b"error: file not found",
         b"error: input line too long", b"error: launch rejected",
         b"child exit code: 23",
@@ -290,7 +343,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/cat/write, 8.3 validation, no-overwrite, long-line recovery, child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/cat/write/mkdir/rm/rmdir/mv, 8.3 validation, cross-directory move, no-overwrite, empty-directory checks, long-line recovery, child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -330,7 +383,7 @@ try:
     cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", seconds=60)
     cursor, _ = wait_for(b"NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1", cursor, 45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
-    type_text("cat PERSIST1.TXT\n")
+    type_text("cat WORK/ARCHIVE/PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
@@ -495,7 +548,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF", cursor)
+    cursor = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

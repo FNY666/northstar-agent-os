@@ -412,12 +412,12 @@ check_write_prefix:
 
 check_run_prefix:
     cmpq $4, %r12
-    jb unknown_command
+    jb check_fileop_prefix
     leaq input_buffer(%rip), %rdi
     leaq run_prefix(%rip), %rsi
     movq $4, %rcx
     repe cmpsb
-    jne unknown_command
+    jne check_fileop_prefix
     cmpq $4, %r12
     je missing_program
 
@@ -456,6 +456,238 @@ format_status:
     subq %rdi, %r13
     movq %r12, %rdi
     movq %r13, %rsi
+    call tty_write
+    jmp shell_prompt
+
+check_fileop_prefix:
+check_mkdir_prefix:
+    cmpq $5, %r12
+    jb check_rmdir_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq mkdir_literal(%rip), %rsi
+    movq $5, %rcx
+    repe cmpsb
+    jne check_rmdir_prefix
+    cmpq $5, %r12
+    je mkdir_usage
+    cmpb $' ', input_buffer+5(%rip)
+    jne unknown_command
+    cmpq $7, %r12
+    jb mkdir_usage
+    leaq input_buffer+6(%rip), %r13
+    movq %r12, %rcx
+    subq $6, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je mkdir_usage
+    movq $45, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz mkdir_success
+    jmp fileop_failed
+
+check_rmdir_prefix:
+    cmpq $5, %r12
+    jb check_rm_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq rmdir_literal(%rip), %rsi
+    movq $5, %rcx
+    repe cmpsb
+    jne check_rm_prefix
+    cmpq $5, %r12
+    je rmdir_usage
+    cmpb $' ', input_buffer+5(%rip)
+    jne unknown_command
+    cmpq $7, %r12
+    jb rmdir_usage
+    leaq input_buffer+6(%rip), %r13
+    movq %r12, %rcx
+    subq $6, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je rmdir_usage
+    movq $47, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz rmdir_success
+    jmp fileop_failed
+
+check_rm_prefix:
+    cmpq $2, %r12
+    jb check_mv_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq rm_literal(%rip), %rsi
+    movq $2, %rcx
+    repe cmpsb
+    jne check_mv_prefix
+    cmpq $2, %r12
+    je rm_usage
+    cmpb $' ', input_buffer+2(%rip)
+    jne unknown_command
+    cmpq $4, %r12
+    jb rm_usage
+    leaq input_buffer+3(%rip), %r13
+    movq %r12, %rcx
+    subq $3, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je rm_usage
+    movq $46, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz rm_success
+    jmp fileop_failed
+
+check_mv_prefix:
+    cmpq $2, %r12
+    jb unknown_command
+    leaq input_buffer(%rip), %rdi
+    leaq mv_literal(%rip), %rsi
+    movq $2, %rcx
+    repe cmpsb
+    jne unknown_command
+    cmpq $2, %r12
+    je mv_usage
+    cmpb $' ', input_buffer+2(%rip)
+    jne unknown_command
+    cmpq $6, %r12
+    jb mv_usage
+    cmpb $' ', input_buffer+3(%rip)
+    je mv_usage
+    leaq input_buffer+3(%rip), %r13
+    movq %r12, %rcx
+    subq $3, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    jne mv_usage
+    leaq input_buffer(%rip), %rax
+    addq %r12, %rax
+    cmpq %rax, %rdi
+    je mv_usage
+    movq %rdi, %r15
+    leaq -1(%rdi), %rax
+    movb $0, (%rax)
+    leaq input_buffer(%rip), %rax
+    addq %r12, %rax
+    movq %rax, %rcx
+    subq %r15, %rcx
+    movq %r15, %rdi
+    movb $' ', %al
+    repne scasb
+    je mv_usage
+    leaq input_buffer+3(%rip), %rdi
+    movq %r15, %rsi
+    movq $48, %rax
+    int $0x80
+    testq %rax, %rax
+    jz mv_success
+    jmp fileop_failed
+
+mkdir_success:
+    leaq mkdir_success_text(%rip), %rdi
+    movq $mkdir_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rmdir_success:
+    leaq rmdir_success_text(%rip), %rdi
+    movq $rmdir_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rm_success:
+    leaq rm_success_text(%rip), %rdi
+    movq $rm_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+mv_success:
+    leaq mv_success_text(%rip), %rdi
+    movq $mv_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+mkdir_usage:
+    leaq mkdir_usage_text(%rip), %rdi
+    movq $mkdir_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rmdir_usage:
+    leaq rmdir_usage_text(%rip), %rdi
+    movq $rmdir_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rm_usage:
+    leaq rm_usage_text(%rip), %rdi
+    movq $rm_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+mv_usage:
+    leaq mv_usage_text(%rip), %rdi
+    movq $mv_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_failed:
+    cmpq $-2, %rax
+    je file_not_found
+    cmpq $-17, %rax
+    je fileop_exists
+    cmpq $-22, %rax
+    je invalid_filename
+    cmpq $-36, %rax
+    je filename_too_long
+    cmpq $-13, %rax
+    je fileop_read_only
+    cmpq $-21, %rax
+    je fileop_is_directory
+    cmpq $-20, %rax
+    je fileop_not_directory
+    cmpq $-39, %rax
+    je fileop_not_empty
+    cmpq $-16, %rax
+    je fileop_busy
+    cmpq $-28, %rax
+    je fileop_no_space
+    leaq fileop_io_error_text(%rip), %rdi
+    movq $fileop_io_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_exists:
+    leaq fileop_exists_text(%rip), %rdi
+    movq $fileop_exists_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_read_only:
+    leaq fileop_read_only_text(%rip), %rdi
+    movq $fileop_read_only_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_is_directory:
+    leaq fileop_is_directory_text(%rip), %rdi
+    movq $fileop_is_directory_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_not_directory:
+    leaq fileop_not_directory_text(%rip), %rdi
+    movq $fileop_not_directory_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_not_empty:
+    leaq fileop_not_empty_text(%rip), %rdi
+    movq $fileop_not_empty_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_busy:
+    leaq fileop_busy_text(%rip), %rdi
+    movq $fileop_busy_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_no_space:
+    leaq fileop_no_space_text(%rip), %rdi
+    movq $fileop_no_space_text_len, %rsi
     call tty_write
     jmp shell_prompt
 
@@ -1003,14 +1235,23 @@ route_literal:
     .ascii "route"
 run_prefix:
     .ascii "run "
+mkdir_literal:
+    .ascii "mkdir"
+rmdir_literal:
+    .ascii "rmdir"
+rm_literal:
+    .ascii "rm"
+mv_literal:
+    .ascii "mv"
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 640 bytes.\r\n"
+    .ascii "mkdir, rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_rest_len, .-help_text_rest
 child_status_prefix:
@@ -1021,6 +1262,54 @@ line_break:
 write_success_text:
     .ascii "file created and text written\r\n"
 .set write_success_text_len, .-write_success_text
+mkdir_success_text:
+    .ascii "directory created\r\n"
+.set mkdir_success_text_len, .-mkdir_success_text
+rm_success_text:
+    .ascii "file removed\r\n"
+.set rm_success_text_len, .-rm_success_text
+rmdir_success_text:
+    .ascii "directory removed\r\n"
+.set rmdir_success_text_len, .-rmdir_success_text
+mv_success_text:
+    .ascii "file moved\r\n"
+.set mv_success_text_len, .-mv_success_text
+mkdir_usage_text:
+    .ascii "usage: mkdir PATH (FAT16 8.3 path)\r\n"
+.set mkdir_usage_text_len, .-mkdir_usage_text
+rm_usage_text:
+    .ascii "usage: rm FILE (regular file only)\r\n"
+.set rm_usage_text_len, .-rm_usage_text
+rmdir_usage_text:
+    .ascii "usage: rmdir DIR (empty directory only)\r\n"
+.set rmdir_usage_text_len, .-rmdir_usage_text
+mv_usage_text:
+    .ascii "usage: mv SRC DST (closed file only; no overwrite)\r\n"
+.set mv_usage_text_len, .-mv_usage_text
+fileop_exists_text:
+    .ascii "error: path already exists (moves do not overwrite)\r\n"
+.set fileop_exists_text_len, .-fileop_exists_text
+fileop_read_only_text:
+    .ascii "error: FAT16 path is read-only\r\n"
+.set fileop_read_only_text_len, .-fileop_read_only_text
+fileop_is_directory_text:
+    .ascii "error: path is a directory; rm removes files only\r\n"
+.set fileop_is_directory_text_len, .-fileop_is_directory_text
+fileop_not_directory_text:
+    .ascii "error: path is not a directory\r\n"
+.set fileop_not_directory_text_len, .-fileop_not_directory_text
+fileop_not_empty_text:
+    .ascii "error: directory is not empty\r\n"
+.set fileop_not_empty_text_len, .-fileop_not_empty_text
+fileop_busy_text:
+    .ascii "error: file is open or operation is unsupported\r\n"
+.set fileop_busy_text_len, .-fileop_busy_text
+fileop_no_space_text:
+    .ascii "error: FAT16 volume has no space for this operation\r\n"
+.set fileop_no_space_text_len, .-fileop_no_space_text
+fileop_io_error_text:
+    .ascii "error: FAT16 path operation failed\r\n"
+.set fileop_io_error_text_len, .-fileop_io_error_text
 line_too_long_text:
     .ascii "error: input line too long (limit 640); discarded\r\n"
 .set line_too_long_text_len, .-line_too_long_text
