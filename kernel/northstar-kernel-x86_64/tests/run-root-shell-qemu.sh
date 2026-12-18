@@ -208,7 +208,7 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("cp\n")
@@ -225,8 +225,23 @@ try:
     type_text("chmod\n")
     cursor, _ = wait_for(b"usage: chmod +w|-w PATH (closed FAT16 8.3 file)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("touch\n")
+    cursor, _ = wait_for(b"usage: touch PATH (new empty FAT16 8.3 file)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("touch EMPTY.TXT\n")
+    cursor, _ = wait_for(b"empty file created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat EMPTY.TXT\n")
+    cursor, _ = wait_for(b"file size: 0\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("touch EMPTY.TXT\n")
+    cursor, _ = wait_for(b"error: path already exists; touch creates new files only", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("write CHMOD.TXT frozen\n")
     cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("touch CHMOD.TXT\n")
+    cursor, _ = wait_for(b"error: path already exists; touch creates new files only", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("chmod -w CHMOD.TXT\n")
     cursor, _ = wait_for(b"file made read-only", cursor)
@@ -252,7 +267,7 @@ try:
     type_text("list\n")
     cursor, listing_output = wait_for(b"README.TXT", cursor)
     listing = listing_output[:cursor]
-    for name in (b"INIT.ELF", b"CHILD.ELF", b"README.TXT"):
+    for name in (b"INIT.ELF", b"CHILD.ELF", b"README.TXT", b"EMPTY.TXT"):
         if name not in listing:
             raise RuntimeError(f"default FAT16 root listing omitted {name!r}: {listing[-3000:]!r}")
     cursor, _ = wait_for(b"northstar# ", cursor)
@@ -345,6 +360,12 @@ try:
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("touch BAD//NAME.TXT\n")
+    cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("touch MISSING/CHILD.TXT\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat MISSING.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(b"error: file not found", line_end)
@@ -352,6 +373,9 @@ try:
 
     type_text("mkdir WORK\n")
     cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("touch WORK\n")
+    cursor, _ = wait_for(b"error: path already exists; touch creates new files only", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("append WORK x\n")
     cursor, _ = wait_for(b"error: path is a directory; rm removes files only", cursor)
@@ -373,6 +397,12 @@ try:
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("write WORK/ARCHIVE/DEEP/END.TXT x\n")
     cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("touch WORK/ARCHIVE/DEEP/EMPTY.TXT\n")
+    cursor, _ = wait_for(b"empty file created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat WORK/ARCHIVE/DEEP/EMPTY.TXT\n")
+    cursor, _ = wait_for(b"file size: 0\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat WORK/ARCHIVE/DEEP/END.TXT\n")
     cursor, _ = wait_for(b"file size: 1\r\n", cursor)
@@ -509,10 +539,10 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
+        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
-        b"file created and text written", b"file copied", b"text appended", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(),
+        b"file created and text written", b"empty file created", b"usage: touch PATH", b"error: path already exists; touch creates new files only", b"file copied", b"text appended", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(),
         b"usage: append FILE TEXT", b"usage: truncate PATH", b"usage: chmod +w|-w PATH", b"error: truncate requires a regular file", b"error: path is a directory; rm removes files only",
         b"error: destination already exists; it was not changed",
         b"error: file already exists; it was not changed",
@@ -541,7 +571,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -585,6 +615,12 @@ try:
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat EMPTY.TXT\n")
+    cursor, _ = wait_for(b"file size: 0\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat WORK/ARCHIVE/DEEP/EMPTY.TXT\n")
+    cursor, _ = wait_for(b"file size: 0\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("append CHMOD.TXT no\n")
     cursor, _ = wait_for(b"error: FAT16 path is read-only", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
@@ -612,7 +648,7 @@ finally:
         stderr = proc.stderr.read()
         if proc.returncode not in (0, -15, 143) and stderr:
             sys.stderr.write(stderr.decode("utf-8", errors="replace"))
-print("QEMU cold reboot with the same IDE FAT16 image: created text remained identical")
+print("QEMU cold reboot with the same IDE FAT16 image: created text and root/nested empty-file entries persisted")
 
 # Exercise the real no-free-cluster write path on the disposable full-volume copy.
 serial = build_dir / "full-disk.serial"
@@ -774,7 +810,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

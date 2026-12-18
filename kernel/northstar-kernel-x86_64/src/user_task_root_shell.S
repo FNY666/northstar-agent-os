@@ -707,12 +707,12 @@ cat_eof:
     jmp shell_prompt
 check_append_prefix:
     cmpq $6, %r12
-    jb check_write_prefix
+    jb check_touch_prefix
     leaq input_buffer(%rip), %rdi
     leaq append_literal(%rip), %rsi
     movq $6, %rcx
     repe cmpsb
-    jne check_write_prefix
+    jne check_touch_prefix
     cmpq $6, %r12
     je append_usage
     cmpb $' ', input_buffer+6(%rip)
@@ -759,6 +759,39 @@ check_append_prefix:
     movq $append_success_text_len, %rsi
     call tty_write
     jmp shell_prompt
+check_touch_prefix:
+    cmpq $5, %r12
+    jb check_write_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq touch_literal(%rip), %rsi
+    movq $5, %rcx
+    repe cmpsb
+    jne check_write_prefix
+    cmpq $5, %r12
+    je touch_usage
+    cmpb $' ', input_buffer+5(%rip)
+    jne unknown_command
+    cmpq $7, %r12
+    jb touch_usage
+    leaq input_buffer+6(%rip), %r13
+    movq %r12, %rcx
+    subq $6, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je touch_usage
+touch_path_ready:
+    movq $19, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    js touch_create_failed
+    movq %rax, %rdi
+    movq $12, %rax
+    int $0x80
+    testq %rax, %rax
+    js fileop_failed
+    jmp touch_success
 check_write_prefix:
     cmpq $5, %r12
     jb check_run_prefix
@@ -1080,6 +1113,27 @@ chmod_readonly_success:
 chmod_usage:
     leaq chmod_usage_text(%rip), %rdi
     movq $chmod_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+touch_create_failed:
+    cmpq $-17, %rax
+    je touch_exists
+    cmpq $-21, %rax
+    je touch_exists
+    jmp fileop_failed
+touch_success:
+    leaq touch_success_text(%rip), %rdi
+    movq $touch_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+touch_exists:
+    leaq touch_exists_text(%rip), %rdi
+    movq $touch_exists_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+touch_usage:
+    leaq touch_usage_text(%rip), %rdi
+    movq $touch_usage_text_len, %rsi
     call tty_write
     jmp shell_prompt
 mkdir_success:
@@ -1831,13 +1885,16 @@ truncate_literal:
     .ascii "truncate"
 chmod_literal:
     .ascii "chmod"
+touch_literal:
+    .ascii "touch"
 help_text:
-    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
+    .ascii "touch creates a new empty FAT16 8.3 file in the root or an existing subdirectory; it never overwrites an existing file.\r\n"
     .ascii "write creates a new FAT16 8.3 file in the root or an existing subdirectory and never overwrites; each input line is limited to 640 bytes.\r\n"
     .ascii "append adds text to an existing writable FAT16 8.3 file, including nested paths; it never creates or replaces a file.\r\n"
     .ascii "truncate empties a closed writable FAT16 8.3 file in place, preserving its directory entry and freeing its cluster chain.\r\n"
@@ -1863,6 +1920,15 @@ append_too_large_text:
 .set append_too_large_text_len, .-append_too_large_text
 truncate_success_text:
     .ascii "file truncated\r\n"
+touch_success_text:
+    .ascii "empty file created\r\n"
+.set touch_success_text_len, .-touch_success_text
+touch_exists_text:
+    .ascii "error: path already exists; touch creates new files only\r\n"
+.set touch_exists_text_len, .-touch_exists_text
+touch_usage_text:
+    .ascii "usage: touch PATH (new empty FAT16 8.3 file)\r\n"
+.set touch_usage_text_len, .-touch_usage_text
 chmod_writable_success_text:
     .ascii "file made writable\r\n"
 .set chmod_writable_success_text_len, .-chmod_writable_success_text
