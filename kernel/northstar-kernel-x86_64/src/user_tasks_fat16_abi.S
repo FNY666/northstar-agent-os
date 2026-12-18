@@ -36,6 +36,14 @@ user_b_image_start:
     int $0x80
     cmpq $-13, %rax
     jne user_b_unexpected_return
+    movq $57, %rax
+    movq %r12, %rdi
+    xorq %rsi, %rsi
+    movabsq $0x50002000, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-13, %rax
+    jne user_b_unexpected_return
     movq $11, %rax
     movq %r12, %rdi
     movabsq $0x401fe000, %rsi

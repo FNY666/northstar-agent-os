@@ -733,6 +733,119 @@ user_a_after_truncate_tests:
     cmpq $-9, %rax
     jne user_a_unexpected_return
 
+    /* Positioned reads return bytes at any offset without moving the read cursor. */
+    movq $55, %rax
+    movq %r12, %rdi
+    movq $7, %rsi
+    int $0x80
+    cmpq $7, %rax
+    jne user_a_unexpected_return
+    movq $57, %rax
+    movq %r12, %rdi
+    movq $2, %rsi
+    leaq user_buffer(%rip), %rdx
+    movq $5, %rcx
+    int $0x80
+    cmpq $5, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq probe_text+2(%rip), %rsi
+    movq $5, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $11, %rax
+    movq %r12, %rdi
+    leaq user_buffer+8(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer+8(%rip), %rdi
+    leaq probe_text+7(%rip), %rsi
+    movq $1, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $57, %rax
+    movq %r12, %rdi
+    movq $39, %rsi
+    leaq user_buffer+16(%rip), %rdx
+    movq $4, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer+16(%rip), %rdi
+    leaq probe_text+39(%rip), %rsi
+    movq $1, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $57, %rax
+    movq %r12, %rdi
+    movq $40, %rsi
+    leaq user_buffer(%rip), %rdx
+    movq $1, %rcx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $57, %rax
+    movq %r12, %rdi
+    movq $99, %rsi
+    leaq user_buffer(%rip), %rdx
+    movq $1, %rcx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $57, %rax
+    movq %r12, %rdi
+    movq $-1, %rsi
+    leaq user_buffer(%rip), %rdx
+    movq $1, %rcx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $11, %rax
+    movq %r12, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $32, %rdx
+    int $0x80
+    cmpq $32, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq probe_text+8(%rip), %rsi
+    movq $32, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $57, %rax
+    movq %r12, %rdi
+    xorq %rsi, %rsi
+    movabsq $0x50002000, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $57, %rax
+    movq %r12, %rdi
+    xorq %rsi, %rsi
+    leaq user_buffer(%rip), %rdx
+    movq $4097, %rcx
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+    movq $57, %rax
+    movq $99, %rdi
+    xorq %rsi, %rsi
+    leaq user_buffer(%rip), %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-9, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $75, %rdi
+    int $0x80
+
     /* RAX=48 renames or moves only closed regular files; it never replaces. */
     cmpq $0, rename_cold_mode(%rip)
     jne user_a_rename_busy_cold
@@ -968,6 +1081,14 @@ user_a_after_rename_persistence:
     movq $55, %rax
     movq %r13, %rdi
     xorq %rsi, %rsi
+    int $0x80
+    cmpq $-13, %rax
+    jne user_a_unexpected_return
+    movq $57, %rax
+    movq %r13, %rdi
+    xorq %rsi, %rsi
+    leaq user_buffer(%rip), %rdx
+    movq $1, %rcx
     int $0x80
     cmpq $-13, %rax
     jne user_a_unexpected_return
