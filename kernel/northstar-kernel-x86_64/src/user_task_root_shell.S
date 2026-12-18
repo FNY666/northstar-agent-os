@@ -174,7 +174,7 @@ cp_cleanup_failed:
     jmp shell_prompt
 check_basic_commands:
     cmpq $4, %r12
-    jne check_route_command
+    jne check_list_path
     leaq input_buffer(%rip), %rdi
     leaq help_literal(%rip), %rsi
     movq $4, %rcx
@@ -184,7 +184,31 @@ check_basic_commands:
     leaq list_literal(%rip), %rsi
     movq $4, %rcx
     repe cmpsb
-    je list_files
+    je list_root
+check_list_path:
+    cmpq $5, %r12
+    jb check_dhcp_command
+    leaq input_buffer(%rip), %rdi
+    leaq list_literal(%rip), %rsi
+    movq $4, %rcx
+    repe cmpsb
+    jne check_dhcp_command
+    cmpb $' ', input_buffer+4(%rip)
+    jne check_dhcp_command
+    cmpq $6, %r12
+    jb list_usage
+    movq %r12, %r14
+    leaq input_buffer+5(%rip), %r12
+    movq %r12, %rdi
+    movq %r14, %rcx
+    subq $5, %rcx
+    movb $' ', %al
+    repne scasb
+    je list_usage
+    jmp list_files
+list_root:
+    leaq list_root_path(%rip), %r12
+    jmp list_files
 check_dhcp_command:
     cmpq $4, %r12
     jne check_route_command
@@ -843,28 +867,35 @@ show_help:
     jmp shell_prompt
 
 list_files:
-    movq $17, %rax
-    leaq root_names(%rip), %rdi
-    movq $32, %rsi
+    xorq %r13, %r13
+list_page:
+    movq $44, %rax
+    movq %r12, %rdi
+    leaq root_names(%rip), %rsi
+    movq $32, %rdx
+    movq %r13, %rcx
     int $0x80
     testq %rax, %rax
-    js list_failed
+    js list_error
     movq %rax, %r14
-    xorq %r13, %r13
+    movq %rcx, %r13
+    testq %r14, %r14
+    jz shell_prompt
+    xorq %r15, %r15
 list_entry:
-    cmpq %r14, %r13
-    jae shell_prompt
-    leaq root_names(%rip), %r12
-    movq %r13, %rax
-    imulq $11, %rax, %rax
-    addq %rax, %r12
+    cmpq %r14, %r15
+    jae list_page
+    leaq root_names(%rip), %rbx
+    movq %r15, %rax
+    shlq $4, %rax
+    addq %rax, %rbx
     leaq list_name_buffer(%rip), %rdi
     xorq %r11, %r11
     xorq %r10, %r10
 list_base_name:
     cmpq $8, %r10
     je list_extension
-    movb (%r12,%r10), %al
+    movb (%rbx,%r10), %al
     cmpb $' ', %al
     je list_extension
     movb %al, (%rdi,%r11)
@@ -872,7 +903,7 @@ list_base_name:
     incq %r11
     jmp list_base_name
 list_extension:
-    cmpb $' ', 8(%r12)
+    cmpb $' ', 8(%rbx)
     je list_line_end
     movb $'.', (%rdi,%r11)
     incq %r11
@@ -880,7 +911,7 @@ list_extension:
 list_extension_chars:
     cmpq $11, %r10
     je list_line_end
-    movb (%r12,%r10), %al
+    movb (%rbx,%r10), %al
     cmpb $' ', %al
     je list_line_end
     movb %al, (%rdi,%r11)
@@ -888,6 +919,11 @@ list_extension_chars:
     incq %r11
     jmp list_extension_chars
 list_line_end:
+    testb $0x10, 11(%rbx)
+    jz list_line_break
+    movb $'/', (%rdi,%r11)
+    incq %r11
+list_line_break:
     movb $'\r', (%rdi,%r11)
     incq %r11
     movb $'\n', (%rdi,%r11)
@@ -895,8 +931,20 @@ list_line_end:
     leaq list_name_buffer(%rip), %rdi
     movq %r11, %rsi
     call tty_write
-    incq %r13
+    incq %r15
     jmp list_entry
+list_error:
+    cmpq $-2, %rax
+    je file_not_found
+    cmpq $-20, %rax
+    je list_not_directory
+    cmpq $-22, %rax
+    je invalid_filename
+    cmpq $-36, %rax
+    je filename_too_long
+    cmpq $-7, %rax
+    je list_too_many_entries
+    jmp list_failed
 
 ping_success:
     leaq ping_reply_prefix(%rip), %rdi
@@ -1183,6 +1231,21 @@ input_failed:
     movq $input_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
+list_usage:
+    leaq list_usage_text(%rip), %rdi
+    movq $list_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+list_not_directory:
+    leaq list_not_directory_text(%rip), %rdi
+    movq $list_not_directory_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+list_too_many_entries:
+    leaq list_too_many_entries_text(%rip), %rdi
+    movq $list_too_many_entries_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 list_failed:
     leaq list_error_text(%rip), %rdi
     movq $list_error_text_len, %rsi
@@ -1355,6 +1418,8 @@ help_literal:
     .ascii "help"
 list_literal:
     .ascii "list"
+list_root_path:
+    .byte 0
 cat_literal:
     .ascii "cat"
 write_literal:
@@ -1388,16 +1453,16 @@ rm_literal:
 mv_literal:
     .ascii "mv"
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list [PATH], cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
-    .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 640 bytes.\r\n"
+    .ascii "write creates a new FAT16 8.3 file in the root or an existing subdirectory and never overwrites; each input line is limited to 640 bytes.\r\n"
     .ascii "cp streams FAT16 files up to 61440 bytes between 8.3 paths; the destination must not exist, and partial copies are removed on failure.\r\n"
     .ascii "mkdir, rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
-    .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
+    .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); run launches an ELF.\r\n"
 .set help_text_rest_len, .-help_text_rest
 child_status_prefix:
     .ascii "child exit code: "
@@ -1483,8 +1548,17 @@ input_error_text:
     .ascii "error: terminal input failed\r\n"
 .set input_error_text_len, .-input_error_text
 list_error_text:
-    .ascii "error: FAT16 root listing unavailable or exceeds 32 files\r\n"
+    .ascii "error: FAT16 directory listing failed\r\n"
 .set list_error_text_len, .-list_error_text
+list_usage_text:
+    .ascii "usage: list [PATH] (FAT16 8.3 directory path)\r\n"
+.set list_usage_text_len, .-list_usage_text
+list_not_directory_text:
+    .ascii "error: path is not a directory\r\n"
+.set list_not_directory_text_len, .-list_not_directory_text
+list_too_many_entries_text:
+    .ascii "error: directory exceeds the 4096-entry scan limit\r\n"
+.set list_too_many_entries_text_len, .-list_too_many_entries_text
 cat_missing_path_text:
     .ascii "error: cat requires a FAT16 filename\r\n"
 .set cat_missing_path_text_len, .-cat_missing_path_text
@@ -1698,7 +1772,7 @@ dns_invalid_name_text:
 input_buffer:
     .skip 641
 root_names:
-    .skip 32 * 11
+    .skip 32 * 16
 list_name_buffer:
     .skip 16
 cat_buffer:
