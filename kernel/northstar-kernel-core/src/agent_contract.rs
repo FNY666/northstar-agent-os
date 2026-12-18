@@ -352,6 +352,18 @@ impl AgentContract {
         Ok(child)
     }
 
+    /// Remove exactly one capability record. Descendants keep their own
+    /// authority and become orphaned lineage records, but remain usable.
+    pub fn delete_capability(&mut self, handle: CapabilityHandle) -> Result<(), KernelError> {
+        let slot = self
+            .capabilities
+            .iter()
+            .position(|record| record.is_some_and(|record| record.handle == handle))
+            .ok_or(KernelError::CapabilityNotFound)?;
+        self.capabilities[slot] = None;
+        Ok(())
+    }
+
     pub fn revoke_capability(&mut self, handle: CapabilityHandle) -> Result<(), KernelError> {
         let record = self
             .capabilities
@@ -518,6 +530,37 @@ mod tests {
         assert_eq!(
             state.consume_capability(1, TaskId(2), handle, CapabilityRights::READ, 0, 0),
             Err(KernelError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn deleting_parent_removes_only_target_and_preserves_child() {
+        let mut state = AgentContract::boot(PrincipalId(1));
+        state.initialize_task(1, ROOT_NAMESPACE_ID);
+        let parent = state
+            .issue_capability(TaskId(2), ROOT_NAMESPACE_ID, 0xAB, CapabilityRights::READ)
+            .unwrap();
+        let child = state
+            .issue_capability_with_lineage(
+                TaskId(3),
+                PrincipalId(1),
+                Some(parent),
+                ROOT_NAMESPACE_ID,
+                0xAB,
+                CapabilityRights::READ,
+                u32::MAX,
+            )
+            .unwrap();
+        state.delete_capability(parent).unwrap();
+        assert_eq!(
+            state
+                .consume_capability(1, TaskId(3), child, CapabilityRights::READ, 0, 0)
+                .map(|record| record.handle),
+            Ok(child)
+        );
+        assert_eq!(
+            state.delete_capability(parent),
+            Err(KernelError::CapabilityNotFound)
         );
     }
 

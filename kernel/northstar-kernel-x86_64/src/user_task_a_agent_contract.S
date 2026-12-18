@@ -53,6 +53,18 @@ user_entry:
     movq $67, %rdi
     int $0x80
 
+    /* SYS_CONSUME_CAPABILITY=24: deleted target handle 7 is gone. */
+    movq $24, %rax
+    movq $7, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-3, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $72, %rdi
+    int $0x80
+
     movq $23, %rax
     movq $1, %rdi
     int $0x80

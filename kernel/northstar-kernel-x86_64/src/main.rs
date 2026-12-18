@@ -116,6 +116,7 @@ const SYS_SET_BUDGET: u64 = 25;
 const SYS_CHARGE_BUDGET: u64 = 26;
 const SYS_QUERY_CONTRACT: u64 = 27;
 const SYS_DELEGATE_CAPABILITY: u64 = 28;
+const SYS_DELETE_CAPABILITY: u64 = 29;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_OPEN: u64 = 10;
 #[cfg(northstar_fat16_boot)]
@@ -3778,6 +3779,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_test)]
+        (0, 72) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELETE_TARGET_GONE task=2 handle=7 reason=deleted fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
         (0, 65) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=2 reason=root_admin_only fail_closed=1 trap=int80\r\n");
             0
@@ -3795,6 +3801,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_agent_contract_test)]
         (1, 70) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_DESCENDANT_REVOKED_DENIED task=3 handle=6 parent=5 fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 71) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELETE_CHILD_SURVIVED task=3 handle=8 deleted_parent=7 trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_test)]
@@ -4437,6 +4448,28 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     frame as *mut TrapFrame
                 }
                 Some(Ok(_)) => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
+        SYS_DELETE_CAPABILITY => {
+            let result = CapabilityHandle::from_raw(frame.rdi as u32).map(|handle| {
+                unsafe { kernel_mut() }.dispatch(
+                    unsafe { SyscallContext::from_arch_current_task(task_id) },
+                    Syscall::DeleteCapability { handle },
+                )
+            });
+            match result {
+                Some(Ok(_)) => {
+                    frame.rax = 0;
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                None => {
                     frame.rax = ABI_INVALID_STATE as u64;
                     frame as *mut TrapFrame
                 }
@@ -5383,7 +5416,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && task_b.is_some_and(|task| task.state == TaskState::Exited);
     if both_exited {
         serial_write(
-            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delegation_fail_closed=1 trap=int80\r\n",
+            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 delegation_fail_closed=1 trap=int80\r\n",
         );
         exit_qemu(0x10);
     }
@@ -6156,6 +6189,41 @@ extern "C" fn kernel_main() -> ! {
             serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_seed_parent_revoke\r\n");
             exit_qemu(0x11);
         }
+        let seeded_delete_parent = root_dispatch(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: task_a,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xA11D3,
+                rights: CapabilityRights::from_bits(1),
+                remaining_uses: u32::MAX,
+                expires_at_step: None,
+                parent: None,
+            },
+        );
+        let seeded_delete_child = root_dispatch(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: task_b,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xA11D3,
+                rights: CapabilityRights::from_bits(1),
+                remaining_uses: u32::MAX,
+                expires_at_step: None,
+                parent: Some(CapabilityHandle::from_raw(7).unwrap()),
+            },
+        );
+        if root_dispatch(
+            &mut kernel,
+            Syscall::DeleteCapability {
+                handle: CapabilityHandle::from_raw(7).unwrap(),
+            },
+        )
+        .is_err()
+        {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_seed_parent_delete\r\n");
+            exit_qemu(0x11);
+        }
         if !matches!(
             seeded_a,
             Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 1
@@ -6174,11 +6242,17 @@ extern "C" fn kernel_main() -> ! {
         ) || !matches!(
             seeded_child,
             Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 6
+        ) || !matches!(
+            seeded_delete_parent,
+            Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 7
+        ) || !matches!(
+            seeded_delete_child,
+            Ok(KernelReply::CapabilityIssued(handle)) if handle.get() == 8
         ) {
             serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_seed_capability\r\n");
             exit_qemu(0x11);
         }
-        serial_write(b"NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2,3,4,5,6 rights=read one_shot=1 expiry_step=1 revoked=4,5 descendants=6\r\n");
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2,3,4,5,6,7,8 rights=read one_shot=1 expiry_step=1 revoked=4,5 descendants=6 delete_parent=7 delete_child=8\r\n");
     }
     #[cfg(northstar_serial_shell)]
     {

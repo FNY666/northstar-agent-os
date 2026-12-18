@@ -84,6 +84,18 @@ user_b_image_start:
     movq $70, %rdi
     int $0x80
 
+    /* Deleting parent handle 7 preserved child handle 8. */
+    movq $24, %rax
+    movq $8, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $8, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $71, %rdi
+    int $0x80
+
     /* SYS_REVOKE_CAPABILITY=23: CPL3 task must not administer caps. */
     movq $23, %rax
     movq $2, %rdi

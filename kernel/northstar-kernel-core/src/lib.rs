@@ -260,6 +260,9 @@ pub enum Syscall {
     RevokeCapability {
         handle: CapabilityHandle,
     },
+    DeleteCapability {
+        handle: CapabilityHandle,
+    },
     ConsumeCapability {
         handle: CapabilityHandle,
         required: CapabilityRights,
@@ -754,6 +757,7 @@ impl Kernel {
                 (Operation::IssueCapability, Some(task_id))
             }
             Syscall::RevokeCapability { .. } => (Operation::RevokeCapability, None),
+            Syscall::DeleteCapability { .. } => (Operation::RevokeCapability, None),
             Syscall::ConsumeCapability { .. } => (Operation::ConsumeCapability, None),
             Syscall::DelegateCapability { target_task, .. } => {
                 (Operation::DelegateCapability, Some(target_task))
@@ -998,6 +1002,17 @@ impl Kernel {
                         expires_at_step,
                     )?;
                 Ok(KernelReply::CapabilityIssued(handle))
+            }
+            Syscall::DeleteCapability { handle } => {
+                if caller_task_id != ROOT_TASK_ID
+                    || !principal
+                        .capabilities
+                        .contains(Capabilities::AGENT_CONTRACT_ADMIN)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                self.agent_contract.delete_capability(handle)?;
+                Ok(KernelReply::CapabilityRevoked(handle))
             }
             Syscall::RevokeCapability { handle } => {
                 if caller_task_id != ROOT_TASK_ID
