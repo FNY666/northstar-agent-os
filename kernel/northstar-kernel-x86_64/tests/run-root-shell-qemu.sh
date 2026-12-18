@@ -208,7 +208,7 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("cp\n")
@@ -230,6 +230,9 @@ try:
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("mkdir -p\n")
     cursor, _ = wait_for(b"usage: mkdir -p PATH (FAT16 8.3 path, up to four components)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rm -r\n")
+    cursor, _ = wait_for(b"usage: rm -r DIR (FAT16 8.3 tree; max 4 path levels, 256 entries)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("touch EMPTY.TXT\n")
     cursor, _ = wait_for(b"empty file created", cursor)
@@ -500,19 +503,40 @@ try:
     type_text("write TEMP/GONE.TXT temporary\n")
     cursor, _ = wait_for(b"file created and text written", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir TEMP/SUB\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write TEMP/SUB/DEEP.TXT nested\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write KEEP.TXT preserved\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("rmdir TEMP\n")
     cursor, _ = wait_for(b"error: directory is not empty", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("rm TEMP\n")
     cursor, _ = wait_for(b"error: path is a directory", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
-    type_text("rm TEMP/GONE.TXT\n")
-    cursor, _ = wait_for(b"file removed", cursor)
+    type_text("rm -r TEMP extra\n")
+    cursor, _ = wait_for(b"usage: rm -r DIR (FAT16 8.3 tree; max 4 path levels, 256 entries)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
-    type_text("rm TEMP/GONE.TXT\n")
+    type_text("rm -r TEMP\n")
+    cursor, _ = wait_for(b"directory tree removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat TEMP\n")
     cursor, _ = wait_for(b"error: file not found", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
-    type_text("rmdir TEMP\n")
+    type_text("cat TEMP/SUB/DEEP.TXT\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat KEEP.TXT\n")
+    cursor, _ = wait_for(b"preserved\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir EMPTYDIR\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rmdir EMPTYDIR\n")
     cursor, _ = wait_for(b"directory removed", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
@@ -566,7 +590,7 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rmdir DIR, mv SRC DST",
+        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
         b"file created and text written", b"empty file created", b"usage: touch PATH", b"error: path already exists; touch creates new files only", b"file copied", b"text appended", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(),
@@ -574,6 +598,7 @@ try:
         b"error: destination already exists; it was not changed",
         b"error: file already exists; it was not changed",
         b"directory created", b"file moved", b"file removed", b"directory removed",
+        b"usage: rm -r DIR", b"directory tree removed", b"preserved",
         b"error: path already exists", b"error: path is a directory",
         b"error: directory is not empty",
         b"error: path is not a directory",
@@ -598,7 +623,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -865,7 +890,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

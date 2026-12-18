@@ -1239,12 +1239,25 @@ fn create_directories_builds_missing_components_and_is_idempotent() {
         attributes: 0,
         size: 0,
     }; 4];
-    assert_eq!(volume.list_directory(&mut disk, deep_path, &mut entries), Ok(0));
-    let mut created = volume.create_file(&mut disk, "WEB/ASSETS/PACK/NOTE.TXT").unwrap();
-    assert_eq!(volume.write_file_at(&mut disk, &mut created, 0, b"created recursively"), Ok(19));
-    let reopened = volume.open_file(&mut disk, "WEB/ASSETS/PACK/NOTE.TXT").unwrap();
+    assert_eq!(
+        volume.list_directory(&mut disk, deep_path, &mut entries),
+        Ok(0)
+    );
+    let mut created = volume
+        .create_file(&mut disk, "WEB/ASSETS/PACK/NOTE.TXT")
+        .unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, 0, b"created recursively"),
+        Ok(19)
+    );
+    let reopened = volume
+        .open_file(&mut disk, "WEB/ASSETS/PACK/NOTE.TXT")
+        .unwrap();
     let mut content = [0; 19];
-    assert_eq!(volume.read_file_at(&mut disk, reopened, 0, &mut content), Ok(19));
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut content),
+        Ok(19)
+    );
     assert_eq!(&content, b"created recursively");
 
     disk.clear_requests();
@@ -1252,11 +1265,27 @@ fn create_directories_builds_missing_components_and_is_idempotent() {
         volume.create_directories(&mut disk, "WEB/ASSETS/NOTE.TXT/CHILD"),
         Err(Error::NotDirectory)
     );
-    assert!(disk.writes.is_empty(), "a file conflict must not create later components");
-    for invalid in ["", "/ABSOLUTE", "WEB//BAD", "WEB/./BAD", "WEB/../BAD", "A/B/C/D/E"] {
-        assert_eq!(volume.create_directories(&mut disk, invalid), Err(Error::InvalidPath));
+    assert!(
+        disk.writes.is_empty(),
+        "a file conflict must not create later components"
+    );
+    for invalid in [
+        "",
+        "/ABSOLUTE",
+        "WEB//BAD",
+        "WEB/./BAD",
+        "WEB/../BAD",
+        "A/B/C/D/E",
+    ] {
+        assert_eq!(
+            volume.create_directories(&mut disk, invalid),
+            Err(Error::InvalidPath)
+        );
     }
-    assert!(disk.writes.is_empty(), "invalid paths must be rejected before writes");
+    assert!(
+        disk.writes.is_empty(),
+        "invalid paths must be rejected before writes"
+    );
 }
 
 #[test]
@@ -1269,7 +1298,10 @@ fn create_directories_returns_no_space_without_mutating_when_no_cluster_is_free(
     let volume = mounted(&mut disk);
     disk.clear_requests();
 
-    assert_eq!(volume.create_directories(&mut disk, "FIRST/SECOND"), Err(Error::NoSpace));
+    assert_eq!(
+        volume.create_directories(&mut disk, "FIRST/SECOND"),
+        Err(Error::NoSpace)
+    );
     assert!(disk.writes.is_empty());
     assert_eq!(*disk.sectors.get(&ROOT_START).unwrap(), root_before);
     assert_eq!(disk.fat_value(0, 4), 0xfff7);
@@ -2788,4 +2820,142 @@ fn file_table_detects_and_releases_the_same_unlink_target_identity() {
     assert!(!table.has_open_file(other));
     table.close(2, handle).unwrap();
     assert!(!table.has_open_file(target));
+}
+#[test]
+fn remove_tree_deletes_nested_files_and_directories_but_preserves_siblings() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume
+        .create_directories(&mut disk, "TREE/SUB/LEAF")
+        .unwrap();
+    volume.create_directory(&mut disk, "KEEP").unwrap();
+
+    let mut root_file = volume.create_file(&mut disk, "TREE/ROOT.TXT").unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut root_file, 0, b"root payload"),
+        Ok(12)
+    );
+    let mut deep_file = volume
+        .create_file(&mut disk, "TREE/SUB/LEAF/DEEP.TXT")
+        .unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut deep_file, 0, b"deep payload"),
+        Ok(12)
+    );
+    let mut safe_file = volume.create_file(&mut disk, "KEEP/SAFE.TXT").unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut safe_file, 0, b"keep me"),
+        Ok(7)
+    );
+
+    volume
+        .remove_tree(&mut disk, "TREE", |_| false)
+        .expect("the validated subtree should be removed");
+    assert_eq!(
+        volume.open_file(&mut disk, "TREE/ROOT.TXT"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.open_file(&mut disk, "TREE/SUB/LEAF/DEEP.TXT"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.open_file(&mut disk, "KEEP/SAFE.TXT").unwrap().len(),
+        7
+    );
+    let mut root_entries = [DirectoryEntry {
+        name: [0; 11],
+        attributes: 0,
+        size: 0,
+    }; 8];
+    assert_eq!(
+        volume.list_directory(&mut disk, "", &mut root_entries),
+        Ok(2)
+    );
+    assert_eq!(root_entries[0].name, *b"INIT    ELF");
+    assert_eq!(root_entries[1].name, *b"KEEP       ");
+    assert!(disk.writes.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn remove_tree_preflights_open_and_readonly_descendants_before_writing() {
+    let mut open_disk = MemoryDisk::new();
+    let open_volume = mounted(&mut open_disk);
+    open_volume
+        .create_directory(&mut open_disk, "TREE")
+        .unwrap();
+    open_volume
+        .create_file(&mut open_disk, "TREE/OPEN.TXT")
+        .unwrap();
+    open_disk.clear_requests();
+    assert_eq!(
+        open_volume.remove_tree(&mut open_disk, "TREE", |_| true),
+        Err(Error::Busy)
+    );
+    assert!(open_disk.writes.is_empty());
+    assert!(open_volume
+        .open_file(&mut open_disk, "TREE/OPEN.TXT")
+        .is_ok());
+
+    let mut readonly_disk = MemoryDisk::new();
+    let readonly_volume = mounted(&mut readonly_disk);
+    readonly_volume
+        .create_directories(&mut readonly_disk, "TREE/SUB")
+        .unwrap();
+    readonly_volume
+        .create_file(&mut readonly_disk, "TREE/SAFE.TXT")
+        .unwrap();
+    readonly_volume
+        .create_file(&mut readonly_disk, "TREE/SUB/LOCKED.TXT")
+        .unwrap();
+    readonly_volume
+        .set_file_readonly(&mut readonly_disk, "TREE/SUB/LOCKED.TXT", true)
+        .unwrap();
+    readonly_disk.clear_requests();
+    assert_eq!(
+        readonly_volume.remove_tree(&mut readonly_disk, "TREE", |_| false),
+        Err(Error::ReadOnly)
+    );
+    assert!(readonly_disk.writes.is_empty());
+    assert!(readonly_volume
+        .open_file(&mut readonly_disk, "TREE/SAFE.TXT")
+        .is_ok());
+    assert!(readonly_volume
+        .open_file(&mut readonly_disk, "TREE/SUB/LOCKED.TXT")
+        .is_ok());
+}
+
+#[test]
+fn remove_tree_rejects_invalid_targets_and_enforces_its_entry_bound_without_writes() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume.create_directory(&mut disk, "TREE").unwrap();
+    disk.clear_requests();
+    assert_eq!(
+        volume.remove_tree(&mut disk, "", |_| false),
+        Err(Error::InvalidPath)
+    );
+    assert_eq!(
+        volume.remove_tree(&mut disk, "INIT.ELF/CHILD", |_| false),
+        Err(Error::NotDirectory)
+    );
+    for cluster in 4..=20u16 {
+        disk.set_fat_entry(cluster, if cluster == 20 { 0xffff } else { cluster + 1 });
+    }
+    for index in 0..256 {
+        let slot = index + 2;
+        let cluster = 4 + (slot / 16) as u16;
+        let slot_in_cluster = slot % 16;
+        let name = format!("F{index:07}TXT");
+        assert_eq!(name.len(), 11);
+        let mut short_name = [b' '; 11];
+        short_name.copy_from_slice(name.as_bytes());
+        disk.set_cluster_entry_at(cluster, slot_in_cluster, &short_name, 0x20, 0, 0);
+    }
+    disk.clear_requests();
+    assert_eq!(
+        volume.remove_tree(&mut disk, "TREE", |_| false),
+        Err(Error::DirectoryTooLarge)
+    );
+    assert!(disk.writes.is_empty());
 }

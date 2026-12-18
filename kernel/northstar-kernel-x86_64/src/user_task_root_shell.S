@@ -1063,6 +1063,15 @@ check_rm_prefix:
     jne unknown_command
     cmpq $4, %r12
     jb rm_usage
+    cmpb $'-', input_buffer+3(%rip)
+    jne rm_regular
+    cmpq $5, %r12
+    je rm_recursive_usage
+    cmpb $'r', input_buffer+4(%rip)
+    jne rm_regular
+    cmpb $' ', input_buffer+5(%rip)
+    je rm_recursive
+rm_regular:
     leaq input_buffer+3(%rip), %r13
     movq %r12, %rcx
     subq $3, %rcx
@@ -1075,6 +1084,26 @@ check_rm_prefix:
     int $0x80
     testq %rax, %rax
     jz rm_success
+    jmp fileop_failed
+rm_recursive:
+    cmpq $7, %r12
+    jb rm_recursive_usage
+    cmpb $'r', input_buffer+4(%rip)
+    jne rm_recursive_usage
+    cmpb $' ', input_buffer+5(%rip)
+    jne rm_recursive_usage
+    leaq input_buffer+6(%rip), %r13
+    movq %r12, %rcx
+    subq $6, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je rm_recursive_usage
+    movq $53, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz rm_recursive_success
     jmp fileop_failed
 
 check_mv_prefix:
@@ -1196,6 +1225,11 @@ rm_success:
     movq $rm_success_text_len, %rsi
     call tty_write
     jmp shell_prompt
+rm_recursive_success:
+    leaq rm_recursive_success_text(%rip), %rdi
+    movq $rm_recursive_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 mv_success:
     leaq mv_success_text(%rip), %rdi
     movq $mv_success_text_len, %rsi
@@ -1219,6 +1253,11 @@ rmdir_usage:
 rm_usage:
     leaq rm_usage_text(%rip), %rdi
     movq $rm_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rm_recursive_usage:
+    leaq rm_recursive_usage_text(%rip), %rdi
+    movq $rm_recursive_usage_text_len, %rsi
     call tty_write
     jmp shell_prompt
 mv_usage:
@@ -1245,6 +1284,8 @@ fileop_failed:
     je fileop_not_empty
     cmpq $-16, %rax
     je fileop_busy
+    cmpq $-7, %rax
+    je fileop_tree_too_large
     cmpq $-28, %rax
     je fileop_no_space
     leaq fileop_io_error_text(%rip), %rdi
@@ -1279,6 +1320,11 @@ fileop_not_empty:
 fileop_busy:
     leaq fileop_busy_text(%rip), %rdi
     movq $fileop_busy_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_tree_too_large:
+    leaq fileop_tree_too_large_text(%rip), %rdi
+    movq $fileop_tree_too_large_text_len, %rsi
     call tty_write
     jmp shell_prompt
 fileop_no_space:
@@ -1923,7 +1969,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
@@ -1936,7 +1982,7 @@ help_text_rest:
     .ascii "chmod +w/-w toggles the FAT16 read-only flag on a closed regular file without changing its data or other metadata.\r\n"
     .ascii "cp streams FAT16 files up to 61440 bytes between 8.3 paths; the destination must not exist, and partial copies are removed on failure.\r\n"
     .ascii "mkdir PATH creates one directory; mkdir -p PATH creates missing FAT16 8.3 directories and reuses existing ones (up to four components).\r\n"
-    .ascii "rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
+    .ascii "rm, rm -r, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
     .ascii "run launches an ELF.\r\n"
 .set help_text_rest_len, .-help_text_rest
@@ -2029,6 +2075,12 @@ mkdir_p_usage_text:
 rm_usage_text:
     .ascii "usage: rm FILE (regular file only)\r\n"
 .set rm_usage_text_len, .-rm_usage_text
+rm_recursive_success_text:
+    .ascii "directory tree removed\r\n"
+.set rm_recursive_success_text_len, .-rm_recursive_success_text
+rm_recursive_usage_text:
+    .ascii "usage: rm -r DIR (FAT16 8.3 tree; max 4 path levels, 256 entries)\r\n"
+.set rm_recursive_usage_text_len, .-rm_recursive_usage_text
 rmdir_usage_text:
     .ascii "usage: rmdir DIR (empty directory only)\r\n"
 .set rmdir_usage_text_len, .-rmdir_usage_text
@@ -2053,6 +2105,9 @@ fileop_not_empty_text:
 fileop_busy_text:
     .ascii "error: file is open or operation is unsupported\r\n"
 .set fileop_busy_text_len, .-fileop_busy_text
+fileop_tree_too_large_text:
+    .ascii "error: recursive deletion exceeds the four-level or 256-entry limit\r\n"
+.set fileop_tree_too_large_text_len, .-fileop_tree_too_large_text
 fileop_no_space_text:
     .ascii "error: FAT16 volume has no space for this operation\r\n"
 .set fileop_no_space_text_len, .-fileop_no_space_text

@@ -1138,6 +1138,55 @@ user_a_after_rename_persistence:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    /* syscall 53 removes a nested tree after validation and leaves siblings intact. */
+    movq $52, %rax
+    leaq remove_tree_nested_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $19, %rax
+    leaq remove_tree_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $53, %rax
+    leaq remove_tree_root_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq remove_tree_file_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq remove_tree_root_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq persist_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $73, %rdi
+    int $0x80
     /* rmdir is root-only, rejects the volume root/files, and removes only empties. */
     movq $47, %rax
     leaq root_path(%rip), %rdi
@@ -2014,6 +2063,12 @@ mkdir_p_name:
     .ascii "SUB        "
 mkdir_p_conflict_path:
     .asciz "WEB/ASSETS/NOTE.TXT/CHILD"
+remove_tree_root_path:
+    .asciz "RMROOT"
+remove_tree_nested_path:
+    .asciz "RMROOT/RMNEST/LEAF"
+remove_tree_file_path:
+    .asciz "RMROOT/RMNEST/LEAF/GONE.TXT"
 mkdir_bad_path:
     .asciz "WEB/../CREATED"
 mkdir_no_space_path:

@@ -19,6 +19,7 @@ const MAX_DIRECTORY_CLUSTERS_PER_SCAN: usize = MAX_DIRECTORY_ENTRIES / (SECTOR_S
 const MAX_UNLINK_SCAN_ENTRIES: usize = 4_096;
 const MAX_UNLINK_DIRECTORIES: usize = 256;
 const MAX_UNLINK_DIRECTORY_CLUSTERS: usize = 512;
+const MAX_REMOVE_TREE_ENTRIES: usize = 256;
 const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR_SIZE;
 const MAX_UNLINK_CHAIN_CLUSTERS: usize = MAX_DIRECTORY_CLUSTERS_PER_SCAN;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
@@ -71,6 +72,7 @@ pub enum Error<E> {
     DirectoryNotEmpty,
     UnsupportedOperation,
     CrossLinked,
+    Busy,
 }
 
 impl<E> Error<E> {
@@ -112,6 +114,7 @@ impl<E> Error<E> {
             Self::DirectoryNotEmpty => "DirectoryNotEmpty",
             Self::UnsupportedOperation => "UnsupportedOperation",
             Self::CrossLinked => "CrossLinked",
+            Self::Busy => "Busy",
         }
     }
 }
@@ -917,6 +920,303 @@ impl Volume {
                 }
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+
+    /// Remove a file or directory tree after validating every entry before the first write.
+    /// Traversal is limited to four 8.3 components and 256 total entries. Open files,
+    /// read-only entries, malformed directory records, and cross-linked chains are rejected.
+    pub fn remove_tree<D, F>(
+        &self,
+        device: &mut D,
+        path: &str,
+        mut is_open: F,
+    ) -> Result<(), Error<D::Error>>
+    where
+        D: SectorDevice,
+        F: FnMut(File) -> bool,
+    {
+        let (mut components, component_count) = short_path(path)?;
+        let parent = self.resolve_components(device, &components[..component_count - 1])?;
+        let mut remaining = MAX_REMOVE_TREE_ENTRIES;
+        self.validate_remove_tree_entry(
+            device,
+            parent,
+            components[component_count - 1],
+            &mut components,
+            component_count,
+            &mut remaining,
+            &mut is_open,
+        )?;
+        let mut remaining = MAX_REMOVE_TREE_ENTRIES;
+        self.remove_tree_entry(
+            device,
+            parent,
+            components[component_count - 1],
+            &mut components,
+            component_count,
+            &mut remaining,
+        )
+    }
+
+    fn validate_remove_tree_entry<D, F>(
+        &self,
+        device: &mut D,
+        parent: DirectoryLocation,
+        name: [u8; 11],
+        components: &mut [[u8; 11]; MAX_PATH_COMPONENTS],
+        component_count: usize,
+        remaining: &mut usize,
+        is_open: &mut F,
+    ) -> Result<(), Error<D::Error>>
+    where
+        D: SectorDevice,
+        F: FnMut(File) -> bool,
+    {
+        if component_count == 0 || component_count > MAX_PATH_COMPONENTS {
+            return Err(Error::DirectoryTooLarge);
+        }
+        if *remaining == 0 {
+            return Err(Error::DirectoryTooLarge);
+        }
+        *remaining -= 1;
+        let (start_cluster, size, attributes, directory_lba, directory_offset) =
+            self.find_entry_in_directory(device, parent, &name)?;
+        if attributes & 0x10 == 0 {
+            if attributes & 0x01 != 0 {
+                return Err(Error::ReadOnly);
+            }
+            if attributes & 0x18 != 0 || attributes & 0xc0 != 0 {
+                return Err(Error::UnsupportedOperation);
+            }
+            let file = File {
+                start_cluster,
+                size,
+                directory_lba,
+                directory_offset,
+                short_name: name,
+                parent_directory: parent,
+                write_authorized: false,
+            };
+            let chain = self.validate_complete_file_chain(device, file)?;
+            self.ensure_unlink_references(
+                device,
+                parent,
+                name,
+                directory_lba,
+                directory_offset,
+                false,
+                &chain,
+            )?;
+            if is_open(file) {
+                return Err(Error::Busy);
+            }
+            return Ok(());
+        }
+        if attributes & 0x01 != 0 {
+            return Err(Error::ReadOnly);
+        }
+        if attributes & 0x19 != 0x10 || attributes & 0xc0 != 0 || size != 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+        if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+            return Err(Error::InvalidStartCluster);
+        }
+        let cluster_count = {
+            let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+            self.validate_directory_dots(device, parent, start_cluster, &chain)?;
+            self.ensure_unlink_references(
+                device,
+                parent,
+                name,
+                directory_lba,
+                directory_offset,
+                true,
+                &chain,
+            )?;
+            chain.count
+        };
+        let mut current = start_cluster;
+        let mut scanned = 0usize;
+        let mut finished = false;
+        for cluster_index in 0..cluster_count {
+            for sector_index in 0..self.sectors_per_cluster {
+                let lba = self.cluster_sector_lba(current, sector_index)?;
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_checked(device, lba, &mut sector)?;
+                for entry in sector.chunks_exact(32) {
+                    if scanned == MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    scanned += 1;
+                    if entry[0] == 0 {
+                        finished = true;
+                        break;
+                    }
+                    if entry[0] == 0xe5
+                        || &entry[..11] == b".          "
+                        || &entry[..11] == b"..         "
+                    {
+                        continue;
+                    }
+                    if entry[11] == 0x0f || entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    if component_count == MAX_PATH_COMPONENTS {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    let child_name = normalized_short_name(&entry[..11])?;
+                    components[component_count] = child_name;
+                    let mut checked_path = [0u8; MAX_PATH_BYTES];
+                    let _ =
+                        format_short_path(&components[..component_count + 1], &mut checked_path)?;
+                    self.validate_remove_tree_entry(
+                        device,
+                        DirectoryLocation::Cluster(start_cluster),
+                        child_name,
+                        components,
+                        component_count + 1,
+                        remaining,
+                        is_open,
+                    )?;
+                }
+                if finished {
+                    break;
+                }
+            }
+            if finished || cluster_index + 1 == cluster_count {
+                break;
+            }
+            current = self.fat_entry_consistent(device, current)?;
+        }
+        Ok(())
+    }
+
+    fn remove_tree_entry<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent: DirectoryLocation,
+        name: [u8; 11],
+        components: &mut [[u8; 11]; MAX_PATH_COMPONENTS],
+        component_count: usize,
+        remaining: &mut usize,
+    ) -> Result<(), Error<D::Error>> {
+        if component_count == 0 || component_count > MAX_PATH_COMPONENTS {
+            return Err(Error::DirectoryTooLarge);
+        }
+        if *remaining == 0 {
+            return Err(Error::DirectoryTooLarge);
+        }
+        *remaining -= 1;
+        let (start_cluster, size, attributes, _, _) =
+            self.find_entry_in_directory(device, parent, &name)?;
+        let mut path_buffer = [0u8; MAX_PATH_BYTES];
+        if attributes & 0x10 == 0 {
+            let path = format_short_path(&components[..component_count], &mut path_buffer)?;
+            return self.unlink_file(device, path);
+        }
+        if attributes & 0x01 != 0 {
+            return Err(Error::ReadOnly);
+        }
+        if attributes & 0x19 != 0x10 || attributes & 0xc0 != 0 || size != 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+        if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+            return Err(Error::InvalidStartCluster);
+        }
+        let cluster_count = {
+            let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+            self.validate_directory_dots(device, parent, start_cluster, &chain)?;
+            chain.count
+        };
+        let mut current = start_cluster;
+        let mut scanned = 0usize;
+        let mut finished = false;
+        for cluster_index in 0..cluster_count {
+            for sector_index in 0..self.sectors_per_cluster {
+                let lba = self.cluster_sector_lba(current, sector_index)?;
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_checked(device, lba, &mut sector)?;
+                for entry in sector.chunks_exact(32) {
+                    if scanned == MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    scanned += 1;
+                    if entry[0] == 0 {
+                        finished = true;
+                        break;
+                    }
+                    if entry[0] == 0xe5
+                        || &entry[..11] == b".          "
+                        || &entry[..11] == b"..         "
+                    {
+                        continue;
+                    }
+                    if entry[11] == 0x0f || entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    if component_count == MAX_PATH_COMPONENTS {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    let child_name = normalized_short_name(&entry[..11])?;
+                    components[component_count] = child_name;
+                    let mut checked_path = [0u8; MAX_PATH_BYTES];
+                    let _ =
+                        format_short_path(&components[..component_count + 1], &mut checked_path)?;
+                    self.remove_tree_entry(
+                        device,
+                        DirectoryLocation::Cluster(start_cluster),
+                        child_name,
+                        components,
+                        component_count + 1,
+                        remaining,
+                    )?;
+                }
+                if finished {
+                    break;
+                }
+            }
+            if finished || cluster_index + 1 == cluster_count {
+                break;
+            }
+            current = self.fat_entry_consistent(device, current)?;
+        }
+        let path = format_short_path(&components[..component_count], &mut path_buffer)?;
+        self.remove_directory(device, path)
+    }
+
+    fn validate_directory_dots<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        start_cluster: u16,
+        chain: &UnlinkChain,
+    ) -> Result<(), Error<D::Error>> {
+        if chain.count == 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+        let parent_cluster = match parent_directory {
+            DirectoryLocation::Root => 0,
+            DirectoryLocation::Cluster(cluster) => cluster,
+        };
+        let lba = self.cluster_sector_lba(chain.clusters[0], 0)?;
+        let mut sector = [0u8; SECTOR_SIZE];
+        self.read_checked(device, lba, &mut sector)?;
+        let dot = &sector[..32];
+        let dotdot = &sector[32..64];
+        if dot[0] == 0xe5
+            || &dot[..11] != b".          "
+            || dot[11] != 0x10
+            || read_u16(dot, 26) != start_cluster
+            || read_u32(dot, 28) != 0
+            || dotdot[0] == 0xe5
+            || &dotdot[..11] != b"..         "
+            || dotdot[11] != 0x10
+            || read_u16(dotdot, 26) != parent_cluster
+            || read_u32(dotdot, 28) != 0
+        {
+            return Err(Error::UnsupportedOperation);
         }
         Ok(())
     }
@@ -2781,6 +3081,75 @@ fn short_path<E>(path: &str) -> Result<([[u8; 11]; MAX_PATH_COMPONENTS], usize),
         return Err(Error::InvalidPath);
     }
     Ok((components, count))
+}
+
+fn normalized_short_name<E>(bytes: &[u8]) -> Result<[u8; 11], Error<E>> {
+    if bytes.len() != 11 {
+        return Err(Error::InvalidPath);
+    }
+    let mut name = [b' '; 11];
+    let mut base_ended = false;
+    let mut base_count = 0usize;
+    for index in 0..8 {
+        let byte = bytes[index];
+        if byte == b' ' {
+            base_ended = true;
+        } else {
+            if base_ended || !is_short_name_character(byte) {
+                return Err(Error::InvalidPath);
+            }
+            name[index] = byte.to_ascii_uppercase();
+            base_count += 1;
+        }
+    }
+    if base_count == 0 {
+        return Err(Error::InvalidPath);
+    }
+    let mut extension_ended = false;
+    for index in 8..11 {
+        let byte = bytes[index];
+        if byte == b' ' {
+            extension_ended = true;
+        } else {
+            if extension_ended || !is_short_name_character(byte) {
+                return Err(Error::InvalidPath);
+            }
+            name[index] = byte.to_ascii_uppercase();
+        }
+    }
+    Ok(name)
+}
+
+fn format_short_path<'a, E>(
+    components: &[[u8; 11]],
+    output: &'a mut [u8; MAX_PATH_BYTES],
+) -> Result<&'a str, Error<E>> {
+    if components.is_empty() || components.len() > MAX_PATH_COMPONENTS {
+        return Err(Error::InvalidPath);
+    }
+    let mut written = 0usize;
+    for (component_index, component) in components.iter().enumerate() {
+        let name = normalized_short_name::<E>(component)?;
+        if component_index != 0 {
+            output[written] = b'/';
+            written += 1;
+        }
+        let base_end = name[..8].iter().position(|byte| *byte == b' ').unwrap_or(8);
+        output[written..written + base_end].copy_from_slice(&name[..base_end]);
+        written += base_end;
+        let extension_end = name[8..]
+            .iter()
+            .position(|byte| *byte == b' ')
+            .map(|index| index + 8)
+            .unwrap_or(11);
+        if extension_end != 8 {
+            output[written] = b'.';
+            written += 1;
+            output[written..written + extension_end - 8].copy_from_slice(&name[8..extension_end]);
+            written += extension_end - 8;
+        }
+    }
+    core::str::from_utf8(&output[..written]).map_err(|_| Error::InvalidPath)
 }
 
 fn matching_directory_entry(
