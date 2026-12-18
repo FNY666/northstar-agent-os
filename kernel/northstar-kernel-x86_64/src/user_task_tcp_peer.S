@@ -50,7 +50,7 @@ user_entry:
     movq $32, %rax
     movq %r12, %rdi
     leaq peer_receive_one(%rip), %rsi
-    movq $512, %rdx
+    movq $(peer_receive_one_end-peer_receive_one), %rdx
     int $0x80
     cmpq $(peer_payload_one_end-peer_payload_one), %rax
     jne peer_fail
@@ -108,13 +108,13 @@ peer_start_marker:
     .ascii "NORTHSTAR_CPL3_TCP_PEER_START\r\n"
 .set peer_start_marker_len, . - peer_start_marker
 peer_success_marker:
-    .ascii "NORTHSTAR_CPL3_TCP_PEER_SUCCESS refusal=1 slot_recovered=1 connect=2 concurrent_slots=2 echo_verified=2 close=2\r\n"
+    .ascii "NORTHSTAR_CPL3_TCP_PEER_SUCCESS refusal=1 slot_recovered=1 connect=2 concurrent_slots=2 echo_verified=2 stream_8192=1 close=2\r\n"
 .set peer_success_marker_len, . - peer_success_marker
 peer_fail_marker:
     .ascii "NORTHSTAR_CPL3_TCP_PEER_FAIL\r\n"
 .set peer_fail_marker_len, . - peer_fail_marker
 peer_payload_one:
-    .ascii "Northstar CPL3 client stream one."
+    .fill 8192, 1, 0x5a
 peer_payload_one_end:
 peer_payload_two:
     .ascii "Northstar CPL3 client stream two."
@@ -123,6 +123,7 @@ peer_payload_two_end:
 .section .bss,"aw",@nobits
 .align 16
 peer_receive_one:
-    .skip 512
+    .skip 8192
+peer_receive_one_end:
 peer_receive_two:
     .skip 512

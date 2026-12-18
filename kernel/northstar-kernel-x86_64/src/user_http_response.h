@@ -4,9 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NS_HTTP_MAX_RESPONSE_BYTES 512u
+#define NS_HTTP_MAX_RESPONSE_BYTES 4352u
 #define NS_HTTP_MAX_HEADER_BYTES 256u
-#define NS_HTTP_MAX_BODY_BYTES 256u
+#define NS_HTTP_MAX_BODY_BYTES 4096u
 
 enum ns_http_parse_result {
     NS_HTTP_PARSE_OK = 0,

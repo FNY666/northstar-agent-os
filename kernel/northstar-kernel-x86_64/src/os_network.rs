@@ -31,8 +31,12 @@ const DNS_CLIENT_PORT: u16 = 53_000;
 const MAX_UDP_COMMAND_BYTES: usize = 128;
 const MAX_UDP_RECEIVE_BYTES: usize = 512;
 const MAX_TCP_COMMAND_BYTES: usize = 640;
-const TCP_CLOSE_POLL_LIMIT: u32 = 40_000_000;
+const TCP_CLOSE_POLL_LIMIT: u32 = 80_000_000;
 const TCP_LOCAL_PORT_BASE: u16 = 49_152;
+#[cfg(northstar_tcp_time_wait_test)]
+const TCP_TIME_WAIT_TICKS: u64 = 600;
+#[cfg(not(northstar_tcp_time_wait_test))]
+const TCP_TIME_WAIT_TICKS: u64 = 6_000;
 const USER_UDP_SEND_POLL_LIMIT: usize = 20_000_000;
 const USER_UDP_POLL_LIMIT: usize = 20_000_000;
 const USER_TCP_SOCKET_COUNT: usize = 2;
@@ -214,9 +218,9 @@ struct TcpControlBlock {
     retries: u8,
     polls: u32,
     application_length: usize,
-    application_payload: [u8; tcp::MAX_STREAM_BYTES],
+    application_payload: [u8; tcp::MAX_SHELL_STREAM_BYTES],
     received_length: usize,
-    received_payload: [u8; tcp::MAX_STREAM_BYTES],
+    received_payload: [u8; tcp::MAX_SHELL_STREAM_BYTES],
     message_ready: bool,
     peer_fin: bool,
     server_echo_offset: usize,
@@ -251,9 +255,9 @@ impl TcpControlBlock {
             retries: 0,
             polls: 0,
             application_length: 0,
-            application_payload: [0; tcp::MAX_STREAM_BYTES],
+            application_payload: [0; tcp::MAX_SHELL_STREAM_BYTES],
             received_length: 0,
-            received_payload: [0; tcp::MAX_STREAM_BYTES],
+            received_payload: [0; tcp::MAX_SHELL_STREAM_BYTES],
             message_ready: false,
             peer_fin: false,
             server_echo_offset: 0,
@@ -267,6 +271,13 @@ impl TcpControlBlock {
 }
 
 static mut TCP_CONNECTION: TcpControlBlock = TcpControlBlock::new();
+static mut TCP_ACTIVE_USER_SLOT: Option<usize> = None;
+
+#[derive(Clone, Copy)]
+struct TcpActivation {
+    connection: TcpControlBlock,
+    active_user_slot: Option<usize>,
+}
 
 struct UserTcpSocket {
     owner_task: u32,
@@ -276,6 +287,7 @@ struct UserTcpSocket {
     send_closed: bool,
     receive_offset: usize,
     connection: TcpControlBlock,
+    received_payload: [u8; tcp::MAX_STREAM_BYTES],
 }
 
 impl UserTcpSocket {
@@ -288,6 +300,36 @@ impl UserTcpSocket {
             send_closed: false,
             receive_offset: 0,
             connection: TcpControlBlock::new(),
+            received_payload: [0; tcp::MAX_STREAM_BYTES],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TcpTimeWait {
+    in_use: bool,
+    local_ip: [u8; 4],
+    remote_ip: [u8; 4],
+    next_hop: [u8; 4],
+    local_port: u16,
+    remote_port: u16,
+    send_next: u32,
+    receive_next: u32,
+    expires_at: u64,
+}
+
+impl TcpTimeWait {
+    const fn new() -> Self {
+        Self {
+            in_use: false,
+            local_ip: [0; 4],
+            remote_ip: [0; 4],
+            next_hop: [0; 4],
+            local_port: 0,
+            remote_port: 0,
+            send_next: 0,
+            receive_next: 0,
+            expires_at: 0,
         }
     }
 }
@@ -317,7 +359,21 @@ impl UserTcpListener {
 
 static mut USER_TCP_SOCKETS: [UserTcpSocket; USER_TCP_SOCKET_COUNT] =
     [UserTcpSocket::new(), UserTcpSocket::new()];
+static mut TCP_TIME_WAIT: [TcpTimeWait; USER_TCP_SOCKET_COUNT] =
+    [TcpTimeWait::new(), TcpTimeWait::new()];
 static mut USER_TCP_LISTENER: UserTcpListener = UserTcpListener::new();
+
+fn user_tcp_socket_reset(index: usize, generation: u64) {
+    let socket = user_tcp_socket_mut(index);
+    socket.owner_task = 0;
+    socket.handle = 0;
+    socket.generation = generation;
+    socket.in_use = false;
+    socket.send_closed = false;
+    socket.receive_offset = 0;
+    socket.connection = TcpControlBlock::new();
+    socket.received_payload.fill(0);
+}
 
 #[derive(Clone, Copy)]
 struct UserUdpSocket {
@@ -1029,7 +1085,7 @@ pub fn tcp_echo(index: usize, address: u64) -> i64 {
     else {
         return ERROR_INVALID_ARGUMENT;
     };
-    if payload.len() > tcp::MAX_STREAM_BYTES {
+    if payload.len() > tcp::MAX_SHELL_STREAM_BYTES {
         return ERROR_MESSAGE_TOO_LARGE;
     }
     if !unsafe { addr_of!(NETWORK_READY).read() } {
@@ -1089,7 +1145,7 @@ pub fn tcp_echo(index: usize, address: u64) -> i64 {
     crate::serial_write(b" mss=");
     crate::serial_write_u32(tcp::MSS_BYTES as u32);
     crate::serial_write(b" max_stream=");
-    crate::serial_write_u32(tcp::MAX_STREAM_BYTES as u32);
+    crate::serial_write_u32(tcp::MAX_SHELL_STREAM_BYTES as u32);
     crate::serial_write(b" retry_poll_limit=");
     crate::serial_write_u32(tcp::RETRY_POLL_LIMIT);
     crate::serial_write(b"\r\n");
@@ -1161,6 +1217,7 @@ pub fn tcp_echo(index: usize, address: u64) -> i64 {
         &(&(*addr_of!(TCP_CONNECTION)).received_payload)[..received_length]
     });
     crate::console_write(b"\r\n");
+    tcp_time_wait_store_connection(unsafe { &*addr_of!(TCP_CONNECTION) });
     unsafe { addr_of_mut!(TCP_CONNECTION).write(TcpControlBlock::new()) };
     0
 }
@@ -1688,15 +1745,18 @@ fn user_tcp_install_accepted(owner_task: u32, connection: TcpControlBlock) -> Re
     };
     let generation = user_tcp_next_generation(user_tcp_socket(index).generation);
     let handle = USER_TCP_HANDLE_MAGIC | (generation << 8) | (index as u64 + 1);
-    *user_tcp_socket_mut(index) = UserTcpSocket {
-        owner_task,
-        handle,
-        generation,
-        in_use: true,
-        send_closed: false,
-        receive_offset: 0,
-        connection,
-    };
+    let socket = user_tcp_socket_mut(index);
+    socket.owner_task = owner_task;
+    socket.handle = handle;
+    socket.generation = generation;
+    socket.in_use = true;
+    socket.send_closed = false;
+    socket.receive_offset = 0;
+    socket.connection = connection;
+    socket.received_payload.fill(0);
+    let initial_length = connection.received_length.min(tcp::MAX_SHELL_STREAM_BYTES);
+    socket.received_payload[..initial_length]
+        .copy_from_slice(&connection.received_payload[..initial_length]);
     Ok(handle)
 }
 
@@ -1715,6 +1775,17 @@ pub fn tcp_socket_accept(owner_task: u32, listener_handle: u64) -> i64 {
         if let Some(connection) = tcp_server::take_established() {
             match user_tcp_install_accepted(owner_task, connection) {
                 Ok(handle) => {
+                    let index = match user_tcp_socket_index(owner_task, handle) {
+                        Ok(index) => index,
+                        Err(error) => return error,
+                    };
+                    let saved = unsafe { user_tcp_activate(index) };
+                    let window_update = tcp_send_ack();
+                    unsafe { user_tcp_deactivate(index, saved) };
+                    if let Err(failure) = window_update {
+                        tcp_socket_cleanup_slot(index, true);
+                        return tcp_failure_to_errno(failure);
+                    }
                     crate::serial_write(b"NORTHSTAR_NET_TCP_USER_ACCEPT task=");
                     crate::serial_write_u32(owner_task);
                     crate::serial_write(b" local_port=");
@@ -1743,15 +1814,20 @@ pub fn tcp_socket_accept(owner_task: u32, listener_handle: u64) -> i64 {
     ERROR_TIMEOUT
 }
 
-unsafe fn user_tcp_activate(index: usize) -> TcpControlBlock {
-    let saved = unsafe { addr_of!(TCP_CONNECTION).read() };
+unsafe fn user_tcp_activate(index: usize) -> TcpActivation {
+    let saved = TcpActivation {
+        connection: unsafe { addr_of!(TCP_CONNECTION).read() },
+        active_user_slot: unsafe { addr_of!(TCP_ACTIVE_USER_SLOT).read() },
+    };
     unsafe { addr_of_mut!(TCP_CONNECTION).write(user_tcp_socket(index).connection) };
+    unsafe { addr_of_mut!(TCP_ACTIVE_USER_SLOT).write(Some(index)) };
     saved
 }
 
-unsafe fn user_tcp_deactivate(index: usize, saved: TcpControlBlock) {
+unsafe fn user_tcp_deactivate(index: usize, saved: TcpActivation) {
     user_tcp_socket_mut(index).connection = unsafe { addr_of!(TCP_CONNECTION).read() };
-    unsafe { addr_of_mut!(TCP_CONNECTION).write(saved) };
+    unsafe { addr_of_mut!(TCP_CONNECTION).write(saved.connection) };
+    unsafe { addr_of_mut!(TCP_ACTIVE_USER_SLOT).write(saved.active_user_slot) };
 }
 
 /// Create one bounded OS_ROOT TCP client socket. The returned opaque handle is bound
@@ -1837,14 +1913,13 @@ pub fn tcp_socket_connect(owner_task: u32, target: [u8; 4], destination_port: u1
     unsafe { user_tcp_deactivate(slot_index, saved) };
     if let Err(error) = result {
         let generation = user_tcp_socket(slot_index).generation;
-        *user_tcp_socket_mut(slot_index) = UserTcpSocket::new();
-        user_tcp_socket_mut(slot_index).generation = generation;
+        user_tcp_socket_reset(slot_index, generation);
         return error;
     }
     handle as i64
 }
 
-/// Send one or more bounded chunks (512 bytes total) through a task-owned socket.
+/// Send one or more bounded chunks (8 KiB total) through a task-owned socket.
 pub fn tcp_socket_send(owner_task: u32, handle: u64, payload: &[u8]) -> i64 {
     if payload.is_empty() {
         return ERROR_INVALID_ARGUMENT;
@@ -1870,11 +1945,7 @@ pub fn tcp_socket_send(owner_task: u32, handle: u64, payload: &[u8]) -> i64 {
     if end > tcp::MAX_STREAM_BYTES {
         return ERROR_MESSAGE_TOO_LARGE;
     }
-    {
-        let socket = user_tcp_socket_mut(index);
-        socket.connection.application_payload[old_length..end].copy_from_slice(payload);
-        socket.connection.application_length = end;
-    }
+    user_tcp_socket_mut(index).connection.application_length = end;
     let saved = unsafe { user_tcp_activate(index) };
     let result = match tcp_send_stream(payload) {
         Ok(segments) => {
@@ -1967,7 +2038,7 @@ pub fn tcp_socket_receive(owner_task: u32, handle: u64, output: &mut [u8]) -> i6
         .received_length
         .min(start.saturating_add(output.len()));
     let length = end - start;
-    output[..length].copy_from_slice(&socket.connection.received_payload[start..end]);
+    output[..length].copy_from_slice(&socket.received_payload[start..end]);
     socket.receive_offset = end;
     crate::serial_write(b"NORTHSTAR_NET_TCP_USER_RX bytes=");
     crate::serial_write_u32(length as u32);
@@ -1998,8 +2069,139 @@ pub fn tcp_socket_close(owner_task: u32, handle: u64) -> i64 {
             result = error;
         }
     }
+    if result == 0 {
+        tcp_time_wait_store(index);
+    }
     tcp_socket_cleanup_slot(index, result != 0);
     result
+}
+
+fn tcp_time_wait_store(index: usize) {
+    tcp_time_wait_store_connection(&user_tcp_socket(index).connection);
+}
+
+fn tcp_time_wait_store_connection(connection: &TcpControlBlock) {
+    let Some(now) = monotonic_ticks() else {
+        return;
+    };
+    if !connection.peer_fin {
+        return;
+    }
+    let record = TcpTimeWait {
+        in_use: true,
+        local_ip: connection.local_ip,
+        remote_ip: connection.remote_ip,
+        next_hop: connection.next_hop,
+        local_port: connection.local_port,
+        remote_port: connection.remote_port,
+        send_next: connection.send_next,
+        receive_next: connection.receive_next,
+        expires_at: now.saturating_add(TCP_TIME_WAIT_TICKS),
+    };
+    unsafe {
+        let slots = &mut *addr_of_mut!(TCP_TIME_WAIT);
+        let index = slots
+            .iter()
+            .position(|slot| {
+                !slot.in_use
+                    || slot.expires_at <= now
+                    || (slot.local_ip == record.local_ip
+                        && slot.remote_ip == record.remote_ip
+                        && slot.local_port == record.local_port
+                        && slot.remote_port == record.remote_port)
+            })
+            .unwrap_or_else(|| usize::from(slots[1].expires_at < slots[0].expires_at));
+        slots[index] = record;
+    }
+}
+
+fn tcp_time_wait_handle_segment(
+    source_ip: [u8; 4],
+    destination_ip: [u8; 4],
+    segment: TcpSegment<'_>,
+    source_mac: [u8; 6],
+) -> bool {
+    let now = monotonic_ticks().unwrap_or(0);
+    let record = unsafe {
+        let slots = &mut *addr_of_mut!(TCP_TIME_WAIT);
+        let mut found = None;
+        for slot in slots.iter_mut() {
+            if slot.in_use && slot.expires_at <= now {
+                slot.in_use = false;
+            }
+            if slot.in_use
+                && slot.local_ip == destination_ip
+                && slot.remote_ip == source_ip
+                && slot.local_port == segment.destination_port
+                && slot.remote_port == segment.source_port
+            {
+                found = Some(*slot);
+                break;
+            }
+        }
+        found
+    };
+    let Some(record) = record else {
+        return false;
+    };
+    let has_fin = segment.flags & tcp::FIN != 0;
+    if segment.payload.is_empty() && !has_fin {
+        return true;
+    }
+    let sequence_end = segment
+        .sequence
+        .wrapping_add(segment.payload.len() as u32)
+        .wrapping_add(has_fin as u32);
+    let behind_receive_edge = record.receive_next.wrapping_sub(sequence_end) < (1 << 31);
+    if segment.flags & tcp::ACK == 0
+        || !behind_receive_edge
+        || segment.acknowledgement != record.send_next
+        || unsafe { network_stack_mut().arp_lookup(record.next_hop) } != Some(source_mac)
+    {
+        return true;
+    }
+    if has_fin && sequence_end == record.receive_next {
+        unsafe {
+            let slots = &mut *addr_of_mut!(TCP_TIME_WAIT);
+            if let Some(slot) = slots.iter_mut().find(|slot| {
+                slot.in_use
+                    && slot.local_ip == record.local_ip
+                    && slot.remote_ip == record.remote_ip
+                    && slot.local_port == record.local_port
+                    && slot.remote_port == record.remote_port
+            }) {
+                slot.expires_at = now.saturating_add(TCP_TIME_WAIT_TICKS);
+            }
+        }
+    }
+
+    let saved = unsafe {
+        let saved = addr_of!(TCP_CONNECTION).read();
+        let active_slot = addr_of!(TCP_ACTIVE_USER_SLOT).read();
+        let mut response = TcpControlBlock::new();
+        response.state = TcpState::TimeWait;
+        response.local_ip = record.local_ip;
+        response.remote_ip = record.remote_ip;
+        response.next_hop = record.next_hop;
+        response.local_port = record.local_port;
+        response.remote_port = record.remote_port;
+        response.send_next = record.send_next;
+        response.receive_next = record.receive_next;
+        addr_of_mut!(TCP_CONNECTION).write(response);
+        addr_of_mut!(TCP_ACTIVE_USER_SLOT).write(None);
+        (saved, active_slot)
+    };
+    let result = tcp_send_ack();
+    unsafe {
+        addr_of_mut!(TCP_CONNECTION).write(saved.0);
+        addr_of_mut!(TCP_ACTIVE_USER_SLOT).write(saved.1);
+    }
+    if result.is_ok() {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_TIME_WAIT_ACK port=");
+        crate::serial_write_u32(record.local_port as u32);
+        crate::serial_write(b"\r\n");
+    }
+    true
 }
 
 /// Close a listener handle. Accepted connections remain independent socket handles.
@@ -2035,8 +2237,7 @@ fn tcp_socket_cleanup_slot(index: usize, abort: bool) {
         unsafe { user_tcp_deactivate(index, saved) };
     }
     let generation = user_tcp_socket(index).generation;
-    *user_tcp_socket_mut(index) = UserTcpSocket::new();
-    user_tcp_socket_mut(index).generation = generation;
+    user_tcp_socket_reset(index, generation);
 }
 
 /// Idempotently release every socket owned by a task on exit, fault, terminate or reap.
@@ -2075,7 +2276,6 @@ enum TcpWaitCondition {
     State(TcpState),
     PendingClear,
     Window(usize),
-    PeerFin,
 }
 
 fn tcp_resolve_neighbor(next_hop: [u8; 4]) -> Result<(), i64> {
@@ -2188,7 +2388,12 @@ fn tcp_send_ack() -> Result<(), TcpFailure> {
 }
 
 fn tcp_receive_window(connection: &TcpControlBlock) -> u16 {
-    tcp::MAX_STREAM_BYTES
+    let capacity = if unsafe { addr_of!(TCP_ACTIVE_USER_SLOT).read() }.is_some() {
+        tcp::MAX_STREAM_BYTES
+    } else {
+        tcp::MAX_SHELL_STREAM_BYTES
+    };
+    capacity
         .saturating_sub(connection.received_length)
         .min(u16::MAX as usize) as u16
 }
@@ -2269,7 +2474,6 @@ fn tcp_wait_for(condition: TcpWaitCondition) -> Result<(), TcpFailure> {
                 TcpWaitCondition::State(state) => connection.state == state,
                 TcpWaitCondition::PendingClear => !connection.pending,
                 TcpWaitCondition::Window(bytes) => connection.peer_window as usize >= bytes,
-                TcpWaitCondition::PeerFin => connection.peer_fin,
             };
             (connection.failure, ready)
         };
@@ -2326,7 +2530,43 @@ fn tcp_send_stream(payload: &[u8]) -> Result<usize, TcpFailure> {
 }
 
 fn tcp_wait_for_peer_fin() -> Result<(), TcpFailure> {
-    tcp_wait_for(TcpWaitCondition::PeerFin)
+    let base_budget = TCP_CLOSE_POLL_LIMIT as u64;
+    // Allow one retransmission interval for each newly observed response
+    // segment; a multi-guest QEMU peer may advance more slowly than this client.
+    let polls_per_segment = tcp::RETRY_POLL_LIMIT as u64;
+    let max_segments = tcp::MAX_STREAM_BYTES.div_ceil(tcp::MSS_BYTES) as u64;
+    let max_budget = base_budget + max_segments * polls_per_segment;
+    let mut budget = base_budget;
+    let mut polls = 0u64;
+    let mut observed_segments = 0u64;
+
+    while polls < budget {
+        let (failure, peer_fin, received_length) = unsafe {
+            let connection = &*addr_of!(TCP_CONNECTION);
+            (
+                connection.failure,
+                connection.peer_fin,
+                connection.received_length,
+            )
+        };
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        if peer_fin {
+            return Ok(());
+        }
+
+        let received_segments = received_length.div_ceil(tcp::MSS_BYTES) as u64;
+        if received_segments > observed_segments {
+            budget = budget
+                .saturating_add((received_segments - observed_segments) * polls_per_segment)
+                .min(max_budget);
+            observed_segments = received_segments;
+        }
+        tcp_poll_step()?;
+        polls += 1;
+    }
+    Err(TcpFailure::Timeout)
 }
 
 fn tcp_poll_step() -> Result<(), TcpFailure> {
@@ -2425,6 +2665,9 @@ fn tcp_service_frame(frame_length: usize) {
         }
     };
     let Some((user_slot, next_hop)) = route else {
+        if tcp_time_wait_handle_segment(ipv4.source, ipv4.destination, segment, ethernet.source) {
+            return;
+        }
         if tcp_server::is_active() {
             tcp_server::service_frame(frame_length);
         }
@@ -2436,7 +2679,12 @@ fn tcp_service_frame(frame_length: usize) {
         return;
     }
     if let Some(index) = user_slot {
-        let saved = unsafe { addr_of!(TCP_CONNECTION).read() };
+        let (saved, previous_user_slot) = unsafe {
+            let saved = addr_of!(TCP_CONNECTION).read();
+            let previous_user_slot = addr_of!(TCP_ACTIVE_USER_SLOT).read();
+            addr_of_mut!(TCP_ACTIVE_USER_SLOT).write(Some(index));
+            (saved, previous_user_slot)
+        };
         unsafe {
             addr_of_mut!(TCP_CONNECTION).write(
                 (&*addr_of!(USER_TCP_SOCKETS)
@@ -2452,6 +2700,7 @@ fn tcp_service_frame(frame_length: usize) {
                 .add(index);
             slot.connection = addr_of!(TCP_CONNECTION).read();
             addr_of_mut!(TCP_CONNECTION).write(saved);
+            addr_of_mut!(TCP_ACTIVE_USER_SLOT).write(previous_user_slot);
         }
     } else {
         tcp_handle_segment(segment);
@@ -2536,7 +2785,7 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
         } else if segment.flags & tcp::SYN != 0 {
             if segment.flags & tcp::ACK != 0
                 && segment.sequence.wrapping_add(1) == connection.receive_next
-                && segment.acknowledgement == connection.send_next
+                && segment.acknowledgement == connection.initial_sequence.wrapping_add(1)
             {
                 send_ack = true;
             } else {
@@ -2575,15 +2824,26 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 send_ack = true;
             } else {
                 if !segment.payload.is_empty() {
-                    let remaining =
-                        tcp::MAX_STREAM_BYTES.saturating_sub(connection.received_length);
+                    let active_user_slot = addr_of!(TCP_ACTIVE_USER_SLOT).read();
+                    let capacity = if active_user_slot.is_some() {
+                        tcp::MAX_STREAM_BYTES
+                    } else {
+                        tcp::MAX_SHELL_STREAM_BYTES
+                    };
+                    let remaining = capacity.saturating_sub(connection.received_length);
                     if segment.payload.len() > remaining {
                         drop_reason = Some(b"receive_window");
                         send_ack = true;
                     } else {
                         let start = connection.received_length;
                         let end = start + segment.payload.len();
-                        connection.received_payload[start..end].copy_from_slice(segment.payload);
+                        if let Some(index) = active_user_slot {
+                            user_tcp_socket_mut(index).received_payload[start..end]
+                                .copy_from_slice(segment.payload);
+                        } else {
+                            connection.received_payload[start..end]
+                                .copy_from_slice(segment.payload);
+                        }
                         connection.received_length = end;
                         connection.receive_next = connection
                             .receive_next

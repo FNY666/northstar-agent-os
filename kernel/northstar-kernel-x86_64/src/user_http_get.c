@@ -137,7 +137,7 @@ void user_entry(void) {
     struct ns_http_url url;
     struct ns_http_response parsed;
     uint8_t address[4] = {0, 0, 0, 0};
-    uint8_t request[NS_HTTP_MAX_RESPONSE_BYTES];
+    uint8_t request[NS_HTTP_MAX_REQUEST_BYTES];
     long socket_handle = -1;
     long request_length;
     long result;

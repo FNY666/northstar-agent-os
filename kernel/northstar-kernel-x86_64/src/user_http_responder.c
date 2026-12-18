@@ -3,7 +3,6 @@
 
 #define HTTP_PORT 8088u
 #define REQUEST_CAPACITY 256u
-#define FAT16_PROBE_READ_BYTES (NS_HTTP_MAX_BODY_BYTES + 1u)
 #define FAT16_MAX_PATH_BYTES 51u
 #define FAT16_MAX_PATH_COMPONENTS 4u
 
@@ -17,6 +16,8 @@ static const uint8_t body_not_found[] = "Not Found\n";
 static const uint8_t body_bad_request[] = "Bad Request\n";
 static const uint8_t body_too_large[] = "Payload Too Large\n";
 static const uint8_t body_server_error[] = "Server Error\n";
+static uint8_t file_bytes[NS_HTTP_MAX_BODY_BYTES];
+static uint8_t response[NS_HTTP_MAX_RESPONSE_BYTES];
 
 static size_t text_length(const char *text) {
     size_t length = 0;
@@ -286,8 +287,7 @@ static __attribute__((noreturn)) void fail(const char *reason) {
 __attribute__((section(".text.entry"), noreturn))
 void user_entry(void) {
     uint8_t request[REQUEST_CAPACITY];
-    uint8_t file_bytes[FAT16_PROBE_READ_BYTES];
-    uint8_t response[NS_HTTP_MAX_RESPONSE_BYTES];
+    uint8_t probe_byte;
     char file_name[FAT16_MAX_PATH_BYTES + 1u] = {0};
     size_t response_length = 0;
     size_t body_length = 0;
@@ -340,24 +340,36 @@ void user_entry(void) {
             }
         } else {
             result = ns_fat16_read(file_handle, file_bytes, sizeof(file_bytes));
-            if (ns_fat16_close(file_handle) != 0) {
-                file_handle = -1;
-                fail("file_close");
-            }
-            file_handle = -1;
             if (result < 0) {
                 status = 500u;
                 for (body_length = 0; body_length < sizeof(body_server_error) - 1u; ++body_length) {
                     file_bytes[body_length] = body_server_error[body_length];
                 }
-            } else if ((size_t)result > NS_HTTP_MAX_BODY_BYTES) {
-                status = 413u;
-                for (body_length = 0; body_length < sizeof(body_too_large) - 1u; ++body_length) {
-                    file_bytes[body_length] = body_too_large[body_length];
+            } else if ((size_t)result == NS_HTTP_MAX_BODY_BYTES) {
+                long probe_result = ns_fat16_read(file_handle, &probe_byte, 1u);
+                if (probe_result < 0) {
+                    status = 500u;
+                    for (body_length = 0; body_length < sizeof(body_server_error) - 1u; ++body_length) {
+                        file_bytes[body_length] = body_server_error[body_length];
+                    }
+                } else if (probe_result > 0) {
+                    status = 413u;
+                    for (body_length = 0; body_length < sizeof(body_too_large) - 1u; ++body_length) {
+                        file_bytes[body_length] = body_too_large[body_length];
+                    }
+                    write_text("NORTHSTAR_HTTP_SERVER_FILE_REJECTED reason=body_limit file=");
+                    write_text(file_name);
+                    write_text(" limit=4096 probed=4097\r\n");
+                } else {
+                    body_length = (size_t)result;
+                    write_text("NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=");
+                    write_text(file_name);
+                    write_text(" bytes=");
+                    write_u16(body_length);
+                    write_text(" source=fat16_");
+                    write_text(path_is_nested(file_name) ? "subdirectory" : "root");
+                    write_text("\r\n");
                 }
-                write_text("NORTHSTAR_HTTP_SERVER_FILE_REJECTED reason=body_limit file=");
-                write_text(file_name);
-                write_text(" limit=256 probed=257\r\n");
             } else {
                 body_length = (size_t)result;
                 write_text("NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=");
@@ -368,6 +380,11 @@ void user_entry(void) {
                 write_text(path_is_nested(file_name) ? "subdirectory" : "root");
                 write_text("\r\n");
             }
+            if (ns_fat16_close(file_handle) != 0) {
+                file_handle = -1;
+                fail("file_close");
+            }
+            file_handle = -1;
         }
     }
     if (status == 404u) {

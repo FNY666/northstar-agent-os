@@ -78,6 +78,15 @@ def metadata(frame: bytes):
     }
 
 
+def tcp_checksum_valid(frame: bytes) -> bool:
+    view = tcp_view(frame)
+    if view is None:
+        return False
+    ip, _, tcp, tcp_len, _ = view
+    pseudo = frame[ip + 12:ip + 20] + b"\x00\x06" + tcp_len.to_bytes(2, "big")
+    return checksum(pseudo + frame[tcp:tcp + tcp_len]) == 0
+
+
 def rewrite(frame: bytes, *, source_port: int | None = None,
             sequence: int | None = None, acknowledgement: int | None = None,
             flags: int | None = None) -> bytes:
@@ -228,7 +237,8 @@ class EthernetSwitch:
             return
         with self.lock:
             self.events.append({"source_side": source, "forwarded": forwarded,
-                                "injected": injected, **meta})
+                                "injected": injected,
+                                "tcp_checksum_valid": tcp_checksum_valid(frame), **meta})
 
     def _forward(self, source: int, frame: bytes, *, injected: bool = False):
         self._record(source, frame, forwarded=True, injected=injected)
@@ -633,9 +643,42 @@ def idle_timeout_and_reuse_case(nodes, cursors, relay: EthernetSwitch):
         server, b"NORTHSTAR_NET_TCP_SERVER_SLOT_END", c_server, 90,
     )
     shell.assert_contains(timeout_output, b"reason=timeout", "an idle established slot timed out independently")
+    c_a, client_timeout = wait_marker(
+        client_a, b"error: TCP peer timed out or did not complete the bounded exchange", c_a, 5,
+    )
+    c_a, _ = wait_marker(client_a, b"northstar# ", c_a, 5)
+    shell.assert_contains(client_timeout, b"bounded exchange", "client's bounded send timed out while data was held")
+    with relay.lock:
+        stale_segment = next((metadata(frame) for side, frame in relay.held_client_frames
+                              if side == 1), None)
+    if stale_segment is None:
+        raise RuntimeError("idle-timeout scenario lost the held client segment")
+    server_isn = relay.syn_isn.get((CLIENT_A_IP, stale_segment["source_port"]))
+    if server_isn is None:
+        raise RuntimeError("idle-timeout scenario lacks the server SYN-ACK sequence")
+    expected_reset_sequence = (server_isn + 1) & 0xFFFFFFFF
     relay.release_remaining_client_frames()
-    c_a, client_reset = wait_marker(client_a, b"error: TCP peer reset the connection", c_a, 40)
-    c_a, _ = wait_marker(client_a, b"northstar# ", c_a, 15)
+    deadline = time.monotonic() + 5
+    stale_reset = None
+    while time.monotonic() < deadline:
+        with relay.lock:
+            stale_reset = next((event for event in relay.events
+                                if event["source_side"] == 0 and event["forwarded"]
+                                and not event["injected"]
+                                and event["source_ip"] == SERVER_IP
+                                and event["destination_ip"] == CLIENT_A_IP
+                                and event["source_port"] == port
+                                and event["destination_port"] == stale_segment["source_port"]
+                                and event["sequence"] == expected_reset_sequence
+                                and event["acknowledgement"] == 0
+                                and event["flags"] == 0x04
+                                and not event["payload"]
+                                and event["tcp_checksum_valid"]), None)
+        if stale_reset is not None:
+            break
+        time.sleep(0.02)
+    if stale_reset is None:
+        raise RuntimeError("server did not checksum-validly reset the stale idle-timeout segment")
 
     reuse = patterned(ord("i"), 96)
     shell.type_text(client_b[1], f"tcp-echo {SERVER_IP} {port} {reuse}\n")
@@ -645,8 +688,7 @@ def idle_timeout_and_reuse_case(nodes, cursors, relay: EthernetSwitch):
     c_server, output_server = wait_marker(server, b"northstar# ", c_server, 15)
     shell.assert_contains(output_b, b"TCP echo response: " + reuse.encode(),
                           "a new peer reused the idle-timeout slot")
-    shell.assert_contains(client_reset, b"TCP peer reset the connection", "stale timed-out peer was reset")
-    print("PASS: established idle slot timed out; stale data was rejected and the same bounded slot accepted a fresh echo peer")
+    print("PASS: idle peer and client timed out; server emitted a valid RST for stale data and reused the bounded slot")
     return c_server, c_a, c_b
 
 

@@ -12,8 +12,10 @@ pub const SERVER_IDLE_POLL_LIMIT: u32 = RETRY_POLL_LIMIT + RETRY_POLL_LIMIT / 2;
 pub const MAX_RETRY_LIFETIME_POLL_LIMIT: u32 = RETRY_POLL_LIMIT * (MAX_RETRANSMISSIONS as u32 + 1);
 /// Northstar's fixed send MSS; smaller peer windows further reduce each segment.
 pub const MSS_BYTES: usize = 64;
-/// Maximum application byte stream held by the single kernel-owned TCP control block.
-pub const MAX_STREAM_BYTES: usize = 512;
+/// Maximum application byte stream held by one OS_ROOT-owned user TCP socket.
+pub const MAX_STREAM_BYTES: usize = 8 * 1024;
+/// The interactive shell's existing echo/server commands remain intentionally small.
+pub const MAX_SHELL_STREAM_BYTES: usize = 512;
 
 pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
@@ -173,7 +175,8 @@ mod tests {
     #[test]
     fn bounded_stream_and_mss_constants_match_segment_capacity() {
         assert_eq!(MSS_BYTES, 64);
-        assert_eq!(MAX_STREAM_BYTES, 512);
+        assert_eq!(MAX_STREAM_BYTES, 8192);
+        assert_eq!(MAX_SHELL_STREAM_BYTES, 512);
         assert_eq!(MAX_SEGMENT_BYTES, HEADER_BYTES + MAX_PAYLOAD_BYTES);
         assert!(MSS_BYTES <= MAX_PAYLOAD_BYTES);
         assert!(MAX_STREAM_BYTES >= MSS_BYTES);
@@ -181,9 +184,18 @@ mod tests {
         let payload = [0x5a; MSS_BYTES];
         let mut output = [0u8; MAX_SEGMENT_BYTES];
         let length = build_segment(
-            CLIENT, SERVER, 49152, 8080, 100, 200, PSH | ACK, 512,
-            &payload, &mut output,
-        ).unwrap();
+            CLIENT,
+            SERVER,
+            49152,
+            8080,
+            100,
+            200,
+            PSH | ACK,
+            512,
+            &payload,
+            &mut output,
+        )
+        .unwrap();
         let parsed = parse_segment(CLIENT, SERVER, &output[..length]).unwrap();
         assert_eq!(parsed.payload, &payload);
         assert_eq!(parsed.payload.len(), MSS_BYTES);

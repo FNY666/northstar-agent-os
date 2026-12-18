@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 QEMU, DEFAULT_BUILD_DIR_S = sys.argv[1:]
@@ -22,6 +23,60 @@ shell = tcp_pair.shell
 def contains(output: bytes, marker: bytes, description: str) -> None:
     if marker not in output:
         raise RuntimeError(f"missing {description}: {marker!r}; serial tail={output[-4500:]!r}")
+
+
+def assert_chunked_stream(output: bytes, side: str) -> None:
+    receive_chunks = [
+        int(match.group(1))
+        for match in re.finditer(
+            rb"NORTHSTAR_NET_TCP_USER_RX bytes=(\d+) total=8192 checksum=valid sequence=contiguous",
+            output,
+        )
+    ]
+    if sum(receive_chunks) != 8192:
+        raise RuntimeError(
+            f"{side} did not receive exactly 8192 bytes through chunked syscalls: "
+            f"chunks={receive_chunks!r} serial tail={output[-4500:]!r}"
+        )
+    transmissions = [
+        (int(match.group(1)), int(match.group(2)))
+        for match in re.finditer(
+            rb"NORTHSTAR_NET_TCP_USER_TX bytes=(\d+) segments=(\d+) mss=64 acknowledged=all",
+            output,
+        )
+    ]
+    if (8192, 128) not in transmissions:
+        raise RuntimeError(
+            f"{side} did not send and acknowledge one 8192-byte stream across 128 MSS64 segments: "
+            f"transmissions={transmissions!r} serial tail={output[-4500:]!r}"
+        )
+
+
+def wait_time_wait_ack(relay, duplicate_index: int, duplicate: dict, timeout: float = 3):
+    expected_sequence = duplicate["acknowledgement"]
+    expected_acknowledgement = (
+        duplicate["sequence"] + len(duplicate["payload"]) + 1
+    ) & 0xFFFFFFFF
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with relay.lock:
+            for index in range(duplicate_index + 1, len(relay.tcp_events)):
+                event = relay.tcp_events[index]
+                if (event["source_side"] == 1 and event["forwarded"]
+                        and not event["injected"]
+                        and event["source_ip"] == duplicate["destination_ip"]
+                        and event["destination_ip"] == duplicate["source_ip"]
+                        and event["source_port"] == duplicate["destination_port"]
+                        and event["destination_port"] == duplicate["source_port"]
+                        and event["sequence"] == expected_sequence
+                        and event["acknowledgement"] == expected_acknowledgement
+                        and event["flags"] == 0x10 and not event["payload"]
+                        and event["ip_checksum_valid"] and event["tcp_checksum_valid"]):
+                    return index, event
+        time.sleep(0.01)
+    raise RuntimeError(
+        "TIME_WAIT did not emit a checksum-valid ACK-only frame with the exact sequence and ACK numbers"
+    )
 
 
 def build_guest(name: str, source_name: str) -> tuple[Path, Path, bytes]:
@@ -43,6 +98,8 @@ def build_guest(name: str, source_name: str) -> tuple[Path, Path, bytes]:
         "NORTHSTAR_KERNEL_BUILD_DIR": str(build_dir),
         "NORTHSTAR_USER_ELF": str(user_elf),
     })
+    if name == "peer":
+        env["NORTHSTAR_TCP_TIME_WAIT_TEST"] = "1"
     build_log = build_dir / "build.log"
     with build_log.open("wb") as output:
         subprocess.run(["sh", str(KERNEL_DIR / "build.sh")], env=env,
@@ -97,16 +154,20 @@ def main() -> None:
         )
         contains(server_output, b"backlog=2", "two-entry fixed backlog on CPL3 OS_ROOT listener")
 
-        relay.set_faults(second_syn=True, server_port=8088)
+        relay.set_faults(
+            second_syn=True,
+            server_port=8088,
+            duplicate_server_fin_after_ack=True,
+        )
         shell.qmp_call(peer[1], "cont")
         peer_cursor, peer_output = shell.wait_for(
             peer[0], peer[2], b"NORTHSTAR_CPL3_TCP_PEER_START", 0, 60,
         )
         peer_cursor, peer_output = shell.wait_for(
-            peer[0], peer[2], b"NORTHSTAR_CPL3_TCP_PEER_SUCCESS", peer_cursor, 180,
+            peer[0], peer[2], b"NORTHSTAR_CPL3_TCP_PEER_SUCCESS", peer_cursor, 300,
         )
         server_cursor, server_output = shell.wait_for(
-            server[0], server[2], b"NORTHSTAR_CPL3_TCP_SERVER_SUCCESS", server_cursor, 180,
+            server[0], server[2], b"NORTHSTAR_CPL3_TCP_SERVER_SUCCESS", server_cursor, 300,
         )
         server_cursor, server_output = shell.wait_for(
             server[0], server[2], b"NORTHSTAR_NET_TCP_USER_LISTENER_CLEANUP task=2 port=8089 listening=0",
@@ -115,10 +176,11 @@ def main() -> None:
         for marker, description in (
             (b"NORTHSTAR_NET_TCP_USER_BIND task=2 local=192.0.2.2 port=8088", "server bind under root task 2"),
             (b"NORTHSTAR_NET_TCP_USER_LISTEN local=192.0.2.2 port=8088 backlog=2", "server listen from CPL3 user ELF"),
+            (b"connection_slots=2 max_stream=8192 mss=64", "8 KiB receive window on user socket listener"),
             (b"NORTHSTAR_NET_TCP_USER_REJECT reason=port_unbound port=8089", "unbound server port returned TCP reset"),
             (b"NORTHSTAR_NET_TCP_USER_REJECT reason=backlog_full_or_slots_full", "third peer rejected at full fixed listener/socket capacity"),
             (b"NORTHSTAR_NET_TCP_USER_ACCEPT task=2", "accepted peer transferred into root task-owned socket table"),
-            (b"NORTHSTAR_CPL3_TCP_SERVER_SUCCESS root_cpl3=1 bind_checks=1 backlog=2 accepted=2 echoed=2 listener_close=1 listener_exit_cleanup=1", "CPL3 server result"),
+            (b"NORTHSTAR_CPL3_TCP_SERVER_SUCCESS root_cpl3=1 bind_checks=1 backlog=2 accepted=2 echoed=2 stream_8192=1 listener_close=1 listener_exit_cleanup=1", "CPL3 server result"),
         ):
             contains(server_output, marker, description)
         if server_output.count(b"NORTHSTAR_NET_TCP_USER_ACCEPT task=2") != 2:
@@ -140,9 +202,113 @@ def main() -> None:
             raise RuntimeError(f"expected one Northstar RST for the injected overflow SYN, got {len(overflow_resets)}")
         contains(
             peer_output,
-            b"NORTHSTAR_CPL3_TCP_PEER_SUCCESS refusal=1 slot_recovered=1 connect=2 concurrent_slots=2 echo_verified=2 close=2",
+            b"NORTHSTAR_CPL3_TCP_PEER_SUCCESS refusal=1 slot_recovered=1 connect=2 concurrent_slots=2 echo_verified=2 stream_8192=1 close=2",
             "independent Northstar client recovered a refused socket slot and exchanged both streams",
         )
+        deadline = time.monotonic() + 8
+        valid_duplicate_data_fins = []
+        while time.monotonic() < deadline:
+            with relay.lock:
+                duplicate_data_fins = [
+                    event for event in relay.tcp_events
+                    if event["source_side"] == 0
+                    and event["injected"]
+                    and event["flags"] & 0x11 == 0x11
+                    and event["payload"]
+                ]
+                valid_duplicate_data_fins = [
+                    event for event in duplicate_data_fins
+                    if (saved := relay.server_fins.get(
+                        (event["source_port"], event["destination_port"])
+                    )) is not None
+                    and (event["sequence"] + len(event["payload"])) & 0xFFFFFFFF == saved[1]
+                    and event["ip_checksum_valid"]
+                    and event["tcp_checksum_valid"]
+                ]
+            if valid_duplicate_data_fins:
+                break
+            time.sleep(0.02)
+        if relay.duplicated_server_fins == 0 or not valid_duplicate_data_fins:
+            raise RuntimeError("relay did not inject a checksum-valid final payload segment with FIN set")
+        peer_cursor, _ = shell.wait_for(
+            peer[0], peer[2], b"NORTHSTAR_NET_TCP_TIME_WAIT_ACK port=", peer_cursor, 8,
+        )
+        with relay.lock:
+            duplicate_data_fins = [
+                event for event in relay.tcp_events
+                if event["source_side"] == 0 and event["injected"]
+                and event["flags"] & 0x11 == 0x11 and event["payload"]
+            ]
+            valid_duplicate_data_fins = [
+                event for event in duplicate_data_fins
+                if (saved := relay.server_fins.get(
+                    (event["source_port"], event["destination_port"])
+                )) is not None
+                and (event["sequence"] + len(event["payload"])) & 0xFFFFFFFF == saved[1]
+                and event["ip_checksum_valid"] and event["tcp_checksum_valid"]
+            ]
+        acknowledged_ports = {
+            int(port) for port in re.findall(
+                rb"NORTHSTAR_NET_TCP_TIME_WAIT_ACK port=(\d+)", shell.serial_bytes(peer[2]),
+            )
+        }
+        first_duplicate = next(
+            (event for event in valid_duplicate_data_fins
+             if event["destination_port"] in acknowledged_ports), None,
+        )
+        if first_duplicate is None:
+            raise RuntimeError("TIME_WAIT serial ACK did not match an injected final data-plus-FIN tuple")
+        with relay.lock:
+            first_duplicate_index = next(
+                index for index, event in enumerate(relay.tcp_events)
+                if event is first_duplicate
+            )
+            expected_close_ack = (
+                first_duplicate["sequence"] + len(first_duplicate["payload"]) + 1
+            ) & 0xFFFFFFFF
+            close_acks = [
+                event for event in relay.tcp_events[:first_duplicate_index]
+                if event["source_side"] == 1
+                and event["source_ip"] == first_duplicate["destination_ip"]
+                and event["destination_ip"] == first_duplicate["source_ip"]
+                and event["source_port"] == first_duplicate["destination_port"]
+                and event["destination_port"] == first_duplicate["source_port"]
+                and event["sequence"] == first_duplicate["acknowledgement"]
+                and event["acknowledgement"] == expected_close_ack
+                and event["flags"] == 0x10 and not event["payload"]
+                and event["forwarded"] and not event["injected"]
+                and event["ip_checksum_valid"] and event["tcp_checksum_valid"]
+            ]
+        if not close_acks:
+            raise RuntimeError("relay did not capture the peer's final ACK before TIME_WAIT replay")
+        time_wait_started_at = close_acks[-1]["timestamp"]
+        first_ack_index, first_ack = wait_time_wait_ack(
+            relay, first_duplicate_index, first_duplicate,
+        )
+        original_deadline = time_wait_started_at + 6.0
+        extended_deadline = first_duplicate["timestamp"] + 6.0
+        second_replay_at = original_deadline + 0.2
+        if not first_duplicate["timestamp"] < original_deadline < second_replay_at < extended_deadline:
+            raise RuntimeError("TIME_WAIT replay timing did not straddle only the original expiry")
+        time.sleep(max(0, second_replay_at - time.monotonic()))
+        original_time_wait_key = (
+            first_duplicate["source_port"], first_duplicate["destination_port"],
+        )
+        second_duplicate_index = relay.inject_duplicate_server_data_fin(*original_time_wait_key)
+        with relay.lock:
+            second_duplicate = relay.tcp_events[second_duplicate_index]
+        if second_duplicate["timestamp"] <= original_deadline:
+            raise RuntimeError("second TIME_WAIT replay did not occur after the original deadline")
+        time_wait_marker = (
+            b"NORTHSTAR_NET_TCP_TIME_WAIT_ACK port="
+            + str(first_duplicate["destination_port"]).encode()
+        )
+        peer_cursor, _ = shell.wait_for(peer[0], peer[2], time_wait_marker, peer_cursor, 3)
+        second_ack_index, second_ack = wait_time_wait_ack(
+            relay, second_duplicate_index, first_duplicate,
+        )
+        assert_chunked_stream(server_output, "server")
+        assert_chunked_stream(peer_output, "peer")
         contains(peer_output, b"NORTHSTAR_NET_TCP_FAILURE phase=user_handshake reason=refused", "client refusal from unbound port")
         if b"NORTHSTAR_CPL3_TCP_SERVER_FAIL" in server_output or b"NORTHSTAR_CPL3_TCP_PEER_FAIL" in peer_output:
             raise RuntimeError("CPL3 TCP QEMU guest reported a user ELF failure")
@@ -150,13 +316,37 @@ def main() -> None:
             raise RuntimeError("CPL3 TCP QEMU guest reported a kernel invariant failure")
         print("PASS: BIOS/FAT16 loaded the OS_ROOT server INIT.ELF and independent peer INIT.ELF under the default QMP/PS2 path")
         print("PASS: CPL3 OS_ROOT server bound/listened/accepted; local-address/port/backlog/forged-handle/overflow and task-exit cleanup checks passed")
-        print("PASS: independent Northstar QEMU client observed refusal on port 8089, recovered the slot, held two concurrent sockets, and verified both echoes")
+        print("PASS: independent Northstar QEMU client observed refusal on port 8089, recovered the slot, held two concurrent sockets, and verified an exact 8192-byte echo with 512-byte receive copies and 128 MSS64 segments")
+        print(
+            "PASS: TIME_WAIT emitted exact checksum-valid cumulative ACKs for duplicate data-plus-FIN; "
+            "the second replay remained acknowledged after the original short expiry, proving timer extension"
+        )
         print("NORTHSTAR_TCP_USER_SERVER_QEMU_OK server_cpl3_elf=1 principal_os_root=1 qmp_ps2=1 fat16=1 independent_northstar_peer=1 refusal=1 slot_recovery=1 two_slots=1 handles=1 bounds=1")
     except Exception:
         for index, node in enumerate(nodes):
             output = shell.serial_bytes(node[2])
             print(f"GUEST_{index}_SERIAL_TAIL:\n{output[-5000:].decode(errors='replace')}")
         print("RELAY_ARP_TRACE:", relay.arp_events)
+        with relay.lock:
+            tcp_events = [
+                (
+                    event["source_side"],
+                    event["source_port"],
+                    event["destination_port"],
+                    event["sequence"],
+                    event["acknowledgement"],
+                    event["flags"],
+                    len(event["payload"]),
+                    event["window"],
+                    event["forwarded"],
+                    event["injected"],
+                )
+                for event in relay.tcp_events
+                if event["source_port"] == 8088 or event["destination_port"] == 8088
+            ]
+        print("RELAY_TCP_TRACE_HEAD (side,sport,dport,seq,ack,flags,len,window,forwarded,injected):", tcp_events[:80])
+        print("RELAY_TCP_TRACE_TAIL (side,sport,dport,seq,ack,flags,len,window,forwarded,injected):", tcp_events[-40:])
+        print("RELAY_TCP_FIN_TRACE:", [event for event in tcp_events if event[5] & 0x05])
         raise
     finally:
         shell.stop(nodes)

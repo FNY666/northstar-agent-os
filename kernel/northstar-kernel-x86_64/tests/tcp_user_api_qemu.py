@@ -150,7 +150,7 @@ def main() -> None:
         if server_output.count(b"NORTHSTAR_NET_TCP_SERVER_SUCCESS") < 2:
             raise RuntimeError("two Northstar server slots did not both complete")
         print("PASS: CPL3 OS_ROOT INIT.ELF connected to a second Northstar guest, exchanged two verified >MSS streams across simultaneous owned handles, and closed both sockets")
-        print("PASS: non-root principal denied connect/send/recv/close/bind/listen/accept; invalid handle, user pointers, and >512-byte lengths were rejected; child could not borrow parent's handle")
+        print("PASS: non-root principal denied connect/send/recv/close/bind/listen/accept; invalid handle, user pointers, and >8192-byte lengths were rejected; child could not borrow parent's handle")
         print("PASS: two server slots completed in one QEMU session; FAT16 standard boot route and BIOS load-window checks passed")
         print("NORTHSTAR_TCP_USER_API_QEMU_OK cpl3_elf=1 root_principal_only=1 two_task_owned_slots=1 invalid_pointer=1 invalid_length=1 cross_task_handle=1 nonroot_denied=1 two_northstar_guests=1 host_tcp_endpoint=0")
     except Exception:

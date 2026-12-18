@@ -57,7 +57,7 @@ child_add_nibble:
     movq $32, %rax
     movq %r12, %rdi
     leaq child_receive_buffer(%rip), %rsi
-    movq $513, %rdx
+    movq $8193, %rdx
     int $0x80
     cmpq $-90, %rax
     jne child_fail

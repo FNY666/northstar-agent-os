@@ -409,6 +409,8 @@ static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
 static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
 static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
     [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
+#[cfg(northstar_fat16_boot)]
+const TCP_SOCKET_SYSCALL_CHUNK_BYTES: usize = tcp::MAX_SHELL_STREAM_BYTES;
 static mut FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::empty();
 #[cfg(northstar_fat16_boot)]
 static mut FAT16_DEVICE_SECTORS: u32 = 0;
@@ -6200,15 +6202,13 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 frame.rax = ABI_INVALID_ARGUMENT as u64;
             } else if frame.rdx as usize > tcp::MAX_STREAM_BYTES {
                 frame.rax = ABI_MESSAGE_TOO_LARGE as u64;
+            } else if !user_range_is_accessible(index, frame.rsi, frame.rdx as usize, false) {
+                frame.rax = ABI_BAD_ADDRESS as u64;
             } else {
-                let mut payload = [0u8; tcp::MAX_STREAM_BYTES];
                 let length = frame.rdx as usize;
-                if !copy_from_user(index, frame.rsi, &mut payload[..length]) {
-                    frame.rax = ABI_BAD_ADDRESS as u64;
-                } else {
-                    frame.rax =
-                        os_network::tcp_socket_send(task_id, frame.rdi, &payload[..length]) as u64;
-                }
+                let payload =
+                    unsafe { core::slice::from_raw_parts(frame.rsi as *const u8, length) };
+                frame.rax = os_network::tcp_socket_send(task_id, frame.rdi, payload) as u64;
             }
             frame as *mut TrapFrame
         }
@@ -6226,15 +6226,51 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             } else if !user_range_is_accessible(index, frame.rsi, frame.rdx as usize, true) {
                 frame.rax = ABI_BAD_ADDRESS as u64;
             } else {
-                let mut payload = [0u8; tcp::MAX_STREAM_BYTES];
                 let capacity = frame.rdx as usize;
-                let received =
-                    os_network::tcp_socket_receive(task_id, frame.rdi, &mut payload[..capacity]);
-                if received > 0 && !copy_to_user(index, frame.rsi, &payload[..received as usize]) {
-                    frame.rax = ABI_BAD_ADDRESS as u64;
-                } else {
-                    frame.rax = received as u64;
+                let mut payload = [0u8; TCP_SOCKET_SYSCALL_CHUNK_BYTES];
+                let mut offset = 0usize;
+                let mut result = 0i64;
+                while offset < capacity {
+                    let chunk_length = (capacity - offset).min(payload.len());
+                    let received = os_network::tcp_socket_receive(
+                        task_id,
+                        frame.rdi,
+                        &mut payload[..chunk_length],
+                    );
+                    if received < 0 {
+                        result = if offset == 0 { received } else { offset as i64 };
+                        break;
+                    }
+                    if received == 0 {
+                        result = offset as i64;
+                        break;
+                    }
+                    let Some(destination) = frame.rsi.checked_add(offset as u64) else {
+                        result = if offset == 0 {
+                            ABI_BAD_ADDRESS
+                        } else {
+                            offset as i64
+                        };
+                        break;
+                    };
+                    if !copy_to_user(index, destination, &payload[..received as usize]) {
+                        result = if offset == 0 {
+                            ABI_BAD_ADDRESS
+                        } else {
+                            offset as i64
+                        };
+                        break;
+                    }
+                    offset += received as usize;
+                    if received as usize != chunk_length {
+                        result = offset as i64;
+                        break;
+                    }
                 }
+                if offset == capacity {
+                    result = offset as i64;
+                }
+                frame.rax = result as u64;
             }
             frame as *mut TrapFrame
         }
@@ -8109,7 +8145,7 @@ extern "C" fn kernel_main() -> ! {
     e1000_test::run(e1000_result, env!("NORTHSTAR_E1000_TEST_SCENARIO"));
     #[cfg(northstar_high_frame_test)]
     drain_legacy_low_frames();
-    let mut kernel = Kernel::boot();
+    let mut kernel = unsafe { Kernel::boot_in_place(&mut *addr_of_mut!(KERNEL)) };
     let root_principal = ROOT_PRINCIPAL_ID.get();
     let root_task = kernel.root_task_id();
     #[cfg(any(
@@ -8335,7 +8371,6 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     unsafe {
-        addr_of_mut!(KERNEL).write(MaybeUninit::new(kernel));
         addr_of_mut!(CURRENT_TASK_INDEX).write(first_task_index);
         addr_of_mut!(CURRENT_TASK_ID).write(first_task_id.get());
         let first_entry = runtime_task(first_task_index).user_entry;

@@ -32,8 +32,8 @@ HTTP_MAC = bytes.fromhex("525400123402")
 DNS_MAC = bytes.fromhex("525400123403")
 DHCP_MAC = bytes.fromhex("525400123404")
 FAT16_BODY = b"FAT16 file bytes from disk, not fallback.\n"
-BOUNDARY_BODY = bytes(range(256))
-TOO_LARGE_BODY = bytes(index & 0xFF for index in range(257))
+BOUNDARY_BODY = bytes(index & 0xFF for index in range(4096))
+TOO_LARGE_BODY = bytes(index & 0xFF for index in range(4097))
 EXTENSIONLESS_BODY = b"Extensionless FAT16 root file.\n"
 NESTED_BODY = b"Nested file bytes from FAT16 WEB/ASSETS, not fallback.\n"
 
@@ -263,7 +263,7 @@ def add_fat16_root_files(disk_path: Path) -> None:
     nested_offset = (data_start_sector + (nested_file_cluster - 2) * sectors_per_cluster) * bytes_per_sector
     image[nested_offset:nested_offset + len(NESTED_BODY)] = NESTED_BODY
     disk_path.write_bytes(image)
-    print(f"FAT16 HTTP files injected: INDEX.HTM={len(FAT16_BODY)} bytes, README={len(EXTENSIONLESS_BODY)} bytes, WEB/ASSETS/NOTE.TXT={len(NESTED_BODY)} bytes, BOUNDARY.BIN=256 bytes, LARGE.BIN=257 bytes")
+    print(f"FAT16 HTTP files injected: INDEX.HTM={len(FAT16_BODY)} bytes, README={len(EXTENSIONLESS_BODY)} bytes, WEB/ASSETS/NOTE.TXT={len(NESTED_BODY)} bytes, BOUNDARY.BIN={len(BOUNDARY_BODY)} bytes, LARGE.BIN={len(TOO_LARGE_BODY)} bytes")
 
 class HttpDhcpL2Switch:
     """Three-port guest-only L2 switch plus DHCP DORA peer; never answers DNS/TCP."""
@@ -676,12 +676,12 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
                          "valid extensionless 8.3 file was read from FAT16")
             elif scenario == "oversize":
                 contains(server_output,
-                         b"NORTHSTAR_HTTP_SERVER_FILE_REJECTED reason=body_limit file=LARGE.BIN limit=256 probed=257",
-                         "257-byte file is rejected after a bounded 257-byte probe")
+                         b"NORTHSTAR_HTTP_SERVER_FILE_REJECTED reason=body_limit file=LARGE.BIN limit=4096 probed=4097",
+                         "4097-byte file is rejected after a bounded 4097-byte probe")
             elif scenario == "boundary":
                 contains(server_output,
-                         b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=BOUNDARY.BIN bytes=256 source=fat16_root",
-                         "256-byte file boundary was read from FAT16")
+                         b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=BOUNDARY.BIN bytes=4096 source=fat16_root",
+                         "4096-byte file boundary was read from FAT16")
             elif scenario == "nested":
                 contains(server_output,
                          f"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=WEB/ASSETS/NOTE.TXT bytes={len(NESTED_BODY)} source=fat16_subdirectory".encode(),
@@ -818,10 +818,10 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
         client_cursor, client_output = shell.wait_for(
             client[0], client[2], b"northstar# ", client_cursor, 45,
         )
-        command = "http-get http://northstar.test:8088/INDEX.HTM FETCHED.TXT\n"
+        command = "http-get http://northstar.test:8088/BOUNDARY.BIN FETCHED.BIN\n"
         type_shell_command(client[1], command)
         client_cursor, client_output = shell.wait_for(
-            client[0], client[2], b"NORTHSTAR_HTTP_GET_START url=http://northstar.test:8088/INDEX.HTM",
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_START url=http://northstar.test:8088/BOUNDARY.BIN",
             client_cursor, 90,
         )
         client_cursor, client_output = shell.wait_for(
@@ -833,11 +833,11 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
             client_cursor, 180,
         )
         client_cursor, client_output = shell.wait_for(
-            client[0], client[2], b"NORTHSTAR_HTTP_GET_SAVED path=FETCHED.TXT bytes=42",
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_SAVED path=FETCHED.BIN bytes=4096",
             client_cursor, 180,
         )
         client_cursor, client_output = shell.wait_for(
-            client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=42",
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=4096",
             client_cursor, 180,
         )
         client_cursor, client_output = shell.wait_for(
@@ -847,17 +847,17 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
             client[0], client[2], b"northstar# ", client_cursor, 45,
         )
         cat_start = client_cursor
-        type_shell_command(client[1], "cat FETCHED.TXT\n")
+        type_shell_command(client[1], "cat FETCHED.BIN\n")
         client_cursor, cat_output = shell.wait_for(
-            client[0], client[2], FAT16_BODY, cat_start, 45,
+            client[0], client[2], BOUNDARY_BODY, cat_start, 90,
         )
         client_cursor, cat_output = shell.wait_for(
             client[0], client[2], b"northstar# ", client_cursor, 45,
         )
-        contains(cat_output[cat_start:], FAT16_BODY,
-                 "cat read the exact HTTP response saved to FAT16")
+        contains(cat_output[cat_start:], BOUNDARY_BODY,
+                 "cat read back all 4096 exact HTTP bytes saved to FAT16")
         type_shell_command(client[1],
-                           "http-get http://northstar.test:8088/INDEX.HTM ../BAD.TXT\n")
+            "http-get http://northstar.test:8088/BOUNDARY.BIN ../BAD.TXT\n")
         client_cursor, client_output = shell.wait_for(
             client[0], client[2], b"NORTHSTAR_HTTP_GET_FAIL reason=save_name",
             client_cursor, 45,
@@ -877,16 +877,16 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
             client[0], client[2], b"northstar# ", client_cursor, 45,
         )
         server_cursor, server_output = shell.wait_for(
-            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_SUCCESS status=200 content_length=42",
+            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_SUCCESS status=200 content_length=4096",
             server_cursor, 180,
         )
         dns_cursor, dns_output = shell.wait_for(
             dns[0], dns[2], b"NORTHSTAR_HTTP_DNS_RESPONDER_SUCCESS query=northstar.test A=192.0.2.2 cpl3=1",
             dns_cursor, 180,
         )
-        contains(client_output, FAT16_BODY, "shell-launched client printed exact HTTP response body")
-        contains(server_output, b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=INDEX.HTM bytes=42 source=fat16_root",
-                 "HTTP responder read the exact FAT16 root file")
+        contains(client_output, BOUNDARY_BODY, "shell-launched client printed exact 4096-byte HTTP response body")
+        contains(server_output, b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=BOUNDARY.BIN bytes=4096 source=fat16_root",
+                 "HTTP responder read the exact 4096-byte FAT16 root file")
         client_tcp = get_tcp_payloads(relay, source_side=0, source_ip=CLIENT_IP,
                                       destination_ip=HTTP_IP, source_port=None,
                                       destination_port=8088)
@@ -895,10 +895,13 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
                                       destination_port=None)
         client_data = [event for event in client_tcp if event["payload"]]
         server_data = [event for event in server_tcp if event["payload"]]
-        if len(client_data) != 2 or reassemble_payload(client_data) != REQUEST_HOSTNAME:
+        shell_request = http_request(b"/BOUNDARY.BIN", b"northstar.test:8088")
+        shell_response = http_response(200, BOUNDARY_BODY)
+        if len(client_data) != (len(shell_request) + 63) // 64 \
+                or reassemble_payload(client_data) != shell_request:
             raise RuntimeError(f"shell-launched client sent a different GET request: {client_tcp!r}")
-        expected_server_segments = (len(HTTP_RESPONSE) + 63) // 64
-        if len(server_data) != expected_server_segments or reassemble_payload(server_data) != HTTP_RESPONSE:
+        expected_server_segments = (len(shell_response) + 63) // 64
+        if len(server_data) != expected_server_segments or reassemble_payload(server_data) != shell_response:
             raise RuntimeError(f"shell-launched client received different HTTP bytes: {server_tcp!r}")
         if relay.errors:
             raise RuntimeError(f"L2 relay errors during shell HTTP GET: {relay.errors!r}")
@@ -908,8 +911,8 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
         if shell.serial_bytes(client[2]).count(b"NORTHSTAR_HTTP_GET_START") != 1:
             raise RuntimeError("over-limit URL unexpectedly launched another HTTP child")
         print("PASS: default OS_ROOT shell launched HTTPGET.ELF from FAT16 with a bounded URL argument")
-        print("PASS: shell child completed DHCP, DHCP-provided DNS, TCP HTTP/1.0 GET, exact FAT16 response body, and wait/exit")
-        print("NORTHSTAR_HTTP_SHELL_QEMU_OK default_shell=1 child_elf=HTTPGET.ELF dhcp=1 dns=1 tcp=1 exact_http=1 child_wait=1")
+        print("PASS: shell child completed DHCP, DNS, HTTP GET, saved all 4096 bytes to FAT16, and verified them with cat")
+        print("NORTHSTAR_HTTP_SHELL_QEMU_OK default_shell=1 child_elf=HTTPGET.ELF dhcp=1 dns=1 tcp=1 body_4096_saved=1 cat_verified=1 child_wait=1")
     except Exception:
         for index, node in enumerate(nodes):
             output = shell.serial_bytes(node[2])
@@ -1072,6 +1075,6 @@ def main() -> None:
     run_literal_pair(literal_image, literal_disk, literal_server_image, literal_server_disk)
     run_shell_http_get_case(shell_image, shell_disk, dns_a_image, dns_a_disk,
                             server_image, server_disk)
-    print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 fat16_404=1 nested_fat16=1 traversal=1 invalid_83=1 body_256=1 body_257_rejected=1")
+    print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 fat16_404=1 nested_fat16=1 traversal=1 invalid_83=1 body_4096=1 body_4097_rejected=1")
 if __name__ == "__main__":
     main()

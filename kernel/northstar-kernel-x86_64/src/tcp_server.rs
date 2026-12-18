@@ -14,16 +14,16 @@ use super::{TcpControlBlock, TcpFailure, TcpState};
 
 const MAX_SERVER_ARGUMENT_BYTES: usize = 16;
 const TCP_SERVER_MAX_SLOTS: usize = 2;
-const TCP_SERVER_POLL_LIMIT: u32 = 40_000_000;
+const TCP_SERVER_POLL_LIMIT: u32 = 80_000_000;
+const TCP_SERVER_FIN_MAX_RETRANSMISSIONS: u8 = 6;
 const TCP_SERVER_IDLE_POLL_LIMIT: u32 = tcp::SERVER_IDLE_POLL_LIMIT;
 
-static mut SERVER_CONNECTIONS: [TcpControlBlock; TCP_SERVER_MAX_SLOTS] = [
-    TcpControlBlock::new(),
-    TcpControlBlock::new(),
-];
+static mut SERVER_CONNECTIONS: [TcpControlBlock; TCP_SERVER_MAX_SLOTS] =
+    [TcpControlBlock::new(), TcpControlBlock::new()];
 static mut SERVER_ACTIVE: bool = false;
 static mut SERVER_LOCAL_IP: [u8; 4] = [0; 4];
 static mut SERVER_LOCAL_PORT: u16 = 0;
+static mut SERVER_ACTIVITY_GENERATION: u32 = 0;
 static mut SERVER_MAX_CONNECTIONS: usize = 1;
 static mut SERVER_REQUESTED_COMPLETIONS: usize = 1;
 static mut SERVER_COMPLETED: usize = 0;
@@ -31,15 +31,30 @@ static mut SERVER_ACCEPTED: usize = 0;
 static mut USER_LISTENER_MODE: bool = false;
 
 fn connection(index: usize) -> &'static TcpControlBlock {
-    unsafe { &(*addr_of!(SERVER_CONNECTIONS).cast::<TcpControlBlock>().add(index)) }
+    unsafe {
+        &(*addr_of!(SERVER_CONNECTIONS)
+            .cast::<TcpControlBlock>()
+            .add(index))
+    }
 }
 
 fn connection_mut(index: usize) -> &'static mut TcpControlBlock {
-    unsafe { &mut (*addr_of_mut!(SERVER_CONNECTIONS).cast::<TcpControlBlock>().add(index)) }
+    unsafe {
+        &mut (*addr_of_mut!(SERVER_CONNECTIONS)
+            .cast::<TcpControlBlock>()
+            .add(index))
+    }
 }
 
 pub(super) fn is_active() -> bool {
     unsafe { addr_of!(SERVER_ACTIVE).read() }
+}
+
+fn note_server_activity() {
+    unsafe {
+        let generation = addr_of!(SERVER_ACTIVITY_GENERATION).read().wrapping_add(1);
+        addr_of_mut!(SERVER_ACTIVITY_GENERATION).write(generation);
+    }
 }
 
 /// Start the one bounded listener used by the CPL3 socket API. The listener is
@@ -58,6 +73,7 @@ pub(super) fn listen_user(local_ip: [u8; 4], port: u16, backlog: usize) -> Resul
         addr_of_mut!(SERVER_REQUESTED_COMPLETIONS).write(usize::MAX);
         addr_of_mut!(SERVER_COMPLETED).write(0);
         addr_of_mut!(SERVER_ACCEPTED).write(0);
+        addr_of_mut!(SERVER_ACTIVITY_GENERATION).write(0);
         addr_of_mut!(USER_LISTENER_MODE).write(true);
         addr_of_mut!(SERVER_ACTIVE).write(true);
     }
@@ -67,7 +83,9 @@ pub(super) fn listen_user(local_ip: [u8; 4], port: u16, backlog: usize) -> Resul
     crate::serial_write_u32(port as u32);
     crate::serial_write(b" backlog=");
     crate::serial_write_u32(backlog as u32);
-    crate::serial_write(b" connection_slots=2 max_stream=512 mss=64\r\n");
+    crate::serial_write(b" connection_slots=2 max_stream=");
+    crate::serial_write_u32(tcp::MAX_STREAM_BYTES as u32);
+    crate::serial_write(b" mss=64\r\n");
     Ok(())
 }
 
@@ -104,7 +122,10 @@ pub(super) fn take_established() -> Option<TcpControlBlock> {
     }
     let limit = unsafe { addr_of!(SERVER_MAX_CONNECTIONS).read() };
     for slot in 0..limit {
-        if matches!(connection(slot).state, TcpState::Established | TcpState::CloseWait) {
+        if matches!(
+            connection(slot).state,
+            TcpState::Established | TcpState::CloseWait
+        ) {
             let accepted = *connection(slot);
             *connection_mut(slot) = TcpControlBlock::new();
             return Some(accepted);
@@ -144,7 +165,7 @@ pub(super) fn service_user_pending() -> Result<(), TcpFailure> {
             let peer = connection(slot);
             if peer.pending && peer.polls.wrapping_sub(peer.pending_since) >= tcp::RETRY_POLL_LIMIT
             {
-                if peer.retries >= tcp::MAX_RETRANSMISSIONS {
+                if peer.retries >= retransmission_limit(peer) {
                     Some(Err(TcpFailure::Timeout))
                 } else {
                     let retry_count = peer.retries + 1;
@@ -207,6 +228,7 @@ pub(super) fn serve(index: usize, address: u64) -> i64 {
         addr_of_mut!(SERVER_REQUESTED_COMPLETIONS).write(requested_completions);
         addr_of_mut!(SERVER_COMPLETED).write(0);
         addr_of_mut!(SERVER_ACCEPTED).write(0);
+        addr_of_mut!(SERVER_ACTIVITY_GENERATION).write(0);
         addr_of_mut!(SERVER_ACTIVE).write(true);
     }
 
@@ -221,7 +243,7 @@ pub(super) fn serve(index: usize, address: u64) -> i64 {
     crate::serial_write(b" requested_peers=");
     crate::serial_write_u32(requested_completions as u32);
     crate::serial_write(b" max_stream=");
-    crate::serial_write_u32(tcp::MAX_STREAM_BYTES as u32);
+    crate::serial_write_u32(tcp::MAX_SHELL_STREAM_BYTES as u32);
     crate::serial_write(b" mss=");
     crate::serial_write_u32(tcp::MSS_BYTES as u32);
     crate::serial_write(b" poll_limit=");
@@ -231,11 +253,20 @@ pub(super) fn serve(index: usize, address: u64) -> i64 {
     crate::serial_write(b"\r\n");
 
     let mut polls = 0u32;
+    let mut observed_activity = unsafe { addr_of!(SERVER_ACTIVITY_GENERATION).read() };
     let mut io_failure = false;
-    while polls < TCP_SERVER_POLL_LIMIT
-        && unsafe { addr_of!(SERVER_COMPLETED).read() }
-            < unsafe { addr_of!(SERVER_REQUESTED_COMPLETIONS).read() }
-    {
+    loop {
+        let activity = unsafe { addr_of!(SERVER_ACTIVITY_GENERATION).read() };
+        if activity != observed_activity {
+            observed_activity = activity;
+            polls = 0;
+        }
+        if polls >= TCP_SERVER_POLL_LIMIT
+            || unsafe { addr_of!(SERVER_COMPLETED).read() }
+                >= unsafe { addr_of!(SERVER_REQUESTED_COMPLETIONS).read() }
+        {
+            break;
+        }
         if let Err(error) = super::poll_once() {
             super::report_tcp_io_error(error);
             io_failure = true;
@@ -382,9 +413,7 @@ pub(super) fn service_frame(frame_length: usize) {
         }
     }
 
-    if segment.flags & tcp::SYN != 0
-        && (segment.flags != tcp::SYN || !segment.payload.is_empty())
-    {
+    if segment.flags & tcp::SYN != 0 && (segment.flags != tcp::SYN || !segment.payload.is_empty()) {
         crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_REJECT reason=unsupported_syn\r\n");
         let local_mac = unsafe { super::network_stack_mut().local_mac() };
         let _ = send_reset(
@@ -418,8 +447,7 @@ pub(super) fn service_frame(frame_length: usize) {
             accept_syn(slot, ipv4.source, next_hop, local_ip, local_port, segment);
         } else {
             crate::serial_write(if user_mode {
-                b"NORTHSTAR_NET_TCP_USER_REJECT reason=backlog_full_or_slots_full\r\n"
-                    as &[u8]
+                b"NORTHSTAR_NET_TCP_USER_REJECT reason=backlog_full_or_slots_full\r\n" as &[u8]
             } else {
                 b"NORTHSTAR_NET_TCP_SERVER_REJECT reason=backlog_full"
             });
@@ -493,6 +521,7 @@ fn accept_syn(
         let accepted = addr_of!(SERVER_ACCEPTED).read().wrapping_add(1);
         addr_of_mut!(SERVER_ACCEPTED).write(accepted);
     }
+    note_server_activity();
     crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_ACCEPT peer=");
     super::write_ipv4(remote_ip);
     crate::serial_write(b" peer_port=");
@@ -518,9 +547,21 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
         let peer = connection_mut(slot);
         match peer.state {
             TcpState::SynReceived => {
+                let carries_sequence_space =
+                    !segment.payload.is_empty() || segment.flags & tcp::FIN != 0;
+                let final_ack_sequence_valid = if carries_sequence_space {
+                    segment.sequence == peer.receive_next
+                } else {
+                    sequence_in_receive_window(
+                        segment.sequence,
+                        peer.receive_next,
+                        receive_window(peer),
+                    )
+                };
                 if segment.flags & tcp::RST != 0 {
                     if segment.sequence == peer.receive_next {
                         peer.failure = Some(TcpFailure::Reset);
+                        note_server_activity();
                     } else {
                         drop_reason = Some(b"sequence");
                     }
@@ -529,9 +570,10 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     && segment.payload.is_empty()
                 {
                     retransmit_syn_ack = true;
-                } else if segment.flags == tcp::ACK
-                    && segment.payload.is_empty()
-                    && segment.sequence == peer.receive_next
+                    note_server_activity();
+                } else if segment.flags & tcp::ACK != 0
+                    && segment.flags & (tcp::SYN | tcp::RST | tcp::URG | 0xc0) == 0
+                    && final_ack_sequence_valid
                     && segment.acknowledgement == peer.send_next
                 {
                     peer.send_unacknowledged = segment.acknowledgement;
@@ -540,7 +582,34 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     peer.peer_window = segment.window;
                     peer.state = TcpState::Established;
                     peer.last_activity_poll = peer.polls;
+                    note_server_activity();
                     connected = true;
+                    if !segment.payload.is_empty() {
+                        let remaining =
+                            tcp::MAX_SHELL_STREAM_BYTES.saturating_sub(peer.received_length);
+                        if segment.payload.len() > remaining {
+                            send_ack = true;
+                            drop_reason = Some(b"receive_window");
+                        } else {
+                            let start = peer.received_length;
+                            let end = start + segment.payload.len();
+                            peer.received_payload[start..end].copy_from_slice(segment.payload);
+                            peer.received_length = end;
+                            peer.receive_next =
+                                peer.receive_next.wrapping_add(segment.payload.len() as u32);
+                            if segment.flags & tcp::PSH != 0 {
+                                peer.message_ready = true;
+                            }
+                            send_ack = true;
+                        }
+                    }
+                    if drop_reason.is_none() && segment.flags & tcp::FIN != 0 {
+                        peer.receive_next = peer.receive_next.wrapping_add(1);
+                        peer.peer_fin = true;
+                        peer.message_ready = true;
+                        peer.state = TcpState::CloseWait;
+                        send_ack = true;
+                    }
                 } else {
                     send_ack = true;
                     drop_reason = Some(b"handshake");
@@ -550,6 +619,7 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                 if segment.flags & tcp::RST != 0 {
                     if segment.sequence == peer.receive_next {
                         peer.failure = Some(TcpFailure::Reset);
+                        note_server_activity();
                     } else {
                         drop_reason = Some(b"sequence");
                     }
@@ -558,12 +628,11 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     && segment.payload.is_empty()
                 {
                     retransmit_syn_ack = true;
+                    note_server_activity();
                 } else if segment.flags & (tcp::URG | 0xc0) != 0 {
                     send_ack = true;
                     drop_reason = Some(b"unsupported_flags");
-                } else if segment.flags & tcp::ACK == 0
-                    || segment.sequence != peer.receive_next
-                {
+                } else if segment.flags & tcp::ACK == 0 || segment.sequence != peer.receive_next {
                     send_ack = true;
                     drop_reason = Some(if segment.flags & tcp::ACK == 0 {
                         &b"ack_flag"[..]
@@ -576,6 +645,7 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                 } else {
                     peer.last_activity_poll = peer.polls;
                     peer.peer_window = segment.window;
+                    note_server_activity();
                     if segment.acknowledgement == peer.send_next && peer.pending {
                         let acknowledged_flags = peer.pending_flags;
                         peer.send_unacknowledged = segment.acknowledgement;
@@ -591,8 +661,8 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                         send_ack = true;
                         drop_reason = Some(b"after_fin");
                     } else {
-                        let remaining = tcp::MAX_STREAM_BYTES
-                            .saturating_sub(peer.received_length);
+                        let remaining =
+                            tcp::MAX_SHELL_STREAM_BYTES.saturating_sub(peer.received_length);
                         if segment.payload.len() > remaining {
                             send_ack = true;
                             drop_reason = Some(b"receive_window");
@@ -602,9 +672,8 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                                 let end = start + segment.payload.len();
                                 peer.received_payload[start..end].copy_from_slice(segment.payload);
                                 peer.received_length = end;
-                                peer.receive_next = peer
-                                    .receive_next
-                                    .wrapping_add(segment.payload.len() as u32);
+                                peer.receive_next =
+                                    peer.receive_next.wrapping_add(segment.payload.len() as u32);
                                 send_ack = true;
                                 if segment.flags & tcp::PSH != 0 {
                                     peer.message_ready = true;
@@ -634,7 +703,9 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
         crate::serial_write(b"\r\n");
     }
     if connected {
-        crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established checksum=valid slot=");
+        crate::serial_write(
+            b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established checksum=valid slot=",
+        );
         crate::serial_write_u32(slot as u32);
         crate::serial_write(b"\r\n");
     }
@@ -698,7 +769,7 @@ fn service_connections() -> Result<(), TcpFailure> {
             let peer = connection(slot);
             if peer.pending && peer.polls.wrapping_sub(peer.pending_since) >= tcp::RETRY_POLL_LIMIT
             {
-                if peer.retries >= tcp::MAX_RETRANSMISSIONS {
+                if peer.retries >= retransmission_limit(peer) {
                     Some(Err(TcpFailure::Timeout))
                 } else {
                     let retry_count = peer.retries + 1;
@@ -757,9 +828,7 @@ fn service_connections() -> Result<(), TcpFailure> {
             let (offset, end, flags, payload) = {
                 let peer = connection(slot);
                 let available = peer.received_length.saturating_sub(peer.server_echo_offset);
-                let length = tcp::MSS_BYTES
-                    .min(peer.peer_window as usize)
-                    .min(available);
+                let length = tcp::MSS_BYTES.min(peer.peer_window as usize).min(available);
                 let start = peer.server_echo_offset;
                 let end = start + length;
                 let mut payload = [0u8; tcp::MSS_BYTES];
@@ -767,7 +836,12 @@ fn service_connections() -> Result<(), TcpFailure> {
                 (
                     start,
                     end,
-                    tcp::ACK | if end == peer.received_length { tcp::PSH } else { 0 },
+                    tcp::ACK
+                        | if end == peer.received_length {
+                            tcp::PSH
+                        } else {
+                            0
+                        },
                     (payload, length),
                 )
             };
@@ -813,12 +887,26 @@ fn service_connections() -> Result<(), TcpFailure> {
     Ok(())
 }
 
+fn retransmission_limit(peer: &TcpControlBlock) -> u8 {
+    if peer.pending_flags & tcp::FIN != 0 {
+        TCP_SERVER_FIN_MAX_RETRANSMISSIONS
+    } else {
+        tcp::MAX_RETRANSMISSIONS
+    }
+}
+
 fn report_success(slot: usize) {
     let (length, peer_ip, peer_port, payload) = {
         let peer = connection(slot);
-        let mut payload = [0u8; tcp::MAX_STREAM_BYTES];
-        payload[..peer.received_length].copy_from_slice(&peer.received_payload[..peer.received_length]);
-        (peer.received_length, peer.remote_ip, peer.remote_port, payload)
+        let mut payload = [0u8; tcp::MAX_SHELL_STREAM_BYTES];
+        payload[..peer.received_length]
+            .copy_from_slice(&peer.received_payload[..peer.received_length]);
+        (
+            peer.received_length,
+            peer.remote_ip,
+            peer.remote_port,
+            payload,
+        )
     };
     crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=");
     crate::serial_write_u32(length as u32);
@@ -900,17 +988,29 @@ fn send_pending(slot: usize) -> Result<(), TcpFailure> {
             return Err(TcpFailure::Protocol);
         }
         let mut payload = [0u8; tcp::MAX_PAYLOAD_BYTES];
-        payload[..peer.pending_length].copy_from_slice(&peer.pending_payload[..peer.pending_length]);
+        payload[..peer.pending_length]
+            .copy_from_slice(&peer.pending_payload[..peer.pending_length]);
         (
             peer.pending_sequence,
-            if peer.pending_flags & tcp::ACK != 0 { peer.receive_next } else { 0 },
+            if peer.pending_flags & tcp::ACK != 0 {
+                peer.receive_next
+            } else {
+                0
+            },
             peer.pending_flags,
             receive_window(peer),
             payload,
             peer.pending_length,
         )
     };
-    send_packet(slot, sequence, acknowledgement, flags, window, &payload[..length])
+    send_packet(
+        slot,
+        sequence,
+        acknowledgement,
+        flags,
+        window,
+        &payload[..length],
+    )
 }
 
 fn send_ack_for(slot: usize) -> Result<(), TcpFailure> {
@@ -926,9 +1026,13 @@ fn send_ack_for(slot: usize) -> Result<(), TcpFailure> {
 }
 
 fn receive_window(peer: &TcpControlBlock) -> u16 {
-    tcp::MAX_STREAM_BYTES
+    tcp::MAX_SHELL_STREAM_BYTES
         .saturating_sub(peer.received_length)
         .min(u16::MAX as usize) as u16
+}
+
+fn sequence_in_receive_window(sequence: u32, receive_next: u32, window: u16) -> bool {
+    sequence.wrapping_sub(receive_next) < window as u32
 }
 
 fn send_packet(
@@ -982,7 +1086,8 @@ fn send_packet(
     output[..6].copy_from_slice(&remote_mac);
     output[6..12].copy_from_slice(&local_mac);
     output[12..14].copy_from_slice(&network::ETHERNET_TYPE_IPV4.to_be_bytes());
-    let ip = &mut output[network::ETHERNET_HEADER_BYTES..network::ETHERNET_HEADER_BYTES + ip_length];
+    let ip =
+        &mut output[network::ETHERNET_HEADER_BYTES..network::ETHERNET_HEADER_BYTES + ip_length];
     ip[0] = 0x45;
     ip[2..4].copy_from_slice(&(ip_length as u16).to_be_bytes());
     ip[4..6].copy_from_slice(&(sequence as u16).to_be_bytes());
@@ -1017,7 +1122,11 @@ fn send_reset(
         let consumed = received.payload.len() as u32
             + u32::from(received.flags & tcp::SYN != 0)
             + u32::from(received.flags & tcp::FIN != 0);
-        (0, received.sequence.wrapping_add(consumed), tcp::RST | tcp::ACK)
+        (
+            0,
+            received.sequence.wrapping_add(consumed),
+            tcp::RST | tcp::ACK,
+        )
     };
     let output = unsafe { &mut *addr_of_mut!(super::TRANSMIT_BUFFER) };
     let tcp_start = network::ETHERNET_HEADER_BYTES + network::IPV4_HEADER_BYTES;
@@ -1045,7 +1154,8 @@ fn send_reset(
     output[..6].copy_from_slice(&remote_mac);
     output[6..12].copy_from_slice(&local_mac);
     output[12..14].copy_from_slice(&network::ETHERNET_TYPE_IPV4.to_be_bytes());
-    let ip = &mut output[network::ETHERNET_HEADER_BYTES..network::ETHERNET_HEADER_BYTES + ip_length];
+    let ip =
+        &mut output[network::ETHERNET_HEADER_BYTES..network::ETHERNET_HEADER_BYTES + ip_length];
     ip[0] = 0x45;
     ip[2..4].copy_from_slice(&(ip_length as u16).to_be_bytes());
     ip[4..6].copy_from_slice(&0u16.to_be_bytes());

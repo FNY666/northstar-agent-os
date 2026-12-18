@@ -88,9 +88,15 @@ fn main() {
         || serial_console_value.as_deref() == Some("1");
     let serial_shell_requested = serial_console || serial_shell_test;
     let tcp_user_api_test = env::var("NORTHSTAR_TCP_USER_API_TEST").ok().as_deref() == Some("1");
+    let tcp_time_wait_test = env::var("NORTHSTAR_TCP_TIME_WAIT_TEST").ok().as_deref() == Some("1");
     if let Ok(value) = env::var("NORTHSTAR_TCP_USER_API_TEST") {
         if !matches!(value.as_str(), "0" | "1") {
             panic!("NORTHSTAR_TCP_USER_API_TEST must be 0 or 1");
+        }
+    }
+    if let Ok(value) = env::var("NORTHSTAR_TCP_TIME_WAIT_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_TCP_TIME_WAIT_TEST must be 0 or 1");
         }
     }
     if tcp_user_api_test && (compat_build || !serial_shell_requested) {
@@ -293,6 +299,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_CONSOLE");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_TCP_USER_API_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_TCP_TIME_WAIT_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_UDP_USER_API_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_BOOT");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_COMPAT_BUILD");
@@ -315,6 +322,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_shell)");
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_console)");
     println!("cargo:rustc-check-cfg=cfg(northstar_tcp_user_api_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_tcp_time_wait_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_udp_user_api_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_boot)");
     if timer_test {
@@ -390,6 +398,9 @@ fn main() {
     }
     if tcp_user_api_test {
         println!("cargo:rustc-cfg=northstar_tcp_user_api_test");
+    }
+    if tcp_time_wait_test {
+        println!("cargo:rustc-cfg=northstar_tcp_time_wait_test");
     }
     if udp_user_api_test {
         println!("cargo:rustc-cfg=northstar_udp_user_api_test");

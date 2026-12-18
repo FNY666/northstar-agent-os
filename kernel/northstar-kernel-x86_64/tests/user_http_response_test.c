@@ -6,7 +6,7 @@
 static unsigned cases_run;
 static const uint8_t oversized_header_prefix[] = "HTTP/1.0 200 OK\r\nX-Fill: ";
 static const uint8_t oversized_body_prefix[] =
-    "HTTP/1.0 200 OK\r\nContent-Length: 257\r\n\r\n";
+    "HTTP/1.0 200 OK\r\nContent-Length: 4097\r\n\r\n";
 
 static int expect_error(const char *name, const uint8_t *input, size_t length, int expected) {
     struct ns_http_response parsed = {0};
@@ -62,9 +62,17 @@ int main(void) {
     static const uint8_t lf_only[] =
         "HTTP/1.0 200 OK\nContent-Length: 0\n\n";
     uint8_t oversized_header[400];
-    uint8_t oversized_body[400];
+    uint8_t oversized_body[sizeof(oversized_body_prefix) - 1u + NS_HTTP_MAX_BODY_BYTES + 1u];
     uint8_t oversized_response[NS_HTTP_MAX_RESPONSE_BYTES + 1u];
+    uint8_t boundary_response[NS_HTTP_MAX_RESPONSE_BYTES];
+    uint8_t boundary_body[NS_HTTP_MAX_BODY_BYTES];
+    static const uint8_t boundary_status[] = "HTTP/1.0 200 OK\r\n";
+    static const uint8_t boundary_length[] = "Content-Length: 4096\r\n";
+    static const uint8_t boundary_fill[] = "X-Fill: ";
+    static const uint8_t crlf[] = "\r\n";
     size_t length;
+    size_t header_length;
+    size_t index;
     int failures = 0;
 
     failures += expect_success("valid 200", valid, sizeof(valid) - 1u, 200u,
@@ -111,11 +119,36 @@ int main(void) {
     memcpy(oversized_body + length, oversized_body_prefix,
            sizeof(oversized_body_prefix) - 1u);
     length += sizeof(oversized_body_prefix) - 1u;
-    while (length < 300u) {
-        oversized_body[length++] = (uint8_t)'b';
-    }
+    memset(oversized_body + length, 'b', NS_HTTP_MAX_BODY_BYTES + 1u);
+    length += NS_HTTP_MAX_BODY_BYTES + 1u;
     failures += expect_error("oversized body rejected", oversized_body, length,
                              NS_HTTP_PARSE_BODY_TOO_LARGE);
+
+    header_length = 0;
+    memcpy(boundary_response + header_length, boundary_status,
+           sizeof(boundary_status) - 1u);
+    header_length += sizeof(boundary_status) - 1u;
+    memcpy(boundary_response + header_length, boundary_length,
+           sizeof(boundary_length) - 1u);
+    header_length += sizeof(boundary_length) - 1u;
+    memcpy(boundary_response + header_length, boundary_fill,
+           sizeof(boundary_fill) - 1u);
+    header_length += sizeof(boundary_fill) - 1u;
+    memset(boundary_response + header_length, 'a',
+           NS_HTTP_MAX_HEADER_BYTES - header_length - 4u);
+    header_length = NS_HTTP_MAX_HEADER_BYTES - 4u;
+    memcpy(boundary_response + header_length, crlf, sizeof(crlf) - 1u);
+    header_length += sizeof(crlf) - 1u;
+    memcpy(boundary_response + header_length, crlf, sizeof(crlf) - 1u);
+    header_length += sizeof(crlf) - 1u;
+    for (index = 0; index < sizeof(boundary_body); ++index) {
+        boundary_body[index] = (uint8_t)index;
+    }
+    memcpy(boundary_response + header_length, boundary_body, sizeof(boundary_body));
+    length = header_length + sizeof(boundary_body);
+    failures += expect_success("maximum header, body and response boundaries",
+                               boundary_response, length, 200u,
+                               (const char *)boundary_body, sizeof(boundary_body));
 
     memset(oversized_response, 'x', sizeof(oversized_response));
     failures += expect_error("oversized response rejected", oversized_response,

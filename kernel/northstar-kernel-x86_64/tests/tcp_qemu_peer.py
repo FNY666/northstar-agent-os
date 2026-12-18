@@ -90,6 +90,8 @@ class TcpPeer:
         self._server_next = 0
         self._isn_counter = 0
         self._data_answered = False
+        self._pending_fin: tuple[int, bytes] | None = None
+        self._fin_timer: threading.Timer | None = None
         self.thread = threading.Thread(target=self._run, name="northstar-tcp-peer", daemon=True)
         self.thread.start()
 
@@ -193,6 +195,13 @@ class TcpPeer:
             self._on_data(client_mac, client_ip, source_port, destination_port,
                           sequence, acknowledgement, payload)
         elif flags & TCP_ACK:
+            with self.lock:
+                pending_fin = self._pending_fin
+                if pending_fin is not None and acknowledgement == pending_fin[0]:
+                    self._pending_fin = None
+                    if self._fin_timer is not None:
+                        self._fin_timer.cancel()
+                        self._fin_timer = None
             # This third handshake ACK and subsequent data ACKs are expected.
             return
 
@@ -202,6 +211,10 @@ class TcpPeer:
         if new_tuple:
             with self.lock:
                 mode = self.mode
+                self._pending_fin = None
+                if self._fin_timer is not None:
+                    self._fin_timer.cancel()
+                    self._fin_timer = None
             self._active_port = client_port
             self._active_peer_port = server_port
             self._client_ip = client_ip
@@ -264,12 +277,38 @@ class TcpPeer:
         server_sequence = self._server_next
         self._send(build_tcp_frame(client_mac, client_ip, client_port, server_port,
                                    server_sequence, self._client_next, TCP_ACK))
-        self._send(build_tcp_frame(client_mac, client_ip, client_port, server_port,
-                                   server_sequence, self._client_next, TCP_FIN | TCP_ACK))
+        fin_frame = build_tcp_frame(client_mac, client_ip, client_port, server_port,
+                                    server_sequence, self._client_next, TCP_FIN | TCP_ACK)
+        with self.lock:
+            self._pending_fin = ((server_sequence + 1) & 0xFFFFFFFF, fin_frame)
+        self._send(fin_frame)
         self._server_next = (self._server_next + 1) & 0xFFFFFFFF
+        self._schedule_fin_retry()
+
+    def _schedule_fin_retry(self):
+        with self.lock:
+            if self._pending_fin is None or self.stop_event.is_set():
+                return
+            timer = threading.Timer(0.2, self._retry_fin)
+            timer.daemon = True
+            self._fin_timer = timer
+        timer.start()
+
+    def _retry_fin(self):
+        with self.lock:
+            pending_fin = self._pending_fin
+        if pending_fin is None or self.stop_event.is_set():
+            return
+        self._send(pending_fin[1])
+        self._schedule_fin_retry()
 
     def close(self):
         self.stop_event.set()
+        with self.lock:
+            self._pending_fin = None
+            if self._fin_timer is not None:
+                self._fin_timer.cancel()
+                self._fin_timer = None
         try:
             self.connection.shutdown(socket.SHUT_RDWR)
         except OSError:

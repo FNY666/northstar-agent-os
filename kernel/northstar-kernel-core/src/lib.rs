@@ -372,7 +372,20 @@ pub struct Kernel {
 
 impl Kernel {
     /// Initialize the built-in OS root principal and the initial control task.
+    #[allow(unsafe_code)]
     pub fn boot() -> Self {
+        let mut storage = core::mem::MaybeUninit::uninit();
+        Self::boot_in_place(&mut storage);
+        unsafe { storage.assume_init() }
+    }
+
+    /// Initialize the kernel control state in caller-provided storage.
+    ///
+    /// This avoids constructing the large fixed-capacity task and audit tables
+    /// as temporaries on the constrained early boot stack.
+    #[allow(unsafe_code)]
+    pub fn boot_in_place(storage: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let target = storage.as_mut_ptr();
         let root_principal = PrincipalRecord {
             id: ROOT_PRINCIPAL_ID,
             parent: None,
@@ -390,13 +403,37 @@ impl Kernel {
             session_id: 0,
             exit_code: None,
         };
-        let mut principals = [None; MAX_PRINCIPALS];
-        let mut tasks = [None; MAX_TASKS];
-        let mailboxes = [EMPTY_IPC_MAILBOX; MAX_TASKS];
-        let mut audit = [None; MAX_AUDIT_RECORDS];
-        principals[0] = Some(root_principal);
-        tasks[0] = Some(root_task);
-        audit[0] = Some(AuditRecord {
+        // SAFETY: every array element and scalar field is initialized before
+        // `assume_init_mut` creates a reference to the complete Kernel value.
+        unsafe {
+            for index in 0..MAX_PRINCIPALS {
+                core::ptr::addr_of_mut!((*target).principals[index]).write(None);
+            }
+            for index in 0..MAX_TASKS {
+                core::ptr::addr_of_mut!((*target).tasks[index]).write(None);
+                core::ptr::addr_of_mut!((*target).mailboxes[index]).write(EMPTY_IPC_MAILBOX);
+                core::ptr::addr_of_mut!((*target).sleep_deadlines[index]).write(None);
+                core::ptr::addr_of_mut!((*target).waiting_for_child[index]).write(None);
+            }
+            for index in 0..MAX_AUDIT_RECORDS {
+                core::ptr::addr_of_mut!((*target).audit[index]).write(None);
+            }
+            core::ptr::addr_of_mut!((*target).principal_count).write(1);
+            core::ptr::addr_of_mut!((*target).task_count).write(1);
+            core::ptr::addr_of_mut!((*target).audit_count).write(1);
+            core::ptr::addr_of_mut!((*target).timer_preemptions).write(0);
+            core::ptr::addr_of_mut!((*target).timer_ticks).write(0);
+            core::ptr::addr_of_mut!((*target).timer_wakeups).write(0);
+            core::ptr::addr_of_mut!((*target).next_principal_id).write(2);
+            core::ptr::addr_of_mut!((*target).next_task_id).write(2);
+            core::ptr::addr_of_mut!((*target).next_ipc_sequence).write(1);
+            core::ptr::addr_of_mut!((*target).next_audit_sequence).write(1);
+            core::ptr::addr_of_mut!((*target).audit_sealed).write(false);
+        }
+        let kernel = unsafe { storage.assume_init_mut() };
+        kernel.principals[0] = Some(root_principal);
+        kernel.tasks[0] = Some(root_task);
+        kernel.audit[0] = Some(AuditRecord {
             sequence: 0,
             actor_task: Some(ROOT_TASK_ID),
             actor_principal: Some(ROOT_PRINCIPAL_ID),
@@ -408,25 +445,7 @@ impl Kernel {
             operation: Operation::KernelBoot,
             outcome: Outcome::Success,
         });
-        Self {
-            principals,
-            tasks,
-            mailboxes,
-            audit,
-            principal_count: 1,
-            task_count: 1,
-            audit_count: 1,
-            timer_preemptions: 0,
-            timer_ticks: 0,
-            timer_wakeups: 0,
-            sleep_deadlines: [None; MAX_TASKS],
-            waiting_for_child: [None; MAX_TASKS],
-            next_principal_id: 2,
-            next_task_id: 2,
-            next_ipc_sequence: 1,
-            next_audit_sequence: 1,
-            audit_sealed: false,
-        }
+        kernel
     }
 
     /// The kernel's initial control task; this is not a host process identifier.

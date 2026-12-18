@@ -86,7 +86,7 @@ user_entry:
     movq $32, %rax
     movq %r13, %rdi
     leaq server_rx_one(%rip), %rsi
-    movq $512, %rdx
+    movq $(server_rx_one_end-server_rx_one), %rdx
     int $0x80
     testq %rax, %rax
     jle server_fail
@@ -164,7 +164,7 @@ server_start_marker:
     .ascii "NORTHSTAR_CPL3_TCP_SERVER_START\r\n"
 .set server_start_marker_len, . - server_start_marker
 server_success_marker:
-    .ascii "NORTHSTAR_CPL3_TCP_SERVER_SUCCESS root_cpl3=1 bind_checks=1 backlog=2 accepted=2 echoed=2 listener_close=1 listener_exit_cleanup=1\r\n"
+    .ascii "NORTHSTAR_CPL3_TCP_SERVER_SUCCESS root_cpl3=1 bind_checks=1 backlog=2 accepted=2 echoed=2 stream_8192=1 listener_close=1 listener_exit_cleanup=1\r\n"
 .set server_success_marker_len, . - server_success_marker
 server_fail_marker:
     .ascii "NORTHSTAR_CPL3_TCP_SERVER_FAIL\r\n"
@@ -173,6 +173,7 @@ server_fail_marker:
 .section .bss,"aw",@nobits
 .align 16
 server_rx_one:
-    .skip 512
+    .skip 8192
+server_rx_one_end:
 server_rx_two:
     .skip 512
