@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HEX -- CHAIN VERIFY: 46-slice whole-chain verification (2026-12-18).
+"""HEX -- CHAIN VERIFY: 47-slice whole-chain verification (2026-12-18).
 
 Advisor ruling P1 acceptance: capability matrix for all slices;
 normal / failure / insufficient-evidence complete runs on a local
@@ -28,7 +28,8 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "binary_triage", "auto_solve", "platform_bridge",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
-          "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum"]
+          "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
+          "firmware_helpers"]
 
 
 def capability_matrix():
@@ -320,6 +321,15 @@ def verify():
         {p["kind"] for p in plan} == {"probe", "mutate", "upload"}
     checks["auth_enum_idor_paths"] = \
         [p["path"] for p in ae.idor_plan("/api/order/{id}", [7])] == ["/api/order/7"]
+    import firmware_helpers as fh
+    checks["firmware_helpers_magic_entropy"] = \
+        fh.identify(b"\x1f\x8b\x08\x00") == "gzip" and \
+        fh.identify(b"\x7fELF\x02") == "elf" and \
+        fh.entropy(b"") == 0.0 and fh.entropy(bytes(range(256))) == 8.0
+    checks["firmware_helpers_triage_pcap"] = \
+        fh.strings_triage(b"\x00admin_password\x00noise\x00") == ["admin_password"] and \
+        fh.pcap_summary(["1 TCP HTTP", "2 UDP DNS", "3 TCP Modbus"]) == \
+        {"TCP": 2, "HTTP": 1, "UDP": 1, "DNS": 1, "Modbus": 1}
 
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
