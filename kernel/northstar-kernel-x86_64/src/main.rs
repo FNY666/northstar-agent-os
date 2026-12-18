@@ -4268,13 +4268,13 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 66) => {
             unsafe { addr_of_mut!(OBSERVED_FS_RENAME).write(true) };
-            serial_write(b"NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory=-21 cross_directory=-38 data_preserved=1\r\n");
+            serial_write(b"NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 cross_directory_move=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory=-21 source_hidden=1 data_preserved=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 67) => {
             unsafe { addr_of_mut!(OBSERVED_FS_RENAME_COLD_BOOT).write(true) };
-            serial_write(b"NORTHSTAR_FS_COLD_BOOT_RENAME_OK task=2 persisted=PERSIST.TXT original=PROBE.TXT:absent content=exact reverse_rename=1\r\n");
+            serial_write(b"NORTHSTAR_FS_COLD_BOOT_RENAME_OK task=2 persisted=WEB/ASSETS/MOVED.TXT cross_directory_move=1 restored=PERSIST.TXT content=exact\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -6946,7 +6946,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_rename_unlink_rmdir_close root_only=1 nested_write=1 mkdir=1 rename=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_rename_unlink_rmdir_close root_only=1 nested_write=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");

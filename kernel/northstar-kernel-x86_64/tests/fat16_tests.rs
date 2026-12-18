@@ -2319,6 +2319,136 @@ fn renames_root_and_nested_files_without_changing_clusters_or_contents() {
 }
 
 #[test]
+fn moves_files_between_existing_directories_without_changing_metadata_or_clusters() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    let original_entry = disk.sectors[&ROOT_START][..32].to_vec();
+    let original_fat = [
+        disk.fat_value(0, 2),
+        disk.fat_value(1, 2),
+        disk.fat_value(0, 3),
+    ];
+
+    volume
+        .rename_file(&mut disk, "INIT.ELF", "WEB/ASSETS/MOVED.ELF")
+        .unwrap();
+
+    assert_eq!(disk.sectors[&ROOT_START][0], 0xe5);
+    let assets_lba = DATA_START + 3;
+    let moved_entry = &disk.sectors[&assets_lba][3 * 32..4 * 32];
+    assert_eq!(&moved_entry[..11], b"MOVED   ELF");
+    assert_eq!(&moved_entry[11..], &original_entry[11..]);
+    assert_eq!(
+        [
+            disk.fat_value(0, 2),
+            disk.fat_value(1, 2),
+            disk.fat_value(0, 3)
+        ],
+        original_fat
+    );
+    assert_eq!(
+        volume.open_file(&mut disk, "INIT.ELF"),
+        Err(Error::FileNotFound)
+    );
+    let moved = volume.open_file(&mut disk, "WEB/ASSETS/MOVED.ELF").unwrap();
+    assert_eq!(moved.len(), 600);
+    let mut bytes = [0u8; 600];
+    assert_eq!(
+        volume.read_file_at(&mut disk, moved, 0, &mut bytes),
+        Ok(600)
+    );
+    for (index, byte) in bytes.iter().enumerate() {
+        assert_eq!(*byte, index.wrapping_mul(17) as u8);
+    }
+
+    volume
+        .rename_file(&mut disk, "WEB/ASSETS/MOVED.ELF", "RETURN.ELF")
+        .unwrap();
+    assert_eq!(
+        volume.open_file(&mut disk, "WEB/ASSETS/MOVED.ELF"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.open_file(&mut disk, "RETURN.ELF").unwrap().len(),
+        600
+    );
+}
+
+#[test]
+fn cross_directory_move_rejects_existing_targets_missing_parents_and_full_directories() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    disk.set_cluster_entry_at(5, 3, b"EXISTS  TXT", 0x20, 0, 0);
+    disk.clear_requests();
+
+    assert_eq!(
+        volume.rename_file(&mut disk, "INIT.ELF", "WEB/ASSETS/EXISTS.TXT"),
+        Err(Error::FileExists)
+    );
+    assert_eq!(
+        volume.rename_file(&mut disk, "INIT.ELF", "MISSING/MOVED.ELF"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.rename_file(&mut disk, "INIT.ELF", "WEB/ASSETS/../MOVED.ELF"),
+        Err(Error::InvalidPath)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(volume.open_file(&mut disk, "INIT.ELF").unwrap().len(), 600);
+
+    let mut full_disk = MemoryDisk::new();
+    full_disk.set_root_entry_at(1, b"FULL       ", 0x10, 4, 0);
+    full_disk.set_fat_entry(4, 0xffff);
+    full_disk.set_cluster_entry_at(4, 0, b".          ", 0x10, 4, 0);
+    full_disk.set_cluster_entry_at(4, 1, b"..         ", 0x10, 0, 0);
+    for slot in 2..16 {
+        let name = format!("F{:07}TXT", slot).into_bytes();
+        let mut short_name = [b' '; 11];
+        short_name.copy_from_slice(&name);
+        full_disk.set_cluster_entry_at(4, slot, &short_name, 0x20, 0, 0);
+    }
+    let full_volume = mounted(&mut full_disk);
+    full_disk.clear_requests();
+    assert_eq!(
+        full_volume.rename_file(&mut full_disk, "INIT.ELF", "FULL/MOVED.ELF"),
+        Err(Error::DirectoryFull)
+    );
+    assert!(full_disk.writes.is_empty());
+    assert_eq!(
+        full_volume
+            .open_file(&mut full_disk, "INIT.ELF")
+            .unwrap()
+            .len(),
+        600
+    );
+}
+
+#[test]
+fn failed_cross_directory_move_restores_source_when_destination_stays_unwritten() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let assets_lba = DATA_START + 3;
+    disk.set_cluster_entry_at(5, 3, b"DELETED TXT", 0x20, 0, 0);
+    disk.sectors.get_mut(&assets_lba).unwrap()[3 * 32] = 0xe5;
+    disk.fail_write_lba = Some(assets_lba);
+    let volume = mounted(&mut disk);
+
+    assert_eq!(
+        volume.rename_file(&mut disk, "INIT.ELF", "WEB/ASSETS/MOVED.ELF"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(volume.open_file(&mut disk, "INIT.ELF").unwrap().len(), 600);
+    assert_eq!(
+        volume.open_file(&mut disk, "WEB/ASSETS/MOVED.ELF"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(disk.sectors[&ROOT_START][0], b'I');
+    assert_eq!(disk.sectors[&assets_lba][3 * 32], 0xe5);
+}
+
+#[test]
 fn rename_rejects_overwrite_directories_readonly_cross_directory_and_bad_paths() {
     let mut disk = MemoryDisk::new();
     disk.set_root_entry_at(1, b"EXISTS  TXT", 0x20, 0, 0);
@@ -2341,8 +2471,8 @@ fn rename_rejects_overwrite_directories_readonly_cross_directory_and_bad_paths()
         Err(Error::ReadOnly)
     );
     assert_eq!(
-        volume.rename_file(&mut disk, "INIT.ELF", "SUBDIR/RENAMED.ELF"),
-        Err(Error::UnsupportedOperation)
+        volume.rename_file(&mut disk, "INIT.ELF", "MISSING/RENAMED.ELF"),
+        Err(Error::FileNotFound)
     );
     assert_eq!(
         volume.rename_file(&mut disk, "MISSING.TXT", "RENAMED.TXT"),

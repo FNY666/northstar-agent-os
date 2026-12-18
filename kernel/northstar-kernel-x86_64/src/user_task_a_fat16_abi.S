@@ -41,18 +41,10 @@ user_entry:
     movq $32, %rdx
     xorq %rcx, %rcx
     int $0x80
-    cmpq $3, %rax
+    cmpq $1, %rax
     jb user_a_unexpected_return
     cmpq $32, %rax
     ja user_a_unexpected_return
-    leaq directory_buffer+32(%rip), %rdi
-    leaq web_name(%rip), %rsi
-    movq $11, %rcx
-    cld
-    repe cmpsb
-    jne user_a_unexpected_return
-    cmpb $0x10, directory_buffer+43(%rip)
-    jne user_a_unexpected_return
 
     movq $44, %rax
     leaq bigdir_path(%rip), %rdi
@@ -128,7 +120,7 @@ user_entry:
     int $0x80
     cmpq $1, %rax
     jb user_a_unexpected_return
-    cmpq $3, %rax
+    cmpq $32, %rax
     ja user_a_unexpected_return
     leaq directory_buffer(%rip), %rdi
     leaq note_name(%rip), %rsi
@@ -237,9 +229,19 @@ user_a_open_persisted_probe:
     movq $10, %rax
     leaq persist_path(%rip), %rdi
     int $0x80
+    cmpq $-2, %rax
+    je user_a_open_moved_probe
     testq %rax, %rax
     jle user_a_unexpected_return
     movq $1, rename_cold_mode(%rip)
+    jmp user_a_probe_opened
+user_a_open_moved_probe:
+    movq $10, %rax
+    leaq nested_move_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq $2, rename_cold_mode(%rip)
 user_a_probe_opened:
     movq %rax, %r12
 
@@ -306,7 +308,7 @@ user_a_probe_opened:
     testq %rax, %rax
     jne user_a_unexpected_return
 
-    /* RAX=48 renames only closed regular files within the same directory. */
+    /* RAX=48 renames or moves only closed regular files; it never replaces. */
     cmpq $0, rename_cold_mode(%rip)
     jne user_a_rename_busy_cold
     movq $48, %rax
@@ -315,9 +317,17 @@ user_a_probe_opened:
     int $0x80
     jmp user_a_rename_busy_checked
 user_a_rename_busy_cold:
+    cmpq $2, rename_cold_mode(%rip)
+    je user_a_rename_busy_moved
     movq $48, %rax
     leaq persist_path(%rip), %rdi
     leaq probe_path(%rip), %rsi
+    int $0x80
+    jmp user_a_rename_busy_checked
+user_a_rename_busy_moved:
+    movq $48, %rax
+    leaq nested_move_path(%rip), %rdi
+    leaq persist_path(%rip), %rsi
     int $0x80
 user_a_rename_busy_checked:
     cmpq $-16, %rax
@@ -355,6 +365,12 @@ user_a_rename_busy_checked:
     cmpq $-2, %rax
     jne user_a_unexpected_return
     movq $48, %rax
+    leaq probe_path(%rip), %rdi
+    leaq missing_parent_move_path(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
     leaq web_path(%rip), %rdi
     leaq persist_path(%rip), %rsi
     int $0x80
@@ -368,12 +384,53 @@ user_a_rename_busy_checked:
     jne user_a_unexpected_return
     movq $48, %rax
     leaq probe_path(%rip), %rdi
-    leaq nested_persist_path(%rip), %rsi
+    leaq nested_note_path(%rip), %rsi
     int $0x80
-    cmpq $-38, %rax
+    cmpq $-17, %rax
     jne user_a_unexpected_return
     movq $48, %rax
     leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq persist_path(%rip), %rdi
+    leaq nested_persist_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq probe_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq nested_persist_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r12
+    movq $11, %rax
+    movq %r12, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $40, %rdx
+    int $0x80
+    cmpq $40, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq probe_text(%rip), %rsi
+    movq $40, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq nested_persist_path(%rip), %rdi
     leaq persist_path(%rip), %rsi
     int $0x80
     testq %rax, %rax
@@ -407,12 +464,16 @@ user_a_rename_busy_checked:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    cmpq $0, rename_cold_mode(%rip)
+    jne user_a_after_rename_persistence
     movq $1, %rax
     movq $66, %rdi
     int $0x80
     jmp user_a_after_rename_persistence
 
 user_a_rename_cold_persistence:
+    cmpq $2, rename_cold_mode(%rip)
+    je user_a_move_cold_persistence
     movq $48, %rax
     leaq persist_path(%rip), %rdi
     leaq probe_path(%rip), %rsi
@@ -424,6 +485,22 @@ user_a_rename_cold_persistence:
     leaq persist_path(%rip), %rsi
     int $0x80
     testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $67, %rdi
+    int $0x80
+    jmp user_a_after_rename_persistence
+user_a_move_cold_persistence:
+    movq $48, %rax
+    leaq nested_move_path(%rip), %rdi
+    leaq persist_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq nested_move_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
     jne user_a_unexpected_return
     movq $1, %rax
     movq $67, %rdi
@@ -1339,6 +1416,66 @@ user_a_write_test_done:
     movq $51, %rdi
     int $0x80
 
+    /* Persist the cross-directory move only after all root-path tests finish. */
+    cmpq $0, rename_cold_mode(%rip)
+    jne user_a_persistence_setup_done
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r15, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq persist_path(%rip), %rdi
+    leaq nested_move_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq persist_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq nested_move_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r12
+    movq $10, %rax
+    leaq nested_move_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $10, %rax
+    leaq nested_move_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $10, %rax
+    leaq nested_move_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r15
+user_a_persistence_setup_done:
+
     /* Wake task 3, let it test its own empty fd table, then resume and fault. */
     movq $5, %rax
     movq $3, %rdi
@@ -1380,7 +1517,13 @@ probe_path:
 persist_path:
     .asciz "PERSIST.TXT"
 nested_persist_path:
-    .asciz "WEB/PERSIST.TXT"
+    .asciz "WEB/ASSETS/PERSIST.TXT"
+nested_move_path:
+    .asciz "WEB/ASSETS/MOVED.TXT"
+nested_note_path:
+    .asciz "WEB/ASSETS/NOTE.TXT"
+missing_parent_move_path:
+    .asciz "WEB/MISSING/MOVED.TXT"
 unlink_path:
     .asciz "DELETE.TXT"
 unlink_reuse_path:

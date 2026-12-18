@@ -204,15 +204,15 @@ NORTHSTAR_FS_USER_WRITE_OK task=2 create=exclusive append=1 nested=WEB/ASSETS re
 NORTHSTAR_FS_USER_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED list=1 nested_file=readback dot_entries=hidden
 NORTHSTAR_FS_USER_UNLINK_OK task=2 file=DELETE.TXT root_only=1 busy=-16 invalid=-22 missing=-2 directory=-21 deleted=1 enumeration_absent=1 cluster_reuse=1
 NORTHSTAR_FS_USER_RMDIR_OK task=2 root_only=1 empty=1 nested=1 nonempty=-39 file=-20 invalid=-22 missing=-2 enumeration_absent=1
-NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory=-21 cross_directory=-38 data_preserved=1
+NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 cross_directory_move=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory=-21 source_hidden=1 data_preserved=1
 NORTHSTAR_FS_USER_WRITE_CAPACITY_OK task=2 max_file=61440 max_write=4096 efbig=-27 readback=exact
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
 NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_rename_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
 NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_rename_unlink_rmdir_close root_only=1 nested_write=1 mkdir=1 rename=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
-printf '%s\n' "$required_markers" | while IFS= read -r marker; do
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_rename_unlink_rmdir_close root_only=1 nested_write=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+ printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial"; then
     echo "required QEMU evidence missing: $marker" >&2
     exit 1
@@ -302,11 +302,11 @@ set -e
 printf 'QEMU FAT16 cold-reboot serial output:\n'
 cat "$serial2"
 if [ "$status" -ne 33 ]; then
-  echo "cold-reboot QEMU exited with status $status (expected 33 from isa-debug-exit)" >&2
-  exit 1
+ echo "cold-reboot QEMU exited with status $status (expected 33 from isa-debug-exit)" >&2
+ exit 1
 fi
 required_cold_markers='NORTHSTAR_FAT16_FILE_LOADED name=INIT.ELF
-NORTHSTAR_FS_COLD_BOOT_RENAME_OK task=2 persisted=PERSIST.TXT original=PROBE.TXT:absent content=exact reverse_rename=1
+NORTHSTAR_FS_COLD_BOOT_RENAME_OK task=2 persisted=WEB/ASSETS/MOVED.TXT cross_directory_move=1 restored=PERSIST.TXT content=exact
 NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT nested=WEB/ASSETS/NESTED.TXT exact=1 unlink=DELETE.TXT:absent REUSE.TXT:persistent
 NORTHSTAR_FS_COLD_BOOT_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED file=NOTE.TXT exact=1
 NORTHSTAR_FS_USER_UNLINK_NOSPACE_OK task=2 freed_cluster=1 recreate_write=1
@@ -319,8 +319,8 @@ NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
 NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_rename_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_rename_unlink_rmdir_close root_only=1 nested_write=1 mkdir=1 rename=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
-printf '%s\n' "$required_cold_markers" | while IFS= read -r marker; do
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_rename_unlink_rmdir_close root_only=1 nested_write=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+ printf '%s\n' "$required_cold_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial2"; then
     echo "cold-reboot persistence evidence missing: $marker" >&2
     exit 1
@@ -439,4 +439,4 @@ print(
     "reused by exact AFTERDIR.TXT; RMDIRTMP absent from WEB/ASSETS"
 )
 PY
-echo "QEMU FAT16 CPL3 root rename/unlink/rmdir/create/append, cold-boot persistence, cluster reuse, full-disk recovery and non-root denial passed"
+echo "QEMU FAT16 CPL3 root rename and cross-directory file move/unlink/rmdir/create/append, exact cold-boot persistence, cluster reuse, full-disk recovery and non-root denial passed"
