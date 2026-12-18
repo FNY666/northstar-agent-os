@@ -76,7 +76,7 @@ if [ "$FAT16_BOOT_BUILD" = 1 ]; then
   BIOS_STAGE_USER_ELF=0
 fi
 
-for tool in cargo rustc rustup as ld objcopy python3 cp; do
+for tool in cargo rustc rustup as ld objcopy python3 cp gcc; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "required build tool not found: $tool" >&2
     exit 1
@@ -182,6 +182,36 @@ else
   ld -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
+fi
+
+HTTPGET_ELF=
+if [ "$ROOT_SHELL_BUILD" = 1 ] && [ "${NORTHSTAR_USER_ELF+x}" != x ]; then
+  HTTPGET_OBJ_DIR="$BUILD_DIR/http-get-objects"
+  HTTPGET_ELF="$BUILD_DIR/northstar-httpget.elf"
+  mkdir -p "$HTTPGET_OBJ_DIR"
+  HTTPGET_FLAGS="-m64 -std=c11 -Wall -Wextra -Werror -Os -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -I$ROOT/src"
+  for source in user_http_get_command.c user_http_url.c user_http_response.c user_dns_resolver.c user_dns_wire.c; do
+    object="$HTTPGET_OBJ_DIR/${source%.c}.o"
+    case "$source" in
+      user_http_get_command.c)
+        gcc $HTTPGET_FLAGS -c "$ROOT/src/$source" -o "$object"
+        ;;
+      user_dns_resolver.c)
+        gcc $HTTPGET_FLAGS -DNORTHSTAR_DNS_RESOLVER_LIBRARY_ONLY=1 \
+          -c "$ROOT/src/$source" -o "$object"
+        ;;
+      *)
+        gcc $HTTPGET_FLAGS -c "$ROOT/src/$source" -o "$object"
+        ;;
+    esac
+  done
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf.ld" --build-id=none -o "$HTTPGET_ELF" \
+    "$HTTPGET_OBJ_DIR/user_http_get_command.o" \
+    "$HTTPGET_OBJ_DIR/user_http_url.o" \
+    "$HTTPGET_OBJ_DIR/user_http_response.o" \
+    "$HTTPGET_OBJ_DIR/user_dns_resolver.o" \
+    "$HTTPGET_OBJ_DIR/user_dns_wire.o"
 fi
 
 as --32 "$ROOT/src/boot_sector.S" -o "$BOOT_OBJ"
@@ -294,6 +324,9 @@ if [ "$ROOT_SHELL_BUILD" = 1 ]; then
       -o "$UDP_CHILD_ELF" "$UDP_CHILD_OBJ"
   fi
   set -- "$ROOT_DISK" "$USER_ELF" "$CHILD_ELF"
+  if [ -n "$HTTPGET_ELF" ]; then
+    set -- "$@" "$HTTPGET_ELF"
+  fi
   if [ -n "$TCP_CHILD_ELF" ]; then
     set -- "$@" "$TCP_CHILD_ELF"
   fi
@@ -313,7 +346,13 @@ files = [
     (b"CHILD   ELF", child_path.read_bytes()),
 ]
 for child_elf in arguments[3:]:
-    child_name = b"UDPCHILDELF" if "udp" in child_elf.name.lower() else b"TCPCHILDELF"
+    lowered_name = child_elf.name.lower()
+    if "httpget" in lowered_name:
+        child_name = b"HTTPGET ELF"
+    elif "udp" in lowered_name:
+        child_name = b"UDPCHILDELF"
+    else:
+        child_name = b"TCPCHILDELF"
     files.append((child_name, child_elf.read_bytes()))
 files.append((b"README  TXT", b"Northstar OS_ROOT FAT16 volume.\r\n"))
 if any(not data for _, data in files):

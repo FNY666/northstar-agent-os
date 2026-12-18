@@ -344,6 +344,8 @@ struct RuntimeTask {
     user_entry: u64,
     saved_frame: *mut TrapFrame,
     dynamic_child: bool,
+    #[cfg(northstar_fat16_boot)]
+    http_get_network_capability: bool,
     fault_record: Option<UserFaultRecord>,
     owned_frames: OwnedFrames,
     mmap_state: MmapState,
@@ -376,6 +378,8 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     user_entry: 0,
     saved_frame: core::ptr::null_mut(),
     dynamic_child: false,
+    #[cfg(northstar_fat16_boot)]
+    http_get_network_capability: false,
     fault_record: None,
     owned_frames: EMPTY_OWNED_FRAMES,
     mmap_state: MmapState::empty(),
@@ -3571,6 +3575,8 @@ fn spawn_fat16_child(
         user_entry: loaded.entry,
         saved_frame: core::ptr::null_mut(),
         dynamic_child: true,
+        #[cfg(northstar_fat16_boot)]
+        http_get_network_capability: parent_index == 0 && path.eq_ignore_ascii_case("HTTPGET.ELF"),
         fault_record: None,
         owned_frames,
         mmap_state: MmapState::empty(),
@@ -3908,6 +3914,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 user_entry: loaded.entry,
                 saved_frame: core::ptr::null_mut(),
                 dynamic_child: false,
+                #[cfg(northstar_fat16_boot)]
+                http_get_network_capability: false,
                 fault_record: None,
                 owned_frames: a_frames,
                 mmap_state: MmapState::empty(),
@@ -3931,6 +3939,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 user_entry: USER_CODE,
                 saved_frame: core::ptr::null_mut(),
                 dynamic_child: false,
+                #[cfg(northstar_fat16_boot)]
+                http_get_network_capability: false,
                 fault_record: None,
                 owned_frames: b_frames,
                 mmap_state: MmapState::empty(),
@@ -4171,6 +4181,8 @@ fn create_process_child(
         user_entry: loaded.entry,
         saved_frame: core::ptr::null_mut(),
         dynamic_child: true,
+        #[cfg(northstar_fat16_boot)]
+        http_get_network_capability: false,
         fault_record: None,
         owned_frames,
         mmap_state: MmapState::empty(),
@@ -6433,10 +6445,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_NET_DHCP => {
-            if !os_root_shell_network_authorized(index, task_id) {
+            if !os_root_shell_network_authorized(index, task_id)
+                && !os_root_http_get_network_authorized(index, task_id)
+            {
                 serial_write(b"NORTHSTAR_NET_DHCP_DENIED task=");
                 serial_write_u32(task_id);
-                serial_write(b" reason=not_os_root_shell\r\n");
+                serial_write(b" reason=not_authorized_root_network_task\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else {
                 frame.rax = os_network::dhcp() as u64;
@@ -6764,12 +6778,18 @@ fn os_root_filesystem_authorized(index: usize, task_id: u32) -> bool {
 }
 
 #[cfg(northstar_fat16_boot)]
-fn os_root_udp_api_authorized(index: usize, task_id: u32) -> bool {
+fn os_root_http_get_network_authorized(index: usize, task_id: u32) -> bool {
     if index >= MAX_RUNTIME_TASKS {
         return false;
     }
     let runtime = runtime_task(index);
-    if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
+    let root_shell = runtime_task(0);
+    if runtime.task_id.get() != task_id
+        || runtime.cr3 == 0
+        || !runtime.dynamic_child
+        || !runtime.http_get_network_capability
+        || root_shell.cr3 == 0
+    {
         return false;
     }
     unsafe { kernel_mut() }
@@ -6778,9 +6798,14 @@ fn os_root_udp_api_authorized(index: usize, task_id: u32) -> bool {
             record.id.get() == task_id
                 && record.state == TaskState::Running
                 && record.principal_id == ROOT_PRINCIPAL_ID
-                && record.parent_task == Some(ROOT_TASK_ID)
-                && record.class == TaskClass::SystemService
+                && record.parent_task == Some(root_shell.task_id)
         })
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_udp_api_authorized(index: usize, task_id: u32) -> bool {
+    os_root_shell_network_authorized(index, task_id)
+        || os_root_http_get_network_authorized(index, task_id)
 }
 
 fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {

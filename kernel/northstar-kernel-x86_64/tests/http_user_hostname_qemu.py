@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 QEMU, BUILD_DIR_S = sys.argv[1:]
 BUILD_DIR = Path(BUILD_DIR_S)
@@ -125,6 +126,28 @@ def build_guest(name: str, user_elf: Path) -> tuple[Path, Path]:
     disk = build_dir / "northstar-fat16-root.img"
     if not image.is_file() or not disk.is_file():
         raise RuntimeError(f"{name} build did not produce BIOS image and FAT16 root disk")
+    return image, disk
+
+def build_default_shell_guest() -> tuple[Path, Path]:
+    build_dir = BUILD_DIR / "http-default-shell-image-build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    for key in tuple(env):
+        if key.startswith("NORTHSTAR_"):
+            env.pop(key, None)
+    env["NORTHSTAR_KERNEL_BUILD_DIR"] = str(build_dir)
+    log_path = BUILD_DIR / "http-default-shell-build.log"
+    with log_path.open("wb") as log:
+        subprocess.run(["sh", str(KERNEL_DIR / "build.sh")], env=env,
+                       cwd=KERNEL_DIR, stdout=log, stderr=subprocess.STDOUT,
+                       check=True)
+    log = log_path.read_bytes()
+    if b"files=INIT    ELF,CHILD   ELF,HTTPGET ELF,README  TXT" not in log:
+        raise RuntimeError("default FAT16 image omitted the HTTPGET.ELF child program")
+    image = build_dir / "northstar-kernel.img"
+    disk = build_dir / "northstar-fat16-root.img"
+    if not image.is_file() or not disk.is_file():
+        raise RuntimeError("default shell build did not produce BIOS and FAT16 images")
     return image, disk
 
 def add_fat16_root_files(disk_path: Path) -> None:
@@ -740,6 +763,140 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
     finally:
         shell.stop(nodes)
         relay.close()
+
+def type_shell_command(qmp_client, text: str) -> None:
+    for character in text:
+        if character.isupper():
+            key = character.lower()
+            shell.qmp_call(qmp_client, "input-send-event", {"events": [
+                shell.qcode_event("shift", True), shell.qcode_event(key, True),
+                shell.qcode_event(key, False), shell.qcode_event("shift", False),
+            ]})
+            time.sleep(0.003)
+        elif character == ":":
+            shell.qmp_call(qmp_client, "input-send-event", {"events": [
+                shell.qcode_event("shift", True), shell.qcode_event("semicolon", True),
+                shell.qcode_event("semicolon", False), shell.qcode_event("shift", False),
+            ]})
+            time.sleep(0.003)
+        elif character == "/":
+            shell.send_key(qmp_client, "slash")
+        else:
+            shell.type_text(qmp_client, character)
+
+def run_shell_http_get_case(client_image: Path, client_disk: Path,
+                            dns_image: Path, dns_disk: Path,
+                            http_image: Path, http_disk: Path) -> None:
+    test_dir = BUILD_DIR / "http-default-shell-command-qemu"
+    test_dir.mkdir(parents=True, exist_ok=True)
+    relay = HttpDhcpL2Switch(include_dns=True)
+    nodes = []
+    try:
+        dns = shell.launch(test_dir / "dns.serial", test_dir / "dns.qmp",
+                           dns_disk, dns_image, guest_network(relay, 1, DNS_MAC))
+        nodes.append(dns)
+        server = shell.launch(test_dir / "http.serial", test_dir / "http.qmp",
+                              http_disk, http_image, guest_network(relay, 2, HTTP_MAC))
+        nodes.append(server)
+        client = shell.launch(test_dir / "client.serial", test_dir / "client.qmp",
+                              client_disk, client_image, guest_network(relay, 0, CLIENT_MAC))
+        nodes.append(client)
+        shell.qmp_call(dns[1], "cont")
+        dns_cursor, dns_output = shell.wait_for(
+            dns[0], dns[2], b"NORTHSTAR_HTTP_DNS_RESPONDER_READY port=53 address=192.0.2.3 cpl3=1",
+            0, 90,
+        )
+        shell.qmp_call(server[1], "cont")
+        server_cursor, server_output = shell.wait_for(
+            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_READY port=8088", 0, 90,
+        )
+        shell.qmp_call(client[1], "cont")
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640",
+            0, 90,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"northstar# ", client_cursor, 45,
+        )
+        command = "http-get http://northstar.test:8088/INDEX.HTM\n"
+        type_shell_command(client[1], command)
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_START url=http://northstar.test:8088/INDEX.HTM",
+            client_cursor, 90,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_DHCP_OK syscall=25 lease_snapshot=ready",
+            client_cursor, 180,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_RESOLVED host=northstar.test address=192.0.2.2 source=dhcp_dns_snapshot",
+            client_cursor, 180,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=42",
+            client_cursor, 180,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"child exit code: 0", client_cursor, 90,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"northstar# ", client_cursor, 45,
+        )
+        type_shell_command(client[1], "http-get " + "x" * 129 + "\n")
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"error: http-get URL exceeds the 128-byte argument limit",
+            client_cursor, 45,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"northstar# ", client_cursor, 45,
+        )
+        server_cursor, server_output = shell.wait_for(
+            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_SUCCESS status=200 content_length=42",
+            server_cursor, 180,
+        )
+        dns_cursor, dns_output = shell.wait_for(
+            dns[0], dns[2], b"NORTHSTAR_HTTP_DNS_RESPONDER_SUCCESS query=northstar.test A=192.0.2.2 cpl3=1",
+            dns_cursor, 180,
+        )
+        contains(client_output, FAT16_BODY, "shell-launched client printed exact HTTP response body")
+        contains(server_output, b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=INDEX.HTM bytes=42 source=fat16_root",
+                 "HTTP responder read the exact FAT16 root file")
+        client_tcp = get_tcp_payloads(relay, source_side=0, source_ip=CLIENT_IP,
+                                      destination_ip=HTTP_IP, source_port=None,
+                                      destination_port=8088)
+        server_tcp = get_tcp_payloads(relay, source_side=2, source_ip=HTTP_IP,
+                                      destination_ip=CLIENT_IP, source_port=8088,
+                                      destination_port=None)
+        client_data = [event for event in client_tcp if event["payload"]]
+        server_data = [event for event in server_tcp if event["payload"]]
+        if len(client_data) != 2 or reassemble_payload(client_data) != REQUEST_HOSTNAME:
+            raise RuntimeError(f"shell-launched client sent a different GET request: {client_tcp!r}")
+        expected_server_segments = (len(HTTP_RESPONSE) + 63) // 64
+        if len(server_data) != expected_server_segments or reassemble_payload(server_data) != HTTP_RESPONSE:
+            raise RuntimeError(f"shell-launched client received different HTTP bytes: {server_tcp!r}")
+        if relay.errors:
+            raise RuntimeError(f"L2 relay errors during shell HTTP GET: {relay.errors!r}")
+        dhcp_checks(relay, include_dns=True)
+        if b"NORTHSTAR_KERNEL_FAIL" in shell.serial_bytes(client[2]):
+            raise RuntimeError("default shell guest reported a kernel invariant failure")
+        if shell.serial_bytes(client[2]).count(b"NORTHSTAR_HTTP_GET_START") != 1:
+            raise RuntimeError("over-limit URL unexpectedly launched another HTTP child")
+        print("PASS: default OS_ROOT shell launched HTTPGET.ELF from FAT16 with a bounded URL argument")
+        print("PASS: shell child completed DHCP, DHCP-provided DNS, TCP HTTP/1.0 GET, exact FAT16 response body, and wait/exit")
+        print("NORTHSTAR_HTTP_SHELL_QEMU_OK default_shell=1 child_elf=HTTPGET.ELF dhcp=1 dns=1 tcp=1 exact_http=1 child_wait=1")
+    except Exception:
+        for index, node in enumerate(nodes):
+            output = shell.serial_bytes(node[2])
+            print(f"GUEST_{index}_SERIAL_TAIL:\n{output[-7000:].decode(errors='replace')}")
+        print("DHCP_TRACE:", relay.dhcp_events, relay.dhcp_xids)
+        print("DNS_QUERY_TRACE:", [(src.hex(), dst.hex(), port, len(payload), side)
+                                  for src, dst, _sport, port, payload, side in relay.dns_queries])
+        print("TCP_TRACE:", relay.tcp_events)
+        raise
+    finally:
+        shell.stop(nodes)
+        relay.close()
+
 def run_literal_pair(client_image: Path, client_disk: Path,
                     server_image: Path, server_disk: Path) -> None:
     test_dir = BUILD_DIR / "http-ipv4-literal-two-guest-qemu"
@@ -869,6 +1026,7 @@ def main() -> None:
     add_fat16_root_files(literal_server_disk)
     dns_a_image, dns_a_disk = build_guest("dns-a", dns_a_elf)
     dns_nx_image, dns_nx_disk = build_guest("dns-nxdomain", dns_nx_elf)
+    shell_image, shell_disk = build_default_shell_guest()
     run_three_guest_case(client_image, client_disk, dns_a_image, dns_a_disk,
                          server_image, server_disk, scenario="hostname",
                          include_dns=True, expect_dns_response=True)
@@ -886,6 +1044,8 @@ def main() -> None:
                              server_image, server_disk, scenario=scenario,
                              include_dns=True, expect_dns_response=True)
     run_literal_pair(literal_image, literal_disk, literal_server_image, literal_server_disk)
+    run_shell_http_get_case(shell_image, shell_disk, dns_a_image, dns_a_disk,
+                            server_image, server_disk)
     print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 fat16_404=1 nested_fat16=1 traversal=1 invalid_83=1 body_256=1 body_257_rejected=1")
 if __name__ == "__main__":
     main()
