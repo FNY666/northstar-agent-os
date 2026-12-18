@@ -2091,6 +2091,58 @@ mod tests {
     }
 
     #[test]
+    fn delete_capability_audit_exhaustion_fuzz_transitions_to_audit_full() {
+        let mut kernel = Kernel::boot();
+        let attacker = create_running_skill(&mut kernel);
+        let mut state = 0xA0D1_0000_0000_2026u64;
+        let mut permission_denied = 0usize;
+        let mut transition_iteration = None;
+
+        for iteration in 0..=MAX_AUDIT_RECORDS {
+            state ^= state << 7;
+            state ^= state >> 9;
+            state ^= state << 8;
+            let raw_handle = match iteration {
+                0 => 0,
+                1 => u32::MAX,
+                _ => state as u32,
+            };
+            let handle = CapabilityHandle::from_raw(raw_handle)
+                .unwrap_or(CapabilityHandle::from_raw(1).unwrap());
+            match kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker),
+                Syscall::DeleteCapability { handle },
+            ) {
+                Err(KernelError::PermissionDenied) => permission_denied += 1,
+                Err(KernelError::AuditFull) => {
+                    transition_iteration = Some(iteration);
+                    break;
+                }
+                other => panic!(
+                    "unexpected result at iteration={iteration} raw_handle={raw_handle}: {other:?}"
+                ),
+            }
+        }
+
+        assert!(permission_denied > 0);
+        assert_eq!(transition_iteration, Some(MAX_AUDIT_RECORDS - 3));
+        assert_eq!(kernel.audit_count(), MAX_AUDIT_RECORDS);
+        assert!(kernel.audit_is_sealed());
+        let sealed_audit_count = kernel.audit_count();
+        let replay_handle = CapabilityHandle::from_raw(1).unwrap();
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker),
+                Syscall::DeleteCapability {
+                    handle: replay_handle,
+                },
+            ),
+            Err(KernelError::AuditFull)
+        );
+        assert_eq!(kernel.audit_count(), sealed_audit_count);
+    }
+
+    #[test]
     fn audit_capacity_exhaustion_fails_closed_before_state_change() {
         let mut kernel = Kernel::boot();
         for _ in 0..(MAX_AUDIT_RECORDS - 1) {

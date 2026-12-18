@@ -32,3 +32,7 @@
 - **x86_64 ABI**：在真实 CPL3 `int 0x80` contract 场景中保留 parent-delete/child-survive 与 revoke-descendant 对照。
 - **QEMU 扩展方向**：增加用户态随机 syscall 序列生成器，限制为 `SYS_DELETE_CAPABILITY=29`、`SYS_CONSUME_CAPABILITY=24`、`SYS_DELEGATE_CAPABILITY=28`，检查串口 marker、退出码和 kernel fail-closed 行为。
 - **失败诊断**：报告固定 seed、iteration、caller task、raw handle 和此前操作序列，便于重放。
+
+## Audit exhaustion 独立 fuzz case
+
+另有独立测试 `delete_capability_audit_exhaustion_fuzz_transitions_to_audit_full`：在保留 root、task 创建和启动审计记录后，持续使用随机 handle 发起非特权 DeleteCapability 调用。审计容量耗尽前所有请求必须是 `PermissionDenied`；达到容量后首个请求转为 `AuditFull`，并且后续重放仍返回 `AuditFull`、audit count 不再增长。该测试专门验证状态转移不会被误判为授权成功，也不会在审计耗尽后继续执行 capability 删除。
