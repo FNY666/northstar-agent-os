@@ -726,6 +726,79 @@ impl Volume {
         Ok(())
     }
 
+    /// Rename one regular file within its existing parent directory.
+    /// The operation changes only the 8.3 name in the existing directory slot;
+    /// it never allocates clusters, replaces a target, or moves directories.
+    pub fn rename_file<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (old_components, old_count) = short_path(old_path)?;
+        let (new_components, new_count) = short_path(new_path)?;
+        let old_name = old_components[old_count - 1];
+        let new_name = new_components[new_count - 1];
+        let old_parent = self.resolve_components(device, &old_components[..old_count - 1])?;
+        let new_parent = self.resolve_components(device, &new_components[..new_count - 1])?;
+        if old_parent != new_parent {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let (start_cluster, size, attributes, directory_lba, directory_offset) =
+            self.find_entry_in_directory(device, old_parent, &old_name)?;
+        if attributes & 0x10 != 0 {
+            return Err(Error::IsDirectory);
+        }
+        if attributes & 0x01 != 0 {
+            return Err(Error::ReadOnly);
+        }
+        let file = File {
+            start_cluster,
+            size,
+            directory_lba,
+            directory_offset,
+            short_name: old_name,
+            parent_directory: old_parent,
+            created_for_write: false,
+        };
+        let _ = self.validate_file_chain(device, file)?;
+        if old_name == new_name {
+            return Ok(());
+        }
+
+        match self.find_entry_in_directory(device, old_parent, &new_name) {
+            Ok(_) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+
+        let mut original_directory = [0u8; SECTOR_SIZE];
+        self.read_checked(device, directory_lba, &mut original_directory)?;
+        let offset = usize::from(directory_offset);
+        if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let entry = &original_directory[offset..offset + 32];
+        if entry[0] == 0
+            || entry[0] == 0xe5
+            || entry[11] & 0x19 != 0
+            || &entry[..11] != &old_name
+            || read_u16(entry, 26) != start_cluster
+            || read_u32(entry, 28) != size
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let mut renamed_directory = original_directory;
+        renamed_directory[offset..offset + 11].copy_from_slice(&new_name);
+        if let Err(error) = self.write_checked(device, directory_lba, &renamed_directory) {
+            let _ = self.write_checked(device, directory_lba, &original_directory);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn validate_complete_file_chain<D: SectorDevice>(
         &self,
         device: &mut D,

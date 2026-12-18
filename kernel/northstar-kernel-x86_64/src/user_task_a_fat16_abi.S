@@ -227,8 +227,20 @@ user_entry:
     movq $10, %rax
     leaq probe_path(%rip), %rdi
     int $0x80
+    cmpq $-2, %rax
+    je user_a_open_persisted_probe
     testq %rax, %rax
     jle user_a_unexpected_return
+    movq $0, rename_cold_mode(%rip)
+    jmp user_a_probe_opened
+user_a_open_persisted_probe:
+    movq $10, %rax
+    leaq persist_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq $1, rename_cold_mode(%rip)
+user_a_probe_opened:
     movq %rax, %r12
 
     /* Invalid descriptor, excessive count and bad output pointer are rejected. */
@@ -293,6 +305,136 @@ user_entry:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+
+    /* RAX=48 renames only closed regular files within the same directory. */
+    cmpq $0, rename_cold_mode(%rip)
+    jne user_a_rename_busy_cold
+    movq $48, %rax
+    leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rsi
+    int $0x80
+    jmp user_a_rename_busy_checked
+user_a_rename_busy_cold:
+    movq $48, %rax
+    leaq persist_path(%rip), %rdi
+    leaq probe_path(%rip), %rsi
+    int $0x80
+user_a_rename_busy_checked:
+    cmpq $-16, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $0, rename_cold_mode(%rip)
+    jne user_a_rename_cold_persistence
+
+    movq $48, %rax
+    leaq invalid_path(%rip), %rdi
+    leaq persist_path(%rip), %rsi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq probe_path(%rip), %rdi
+    leaq invalid_path(%rip), %rsi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq probe_path(%rip), %rdi
+    movabsq $0x50002000, %rsi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq missing_unlink_path(%rip), %rdi
+    leaq persist_path(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq web_path(%rip), %rdi
+    leaq persist_path(%rip), %rsi
+    int $0x80
+    cmpq $-21, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq probe_path(%rip), %rdi
+    leaq web_path(%rip), %rsi
+    int $0x80
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq probe_path(%rip), %rdi
+    leaq nested_persist_path(%rip), %rsi
+    int $0x80
+    cmpq $-38, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq probe_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq persist_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r12
+    movq $11, %rax
+    movq %r12, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $40, %rdx
+    int $0x80
+    cmpq $40, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq probe_text(%rip), %rsi
+    movq $40, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $66, %rdi
+    int $0x80
+    jmp user_a_after_rename_persistence
+
+user_a_rename_cold_persistence:
+    movq $48, %rax
+    leaq persist_path(%rip), %rdi
+    leaq probe_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $48, %rax
+    leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $67, %rdi
+    int $0x80
+user_a_after_rename_persistence:
+    movq $10, %rax
+    leaq persist_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r12
 
     /* Create a new regular file, append in two writes, then read it back. */
     movq $19, %rax
@@ -1116,7 +1258,7 @@ user_a_write_test_done:
     /* A closed generation stays stale even after its slot has been reused. */
     movq %r13, %rbx
     movq $10, %rax
-    leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rdi
     int $0x80
     testq %rax, %rax
     jle user_a_unexpected_return
@@ -1143,25 +1285,25 @@ user_a_write_test_done:
 
     /* One live root handle plus three more fills all four slots. */
     movq $10, %rax
-    leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rdi
     int $0x80
     testq %rax, %rax
     jle user_a_unexpected_return
     movq %rax, %r13
     movq $10, %rax
-    leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rdi
     int $0x80
     testq %rax, %rax
     jle user_a_unexpected_return
     movq %rax, %r14
     movq $10, %rax
-    leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rdi
     int $0x80
     testq %rax, %rax
     jle user_a_unexpected_return
     movq %rax, %r15
     movq $10, %rax
-    leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rdi
     int $0x80
     cmpq $-24, %rax
     jne user_a_unexpected_return
@@ -1179,7 +1321,7 @@ user_a_write_test_done:
     cmpq $-9, %rax
     jne user_a_unexpected_return
     movq $10, %rax
-    leaq probe_path(%rip), %rdi
+    leaq persist_path(%rip), %rdi
     int $0x80
     testq %rax, %rax
     jle user_a_unexpected_return
@@ -1235,6 +1377,10 @@ user_a_unexpected_return:
 .section .rodata.probe,"a",@progbits
 probe_path:
     .asciz "PROBE.TXT"
+persist_path:
+    .asciz "PERSIST.TXT"
+nested_persist_path:
+    .asciz "WEB/PERSIST.TXT"
 unlink_path:
     .asciz "DELETE.TXT"
 unlink_reuse_path:
@@ -1314,7 +1460,8 @@ unlink_test_text:
 .align 8
 user_data_probe:
     .quad 0
-
+rename_cold_mode:
+    .quad 0
 .section .bss.probe,"aw",@nobits
 .align 16
 user_buffer:
