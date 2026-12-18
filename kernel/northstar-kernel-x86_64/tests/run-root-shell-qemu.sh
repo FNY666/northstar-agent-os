@@ -696,6 +696,26 @@ try:
     cursor, _ = wait_for(b"error: launch rejected", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
+    type_text("run\n")
+    cursor, _ = wait_for(b"usage: run NAME.ELF [ARGS] (ARGS is a flat string up to 128 bytes)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("run CHILD.ELF \n")
+    cursor, _ = wait_for(b"usage: run NAME.ELF [ARGS] (ARGS is a flat string up to 128 bytes)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("run CHILD.ELF hello world\n")
+    cursor, _ = wait_for(b"CHILD: exact argument bytes received.", cursor, 30)
+    cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
+    cursor, _ = wait_for(b"northstar# ", cursor, 30)
+
+    type_text("run CHILD.ELF " + "x" * 128 + "\n")
+    cursor, _ = wait_for(b"CHILD: all 128 argument bytes received.", cursor, 30)
+    cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
+    cursor, _ = wait_for(b"northstar# ", cursor, 30)
+    type_text("run CHILD.ELF " + "x" * 129 + "\n")
+    cursor, _ = wait_for(b"error: run arguments exceed the 128-byte limit", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
     type_text("run CHILD.ELF\n")
     cursor, child_output = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
     cursor, child_output = wait_for(b"child exit code: 23", cursor, 30)

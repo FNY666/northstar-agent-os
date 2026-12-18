@@ -931,20 +931,46 @@ check_write_prefix:
     jmp shell_prompt
 
 check_run_prefix:
-    cmpq $4, %r12
+    cmpq $3, %r12
     jb check_fileop_prefix
     leaq input_buffer(%rip), %rdi
-    leaq run_prefix(%rip), %rsi
-    movq $4, %rcx
+    leaq run_literal(%rip), %rsi
+    movq $3, %rcx
     repe cmpsb
     jne check_fileop_prefix
+    cmpq $3, %r12
+    je run_usage
+    cmpb $' ', input_buffer+3(%rip)
+    jne check_fileop_prefix
     cmpq $4, %r12
-    je missing_program
+    je run_usage
+    cmpb $' ', input_buffer+4(%rip)
+    je run_usage
 
-    movq $13, %rax
     leaq input_buffer+4(%rip), %rdi
+    leaq input_buffer(%rip), %r8
+    addq %r12, %r8
+    movq %r8, %rcx
+    subq %rdi, %rcx
+    movb $' ', %al
+    repne scasb
+    jne run_without_arguments
+    leaq -1(%rdi), %r9
+    movb $0, (%r9)
+    movq %rdi, %rsi
+    movq %r8, %rdx
+    subq %rsi, %rdx
+    testq %rdx, %rdx
+    jz run_usage
+    cmpq $128, %rdx
+    ja run_arguments_too_long
+    jmp run_spawn
+run_without_arguments:
     xorq %rsi, %rsi
     xorq %rdx, %rdx
+run_spawn:
+    movq $13, %rax
+    leaq input_buffer+4(%rip), %rdi
     int $0x80
     testq %rax, %rax
     js launch_rejected
@@ -976,6 +1002,17 @@ format_status:
     subq %rdi, %r13
     movq %r12, %rdi
     movq %r13, %rsi
+    call tty_write
+    jmp shell_prompt
+
+run_usage:
+    leaq run_usage_text(%rip), %rdi
+    movq $run_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+run_arguments_too_long:
+    leaq run_arguments_too_long_text(%rip), %rdi
+    movq $run_arguments_too_long_text_len, %rsi
     call tty_write
     jmp shell_prompt
 
@@ -2074,8 +2111,8 @@ dhcp_literal:
     .ascii "dhcp"
 route_literal:
     .ascii "route"
-run_prefix:
-    .ascii "run "
+run_literal:
+    .ascii "run"
 cp_literal:
     .ascii "cp"
 mkdir_literal:
@@ -2093,7 +2130,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
 .set help_text_command_len, .-help_text
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
@@ -2119,7 +2156,7 @@ help_text_rest_5:
     .ascii "rm, rm -r, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
     .ascii "df reports allocatable FAT16 data bytes and free clusters after checking all FAT copies.\r\n"
-    .ascii "run launches an ELF.\r\n"
+    .ascii "run PATH.ELF [ARGS] launches an ELF; ARGS is one unparsed byte string of up to 128 bytes, passed in RDI/RSI to the child entry.\r\n"
 .set help_text_rest_5_len, .-help_text_rest_5
 child_status_prefix:
     .ascii "child exit code: "
@@ -2363,6 +2400,12 @@ launch_error_text:
 missing_program_text:
     .ascii "error: run requires a FAT16 ELF filename\r\n"
 .set missing_program_text_len, .-missing_program_text
+run_usage_text:
+    .ascii "usage: run NAME.ELF [ARGS] (ARGS is a flat string up to 128 bytes)\r\n"
+.set run_usage_text_len, .-run_usage_text
+run_arguments_too_long_text:
+    .ascii "error: run arguments exceed the 128-byte limit\r\n"
+.set run_arguments_too_long_text_len, .-run_arguments_too_long_text
 unknown_command_text:
     .ascii "unknown command; type help\r\n"
 .set unknown_command_text_len, .-unknown_command_text
