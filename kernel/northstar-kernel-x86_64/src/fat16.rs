@@ -589,11 +589,12 @@ impl Volume {
         parent_directory: DirectoryLocation,
         short_name: [u8; 11],
     ) -> Result<u16, Error<D::Error>> {
-        let slot = match self.find_creation_slot(device, parent_directory, short_name) {
-            Ok(slot) => slot,
-            Err(Error::IsDirectory) => return Err(Error::FileExists),
-            Err(error) => return Err(error),
-        };
+        let slot =
+            match self.find_creation_slot_with_growth(device, parent_directory, short_name, 2) {
+                Ok(slot) => slot,
+                Err(Error::IsDirectory) => return Err(Error::FileExists),
+                Err(error) => return Err(error),
+            };
         let free_clusters = self.find_free_clusters(device, 1)?;
         let cluster = free_clusters[0];
         self.initialize_directory_cluster(device, cluster, parent_directory)?;
@@ -965,8 +966,9 @@ impl Volume {
 
     /// Copy a directory tree to a new 8.3 path after validating the whole source first.
     /// The destination must be absent and its parent must already exist. Traversal is
-    /// limited to 256 entries and four path components; each copied directory must fit
-    /// in one cluster. On a write failure, the partial destination is removed when possible.
+    /// limited to 256 entries and four path components; a full nested destination
+    /// parent may grow up to the 4,096-entry scan limit. Write failures trigger
+    /// best-effort removal of the partial destination.
     pub fn copy_tree<D, F>(
         &self,
         device: &mut D,
@@ -1002,10 +1004,13 @@ impl Volume {
             Err(Error::FileNotFound) => {}
             Err(error) => return Err(error),
         }
-        let _ = self.find_creation_slot(device, destination_parent, destination_name)?;
-
         let mut entries_remaining = MAX_COPY_TREE_ENTRIES;
-        let mut required_clusters = 0usize;
+        let mut required_clusters =
+            match self.find_creation_slot(device, destination_parent, destination_name) {
+                Ok(_) => 0,
+                Err(Error::DirectoryFull) => 1,
+                Err(error) => return Err(error),
+            };
         self.validate_copy_tree_entry(
             device,
             source_parent,
@@ -1147,9 +1152,6 @@ impl Volume {
                         return Err(Error::UnsupportedOperation);
                     }
                     child_count = child_count.checked_add(1).ok_or(Error::DirectoryTooLarge)?;
-                    if child_count > entries_per_cluster.saturating_sub(2) {
-                        return Err(Error::DirectoryTooLarge);
-                    }
                     if source_count == MAX_PATH_COMPONENTS
                         || destination_count == MAX_PATH_COMPONENTS
                     {
@@ -1188,6 +1190,18 @@ impl Volume {
                 break;
             }
         }
+        let first_cluster_capacity = entries_per_cluster
+            .checked_sub(2)
+            .filter(|capacity| *capacity > 0)
+            .ok_or(Error::InvalidGeometry)?;
+        let entries_beyond_first_cluster = child_count.saturating_sub(first_cluster_capacity);
+        let additional_directory_clusters = entries_beyond_first_cluster
+            .checked_add(entries_per_cluster - 1)
+            .ok_or(Error::DirectoryTooLarge)?
+            / entries_per_cluster;
+        *required_clusters = required_clusters
+            .checked_add(additional_directory_clusters)
+            .ok_or(Error::NoSpace)?;
         Ok(())
     }
 
@@ -1656,7 +1670,7 @@ impl Volume {
             return Ok(());
         }
 
-        let slot = self.find_creation_slot(device, new_parent, new_name)?;
+        let slot = self.find_creation_slot_with_growth(device, new_parent, new_name, 1)?;
         if slot.lba == directory_lba
             || slot
                 .following
@@ -2182,8 +2196,73 @@ impl Volume {
         parent_directory: DirectoryLocation,
         short_name: [u8; 11],
     ) -> Result<File, Error<D::Error>> {
-        let slot = self.find_creation_slot(device, parent_directory, short_name)?;
+        let slot = self.find_creation_slot_with_growth(device, parent_directory, short_name, 1)?;
         self.write_new_entry(device, parent_directory, short_name, slot, 0x20, 0)
+    }
+
+    fn find_creation_slot_with_growth<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        short_name: [u8; 11],
+        clusters_needed_on_growth: usize,
+    ) -> Result<DirectorySlot, Error<D::Error>> {
+        match self.find_creation_slot(device, parent_directory, short_name) {
+            Ok(slot) => return Ok(slot),
+            Err(Error::DirectoryFull) => {}
+            Err(error) => return Err(error),
+        }
+
+        let start_cluster = match parent_directory {
+            DirectoryLocation::Root => return Err(Error::RootDirectoryFull),
+            DirectoryLocation::Cluster(cluster) => cluster,
+        };
+        let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+        if chain.count >= MAX_DIRECTORY_CLUSTERS_PER_SCAN {
+            return Err(Error::DirectoryTooLarge);
+        }
+        let entries_per_cluster = usize::try_from(
+            self.sectors_per_cluster
+                .checked_mul((SECTOR_SIZE / 32) as u32)
+                .ok_or(Error::InvalidGeometry)?,
+        )
+        .map_err(|_| Error::InvalidGeometry)?;
+        let expanded_entry_capacity = chain
+            .count
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(entries_per_cluster))
+            .ok_or(Error::DirectoryTooLarge)?;
+        if expanded_entry_capacity > MAX_DIRECTORY_ENTRIES {
+            return Err(Error::DirectoryTooLarge);
+        }
+        self.ensure_free_clusters_available(device, clusters_needed_on_growth.max(1))?;
+        let free = self.find_free_clusters(device, 1)?;
+        let new_cluster = free[0];
+        let new_cluster_lba = self.cluster_sector_lba(new_cluster, 0)?;
+
+        let zero_sector = [0u8; SECTOR_SIZE];
+        for sector_index in 0..self.sectors_per_cluster {
+            let lba = self.cluster_sector_lba(new_cluster, sector_index)?;
+            self.write_checked(device, lba, &zero_sector)?;
+        }
+
+        if let Err(error) = self.set_fat_entry_all(device, new_cluster, u16::MAX) {
+            self.rollback_fat_append(device, &[new_cluster], None);
+            return Err(error);
+        }
+        let tail_index = chain.count - 1;
+        let old_tail = chain.clusters[tail_index];
+        let old_tail_value = chain.old_values[tail_index];
+        if let Err(error) = self.set_fat_entry_all(device, old_tail, new_cluster) {
+            self.rollback_fat_append(device, &[new_cluster], Some((old_tail, old_tail_value)));
+            return Err(error);
+        }
+
+        Ok(DirectorySlot {
+            lba: new_cluster_lba,
+            offset: 0,
+            following: Some((new_cluster_lba, 32)),
+        })
     }
 
     fn find_creation_slot<D: SectorDevice>(

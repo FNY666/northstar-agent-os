@@ -1385,8 +1385,20 @@ show_help:
     leaq help_text_network(%rip), %rdi
     movq $help_text_network_len, %rsi
     call tty_write
-    leaq help_text_rest(%rip), %rdi
-    movq $help_text_rest_len, %rsi
+    leaq help_text_rest_1(%rip), %rdi
+    movq $help_text_rest_1_len, %rsi
+    call tty_write
+    leaq help_text_rest_2(%rip), %rdi
+    movq $help_text_rest_2_len, %rsi
+    call tty_write
+    leaq help_text_rest_3(%rip), %rdi
+    movq $help_text_rest_3_len, %rsi
+    call tty_write
+    leaq help_text_rest_4(%rip), %rdi
+    movq $help_text_rest_4_len, %rsi
+    call tty_write
+    leaq help_text_rest_5(%rip), %rdi
+    movq $help_text_rest_5_len, %rsi
     call tty_write
     jmp shell_prompt
 
@@ -2022,20 +2034,28 @@ help_text:
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_network_len, .-help_text_network
-help_text_rest:
+help_text_rest_1:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
+.set help_text_rest_1_len, .-help_text_rest_1
+help_text_rest_2:
     .ascii "touch creates a new empty FAT16 8.3 file in the root or an existing subdirectory; it never overwrites an existing file.\r\n"
     .ascii "write creates a new FAT16 8.3 file in the root or an existing subdirectory and never overwrites; each input line is limited to 640 bytes.\r\n"
     .ascii "append adds text to an existing writable FAT16 8.3 file, including nested paths; it never creates or replaces a file.\r\n"
+.set help_text_rest_2_len, .-help_text_rest_2
+help_text_rest_3:
     .ascii "truncate empties a closed writable FAT16 8.3 file in place, preserving its directory entry and freeing its cluster chain.\r\n"
     .ascii "chmod +w/-w toggles the FAT16 read-only flag on a closed regular file without changing its data or other metadata.\r\n"
-    .ascii "cp copies FAT16 files up to 61440 bytes; cp -r copies up to 256 entries of nested directories and files. Destinations must be new; recursive copy uses up to four path components and each copied directory must fit one cluster.\r\n"
+.set help_text_rest_3_len, .-help_text_rest_3
+help_text_rest_4:
+    .ascii "cp copies FAT16 files up to 61440 bytes; cp -r copies up to 256 tree entries and uses four path components. Destinations must be new; a full nested destination parent may grow to the 4096-entry scan limit.\r\n"
     .ascii "mkdir PATH creates one directory; mkdir -p PATH creates missing FAT16 8.3 directories and reuses existing ones (up to four components).\r\n"
+.set help_text_rest_4_len, .-help_text_rest_4
+help_text_rest_5:
     .ascii "rm, rm -r, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
     .ascii "run launches an ELF.\r\n"
-.set help_text_rest_len, .-help_text_rest
+.set help_text_rest_5_len, .-help_text_rest_5
 child_status_prefix:
     .ascii "child exit code: "
 .set child_status_prefix_len, .-child_status_prefix

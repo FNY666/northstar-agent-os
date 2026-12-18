@@ -209,6 +209,7 @@ try:
     send_char("\b")
     type_text("p\n")
     cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"a full nested destination parent may grow to the 4096-entry scan limit.", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("cp\n")
@@ -343,6 +344,45 @@ try:
     type_text("cp -r CTREE CTREE/SUB/CHILD\n")
     cursor, _ = wait_for(b"error: recursive copy failed; partial destination may remain after a media-write failure", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("mkdir BIGDIR\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write BIGDIR/FIRST.TXT first\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    for index in range(14):
+        type_text(f"touch BIGDIR/E{index:02}.TXT\n")
+        cursor, _ = wait_for(b"empty file created", cursor)
+        cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write BIGDIR/LAST.TXT last\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir BIGDIR/SUB\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write BIGDIR/SUB/DEEP.TXT nested-growth\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cp -r BIGDIR BIGCOPY\n")
+    cursor, _ = wait_for(b"directory tree copied", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    list_start = cursor
+    type_text("list BIGCOPY\n")
+    cursor, large_listing = wait_for(b"LAST.TXT", cursor)
+    if b"E13.TXT" not in large_listing[list_start:cursor]:
+        raise RuntimeError("grown copy omitted the final entry beyond its first cluster")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat BIGCOPY/FIRST.TXT\n")
+    cursor, _ = wait_for(b"first\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat BIGCOPY/LAST.TXT\n")
+    cursor, _ = wait_for(b"last\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat BIGCOPY/SUB/DEEP.TXT\n")
+    cursor, _ = wait_for(b"nested-growth\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
     type_text("cp MISSING.TXT SOURCE.TXT\n")
     cursor, _ = wait_for(b"error: file not found", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
@@ -653,7 +693,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/cp-r nested-tree copy/readback/no-overwrite/self-nesting rejection/touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/cp-r nested-tree copy/readback/no-overwrite/self-nesting rejection, multi-cluster directory growth/copy, touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -700,6 +740,20 @@ try:
     type_text("cat DCTREE/SUB/DEEP.TXT\n")
     cursor, _ = wait_for(b"nested-copy\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("list BIGCOPY\n")
+    cursor, grown_listing = wait_for(b"LAST.TXT", cursor)
+    if b"E13.TXT" not in grown_listing:
+        raise RuntimeError("cold-boot directory listing omitted grown-cluster entries")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat BIGCOPY/SUB/DEEP.TXT\n")
+    cursor, _ = wait_for(b"nested-growth\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rm -r BIGCOPY\n")
+    cursor, _ = wait_for(b"directory tree removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat BIGCOPY\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat EMPTY.TXT\n")
     cursor, _ = wait_for(b"file size: 0\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
@@ -739,7 +793,7 @@ finally:
         stderr = proc.stderr.read()
         if proc.returncode not in (0, -15, 143) and stderr:
             sys.stderr.write(stderr.decode("utf-8", errors="replace"))
-print("QEMU cold reboot with the same IDE FAT16 image: cp -r DCTREE/SUB/DEEP.TXT data, created text and root/nested empty-file entries persisted")
+print("QEMU cold reboot with the same IDE FAT16 image: cp -r DCTREE/SUB/DEEP.TXT data, grown BIGCOPY entries and nested payload persisted, then recursive removal succeeded; created text and root/nested empty-file entries persisted")
 
 # Exercise the real no-free-cluster write path on the disposable full-volume copy.
 serial = build_dir / "full-disk.serial"

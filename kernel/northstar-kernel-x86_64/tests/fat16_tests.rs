@@ -29,6 +29,7 @@ struct MemoryDisk {
     fail_lba: Option<u32>,
     fail_write_lba: Option<u32>,
     fail_write_once_lba: Option<u32>,
+    fail_write_at_nth_lba: Option<(u32, usize)>,
     fail_write_from_nth_lba: Option<(u32, usize)>,
     write_counts: BTreeMap<u32, usize>,
     requests: Vec<u32>,
@@ -43,6 +44,7 @@ impl MemoryDisk {
             fail_lba: None,
             fail_write_lba: None,
             fail_write_once_lba: None,
+            fail_write_at_nth_lba: None,
             fail_write_from_nth_lba: None,
             write_counts: BTreeMap::new(),
             requests: Vec::new(),
@@ -117,7 +119,14 @@ impl MemoryDisk {
         start_cluster: u16,
         size: u32,
     ) {
-        let lba = DATA_START + u32::from(cluster) - 2 + (slot * 32 / SECTOR_SIZE) as u32;
+        let sectors_per_cluster = self
+            .sectors
+            .get(&0)
+            .map(|boot| u32::from(boot[13]))
+            .unwrap_or(1);
+        let lba = DATA_START
+            + (u32::from(cluster) - 2) * sectors_per_cluster
+            + (slot * 32 / SECTOR_SIZE) as u32;
         let sector = self.sectors.entry(lba).or_insert([0; SECTOR_SIZE]);
         let offset = slot * 32 % SECTOR_SIZE;
         sector[offset..offset + 32].fill(0);
@@ -181,6 +190,10 @@ impl SectorDevice for MemoryDisk {
         let attempt = *attempt;
         if lba >= self.count {
             return Err(DeviceError::OutOfRange);
+        }
+        if self.fail_write_at_nth_lba == Some((lba, attempt)) {
+            self.fail_write_at_nth_lba = None;
+            return Err(DeviceError::Io);
         }
         if self
             .fail_write_from_nth_lba
@@ -1598,7 +1611,7 @@ fn nested_create_and_append_reject_a_free_parent_directory_cluster() {
 }
 
 #[test]
-fn nested_directory_full_and_missing_parent_errors_do_not_write() {
+fn full_nested_directory_grows_for_file_creation_and_missing_parent_stays_read_only() {
     let mut disk = MemoryDisk::new();
     install_nested_fixture(&mut disk);
     for slot in 3..16 {
@@ -1607,15 +1620,143 @@ fn nested_directory_full_and_missing_parent_errors_do_not_write() {
     }
     let volume = mounted(&mut disk);
     disk.clear_requests();
-    assert_eq!(
-        volume.create_file(&mut disk, "WEB/ASSETS/EXTRA.TXT"),
-        Err(Error::DirectoryFull)
-    );
+    let created = volume
+        .create_file(&mut disk, "WEB/ASSETS/EXTRA.TXT")
+        .expect("a full nested directory should append a cluster");
+    assert!(created.is_empty());
+    assert!(volume.open_file(&mut disk, "WEB/ASSETS/EXTRA.TXT").is_ok());
+    assert_eq!(disk.fat_value(0, 5), 8);
+    assert_eq!(disk.fat_value(1, 5), 8);
+    assert!(disk.fat_value(0, 8) >= 0xfff8);
+    assert!(disk.fat_value(1, 8) >= 0xfff8);
+    let writes_after_create = disk.writes.len();
     assert_eq!(
         volume.create_file(&mut disk, "WEB/MISSING/EXTRA.TXT"),
         Err(Error::FileNotFound)
     );
+    assert_eq!(disk.writes.len(), writes_after_create);
+}
+
+#[test]
+fn nested_directory_growth_respects_scan_limit_with_multisector_clusters() {
+    let mut disk = MemoryDisk::new();
+    disk.boot_mut()[13] = 2;
+    disk.count = 9_000;
+    put_u16(disk.boot_mut(), 19, 9_000);
+    let entries_per_cluster = 2 * (SECTOR_SIZE / 32);
+    let cluster_count = 4_096 / entries_per_cluster;
+    install_empty_root_directory(&mut disk, b"FULLDIR    ", 4);
+
+    for cluster_index in 0..cluster_count {
+        let cluster = 4 + cluster_index as u16;
+        let next = if cluster_index + 1 == cluster_count {
+            0xffff
+        } else {
+            cluster + 1
+        };
+        disk.set_fat_entry(cluster, next);
+        for slot in 0..entries_per_cluster {
+            let entry_index = cluster_index * entries_per_cluster + slot;
+            if entry_index == 0 {
+                disk.set_cluster_entry_at(cluster, slot, b".          ", 0x10, 4, 0);
+            } else if entry_index == 1 {
+                disk.set_cluster_entry_at(cluster, slot, b"..         ", 0x10, 0, 0);
+            } else {
+                let name: [u8; 11] = format!("F{:07}TXT", entry_index - 2)
+                    .into_bytes()
+                    .try_into()
+                    .unwrap();
+                disk.set_cluster_entry_at(cluster, slot, &name, 0x20, 0, 0);
+            }
+        }
+    }
+
+    let volume = mounted(&mut disk);
+    volume.create_directory(&mut disk, "SOURCE").unwrap();
+    volume.create_file(&mut disk, "SOURCE/FILE.TXT").unwrap();
+    disk.clear_requests();
+    assert_eq!(
+        volume.create_file(&mut disk, "FULLDIR/EXTRA.TXT"),
+        Err(Error::DirectoryTooLarge)
+    );
+    assert_eq!(
+        volume.create_directory(&mut disk, "FULLDIR/NEW"),
+        Err(Error::DirectoryTooLarge)
+    );
+    assert_eq!(
+        volume.copy_tree(&mut disk, "SOURCE", "FULLDIR/CLONE", |_| false),
+        Err(Error::DirectoryTooLarge)
+    );
     assert!(disk.writes.is_empty());
+}
+
+#[test]
+fn full_nested_directory_growth_rolls_back_failed_cluster_and_tail_writes() {
+    for failure in 0..3 {
+        let mut disk = MemoryDisk::new();
+        let volume = mounted(&mut disk);
+        volume.create_directory(&mut disk, "TREE").unwrap();
+        for index in 0..14 {
+            volume
+                .create_file(&mut disk, &format!("TREE/F{index:02}.TXT"))
+                .unwrap();
+        }
+        assert!(volume.open_file(&mut disk, "TREE/F13.TXT").is_ok());
+        match failure {
+            0 => disk.fail_write_once_lba = Some(DATA_START + 3),
+            1 => disk.fail_write_once_lba = Some(FAT_START + FAT_SECTORS as u32),
+            _ => {
+                let lba = FAT_START + FAT_SECTORS as u32;
+                let next_attempt = disk.write_counts.get(&lba).copied().unwrap_or(0) + 2;
+                disk.fail_write_at_nth_lba = Some((lba, next_attempt));
+            }
+        }
+
+        assert_eq!(
+            volume.create_file(&mut disk, "TREE/F14.TXT"),
+            Err(Error::DeviceWrite(DeviceError::Io)),
+            "failure case {failure}"
+        );
+        assert_eq!(disk.fat_value(0, 4), 0xffff, "failure case {failure}");
+        assert_eq!(disk.fat_value(1, 4), 0xffff, "failure case {failure}");
+        assert_eq!(disk.fat_value(0, 5), 0, "failure case {failure}");
+        assert_eq!(disk.fat_value(1, 5), 0, "failure case {failure}");
+        assert_eq!(
+            volume.open_file(&mut disk, "TREE/F14.TXT"),
+            Err(Error::FileNotFound),
+            "failure case {failure}"
+        );
+        assert!(volume.open_file(&mut disk, "TREE/F13.TXT").is_ok());
+    }
+}
+
+#[test]
+fn full_nested_directory_without_free_clusters_returns_nospace_without_writes() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume.create_directory(&mut disk, "TREE").unwrap();
+    for index in 0..14 {
+        volume
+            .create_file(&mut disk, &format!("TREE/F{index:02}.TXT"))
+            .unwrap();
+    }
+    for cluster in 2..=4_928u16 {
+        if disk.fat_value(0, cluster) == 0 && disk.fat_value(1, cluster) == 0 {
+            disk.set_fat_entry(cluster, 0xfff7);
+        }
+    }
+    disk.clear_requests();
+
+    assert_eq!(
+        volume.create_file(&mut disk, "TREE/F14.TXT"),
+        Err(Error::NoSpace)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(
+        volume.open_file(&mut disk, "TREE/F14.TXT"),
+        Err(Error::FileNotFound)
+    );
+    assert!(volume.open_file(&mut disk, "TREE/F13.TXT").is_ok());
 }
 
 #[test]
@@ -2672,7 +2813,7 @@ fn moves_files_between_existing_directories_without_changing_metadata_or_cluster
 }
 
 #[test]
-fn cross_directory_move_rejects_existing_targets_missing_parents_and_full_directories() {
+fn cross_directory_move_rejects_existing_targets_and_grows_full_directories() {
     let mut disk = MemoryDisk::new();
     install_nested_fixture(&mut disk);
     let volume = mounted(&mut disk);
@@ -2707,18 +2848,24 @@ fn cross_directory_move_rejects_existing_targets_missing_parents_and_full_direct
     }
     let full_volume = mounted(&mut full_disk);
     full_disk.clear_requests();
-    assert_eq!(
-        full_volume.rename_file(&mut full_disk, "INIT.ELF", "FULL/MOVED.ELF"),
-        Err(Error::DirectoryFull)
-    );
-    assert!(full_disk.writes.is_empty());
+    full_volume
+        .rename_file(&mut full_disk, "INIT.ELF", "FULL/MOVED.ELF")
+        .expect("cross-directory rename should grow the destination directory");
     assert_eq!(
         full_volume
-            .open_file(&mut full_disk, "INIT.ELF")
+            .open_file(&mut full_disk, "FULL/MOVED.ELF")
             .unwrap()
             .len(),
         600
     );
+    assert_eq!(
+        full_volume.open_file(&mut full_disk, "INIT.ELF"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(full_disk.fat_value(0, 4), 5);
+    assert_eq!(full_disk.fat_value(1, 4), 5);
+    assert!(full_disk.fat_value(0, 5) >= 0xfff8);
+    assert!(full_disk.fat_value(1, 5) >= 0xfff8);
 }
 
 #[test]
@@ -3035,6 +3182,53 @@ fn copy_tree_duplicates_nested_files_and_directories_without_touching_source_or_
 }
 
 #[test]
+fn copy_tree_grows_destination_for_more_entries_than_one_cluster_holds() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume.create_directory(&mut disk, "TREE").unwrap();
+    let mut last_file = None;
+    for index in 0..20 {
+        let mut file = volume
+            .create_file(&mut disk, &format!("TREE/F{index:02}.TXT"))
+            .unwrap();
+        if index == 19 {
+            assert_eq!(
+                volume.write_file_at(&mut disk, &mut file, 0, b"expanded directory payload"),
+                Ok(26)
+            );
+            last_file = Some(file);
+        }
+    }
+    assert!(last_file.is_some());
+
+    volume
+        .copy_tree(&mut disk, "TREE", "CLONE", |_| false)
+        .expect("recursive copy should extend the destination directory");
+
+    for directory in ["TREE", "CLONE"] {
+        let mut entries = [DirectoryEntry {
+            name: [0; 11],
+            attributes: 0,
+            size: 0,
+        }; 32];
+        assert_eq!(
+            volume.list_directory(&mut disk, directory, &mut entries),
+            Ok(20),
+            "directory={directory}"
+        );
+        let path = format!("{directory}/F19.TXT");
+        let file = volume.open_file(&mut disk, &path).unwrap();
+        assert_eq!(file.len(), 26, "path={path}");
+        let mut payload = [0; 26];
+        assert_eq!(
+            volume.read_file_at(&mut disk, file, 0, &mut payload),
+            Ok(payload.len())
+        );
+        assert_eq!(&payload, b"expanded directory payload");
+    }
+}
+
+#[test]
 fn copy_tree_preflights_open_files_and_insufficient_clusters_without_writes() {
     let mut disk = MemoryDisk::new();
     let volume = mounted(&mut disk);
@@ -3067,6 +3261,39 @@ fn copy_tree_preflights_open_files_and_insufficient_clusters_without_writes() {
         Err(Error::FileNotFound)
     );
     assert!(volume.open_file(&mut disk, "TREE/FILE.TXT").is_ok());
+}
+
+#[test]
+fn copy_tree_preflights_the_additional_cluster_for_a_large_destination_directory() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume.create_directory(&mut disk, "TREE").unwrap();
+    for index in 0..15 {
+        volume
+            .create_file(&mut disk, &format!("TREE/F{index:02}.TXT"))
+            .unwrap();
+    }
+    let only_free_cluster = 6;
+    for cluster in 2..=4_928u16 {
+        if cluster != only_free_cluster
+            && disk.fat_value(0, cluster) == 0
+            && disk.fat_value(1, cluster) == 0
+        {
+            disk.set_fat_entry(cluster, 0xfff7);
+        }
+    }
+    disk.clear_requests();
+
+    assert_eq!(
+        volume.copy_tree(&mut disk, "TREE", "CLONE", |_| false),
+        Err(Error::NoSpace)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(
+        volume.open_file(&mut disk, "CLONE"),
+        Err(Error::FileNotFound)
+    );
+    assert!(volume.open_file(&mut disk, "TREE/F14.TXT").is_ok());
 }
 
 #[test]
