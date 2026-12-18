@@ -313,6 +313,123 @@ user_a_append_readback:
     movq $68, %rdi
     int $0x80
 
+    /* chmod is root-only, accepts only boolean modes, and preserves file data. */
+    movq $51, %rax
+    movabsq $0x50002000, %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $51, %rax
+    leaq chmod_path(%rip), %rdi
+    movq $2, %rsi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $51, %rax
+    leaq invalid_path(%rip), %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $51, %rax
+    leaq missing_path(%rip), %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $51, %rax
+    leaq web_path(%rip), %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    cmpq $-21, %rax
+    jne user_a_unexpected_return
+    cmpq $0, rename_cold_mode(%rip)
+    jne user_a_chmod_cold_boot
+    movq $51, %rax
+    leaq chmod_path(%rip), %rdi
+    movq $1, %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $49, %rax
+    leaq chmod_path(%rip), %rdi
+    int $0x80
+    cmpq $-13, %rax
+    jne user_a_unexpected_return
+    movq $51, %rax
+    leaq chmod_path(%rip), %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $49, %rax
+    leaq chmod_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $51, %rax
+    leaq chmod_path(%rip), %rdi
+    movq $1, %rsi
+    int $0x80
+    cmpq $-16, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $51, %rax
+    leaq chmod_path(%rip), %rdi
+    movq $1, %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $71, %rdi
+    int $0x80
+    jmp user_a_chmod_done
+user_a_chmod_cold_boot:
+    /* The prior BIOS/QEMU run left CHMOD.TXT read-only on persistent media. */
+    movq $49, %rax
+    leaq chmod_path(%rip), %rdi
+    int $0x80
+    cmpq $-13, %rax
+    jne user_a_unexpected_return
+    movq $51, %rax
+    leaq chmod_path(%rip), %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $49, %rax
+    leaq chmod_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $51, %rax
+    leaq chmod_path(%rip), %rdi
+    movq $1, %rsi
+    int $0x80
+    cmpq $-16, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $51, %rax
+    leaq chmod_path(%rip), %rdi
+    movq $1, %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $72, %rdi
+    int $0x80
+user_a_chmod_done:
     cmpq $0, rename_cold_mode(%rip)
     jne user_a_truncate_cold_boot
     /* truncate is OS_ROOT-only, rejects unsafe/busy targets and frees a multi-cluster chain. */
@@ -1782,6 +1899,8 @@ probe_path:
     .asciz "PROBE.TXT"
 read_only_path:
     .asciz "READONLY.TXT"
+chmod_path:
+    .asciz "CHMOD.TXT"
 persist_path:
     .asciz "PERSIST.TXT"
 nested_persist_path:

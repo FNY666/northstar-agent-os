@@ -169,8 +169,13 @@ def send_char(char):
             input_event("shift", True), input_event(char.lower(), True),
             input_event(char.lower(), False), input_event("shift", False)]})
         time.sleep(0.003)
+    elif char == "+":
+        qmp("input-send-event", {"events": [
+            input_event("shift", True), input_event("equal", True),
+            input_event("equal", False), input_event("shift", False)]})
+        time.sleep(0.003)
     else:
-        send_key({".": "dot", "/": "slash"}.get(char, char))
+        send_key({".": "dot", "/": "slash", "-": "minus"}.get(char, char))
 
 def type_text(text):
     for char in text:
@@ -203,7 +208,7 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("cp\n")
@@ -217,7 +222,33 @@ try:
     type_text("truncate\n")
     cursor, _ = wait_for(b"usage: truncate PATH (closed writable FAT16 8.3 file)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
-
+    type_text("chmod\n")
+    cursor, _ = wait_for(b"usage: chmod +w|-w PATH (closed FAT16 8.3 file)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write CHMOD.TXT frozen\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("chmod -w CHMOD.TXT\n")
+    cursor, _ = wait_for(b"file made read-only", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("append CHMOD.TXT x\n")
+    cursor, _ = wait_for(b"error: FAT16 path is read-only", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat CHMOD.TXT\n")
+    cursor, _ = wait_for(b"frozen\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("chmod +w CHMOD.TXT\n")
+    cursor, _ = wait_for(b"file made writable", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("append CHMOD.TXT tail\n")
+    cursor, _ = wait_for(b"text appended", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("chmod -w CHMOD.TXT\n")
+    cursor, _ = wait_for(b"file made read-only", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat CHMOD.TXT\n")
+    cursor, _ = wait_for(b"frozentail\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("list\n")
     cursor, listing_output = wait_for(b"README.TXT", cursor)
     listing = listing_output[:cursor]
@@ -478,11 +509,11 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
+        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
-        b"file created and text written", b"file copied", b"text appended", b"file truncated", b"file size: 0", persistence_text.encode(),
-        b"usage: append FILE TEXT", b"usage: truncate PATH", b"error: truncate requires a regular file", b"error: path is a directory; rm removes files only",
+        b"file created and text written", b"file copied", b"text appended", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(),
+        b"usage: append FILE TEXT", b"usage: truncate PATH", b"usage: chmod +w|-w PATH", b"error: truncate requires a regular file", b"error: path is a directory; rm removes files only",
         b"error: destination already exists; it was not changed",
         b"error: file already exists; it was not changed",
         b"directory created", b"file moved", b"file removed", b"directory removed",
@@ -510,7 +541,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/write/append/truncate, append/truncate errors and cold-reboot persistence, mkdir/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -553,6 +584,15 @@ try:
     type_text("cat WORK/ARCHIVE/PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("append CHMOD.TXT no\n")
+    cursor, _ = wait_for(b"error: FAT16 path is read-only", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat CHMOD.TXT\n")
+    cursor, _ = wait_for(b"frozentail\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("chmod +w CHMOD.TXT\n")
+    cursor, _ = wait_for(b"file made writable", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     if b"NORTHSTAR_KERNEL_FAIL" in reboot_output or b"NORTHSTAR_KERNEL_PANIC" in reboot_output:
         raise RuntimeError("kernel failure appeared during the persistent-disk cold reboot")
@@ -734,7 +774,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

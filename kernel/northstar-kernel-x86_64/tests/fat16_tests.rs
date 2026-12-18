@@ -885,6 +885,87 @@ fn creates_and_appends_a_file_across_clusters_without_changing_siblings() {
 }
 
 #[test]
+fn chmod_toggles_only_the_readonly_bit_and_preserves_file_contents() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let before = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    let mut original = vec![0; before.len()];
+    assert_eq!(
+        volume.read_file_at(&mut disk, before, 0, &mut original),
+        Ok(original.len())
+    );
+
+    volume
+        .set_file_readonly(&mut disk, "INIT.ELF", true)
+        .unwrap();
+    assert_eq!(disk.sectors[&ROOT_START][11], 0x21);
+    assert_eq!(
+        volume.open_file_for_append(&mut disk, "INIT.ELF"),
+        Err(Error::ReadOnly)
+    );
+    disk.clear_requests();
+    volume
+        .set_file_readonly(&mut disk, "INIT.ELF", true)
+        .unwrap();
+    assert!(disk.writes.is_empty(), "an idempotent chmod must not write");
+
+    volume
+        .set_file_readonly(&mut disk, "INIT.ELF", false)
+        .unwrap();
+    assert_eq!(disk.sectors[&ROOT_START][11], 0x20);
+    let reopened = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    let mut readback = vec![0; reopened.len()];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut readback),
+        Ok(readback.len())
+    );
+    assert_eq!(readback, original);
+    assert!(volume.open_file_for_append(&mut disk, "INIT.ELF").is_ok());
+    assert_eq!(disk.fat_value(0, 2), disk.fat_value(1, 2));
+    assert_eq!(disk.fat_value(0, 3), disk.fat_value(1, 3));
+}
+
+#[test]
+fn chmod_rejects_directories_special_entries_and_invalid_paths_without_writes() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    disk.set_root_entry_at(2, b"SYSTEM  TXT", 0x24, 0, 0);
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+    assert_eq!(
+        volume.set_file_readonly(&mut disk, "WEB", true),
+        Err(Error::IsDirectory)
+    );
+    assert_eq!(
+        volume.set_file_readonly(&mut disk, "SYSTEM.TXT", true),
+        Err(Error::UnsupportedOperation)
+    );
+    assert_eq!(
+        volume.set_file_readonly(&mut disk, "MISSING.TXT", true),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.set_file_readonly(&mut disk, "../INIT.ELF", true),
+        Err(Error::InvalidPath)
+    );
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
+fn chmod_restores_the_directory_sector_when_the_attribute_write_fails() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let original = disk.sectors[&ROOT_START];
+    disk.fail_write_once_lba = Some(ROOT_START);
+    assert_eq!(
+        volume.set_file_readonly(&mut disk, "INIT.ELF", true),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(disk.sectors[&ROOT_START], original);
+    assert_eq!(disk.sectors[&ROOT_START][11], 0x20);
+}
+
+#[test]
 fn truncates_a_multicluster_file_preserves_its_entry_and_reuses_its_clusters() {
     let mut disk = MemoryDisk::new();
     let volume = mounted(&mut disk);

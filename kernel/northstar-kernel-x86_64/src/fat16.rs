@@ -747,6 +747,52 @@ impl Volume {
         Ok(())
     }
 
+    /// Set or clear the FAT16 read-only bit on an existing regular file.
+    /// All other directory metadata and the file's cluster chain remain unchanged.
+    pub fn set_file_readonly<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+        readonly: bool,
+    ) -> Result<(), Error<D::Error>> {
+        let file = self.open_file(device, path)?;
+        let mut original_directory = [0u8; SECTOR_SIZE];
+        self.read_checked(device, file.directory_lba, &mut original_directory)?;
+        let offset = usize::from(file.directory_offset);
+        if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let entry = &original_directory[offset..offset + 32];
+        if entry[0] == 0
+            || entry[0] == 0xe5
+            || entry[11] & 0x1c != 0
+            || &entry[..11] != &file.short_name
+            || read_u16(entry, 26) != file.start_cluster
+            || read_u32(entry, 28) != file.size
+        {
+            return Err(if entry[11] & 0x10 != 0 {
+                Error::IsDirectory
+            } else {
+                Error::UnsupportedOperation
+            });
+        }
+
+        let mut updated_directory = original_directory;
+        if readonly {
+            updated_directory[offset + 11] |= 0x01;
+        } else {
+            updated_directory[offset + 11] &= !0x01;
+        }
+        if updated_directory == original_directory {
+            return Ok(());
+        }
+        if let Err(error) = self.write_checked(device, file.directory_lba, &updated_directory) {
+            let _ = self.write_checked(device, file.directory_lba, &original_directory);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Remove one empty short-name directory after validating its full FAT chain and ownership.
     /// The root itself is not a valid target. The entry is hidden before the chain is freed;
     /// on a media-write error, the original chain is restored before restoring the entry.

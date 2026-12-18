@@ -863,6 +863,48 @@ format_status:
     jmp shell_prompt
 
 check_fileop_prefix:
+check_chmod_prefix:
+    cmpq $5, %r12
+    jb check_truncate_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq chmod_literal(%rip), %rsi
+    movq $5, %rcx
+    repe cmpsb
+    jne check_truncate_prefix
+    cmpq $5, %r12
+    je chmod_usage
+    cmpb $' ', input_buffer+5(%rip)
+    jne unknown_command
+    cmpq $10, %r12
+    jb chmod_usage
+    cmpb $'w', input_buffer+7(%rip)
+    jne chmod_usage
+    cmpb $' ', input_buffer+8(%rip)
+    jne chmod_usage
+    cmpb $'+', input_buffer+6(%rip)
+    je chmod_make_writable
+    cmpb $'-', input_buffer+6(%rip)
+    jne chmod_usage
+    movq $1, %rsi
+    jmp chmod_invoke
+chmod_make_writable:
+    xorq %rsi, %rsi
+chmod_invoke:
+    leaq input_buffer+9(%rip), %r13
+    movq %r12, %rcx
+    subq $9, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    jne chmod_path_ready
+    jmp chmod_usage
+chmod_path_ready:
+    movq $51, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz chmod_success
+    jmp fileop_failed
 check_truncate_prefix:
     cmpq $8, %r12
     jb check_mkdir_prefix
@@ -1023,6 +1065,23 @@ check_mv_prefix:
     jz mv_success
     jmp fileop_failed
 
+chmod_success:
+    cmpq $0, %rsi
+    jne chmod_readonly_success
+    leaq chmod_writable_success_text(%rip), %rdi
+    movq $chmod_writable_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+chmod_readonly_success:
+    leaq chmod_readonly_success_text(%rip), %rdi
+    movq $chmod_readonly_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+chmod_usage:
+    leaq chmod_usage_text(%rip), %rdi
+    movq $chmod_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 mkdir_success:
     leaq mkdir_success_text(%rip), %rdi
     movq $mkdir_success_text_len, %rsi
@@ -1770,8 +1829,10 @@ mv_literal:
     .ascii "mv"
 truncate_literal:
     .ascii "truncate"
+chmod_literal:
+    .ascii "chmod"
 help_text:
-    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
@@ -1780,6 +1841,7 @@ help_text_rest:
     .ascii "write creates a new FAT16 8.3 file in the root or an existing subdirectory and never overwrites; each input line is limited to 640 bytes.\r\n"
     .ascii "append adds text to an existing writable FAT16 8.3 file, including nested paths; it never creates or replaces a file.\r\n"
     .ascii "truncate empties a closed writable FAT16 8.3 file in place, preserving its directory entry and freeing its cluster chain.\r\n"
+    .ascii "chmod +w/-w toggles the FAT16 read-only flag on a closed regular file without changing its data or other metadata.\r\n"
     .ascii "cp streams FAT16 files up to 61440 bytes between 8.3 paths; the destination must not exist, and partial copies are removed on failure.\r\n"
     .ascii "mkdir, rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
@@ -1801,6 +1863,15 @@ append_too_large_text:
 .set append_too_large_text_len, .-append_too_large_text
 truncate_success_text:
     .ascii "file truncated\r\n"
+chmod_writable_success_text:
+    .ascii "file made writable\r\n"
+.set chmod_writable_success_text_len, .-chmod_writable_success_text
+chmod_readonly_success_text:
+    .ascii "file made read-only\r\n"
+.set chmod_readonly_success_text_len, .-chmod_readonly_success_text
+chmod_usage_text:
+    .ascii "usage: chmod +w|-w PATH (closed FAT16 8.3 file)\r\n"
+.set chmod_usage_text_len, .-chmod_usage_text
 .set truncate_success_text_len, .-truncate_success_text
 truncate_usage_text:
     .ascii "usage: truncate PATH (closed writable FAT16 8.3 file)\r\n"
