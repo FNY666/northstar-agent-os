@@ -1719,6 +1719,110 @@ mod tests {
     }
 
     #[test]
+    fn malicious_cpl3_delete_capability_fuzz_is_fail_closed() {
+        let mut kernel = Kernel::boot();
+        let attacker_a = create_running_skill(&mut kernel);
+        let attacker_b = create_running_skill(&mut kernel);
+        let parent = match dispatch_root(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: attacker_a,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xDE1E7E,
+                rights: CapabilityRights::READ,
+                remaining_uses: u32::MAX,
+                expires_at_step: None,
+                parent: None,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::CapabilityIssued(handle) => handle,
+            other => panic!("unexpected parent reply: {other:?}"),
+        };
+        let child = match dispatch_root(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: attacker_b,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xDE1E7E,
+                rights: CapabilityRights::READ,
+                remaining_uses: u32::MAX,
+                expires_at_step: None,
+                parent: Some(parent),
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::CapabilityIssued(handle) => handle,
+            other => panic!("unexpected child reply: {other:?}"),
+        };
+
+        // Fixed-seed xorshift64* gives reproducible fuzz cases without an
+        // allocator or external fuzzing crate in the freestanding core.
+        let mut state = 0xD311_E7E5_AFE5_2026u64;
+        let mut denied = 0usize;
+        for iteration in 0..200 {
+            state ^= state << 7;
+            state ^= state >> 9;
+            state ^= state << 8;
+            let caller = if iteration & 1 == 0 {
+                attacker_a
+            } else {
+                attacker_b
+            };
+            let raw_handle = match iteration {
+                0 => 0,
+                1 => parent.get(),
+                2 => child.get(),
+                3 => u32::MAX,
+                _ => state as u32,
+            };
+            let handle = CapabilityHandle::from_raw(raw_handle)
+                .unwrap_or(CapabilityHandle::from_raw(1).unwrap());
+            assert_eq!(
+                kernel.dispatch(
+                    SyscallContext::from_kernel_current_task(caller),
+                    Syscall::DeleteCapability { handle },
+                ),
+                Err(KernelError::PermissionDenied),
+                "iteration={iteration} caller={} raw_handle={raw_handle}",
+                caller.get()
+            );
+            denied += 1;
+        }
+        assert_eq!(denied, 200);
+
+        // Prove the attack sequence did not mutate the lineage. Root can
+        // delete the parent, while the existing child remains consumable.
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::DeleteCapability { handle: parent },),
+            Ok(KernelReply::CapabilityRevoked(parent))
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker_b),
+                Syscall::ConsumeCapability {
+                    handle: child,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Ok(KernelReply::CapabilityConsumed(child))
+        );
+        let denied_delete_audits = kernel
+            .audit_records()
+            .filter(|record| {
+                record.operation == Operation::RevokeCapability
+                    && record.outcome == Outcome::Denied
+                    && (record.actor_task == Some(attacker_a)
+                        || record.actor_task == Some(attacker_b))
+            })
+            .count();
+        assert_eq!(denied_delete_audits, 200);
+    }
+
+    #[test]
     fn root_cannot_be_terminated_and_failed_operations_do_not_partially_mutate() {
         let mut kernel = Kernel::boot();
         let before_count = kernel.task_count();
