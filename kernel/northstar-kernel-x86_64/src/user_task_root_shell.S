@@ -187,14 +187,14 @@ check_basic_commands:
     je list_root
 check_list_path:
     cmpq $5, %r12
-    jb check_dhcp_command
+    jb check_stat_command
     leaq input_buffer(%rip), %rdi
     leaq list_literal(%rip), %rsi
     movq $4, %rcx
     repe cmpsb
-    jne check_dhcp_command
+    jne check_stat_command
     cmpb $' ', input_buffer+4(%rip)
-    jne check_dhcp_command
+    jne check_stat_command
     cmpq $6, %r12
     jb list_usage
     movq %r12, %r14
@@ -209,6 +209,189 @@ check_list_path:
 list_root:
     leaq list_root_path(%rip), %r12
     jmp list_files
+check_stat_command:
+    cmpq $4, %r12
+    jb check_dhcp_command
+    leaq input_buffer(%rip), %rdi
+    leaq stat_literal(%rip), %rsi
+    movq $4, %rcx
+    repe cmpsb
+    jne check_dhcp_command
+    cmpq $4, %r12
+    je stat_usage
+    cmpb $' ', input_buffer+4(%rip)
+    jne unknown_command
+    cmpq $5, %r12
+    jbe stat_usage
+    leaq input_buffer+5(%rip), %r13
+    leaq input_buffer(%rip), %r14
+    addq %r12, %r14
+    movq %r14, %rax
+    subq %r13, %rax
+    cmpq $51, %rax
+    ja filename_too_long
+    xorq %rbx, %rbx
+    xorq %r9, %r9
+    movq %r13, %r15
+stat_scan_path:
+    cmpq %r14, %r15
+    jae stat_path_scanned
+    movb (%r15), %al
+    cmpb $' ', %al
+    je stat_usage
+    cmpb $'/', %al
+    jne stat_scan_next
+    movq %r15, %rbx
+    incq %r9
+    cmpq $3, %r9
+    ja stat_usage
+stat_scan_next:
+    incq %r15
+    jmp stat_scan_path
+stat_path_scanned:
+    testq %rbx, %rbx
+    jz stat_root_parent
+    cmpq %r13, %rbx
+    je stat_usage
+    leaq 1(%rbx), %r15
+    cmpq %r14, %r15
+    jae stat_usage
+    movb $0, (%rbx)
+    movq %r13, %r8
+    jmp stat_leaf_ready
+stat_root_parent:
+    movq %r13, %r15
+    leaq list_root_path(%rip), %r8
+stat_leaf_ready:
+    movq %r14, %rax
+    subq %r15, %rax
+    testq %rax, %rax
+    jz stat_usage
+    cmpq $12, %rax
+    ja filename_too_long
+    xorq %r13, %r13
+stat_read_page:
+    movq $44, %rax
+    movq %r8, %rdi
+    leaq root_names(%rip), %rsi
+    movq $32, %rdx
+    movq %r13, %rcx
+    int $0x80
+    testq %rax, %rax
+    js stat_read_error
+    movq %rax, %r14
+    movq %rcx, %r13
+    testq %r14, %r14
+    jz file_not_found
+    xorq %r12, %r12
+stat_check_entry:
+    cmpq %r14, %r12
+    jae stat_read_page
+    leaq root_names(%rip), %rbx
+    movq %r12, %rax
+    shlq $4, %rax
+    addq %rax, %rbx
+    leaq list_name_buffer(%rip), %rdi
+    xorq %r11, %r11
+    xorq %r10, %r10
+stat_base_name:
+    cmpq $8, %r10
+    je stat_extension
+    movb (%rbx,%r10), %al
+    cmpb $' ', %al
+    je stat_extension
+    movb %al, (%rdi,%r11)
+    incq %r10
+    incq %r11
+    jmp stat_base_name
+stat_extension:
+    cmpb $' ', 8(%rbx)
+    je stat_name_built
+    movb $'.', (%rdi,%r11)
+    incq %r11
+    movq $8, %r10
+stat_extension_chars:
+    cmpq $11, %r10
+    je stat_name_built
+    movb (%rbx,%r10), %al
+    cmpb $' ', %al
+    je stat_name_built
+    movb %al, (%rdi,%r11)
+    incq %r10
+    incq %r11
+    jmp stat_extension_chars
+stat_name_built:
+    movb $0, (%rdi,%r11)
+    xorq %r10, %r10
+stat_compare_name:
+    movb (%r15,%r10), %al
+    movb (%rdi,%r10), %dl
+    testb %al, %al
+    jz stat_compare_end
+    cmpb $'a', %al
+    jb stat_compare_case_done
+    cmpb $'z', %al
+    ja stat_compare_case_done
+    subb $32, %al
+stat_compare_case_done:
+    cmpb %dl, %al
+    jne stat_next_entry
+    incq %r10
+    jmp stat_compare_name
+stat_compare_end:
+    testb %dl, %dl
+    jne stat_next_entry
+    jmp stat_found
+stat_next_entry:
+    incq %r12
+    jmp stat_check_entry
+stat_found:
+    testb $0x10, 11(%rbx)
+    jnz stat_directory_result
+    movl 12(%rbx), %r12d
+    leaq stat_size_prefix(%rip), %rdi
+    movq $stat_size_prefix_len, %rsi
+    call tty_write
+    leaq stat_number_buffer+12(%rip), %rdi
+    movb $'\n', -1(%rdi)
+    movb $'\r', -2(%rdi)
+    leaq stat_number_buffer+10(%rip), %rdi
+    movq %r12, %rax
+    movq $10, %r10
+stat_format_size:
+    xorq %rdx, %rdx
+    divq %r10
+    addb $'0', %dl
+    decq %rdi
+    movb %dl, (%rdi)
+    testq %rax, %rax
+    jne stat_format_size
+    leaq stat_number_buffer+12(%rip), %rsi
+    subq %rdi, %rsi
+    call tty_write
+    jmp shell_prompt
+stat_directory_result:
+    leaq stat_directory_text(%rip), %rdi
+    movq $stat_directory_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+stat_usage:
+    leaq stat_usage_text(%rip), %rdi
+    movq $stat_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+stat_read_error:
+    cmpq $-2, %rax
+    je file_not_found
+    cmpq $-20, %rax
+    je list_not_directory
+    cmpq $-22, %rax
+    je invalid_filename
+    cmpq $-36, %rax
+    je filename_too_long
+    cmpq $-7, %rax
+    je list_too_many_entries
+    jmp list_failed
 check_dhcp_command:
     cmpq $4, %r12
     jne check_route_command
@@ -1420,6 +1603,8 @@ list_literal:
     .ascii "list"
 list_root_path:
     .byte 0
+stat_literal:
+    .ascii "stat"
 cat_literal:
     .ascii "cat"
 write_literal:
@@ -1453,7 +1638,7 @@ rm_literal:
 mv_literal:
     .ascii "mv"
 help_text:
-    .ascii "Commands: help, list [PATH], cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
@@ -1462,7 +1647,8 @@ help_text_rest:
     .ascii "write creates a new FAT16 8.3 file in the root or an existing subdirectory and never overwrites; each input line is limited to 640 bytes.\r\n"
     .ascii "cp streams FAT16 files up to 61440 bytes between 8.3 paths; the destination must not exist, and partial copies are removed on failure.\r\n"
     .ascii "mkdir, rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
-    .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); run launches an ELF.\r\n"
+    .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
+    .ascii "run launches an ELF.\r\n"
 .set help_text_rest_len, .-help_text_rest
 child_status_prefix:
     .ascii "child exit code: "
@@ -1550,6 +1736,15 @@ input_error_text:
 list_error_text:
     .ascii "error: FAT16 directory listing failed\r\n"
 .set list_error_text_len, .-list_error_text
+stat_usage_text:
+    .ascii "usage: stat PATH (FAT16 8.3 file or directory path)\r\n"
+.set stat_usage_text_len, .-stat_usage_text
+stat_directory_text:
+    .ascii "directory\r\n"
+.set stat_directory_text_len, .-stat_directory_text
+stat_size_prefix:
+    .ascii "file size: "
+.set stat_size_prefix_len, .-stat_size_prefix
 list_usage_text:
     .ascii "usage: list [PATH] (FAT16 8.3 directory path)\r\n"
 .set list_usage_text_len, .-list_usage_text
@@ -1775,6 +1970,8 @@ root_names:
     .skip 32 * 16
 list_name_buffer:
     .skip 16
+stat_number_buffer:
+    .skip 12
 cat_buffer:
     .skip 512
 cp_buffer:
