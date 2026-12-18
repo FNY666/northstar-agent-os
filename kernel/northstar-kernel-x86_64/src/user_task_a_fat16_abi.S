@@ -635,7 +635,13 @@ user_a_after_truncate_tests:
     cmpq $-14, %rax
     jne user_a_unexpected_return
 
-    /* Read the 40-byte probe in two pieces, including sector-safe offsets. */
+    /* Absolute seek supports rereads, rejects out-of-range offsets without moving, and permits EOF. */
+    movq $55, %rax
+    movq %r12, %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movq $11, %rax
     movq %r12, %rdi
     leaq user_buffer(%rip), %rsi
@@ -649,13 +655,56 @@ user_a_after_truncate_tests:
     cld
     repe cmpsb
     jne user_a_unexpected_return
-
+    movq $55, %rax
+    movq %r12, %rdi
+    movq $2, %rsi
+    int $0x80
+    cmpq $2, %rax
+    jne user_a_unexpected_return
+    movq $11, %rax
+    movq %r12, %rdi
+    leaq user_buffer+8(%rip), %rsi
+    movq $5, %rdx
+    int $0x80
+    cmpq $5, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer+8(%rip), %rdi
+    leaq probe_text+2(%rip), %rsi
+    movq $5, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $55, %rax
+    movq %r12, %rdi
+    movq $41, %rsi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $55, %rax
+    movq %r12, %rdi
+    movq $-1, %rsi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
     movq $11, %rax
     movq %r12, %rdi
     leaq user_buffer+7(%rip), %rsi
-    movq $33, %rdx
+    movq $1, %rdx
     int $0x80
-    cmpq $33, %rax
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer+7(%rip), %rdi
+    leaq probe_text+7(%rip), %rsi
+    movq $1, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $11, %rax
+    movq %r12, %rdi
+    leaq user_buffer+8(%rip), %rsi
+    movq $32, %rdx
+    int $0x80
+    cmpq $32, %rax
     jne user_a_unexpected_return
     leaq user_buffer(%rip), %rdi
     leaq probe_text(%rip), %rsi
@@ -663,7 +712,12 @@ user_a_after_truncate_tests:
     cld
     repe cmpsb
     jne user_a_unexpected_return
-
+    movq $55, %rax
+    movq %r12, %rdi
+    movq $40, %rsi
+    int $0x80
+    cmpq $40, %rax
+    jne user_a_unexpected_return
     /* A read exactly at EOF returns zero without changing the buffer. */
     movq $11, %rax
     movq %r12, %rdi
@@ -671,6 +725,12 @@ user_a_after_truncate_tests:
     movq $1, %rdx
     int $0x80
     testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $55, %rax
+    movq $99, %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    cmpq $-9, %rax
     jne user_a_unexpected_return
 
     /* RAX=48 renames or moves only closed regular files; it never replaces. */
@@ -903,6 +963,13 @@ user_a_after_rename_persistence:
     leaq write_path(%rip), %rdi
     int $0x80
     cmpq $-17, %rax
+    jne user_a_unexpected_return
+
+    movq $55, %rax
+    movq %r13, %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    cmpq $-13, %rax
     jne user_a_unexpected_return
 
     /* Read-only descriptors, invalid pointers, and oversized writes are denied. */
@@ -1911,6 +1978,9 @@ user_a_write_test_done:
     jne user_a_unexpected_return
 
     /* Report only after contents, EOF, capacity, close/reuse and errors pass. */
+    movq $1, %rax
+    movq $74, %rdi
+    int $0x80
     movq $1, %rax
     movq $51, %rdi
     int $0x80

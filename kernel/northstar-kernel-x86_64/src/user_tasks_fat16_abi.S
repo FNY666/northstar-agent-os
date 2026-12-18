@@ -30,6 +30,12 @@ user_b_image_start:
     jne user_b_unexpected_return
 
     /* A's opaque handle is not usable from task B; root-only ABI denies first. */
+    movq $55, %rax
+    movq %r12, %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    cmpq $-13, %rax
+    jne user_b_unexpected_return
     movq $11, %rax
     movq %r12, %rdi
     movabsq $0x401fe000, %rsi

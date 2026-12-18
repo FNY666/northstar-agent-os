@@ -101,6 +101,9 @@ impl FileTable {
         offset: usize,
     ) -> Result<(), TableError> {
         let entry = self.entry_mut(task_id, descriptor)?;
+        if entry.writable {
+            return Err(TableError::NotWritable);
+        }
         if offset > entry.file.len() {
             return Err(TableError::OffsetOutOfRange);
         }
