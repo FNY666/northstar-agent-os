@@ -222,7 +222,7 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"a full nested destination parent may grow to the 4096-entry scan limit.", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
@@ -253,6 +253,9 @@ try:
 
     type_text("append\n")
     cursor, _ = wait_for(b"usage: append FILE TEXT (existing writable FAT16 8.3 file; text is the rest of the line)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwrite\n")
+    cursor, _ = wait_for(b"usage: pwrite FILE OFFSET TEXT (existing writable FAT16 8.3 file; decimal byte offset)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("truncate\n")
@@ -289,6 +292,9 @@ try:
     cursor, _ = wait_for(b"file made read-only", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("append CHMOD.TXT x\n")
+    cursor, _ = wait_for(b"error: FAT16 path is read-only", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwrite CHMOD.TXT 0 x\n")
     cursor, _ = wait_for(b"error: FAT16 path is read-only", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat CHMOD.TXT\n")
@@ -459,6 +465,20 @@ try:
     cursor, _ = wait_for(b"text appended", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     persistence_text += "tail"
+    type_text("pwrite PERSIST1.TXT 5 DATA \n")
+    cursor, _ = wait_for(b"positioned write completed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    persistence_text = persistence_text[:5] + "DATA " + persistence_text[10:]
+    type_text(f"pwrite PERSIST1.TXT {len(persistence_text)} x\n")
+    cursor, _ = wait_for(b"positioned write completed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    persistence_text += "x"
+    type_text(f"pwrite PERSIST1.TXT {len(persistence_text) + 1} X\n")
+    cursor, _ = wait_for(b"error: positioned write cannot create a file hole", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwrite PERSIST1.TXT bad X\n")
+    cursor, _ = wait_for(b"error: offset must be decimal and no greater than 61440", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
@@ -741,12 +761,12 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
+        b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
         b"FAT16 data: ",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
-        b"file created and text written", b"empty file created", b"usage: touch PATH", b"error: path already exists; touch creates new files only", b"file copied", b"directory tree copied", b"error: recursive copy failed; partial destination may remain after a media-write failure", b"text appended", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(), b"root-copy", b"nested-copy",
-        b"usage: append FILE TEXT", b"usage: truncate PATH", b"usage: chmod +w|-w PATH", b"error: truncate requires a regular file", b"error: path is a directory; rm removes files only",
+        b"file created and text written", b"empty file created", b"usage: touch PATH", b"error: path already exists; touch creates new files only", b"file copied", b"directory tree copied", b"error: recursive copy failed; partial destination may remain after a media-write failure", b"text appended", b"positioned write completed", b"error: positioned write cannot create a file hole", b"error: offset must be decimal and no greater than 61440", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(), b"root-copy", b"nested-copy",
+        b"usage: append FILE TEXT", b"usage: pwrite FILE OFFSET TEXT", b"usage: truncate PATH", b"usage: chmod +w|-w PATH", b"error: truncate requires a regular file", b"error: path is a directory; rm removes files only",
         b"error: destination already exists; it was not changed",
         b"error: file already exists; it was not changed",
         b"directory created", b"path moved", b"file removed", b"directory removed",
@@ -776,7 +796,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/df capacity and allocation-release deltas/list/stat root+nested/40-entry paging/cat/cp/cp-r nested-tree copy/readback/no-overwrite/self-nesting rejection, multi-cluster directory growth/copy, touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/df capacity and allocation-release deltas/list/stat root+nested/40-entry paging/cat/cp/cp-r nested-tree copy/readback/no-overwrite/self-nesting rejection, multi-cluster directory growth/copy, touch empty files/write/append/pwrite overwrite+EOF extension+hole rejection/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -1096,7 +1116,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

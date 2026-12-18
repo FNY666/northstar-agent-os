@@ -791,12 +791,12 @@ cat_eof:
     jmp shell_prompt
 check_append_prefix:
     cmpq $6, %r12
-    jb check_touch_prefix
+    jb check_pwrite_prefix
     leaq input_buffer(%rip), %rdi
     leaq append_literal(%rip), %rsi
     movq $6, %rcx
     repe cmpsb
-    jne check_touch_prefix
+    jne check_pwrite_prefix
     cmpq $6, %r12
     je append_usage
     cmpb $' ', input_buffer+6(%rip)
@@ -841,6 +841,127 @@ check_append_prefix:
     js append_close_failed
     leaq append_success_text(%rip), %rdi
     movq $append_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+check_pwrite_prefix:
+    cmpq $6, %r12
+    jb check_touch_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq pwrite_literal(%rip), %rsi
+    movq $6, %rcx
+    repe cmpsb
+    jne check_touch_prefix
+    cmpq $6, %r12
+    je pwrite_usage
+    cmpb $' ', input_buffer+6(%rip)
+    jne unknown_command
+    cmpq $10, %r12
+    jb pwrite_usage
+    leaq input_buffer+7(%rip), %r13
+    movq %r12, %rcx
+    subq $7, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    jne pwrite_usage
+    leaq -1(%rdi), %rax
+    cmpq %r13, %rax
+    je pwrite_usage
+    movb $0, -1(%rdi)
+    xorq %r14, %r14
+    xorq %r10, %r10
+pwrite_parse_offset:
+    movb (%rdi), %al
+    cmpb $' ', %al
+    je pwrite_offset_ready
+    testb %al, %al
+    jz pwrite_usage
+    cmpb $'0', %al
+    jb pwrite_invalid_offset
+    cmpb $'9', %al
+    ja pwrite_invalid_offset
+    subb $'0', %al
+    movzbq %al, %rax
+    imulq $10, %r14, %r14
+    jo pwrite_invalid_offset
+    addq %rax, %r14
+    cmpq $61440, %r14
+    ja pwrite_invalid_offset
+    incq %r10
+    incq %rdi
+    jmp pwrite_parse_offset
+pwrite_offset_ready:
+    testq %r10, %r10
+    jz pwrite_usage
+    incq %rdi
+    cmpb $0, (%rdi)
+    je pwrite_usage
+    movq %rdi, %r15
+    leaq input_buffer(%rip), %rax
+    addq %r12, %rax
+    movq %rax, %r9
+    subq %r15, %r9
+    movq $49, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    js pwrite_open_failed
+    movq %rax, %rbx
+    movq $58, %rax
+    movq %rbx, %rdi
+    movq %r14, %rsi
+    movq %r15, %rdx
+    movq %r9, %rcx
+    int $0x80
+    cmpq %r9, %rax
+    jne pwrite_write_failed
+    movq $12, %rax
+    movq %rbx, %rdi
+    int $0x80
+    testq %rax, %rax
+    js pwrite_close_failed
+    leaq pwrite_success_text(%rip), %rdi
+    movq $pwrite_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+pwrite_open_failed:
+    jmp fileop_failed
+pwrite_write_failed:
+    movq %rax, %r15
+    movq $12, %rax
+    movq %rbx, %rdi
+    int $0x80
+    cmpq $-22, %r15
+    je pwrite_hole
+    cmpq $-27, %r15
+    je pwrite_too_large
+    cmpq $-28, %r15
+    je fileop_no_space
+    movq %r15, %rax
+    jmp fileop_failed
+pwrite_close_failed:
+    leaq file_close_error_text(%rip), %rdi
+    movq $file_close_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+pwrite_hole:
+    leaq pwrite_hole_text(%rip), %rdi
+    movq $pwrite_hole_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+pwrite_too_large:
+    leaq pwrite_too_large_text(%rip), %rdi
+    movq $pwrite_too_large_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+pwrite_usage:
+    leaq pwrite_usage_text(%rip), %rdi
+    movq $pwrite_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+pwrite_invalid_offset:
+    leaq pwrite_invalid_offset_text(%rip), %rdi
+    movq $pwrite_invalid_offset_text_len, %rsi
     call tty_write
     jmp shell_prompt
 check_touch_prefix:
@@ -2093,6 +2214,8 @@ cat_literal:
     .ascii "cat"
 append_literal:
     .ascii "append"
+pwrite_literal:
+    .ascii "pwrite"
 write_literal:
     .ascii "write"
 ping_literal:
@@ -2130,7 +2253,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
 .set help_text_command_len, .-help_text
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
@@ -2143,6 +2266,7 @@ help_text_rest_2:
     .ascii "touch creates a new empty FAT16 8.3 file in the root or an existing subdirectory; it never overwrites an existing file.\r\n"
     .ascii "write creates a new FAT16 8.3 file in the root or an existing subdirectory and never overwrites; each input line is limited to 640 bytes.\r\n"
     .ascii "append adds text to an existing writable FAT16 8.3 file, including nested paths; it never creates or replaces a file.\r\n"
+    .ascii "pwrite overwrites or extends an existing writable FAT16 8.3 file at a decimal byte offset (0..EOF); it cannot create holes.\r\n"
 .set help_text_rest_2_len, .-help_text_rest_2
 help_text_rest_3:
     .ascii "truncate empties a closed writable FAT16 8.3 file in place, preserving its directory entry and freeing its cluster chain.\r\n"
@@ -2169,6 +2293,21 @@ append_success_text:
 append_usage_text:
     .ascii "usage: append FILE TEXT (existing writable FAT16 8.3 file; text is the rest of the line)\r\n"
 .set append_usage_text_len, .-append_usage_text
+pwrite_success_text:
+    .ascii "positioned write completed\r\n"
+.set pwrite_success_text_len, .-pwrite_success_text
+pwrite_usage_text:
+    .ascii "usage: pwrite FILE OFFSET TEXT (existing writable FAT16 8.3 file; decimal byte offset)\r\n"
+.set pwrite_usage_text_len, .-pwrite_usage_text
+pwrite_invalid_offset_text:
+    .ascii "error: offset must be decimal and no greater than 61440\r\n"
+.set pwrite_invalid_offset_text_len, .-pwrite_invalid_offset_text
+pwrite_hole_text:
+    .ascii "error: positioned write cannot create a file hole\r\n"
+.set pwrite_hole_text_len, .-pwrite_hole_text
+pwrite_too_large_text:
+    .ascii "error: positioned write exceeds the FAT16 file limit; file unchanged\r\n"
+.set pwrite_too_large_text_len, .-pwrite_too_large_text
 append_too_large_text:
     .ascii "error: append exceeds FAT16 file limit; file unchanged\r\n"
 .set append_too_large_text_len, .-append_too_large_text
