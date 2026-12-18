@@ -254,6 +254,8 @@ const ABI_NOT_DIRECTORY: i64 = -20;
 #[cfg(northstar_fat16_boot)]
 const ABI_DIRECTORY_NOT_EMPTY: i64 = -39;
 #[cfg(northstar_fat16_boot)]
+const ABI_DIRECTORY_CYCLE: i64 = -40;
+#[cfg(northstar_fat16_boot)]
 const ABI_IO_ERROR: i64 = -5;
 #[cfg(northstar_fat16_boot)]
 const ABI_EXEC_FORMAT: i64 = -8;
@@ -2339,6 +2341,7 @@ fn fat16_error_code(error: fat16::Error<AtaError>) -> i64 {
         fat16::Error::IsDirectory => ABI_IS_DIRECTORY,
         fat16::Error::NotDirectory => ABI_NOT_DIRECTORY,
         fat16::Error::DirectoryNotEmpty => ABI_DIRECTORY_NOT_EMPTY,
+        fat16::Error::DirectoryCycle => ABI_DIRECTORY_CYCLE,
         fat16::Error::FileTooLarge => ABI_FILE_TOO_LARGE,
         fat16::Error::DirectoryTooLarge => ABI_READ_TOO_LARGE,
         fat16::Error::DirectoryOutputTooSmall => ABI_READ_TOO_LARGE,
@@ -2826,16 +2829,18 @@ fn handle_fs_rename(index: usize, old_address: u64, new_address: u64) -> i64 {
         Ok(volume) => volume,
         Err(error) => return fat16_error_code(error),
     };
-    let file = match volume.open_file(&mut device, old_path) {
-        Ok(file) => file,
-        Err(error) => return fat16_error_code(error),
-    };
-    for runtime_index in 0..MAX_RUNTIME_TASKS {
-        if runtime_task(runtime_index).file_table.has_open_file(file) {
-            return ABI_BUSY;
+    match volume.open_file(&mut device, old_path) {
+        Ok(file) => {
+            for runtime_index in 0..MAX_RUNTIME_TASKS {
+                if runtime_task(runtime_index).file_table.has_open_file(file) {
+                    return ABI_BUSY;
+                }
+            }
         }
+        Err(fat16::Error::IsDirectory) => {}
+        Err(error) => return fat16_error_code(error),
     }
-    match volume.rename_file(&mut device, old_path, new_path) {
+    match volume.rename_path(&mut device, old_path, new_path) {
         Ok(()) => 0,
         Err(error) => fat16_error_code(error),
     }
@@ -4511,7 +4516,9 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 63) => {
             unsafe { addr_of_mut!(OBSERVED_FS_USER_UNLINK_NOSPACE).write(true) };
-            serial_write(b"NORTHSTAR_FS_USER_UNLINK_NOSPACE_OK task=2 freed_cluster=1 recreate_write=1\r\n");
+            serial_write(
+                b"NORTHSTAR_FS_USER_UNLINK_NOSPACE_OK task=2 freed_cluster=1 recreate_write=1\r\n",
+            );
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -7225,8 +7232,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
                 || addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read())
             && (!addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read()
                 || addr_of!(OBSERVED_FS_USER_UNLINK_NOSPACE).read())
-            && (addr_of!(OBSERVED_FS_RMDIR).read()
-                || addr_of!(OBSERVED_FS_RMDIR_COLD_BOOT).read())
+            && (addr_of!(OBSERVED_FS_RMDIR).read() || addr_of!(OBSERVED_FS_RMDIR_COLD_BOOT).read())
             && (!addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read()
                 || addr_of!(OBSERVED_FS_RMDIR_COLD_BOOT).read())
             && (addr_of!(OBSERVED_FS_REMOVE_TREE).read()

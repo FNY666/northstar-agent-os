@@ -71,6 +71,7 @@ pub enum Error<E> {
     DirectoryFull,
     NotDirectory,
     DirectoryNotEmpty,
+    DirectoryCycle,
     UnsupportedOperation,
     CrossLinked,
     Busy,
@@ -114,6 +115,7 @@ impl<E> Error<E> {
             Self::DirectoryFull => "DirectoryFull",
             Self::NotDirectory => "NotDirectory",
             Self::DirectoryNotEmpty => "DirectoryNotEmpty",
+            Self::DirectoryCycle => "DirectoryCycle",
             Self::UnsupportedOperation => "UnsupportedOperation",
             Self::CrossLinked => "CrossLinked",
             Self::Busy => "Busy",
@@ -1600,10 +1602,9 @@ impl Volume {
         Ok(())
     }
 
-    /// Rename a regular file in place or move it to another existing directory.
-    /// Moves preserve the complete directory metadata and file cluster chain, never
-    /// replace a target, and do not move directories or allocate clusters.
-    pub fn rename_file<D: SectorDevice>(
+    /// Rename a file or directory in place or move it to another existing directory.
+    /// Moves preserve metadata and cluster chains, never replace a target, and reject cycles.
+    pub fn rename_path<D: SectorDevice>(
         &self,
         device: &mut D,
         old_path: &str,
@@ -1619,7 +1620,20 @@ impl Volume {
         let (start_cluster, size, attributes, directory_lba, directory_offset) =
             self.find_entry_in_directory(device, old_parent, &old_name)?;
         if attributes & 0x10 != 0 {
-            return Err(Error::IsDirectory);
+            return self.rename_directory(
+                device,
+                &old_components[..old_count],
+                &new_components[..new_count],
+                old_parent,
+                new_parent,
+                old_name,
+                new_name,
+                start_cluster,
+                size,
+                attributes,
+                directory_lba,
+                directory_offset,
+            );
         }
         if attributes & 0x01 != 0 {
             return Err(Error::ReadOnly);
@@ -1762,6 +1776,238 @@ impl Volume {
             return Err(error);
         }
         Ok(())
+    }
+
+    fn rename_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        old_components: &[[u8; 11]],
+        new_components: &[[u8; 11]],
+        old_parent: DirectoryLocation,
+        new_parent: DirectoryLocation,
+        old_name: [u8; 11],
+        new_name: [u8; 11],
+        start_cluster: u16,
+        size: u32,
+        attributes: u8,
+        directory_lba: u32,
+        directory_offset: u16,
+    ) -> Result<(), Error<D::Error>> {
+        if attributes & 0x19 != 0x10 || attributes & 0xc0 != 0 || size != 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+        if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+            return Err(Error::InvalidStartCluster);
+        }
+
+        let checked_old_parent = self.resolve_directory_move_parent(
+            device,
+            &old_components[..old_components.len() - 1],
+            start_cluster,
+        )?;
+        let checked_new_parent = self.resolve_directory_move_parent(
+            device,
+            &new_components[..new_components.len() - 1],
+            start_cluster,
+        )?;
+        if checked_old_parent != old_parent || checked_new_parent != new_parent {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+        self.validate_directory_dots(device, old_parent, start_cluster, &chain)?;
+
+        let offset = usize::from(directory_offset);
+        if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut original_source = [0u8; SECTOR_SIZE];
+        self.read_checked(device, directory_lba, &mut original_source)?;
+        let source_entry = &original_source[offset..offset + 32];
+        if source_entry[0] == 0
+            || source_entry[0] == 0xe5
+            || source_entry[11] != attributes
+            || &source_entry[..11] != &old_name
+            || read_u16(source_entry, 26) != start_cluster
+            || read_u32(source_entry, 28) != size
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        if old_parent == new_parent && old_name == new_name {
+            return Ok(());
+        }
+        if old_parent == new_parent {
+            match self.find_entry_in_directory(device, old_parent, &new_name) {
+                Ok(_) => return Err(Error::FileExists),
+                Err(Error::FileNotFound) => {}
+                Err(error) => return Err(error),
+            }
+            let mut renamed_source = original_source;
+            renamed_source[offset..offset + 11].copy_from_slice(&new_name);
+            if let Err(error) = self.write_checked(device, directory_lba, &renamed_source) {
+                let _ = self.write_checked(device, directory_lba, &original_source);
+                return Err(error);
+            }
+            return Ok(());
+        }
+
+        match self.find_entry_in_directory(device, new_parent, &new_name) {
+            Ok(_) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let slot = self.find_creation_slot_with_growth(device, new_parent, new_name, 1)?;
+        if slot.lba == directory_lba
+            || slot
+                .following
+                .is_some_and(|(following_lba, _)| following_lba == directory_lba)
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+        let destination_offset = usize::from(slot.offset);
+        if destination_offset > SECTOR_SIZE - 32 || destination_offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut original_destination = [0u8; SECTOR_SIZE];
+        self.read_checked(device, slot.lba, &mut original_destination)?;
+        let destination_entry = &original_destination[destination_offset..destination_offset + 32];
+        if destination_entry[0] != 0 && destination_entry[0] != 0xe5 {
+            return Err(Error::FileExists);
+        }
+
+        let dotdot_lba = self.cluster_sector_lba(chain.clusters[0], 0)?;
+        if dotdot_lba == directory_lba || dotdot_lba == slot.lba {
+            return Err(Error::UnsupportedOperation);
+        }
+        let mut original_dotdot_sector = [0u8; SECTOR_SIZE];
+        self.read_checked(device, dotdot_lba, &mut original_dotdot_sector)?;
+        let mut dotdot_sector = original_dotdot_sector;
+        let new_parent_cluster = match new_parent {
+            DirectoryLocation::Root => 0,
+            DirectoryLocation::Cluster(cluster) => cluster,
+        };
+        dotdot_sector[32 + 26] = new_parent_cluster as u8;
+        dotdot_sector[32 + 27] = (new_parent_cluster >> 8) as u8;
+
+        let mut destination_sector = original_destination;
+        let mut separate_following = None;
+        if let Some((following_lba, following_offset)) = slot.following {
+            let following_offset = usize::from(following_offset);
+            if following_offset > SECTOR_SIZE - 32 || following_offset % 32 != 0 {
+                return Err(Error::InvalidGeometry);
+            }
+            if following_lba == directory_lba || following_lba == dotdot_lba {
+                return Err(Error::UnsupportedOperation);
+            }
+            if following_lba == slot.lba {
+                destination_sector[following_offset] = 0;
+                if let Err(error) = self.write_checked(device, slot.lba, &destination_sector) {
+                    let _ = self.write_checked(device, slot.lba, &original_destination);
+                    return Err(error);
+                }
+            } else {
+                let mut following_sector = [0u8; SECTOR_SIZE];
+                self.read_checked(device, following_lba, &mut following_sector)?;
+                let original_following = following_sector;
+                following_sector[following_offset] = 0;
+                if let Err(error) = self.write_checked(device, following_lba, &following_sector) {
+                    let _ = self.write_checked(device, following_lba, &original_following);
+                    return Err(error);
+                }
+                separate_following = Some((following_lba, original_following));
+            }
+        }
+
+        let mut deleted_source = original_source;
+        deleted_source[offset] = 0xe5;
+        if let Err(error) = self.write_checked(device, directory_lba, &deleted_source) {
+            let _ = self.write_checked(device, directory_lba, &original_source);
+            if slot.following.is_some_and(|(lba, _)| lba == slot.lba) {
+                let _ = self.write_checked(device, slot.lba, &original_destination);
+            } else if let Some((following_lba, original_following)) = separate_following {
+                let _ = self.write_checked(device, following_lba, &original_following);
+            }
+            return Err(error);
+        }
+
+        if let Err(error) = self.write_checked(device, dotdot_lba, &dotdot_sector) {
+            let dotdot_restored = self
+                .write_checked(device, dotdot_lba, &original_dotdot_sector)
+                .is_ok();
+            if dotdot_restored {
+                let _ = self.write_checked(device, directory_lba, &original_source);
+                if slot.following.is_some_and(|(lba, _)| lba == slot.lba) {
+                    let _ = self.write_checked(device, slot.lba, &original_destination);
+                } else if let Some((following_lba, original_following)) = separate_following {
+                    let _ = self.write_checked(device, following_lba, &original_following);
+                }
+            }
+            return Err(error);
+        }
+
+        let mut moved_entry = [0u8; 32];
+        moved_entry.copy_from_slice(&original_source[offset..offset + 32]);
+        moved_entry[..11].copy_from_slice(&new_name);
+        destination_sector[destination_offset..destination_offset + 32]
+            .copy_from_slice(&moved_entry);
+        if let Err(error) = self.write_checked(device, slot.lba, &destination_sector) {
+            let destination_restored = self
+                .write_checked(device, slot.lba, &original_destination)
+                .is_ok();
+            let mut can_restore_source = destination_restored;
+            if !can_restore_source {
+                let mut observed_destination = [0u8; SECTOR_SIZE];
+                if self
+                    .read_checked(device, slot.lba, &mut observed_destination)
+                    .is_ok()
+                {
+                    let observed_entry =
+                        &observed_destination[destination_offset..destination_offset + 32];
+                    let original_entry =
+                        &original_destination[destination_offset..destination_offset + 32];
+                    can_restore_source = observed_entry == original_entry;
+                }
+            }
+            if can_restore_source
+                && self
+                    .write_checked(device, dotdot_lba, &original_dotdot_sector)
+                    .is_ok()
+            {
+                let _ = self.write_checked(device, directory_lba, &original_source);
+                if let Some((following_lba, original_following)) = separate_following {
+                    let _ = self.write_checked(device, following_lba, &original_following);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn resolve_directory_move_parent<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        components: &[[u8; 11]],
+        moved_cluster: u16,
+    ) -> Result<DirectoryLocation, Error<D::Error>> {
+        let mut parent = DirectoryLocation::Root;
+        for component in components {
+            let (start_cluster, size, attributes, _, _) =
+                self.find_entry_in_directory(device, parent, component)?;
+            if attributes & 0x10 == 0 {
+                return Err(Error::NotDirectory);
+            }
+            if attributes & 0x19 != 0x10 || attributes & 0xc0 != 0 || size != 0 {
+                return Err(Error::UnsupportedOperation);
+            }
+            if start_cluster == moved_cluster {
+                return Err(Error::DirectoryCycle);
+            }
+            let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+            self.validate_directory_dots(device, parent, start_cluster, &chain)?;
+            parent = DirectoryLocation::Cluster(start_cluster);
+        }
+        Ok(parent)
     }
 
     fn validate_complete_file_chain<D: SectorDevice>(

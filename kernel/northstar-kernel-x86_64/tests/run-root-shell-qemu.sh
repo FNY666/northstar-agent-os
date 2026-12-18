@@ -527,7 +527,7 @@ try:
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("mv PERSIST1.TXT WORK/ARCHIVE/PERSIST1.TXT\n")
-    cursor, _ = wait_for(b"file moved", cursor)
+    cursor, _ = wait_for(b"path moved", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat WORK/ARCHIVE/PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
@@ -538,6 +538,34 @@ try:
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat WORK/ARCHIVE/MISSING.TXT\n")
     cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("mkdir WORK/ARCHIVE/MOVBOX\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write WORK/ARCHIVE/MOVBOX/KEEP.TXT directory-move\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir WORK/ARCHIVE/MOVBOX/SUB\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mv WORK/ARCHIVE/MOVBOX WORK/MOVBOX\n")
+    cursor, _ = wait_for(b"path moved", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat WORK/MOVBOX/KEEP.TXT\n")
+    cursor, _ = wait_for(b"directory-move\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mv WORK/MOVBOX WORK/MOVBOX/SUB/LOOP\n")
+    cursor, _ = wait_for(b"error: cannot move a directory into itself or a descendant", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir WORK/ARCHIVE/TAKEN\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mv WORK/MOVBOX WORK/ARCHIVE/TAKEN\n")
+    cursor, _ = wait_for(b"error: path already exists (moves do not overwrite)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat WORK/MOVBOX/KEEP.TXT\n")
+    cursor, _ = wait_for(b"directory-move\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("cp WORK/ARCHIVE/PERSIST1.TXT WORK/ARCHIVE/COPY.TXT\n")
@@ -667,7 +695,8 @@ try:
         b"usage: append FILE TEXT", b"usage: truncate PATH", b"usage: chmod +w|-w PATH", b"error: truncate requires a regular file", b"error: path is a directory; rm removes files only",
         b"error: destination already exists; it was not changed",
         b"error: file already exists; it was not changed",
-        b"directory created", b"file moved", b"file removed", b"directory removed",
+        b"directory created", b"path moved", b"file removed", b"directory removed",
+        b"error: cannot move a directory into itself or a descendant",
         b"usage: rm -r DIR", b"directory tree removed", b"preserved",
         b"error: path already exists", b"error: path is a directory",
         b"error: directory is not empty",
@@ -737,6 +766,18 @@ try:
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat WORK/MOVBOX/KEEP.TXT\n")
+    cursor, _ = wait_for(b"directory-move\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rmdir WORK/MOVBOX/SUB\n")
+    cursor, _ = wait_for(b"directory removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rm -r WORK/MOVBOX\n")
+    cursor, _ = wait_for(b"directory tree removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat WORK/MOVBOX\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat DCTREE/SUB/DEEP.TXT\n")
     cursor, _ = wait_for(b"nested-copy\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
@@ -793,7 +834,7 @@ finally:
         stderr = proc.stderr.read()
         if proc.returncode not in (0, -15, 143) and stderr:
             sys.stderr.write(stderr.decode("utf-8", errors="replace"))
-print("QEMU cold reboot with the same IDE FAT16 image: cp -r DCTREE/SUB/DEEP.TXT data, grown BIGCOPY entries and nested payload persisted, then recursive removal succeeded; created text and root/nested empty-file entries persisted")
+print("QEMU cold reboot with the same IDE FAT16 image: moved directory and nested file persisted with valid parent links, then removal succeeded; cp-r data/grown entries, created text and empty-file entries also persisted")
 
 # Exercise the real no-free-cluster write path on the disposable full-volume copy.
 serial = build_dir / "full-disk.serial"

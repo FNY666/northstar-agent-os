@@ -1327,6 +1327,8 @@ fileop_failed:
     je fileop_not_directory
     cmpq $-39, %rax
     je fileop_not_empty
+    cmpq $-40, %rax
+    je fileop_directory_cycle
     cmpq $-16, %rax
     je fileop_busy
     cmpq $-7, %rax
@@ -1360,6 +1362,11 @@ fileop_not_directory:
 fileop_not_empty:
     leaq fileop_not_empty_text(%rip), %rdi
     movq $fileop_not_empty_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fileop_directory_cycle:
+    leaq fileop_directory_cycle_text(%rip), %rdi
+    movq $fileop_directory_cycle_text_len, %rsi
     call tty_write
     jmp shell_prompt
 fileop_busy:
@@ -2143,7 +2150,7 @@ rmdir_success_text:
     .ascii "directory removed\r\n"
 .set rmdir_success_text_len, .-rmdir_success_text
 mv_success_text:
-    .ascii "file moved\r\n"
+    .ascii "path moved\r\n"
 .set mv_success_text_len, .-mv_success_text
 mkdir_usage_text:
     .ascii "usage: mkdir PATH (FAT16 8.3 path)\r\n"
@@ -2164,7 +2171,7 @@ rmdir_usage_text:
     .ascii "usage: rmdir DIR (empty directory only)\r\n"
 .set rmdir_usage_text_len, .-rmdir_usage_text
 mv_usage_text:
-    .ascii "usage: mv SRC DST (closed file only; no overwrite)\r\n"
+    .ascii "usage: mv SRC DST (file or directory; no overwrite)\r\n"
 .set mv_usage_text_len, .-mv_usage_text
 fileop_exists_text:
     .ascii "error: path already exists (moves do not overwrite)\r\n"
@@ -2181,6 +2188,9 @@ fileop_not_directory_text:
 fileop_not_empty_text:
     .ascii "error: directory is not empty\r\n"
 .set fileop_not_empty_text_len, .-fileop_not_empty_text
+fileop_directory_cycle_text:
+    .ascii "error: cannot move a directory into itself or a descendant\r\n"
+.set fileop_directory_cycle_text_len, .-fileop_directory_cycle_text
 fileop_busy_text:
     .ascii "error: file is open or operation is unsupported\r\n"
 .set fileop_busy_text_len, .-fileop_busy_text
