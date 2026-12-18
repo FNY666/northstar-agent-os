@@ -1221,6 +1221,62 @@ fn creates_a_directory_in_an_existing_nested_parent_and_supports_nested_file_io(
 }
 
 #[test]
+fn create_directories_builds_missing_components_and_is_idempotent() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    let path = "WEB/ASSETS/PACK";
+    let deep_path = "WEB/ASSETS/PACK/OBJ";
+
+    assert_eq!(volume.create_directories(&mut disk, path), Ok(()));
+    assert_eq!(volume.create_directories(&mut disk, path), Ok(()));
+    assert_eq!(volume.create_directories(&mut disk, deep_path), Ok(()));
+    assert_eq!(volume.create_directories(&mut disk, deep_path), Ok(()));
+    assert_eq!(volume.create_directories(&mut disk, "WEB/ASSETS"), Ok(()));
+
+    let mut entries = [DirectoryEntry {
+        name: [0; 11],
+        attributes: 0,
+        size: 0,
+    }; 4];
+    assert_eq!(volume.list_directory(&mut disk, deep_path, &mut entries), Ok(0));
+    let mut created = volume.create_file(&mut disk, "WEB/ASSETS/PACK/NOTE.TXT").unwrap();
+    assert_eq!(volume.write_file_at(&mut disk, &mut created, 0, b"created recursively"), Ok(19));
+    let reopened = volume.open_file(&mut disk, "WEB/ASSETS/PACK/NOTE.TXT").unwrap();
+    let mut content = [0; 19];
+    assert_eq!(volume.read_file_at(&mut disk, reopened, 0, &mut content), Ok(19));
+    assert_eq!(&content, b"created recursively");
+
+    disk.clear_requests();
+    assert_eq!(
+        volume.create_directories(&mut disk, "WEB/ASSETS/NOTE.TXT/CHILD"),
+        Err(Error::NotDirectory)
+    );
+    assert!(disk.writes.is_empty(), "a file conflict must not create later components");
+    for invalid in ["", "/ABSOLUTE", "WEB//BAD", "WEB/./BAD", "WEB/../BAD", "A/B/C/D/E"] {
+        assert_eq!(volume.create_directories(&mut disk, invalid), Err(Error::InvalidPath));
+    }
+    assert!(disk.writes.is_empty(), "invalid paths must be rejected before writes");
+}
+
+#[test]
+fn create_directories_returns_no_space_without_mutating_when_no_cluster_is_free() {
+    let mut disk = MemoryDisk::new();
+    let root_before = *disk.sectors.get(&ROOT_START).unwrap();
+    for cluster in 2..=4_928 {
+        disk.set_fat_entry(cluster, 0xfff7);
+    }
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+
+    assert_eq!(volume.create_directories(&mut disk, "FIRST/SECOND"), Err(Error::NoSpace));
+    assert!(disk.writes.is_empty());
+    assert_eq!(*disk.sectors.get(&ROOT_START).unwrap(), root_before);
+    assert_eq!(disk.fat_value(0, 4), 0xfff7);
+    assert_eq!(disk.fat_value(1, 4), 0xfff7);
+}
+
+#[test]
 fn directory_creation_rejects_bad_names_duplicates_missing_or_file_parents_before_writing() {
     let mut disk = MemoryDisk::new();
     install_nested_fixture(&mut disk);

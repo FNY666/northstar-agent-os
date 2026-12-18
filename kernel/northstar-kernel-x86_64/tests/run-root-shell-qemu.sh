@@ -208,7 +208,7 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("cp\n")
@@ -227,6 +227,9 @@ try:
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("touch\n")
     cursor, _ = wait_for(b"usage: touch PATH (new empty FAT16 8.3 file)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir -p\n")
+    cursor, _ = wait_for(b"usage: mkdir -p PATH (FAT16 8.3 path, up to four components)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("touch EMPTY.TXT\n")
     cursor, _ = wait_for(b"empty file created", cursor)
@@ -395,6 +398,30 @@ try:
     type_text("mkdir WORK/ARCHIVE/DEEP\n")
     cursor, _ = wait_for(b"directory created", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir -p AUTO/BRANCH/LEAF\n")
+    cursor, _ = wait_for(b"directories ready", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir -p AUTO/BRANCH/LEAF\n")
+    cursor, _ = wait_for(b"directories ready", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat AUTO/BRANCH/LEAF\n")
+    cursor, _ = wait_for(b"directory\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write AUTO/BRANCH/LEAF/OK.TXT mkdir-p\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat AUTO/BRANCH/LEAF/OK.TXT\n")
+    cursor, _ = wait_for(b"mkdir-p\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir -p README.TXT/CHILD\n")
+    cursor, _ = wait_for(b"error: path is not a directory", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir -p BAD//NAME\n")
+    cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat BAD\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("write WORK/ARCHIVE/DEEP/END.TXT x\n")
     cursor, _ = wait_for(b"file created and text written", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
@@ -539,7 +566,7 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
+        b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rmdir DIR, mv SRC DST",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
         b"file created and text written", b"empty file created", b"usage: touch PATH", b"error: path already exists; touch creates new files only", b"file copied", b"text appended", b"file truncated", b"file made read-only", b"file made writable", b"error: FAT16 path is read-only", b"frozentail", b"file size: 0", persistence_text.encode(),
@@ -571,7 +598,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/stat root+nested/40-entry paging/cat/cp/touch empty files/write/append/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -620,6 +647,12 @@ try:
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat WORK/ARCHIVE/DEEP/EMPTY.TXT\n")
     cursor, _ = wait_for(b"file size: 0\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat AUTO/BRANCH/LEAF\n")
+    cursor, _ = wait_for(b"directory\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat AUTO/BRANCH/LEAF/OK.TXT\n")
+    cursor, _ = wait_for(b"mkdir-p\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("append CHMOD.TXT no\n")
     cursor, _ = wait_for(b"error: FAT16 path is read-only", cursor)
@@ -686,8 +719,17 @@ try:
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, copy_output = wait_for(b"error: file not found", line_end)
     cursor, copy_output = wait_for(b"northstar# ", cursor)
+    type_text("mkdir -p FULL/CHILD\n")
+    cursor, _ = wait_for(b"error: FAT16 volume has no space for this operation", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat FULL\n")
+    cursor, _ = wait_for(b"directory\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat FULL/CHILD\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, copy_output = wait_for(b"northstar# ", cursor)
     if b"NORTHSTAR_KERNEL_FAIL" in copy_output or b"NORTHSTAR_KERNEL_PANIC" in copy_output:
-        raise RuntimeError("kernel failure appeared during the disk-full copy cleanup test")
+        raise RuntimeError("kernel failure appeared during the disk-full mkdir-p test")
 finally:
     if qmp_file:
         qmp_file.close()
@@ -723,12 +765,25 @@ if any(entry[:11] == partial_copy_name and entry[0] not in (0, 0xE5)
        for entry in (root_entries_data[offset:offset + 32]
                      for offset in range(0, len(root_entries_data), 32))):
     raise SystemExit("disk-full cp cleanup left a live partial destination directory entry")
+prefix_name = b"FULL       "
+prefix_entry = next((root_entries_data[offset:offset + 32]
+                     for offset in range(0, len(root_entries_data), 32)
+                     if root_entries_data[offset:offset + 11] == prefix_name), None)
+if prefix_entry is None or prefix_entry[11] & 0x10 == 0:
+    raise SystemExit("mkdir-p did not preserve the FULL prefix directory after child ENOSPC")
+prefix_cluster = int.from_bytes(prefix_entry[26:28], "little")
+if prefix_cluster != free_cluster:
+    raise SystemExit(
+        f"mkdir-p did not reuse the cluster released by cp cleanup: "
+        f"cluster={prefix_cluster}, expected={free_cluster}"
+    )
 for fat_index in range(fat_count):
     fat_offset = (reserved_sectors + fat_index * sectors_per_fat) * bytes_per_sector
-    entry_offset = fat_offset + free_cluster * 2
-    if int.from_bytes(full_bytes[entry_offset:entry_offset + 2], "little") != 0:
-        raise SystemExit(f"disk-full cp cleanup did not release cluster {free_cluster} in FAT {fat_index}")
-print("QEMU QMP PS/2 keyboard: disk-full write remained empty; cp removed its partial target and released the first cluster")
+    entry_offset = fat_offset + prefix_cluster * 2
+    value = int.from_bytes(full_bytes[entry_offset:entry_offset + 2], "little")
+    if not 0xFFF8 <= value <= 0xFFFF:
+        raise SystemExit(f"FULL directory cluster {prefix_cluster} is not allocated in FAT {fat_index}")
+print("QEMU QMP PS/2 keyboard: disk-full write stayed empty; cp removed its partial target, then mkdir-p reused the released cluster for the FULL prefix and preserved it after child ENOSPC")
 
 # The default kernel must fail closed and name the failure when its root disk is absent.
 missing_serial = build_dir / "missing-disk.serial"
@@ -810,7 +865,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

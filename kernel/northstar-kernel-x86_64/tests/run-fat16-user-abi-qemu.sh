@@ -220,7 +220,7 @@ NORTHSTAR_FS_USER_READDIR_OK task=2 nested=WEB/ASSETS entries=short83+attributes
 NORTHSTAR_FS_USER_READ_OK task=2 file=PERSIST.TXT bytes=40 eof=1 opaque_handle=1 stale_generation_rejected=1 bounds=1 errors=1
 NORTHSTAR_FS_APPEND_OPEN_OK task=2 file=WEB/ASSETS/NOTE.TXT append_at_eof=1 persists=1 readonly=-13 missing=-2 directory=-21 max_size_efbig=-27
 NORTHSTAR_FS_USER_WRITE_OK task=2 create=exclusive append=1 nested=WEB/ASSETS readonly_denied=1 user_copy_before_io=1
-NORTHSTAR_FS_USER_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED list=1 nested_file=readback dot_entries=hidden
+NORTHSTAR_FS_USER_MKDIR_OK task=2 syscall=45,52 nested=WEB/ASSETS/CREATED/SUB list=1 nested_file=readback mkdir_p=idempotent_existing_prefix=1
 NORTHSTAR_FS_USER_UNLINK_OK task=2 file=DELETE.TXT root_only=1 busy=-16 invalid=-22 missing=-2 directory=-21 deleted=1 enumeration_absent=1 cluster_reuse=1
 NORTHSTAR_FS_USER_RMDIR_OK task=2 root_only=1 empty=1 nested=1 nonempty=-39 file=-20 invalid=-22 missing=-2 enumeration_absent=1
 NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 cross_directory_move=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory=-21 source_hidden=1 data_preserved=1
@@ -228,11 +228,11 @@ NORTHSTAR_FS_USER_WRITE_CAPACITY_OK task=2 max_file=61440 max_write=4096 efbig=-
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
 NORTHSTAR_FS_TRUNCATE_OK task=2 syscall=50 root_only=1 multi_cluster=1 entry_preserved=1 empty_readback=1 busy=-16 readonly=-13 missing=-2 directory=-21 invalid=-22 cluster_reuse=1
 NORTHSTAR_FS_CHMOD_OK task=2 syscall=51 root_only=1 readonly_toggle=1 append_denied=-13 busy=-16 invalid=-22 data_preserved=1
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_rename_append_open_truncate_chmod_close_readdir result=EACCES
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_mkdir_p_write_unlink_rmdir_rename_append_open_truncate_chmod_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
 NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_append_open_truncate_chmod_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 truncate=1 chmod=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_mkdir_p_write_append_open_truncate_chmod_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 truncate=1 chmod=1 mkdir=1 mkdir_p=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
  printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial"; then
     echo "required QEMU evidence missing: $marker" >&2
@@ -388,19 +388,19 @@ NORTHSTAR_FS_COLD_BOOT_RENAME_OK task=2 persisted=WEB/ASSETS/MOVED.TXT cross_dir
 NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT nested=WEB/ASSETS/NESTED.TXT exact=1 unlink=DELETE.TXT:absent REUSE.TXT:persistent
 NORTHSTAR_FS_COLD_BOOT_TRUNCATE_OK task=2 file=TRUNC.TXT size=0 entry_preserved=1 empty_readback=1 reuse=TREREUSE.TXT content=exact
 NORTHSTAR_FS_COLD_BOOT_CHMOD_OK task=2 file=CHMOD.TXT readonly_persisted=1 writable_restore=1 busy=-16 data_preserved=1
-NORTHSTAR_FS_COLD_BOOT_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED file=NOTE.TXT exact=1
+NORTHSTAR_FS_COLD_BOOT_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED/SUB persisted=1 file=NOTE.TXT exact=1
 NORTHSTAR_FS_APPEND_OPEN_OK task=2 file=WEB/ASSETS/NOTE.TXT append_at_eof=1 persists=1 readonly=-13 missing=-2 directory=-21 max_size_efbig=-27
 NORTHSTAR_FS_USER_UNLINK_NOSPACE_OK task=2 freed_cluster=1 recreate_write=1
 NORTHSTAR_FS_USER_WRITE_CAPACITY_OK task=2 max_file=61440 max_write=4096 efbig=-27 readback=exact
 NORTHSTAR_FS_USER_WRITE_NOSPACE_OK task=2 nested=WEB/ASSETS enospc=-28 empty_readback=1
-NORTHSTAR_FS_USER_MKDIR_NOSPACE_OK task=2 parent=WEB/ASSETS enospc=-28 parent_listing=unchanged
+NORTHSTAR_FS_USER_MKDIR_NOSPACE_OK task=2 syscalls=45,52 parent=WEB/ASSETS enospc=-28 parent_listing=unchanged
 NORTHSTAR_FS_USER_READDIR_OK task=2 nested=WEB/ASSETS entries=short83+attributes+size BIGDIR=40 pages=32+8+eof cursor=visible_ordinal traversal_rejected=1 bounds=1
 NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_rename_append_open_truncate_chmod_close_readdir result=EACCES
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_mkdir_p_write_unlink_rmdir_rename_append_open_truncate_chmod_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_append_open_truncate_chmod_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 truncate=1 chmod=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_mkdir_p_write_append_open_truncate_chmod_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 truncate=1 chmod=1 mkdir=1 mkdir_p=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
  printf '%s\n' "$required_cold_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial2"; then
     echo "cold-reboot persistence evidence missing: $marker" >&2

@@ -1104,6 +1104,40 @@ user_a_after_rename_persistence:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    /* syscall 52 reuses existing prefixes, creates missing levels, and is idempotent. */
+    movq $52, %rax
+    movabsq $0x50002000, %rdi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $52, %rax
+    leaq mkdir_bad_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $52, %rax
+    leaq mkdir_p_conflict_path(%rip), %rdi
+    int $0x80
+    cmpq $-20, %rax
+    jne user_a_unexpected_return
+    movq $52, %rax
+    leaq mkdir_p_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $52, %rax
+    leaq mkdir_p_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq mkdir_p_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     /* rmdir is root-only, rejects the volume root/files, and removes only empties. */
     movq $47, %rax
     leaq root_path(%rip), %rdi
@@ -1514,13 +1548,25 @@ user_a_cold_boot_readback:
     int $0x80
     cmpq $3, %rax
     jne user_a_unexpected_return
-    leaq directory_buffer+32(%rip), %rdi
+    xorq %r14, %r14
+user_a_cold_mkdir_find_created:
+    cmpq $3, %r14
+    jae user_a_unexpected_return
+    movq %r14, %rbx
+    shlq $4, %rbx
+    leaq directory_buffer(%rip), %rdi
+    addq %rbx, %rdi
     leaq created_name(%rip), %rsi
     movq $11, %rcx
     cld
     repe cmpsb
-    jne user_a_unexpected_return
-    cmpb $0x10, directory_buffer+43(%rip)
+    je user_a_cold_mkdir_created_found
+    incq %r14
+    jmp user_a_cold_mkdir_find_created
+user_a_cold_mkdir_created_found:
+    leaq directory_buffer(%rip), %rdi
+    addq %rbx, %rdi
+    cmpb $0x10, 11(%rdi)
     jne user_a_unexpected_return
     movq $44, %rax
     leaq mkdir_path(%rip), %rdi
@@ -1528,13 +1574,21 @@ user_a_cold_boot_readback:
     movq $32, %rdx
     xorq %rcx, %rcx
     int $0x80
-    cmpq $1, %rax
+    cmpq $2, %rax
     jne user_a_unexpected_return
     leaq directory_buffer(%rip), %rdi
     leaq note_name(%rip), %rsi
     movq $11, %rcx
     cld
     repe cmpsb
+    jne user_a_unexpected_return
+    leaq directory_buffer+16(%rip), %rdi
+    leaq mkdir_p_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0x10, directory_buffer+27(%rip)
     jne user_a_unexpected_return
     movq $10, %rax
     leaq mkdir_file_path(%rip), %rdi
@@ -1557,6 +1611,14 @@ user_a_cold_boot_readback:
     jne user_a_unexpected_return
     movq $12, %rax
     movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq mkdir_p_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -1609,6 +1671,11 @@ user_a_capacity_cold_read_loop:
     int $0x80
     /* Cluster exhaustion must not publish a partial directory entry. */
     movq $45, %rax
+    leaq mkdir_no_space_path(%rip), %rdi
+    int $0x80
+    cmpq $-28, %rax
+    jne user_a_unexpected_return
+    movq $52, %rax
     leaq mkdir_no_space_path(%rip), %rdi
     int $0x80
     cmpq $-28, %rax
@@ -1941,6 +2008,12 @@ mkdir_path:
     .asciz "WEB/ASSETS/CREATED"
 mkdir_file_path:
     .asciz "WEB/ASSETS/CREATED/NOTE.TXT"
+mkdir_p_path:
+    .asciz "WEB/ASSETS/CREATED/SUB"
+mkdir_p_name:
+    .ascii "SUB        "
+mkdir_p_conflict_path:
+    .asciz "WEB/ASSETS/NOTE.TXT/CHILD"
 mkdir_bad_path:
     .asciz "WEB/../CREATED"
 mkdir_no_space_path:

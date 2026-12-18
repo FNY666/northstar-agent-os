@@ -159,6 +159,8 @@ const SYS_FS_TRUNCATE: u64 = 50;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_CHMOD: u64 = 51;
 #[cfg(northstar_fat16_boot)]
+const SYS_FS_MKDIRS: u64 = 52;
+#[cfg(northstar_fat16_boot)]
 const SYS_NET_PING: u64 = 22;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_UDP_SEND: u64 = 23;
@@ -2607,6 +2609,37 @@ fn handle_fs_mkdir(index: usize, address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn handle_fs_mkdirs(index: usize, address: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    if runtime_task(index).task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let (path_bytes, path_len) = match read_user_path(index, address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    match volume.create_directories(&mut device, path) {
+        Ok(()) => 0,
+        Err(error) => fat16_error_code(error),
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
 fn handle_fs_unlink(index: usize, address: u64) -> i64 {
     if !os_root_filesystem_authorized(index, current_id()) {
         return ABI_NOT_WRITABLE;
@@ -4371,19 +4404,19 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 59) => {
             unsafe { addr_of_mut!(OBSERVED_FS_MKDIR).write(true) };
-            serial_write(b"NORTHSTAR_FS_USER_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED list=1 nested_file=readback dot_entries=hidden\r\n");
+            serial_write(b"NORTHSTAR_FS_USER_MKDIR_OK task=2 syscall=45,52 nested=WEB/ASSETS/CREATED/SUB list=1 nested_file=readback mkdir_p=idempotent_existing_prefix=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 60) => {
             unsafe { addr_of_mut!(OBSERVED_FS_MKDIR_COLD_BOOT).write(true) };
-            serial_write(b"NORTHSTAR_FS_COLD_BOOT_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED file=NOTE.TXT exact=1\r\n");
+            serial_write(b"NORTHSTAR_FS_COLD_BOOT_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED/SUB persisted=1 file=NOTE.TXT exact=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
         (0, 61) => {
             unsafe { addr_of_mut!(OBSERVED_FS_MKDIR_NOSPACE).write(true) };
-            serial_write(b"NORTHSTAR_FS_USER_MKDIR_NOSPACE_OK task=2 parent=WEB/ASSETS enospc=-28 parent_listing=unchanged\r\n");
+            serial_write(b"NORTHSTAR_FS_USER_MKDIR_NOSPACE_OK task=2 syscalls=45,52 parent=WEB/ASSETS enospc=-28 parent_listing=unchanged\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -4468,7 +4501,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 exit_qemu(0x11);
             }
             unsafe { addr_of_mut!(OBSERVED_FS_NON_ROOT_DENIED).write(true) };
-            serial_write(b"NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_rename_append_open_truncate_chmod_close_readdir result=EACCES\r\n");
+            serial_write(b"NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_mkdir_p_write_unlink_rmdir_rename_append_open_truncate_chmod_close_readdir result=EACCES\r\n");
             0
         }
         #[cfg(northstar_demand_paging_test)]
@@ -6082,6 +6115,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_FS_MKDIRS => {
+            frame.rax = handle_fs_mkdirs(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_FS_UNLINK => {
             frame.rax = handle_fs_unlink(index, frame.rdi) as u64;
             frame as *mut TrapFrame
@@ -7140,7 +7178,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_append_open_truncate_chmod_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 truncate=1 chmod=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_mkdir_p_write_append_open_truncate_chmod_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 truncate=1 chmod=1 mkdir=1 mkdir_p=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");

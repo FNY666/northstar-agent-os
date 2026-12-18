@@ -980,6 +980,11 @@ check_mkdir_prefix:
     je mkdir_usage
     cmpb $' ', input_buffer+5(%rip)
     jne unknown_command
+    cmpq $8, %r12
+    jb mkdir_usage
+    cmpb $'-', input_buffer+6(%rip)
+    je mkdir_option_prefix
+mkdir_single_path:
     cmpq $7, %r12
     jb mkdir_usage
     leaq input_buffer+6(%rip), %r13
@@ -994,6 +999,26 @@ check_mkdir_prefix:
     int $0x80
     testq %rax, %rax
     jz mkdir_success
+    jmp fileop_failed
+mkdir_option_prefix:
+    cmpb $'p', input_buffer+7(%rip)
+    jne mkdir_usage
+    cmpb $' ', input_buffer+8(%rip)
+    jne mkdir_p_usage
+    cmpq $10, %r12
+    jb mkdir_p_usage
+    leaq input_buffer+9(%rip), %r13
+    movq %r12, %rcx
+    subq $9, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je mkdir_p_usage
+    movq $52, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz mkdir_p_success
     jmp fileop_failed
 
 check_rmdir_prefix:
@@ -1141,6 +1166,11 @@ mkdir_success:
     movq $mkdir_success_text_len, %rsi
     call tty_write
     jmp shell_prompt
+mkdir_p_success:
+    leaq mkdir_p_success_text(%rip), %rdi
+    movq $mkdir_p_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 truncate_success:
     leaq truncate_success_text(%rip), %rdi
     movq $truncate_success_text_len, %rsi
@@ -1174,6 +1204,11 @@ mv_success:
 mkdir_usage:
     leaq mkdir_usage_text(%rip), %rdi
     movq $mkdir_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+mkdir_p_usage:
+    leaq mkdir_p_usage_text(%rip), %rdi
+    movq $mkdir_p_usage_text_len, %rsi
     call tty_write
     jmp shell_prompt
 rmdir_usage:
@@ -1888,7 +1923,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
@@ -1900,7 +1935,8 @@ help_text_rest:
     .ascii "truncate empties a closed writable FAT16 8.3 file in place, preserving its directory entry and freeing its cluster chain.\r\n"
     .ascii "chmod +w/-w toggles the FAT16 read-only flag on a closed regular file without changing its data or other metadata.\r\n"
     .ascii "cp streams FAT16 files up to 61440 bytes between 8.3 paths; the destination must not exist, and partial copies are removed on failure.\r\n"
-    .ascii "mkdir, rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
+    .ascii "mkdir PATH creates one directory; mkdir -p PATH creates missing FAT16 8.3 directories and reuses existing ones (up to four components).\r\n"
+    .ascii "rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
     .ascii "run launches an ELF.\r\n"
 .set help_text_rest_len, .-help_text_rest
@@ -1972,6 +2008,9 @@ write_success_text:
 mkdir_success_text:
     .ascii "directory created\r\n"
 .set mkdir_success_text_len, .-mkdir_success_text
+mkdir_p_success_text:
+    .ascii "directories ready\r\n"
+.set mkdir_p_success_text_len, .-mkdir_p_success_text
 rm_success_text:
     .ascii "file removed\r\n"
 .set rm_success_text_len, .-rm_success_text
@@ -1984,6 +2023,9 @@ mv_success_text:
 mkdir_usage_text:
     .ascii "usage: mkdir PATH (FAT16 8.3 path)\r\n"
 .set mkdir_usage_text_len, .-mkdir_usage_text
+mkdir_p_usage_text:
+    .ascii "usage: mkdir -p PATH (FAT16 8.3 path, up to four components)\r\n"
+.set mkdir_p_usage_text_len, .-mkdir_p_usage_text
 rm_usage_text:
     .ascii "usage: rm FILE (regular file only)\r\n"
 .set rm_usage_text_len, .-rm_usage_text

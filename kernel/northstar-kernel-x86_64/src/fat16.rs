@@ -541,7 +541,48 @@ impl Volume {
         let short_name = components[component_count - 1];
         let parent_directory =
             self.resolve_components(device, &components[..component_count - 1])?;
+        self.create_directory_in_directory(device, parent_directory, short_name)?;
+        Ok(())
+    }
 
+    /// Create each missing directory in a bounded short-name path. Existing directories are
+    /// accepted; an existing regular file in any component is rejected as NotDirectory.
+    /// Earlier components remain created if a later component cannot be created.
+    pub fn create_directories<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (components, component_count) = short_path(path)?;
+        let mut directory = DirectoryLocation::Root;
+        for short_name in &components[..component_count] {
+            match self.find_entry_in_directory(device, directory, short_name) {
+                Ok((start_cluster, _, attributes, _, _)) => {
+                    if attributes & 0x10 == 0 {
+                        return Err(Error::NotDirectory);
+                    }
+                    if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+                        return Err(Error::InvalidStartCluster);
+                    }
+                    directory = DirectoryLocation::Cluster(start_cluster);
+                }
+                Err(Error::FileNotFound) => {
+                    let cluster =
+                        self.create_directory_in_directory(device, directory, *short_name)?;
+                    directory = DirectoryLocation::Cluster(cluster);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn create_directory_in_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        short_name: [u8; 11],
+    ) -> Result<u16, Error<D::Error>> {
         let slot = match self.find_creation_slot(device, parent_directory, short_name) {
             Ok(slot) => slot,
             Err(Error::IsDirectory) => return Err(Error::FileExists),
@@ -560,7 +601,7 @@ impl Volume {
             self.rollback_fat_append(device, &[cluster], None);
             return Err(error);
         }
-        Ok(())
+        Ok(cluster)
     }
 
     /// Remove one regular file after validating its complete allocation chain and references.
