@@ -818,7 +818,7 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
         client_cursor, client_output = shell.wait_for(
             client[0], client[2], b"northstar# ", client_cursor, 45,
         )
-        command = "http-get http://northstar.test:8088/INDEX.HTM\n"
+        command = "http-get http://northstar.test:8088/INDEX.HTM FETCHED.TXT\n"
         type_shell_command(client[1], command)
         client_cursor, client_output = shell.wait_for(
             client[0], client[2], b"NORTHSTAR_HTTP_GET_START url=http://northstar.test:8088/INDEX.HTM",
@@ -833,6 +833,10 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
             client_cursor, 180,
         )
         client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_SAVED path=FETCHED.TXT bytes=42",
+            client_cursor, 180,
+        )
+        client_cursor, client_output = shell.wait_for(
             client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=42",
             client_cursor, 180,
         )
@@ -842,9 +846,31 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
         client_cursor, client_output = shell.wait_for(
             client[0], client[2], b"northstar# ", client_cursor, 45,
         )
+        cat_start = client_cursor
+        type_shell_command(client[1], "cat FETCHED.TXT\n")
+        client_cursor, cat_output = shell.wait_for(
+            client[0], client[2], FAT16_BODY, cat_start, 45,
+        )
+        client_cursor, cat_output = shell.wait_for(
+            client[0], client[2], b"northstar# ", client_cursor, 45,
+        )
+        contains(cat_output[cat_start:], FAT16_BODY,
+                 "cat read the exact HTTP response saved to FAT16")
+        type_shell_command(client[1],
+                           "http-get http://northstar.test:8088/INDEX.HTM ../BAD.TXT\n")
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_FAIL reason=save_name",
+            client_cursor, 45,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"child exit code: 1", client_cursor, 45,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"northstar# ", client_cursor, 45,
+        )
         type_shell_command(client[1], "http-get " + "x" * 129 + "\n")
         client_cursor, client_output = shell.wait_for(
-            client[0], client[2], b"error: http-get URL exceeds the 128-byte argument limit",
+            client[0], client[2], b"error: http-get arguments exceed the 128-byte limit",
             client_cursor, 45,
         )
         client_cursor, client_output = shell.wait_for(

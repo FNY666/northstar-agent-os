@@ -2318,7 +2318,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], http-get URL, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
 .set help_text_command_len, .-help_text
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
@@ -2326,7 +2326,7 @@ help_text_network:
 help_text_rest_1:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
-    .ascii "http-get fetches one bounded HTTP/1.0 response; HTTP uses DHCP/DNS for hostnames and prints bodies up to 256 bytes.\r\n"
+    .ascii "http-get fetches one bounded HTTP/1.0 response; bodies up to 256 bytes may be saved to a new FAT16 root file (never overwrite).\r\n"
 .set help_text_rest_1_len, .-help_text_rest_1
 help_text_rest_2:
     .ascii "touch creates a new empty FAT16 8.3 file in the root or an existing subdirectory; it never overwrites an existing file.\r\n"
@@ -2375,10 +2375,10 @@ pwrite_too_large_text:
     .ascii "error: positioned write exceeds the FAT16 file limit; file unchanged\r\n"
 .set pwrite_too_large_text_len, .-pwrite_too_large_text
 http_get_usage_text:
-    .ascii "usage: http-get URL (http:// only; URL is limited to 128 bytes)\r\n"
+    .ascii "usage: http-get URL [FILE.EXT] (http:// only; 8.3 root file, create-only; arguments limited to 128 bytes)\r\n"
 .set http_get_usage_text_len, .-http_get_usage_text
 http_get_url_too_long_text:
-    .ascii "error: http-get URL exceeds the 128-byte argument limit\r\n"
+    .ascii "error: http-get arguments exceed the 128-byte limit\r\n"
 .set http_get_url_too_long_text_len, .-http_get_url_too_long_text
 http_get_launch_error_text:
     .ascii "error: HTTPGET.ELF could not be started\r\n"
