@@ -22,6 +22,7 @@ const MAX_UNLINK_DIRECTORY_CLUSTERS: usize = 512;
 const MAX_REMOVE_TREE_ENTRIES: usize = 256;
 const MAX_COPY_TREE_ENTRIES: usize = 256;
 const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR_SIZE;
+const MAX_POSITIONED_WRITE_SECTORS: usize = (MAX_WRITE_BYTES + SECTOR_SIZE - 1) / SECTOR_SIZE + 1;
 const MAX_UNLINK_CHAIN_CLUSTERS: usize = MAX_DIRECTORY_CLUSTERS_PER_SCAN;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const FAT16_EOC_MIN: u16 = 0xfff8;
@@ -48,6 +49,7 @@ pub enum Error<E> {
     NotFat16,
     VolumeOutOfRange,
     InvalidPath,
+    InvalidOffset,
     FileNotFound,
     FileExists,
     ReadOnly,
@@ -92,6 +94,7 @@ impl<E> Error<E> {
             Self::NotFat16 => "NotFat16",
             Self::VolumeOutOfRange => "VolumeOutOfRange",
             Self::InvalidPath => "InvalidPath",
+            Self::InvalidOffset => "InvalidOffset",
             Self::FileNotFound => "FileNotFound",
             Self::FileExists => "FileExists",
             Self::ReadOnly => "ReadOnly",
@@ -210,6 +213,20 @@ struct UnlinkChain {
     clusters: [u16; MAX_UNLINK_CHAIN_CLUSTERS],
     old_values: [u16; MAX_UNLINK_CHAIN_CLUSTERS],
     count: usize,
+}
+
+struct FileDataSnapshot {
+    lbas: [u32; MAX_POSITIONED_WRITE_SECTORS],
+    sectors: [[u8; SECTOR_SIZE]; MAX_POSITIONED_WRITE_SECTORS],
+    count: usize,
+}
+
+impl FileDataSnapshot {
+    const EMPTY: Self = Self {
+        lbas: [0; MAX_POSITIONED_WRITE_SECTORS],
+        sectors: [[0; SECTOR_SIZE]; MAX_POSITIONED_WRITE_SECTORS],
+        count: 0,
+    };
 }
 
 impl ClusterChain {
@@ -3055,6 +3072,198 @@ impl Volume {
         file.start_cluster = start_cluster;
         file.size = new_size as u32;
         Ok(input.len())
+    }
+
+    /// Write a bounded byte range without changing a caller's sequential file offset.
+    /// Existing bytes may be overwritten; a write may extend through EOF, but cannot
+    /// create a gap. Previously visible sectors are restored when a later write fails.
+    pub fn write_file_positioned<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        file: &mut File,
+        offset: usize,
+        input: &[u8],
+    ) -> Result<usize, Error<D::Error>> {
+        if !file.write_authorized {
+            return Err(Error::ReadOnly);
+        }
+        if input.len() > MAX_WRITE_BYTES {
+            return Err(Error::WriteTooLarge);
+        }
+        if offset > file.len() {
+            return Err(Error::InvalidOffset);
+        }
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let end = offset.checked_add(input.len()).ok_or(Error::FileTooLarge)?;
+        if end > MAX_FILE_BYTES {
+            return Err(Error::FileTooLarge);
+        }
+        let new_size = core::cmp::max(file.len(), end);
+        self.validate_file_record(device, *file)?;
+        let chain = self.validate_file_chain(device, *file)?;
+        let cluster_bytes = usize::try_from(
+            self.sectors_per_cluster
+                .checked_mul(SECTOR_SIZE as u32)
+                .ok_or(Error::InvalidGeometry)?,
+        )
+        .map_err(|_| Error::InvalidGeometry)?;
+        let needed_clusters = new_size
+            .checked_add(cluster_bytes - 1)
+            .ok_or(Error::FileTooLarge)?
+            / cluster_bytes;
+        if chain.count > needed_clusters {
+            return Err(Error::UnsupportedOperation);
+        }
+        let tail_metadata = if chain.count != 0 {
+            let tail = chain.clusters[chain.count - 1];
+            let value = self.fat_entry(device, tail)?;
+            if value < FAT16_EOC_MIN {
+                return Err(Error::UnsupportedOperation);
+            }
+            Some((tail, value))
+        } else {
+            None
+        };
+        let additional_count = needed_clusters - chain.count;
+        let additional = self.find_free_clusters(device, additional_count)?;
+        let mut clusters = [0u16; MAX_FILE_CLUSTERS];
+        clusters[..chain.count].copy_from_slice(&chain.clusters[..chain.count]);
+        clusters[chain.count..needed_clusters].copy_from_slice(&additional[..additional_count]);
+        let rollback_tail = if additional_count != 0 {
+            tail_metadata
+        } else {
+            None
+        };
+
+        let mut directory = [0u8; SECTOR_SIZE];
+        self.read_checked(device, file.directory_lba, &mut directory)?;
+        let entry_offset = usize::from(file.directory_offset);
+        if entry_offset > SECTOR_SIZE - 32 || entry_offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let current_entry = &directory[entry_offset..entry_offset + 32];
+        if current_entry[0] == 0
+            || current_entry[0] == 0xe5
+            || current_entry[11] & 0x19 != 0
+            || &current_entry[..11] != &file.short_name
+            || read_u16(current_entry, 26) != file.start_cluster
+            || read_u32(current_entry, 28) != file.size
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let snapshots = self.snapshot_file_data(device, &chain, offset, input.len())?;
+        if let Err(error) =
+            self.write_file_data(device, &clusters[..needed_clusters], offset, input)
+        {
+            self.restore_file_data(device, &snapshots);
+            return Err(error);
+        }
+
+        for (index, &cluster) in additional[..additional_count].iter().enumerate() {
+            let next = if index + 1 < additional_count {
+                additional[index + 1]
+            } else {
+                u16::MAX
+            };
+            if let Err(error) = self.set_fat_entry_all(device, cluster, next) {
+                self.rollback_fat_append(device, &additional[..additional_count], rollback_tail);
+                self.restore_file_data(device, &snapshots);
+                return Err(error);
+            }
+        }
+        if chain.count != 0 && additional_count != 0 {
+            if let Err(error) =
+                self.set_fat_entry_all(device, chain.clusters[chain.count - 1], additional[0])
+            {
+                self.rollback_fat_append(device, &additional[..additional_count], rollback_tail);
+                self.restore_file_data(device, &snapshots);
+                return Err(error);
+            }
+        }
+
+        let start_cluster = if file.start_cluster == 0 && additional_count != 0 {
+            additional[0]
+        } else {
+            file.start_cluster
+        };
+        if new_size != file.len() || start_cluster != file.start_cluster {
+            let mut directory_update = directory;
+            let entry = &mut directory_update[entry_offset..entry_offset + 32];
+            entry[26..28].copy_from_slice(&start_cluster.to_le_bytes());
+            entry[28..32].copy_from_slice(&(new_size as u32).to_le_bytes());
+            if let Err(error) = self.write_checked(device, file.directory_lba, &directory_update) {
+                let mut directory_restored = self
+                    .write_checked(device, file.directory_lba, &directory)
+                    .is_ok();
+                if !directory_restored {
+                    let mut observed = [0u8; SECTOR_SIZE];
+                    directory_restored = self
+                        .read_checked(device, file.directory_lba, &mut observed)
+                        .is_ok()
+                        && observed == directory;
+                }
+                if directory_restored {
+                    self.rollback_fat_append(
+                        device,
+                        &additional[..additional_count],
+                        rollback_tail,
+                    );
+                    self.restore_file_data(device, &snapshots);
+                }
+                return Err(error);
+            }
+        }
+
+        file.start_cluster = start_cluster;
+        file.size = new_size as u32;
+        Ok(input.len())
+    }
+
+    fn snapshot_file_data<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        chain: &ClusterChain,
+        offset: usize,
+        length: usize,
+    ) -> Result<FileDataSnapshot, Error<D::Error>> {
+        let end = offset.checked_add(length).ok_or(Error::FileTooLarge)?;
+        let first_sector = offset / SECTOR_SIZE;
+        let last_sector = end
+            .checked_add(SECTOR_SIZE - 1)
+            .ok_or(Error::FileTooLarge)?
+            / SECTOR_SIZE;
+        let allocated_sectors = chain
+            .count
+            .checked_mul(self.sectors_per_cluster as usize)
+            .ok_or(Error::InvalidGeometry)?;
+        let last_sector = core::cmp::min(last_sector, allocated_sectors);
+        let mut snapshot = FileDataSnapshot::EMPTY;
+        for file_sector in first_sector..last_sector {
+            if snapshot.count == MAX_POSITIONED_WRITE_SECTORS {
+                return Err(Error::WriteTooLarge);
+            }
+            let cluster_index = file_sector / self.sectors_per_cluster as usize;
+            let sector_in_cluster = file_sector % self.sectors_per_cluster as usize;
+            let cluster = *chain
+                .clusters
+                .get(cluster_index)
+                .ok_or(Error::ChainTooShort)?;
+            let lba = self.cluster_sector_lba(cluster, sector_in_cluster as u32)?;
+            let index = snapshot.count;
+            self.read_checked(device, lba, &mut snapshot.sectors[index])?;
+            snapshot.lbas[index] = lba;
+            snapshot.count += 1;
+        }
+        Ok(snapshot)
+    }
+
+    fn restore_file_data<D: SectorDevice>(&self, device: &mut D, snapshot: &FileDataSnapshot) {
+        for index in (0..snapshot.count).rev() {
+            let _ = self.write_checked(device, snapshot.lbas[index], &snapshot.sectors[index]);
+        }
     }
 
     fn validate_file_record<D: SectorDevice>(

@@ -950,6 +950,137 @@ user_a_after_truncate_tests:
     int $0x80
     cmpq $-9, %rax
     jne user_a_unexpected_return
+    /* RAX=58 overwrites or extends at EOF; sequential write must use the latest EOF. */
+    cmpq $0, rename_cold_mode(%rip)
+    jne user_a_pwrite_cold_boot
+    movq $19, %rax
+    leaq pwrite_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    movq $18, %rax
+    movq %r14, %rdi
+    leaq pwrite_base(%rip), %rsi
+    movq $3, %rdx
+    int $0x80
+    cmpq $3, %rax
+    jne user_a_unexpected_return
+
+    movq $58, %rax
+    movq $99, %rdi
+    xorq %rsi, %rsi
+    leaq pwrite_middle(%rip), %rdx
+    movq $2, %rcx
+    int $0x80
+    cmpq $-9, %rax
+    jne user_a_unexpected_return
+    movq $58, %rax
+    movq %r12, %rdi
+    xorq %rsi, %rsi
+    leaq pwrite_middle(%rip), %rdx
+    movq $2, %rcx
+    int $0x80
+    cmpq $-13, %rax
+    jne user_a_unexpected_return
+    movq $58, %rax
+    movq %r14, %rdi
+    movq $4, %rsi
+    leaq pwrite_middle(%rip), %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $58, %rax
+    movq %r14, %rdi
+    xorq %rsi, %rsi
+    movabsq $0x50002000, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $58, %rax
+    movq %r14, %rdi
+    xorq %rsi, %rsi
+    leaq pwrite_middle(%rip), %rdx
+    movq $4097, %rcx
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+
+    movq $58, %rax
+    movq %r14, %rdi
+    movq $1, %rsi
+    leaq pwrite_middle(%rip), %rdx
+    movq $2, %rcx
+    int $0x80
+    cmpq $2, %rax
+    jne user_a_unexpected_return
+    movq $58, %rax
+    movq %r14, %rdi
+    movq $3, %rsi
+    leaq pwrite_extension(%rip), %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $58, %rax
+    movq %r14, %rdi
+    movq $4, %rsi
+    xorq %rdx, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq %r14, %rdi
+    leaq pwrite_suffix(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq pwrite_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+    jmp user_a_pwrite_verify
+
+user_a_pwrite_cold_boot:
+    movq $10, %rax
+    leaq pwrite_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r14
+user_a_pwrite_verify:
+    movq $11, %rax
+    movq %r14, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $5, %rdx
+    int $0x80
+    cmpq $5, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq pwrite_expected(%rip), %rsi
+    movq $5, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r14, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $77, %rdi
+    int $0x80
     movq $1, %rax
     movq $75, %rdi
     int $0x80
@@ -2348,6 +2479,8 @@ missing_path:
     .asciz "MISSING.TXT"
 write_path:
     .asciz "NEW.TXT"
+pwrite_path:
+    .asciz "PWRITE.TXT"
 capacity_path:
     .asciz "CAPACITY.TXT"
 no_space_path:
@@ -2416,6 +2549,16 @@ append_tail:
     .ascii "++"
 append_expected:
     .ascii "note++"
+pwrite_base:
+    .ascii "abc"
+pwrite_middle:
+    .ascii "XY"
+pwrite_extension:
+    .ascii "!"
+pwrite_suffix:
+    .ascii "Z"
+pwrite_expected:
+    .ascii "aXY!Z"
 write_text:
     .ascii "Northstar ATA write survives a cold reboot.\n"
 .set write_text_len, .-write_text

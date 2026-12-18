@@ -3580,3 +3580,213 @@ fn free_space_propagates_fat_sector_read_errors() {
         Err(Error::Device(DeviceError::Io))
     );
 }
+
+#[test]
+fn positioned_writes_overwrite_extend_at_eof_and_reject_file_holes() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "PWRITE.TXT").unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, b"abcdef"),
+        Ok(6)
+    );
+
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut file, 1, b"XY"),
+        Ok(2)
+    );
+    assert_eq!(file.len(), 6);
+    let mut readback = [0u8; 8];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 0, &mut readback),
+        Ok(6)
+    );
+    assert_eq!(&readback[..6], b"aXYdef");
+
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut file, 7, b"hole"),
+        Err(Error::InvalidOffset)
+    );
+    assert!(disk.requests.is_empty());
+    assert!(disk.writes.is_empty());
+
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut file, 6, b"GH"),
+        Ok(2)
+    );
+    assert_eq!(file.len(), 8);
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 0, &mut readback),
+        Ok(8)
+    );
+    assert_eq!(&readback, b"aXYdefGH");
+
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut file, 8, &[]),
+        Ok(0)
+    );
+    assert!(disk.requests.is_empty());
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
+fn positioned_writes_enforce_permissions_and_both_size_limits() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut readonly = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut readonly, 0, b"denied"),
+        Err(Error::ReadOnly)
+    );
+    assert!(disk.writes.is_empty());
+
+    let mut file = volume.create_file(&mut disk, "LIMIT.TXT").unwrap();
+    let oversized = vec![0x5a; MAX_WRITE_BYTES + 1];
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut file, 0, &oversized),
+        Err(Error::WriteTooLarge)
+    );
+    assert!(disk.requests.is_empty());
+    assert!(disk.writes.is_empty());
+
+    let chunk = vec![0x35; MAX_WRITE_BYTES];
+    for offset in (0..MAX_FILE_BYTES).step_by(MAX_WRITE_BYTES) {
+        assert_eq!(
+            volume.write_file_at(&mut disk, &mut file, offset, &chunk),
+            Ok(MAX_WRITE_BYTES)
+        );
+    }
+    assert_eq!(file.len(), MAX_FILE_BYTES);
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut file, MAX_FILE_BYTES - 1, b"xy"),
+        Err(Error::FileTooLarge)
+    );
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut file, MAX_FILE_BYTES, b"x"),
+        Err(Error::FileTooLarge)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(
+        volume.open_file(&mut disk, "LIMIT.TXT").unwrap().len(),
+        MAX_FILE_BYTES
+    );
+}
+
+#[test]
+fn positioned_write_data_and_fat_commit_failures_restore_visible_file_contents() {
+    let mut data_failure = MemoryDisk::new();
+    let volume = mounted(&mut data_failure);
+    let mut file = volume
+        .create_file(&mut data_failure, "DATAFAIL.TXT")
+        .unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut data_failure, &mut file, 0, b"original"),
+        Ok(8)
+    );
+    data_failure.fail_write_once_lba = Some(DATA_START + 2);
+    assert_eq!(
+        volume.write_file_positioned(&mut data_failure, &mut file, 0, b"replacement"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    let reopened = volume.open_file(&mut data_failure, "DATAFAIL.TXT").unwrap();
+    let mut readback = [0u8; 16];
+    assert_eq!(
+        volume.read_file_at(&mut data_failure, reopened, 0, &mut readback),
+        Ok(8)
+    );
+    assert_eq!(&readback[..8], b"original");
+
+    let mut fat_failure = MemoryDisk::new();
+    let volume = mounted(&mut fat_failure);
+    let mut file = volume.create_file(&mut fat_failure, "FATFAIL.TXT").unwrap();
+    let original = [0x31; SECTOR_SIZE];
+    assert_eq!(
+        volume.write_file_at(&mut fat_failure, &mut file, 0, &original),
+        Ok(SECTOR_SIZE)
+    );
+    fat_failure.fail_write_once_lba = Some(FAT_START + u32::from(FAT_SECTORS));
+    assert_eq!(
+        volume.write_file_positioned(&mut fat_failure, &mut file, 500, &[0x77; 20]),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(file.len(), SECTOR_SIZE);
+    assert_eq!(fat_failure.fat_value(0, 4), 0xffff);
+    assert_eq!(fat_failure.fat_value(1, 4), 0xffff);
+    assert_eq!(fat_failure.fat_value(0, 5), 0);
+    assert_eq!(fat_failure.fat_value(1, 5), 0);
+    let reopened = volume.open_file(&mut fat_failure, "FATFAIL.TXT").unwrap();
+    let mut readback = [0u8; SECTOR_SIZE];
+    assert_eq!(
+        volume.read_file_at(&mut fat_failure, reopened, 0, &mut readback),
+        Ok(SECTOR_SIZE)
+    );
+    assert_eq!(readback, original);
+}
+
+#[test]
+fn positioned_write_updates_file_metadata_without_moving_handle_offset() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let created = volume.create_file(&mut disk, "CURSOR.TXT").unwrap();
+    let readonly = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    let mut table = file_abi::FileTable::EMPTY;
+    let handle = table.open(2, created, true).unwrap();
+    let readonly_handle = table.open(2, readonly, false).unwrap();
+
+    let mut appended = table.get(2, handle).unwrap().file;
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut appended, 0, b"base"),
+        Ok(4)
+    );
+    table.complete_write(2, handle, appended, 4).unwrap();
+    let mut positioned = table.get(2, handle).unwrap().file;
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut positioned, 1, b"XY"),
+        Ok(2)
+    );
+    table
+        .complete_positioned_write(2, handle, positioned)
+        .unwrap();
+    assert_eq!(table.get(2, handle).unwrap().offset, 4);
+    assert_eq!(table.get(2, handle).unwrap().file.len(), 4);
+
+    let mut positioned = table.get(2, handle).unwrap().file;
+    assert_eq!(
+        volume.write_file_positioned(&mut disk, &mut positioned, 4, b"!"),
+        Ok(1)
+    );
+    table
+        .complete_positioned_write(2, handle, positioned)
+        .unwrap();
+    assert_eq!(table.get(2, handle).unwrap().offset, 4);
+    assert_eq!(table.get(2, handle).unwrap().file.len(), 5);
+    assert_eq!(
+        table.complete_positioned_write(2, readonly_handle, readonly),
+        Err(file_abi::TableError::NotWritable)
+    );
+
+    let mut appended = table.get(2, handle).unwrap().file;
+    let latest_eof = appended.len();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut appended, latest_eof, b"Z"),
+        Ok(1)
+    );
+    table.complete_write(2, handle, appended, 6).unwrap();
+    assert_eq!(table.get(2, handle).unwrap().offset, 6);
+    let mut readback = [0u8; 6];
+    assert_eq!(
+        volume.read_file_at(
+            &mut disk,
+            table.get(2, handle).unwrap().file,
+            0,
+            &mut readback
+        ),
+        Ok(6)
+    );
+    assert_eq!(&readback, b"bXYe!Z");
+}

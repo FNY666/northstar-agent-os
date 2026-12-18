@@ -110,6 +110,22 @@ impl FileTable {
         entry.offset = offset;
         Ok(())
     }
+    pub fn complete_positioned_write(
+        &mut self,
+        task_id: u32,
+        descriptor: u64,
+        file: File,
+    ) -> Result<(), TableError> {
+        let entry = self.entry_mut(task_id, descriptor)?;
+        if !entry.writable {
+            return Err(TableError::NotWritable);
+        }
+        if !entry.file.same_directory_entry(file) || file.len() < entry.file.len() {
+            return Err(TableError::OffsetOutOfRange);
+        }
+        entry.file = file;
+        Ok(())
+    }
     pub fn complete_write(
         &mut self,
         task_id: u32,
