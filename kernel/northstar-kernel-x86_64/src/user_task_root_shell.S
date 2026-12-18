@@ -30,7 +30,149 @@ shell_read_line:
     movb $0, (%r13,%r12)
     testq %r12, %r12
     jz shell_prompt
-
+check_copy_command:
+    cmpq $2, %r12
+    jb check_basic_commands
+    leaq input_buffer(%rip), %rdi
+    leaq cp_literal(%rip), %rsi
+    movq $2, %rcx
+    repe cmpsb
+    jne check_basic_commands
+    cmpq $2, %r12
+    je cp_usage
+    cmpb $' ', input_buffer+2(%rip)
+    jne unknown_command
+    cmpq $6, %r12
+    jb cp_usage
+    leaq input_buffer+3(%rip), %r13
+    movq %r12, %rcx
+    subq $3, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    jne cp_usage
+    leaq -1(%rdi), %rax
+    cmpq %r13, %rax
+    je cp_usage
+    movq %rdi, %rbx
+    movb $0, -1(%rdi)
+    leaq input_buffer(%rip), %rax
+    addq %r12, %rax
+    cmpq %rax, %rbx
+    jae cp_usage
+    movq %rax, %rcx
+    subq %rbx, %rcx
+    movq %rbx, %rdi
+    movb $' ', %al
+    repne scasb
+    je cp_usage
+    movq $10, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    js cp_source_open_failed
+    movq %rax, %r12
+    movq $19, %rax
+    movq %rbx, %rdi
+    int $0x80
+    testq %rax, %rax
+    js cp_target_open_failed
+    movq %rax, %r13
+cp_read_loop:
+    movq $11, %rax
+    movq %r12, %rdi
+    leaq cp_buffer(%rip), %rsi
+    movq $512, %rdx
+    int $0x80
+    testq %rax, %rax
+    js cp_read_failed
+    jz cp_copy_complete
+    movq %rax, %r14
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq cp_buffer(%rip), %rsi
+    movq %r14, %rdx
+    int $0x80
+    cmpq %r14, %rax
+    jne cp_write_failed
+    jmp cp_read_loop
+cp_copy_complete:
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    js cp_close_failed
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    testq %rax, %rax
+    js cp_close_failed
+    leaq cp_success_text(%rip), %rdi
+    movq $cp_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_source_open_failed:
+    jmp fileop_failed
+cp_target_open_failed:
+    movq %rax, %r15
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    cmpq $-17, %r15
+    je cp_destination_exists
+    movq %r15, %rax
+    jmp fileop_failed
+cp_read_failed:
+cp_write_failed:
+cp_close_failed:
+    movq %rax, %r15
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    movq $12, %rax
+    movq %r12, %rdi
+    int $0x80
+    movq $46, %rax
+    movq %rbx, %rdi
+    int $0x80
+    testq %rax, %rax
+    js cp_cleanup_failed
+    cmpq $-28, %r15
+    je cp_disk_full
+    cmpq $-27, %r15
+    je cp_too_large
+    jmp cp_io_failed
+cp_usage:
+    leaq cp_usage_text(%rip), %rdi
+    movq $cp_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_destination_exists:
+    leaq cp_exists_text(%rip), %rdi
+    movq $cp_exists_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_disk_full:
+    leaq cp_disk_full_text(%rip), %rdi
+    movq $cp_disk_full_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_too_large:
+    leaq cp_too_large_text(%rip), %rdi
+    movq $cp_too_large_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_io_failed:
+    leaq cp_io_error_text(%rip), %rdi
+    movq $cp_io_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_cleanup_failed:
+    leaq cp_cleanup_error_text(%rip), %rdi
+    movq $cp_cleanup_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+check_basic_commands:
     cmpq $4, %r12
     jne check_route_command
     leaq input_buffer(%rip), %rdi
@@ -1235,6 +1377,8 @@ route_literal:
     .ascii "route"
 run_prefix:
     .ascii "run "
+cp_literal:
+    .ascii "cp"
 mkdir_literal:
     .ascii "mkdir"
 rmdir_literal:
@@ -1244,13 +1388,14 @@ rm_literal:
 mv_literal:
     .ascii "mv"
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 640 bytes.\r\n"
+    .ascii "cp streams FAT16 files up to 61440 bytes between 8.3 paths; the destination must not exist, and partial copies are removed on failure.\r\n"
     .ascii "mkdir, rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_rest_len, .-help_text_rest
@@ -1259,6 +1404,27 @@ child_status_prefix:
 .set child_status_prefix_len, .-child_status_prefix
 line_break:
     .ascii "\r\n"
+cp_success_text:
+    .ascii "file copied\r\n"
+.set cp_success_text_len, .-cp_success_text
+cp_usage_text:
+    .ascii "usage: cp SRC DST (FAT16 8.3 paths; new destination only)\r\n"
+.set cp_usage_text_len, .-cp_usage_text
+cp_exists_text:
+    .ascii "error: destination already exists; it was not changed\r\n"
+.set cp_exists_text_len, .-cp_exists_text
+cp_disk_full_text:
+    .ascii "error: copy failed because the disk is full; partial destination removed\r\n"
+.set cp_disk_full_text_len, .-cp_disk_full_text
+cp_too_large_text:
+    .ascii "error: file exceeds the FAT16 copy limit; partial destination removed\r\n"
+.set cp_too_large_text_len, .-cp_too_large_text
+cp_io_error_text:
+    .ascii "error: FAT16 copy failed; partial destination removed\r\n"
+.set cp_io_error_text_len, .-cp_io_error_text
+cp_cleanup_error_text:
+    .ascii "error: FAT16 copy failed and its partial destination could not be removed\r\n"
+.set cp_cleanup_error_text_len, .-cp_cleanup_error_text
 write_success_text:
     .ascii "file created and text written\r\n"
 .set write_success_text_len, .-write_success_text
@@ -1536,6 +1702,8 @@ root_names:
 list_name_buffer:
     .skip 16
 cat_buffer:
+    .skip 512
+cp_buffer:
     .skip 512
 udp_receive_buffer:
     .skip 512

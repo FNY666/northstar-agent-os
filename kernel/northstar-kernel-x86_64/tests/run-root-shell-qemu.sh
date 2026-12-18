@@ -58,8 +58,8 @@ if staged_user_sectors != 0:
 if disk.stat().st_size != 32768 * 512:
     raise SystemExit("default FAT16 disk image has unexpected geometry or size")
 
-# Build an isolated copy with every free data cluster marked bad so the shell
-# can exercise the real CPL3 disk-full path without touching the normal image.
+# Leave one data cluster free in an isolated image so cp writes one complete
+# 512-byte block before ENOSPC, then exercise cleanup without touching the normal image.
 full_disk = build_dir / "northstar-fat16-full.img"
 full_image = bytearray(disk.read_bytes())
 bytes_per_sector = int.from_bytes(full_image[11:13], "little")
@@ -75,16 +75,21 @@ root_sectors = (root_entries * 32 + bytes_per_sector - 1) // bytes_per_sector
 data_start = reserved_sectors + fat_count * sectors_per_fat + root_sectors
 cluster_count = (total_sectors - data_start) // sectors_per_cluster
 free_clusters = 0
+free_cluster = None
 for fat_index in range(fat_count):
     fat_offset = (reserved_sectors + fat_index * sectors_per_fat) * bytes_per_sector
     for cluster in range(2, cluster_count + 2):
         entry_offset = fat_offset + cluster * 2
         if full_image[entry_offset:entry_offset + 2] == b"\0\0":
-            full_image[entry_offset:entry_offset + 2] = b"\xf7\xff"
-            free_clusters += fat_index == 0
+            if fat_index == 0:
+                free_clusters += 1
+                if free_cluster is None:
+                    free_cluster = cluster
+            if cluster != free_cluster:
+                full_image[entry_offset:entry_offset + 2] = b"\xf7\xff"
 full_disk.write_bytes(full_image)
-if free_clusters == 0:
-    raise SystemExit("full-disk fixture did not find any free FAT16 clusters to exhaust")
+if free_clusters == 0 or free_cluster is None:
+    raise SystemExit("partial-copy fixture did not find a free FAT16 cluster")
 
 proc = subprocess.Popen(
     [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
@@ -197,7 +202,11 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, list, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("cp\n")
+    cursor, _ = wait_for(b"usage: cp SRC DST (FAT16 8.3 paths; new destination only)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("list\n")
@@ -210,6 +219,25 @@ try:
 
     type_text("cat README.TXT\n")
     cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("cp README.TXT COPY.TXT\n")
+    cursor, _ = wait_for(b"file copied", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat COPY.TXT\n")
+    cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cp README.TXT COPY.TXT\n")
+    cursor, _ = wait_for(b"error: destination already exists; it was not changed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat COPY.TXT\n")
+    cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cp MISSING.TXT SOURCE.TXT\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat SOURCE.TXT\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     persistence_text = "this file survives a cold reboot"
@@ -255,6 +283,17 @@ try:
     type_text("cat WORK/ARCHIVE/PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("cp WORK/ARCHIVE/PERSIST1.TXT WORK/ARCHIVE/COPY.TXT\n")
+    cursor, _ = wait_for(b"file copied", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat WORK/ARCHIVE/COPY.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rm WORK/ARCHIVE/COPY.TXT\n")
+    cursor, _ = wait_for(b"file removed", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
@@ -302,6 +341,13 @@ try:
     cursor, child_output = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
     cursor, child_output = wait_for(b"child exit code: 23", cursor, 30)
     cursor, final_output = wait_for(b"northstar# ", cursor, 30)
+    type_text("cp CHILD.ELF COPY.ELF\n")
+    cursor, _ = wait_for(b"file copied", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("run COPY.ELF\n")
+    cursor, _ = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
+    cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
+    cursor, final_output = wait_for(b"northstar# ", cursor, 30)
     transcript = final_output
 
     required = [
@@ -315,9 +361,10 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
+        b"Commands: help, list, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
-        b"file created and text written", persistence_text.encode(),
+        b"file created and text written", b"file copied", persistence_text.encode(),
+        b"error: destination already exists; it was not changed",
         b"error: file already exists; it was not changed",
         b"directory created", b"file moved", b"file removed", b"directory removed",
         b"error: path already exists", b"error: path is a directory",
@@ -343,7 +390,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/list/cat/write/mkdir/rm/rmdir/mv, 8.3 validation, cross-directory move, no-overwrite, empty-directory checks, long-line recovery, child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/list/cat/cp/write/mkdir/rm/rmdir/mv, 8.3 validation, cross-directory copy/move, no-overwrite, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -425,17 +472,26 @@ try:
     connect_qmp()
     cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", seconds=45)
     cursor, _ = wait_for(b"northstar# ", cursor, 45)
-    type_text("write FULLDISK.TXT payload\n")
+    type_text("write FULLDISK.TXT " + "x" * 600 + "\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(b"error: disk full; new file remains empty", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat FULLDISK.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
-    prompt_end, empty_output = wait_for(b"northstar# ", line_end)
-    if b"payload" in empty_output[line_end:prompt_end]:
+    cursor, empty_output = wait_for(b"northstar# ", line_end)
+    if b"x" * 32 in empty_output[line_end:cursor]:
         raise RuntimeError("disk-full file unexpectedly contained the rejected payload")
     if b"NORTHSTAR_KERNEL_FAIL" in empty_output or b"NORTHSTAR_KERNEL_PANIC" in empty_output:
         raise RuntimeError("kernel failure appeared during the disk-full shell test")
+    type_text("cp CHILD.ELF PARTIAL1.TXT\n")
+    cursor, _ = wait_for(b"error: copy failed because the disk is full; partial destination removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat PARTIAL1.TXT\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, copy_output = wait_for(b"error: file not found", line_end)
+    cursor, copy_output = wait_for(b"northstar# ", cursor)
+    if b"NORTHSTAR_KERNEL_FAIL" in copy_output or b"NORTHSTAR_KERNEL_PANIC" in copy_output:
+        raise RuntimeError("kernel failure appeared during the disk-full copy cleanup test")
 finally:
     if qmp_file:
         qmp_file.close()
@@ -466,7 +522,17 @@ for offset in range(0, len(root_entries_data), 32):
         break
 if empty_entry is None or int.from_bytes(empty_entry[28:32], "little") != 0:
     raise SystemExit("disk-full operation did not leave its exclusively created file empty")
-print("QEMU QMP PS/2 keyboard: full FAT16 volume rejected payload clearly; the created file remained empty")
+partial_copy_name = b"PARTIAL1TXT"
+if any(entry[:11] == partial_copy_name and entry[0] not in (0, 0xE5)
+       for entry in (root_entries_data[offset:offset + 32]
+                     for offset in range(0, len(root_entries_data), 32))):
+    raise SystemExit("disk-full cp cleanup left a live partial destination directory entry")
+for fat_index in range(fat_count):
+    fat_offset = (reserved_sectors + fat_index * sectors_per_fat) * bytes_per_sector
+    entry_offset = fat_offset + free_cluster * 2
+    if int.from_bytes(full_bytes[entry_offset:entry_offset + 2], "little") != 0:
+        raise SystemExit(f"disk-full cp cleanup did not release cluster {free_cluster} in FAT {fat_index}")
+print("QEMU QMP PS/2 keyboard: disk-full write remained empty; cp removed its partial target and released the first cluster")
 
 # The default kernel must fail closed and name the failure when its root disk is absent.
 missing_serial = build_dir / "missing-disk.serial"
@@ -548,7 +614,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, list, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)
