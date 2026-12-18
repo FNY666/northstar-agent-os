@@ -652,6 +652,101 @@ impl Volume {
         Ok(())
     }
 
+    /// Empty one regular file while preserving its directory entry and releasing its clusters.
+    /// The allocation chain and all volume references are validated before any writes. The
+    /// directory entry is cleared before clusters are freed; on a FAT write failure, the
+    /// original chain and directory sector are restored when possible.
+    pub fn truncate_file<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (components, component_count) = short_path(path)?;
+        let short_name = components[component_count - 1];
+        let parent_directory =
+            self.resolve_components(device, &components[..component_count - 1])?;
+        let (start_cluster, size, attributes, directory_lba, directory_offset) =
+            self.find_entry_in_directory(device, parent_directory, &short_name)?;
+        if attributes & 0x10 != 0 {
+            return Err(Error::IsDirectory);
+        }
+        if attributes & 0x01 != 0 {
+            return Err(Error::ReadOnly);
+        }
+
+        let file = File {
+            start_cluster,
+            size,
+            directory_lba,
+            directory_offset,
+            short_name,
+            parent_directory,
+            write_authorized: false,
+        };
+        let chain = self.validate_complete_file_chain(device, file)?;
+        self.ensure_unlink_references(
+            device,
+            parent_directory,
+            short_name,
+            directory_lba,
+            directory_offset,
+            false,
+            &chain,
+        )?;
+
+        let mut original_directory = [0u8; SECTOR_SIZE];
+        self.read_checked(device, directory_lba, &mut original_directory)?;
+        let offset = usize::from(directory_offset);
+        if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let entry = &original_directory[offset..offset + 32];
+        if entry[0] == 0
+            || entry[0] == 0xe5
+            || entry[11] & 0x19 != 0
+            || &entry[..11] != &short_name
+            || read_u16(entry, 26) != start_cluster
+            || read_u32(entry, 28) != size
+        {
+            return Err(if entry[11] & 0x01 != 0 {
+                Error::ReadOnly
+            } else {
+                Error::UnsupportedOperation
+            });
+        }
+
+        let mut truncated_directory = original_directory;
+        truncated_directory[offset + 26..offset + 28].fill(0);
+        truncated_directory[offset + 28..offset + 32].fill(0);
+        if let Err(error) = self.write_checked(device, directory_lba, &truncated_directory) {
+            let _ = self.write_checked(device, directory_lba, &original_directory);
+            return Err(error);
+        }
+
+        for index in 0..chain.count {
+            if let Err(error) = self.set_fat_entry_all(device, chain.clusters[index], 0) {
+                let mut chain_restored = true;
+                for restore_index in (0..chain.count).rev() {
+                    if self
+                        .set_fat_entry_all(
+                            device,
+                            chain.clusters[restore_index],
+                            chain.old_values[restore_index],
+                        )
+                        .is_err()
+                    {
+                        chain_restored = false;
+                    }
+                }
+                if chain_restored {
+                    let _ = self.write_checked(device, directory_lba, &original_directory);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Remove one empty short-name directory after validating its full FAT chain and ownership.
     /// The root itself is not a valid target. The entry is hidden before the chain is freed;
     /// on a media-write error, the original chain is restored before restoring the entry.

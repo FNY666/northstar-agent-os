@@ -863,6 +863,36 @@ format_status:
     jmp shell_prompt
 
 check_fileop_prefix:
+check_truncate_prefix:
+    cmpq $8, %r12
+    jb check_mkdir_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq truncate_literal(%rip), %rsi
+    movq $8, %rcx
+    repe cmpsb
+    jne check_mkdir_prefix
+    cmpq $8, %r12
+    je truncate_usage
+    cmpb $' ', input_buffer+8(%rip)
+    jne unknown_command
+    cmpq $10, %r12
+    jb truncate_usage
+    leaq input_buffer+9(%rip), %r13
+    movq %r12, %rcx
+    subq $9, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je truncate_usage
+    movq $50, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz truncate_success
+    cmpq $-21, %rax
+    je truncate_is_directory
+    jmp fileop_failed
+
 check_mkdir_prefix:
     cmpq $5, %r12
     jb check_rmdir_prefix
@@ -996,6 +1026,21 @@ check_mv_prefix:
 mkdir_success:
     leaq mkdir_success_text(%rip), %rdi
     movq $mkdir_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+truncate_success:
+    leaq truncate_success_text(%rip), %rdi
+    movq $truncate_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+truncate_usage:
+    leaq truncate_usage_text(%rip), %rdi
+    movq $truncate_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+truncate_is_directory:
+    leaq truncate_is_directory_text(%rip), %rdi
+    movq $truncate_is_directory_text_len, %rsi
     call tty_write
     jmp shell_prompt
 rmdir_success:
@@ -1723,8 +1768,10 @@ rm_literal:
     .ascii "rm"
 mv_literal:
     .ascii "mv"
+truncate_literal:
+    .ascii "truncate"
 help_text:
-    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, write FILE.TXT TEXT, append FILE.TXT TEXT, truncate PATH, mkdir PATH, rm FILE, rmdir DIR, mv SRC DST, run NAME.ELF, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_first_len, .-help_text
 help_text_rest:
@@ -1732,6 +1779,7 @@ help_text_rest:
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
     .ascii "write creates a new FAT16 8.3 file in the root or an existing subdirectory and never overwrites; each input line is limited to 640 bytes.\r\n"
     .ascii "append adds text to an existing writable FAT16 8.3 file, including nested paths; it never creates or replaces a file.\r\n"
+    .ascii "truncate empties a closed writable FAT16 8.3 file in place, preserving its directory entry and freeing its cluster chain.\r\n"
     .ascii "cp streams FAT16 files up to 61440 bytes between 8.3 paths; the destination must not exist, and partial copies are removed on failure.\r\n"
     .ascii "mkdir, rm, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
@@ -1751,6 +1799,15 @@ append_usage_text:
 append_too_large_text:
     .ascii "error: append exceeds FAT16 file limit; file unchanged\r\n"
 .set append_too_large_text_len, .-append_too_large_text
+truncate_success_text:
+    .ascii "file truncated\r\n"
+.set truncate_success_text_len, .-truncate_success_text
+truncate_usage_text:
+    .ascii "usage: truncate PATH (closed writable FAT16 8.3 file)\r\n"
+.set truncate_usage_text_len, .-truncate_usage_text
+truncate_is_directory_text:
+    .ascii "error: truncate requires a regular file\r\n"
+.set truncate_is_directory_text_len, .-truncate_is_directory_text
 cp_success_text:
     .ascii "file copied\r\n"
 .set cp_success_text_len, .-cp_success_text

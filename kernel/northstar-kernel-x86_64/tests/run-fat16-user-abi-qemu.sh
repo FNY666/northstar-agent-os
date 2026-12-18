@@ -40,12 +40,12 @@ serial="$BUILD_DIR/kernel.serial"
 serial2="$BUILD_DIR/kernel-cold-reboot.serial"
 
 # FAT16 boot loads INIT.ELF from the ATA disk; the floppy-stage ELF is unused.
-python3 - "$disk" "$ABI_ELF" <<'PY'
+python3 - "$disk" "$ABI_ELF" "$BUILD_DIR/truncate-clusters" <<'PY'
 from pathlib import Path
 import struct
 import sys
 
-image_path, elf_path = map(Path, sys.argv[1:])
+image_path, elf_path, truncate_clusters_path = map(Path, sys.argv[1:])
 init_elf = elf_path.read_bytes()
 probe = b"Northstar FAT16 read-only ABI probe v1.\n"
 if not init_elf:
@@ -106,12 +106,16 @@ note_cluster = init_clusters + 5
 bigdir_cluster = init_clusters + 6
 unlink_cluster = bigdir_cluster + 3
 readonly_cluster = unlink_cluster + 1
-if readonly_cluster > CLUSTER_COUNT + 1:
+truncate_cluster = readonly_cluster + 1
+truncate_tail_cluster = truncate_cluster + 1
+if truncate_tail_cluster > CLUSTER_COUNT + 1:
     raise SystemExit("nested directory fixture exceeds FAT16 data region")
 for cluster in (web_cluster, assets_cluster, note_cluster, bigdir_cluster,
                 bigdir_cluster + 1, bigdir_cluster + 2, unlink_cluster,
                 readonly_cluster):
     set_fat(cluster, 0xFFFF)
+set_fat(truncate_cluster, truncate_tail_cluster)
+set_fat(truncate_tail_cluster, 0xFFFF)
 set_fat(bigdir_cluster, bigdir_cluster + 1)
 set_fat(bigdir_cluster + 1, bigdir_cluster + 2)
 for copy in range(2):
@@ -133,6 +137,7 @@ root_entry(2, b"WEB        ", web_cluster, 0, 0x10)
 root_entry(3, b"BIGDIR     ", bigdir_cluster, 0, 0x10)
 root_entry(4, b"DELETE  TXT", unlink_cluster, 15)
 root_entry(5, b"READONLYTXT", readonly_cluster, 9, 0x21)
+root_entry(6, b"TRUNC   TXT", truncate_cluster, 700)
 
 def directory_entry(cluster, slot, name, attributes, start_cluster, size):
     cluster_offset = (DATA_START + cluster - 2) * SECTOR
@@ -173,8 +178,12 @@ unlink_offset = (DATA_START + unlink_cluster - 2) * SECTOR
 image[unlink_offset:unlink_offset + 15] = b"old delete file"
 readonly_offset = (DATA_START + readonly_cluster - 2) * SECTOR
 image[readonly_offset:readonly_offset + 9] = b"immutable"
+truncate_offset = (DATA_START + truncate_cluster - 2) * SECTOR
+truncate_data = bytes((index * 7) & 0xff for index in range(700))
+image[truncate_offset:truncate_offset + len(truncate_data)] = truncate_data
 image_path.write_bytes(image)
-print(f"FAT16 disk created: INIT.ELF={len(init_elf)} bytes, PROBE.TXT={len(probe)} bytes, DELETE.TXT cluster={unlink_cluster}, nested=WEB/ASSETS/NOTE.TXT, BIGDIR entries=40 across 3 clusters")
+truncate_clusters_path.write_text(f"{truncate_cluster} {truncate_tail_cluster}\n")
+print(f"FAT16 disk created: INIT.ELF={len(init_elf)} bytes, PROBE.TXT={len(probe)} bytes, DELETE.TXT cluster={unlink_cluster}, TRUNC.TXT clusters={truncate_cluster},{truncate_tail_cluster}, nested=WEB/ASSETS/NOTE.TXT, BIGDIR entries=40 across 3 clusters")
 PY
 
 set +e
@@ -213,11 +222,12 @@ NORTHSTAR_FS_USER_RMDIR_OK task=2 root_only=1 empty=1 nested=1 nonempty=-39 file
 NORTHSTAR_FS_USER_RENAME_OK task=2 syscall=48 same_directory=1 cross_directory_move=1 no_replace=1 busy=-16 invalid=-22 missing=-2 directory=-21 source_hidden=1 data_preserved=1
 NORTHSTAR_FS_USER_WRITE_CAPACITY_OK task=2 max_file=61440 max_write=4096 efbig=-27 readback=exact
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_rename_append_open_close_readdir result=EACCES
+NORTHSTAR_FS_TRUNCATE_OK task=2 syscall=50 root_only=1 multi_cluster=1 entry_preserved=1 empty_readback=1 busy=-16 readonly=-13 missing=-2 directory=-21 invalid=-22 cluster_reuse=1
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_rename_append_open_truncate_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
 NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_append_open_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_append_open_truncate_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 truncate=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
  printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial"; then
     echo "required QEMU evidence missing: $marker" >&2
@@ -228,6 +238,63 @@ if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)' "$serial"; then
   echo "kernel reported an invariant failure in the FAT16 user ABI test" >&2
   exit 1
 fi
+
+python3 - "$disk" "$BUILD_DIR/truncate-clusters" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+image = Path(sys.argv[1]).read_bytes()
+truncate_cluster, truncate_tail_cluster = map(
+    int, Path(sys.argv[2]).read_text().split()
+)
+sector_size = struct.unpack_from("<H", image, 11)[0]
+reserved = struct.unpack_from("<H", image, 14)[0]
+fat_count = image[16]
+root_entries = struct.unpack_from("<H", image, 17)[0]
+sectors_per_fat = struct.unpack_from("<H", image, 22)[0]
+root_start = (reserved + fat_count * sectors_per_fat) * sector_size
+root = image[root_start:root_start + root_entries * 32]
+entry = next((root[offset:offset + 32] for offset in range(0, len(root), 32)
+              if root[offset:offset + 11] == b"TRUNC   TXT"), None)
+if entry is None or entry[11] != 0x20:
+    raise SystemExit("TRUNC.TXT directory entry was not preserved by syscall 50")
+start_cluster = struct.unpack_from("<H", entry, 26)[0]
+size = struct.unpack_from("<I", entry, 28)[0]
+if start_cluster != 0 or size != 0:
+    raise SystemExit(
+        f"TRUNC.TXT was not persisted empty: cluster={start_cluster} size={size}"
+    )
+reuse = next((root[offset:offset + 32] for offset in range(0, len(root), 32)
+              if root[offset:offset + 11] == b"TREREUSETXT"), None)
+if reuse is None or struct.unpack_from("<H", reuse, 26)[0] != truncate_cluster:
+    raise SystemExit("TREREUSE.TXT did not reuse TRUNC.TXT's first freed cluster")
+if struct.unpack_from("<I", reuse, 28)[0] != 700:
+    raise SystemExit("TREREUSE.TXT size did not persist as 700 bytes")
+fat_values = []
+for cluster in (truncate_cluster, truncate_tail_cluster):
+    values = [struct.unpack_from(
+        "<H", image,
+        (reserved + copy * sectors_per_fat) * sector_size + cluster * 2,
+    )[0] for copy in range(fat_count)]
+    if len(set(values)) != 1:
+        raise SystemExit(f"FAT mirrors disagree after truncate/reuse at {cluster}: {values}")
+    fat_values.append(values[0])
+if fat_values[0] != truncate_tail_cluster or not 0xfff8 <= fat_values[1] <= 0xffff:
+    raise SystemExit(f"TREREUSE.TXT did not own the released two-cluster chain: {fat_values}")
+root_sectors = (root_entries * 32 + sector_size - 1) // sector_size
+data_start = reserved + fat_count * sectors_per_fat + root_sectors
+sectors_per_cluster = image[13]
+cluster_bytes = sectors_per_cluster * sector_size
+data_offset = (data_start + (truncate_cluster - 2) * sectors_per_cluster) * sector_size
+payload = image[data_offset:data_offset + cluster_bytes * 2]
+if payload[:700] != bytes([0x5a]) * 700:
+    raise SystemExit("TREREUSE.TXT data does not match after cluster reuse")
+print(
+    f"Verified syscall 50 left TRUNC.TXT empty and reused clusters "
+    f"{truncate_cluster},{truncate_tail_cluster} for exact TREREUSE.TXT data"
+)
+PY
 
 # Exhaust every currently free data cluster in both FAT copies. The following
 # cold boot then tests CPL3 ENOSPC through the real BIOS/ATA path.
@@ -314,6 +381,7 @@ fi
 required_cold_markers='NORTHSTAR_FAT16_FILE_LOADED name=INIT.ELF
 NORTHSTAR_FS_COLD_BOOT_RENAME_OK task=2 persisted=WEB/ASSETS/MOVED.TXT cross_directory_move=1 restored=PERSIST.TXT content=exact
 NORTHSTAR_FS_COLD_BOOT_READBACK_OK task=2 file=NEW.TXT nested=WEB/ASSETS/NESTED.TXT exact=1 unlink=DELETE.TXT:absent REUSE.TXT:persistent
+NORTHSTAR_FS_COLD_BOOT_TRUNCATE_OK task=2 file=TRUNC.TXT size=0 entry_preserved=1 empty_readback=1 reuse=TREREUSE.TXT content=exact
 NORTHSTAR_FS_COLD_BOOT_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED file=NOTE.TXT exact=1
 NORTHSTAR_FS_APPEND_OPEN_OK task=2 file=WEB/ASSETS/NOTE.TXT append_at_eof=1 persists=1 readonly=-13 missing=-2 directory=-21 max_size_efbig=-27
 NORTHSTAR_FS_USER_UNLINK_NOSPACE_OK task=2 freed_cluster=1 recreate_write=1
@@ -323,10 +391,10 @@ NORTHSTAR_FS_USER_MKDIR_NOSPACE_OK task=2 parent=WEB/ASSETS enospc=-28 parent_li
 NORTHSTAR_FS_USER_READDIR_OK task=2 nested=WEB/ASSETS entries=short83+attributes+size BIGDIR=40 pages=32+8+eof cursor=visible_ordinal traversal_rejected=1 bounds=1
 NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_rename_append_open_close_readdir result=EACCES
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_rename_append_open_truncate_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_append_open_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_append_open_truncate_rename_unlink_rmdir_close root_only=1 nested_write=1 append_at_eof=1 truncate=1 mkdir=1 rename=1 cross_directory_file_move=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
  printf '%s\n' "$required_cold_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial2"; then
     echo "cold-reboot persistence evidence missing: $marker" >&2

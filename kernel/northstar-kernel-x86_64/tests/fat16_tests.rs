@@ -885,6 +885,118 @@ fn creates_and_appends_a_file_across_clusters_without_changing_siblings() {
 }
 
 #[test]
+fn truncates_a_multicluster_file_preserves_its_entry_and_reuses_its_clusters() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "truncate.txt").unwrap();
+    let payload = (0..700).map(|index| (index * 7) as u8).collect::<Vec<_>>();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &payload),
+        Ok(payload.len())
+    );
+    assert_eq!(disk.fat_value(0, 4), 5);
+    assert_eq!(disk.fat_value(0, 5), 0xffff);
+
+    volume.truncate_file(&mut disk, "TRUNCATE.TXT").unwrap();
+    let mut entries = [DirectoryEntry {
+        name: [0; 11],
+        attributes: 0,
+        size: 0,
+    }; 16];
+    let count = volume.list_directory(&mut disk, "", &mut entries).unwrap();
+    let truncated = entries[..count]
+        .iter()
+        .find(|entry| entry.name == *b"TRUNCATETXT")
+        .expect("truncate preserves the directory entry");
+    assert_eq!(truncated.size, 0);
+    let empty = volume.open_file(&mut disk, "TRUNCATE.TXT").unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(
+        volume.read_file_at(&mut disk, empty, 0, &mut [0u8; 1]),
+        Ok(0)
+    );
+    for cluster in 4..=5 {
+        assert_eq!(disk.fat_value(0, cluster), 0);
+        assert_eq!(disk.fat_value(1, cluster), 0);
+    }
+
+    let mut replacement = volume.create_file(&mut disk, "reuse.txt").unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut replacement, 0, b"reused"),
+        Ok(6)
+    );
+    assert_eq!(disk.fat_value(0, 4), 0xffff);
+    assert_eq!(disk.fat_value(1, 4), 0xffff);
+    assert_eq!(disk.fat_value(0, 5), 0);
+    assert_eq!(disk.fat_value(1, 5), 0);
+}
+
+#[test]
+fn truncate_rejects_readonly_missing_directory_invalid_and_crosslinked_files_without_writes() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    disk.set_root_entry_at(2, b"READONLYTXT", 0x21, 0, 0);
+    disk.set_root_entry_at(3, b"ALIAS   TXT", 0x20, 2, 600);
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+
+    assert_eq!(
+        volume.truncate_file(&mut disk, "READONLY.TXT"),
+        Err(Error::ReadOnly)
+    );
+    assert_eq!(
+        volume.truncate_file(&mut disk, "MISSING.TXT"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.truncate_file(&mut disk, "WEB"),
+        Err(Error::IsDirectory)
+    );
+    assert_eq!(
+        volume.truncate_file(&mut disk, "../INIT.ELF"),
+        Err(Error::InvalidPath)
+    );
+    assert_eq!(
+        volume.truncate_file(&mut disk, "INIT.ELF"),
+        Err(Error::CrossLinked)
+    );
+    assert!(
+        disk.writes.is_empty(),
+        "rejected truncate must not write sectors"
+    );
+}
+
+#[test]
+fn truncate_restores_the_original_chain_and_directory_entry_after_a_fat_write_error() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "rollback.txt").unwrap();
+    let payload = (0..700).map(|index| (index * 11) as u8).collect::<Vec<_>>();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &payload),
+        Ok(payload.len())
+    );
+    disk.clear_requests();
+    disk.fail_write_once_lba = Some(FAT_START + u32::from(FAT_SECTORS));
+
+    assert_eq!(
+        volume.truncate_file(&mut disk, "ROLLBACK.TXT"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(disk.fat_value(0, 4), 5);
+    assert_eq!(disk.fat_value(1, 4), 5);
+    assert_eq!(disk.fat_value(0, 5), 0xffff);
+    assert_eq!(disk.fat_value(1, 5), 0xffff);
+    let restored = volume.open_file(&mut disk, "ROLLBACK.TXT").unwrap();
+    let mut readback = vec![0; payload.len()];
+    assert_eq!(
+        volume.read_file_at(&mut disk, restored, 0, &mut readback),
+        Ok(payload.len())
+    );
+    assert_eq!(readback, payload);
+}
+
+#[test]
 fn creates_and_appends_in_nested_and_chained_directories_without_touching_siblings() {
     let mut disk = MemoryDisk::new();
     install_nested_fixture(&mut disk);
