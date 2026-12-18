@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers"]
+          "firmware_helpers", "dvwa_plan"]
 
 
 def capability_matrix():
@@ -330,6 +330,13 @@ def verify():
         fh.strings_triage(b"\x00admin_password\x00noise\x00") == ["admin_password"] and \
         fh.pcap_summary(["1 TCP HTTP", "2 UDP DNS", "3 TCP Modbus"]) == \
         {"TCP": 2, "HTTP": 1, "UDP": 1, "DNS": 1, "Modbus": 1}
+    import dvwa_plan as dv
+    dvplan = dv.full_plan()
+    checks["dvwa_plan_full"] = len(dvplan) == 4 + len(dv.MODULES) and \
+        all(p["status"] == "owed" for p in dvplan if p["kind"] == "module")
+    checks["dvwa_plan_score_honest"] = \
+        dv.score({"sqli", "bogus"})["hit"] == 1 and \
+        dv.score(set())["hit"] == 0
 
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
