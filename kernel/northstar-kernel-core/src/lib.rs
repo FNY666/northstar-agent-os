@@ -23,7 +23,8 @@ pub const MAX_AUDIT_RECORDS: usize = 256;
 pub const MAX_IPC_MESSAGES_PER_TASK: usize = 8;
 
 use agent_contract::{
-    AgentContract, BudgetRecord, CapabilityHandle, CapabilityRights, NamespaceId, ROOT_NAMESPACE_ID,
+    AgentContract, BudgetRecord, CapabilityHandle, CapabilityRecord, CapabilityRights, NamespaceId,
+    ROOT_NAMESPACE_ID,
 };
 
 /// The built-in Northstar OS root principal, created only by [`Kernel::boot`].
@@ -355,6 +356,7 @@ pub enum Operation {
     BindNamespace,
     IssueCapability,
     RevokeCapability,
+    DeleteCapability,
     ConsumeCapability,
     DelegateCapability,
     SetBudget,
@@ -376,6 +378,23 @@ pub enum Outcome {
     Blocked,
 }
 
+/// Machine-checkable reason attached to a failed capability operation.
+///
+/// `AuditFull` is returned fail-closed before an event can be appended; it is
+/// therefore represented for callers/tests but never silently synthesized as
+/// a successful audit record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuditReason {
+    NoAuthority,
+    CapabilityRevoked,
+    CapabilityDeleted,
+    CapabilityExpired,
+    CapabilityExhausted,
+    AuditFull,
+    BudgetExceeded,
+    InvalidCapability,
+}
+
 /// Append-only audit entry for a control-plane operation.
 ///
 /// `actor_*` is derived from kernel task state, never from syscall arguments.
@@ -391,8 +410,10 @@ pub struct AuditRecord {
     pub actor_session_id: u64,
     pub target_task: Option<TaskId>,
     pub target_principal: Option<PrincipalId>,
+    pub target_capability: Option<CapabilityHandle>,
     pub operation: Operation,
     pub outcome: Outcome,
+    pub reason: Option<AuditReason>,
 }
 
 /// Kernel-created trap identity. Only crate-internal architecture glue may
@@ -488,8 +509,10 @@ impl Kernel {
             actor_session_id: 0,
             target_task: Some(ROOT_TASK_ID),
             target_principal: Some(ROOT_PRINCIPAL_ID),
+            target_capability: None,
             operation: Operation::KernelBoot,
             outcome: Outcome::Success,
+            reason: None,
         });
         Self {
             principals,
@@ -539,6 +562,13 @@ impl Kernel {
 
         let caller = self.task_record(context.caller_task);
         let actor_principal = caller.map(|task| task.principal_id);
+        let requested_capability = Self::capability_handle(call);
+        let capability_before =
+            requested_capability.and_then(|handle| self.agent_contract.capability_record(handle));
+        let current_step = self
+            .task_slot(context.caller_task)
+            .map(|slot| self.agent_contract.budget_for(slot).steps_used)
+            .unwrap_or(0);
         let (operation, requested_target) = Self::describe_call(call);
         let requested_target_principal = requested_target
             .and_then(|target| self.task_record(target))
@@ -600,6 +630,16 @@ impl Kernel {
             .and_then(|target| self.task_record(target))
             .map(|task| task.principal_id)
             .or(requested_target_principal);
+        let target_capability = match result {
+            Ok(
+                KernelReply::CapabilityIssued(handle)
+                | KernelReply::CapabilityRevoked(handle)
+                | KernelReply::CapabilityConsumed(handle)
+                | KernelReply::CapabilityDelegated(handle),
+            ) => Some(handle),
+            _ => requested_capability,
+        };
+        let reason = Self::capability_audit_reason(call, result, capability_before, current_step);
         let actor_context = caller.unwrap_or(TaskRecord {
             id: context.caller_task,
             principal_id: PrincipalId(0),
@@ -620,8 +660,10 @@ impl Kernel {
             actor_session_id: actor_context.session_id,
             target_task: final_target,
             target_principal: final_target_principal,
+            target_capability,
             operation,
             outcome,
+            reason,
         });
         self.audit_count += 1;
         self.next_audit_sequence = next_audit_sequence;
@@ -734,6 +776,55 @@ impl Kernel {
         found_user_task
     }
 
+    fn capability_handle(call: Syscall) -> Option<CapabilityHandle> {
+        match call {
+            Syscall::RevokeCapability { handle }
+            | Syscall::DeleteCapability { handle }
+            | Syscall::ConsumeCapability { handle, .. }
+            | Syscall::DelegateCapability { parent: handle, .. } => Some(handle),
+            _ => None,
+        }
+    }
+
+    fn capability_audit_reason(
+        call: Syscall,
+        result: Result<KernelReply, KernelError>,
+        record: Option<CapabilityRecord>,
+        current_step: u64,
+    ) -> Option<AuditReason> {
+        let error = match result {
+            Ok(_) => return None,
+            Err(error) => error,
+        };
+        match error {
+            KernelError::PermissionDenied => match (call, record) {
+                (
+                    Syscall::ConsumeCapability { .. } | Syscall::DelegateCapability { .. },
+                    Some(record),
+                ) if record.revoked => Some(AuditReason::CapabilityRevoked),
+                (
+                    Syscall::ConsumeCapability { .. } | Syscall::DelegateCapability { .. },
+                    Some(record),
+                ) if record.remaining_uses == 0 => Some(AuditReason::CapabilityExhausted),
+                (
+                    Syscall::ConsumeCapability { .. } | Syscall::DelegateCapability { .. },
+                    Some(record),
+                ) if record
+                    .expires_at_step
+                    .is_some_and(|expiry| current_step >= expiry) =>
+                {
+                    Some(AuditReason::CapabilityExpired)
+                }
+                _ => Some(AuditReason::NoAuthority),
+            },
+            KernelError::CapabilityNotFound => Some(AuditReason::CapabilityDeleted),
+            KernelError::BudgetExceeded => Some(AuditReason::BudgetExceeded),
+            KernelError::InvalidCapability => Some(AuditReason::InvalidCapability),
+            KernelError::AuditFull => Some(AuditReason::AuditFull),
+            _ => None,
+        }
+    }
+
     fn describe_call(call: Syscall) -> (Operation, Option<TaskId>) {
         match call {
             Syscall::CreateRootTask { .. } => (Operation::CreateRootTask, None),
@@ -757,7 +848,7 @@ impl Kernel {
                 (Operation::IssueCapability, Some(task_id))
             }
             Syscall::RevokeCapability { .. } => (Operation::RevokeCapability, None),
-            Syscall::DeleteCapability { .. } => (Operation::RevokeCapability, None),
+            Syscall::DeleteCapability { .. } => (Operation::DeleteCapability, None),
             Syscall::ConsumeCapability { .. } => (Operation::ConsumeCapability, None),
             Syscall::DelegateCapability { target_task, .. } => {
                 (Operation::DelegateCapability, Some(target_task))
@@ -1813,13 +1904,253 @@ mod tests {
         let denied_delete_audits = kernel
             .audit_records()
             .filter(|record| {
-                record.operation == Operation::RevokeCapability
+                record.operation == Operation::DeleteCapability
                     && record.outcome == Outcome::Denied
                     && (record.actor_task == Some(attacker_a)
                         || record.actor_task == Some(attacker_b))
             })
             .count();
         assert_eq!(denied_delete_audits, 200);
+    }
+
+    #[test]
+    fn capability_audit_events_cover_success_and_denied_reason_paths() {
+        let mut kernel = Kernel::boot();
+        let attacker_a = create_running_skill(&mut kernel);
+        let attacker_b = create_running_skill(&mut kernel);
+        let issue = |kernel: &mut Kernel, owner: TaskId, uses: u32, expiry: Option<u64>| {
+            match dispatch_root(
+                kernel,
+                Syscall::IssueCapabilityWithLifetime {
+                    task_id: owner,
+                    namespace: NamespaceId::from_raw(1).unwrap(),
+                    resource: 0xA11D17,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: uses,
+                    expires_at_step: expiry,
+                    parent: None,
+                },
+            )
+            .unwrap()
+            {
+                KernelReply::CapabilityIssued(handle) => handle,
+                other => panic!("unexpected issue reply: {other:?}"),
+            }
+        };
+
+        let parent = issue(&mut kernel, attacker_a, u32::MAX, None);
+        let child = match kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(attacker_a),
+                Syscall::DelegateCapability {
+                    target_task: attacker_b,
+                    parent,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: u32::MAX,
+                },
+            )
+            .unwrap()
+        {
+            KernelReply::CapabilityDelegated(handle) => handle,
+            other => panic!("unexpected delegate reply: {other:?}"),
+        };
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker_b),
+                Syscall::ConsumeCapability {
+                    handle: child,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Ok(KernelReply::CapabilityConsumed(child))
+        );
+
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker_b),
+                Syscall::DeleteCapability { handle: parent },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+
+        let one_shot = issue(&mut kernel, attacker_b, 1, None);
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker_b),
+                Syscall::ConsumeCapability {
+                    handle: one_shot,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Ok(KernelReply::CapabilityConsumed(one_shot))
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker_b),
+                Syscall::ConsumeCapability {
+                    handle: one_shot,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+
+        let expired = issue(&mut kernel, attacker_b, u32::MAX, Some(0));
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker_b),
+                Syscall::ConsumeCapability {
+                    handle: expired,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+
+        let revoked_parent = issue(&mut kernel, attacker_a, u32::MAX, None);
+        let revoked_child = match kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(attacker_a),
+                Syscall::DelegateCapability {
+                    target_task: attacker_b,
+                    parent: revoked_parent,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: u32::MAX,
+                },
+            )
+            .unwrap()
+        {
+            KernelReply::CapabilityDelegated(handle) => handle,
+            other => panic!("unexpected revoked-child reply: {other:?}"),
+        };
+        assert_eq!(
+            dispatch_root(
+                &mut kernel,
+                Syscall::RevokeCapability {
+                    handle: revoked_parent,
+                },
+            ),
+            Ok(KernelReply::CapabilityRevoked(revoked_parent))
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker_b),
+                Syscall::ConsumeCapability {
+                    handle: revoked_child,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+
+        let deleted = issue(&mut kernel, attacker_b, u32::MAX, None);
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::DeleteCapability { handle: deleted }),
+            Ok(KernelReply::CapabilityRevoked(deleted))
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(attacker_b),
+                Syscall::ConsumeCapability {
+                    handle: deleted,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Err(KernelError::CapabilityNotFound)
+        );
+
+        let events: std::vec::Vec<_> = kernel.audit_records().collect();
+        assert!(
+            events
+                .windows(2)
+                .all(|window| window[0].sequence < window[1].sequence)
+        );
+        let has = |operation, actor, outcome, reason, capability| {
+            events.iter().any(|event| {
+                event.operation == operation
+                    && event.actor_task == Some(actor)
+                    && event.target_capability == Some(capability)
+                    && event.outcome == outcome
+                    && event.reason == reason
+                    && event.sequence > 0
+            })
+        };
+        assert!(has(
+            Operation::IssueCapability,
+            ROOT_TASK_ID,
+            Outcome::Success,
+            None,
+            parent
+        ));
+        assert!(has(
+            Operation::DelegateCapability,
+            attacker_a,
+            Outcome::Success,
+            None,
+            child
+        ));
+        assert!(has(
+            Operation::ConsumeCapability,
+            attacker_b,
+            Outcome::Success,
+            None,
+            child
+        ));
+        assert!(has(
+            Operation::DeleteCapability,
+            attacker_b,
+            Outcome::Denied,
+            Some(AuditReason::NoAuthority),
+            parent
+        ));
+        assert!(has(
+            Operation::ConsumeCapability,
+            attacker_b,
+            Outcome::Denied,
+            Some(AuditReason::CapabilityExhausted),
+            one_shot
+        ));
+        assert!(has(
+            Operation::ConsumeCapability,
+            attacker_b,
+            Outcome::Denied,
+            Some(AuditReason::CapabilityExpired),
+            expired
+        ));
+        assert!(has(
+            Operation::RevokeCapability,
+            ROOT_TASK_ID,
+            Outcome::Success,
+            None,
+            revoked_parent
+        ));
+        assert!(has(
+            Operation::ConsumeCapability,
+            attacker_b,
+            Outcome::Denied,
+            Some(AuditReason::CapabilityRevoked),
+            revoked_child
+        ));
+        assert!(has(
+            Operation::DeleteCapability,
+            ROOT_TASK_ID,
+            Outcome::Success,
+            None,
+            deleted
+        ));
+        assert!(has(
+            Operation::ConsumeCapability,
+            attacker_b,
+            Outcome::NotFound,
+            Some(AuditReason::CapabilityDeleted),
+            deleted
+        ));
     }
 
     #[test]

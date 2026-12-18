@@ -47,6 +47,7 @@ NORTHSTAR_AGENT_CONTRACT_CONSUME_OK task=2 handle=1 rights=read io=16 trap=int80
 NORTHSTAR_AGENT_CONTRACT_CONSUME_OK task=3 handle=2 rights=read io=16 trap=int80
 NORTHSTAR_AGENT_CONTRACT_ONE_SHOT_DENIED task=2 handle=1 reason=exhausted fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_DELETE_TARGET_GONE task=2 handle=7 reason=deleted fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELETE_DENIED task=2 handle=7 reason=root_admin_only fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_EXPIRY_DENIED task=3 handle=3 expiry_step=1 fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_REVOKED_DENIED task=3 handle=4 reason=revoked fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_DESCENDANT_REVOKED_DENIED task=3 handle=6 parent=5 fail_closed=1 trap=int80

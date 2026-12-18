@@ -65,6 +65,16 @@ user_entry:
     movq $72, %rdi
     int $0x80
 
+    /* SYS_DELETE_CAPABILITY=29: CPL3 task is not root-admin. */
+    movq $29, %rax
+    movq $7, %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $73, %rdi
+    int $0x80
+
     movq $23, %rax
     movq $1, %rdi
     int $0x80

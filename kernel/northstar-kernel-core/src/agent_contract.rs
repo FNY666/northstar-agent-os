@@ -354,6 +354,14 @@ impl AgentContract {
 
     /// Remove exactly one capability record. Descendants keep their own
     /// authority and become orphaned lineage records, but remain usable.
+    pub fn capability_record(&self, handle: CapabilityHandle) -> Option<CapabilityRecord> {
+        self.capabilities
+            .iter()
+            .flatten()
+            .copied()
+            .find(|record| record.handle == handle)
+    }
+
     pub fn delete_capability(&mut self, handle: CapabilityHandle) -> Result<(), KernelError> {
         let slot = self
             .capabilities

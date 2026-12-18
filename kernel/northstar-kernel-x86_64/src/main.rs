@@ -15,6 +15,8 @@ use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, 
     not(northstar_agent_contract_test)
 ))]
 use northstar_kernel_core::AuditRecord;
+#[cfg(northstar_agent_contract_test)]
+use northstar_kernel_core::{AuditReason, Operation, Outcome};
 use northstar_kernel_core::{
     Kernel, KernelError, KernelReply, Syscall, SyscallContext, TaskClass, TaskId, TaskState,
     ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
@@ -3784,6 +3786,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_test)]
+        (0, 73) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELETE_DENIED task=2 handle=7 reason=root_admin_only fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
         (0, 65) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=2 reason=root_admin_only fail_closed=1 trap=int80\r\n");
             0
@@ -5412,11 +5419,54 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let kernel = unsafe { kernel_mut() };
     let task_a = kernel.task_record(tasks[0].task_id);
     let task_b = kernel.task_record(tasks[1].task_id);
+    let audit_event = |operation: Operation,
+                       actor: TaskId,
+                       capability: u32,
+                       outcome: Outcome,
+                       reason: Option<AuditReason>| {
+        (0..kernel.audit_count())
+            .filter_map(|index| kernel.audit_record(index))
+            .find(|event| {
+                event.operation == operation
+                    && event.actor_task == Some(actor)
+                    && event.target_capability.map(|handle| handle.get()) == Some(capability)
+                    && event.outcome == outcome
+                    && event.reason == reason
+            })
+    };
+    let root_delete = audit_event(
+        Operation::DeleteCapability,
+        ROOT_TASK_ID,
+        7,
+        Outcome::Success,
+        None,
+    );
+    let descendant_denied = audit_event(
+        Operation::ConsumeCapability,
+        tasks[1].task_id,
+        6,
+        Outcome::Denied,
+        Some(AuditReason::CapabilityRevoked),
+    );
+    let unauthorized_delete = audit_event(
+        Operation::DeleteCapability,
+        tasks[0].task_id,
+        7,
+        Outcome::Denied,
+        Some(AuditReason::NoAuthority),
+    );
+    let audit_ordered = root_delete
+        .zip(descendant_denied)
+        .zip(unauthorized_delete)
+        .is_some_and(|((root, descendant), denied)| {
+            root.sequence < descendant.sequence && descendant.sequence < denied.sequence
+        });
     let both_exited = task_a.is_some_and(|task| task.state == TaskState::Exited)
-        && task_b.is_some_and(|task| task.state == TaskState::Exited);
+        && task_b.is_some_and(|task| task.state == TaskState::Exited)
+        && audit_ordered;
     if both_exited {
         serial_write(
-            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 delegation_fail_closed=1 trap=int80\r\n",
+            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_fail_closed=1 trap=int80\r\n",
         );
         exit_qemu(0x10);
     }

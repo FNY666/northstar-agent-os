@@ -36,3 +36,11 @@
 ## Audit exhaustion 独立 fuzz case
 
 另有独立测试 `delete_capability_audit_exhaustion_fuzz_transitions_to_audit_full`：在保留 root、task 创建和启动审计记录后，持续使用随机 handle 发起非特权 DeleteCapability 调用。审计容量耗尽前所有请求必须是 `PermissionDenied`；达到容量后首个请求转为 `AuditFull`，并且后续重放仍返回 `AuditFull`、audit count 不再增长。该测试专门验证状态转移不会被误判为授权成功，也不会在审计耗尽后继续执行 capability 删除。
+
+## Capability audit-event slice
+
+现有单一 append-only ledger 现在为 capability control-plane 事件记录 `Operation`、`Outcome`、单调 `sequence`、内核派生的 actor、请求/返回的 `target_capability` 和结构化 `AuditReason`。core 测试覆盖 create/issue、delegate、consume、revoke、delete 成功事件，以及无权限、已撤销、已删除、过期、one-shot 已消费等拒绝原因，并检查 sequence 单调性。
+
+`DeleteCapability` 使用独立的 operation 值，不再误记为 revoke。真实 QEMU CPL3 contract 还验证了 root 成功删除、task 3 对 revoked descendant 的 consume 拒绝、task 2 越权 delete 拒绝，以及三者按 sequence 排序；delete-parent/child-survival 和 revoke-parent/descendant-invalidation 的既有行为继续由 core/QEMU 检查。
+
+`AuditFull` 是刻意的 fail-closed 边界：账本已满时调用在 syscall 应用前返回，不能追加一条表示自身的审计记录。因此 `AuditReason::AuditFull` 保留了类型语义，但不存在“账本已满后仍成功写入”的事件；这一点由 exhaustion fuzz 和 `audit_capacity_exhaustion_fails_closed_before_state_change` 钉死。当前仍未覆盖的是 QEMU 中 delegate/consume 的完整 reason 矩阵，以及真实架构下账本序号溢出路径；二者不改变现有 22–29 ABI。
