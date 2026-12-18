@@ -62,6 +62,11 @@ user_b_image_start:
     int $0x80
     cmpq $-13, %rax
     jne user_b_unexpected_return
+    movq $47, %rax
+    leaq user_b_rmdir_path(%rip), %rdi
+    int $0x80
+    cmpq $-13, %rax
+    jne user_b_unexpected_return
     movq $18, %rax
     movq %r12, %rdi
     movabsq $0x401fe000, %rsi
@@ -107,4 +112,6 @@ user_b_mkdir_path:
     .asciz "WEB/ASSETS/UNTRUSTED"
 user_b_delete_path:
     .asciz "DELETE.TXT"
+user_b_rmdir_path:
+    .asciz "RECOVER"
 user_b_image_end:

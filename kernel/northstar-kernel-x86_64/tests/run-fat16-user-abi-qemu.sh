@@ -203,13 +203,14 @@ NORTHSTAR_FS_USER_READ_OK task=2 file=PROBE.TXT bytes=40 eof=1 opaque_handle=1 s
 NORTHSTAR_FS_USER_WRITE_OK task=2 create=exclusive append=1 nested=WEB/ASSETS readonly_denied=1 user_copy_before_io=1
 NORTHSTAR_FS_USER_MKDIR_OK task=2 nested=WEB/ASSETS/CREATED list=1 nested_file=readback dot_entries=hidden
 NORTHSTAR_FS_USER_UNLINK_OK task=2 file=DELETE.TXT root_only=1 busy=-16 invalid=-22 missing=-2 directory=-21 deleted=1 enumeration_absent=1 cluster_reuse=1
+NORTHSTAR_FS_USER_RMDIR_OK task=2 root_only=1 empty=1 nested=1 nonempty=-39 file=-20 invalid=-22 missing=-2 enumeration_absent=1
 NORTHSTAR_FS_USER_WRITE_CAPACITY_OK task=2 max_file=61440 max_write=4096 efbig=-27 readback=exact
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_close_readdir result=EACCES
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
 NORTHSTAR_CPL3_SCHEDULER_OK root_principal=1 root_task=1 syscall_policy=restricted page_isolation=1 ipc_siblings=1 ipc_blocking=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_unlink_close root_only=1 nested_write=1 mkdir=1 unlink=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_unlink_rmdir_close root_only=1 nested_write=1 mkdir=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial"; then
     echo "required QEMU evidence missing: $marker" >&2
@@ -223,12 +224,13 @@ fi
 
 # Exhaust every currently free data cluster in both FAT copies. The following
 # cold boot then tests CPL3 ENOSPC through the real BIOS/ATA path.
-python3 - "$disk" <<'PY'
+python3 - "$disk" "$BUILD_DIR/recover-cluster" <<'PY'
 from pathlib import Path
 import struct
 import sys
 
 path = Path(sys.argv[1])
+recover_cluster_path = Path(sys.argv[2])
 image = bytearray(path.read_bytes())
 sector_size = 512
 reserved = struct.unpack_from("<H", image, 14)[0]
@@ -247,6 +249,21 @@ fat_offsets = [
     (reserved + copy * sectors_per_fat) * sector_size
     for copy in range(fat_count)
 ]
+root_offset = (reserved + fat_count * sectors_per_fat) * sector_size
+root_bytes = image[root_offset:root_offset + root_entries * 32]
+recover_cluster = None
+for offset in range(0, len(root_bytes), 32):
+    entry = root_bytes[offset:offset + 32]
+    if entry[0] in (0, 0xE5):
+        continue
+    if entry[:11] == b"RECOVER    ":
+        if entry[11] & 0x10 == 0 or struct.unpack_from("<I", entry, 28)[0] != 0:
+            raise SystemExit("RECOVER is not an empty directory before cold boot")
+        recover_cluster = struct.unpack_from("<H", entry, 26)[0]
+        break
+if recover_cluster is None or recover_cluster < 2:
+    raise SystemExit("first boot did not persist the RECOVER directory")
+recover_cluster_path.write_text(f"{recover_cluster}\n")
 free_count = 0
 for cluster in range(2, cluster_count + 2):
     values = [struct.unpack_from("<H", image, base + cluster * 2)[0]
@@ -297,10 +314,10 @@ NORTHSTAR_FS_USER_MKDIR_NOSPACE_OK task=2 parent=WEB/ASSETS enospc=-28 parent_li
 NORTHSTAR_FS_USER_READDIR_OK task=2 nested=WEB/ASSETS entries=short83+attributes+size BIGDIR=40 pages=32+8+eof cursor=visible_ordinal traversal_rejected=1 bounds=1
 NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted
 NORTHSTAR_FS_DESCRIPTOR_ISOLATION_OK task=3 received_root_handle=1 result=EACCES
-NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_close_readdir result=EACCES
+NORTHSTAR_FS_NON_ROOT_DENIED task=3 operations=open_read_create_mkdir_write_unlink_rmdir_close_readdir result=EACCES
 NORTHSTAR_FS_EXIT_CLEANUP_OK task=3 descriptors=0 remaining=0
 NORTHSTAR_FS_FD_CLEANUP task=2 descriptors=4 reason=fault cleared=1
-NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_unlink_close root_only=1 nested_write=1 mkdir=1 unlink=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
+NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_readdir_create_mkdir_write_unlink_rmdir_close root_only=1 nested_write=1 mkdir=1 unlink=1 rmdir=1 generation_handles=1 per_task_fds=4 max_read=4096 max_write=4096 max_file=61440 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1'
 printf '%s\n' "$required_cold_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial2"; then
     echo "cold-reboot persistence evidence missing: $marker" >&2
@@ -311,4 +328,113 @@ if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)' "$serial2"; then
   echo "kernel reported an invariant failure during cold-reboot readback" >&2
   exit 1
 fi
-echo "QEMU FAT16 CPL3 root unlink/create/append, cold-boot persistence, cluster reuse, full-disk recovery and non-root denial passed"
+python3 - "$disk" "$BUILD_DIR/recover-cluster" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+image = Path(sys.argv[1]).read_bytes()
+recover_cluster = int(Path(sys.argv[2]).read_text().strip())
+sector_size = struct.unpack_from("<H", image, 11)[0]
+sectors_per_cluster = image[13]
+reserved = struct.unpack_from("<H", image, 14)[0]
+fat_count = image[16]
+root_entries = struct.unpack_from("<H", image, 17)[0]
+sectors_per_fat = struct.unpack_from("<H", image, 22)[0]
+total_sectors = struct.unpack_from("<I", image, 32)[0]
+root_sectors = (root_entries * 32 + sector_size - 1) // sector_size
+data_start = reserved + fat_count * sectors_per_fat + root_sectors
+root_offset = (reserved + fat_count * sectors_per_fat) * sector_size
+root_bytes = image[root_offset:root_offset + root_entries * 32]
+
+def visible_entries(raw):
+    result = {}
+    for offset in range(0, len(raw), 32):
+        entry = raw[offset:offset + 32]
+        if entry[0] == 0:
+            break
+        if entry[0] == 0xE5 or entry[11] == 0x0F or entry[11] & 0x08:
+            continue
+        result[entry[:11]] = entry
+    return result
+
+if sector_size != 512 or sectors_per_cluster == 0 or total_sectors * sector_size != len(image):
+    raise SystemExit("invalid FAT16 geometry after cold boot")
+cluster_count = (total_sectors - data_start) // sectors_per_cluster
+root = visible_entries(root_bytes)
+if b"RECOVER    " in root:
+    raise SystemExit("RECOVER remained visible after cold-boot rmdir")
+after = root.get(b"AFTERDIRTXT")
+if after is None:
+    raise SystemExit("AFTERDIR.TXT is missing after cold-boot cluster reuse")
+after_cluster = struct.unpack_from("<H", after, 26)[0]
+after_size = struct.unpack_from("<I", after, 28)[0]
+payload = b"deleted cluster reused"
+if after_cluster != recover_cluster or after_size != len(payload):
+    raise SystemExit(
+        f"AFTERDIR.TXT cluster/size mismatch: cluster={after_cluster} "
+        f"expected={recover_cluster}, size={after_size} expected={len(payload)}"
+    )
+fat_values = []
+for copy in range(fat_count):
+    fat_base = (reserved + copy * sectors_per_fat) * sector_size
+    fat_values.append(struct.unpack_from("<H", image, fat_base + after_cluster * 2)[0])
+if not fat_values or any(value != fat_values[0] for value in fat_values):
+    raise SystemExit("FAT mirrors disagree on AFTERDIR.TXT allocation")
+if not 0xFFF8 <= fat_values[0] <= 0xFFFF:
+    raise SystemExit("AFTERDIR.TXT cluster is not allocated in the FAT copies")
+cluster_bytes = sectors_per_cluster * sector_size
+data_offset = (data_start + (after_cluster - 2) * sectors_per_cluster) * sector_size
+if image[data_offset:data_offset + len(payload)] != payload:
+    raise SystemExit("AFTERDIR.TXT data does not match the cold-boot readback")
+
+def directory_entries(first_cluster):
+    result = {}
+    visited = set()
+    cluster = first_cluster
+    for _ in range(256):
+        if cluster < 2 or cluster > cluster_count + 1 or cluster in visited:
+            raise SystemExit("invalid or cyclic directory chain after cold boot")
+        visited.add(cluster)
+        offset = (data_start + (cluster - 2) * sectors_per_cluster) * sector_size
+        raw = image[offset:offset + cluster_bytes]
+        reached_end = False
+        for entry_offset in range(0, len(raw), 32):
+            entry = raw[entry_offset:entry_offset + 32]
+            if entry[0] == 0:
+                reached_end = True
+                break
+            if entry[0] == 0xE5 or entry[11] == 0x0F or entry[11] & 0x08:
+                continue
+            result[entry[:11]] = entry
+        if reached_end:
+            return result
+        fat_values = []
+        for copy in range(fat_count):
+            fat_base = (reserved + copy * sectors_per_fat) * sector_size
+            fat_values.append(struct.unpack_from("<H", image, fat_base + cluster * 2)[0])
+        if not fat_values or any(value != fat_values[0] for value in fat_values):
+            raise SystemExit("FAT mirrors disagree on WEB/ASSETS directory chain")
+        next_cluster = fat_values[0]
+        if 0xFFF8 <= next_cluster <= 0xFFFF:
+            return result
+        cluster = next_cluster
+    raise SystemExit("directory chain exceeds 256 clusters after cold boot")
+
+web = root.get(b"WEB        ")
+if web is None:
+    raise SystemExit("WEB directory is missing from the root directory")
+web_entries = directory_entries(struct.unpack_from("<H", web, 26)[0])
+assets = web_entries.get(b"ASSETS     ")
+if assets is None:
+    raise SystemExit("WEB/ASSETS directory is missing")
+assets_entries = directory_entries(struct.unpack_from("<H", assets, 26)[0])
+if b"RMDIRTMP   " in assets_entries:
+    raise SystemExit("removed RMDIRTMP directory remains enumerable after cold boot")
+
+print(
+    f"Verified cold-boot rmdir: RECOVER cluster {recover_cluster} was freed and "
+    "reused by exact AFTERDIR.TXT; RMDIRTMP absent from WEB/ASSETS"
+)
+PY
+echo "QEMU FAT16 CPL3 root unlink/rmdir/create/append, cold-boot persistence, cluster reuse, full-disk recovery and non-root denial passed"

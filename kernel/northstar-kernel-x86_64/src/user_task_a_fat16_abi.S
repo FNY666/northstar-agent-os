@@ -520,6 +520,63 @@ user_entry:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    /* rmdir is root-only, rejects the volume root/files, and removes only empties. */
+    movq $47, %rax
+    leaq root_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $47, %rax
+    leaq invalid_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $47, %rax
+    leaq missing_rmdir_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $47, %rax
+    leaq mkdir_file_path(%rip), %rdi
+    int $0x80
+    cmpq $-20, %rax
+    jne user_a_unexpected_return
+    movq $47, %rax
+    leaq mkdir_path(%rip), %rdi
+    int $0x80
+    cmpq $-39, %rax
+    jne user_a_unexpected_return
+    movq $45, %rax
+    leaq rmdir_temp_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $47, %rax
+    leaq rmdir_temp_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $47, %rax
+    leaq rmdir_temp_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq assets_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $3, %rax
+    jne user_a_unexpected_return
+    movq $45, %rax
+    leaq rmdir_recover_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $64, %rdi
+    int $0x80
     /* unlink is root-only, path-bounded, and refuses a live descriptor. */
     movq $46, %rax
     movabsq $0x50002000, %rdi
@@ -731,6 +788,69 @@ user_a_cold_boot_readback:
     int $0x80
     cmpq $-2, %rax
     jne user_a_unexpected_return
+    movq $47, %rax
+    leaq rmdir_temp_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $47, %rax
+    leaq rmdir_recover_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $44, %rax
+    leaq rmdir_recover_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $32, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $19, %rax
+    leaq afterdir_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq unlink_test_text(%rip), %rsi
+    movq $unlink_test_text_len, %rdx
+    int $0x80
+    cmpq $unlink_test_text_len, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq afterdir_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $11, %rax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $unlink_test_text_len, %rdx
+    int $0x80
+    cmpq $unlink_test_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq unlink_test_text(%rip), %rsi
+    movq $unlink_test_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $65, %rdi
+    int $0x80
     movq $10, %rax
     leaq unlink_reuse_path(%rip), %rdi
     int $0x80
@@ -1123,6 +1243,8 @@ unlink_after_full_path:
     .asciz "AFTER.TXT"
 missing_unlink_path:
     .asciz "NOFILE.TXT"
+missing_rmdir_path:
+    .asciz "MISSING"
 invalid_path:
     .asciz "../PROBE.TXT"
 missing_path:
@@ -1143,6 +1265,12 @@ mkdir_bad_path:
     .asciz "WEB/../CREATED"
 mkdir_no_space_path:
     .asciz "WEB/ASSETS/NOSPACE"
+rmdir_temp_path:
+    .asciz "WEB/ASSETS/RMDIRTMP"
+rmdir_recover_path:
+    .asciz "RECOVER"
+afterdir_path:
+    .asciz "AFTERDIR.TXT"
 unlink_name:
     .ascii "DELETE  TXT"
 root_path:

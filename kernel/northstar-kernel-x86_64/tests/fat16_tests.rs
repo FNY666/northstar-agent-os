@@ -240,6 +240,13 @@ fn install_nested_fixture(disk: &mut MemoryDisk) {
     disk.sectors.insert(DATA_START + 4, data);
 }
 
+fn install_empty_root_directory(disk: &mut MemoryDisk, name: &[u8; 11], cluster: u16) {
+    disk.set_root_entry_at(1, name, 0x10, cluster, 0);
+    disk.set_fat_entry(cluster, 0xffff);
+    disk.set_cluster_entry_at(cluster, 0, b".          ", 0x10, cluster, 0);
+    disk.set_cluster_entry_at(cluster, 1, b"..         ", 0x10, 0, 0);
+}
+
 #[test]
 fn reads_a_root_8_3_file_across_clusters_and_preserves_exact_bytes() {
     let mut disk = MemoryDisk::new();
@@ -1990,6 +1997,255 @@ fn bounds_unlink_directory_reference_scans_before_any_mutation() {
     );
     assert!(disk.writes.is_empty());
     assert!(disk.requests.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn removes_empty_root_nested_and_multicluster_directories_and_reuses_clusters() {
+    let mut root_disk = MemoryDisk::new();
+    let root_volume = mounted(&mut root_disk);
+    root_volume.create_directory(&mut root_disk, "EMPTY").unwrap();
+    assert_eq!(root_disk.fat_value(0, 4), 0xffff);
+    root_volume
+        .remove_directory(&mut root_disk, "EMPTY")
+        .unwrap();
+    assert_eq!(root_disk.sectors[&ROOT_START][32], 0xe5);
+    assert_eq!(root_disk.fat_value(0, 4), 0);
+    assert_eq!(root_disk.fat_value(1, 4), 0);
+    assert_eq!(
+        root_volume.open_file(&mut root_disk, "EMPTY"),
+        Err(Error::FileNotFound)
+    );
+    root_volume.create_directory(&mut root_disk, "REUSE").unwrap();
+    assert_eq!(root_disk.fat_value(0, 4), 0xffff);
+    assert_eq!(root_disk.fat_value(1, 4), 0xffff);
+
+    let mut nested_disk = MemoryDisk::new();
+    install_nested_fixture(&mut nested_disk);
+    let nested_volume = mounted(&mut nested_disk);
+    nested_volume
+        .create_directory(&mut nested_disk, "WEB/ASSETS/EMPTY")
+        .unwrap();
+    assert_eq!(nested_disk.fat_value(0, 8), 0xffff);
+    nested_volume
+        .remove_directory(&mut nested_disk, "WEB/ASSETS/EMPTY")
+        .unwrap();
+    assert_eq!(nested_disk.fat_value(0, 8), 0);
+    assert_eq!(nested_disk.fat_value(1, 8), 0);
+
+    let mut multicluster_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut multicluster_disk, b"LONG       ", 8);
+    multicluster_disk.set_fat_entry(8, 9);
+    multicluster_disk.set_fat_entry(9, 0xffff);
+    let multicluster_volume = mounted(&mut multicluster_disk);
+    multicluster_volume
+        .remove_directory(&mut multicluster_disk, "LONG")
+        .unwrap();
+    for cluster in [8, 9] {
+        assert_eq!(multicluster_disk.fat_value(0, cluster), 0);
+        assert_eq!(multicluster_disk.fat_value(1, cluster), 0);
+    }
+}
+
+#[test]
+fn rmdir_rejects_nonempty_files_bad_paths_missing_targets_and_readonly_directories() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume.create_directory(&mut disk, "EMPTY").unwrap();
+    volume.create_file(&mut disk, "EMPTY/CHILD.TXT").unwrap();
+    disk.clear_requests();
+    assert_eq!(
+        volume.remove_directory(&mut disk, "EMPTY"),
+        Err(Error::DirectoryNotEmpty)
+    );
+    assert_eq!(
+        volume.remove_directory(&mut disk, "INIT.ELF"),
+        Err(Error::NotDirectory)
+    );
+    assert_eq!(
+        volume.remove_directory(&mut disk, "MISSING"),
+        Err(Error::FileNotFound)
+    );
+    for path in ["", "/", "../EMPTY", "EMPTY/../INIT.ELF", "BAD.NAME.TXT"] {
+        assert_eq!(
+            volume.remove_directory(&mut disk, path),
+            Err(Error::InvalidPath),
+            "{path}"
+        );
+    }
+    assert!(disk.writes.is_empty());
+
+    let mut readonly_disk = MemoryDisk::new();
+    let readonly_volume = mounted(&mut readonly_disk);
+    readonly_volume
+        .create_directory(&mut readonly_disk, "LOCKED")
+        .unwrap();
+    readonly_disk.sectors.get_mut(&ROOT_START).unwrap()[32 + 11] |= 0x01;
+    readonly_disk.clear_requests();
+    assert_eq!(
+        readonly_volume.remove_directory(&mut readonly_disk, "LOCKED"),
+        Err(Error::ReadOnly)
+    );
+    assert!(readonly_disk.writes.is_empty());
+}
+
+#[test]
+fn rmdir_rejects_malformed_chains_fat_mismatch_duplicate_and_crosslinks_before_writes() {
+    let mut malformed_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut malformed_disk, b"BROKEN     ", 4);
+    malformed_disk.sectors.get_mut(&(DATA_START + 2)).unwrap()[..32].fill(0);
+    let malformed_volume = mounted(&mut malformed_disk);
+    assert_eq!(
+        malformed_volume.remove_directory(&mut malformed_disk, "BROKEN"),
+        Err(Error::UnsupportedOperation)
+    );
+    assert!(malformed_disk.writes.is_empty());
+
+    let mut loop_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut loop_disk, b"LOOP       ", 4);
+    loop_disk.set_fat_entry(4, 4);
+    let loop_volume = mounted(&mut loop_disk);
+    assert_eq!(
+        loop_volume.remove_directory(&mut loop_disk, "LOOP"),
+        Err(Error::ClusterLoop)
+    );
+    assert!(loop_disk.writes.is_empty());
+
+    let mut mirror_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut mirror_disk, b"MIRROR     ", 4);
+    mirror_disk.set_fat_entry_copy(1, 4, 0xfff8);
+    let mirror_volume = mounted(&mut mirror_disk);
+    assert_eq!(
+        mirror_volume.remove_directory(&mut mirror_disk, "MIRROR"),
+        Err(Error::InvalidFatTable)
+    );
+    assert!(mirror_disk.writes.is_empty());
+
+    let mut duplicate_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut duplicate_disk, b"DUP        ", 4);
+    duplicate_disk.set_root_entry_at(2, b"DUP        ", 0x10, 5, 0);
+    duplicate_disk.set_fat_entry(5, 0xffff);
+    let duplicate_volume = mounted(&mut duplicate_disk);
+    assert_eq!(
+        duplicate_volume.remove_directory(&mut duplicate_disk, "DUP"),
+        Err(Error::FileExists)
+    );
+    assert!(duplicate_disk.writes.is_empty());
+
+    let mut entry_link_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut entry_link_disk, b"TARGET     ", 4);
+    entry_link_disk.set_root_entry_at(2, b"ALIAS      ", 0x10, 4, 0);
+    let entry_link_volume = mounted(&mut entry_link_disk);
+    assert_eq!(
+        entry_link_volume.remove_directory(&mut entry_link_disk, "TARGET"),
+        Err(Error::CrossLinked)
+    );
+    assert!(entry_link_disk.writes.is_empty());
+
+    let mut fat_link_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut fat_link_disk, b"TARGET     ", 4);
+    fat_link_disk.set_fat_entry(5, 4);
+    let fat_link_volume = mounted(&mut fat_link_disk);
+    assert_eq!(
+        fat_link_volume.remove_directory(&mut fat_link_disk, "TARGET"),
+        Err(Error::CrossLinked)
+    );
+    assert!(fat_link_disk.writes.is_empty());
+
+    let mut oversized_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut oversized_disk, b"LONG       ", 4);
+    for cluster in 4..260 {
+        oversized_disk.set_fat_entry(cluster, cluster + 1);
+    }
+    oversized_disk.set_fat_entry(260, 0xffff);
+    let oversized_volume = mounted(&mut oversized_disk);
+    assert_eq!(
+        oversized_volume.remove_directory(&mut oversized_disk, "LONG"),
+        Err(Error::DirectoryTooLarge)
+    );
+    assert!(oversized_disk.writes.is_empty());
+}
+
+#[test]
+fn rmdir_write_failures_restore_or_safely_leave_the_directory_hidden() {
+    let mut directory_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut directory_disk, b"EMPTY      ", 4);
+    let directory_volume = mounted(&mut directory_disk);
+    let original_directory = directory_disk.sectors[&ROOT_START];
+    directory_disk.fail_write_once_lba = Some(ROOT_START);
+    assert_eq!(
+        directory_volume.remove_directory(&mut directory_disk, "EMPTY"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(directory_disk.sectors[&ROOT_START], original_directory);
+    assert_eq!(directory_disk.fat_value(0, 4), 0xffff);
+    assert_eq!(directory_disk.fat_value(1, 4), 0xffff);
+
+    let mut transient_fat_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut transient_fat_disk, b"EMPTY      ", 4);
+    let transient_volume = mounted(&mut transient_fat_disk);
+    let original_directory = transient_fat_disk.sectors[&ROOT_START];
+    transient_fat_disk.fail_write_once_lba = Some(FAT_START + u32::from(FAT_SECTORS));
+    assert_eq!(
+        transient_volume.remove_directory(&mut transient_fat_disk, "EMPTY"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(transient_fat_disk.sectors[&ROOT_START], original_directory);
+    assert_eq!(transient_fat_disk.fat_value(0, 4), 0xffff);
+    assert_eq!(transient_fat_disk.fat_value(1, 4), 0xffff);
+
+    let mut persistent_fat_disk = MemoryDisk::new();
+    install_empty_root_directory(&mut persistent_fat_disk, b"EMPTY      ", 4);
+    let persistent_volume = mounted(&mut persistent_fat_disk);
+    persistent_fat_disk.fail_write_lba = Some(FAT_START + u32::from(FAT_SECTORS));
+    assert_eq!(
+        persistent_volume.remove_directory(&mut persistent_fat_disk, "EMPTY"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert_eq!(persistent_fat_disk.sectors[&ROOT_START][32], 0xe5);
+    assert_eq!(persistent_fat_disk.fat_value(0, 4), 0xffff);
+    assert_eq!(persistent_fat_disk.fat_value(1, 4), 0xffff);
+}
+
+#[test]
+fn rmdir_bounds_entry_scans_with_multisector_clusters_before_writing() {
+    let mut disk = MemoryDisk::new();
+    disk.count = 10_000;
+    put_u16(disk.boot_mut(), 19, 10_000);
+    disk.boot_mut()[13] = 2;
+
+    let mut root = [0u8; SECTOR_SIZE];
+    root[..11].copy_from_slice(b"LONG       ");
+    root[11] = 0x10;
+    put_u16(&mut root, 26, 4);
+    disk.sectors.insert(ROOT_START, root);
+
+    for cluster in 4..=132u16 {
+        let next = if cluster == 132 { 0xffff } else { cluster + 1 };
+        disk.set_fat_entry(cluster, next);
+        for sector_index in 0..2u32 {
+            let lba = DATA_START + (u32::from(cluster) - 2) * 2 + sector_index;
+            let mut sector = [0xe5; SECTOR_SIZE];
+            if cluster == 4 && sector_index == 0 {
+                sector[..11].copy_from_slice(b".          ");
+                sector[11] = 0x10;
+                put_u16(&mut sector, 26, 4);
+                put_u32(&mut sector, 28, 0);
+                sector[32..43].copy_from_slice(b"..         ");
+                sector[43] = 0x10;
+                put_u16(&mut sector, 58, 0);
+                put_u32(&mut sector, 60, 0);
+            }
+            disk.sectors.insert(lba, sector);
+        }
+    }
+
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+    assert_eq!(
+        volume.remove_directory(&mut disk, "LONG"),
+        Err(Error::DirectoryTooLarge)
+    );
+    assert!(disk.writes.is_empty());
 }
 
 #[test]

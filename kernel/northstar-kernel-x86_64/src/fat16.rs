@@ -20,6 +20,7 @@ const MAX_UNLINK_SCAN_ENTRIES: usize = 4_096;
 const MAX_UNLINK_DIRECTORIES: usize = 256;
 const MAX_UNLINK_DIRECTORY_CLUSTERS: usize = 512;
 const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR_SIZE;
+const MAX_UNLINK_CHAIN_CLUSTERS: usize = MAX_DIRECTORY_CLUSTERS_PER_SCAN;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const FAT16_EOC_MIN: u16 = 0xfff8;
 const FAT16_BAD_CLUSTER: u16 = 0xfff7;
@@ -67,6 +68,7 @@ pub enum Error<E> {
     RootDirectoryFull,
     DirectoryFull,
     NotDirectory,
+    DirectoryNotEmpty,
     UnsupportedOperation,
     CrossLinked,
 }
@@ -107,6 +109,7 @@ impl<E> Error<E> {
             Self::RootDirectoryFull => "RootDirectoryFull",
             Self::DirectoryFull => "DirectoryFull",
             Self::NotDirectory => "NotDirectory",
+            Self::DirectoryNotEmpty => "DirectoryNotEmpty",
             Self::UnsupportedOperation => "UnsupportedOperation",
             Self::CrossLinked => "CrossLinked",
         }
@@ -187,8 +190,8 @@ struct ClusterChain {
 }
 
 struct UnlinkChain {
-    clusters: [u16; MAX_FILE_CLUSTERS],
-    old_values: [u16; MAX_FILE_CLUSTERS],
+    clusters: [u16; MAX_UNLINK_CHAIN_CLUSTERS],
+    old_values: [u16; MAX_UNLINK_CHAIN_CLUSTERS],
     count: usize,
 }
 
@@ -584,6 +587,7 @@ impl Volume {
             short_name,
             directory_lba,
             directory_offset,
+            false,
             &chain,
         )?;
 
@@ -597,6 +601,93 @@ impl Volume {
         if entry[0] == 0
             || entry[0] == 0xe5
             || entry[11] & 0x19 != 0
+            || &entry[..11] != &short_name
+            || read_u16(entry, 26) != start_cluster
+            || read_u32(entry, 28) != size
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let mut deleted_directory = original_directory;
+        deleted_directory[offset] = 0xe5;
+        if let Err(error) = self.write_checked(device, directory_lba, &deleted_directory) {
+            let _ = self.write_checked(device, directory_lba, &original_directory);
+            return Err(error);
+        }
+
+        for index in 0..chain.count {
+            if let Err(error) = self.set_fat_entry_all(device, chain.clusters[index], 0) {
+                let mut chain_restored = true;
+                for restore_index in (0..chain.count).rev() {
+                    if self
+                        .set_fat_entry_all(
+                            device,
+                            chain.clusters[restore_index],
+                            chain.old_values[restore_index],
+                        )
+                        .is_err()
+                    {
+                        chain_restored = false;
+                    }
+                }
+                if chain_restored {
+                    let _ = self.write_checked(device, directory_lba, &original_directory);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove one empty short-name directory after validating its full FAT chain and ownership.
+    /// The root itself is not a valid target. The entry is hidden before the chain is freed;
+    /// on a media-write error, the original chain is restored before restoring the entry.
+    pub fn remove_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (components, component_count) = short_path(path)?;
+        let short_name = components[component_count - 1];
+        let parent_directory =
+            self.resolve_components(device, &components[..component_count - 1])?;
+        let (start_cluster, size, attributes, directory_lba, directory_offset) =
+            self.find_entry_in_directory(device, parent_directory, &short_name)?;
+        if attributes & 0x10 == 0 {
+            return Err(Error::NotDirectory);
+        }
+        if attributes & 0x01 != 0 {
+            return Err(Error::ReadOnly);
+        }
+        if size != 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+        if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+            return Err(Error::InvalidStartCluster);
+        }
+
+        let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+        self.validate_empty_directory(device, parent_directory, start_cluster, &chain)?;
+        self.ensure_unlink_references(
+            device,
+            parent_directory,
+            short_name,
+            directory_lba,
+            directory_offset,
+            true,
+            &chain,
+        )?;
+
+        let mut original_directory = [0u8; SECTOR_SIZE];
+        self.read_checked(device, directory_lba, &mut original_directory)?;
+        let offset = usize::from(directory_offset);
+        if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let entry = &original_directory[offset..offset + 32];
+        if entry[0] == 0
+            || entry[0] == 0xe5
+            || entry[11] & 0x19 != 0x10
             || &entry[..11] != &short_name
             || read_u16(entry, 26) != start_cluster
             || read_u32(entry, 28) != size
@@ -655,8 +746,8 @@ impl Volume {
         )
         .map_err(|_| Error::FileTooLarge)?;
         let mut chain = UnlinkChain {
-            clusters: [0; MAX_FILE_CLUSTERS],
-            old_values: [0; MAX_FILE_CLUSTERS],
+            clusters: [0; MAX_UNLINK_CHAIN_CLUSTERS],
+            old_values: [0; MAX_UNLINK_CHAIN_CLUSTERS],
             count: 0,
         };
         if file.start_cluster == 0 {
@@ -695,6 +786,109 @@ impl Volume {
         }
     }
 
+    fn validate_complete_directory_chain<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        start_cluster: u16,
+    ) -> Result<UnlinkChain, Error<D::Error>> {
+        let mut chain = UnlinkChain {
+            clusters: [0; MAX_UNLINK_CHAIN_CLUSTERS],
+            old_values: [0; MAX_UNLINK_CHAIN_CLUSTERS],
+            count: 0,
+        };
+        let max_cluster = self.cluster_count + 1;
+        let mut current = start_cluster;
+        loop {
+            if current < 2 || u32::from(current) > max_cluster {
+                return Err(Error::ClusterOutOfRange);
+            }
+            if chain.clusters[..chain.count].contains(&current) {
+                return Err(Error::ClusterLoop);
+            }
+            if chain.count == MAX_DIRECTORY_CLUSTERS_PER_SCAN {
+                return Err(Error::DirectoryTooLarge);
+            }
+            let index = chain.count;
+            chain.clusters[index] = current;
+            chain.old_values[index] = self.fat_entry_consistent(device, current)?;
+            chain.count += 1;
+            let next = chain.old_values[index];
+            if next >= FAT16_EOC_MIN {
+                return Ok(chain);
+            }
+            self.validate_next_cluster(next, max_cluster, &chain.clusters[..chain.count])?;
+            current = next;
+        }
+    }
+
+    fn validate_empty_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        start_cluster: u16,
+        chain: &UnlinkChain,
+    ) -> Result<(), Error<D::Error>> {
+        let parent_cluster = match parent_directory {
+            DirectoryLocation::Root => 0,
+            DirectoryLocation::Cluster(cluster) => cluster,
+        };
+        let mut slot_index = 0usize;
+        let mut scanned_entries = 0usize;
+        for &cluster in &chain.clusters[..chain.count] {
+            for sector_index in 0..self.sectors_per_cluster {
+                let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_checked(device, lba, &mut sector)?;
+                for entry in sector.chunks_exact(32) {
+                    if entry[0] == 0 {
+                        return if slot_index >= 2 {
+                            Ok(())
+                        } else {
+                            Err(Error::UnsupportedOperation)
+                        };
+                    }
+                    if scanned_entries == MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    scanned_entries += 1;
+                    match slot_index {
+                        0 => {
+                            if entry[0] == 0xe5
+                                || &entry[..11] != b".          "
+                                || entry[11] != 0x10
+                                || read_u16(entry, 26) != start_cluster
+                                || read_u32(entry, 28) != 0
+                            {
+                                return Err(Error::UnsupportedOperation);
+                            }
+                        }
+                        1 => {
+                            if entry[0] == 0xe5
+                                || &entry[..11] != b"..         "
+                                || entry[11] != 0x10
+                                || read_u16(entry, 26) != parent_cluster
+                                || read_u32(entry, 28) != 0
+                            {
+                                return Err(Error::UnsupportedOperation);
+                            }
+                        }
+                        _ if entry[0] == 0xe5 => {
+                            slot_index += 1;
+                            continue;
+                        }
+                        _ => return Err(Error::DirectoryNotEmpty),
+                    }
+                    slot_index += 1;
+                }
+            }
+        }
+        if slot_index >= 2 {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedOperation)
+        }
+    }
+
     fn ensure_unlink_references<D: SectorDevice>(
         &self,
         device: &mut D,
@@ -702,6 +896,7 @@ impl Volume {
         target_name: [u8; 11],
         target_lba: u32,
         target_offset: u16,
+        target_is_directory: bool,
         chain: &UnlinkChain,
     ) -> Result<(), Error<D::Error>> {
         self.reject_fat_cross_links(device, chain)?;
@@ -740,6 +935,7 @@ impl Volume {
                     target_lba,
                     target_offset,
                     chain,
+                    target_is_directory,
                     &mut directories,
                     &mut directory_count,
                     &mut target_matches,
@@ -803,6 +999,7 @@ impl Volume {
                                 target_lba,
                                 target_offset,
                                 chain,
+                                target_is_directory,
                                 &mut directories,
                                 &mut directory_count,
                                 &mut target_matches,
@@ -849,6 +1046,7 @@ impl Volume {
         target_lba: u32,
         target_offset: u16,
         chain: &UnlinkChain,
+        target_is_directory: bool,
         directories: &mut [u16; MAX_UNLINK_DIRECTORIES],
         directory_count: &mut usize,
         target_matches: &mut usize,
@@ -862,6 +1060,9 @@ impl Volume {
             if lba != target_lba || offset != target_offset {
                 return Err(Error::FileExists);
             }
+        }
+        if target_is_directory && is_target && entry[11] & 0x10 != 0 {
+            return Ok(());
         }
         if &entry[..11] == b".          " || &entry[..11] == b"..         " {
             return Ok(());
