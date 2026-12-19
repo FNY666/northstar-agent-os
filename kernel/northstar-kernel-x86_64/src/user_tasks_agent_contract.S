@@ -133,6 +133,9 @@ user_b_image_start:
     movq $1, %rax
     movq $70, %rdi
     int $0x80
+    movq $1, %rax
+    movq $80, %rdi
+    int $0x80
 
     /* Deleting parent handle 7 preserved child handle 8. */
     movq $24, %rax

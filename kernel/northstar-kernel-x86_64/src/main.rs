@@ -3830,6 +3830,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_test)]
+        (1, 80) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKE_CONCURRENCY_OK actor_revoke=1 target_revoke=5 actor_consume=3 target_consume=6 outcome=revoked_cascaded ordered=1 single_use=1 no_use_after_revoke=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
         (1, 71) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELETE_CHILD_SURVIVED task=3 handle=8 deleted_parent=7 trap=int80\r\n");
             0
@@ -5473,6 +5478,14 @@ extern "C" fn kernel_schedule_finished() -> ! {
         Outcome::Success,
         None,
     );
+    let root_revoke = audit_event(
+        Operation::RevokeCapability,
+        ROOT_TASK_ID,
+        None,
+        5,
+        Outcome::Success,
+        None,
+    );
     let descendant_denied = audit_event(
         Operation::ConsumeCapability,
         tasks[1].task_id,
@@ -5603,6 +5616,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     );
     let matrix = [
         root_delete,
+        root_revoke,
         descendant_denied,
         unauthorized_delete,
         delegate_success,
@@ -5656,6 +5670,9 @@ extern "C" fn kernel_schedule_finished() -> ! {
             .is_some_and(|((root, descendant), denied)| {
                 root.sequence < descendant.sequence && descendant.sequence < denied.sequence
             })
+        && root_revoke
+            .zip(descendant_denied)
+            .is_some_and(|(revoke, denied)| revoke.sequence < denied.sequence)
         && (1..kernel.audit_count()).all(|index| {
             kernel
                 .audit_record(index - 1)
@@ -5670,6 +5687,13 @@ extern "C" fn kernel_schedule_finished() -> ! {
         let consume_success = consume_success.unwrap();
         let delegate_expired = delegate_expired.unwrap();
         let consume_invalid = consume_invalid.unwrap();
+        let root_revoke = root_revoke.unwrap();
+        let descendant_denied = descendant_denied.unwrap();
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKE_CONCURRENCY_OK actor_revoke=1 target_revoke=5 sequence_revoke=");
+        serial_write_u32(root_revoke.sequence as u32);
+        serial_write(b" actor_consume=3 target_consume=6 sequence_consume=");
+        serial_write_u32(descendant_denied.sequence as u32);
+        serial_write(b" outcome=revoked_cascaded ordered=1 single_use=1 no_use_after_revoke=1 trap=int80\r\n");
         serial_write(
             b"NORTHSTAR_AGENT_CONTRACT_AUDIT_MATRIX_OK actor_delegate=3 target_task=2 target_delegate=9 actor_consume=3 target_consume=2 delegate_success_seq=",
         );

@@ -2889,6 +2889,271 @@ mod tests {
         );
     }
 
+    #[test]
+    fn revoke_use_linearization_matrix_is_serialized_and_fail_closed() {
+        let mut kernel = Kernel::boot();
+        let task_a = create_running_skill(&mut kernel);
+        let task_b = create_running_skill(&mut kernel);
+        let issue = |kernel: &mut Kernel, owner: TaskId, uses: u32| match dispatch_root(
+            kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: owner,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xC0DE,
+                rights: CapabilityRights::READ,
+                remaining_uses: uses,
+                expires_at_step: None,
+                parent: None,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::CapabilityIssued(handle) => handle,
+            other => panic!("unexpected issue reply: {other:?}"),
+        };
+        let last = |kernel: &Kernel| kernel.audit_records().last().unwrap();
+
+        // revoke -> use: both use attempts linearize after revoke.
+        let revoked_first = issue(&mut kernel, task_a, u32::MAX);
+        dispatch_root(
+            &mut kernel,
+            Syscall::RevokeCapability {
+                handle: revoked_first,
+            },
+        )
+        .unwrap();
+        let record_before = kernel.agent_contract.capability_record(revoked_first);
+        let budget_before = kernel
+            .task_slot(task_a)
+            .map(|slot| kernel.agent_contract.budget_for(slot));
+        for call in [
+            Syscall::ConsumeCapability {
+                handle: revoked_first,
+                required: CapabilityRights::READ,
+                io_bytes: 1,
+            },
+            Syscall::DelegateCapability {
+                target_task: task_b,
+                parent: revoked_first,
+                rights: CapabilityRights::READ,
+                remaining_uses: 1,
+            },
+        ] {
+            assert_eq!(
+                kernel.dispatch(SyscallContext::from_kernel_current_task(task_a), call),
+                Err(KernelError::PermissionDenied)
+            );
+            assert_eq!(last(&kernel).reason, Some(AuditReason::CapabilityRevoked));
+            assert_eq!(
+                kernel.agent_contract.capability_record(revoked_first),
+                record_before
+            );
+        }
+        assert_eq!(
+            kernel
+                .task_slot(task_a)
+                .map(|slot| kernel.agent_contract.budget_for(slot)),
+            budget_before
+        );
+
+        // consume -> revoke: the first operation spends exactly once; revoke
+        // then prevents the second use without restoring the spent use.
+        let consume_first = issue(&mut kernel, task_a, 2);
+        assert!(
+            kernel
+                .dispatch(
+                    SyscallContext::from_kernel_current_task(task_a),
+                    Syscall::ConsumeCapability {
+                        handle: consume_first,
+                        required: CapabilityRights::READ,
+                        io_bytes: 2,
+                    },
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            kernel
+                .agent_contract
+                .capability_record(consume_first)
+                .unwrap()
+                .remaining_uses,
+            1
+        );
+        dispatch_root(
+            &mut kernel,
+            Syscall::RevokeCapability {
+                handle: consume_first,
+            },
+        )
+        .unwrap();
+        let budget_after_revoke = kernel
+            .task_slot(task_a)
+            .map(|slot| kernel.agent_contract.budget_for(slot));
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(task_a),
+                Syscall::ConsumeCapability {
+                    handle: consume_first,
+                    required: CapabilityRights::READ,
+                    io_bytes: 2,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(last(&kernel).reason, Some(AuditReason::CapabilityRevoked));
+        assert_eq!(
+            kernel
+                .agent_contract
+                .capability_record(consume_first)
+                .unwrap()
+                .remaining_uses,
+            1
+        );
+        assert_eq!(
+            kernel
+                .task_slot(task_a)
+                .map(|slot| kernel.agent_contract.budget_for(slot)),
+            budget_after_revoke
+        );
+
+        // delegate -> revoke: parent revoke cascades to the child before use.
+        let parent = issue(&mut kernel, task_a, 2);
+        let child = match kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(task_a),
+                Syscall::DelegateCapability {
+                    target_task: task_b,
+                    parent,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: 1,
+                },
+            )
+            .unwrap()
+        {
+            KernelReply::CapabilityDelegated(handle) => handle,
+            other => panic!("unexpected delegate reply: {other:?}"),
+        };
+        assert_eq!(
+            kernel
+                .agent_contract
+                .capability_record(parent)
+                .unwrap()
+                .remaining_uses,
+            1
+        );
+        dispatch_root(&mut kernel, Syscall::RevokeCapability { handle: parent }).unwrap();
+        let child_before = kernel.agent_contract.capability_record(child);
+        assert!(child_before.unwrap().revoked);
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(task_b),
+                Syscall::ConsumeCapability {
+                    handle: child,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(last(&kernel).reason, Some(AuditReason::CapabilityRevoked));
+        assert_eq!(kernel.agent_contract.capability_record(child), child_before);
+
+        // Two serialized contenders: one one-shot consume and one one-use
+        // delegate produce one success and one exhausted denial each.
+        let one_shot = issue(&mut kernel, task_a, 1);
+        assert!(
+            kernel
+                .dispatch(
+                    SyscallContext::from_kernel_current_task(task_a),
+                    Syscall::ConsumeCapability {
+                        handle: one_shot,
+                        required: CapabilityRights::READ,
+                        io_bytes: 0,
+                    },
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(task_a),
+                Syscall::ConsumeCapability {
+                    handle: one_shot,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(last(&kernel).reason, Some(AuditReason::CapabilityExhausted));
+        assert_eq!(
+            kernel
+                .agent_contract
+                .capability_record(one_shot)
+                .unwrap()
+                .remaining_uses,
+            0
+        );
+
+        let delegate_once = issue(&mut kernel, task_a, 1);
+        assert!(
+            kernel
+                .dispatch(
+                    SyscallContext::from_kernel_current_task(task_a),
+                    Syscall::DelegateCapability {
+                        target_task: task_b,
+                        parent: delegate_once,
+                        rights: CapabilityRights::READ,
+                        remaining_uses: 1,
+                    },
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(task_a),
+                Syscall::DelegateCapability {
+                    target_task: task_b,
+                    parent: delegate_once,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: 1,
+                },
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(last(&kernel).reason, Some(AuditReason::CapabilityExhausted));
+        assert_eq!(
+            kernel
+                .agent_contract
+                .capability_record(delegate_once)
+                .unwrap()
+                .remaining_uses,
+            0
+        );
+
+        // Revoke is currently idempotent: the second call has no extra state
+        // effect and still gets its own ordered success audit event.
+        let duplicate = issue(&mut kernel, task_a, u32::MAX);
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::RevokeCapability { handle: duplicate }),
+            Ok(KernelReply::CapabilityRevoked(duplicate))
+        );
+        let snapshot = kernel.agent_contract.capability_record(duplicate);
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::RevokeCapability { handle: duplicate }),
+            Ok(KernelReply::CapabilityRevoked(duplicate))
+        );
+        assert_eq!(kernel.agent_contract.capability_record(duplicate), snapshot);
+        assert_eq!(last(&kernel).operation, Operation::RevokeCapability);
+        assert_eq!(last(&kernel).outcome, Outcome::Success);
+
+        let events: std::vec::Vec<_> = kernel.audit_records().collect();
+        assert!(
+            events
+                .windows(2)
+                .all(|window| window[0].sequence + 1 == window[1].sequence)
+        );
+    }
+
     fn create_running_task(
         kernel: &mut Kernel,
         class: TaskClass,
