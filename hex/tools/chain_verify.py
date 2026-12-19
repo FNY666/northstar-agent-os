@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate"]
 
 
 def capability_matrix():
@@ -345,6 +345,10 @@ def verify():
     import bounty_report as br
     checks["bounty_no_evidence_owed"] = br.draft({})["status"] == "owed"
     checks["bounty_with_evidence_ready"] = br.draft({"title":"x","evidence_sha256":"abc"})["status"] == "ready"
+    import scope_gate as sg
+    checks["scope_allow"] = sg.check("a.example", {"a.example"}) == "allow"
+    checks["scope_block_out"] = sg.check("b.example", {"a.example"}).startswith("blocked")
+    checks["scope_block_empty"] = sg.check("a.example", set()).startswith("blocked")
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
