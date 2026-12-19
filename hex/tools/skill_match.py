@@ -1,0 +1,17 @@
+"""Skill matching: asset feature -> play, no hit returns None (no invent)."""
+PLAYS={
+ "Login Admin":("sqli_login","token"),
+ "Login Jim":("sqli_login","token"),
+ "Confidential Document":("ftp_read","acquisitions"),
+ "Exposed Metrics":("metrics","prometheus"),
+ "Security Policy":("well_known","security.txt"),
+ "DOM XSS":("dom_xss","payload_reflected"),
+ "Manipulate Basket":("basket_idor","other_basket"),
+ "Forged Feedback":("feedback_forge","user_id_mismatch"),
+}
+def match(name):
+    return PLAYS.get(name)
+def judge(name,solved):
+    if name in solved: return "hit"
+    if solved: return "miss"
+    return "inconclusive"

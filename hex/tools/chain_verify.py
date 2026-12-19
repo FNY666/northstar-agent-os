@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan"]
+          "firmware_helpers", "dvwa_plan", "skill_match"]
 
 
 def capability_matrix():
@@ -337,6 +337,10 @@ def verify():
     checks["dvwa_plan_score_honest"] = \
         dv.score({"sqli", "bogus"})["hit"] == 1 and \
         dv.score(set())["hit"] == 0
+    import skill_match as sm
+    checks["skill_match_hit"] = sm.match("Login Admin") == ("sqli_login", "token")
+    checks["skill_match_miss_no_invent"] = sm.match("Unknown") is None
+    checks["skill_match_judge"] = sm.judge("DOM XSS", ["DOM XSS"]) == "hit"
 
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
