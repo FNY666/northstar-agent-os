@@ -29,6 +29,13 @@ impl CapabilityHandle {
         if raw == 0 { None } else { Some(Self(raw)) }
     }
 
+    /// Preserve the raw ABI value for kernel validation. Zero remains invalid
+    /// because no capability record can contain it, but it must reach dispatch
+    /// so the existing invalid-capability audit path records the rejection.
+    pub const fn from_dispatch_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
     pub const fn get(self) -> u32 {
         self.0
     }

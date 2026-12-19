@@ -88,6 +88,13 @@ user_entry:
     movq $73, %rdi
     int $0x80
 
+    /* Raw handle zero must remain invalid and must reach kernel audit. */
+    movq $29, %rax
+    xorq %rdi, %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+
     movq $23, %rax
     movq $1, %rdi
     int $0x80

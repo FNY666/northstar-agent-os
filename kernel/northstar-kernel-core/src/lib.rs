@@ -1703,6 +1703,7 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_contract::MAX_CAPABILITIES;
 
     fn root_context() -> SyscallContext {
         SyscallContext::from_kernel_current_task(ROOT_TASK_ID)
@@ -4342,6 +4343,206 @@ mod tests {
             KernelError::CapabilityNotFound,
             AuditReason::InvalidCapability,
         );
+        assert!(kernel.audit_integrity_check());
+    }
+
+    #[test]
+    fn raw_zero_and_tombstone_overflow_are_stepwise_fail_closed() {
+        let mut kernel = Kernel::boot();
+        let task_a = create_running_skill(&mut kernel);
+        let task_b = create_running_skill(&mut kernel);
+        assert_eq!(CapabilityHandle::from_raw(0), None);
+        let namespace = NamespaceId::from_raw(1).unwrap();
+        let live = kernel
+            .agent_contract
+            .issue_capability(task_a, namespace, 0xBEEF, CapabilityRights::READ)
+            .unwrap();
+        let raw_zero = CapabilityHandle::from_dispatch_raw(0);
+
+        let before = kernel.audit_count();
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(task_a),
+                Syscall::ConsumeCapability {
+                    handle: raw_zero,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Err(KernelError::CapabilityNotFound)
+        );
+        assert_eq!(kernel.audit_count(), before + 1);
+        let event = kernel.audit_records().last().unwrap();
+        assert_eq!(
+            (
+                event.operation,
+                event.actor_task,
+                event.target_capability,
+                event.outcome,
+                event.reason
+            ),
+            (
+                Operation::ConsumeCapability,
+                Some(task_a),
+                Some(raw_zero),
+                Outcome::NotFound,
+                Some(AuditReason::InvalidCapability)
+            )
+        );
+        let first_sequence = event.sequence;
+        assert!(kernel.audit_integrity_check());
+
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(task_b),
+                Syscall::DelegateCapability {
+                    target_task: task_a,
+                    parent: raw_zero,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: u32::MAX,
+                },
+            ),
+            Err(KernelError::CapabilityNotFound)
+        );
+        let event = kernel.audit_records().last().unwrap();
+        assert_eq!(event.sequence, first_sequence + 1);
+        assert_eq!(event.operation, Operation::DelegateCapability);
+        assert_eq!(event.actor_task, Some(task_b));
+        assert_eq!(event.target_capability, Some(raw_zero));
+        assert_eq!(event.outcome, Outcome::NotFound);
+        assert_eq!(event.reason, Some(AuditReason::InvalidCapability));
+        assert!(kernel.audit_integrity_check());
+
+        let mut oldest = None;
+        let mut newest = None;
+        for index in 0..=MAX_CAPABILITIES {
+            let candidate = kernel
+                .agent_contract
+                .issue_capability(
+                    task_a,
+                    namespace,
+                    0xC000 + index as u64,
+                    CapabilityRights::READ,
+                )
+                .unwrap();
+            if index == 0 {
+                oldest = Some(candidate);
+            }
+            newest = Some(candidate);
+            assert_eq!(
+                dispatch_root(&mut kernel, Syscall::DeleteCapability { handle: candidate }),
+                Ok(KernelReply::CapabilityRevoked(candidate))
+            );
+            let event = kernel.audit_records().last().unwrap();
+            assert_eq!(event.operation, Operation::DeleteCapability);
+            assert_eq!(event.outcome, Outcome::Success);
+            assert_eq!(event.target_capability, Some(candidate));
+            assert!(kernel.audit_integrity_check());
+        }
+        let oldest = oldest.unwrap();
+        let newest = newest.unwrap();
+        assert!(!kernel.agent_contract.was_deleted(oldest));
+        assert!(kernel.agent_contract.was_deleted(newest));
+        assert_eq!(
+            kernel
+                .agent_contract
+                .capability_record(live)
+                .unwrap()
+                .resource,
+            0xBEEF
+        );
+
+        let before_record = kernel.agent_contract.capability_record(live);
+        let before_budget = kernel
+            .task_slot(task_a)
+            .map(|slot| kernel.agent_contract.budget_for(slot));
+        for (actor, call, operation) in [
+            (
+                task_b,
+                Syscall::ConsumeCapability {
+                    handle: oldest,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+                Operation::ConsumeCapability,
+            ),
+            (
+                task_b,
+                Syscall::DelegateCapability {
+                    target_task: task_a,
+                    parent: oldest,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: u32::MAX,
+                },
+                Operation::DelegateCapability,
+            ),
+            (
+                ROOT_TASK_ID,
+                Syscall::DeleteCapability { handle: oldest },
+                Operation::DeleteCapability,
+            ),
+        ] {
+            let before_audits = kernel.audit_count();
+            assert_eq!(
+                kernel.dispatch(SyscallContext::from_kernel_current_task(actor), call),
+                Err(KernelError::CapabilityNotFound)
+            );
+            assert_eq!(kernel.audit_count(), before_audits + 1);
+            assert_eq!(kernel.agent_contract.capability_record(live), before_record);
+            assert_eq!(
+                kernel
+                    .task_slot(task_a)
+                    .map(|slot| kernel.agent_contract.budget_for(slot)),
+                before_budget
+            );
+            let event = kernel.audit_records().last().unwrap();
+            assert_eq!(event.operation, operation);
+            assert_eq!(event.actor_task, Some(actor));
+            assert_eq!(event.target_capability, Some(oldest));
+            assert_eq!(event.outcome, Outcome::NotFound);
+            assert_eq!(event.reason, Some(AuditReason::InvalidCapability));
+            assert!(kernel.audit_integrity_check());
+        }
+
+        for (actor, call, operation) in [
+            (
+                task_a,
+                Syscall::ConsumeCapability {
+                    handle: newest,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+                Operation::ConsumeCapability,
+            ),
+            (
+                task_a,
+                Syscall::DelegateCapability {
+                    target_task: task_b,
+                    parent: newest,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: u32::MAX,
+                },
+                Operation::DelegateCapability,
+            ),
+            (
+                ROOT_TASK_ID,
+                Syscall::DeleteCapability { handle: newest },
+                Operation::DeleteCapability,
+            ),
+        ] {
+            assert_eq!(
+                kernel.dispatch(SyscallContext::from_kernel_current_task(actor), call),
+                Err(KernelError::CapabilityNotFound)
+            );
+            let event = kernel.audit_records().last().unwrap();
+            assert_eq!(event.operation, operation);
+            assert_eq!(event.actor_task, Some(actor));
+            assert_eq!(event.target_capability, Some(newest));
+            assert_eq!(event.outcome, Outcome::NotFound);
+            assert_eq!(event.reason, Some(AuditReason::CapabilityDeleted));
+            assert!(kernel.audit_integrity_check());
+        }
+        assert!(kernel.agent_contract.capability_record(live).is_some());
         assert!(kernel.audit_integrity_check());
     }
 }

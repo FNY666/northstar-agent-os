@@ -4495,74 +4495,59 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             }
         }
         SYS_DELETE_CAPABILITY => {
-            let result = CapabilityHandle::from_raw(frame.rdi as u32).map(|handle| {
-                unsafe { kernel_mut() }.dispatch(
-                    unsafe { SyscallContext::from_arch_current_task(task_id) },
-                    Syscall::DeleteCapability { handle },
-                )
-            });
+            let handle = CapabilityHandle::from_dispatch_raw(frame.rdi as u32);
+            let result = unsafe { kernel_mut() }.dispatch(
+                unsafe { SyscallContext::from_arch_current_task(task_id) },
+                Syscall::DeleteCapability { handle },
+            );
             match result {
-                Some(Ok(_)) => {
+                Ok(_) => {
                     frame.rax = 0;
                     frame as *mut TrapFrame
                 }
-                Some(Err(error)) => {
+                Err(error) => {
                     frame.rax = syscall_error(error) as u64;
-                    frame as *mut TrapFrame
-                }
-                None => {
-                    frame.rax = ABI_INVALID_STATE as u64;
                     frame as *mut TrapFrame
                 }
             }
         }
         SYS_REVOKE_CAPABILITY => {
-            let result = CapabilityHandle::from_raw(frame.rdi as u32).map(|handle| {
-                unsafe { kernel_mut() }.dispatch(
-                    unsafe { SyscallContext::from_arch_current_task(task_id) },
-                    Syscall::RevokeCapability { handle },
-                )
-            });
+            let handle = CapabilityHandle::from_dispatch_raw(frame.rdi as u32);
+            let result = unsafe { kernel_mut() }.dispatch(
+                unsafe { SyscallContext::from_arch_current_task(task_id) },
+                Syscall::RevokeCapability { handle },
+            );
             match result {
-                Some(Ok(_)) => {
+                Ok(_) => {
                     frame.rax = 0;
                     frame as *mut TrapFrame
                 }
-                Some(Err(error)) => {
+                Err(error) => {
                     frame.rax = syscall_error(error) as u64;
-                    frame as *mut TrapFrame
-                }
-                None => {
-                    frame.rax = ABI_INVALID_STATE as u64;
                     frame as *mut TrapFrame
                 }
             }
         }
         SYS_CONSUME_CAPABILITY => {
-            let result = CapabilityHandle::from_raw(frame.rdi as u32).map(|handle| {
-                unsafe { kernel_mut() }.dispatch(
-                    unsafe { SyscallContext::from_arch_current_task(task_id) },
-                    Syscall::ConsumeCapability {
-                        handle,
-                        required: CapabilityRights::from_bits(frame.rsi as u16),
-                        io_bytes: frame.rdx,
-                    },
-                )
-            });
+            let handle = CapabilityHandle::from_dispatch_raw(frame.rdi as u32);
+            let result = unsafe { kernel_mut() }.dispatch(
+                unsafe { SyscallContext::from_arch_current_task(task_id) },
+                Syscall::ConsumeCapability {
+                    handle,
+                    required: CapabilityRights::from_bits(frame.rsi as u16),
+                    io_bytes: frame.rdx,
+                },
+            );
             match result {
-                Some(Ok(KernelReply::CapabilityConsumed(handle))) => {
+                Ok(KernelReply::CapabilityConsumed(handle)) => {
                     frame.rax = handle.get() as u64;
                     frame as *mut TrapFrame
                 }
-                Some(Err(error)) => {
+                Err(error) => {
                     frame.rax = syscall_error(error) as u64;
                     frame as *mut TrapFrame
                 }
-                None => {
-                    frame.rax = ABI_INVALID_STATE as u64;
-                    frame as *mut TrapFrame
-                }
-                Some(Ok(_)) => {
+                Ok(_) => {
                     frame.rax = ABI_INVALID_STATE as u64;
                     frame as *mut TrapFrame
                 }
@@ -4649,7 +4634,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         SYS_DELEGATE_CAPABILITY => {
             let target = unsafe { kernel_mut() }.lookup_task_id(frame.rdi as u32);
-            let parent = CapabilityHandle::from_raw(frame.rsi as u32);
+            let parent = Some(CapabilityHandle::from_dispatch_raw(frame.rsi as u32));
             let result = match (target, parent) {
                 (Some(target_task), Some(parent)) => Some(unsafe { kernel_mut() }.dispatch(
                     unsafe { SyscallContext::from_arch_current_task(task_id) },
@@ -5614,6 +5599,30 @@ extern "C" fn kernel_schedule_finished() -> ! {
         Outcome::NotFound,
         Some(AuditReason::InvalidCapability),
     );
+    let raw_zero_delete = audit_event(
+        Operation::DeleteCapability,
+        tasks[0].task_id,
+        None,
+        0,
+        Outcome::Denied,
+        Some(AuditReason::NoAuthority),
+    );
+    let raw_zero_consume = audit_event(
+        Operation::ConsumeCapability,
+        tasks[1].task_id,
+        None,
+        0,
+        Outcome::NotFound,
+        Some(AuditReason::InvalidCapability),
+    );
+    let raw_zero_delegate = audit_event(
+        Operation::DelegateCapability,
+        tasks[1].task_id,
+        Some(tasks[0].task_id),
+        0,
+        Outcome::NotFound,
+        Some(AuditReason::InvalidCapability),
+    );
     let matrix = [
         root_delete,
         root_revoke,
@@ -5681,7 +5690,16 @@ extern "C" fn kernel_schedule_finished() -> ! {
         });
     let both_exited = task_a.is_some_and(|task| task.state == TaskState::Exited)
         && task_b.is_some_and(|task| task.state == TaskState::Exited)
-        && audit_ordered;
+        && audit_ordered
+        && raw_zero_delete.is_some()
+        && raw_zero_consume.is_some()
+        && raw_zero_delegate.is_some()
+        && raw_zero_delete
+            .zip(raw_zero_consume)
+            .zip(raw_zero_delegate)
+            .is_some_and(|((delete, consume), delegate)| {
+                consume.sequence < delegate.sequence && delegate.sequence < delete.sequence
+            });
     let ledger_integrity = kernel.audit_integrity_check();
     let capability_differential = matrix.iter().all(Option::is_some)
         && audit_ordered
@@ -5691,7 +5709,10 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && consume_invalid
             .is_some_and(|event| event.reason == Some(AuditReason::InvalidCapability))
         && consume_exhausted
-            .is_some_and(|event| event.reason == Some(AuditReason::CapabilityExhausted));
+            .is_some_and(|event| event.reason == Some(AuditReason::CapabilityExhausted))
+        && raw_zero_delete.is_some_and(|event| event.outcome == Outcome::Denied)
+        && raw_zero_consume.is_some_and(|event| event.reason == Some(AuditReason::InvalidCapability))
+        && raw_zero_delegate.is_some_and(|event| event.reason == Some(AuditReason::InvalidCapability));
     if both_exited && ledger_integrity && capability_differential {
         let delegate_success = delegate_success.unwrap();
         let consume_success = consume_success.unwrap();
@@ -5720,6 +5741,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         serial_write(b" sequence=continuous chained=1 actor_provenance=kernel tamper_detection=core_noncryptographic trap=int80\r\n");
         serial_write(b"NORTHSTAR_AGENT_CONTRACT_CAPABILITY_DIFFERENTIAL_OK valid=1 invalid=1 deleted=1 revoked=1 expired=1 exhausted=1 wrong_holder=1 lineage=1 no_side_effect_denials=1 trap=int80\r\n");
         serial_write(b"NORTHSTAR_AGENT_CONTRACT_DIFFERENTIAL_DEEPENED_OK stepwise=1 outcome_reason_target=1 actor_kernel=1 sequence_linearized=1 integrity_chain=1 no_state_change_on_denial=1 trap=int80\r\n");
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_HANDLE_BOUNDARY_OK raw_zero_consume=1 raw_zero_delegate=1 raw_zero_delete=1 typed_zero_rejected=1 tombstone_overflow_core=1 old_not_revived=1 recent_deleted=1 no_side_effect_denials=1 trap=int80\r\n");
         serial_write(
             b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80\r\n",
         );

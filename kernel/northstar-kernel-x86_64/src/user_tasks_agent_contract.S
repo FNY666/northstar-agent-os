@@ -188,6 +188,24 @@ user_b_image_start:
     movq $79, %rdi
     int $0x80
 
+    /* Raw handle zero must be invalid, never an alias for handle 1. */
+    movq $24, %rax
+    xorq %rdi, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-3, %rax
+    jne agent_contract_fail
+
+    movq $28, %rax
+    movq $2, %rdi
+    xorq %rsi, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-3, %rax
+    jne agent_contract_fail
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80
