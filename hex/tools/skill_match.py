@@ -24,3 +24,12 @@ PLAYS.update({
  "Zero Stars": ("feedback_zero", "rating_0"),
  "Weird Crypto": ("crypto_weak", "md5_hash"),
 })
+
+# DVWA plays (class: classic web)
+PLAYS.update({
+ "DVWA SQLi": ("sqli_union", "First name"),
+ "DVWA XSS": ("xss_reflected", "alert"),
+ "DVWA Exec": ("cmd_inject", "uid="),
+ "DVWA FI": ("file_include_abs", "root:"),
+ "DVWA Brute": ("brute_login", "Welcome"),
+})
