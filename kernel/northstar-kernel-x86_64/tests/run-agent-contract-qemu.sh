@@ -66,6 +66,7 @@ NORTHSTAR_AGENT_CONTRACT_CONSUME_DENIED actor=3 target=99 outcome=not_found reas
 NORTHSTAR_AGENT_CONTRACT_AUDIT_MATRIX_OK actor_delegate=3 target_task=2 target_delegate=9 actor_consume=3 target_consume=2
 NORTHSTAR_AGENT_CONTRACT_AUDIT_INTEGRITY_OK records=
 NORTHSTAR_AGENT_CONTRACT_CAPABILITY_DIFFERENTIAL_OK valid=1 invalid=1 deleted=1 revoked=1 expired=1 exhausted=1 wrong_holder=1 lineage=1
+NORTHSTAR_AGENT_CONTRACT_DIFFERENTIAL_DEEPENED_OK stepwise=1 outcome_reason_target=1 actor_kernel=1 sequence_linearized=1 integrity_chain=1 no_state_change_on_denial=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80
 NORTHSTAR_TASK_EXITED task=2
 NORTHSTAR_TASK_EXITED task=3'

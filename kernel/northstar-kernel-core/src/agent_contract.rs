@@ -100,7 +100,7 @@ impl BudgetRecord {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AgentContract {
     namespaces: [Option<NamespaceRecord>; MAX_NAMESPACES],
     capabilities: [Option<CapabilityRecord>; MAX_CAPABILITIES],

@@ -4011,4 +4011,337 @@ mod tests {
         assert!(kernel.audit_is_sealed());
         assert!(kernel.audit_integrity_check());
     }
+
+    #[test]
+    fn capability_validation_reference_oracle_matches_every_step() {
+        let mut kernel = Kernel::boot();
+        let task_a = create_running_skill(&mut kernel);
+        let task_b = create_running_skill(&mut kernel);
+        let context = |task| SyscallContext::from_kernel_current_task(task);
+        let audit = |kernel: &Kernel| kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        let assert_rejected = |kernel: &mut Kernel,
+                               caller: TaskId,
+                               call: Syscall,
+                               operation: Operation,
+                               handle: CapabilityHandle,
+                               expected_error: KernelError,
+                               expected_reason: AuditReason| {
+            let contract_before = kernel.agent_contract;
+            let task_a_before = kernel.task_record(task_a);
+            let task_b_before = kernel.task_record(task_b);
+            let budget_a_before = kernel
+                .task_slot(task_a)
+                .map(|slot| kernel.agent_contract.budget_for(slot));
+            let budget_b_before = kernel
+                .task_slot(task_b)
+                .map(|slot| kernel.agent_contract.budget_for(slot));
+            let count_before = kernel.audit_count();
+            let sequence_before = audit(kernel).sequence;
+            assert_eq!(kernel.dispatch(context(caller), call), Err(expected_error));
+            assert_eq!(kernel.agent_contract, contract_before);
+            assert_eq!(kernel.task_record(task_a), task_a_before);
+            assert_eq!(kernel.task_record(task_b), task_b_before);
+            assert_eq!(
+                kernel
+                    .task_slot(task_a)
+                    .map(|slot| kernel.agent_contract.budget_for(slot)),
+                budget_a_before
+            );
+            assert_eq!(
+                kernel
+                    .task_slot(task_b)
+                    .map(|slot| kernel.agent_contract.budget_for(slot)),
+                budget_b_before
+            );
+            assert_eq!(kernel.audit_count(), count_before + 1);
+            let event = audit(kernel);
+            assert_eq!(event.sequence, sequence_before + 1);
+            assert_eq!(event.actor_task, Some(caller));
+            assert_eq!(event.target_capability, Some(handle));
+            assert_eq!(event.operation, operation);
+            assert_eq!(
+                event.outcome,
+                if expected_error == KernelError::CapabilityNotFound {
+                    Outcome::NotFound
+                } else {
+                    Outcome::Denied
+                }
+            );
+            assert_eq!(event.reason, Some(expected_reason));
+            assert!(kernel.audit_integrity_check());
+        };
+
+        // Oracle state: parent(owner=A, READ|WRITE, uses=2), then child
+        // (owner=B, READ, uses=1). Every subsequent expected result is fixed
+        // by this state machine rather than inferred from the implementation.
+        let parent = match dispatch_root(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: task_a,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xD1FF,
+                rights: CapabilityRights::from_bits(3),
+                remaining_uses: 2,
+                expires_at_step: None,
+                parent: None,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::CapabilityIssued(handle) => handle,
+            other => panic!("unexpected parent issue reply: {other:?}"),
+        };
+        assert!(kernel.audit_integrity_check());
+        let child = match kernel
+            .dispatch(
+                context(task_a),
+                Syscall::DelegateCapability {
+                    target_task: task_b,
+                    parent,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: 1,
+                },
+            )
+            .unwrap()
+        {
+            KernelReply::CapabilityDelegated(handle) => handle,
+            other => panic!("unexpected child delegation reply: {other:?}"),
+        };
+        assert_eq!(
+            kernel
+                .agent_contract
+                .capability_record(parent)
+                .unwrap()
+                .remaining_uses,
+            1
+        );
+        assert_eq!(
+            kernel
+                .agent_contract
+                .capability_record(child)
+                .unwrap()
+                .parent,
+            Some(parent)
+        );
+        assert!(kernel.audit_integrity_check());
+
+        assert_rejected(
+            &mut kernel,
+            task_b,
+            Syscall::DelegateCapability {
+                target_task: task_a,
+                parent,
+                rights: CapabilityRights::INVOKE,
+                remaining_uses: 1,
+            },
+            Operation::DelegateCapability,
+            parent,
+            KernelError::PermissionDenied,
+            AuditReason::NoAuthority,
+        );
+        assert_rejected(
+            &mut kernel,
+            task_b,
+            Syscall::ConsumeCapability {
+                handle: child,
+                required: CapabilityRights::WRITE,
+                io_bytes: 0,
+            },
+            Operation::ConsumeCapability,
+            child,
+            KernelError::PermissionDenied,
+            AuditReason::NoAuthority,
+        );
+        assert_eq!(
+            kernel.dispatch(
+                context(task_b),
+                Syscall::ConsumeCapability {
+                    handle: child,
+                    required: CapabilityRights::READ,
+                    io_bytes: 1,
+                },
+            ),
+            Ok(KernelReply::CapabilityConsumed(child))
+        );
+        assert_eq!(
+            kernel
+                .agent_contract
+                .capability_record(child)
+                .unwrap()
+                .remaining_uses,
+            0
+        );
+        assert!(kernel.audit_integrity_check());
+        assert_rejected(
+            &mut kernel,
+            task_b,
+            Syscall::ConsumeCapability {
+                handle: child,
+                required: CapabilityRights::READ,
+                io_bytes: 0,
+            },
+            Operation::ConsumeCapability,
+            child,
+            KernelError::PermissionDenied,
+            AuditReason::CapabilityExhausted,
+        );
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::RevokeCapability { handle: parent }),
+            Ok(KernelReply::CapabilityRevoked(parent))
+        );
+        assert!(
+            kernel
+                .agent_contract
+                .capability_record(child)
+                .unwrap()
+                .revoked
+        );
+        assert!(kernel.audit_integrity_check());
+        assert_rejected(
+            &mut kernel,
+            task_b,
+            Syscall::ConsumeCapability {
+                handle: child,
+                required: CapabilityRights::READ,
+                io_bytes: 0,
+            },
+            Operation::ConsumeCapability,
+            child,
+            KernelError::PermissionDenied,
+            AuditReason::CapabilityRevoked,
+        );
+
+        let expired = match dispatch_root(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: task_b,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xE,
+                rights: CapabilityRights::READ,
+                remaining_uses: u32::MAX,
+                expires_at_step: Some(0),
+                parent: None,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::CapabilityIssued(handle) => handle,
+            other => panic!("unexpected expiry issue reply: {other:?}"),
+        };
+        assert_rejected(
+            &mut kernel,
+            task_b,
+            Syscall::ConsumeCapability {
+                handle: expired,
+                required: CapabilityRights::READ,
+                io_bytes: 0,
+            },
+            Operation::ConsumeCapability,
+            expired,
+            KernelError::PermissionDenied,
+            AuditReason::CapabilityExpired,
+        );
+
+        let one_shot = match dispatch_root(
+            &mut kernel,
+            Syscall::IssueCapabilityWithLifetime {
+                task_id: task_a,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0xF,
+                rights: CapabilityRights::READ,
+                remaining_uses: 1,
+                expires_at_step: None,
+                parent: None,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::CapabilityIssued(handle) => handle,
+            other => panic!("unexpected one-shot issue reply: {other:?}"),
+        };
+        assert_rejected(
+            &mut kernel,
+            task_b,
+            Syscall::ConsumeCapability {
+                handle: one_shot,
+                required: CapabilityRights::READ,
+                io_bytes: 0,
+            },
+            Operation::ConsumeCapability,
+            one_shot,
+            KernelError::PermissionDenied,
+            AuditReason::NoAuthority,
+        );
+        assert_eq!(
+            kernel.dispatch(
+                context(task_a),
+                Syscall::ConsumeCapability {
+                    handle: one_shot,
+                    required: CapabilityRights::READ,
+                    io_bytes: 0,
+                },
+            ),
+            Ok(KernelReply::CapabilityConsumed(one_shot))
+        );
+        assert_rejected(
+            &mut kernel,
+            task_a,
+            Syscall::ConsumeCapability {
+                handle: one_shot,
+                required: CapabilityRights::READ,
+                io_bytes: 0,
+            },
+            Operation::ConsumeCapability,
+            one_shot,
+            KernelError::PermissionDenied,
+            AuditReason::CapabilityExhausted,
+        );
+
+        let deleted = match dispatch_root(
+            &mut kernel,
+            Syscall::IssueCapability {
+                task_id: task_a,
+                namespace: NamespaceId::from_raw(1).unwrap(),
+                resource: 0x10,
+                rights: CapabilityRights::READ,
+            },
+        )
+        .unwrap()
+        {
+            KernelReply::CapabilityIssued(handle) => handle,
+            other => panic!("unexpected deleted issue reply: {other:?}"),
+        };
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::DeleteCapability { handle: deleted }),
+            Ok(KernelReply::CapabilityRevoked(deleted))
+        );
+        assert_rejected(
+            &mut kernel,
+            task_b,
+            Syscall::ConsumeCapability {
+                handle: deleted,
+                required: CapabilityRights::READ,
+                io_bytes: 0,
+            },
+            Operation::ConsumeCapability,
+            deleted,
+            KernelError::CapabilityNotFound,
+            AuditReason::CapabilityDeleted,
+        );
+        let invalid = CapabilityHandle::from_raw(0xfeed).unwrap();
+        assert_rejected(
+            &mut kernel,
+            task_b,
+            Syscall::ConsumeCapability {
+                handle: invalid,
+                required: CapabilityRights::READ,
+                io_bytes: 0,
+            },
+            Operation::ConsumeCapability,
+            invalid,
+            KernelError::CapabilityNotFound,
+            AuditReason::InvalidCapability,
+        );
+        assert!(kernel.audit_integrity_check());
+    }
 }

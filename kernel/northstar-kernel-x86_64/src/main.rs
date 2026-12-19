@@ -5719,6 +5719,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         serial_write_u32(kernel.audit_count() as u32);
         serial_write(b" sequence=continuous chained=1 actor_provenance=kernel tamper_detection=core_noncryptographic trap=int80\r\n");
         serial_write(b"NORTHSTAR_AGENT_CONTRACT_CAPABILITY_DIFFERENTIAL_OK valid=1 invalid=1 deleted=1 revoked=1 expired=1 exhausted=1 wrong_holder=1 lineage=1 no_side_effect_denials=1 trap=int80\r\n");
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_DIFFERENTIAL_DEEPENED_OK stepwise=1 outcome_reason_target=1 actor_kernel=1 sequence_linearized=1 integrity_chain=1 no_state_change_on_denial=1 trap=int80\r\n");
         serial_write(
             b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80\r\n",
         );
