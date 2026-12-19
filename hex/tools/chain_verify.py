@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest"]
 
 
 def capability_matrix():
@@ -358,6 +358,10 @@ def verify():
     checks["severity_critical"] = sev.rate(5,4)=="critical"
     checks["severity_low"] = sev.rate(1,1)=="low"
     checks["severity_owed"] = sev.rate(None,3)=="owed"
+    import bounty_retest as brt
+    checks["retest_reproduced"] = brt.verdict("a","b",True,True)=="reproduced"
+    checks["retest_fixed"] = brt.verdict("a","b",False,True)=="fixed"
+    checks["retest_self_blocked"] = brt.verdict("a","a",True,True).startswith("inconclusive")
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
