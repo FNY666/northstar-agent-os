@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum"]
 
 
 def capability_matrix():
@@ -386,6 +386,10 @@ def verify():
     checks["recon_plan_len"] = len(brc.plan())>=7
     checks["recon_hit"] = brc.judge(True)=="hit"
     checks["recon_miss"] = brc.judge(False)=="miss"
+    import endpoint_enum as ee
+    checks["endpoint_api"] = ee.extract(["/api/x","/api/x","/other"])==["/api/x"]
+    checks["endpoint_rest"] = ee.extract(["/rest/y"])==["/rest/y"]
+    checks["endpoint_empty"] = ee.extract([])==[]
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
