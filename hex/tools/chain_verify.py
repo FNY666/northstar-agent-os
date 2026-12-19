@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard"]
 
 
 def capability_matrix():
@@ -370,6 +370,10 @@ def verify():
     checks["recon_ready"] = rp.plan({"a.example"})["status"]=="ready"
     checks["recon_owed"] = rp.plan(set())["status"]=="owed"
     checks["recon_steps"] = len(rp.plan({"a","b"})["steps"])==4
+    import matchclass_guard as mg
+    checks["matchclass_blocks_mro"] = "__mro__" in mg.scan("match x:\n case C(__mro__=m): pass")
+    checks["matchclass_clean"] = mg.scan("match x:\n case C(name=n): pass")==[]
+    checks["attr_blocks_class"] = "__class__" in mg.scan("x.__class__")
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
