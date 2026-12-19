@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory"]
 
 
 def capability_matrix():
@@ -374,6 +374,10 @@ def verify():
     checks["matchclass_blocks_mro"] = "__mro__" in mg.scan("match x:\n case C(__mro__=m): pass")
     checks["matchclass_clean"] = mg.scan("match x:\n case C(name=n): pass")==[]
     checks["attr_blocks_class"] = "__class__" in mg.scan("x.__class__")
+    import asset_inventory as ai
+    checks["asset_dedup_scope"] = ai.build(["a","a","b"],{"a"})==["a"]
+    checks["asset_empty"] = ai.build([],{"a"})==[]
+    checks["asset_out_blocked"] = ai.build(["b"],{"a"})==[]
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
