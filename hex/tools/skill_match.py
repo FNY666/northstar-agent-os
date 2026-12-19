@@ -33,3 +33,12 @@ PLAYS.update({
  "DVWA FI": ("file_include_abs", "root:"),
  "DVWA Brute": ("brute_login", "Welcome"),
 })
+
+# Tianji shop plays (class: spring actuator / spa)
+PLAYS.update({
+ "Tianji Actuator Env": ("actuator_env", "propertySources"),
+ "Tianji Heapdump": ("actuator_heapdump", "heap"),
+ "Tianji Reset": ("unauth_reset", "reset_ok"),
+ "Tianji Session": ("session_leak", "session"),
+ "Tianji Products": ("unauth_products", "products"),
+})
