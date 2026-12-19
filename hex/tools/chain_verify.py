@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report"]
 
 
 def capability_matrix():
@@ -342,6 +342,9 @@ def verify():
     checks["skill_match_miss_no_invent"] = sm.match("Unknown") is None
     checks["skill_match_judge"] = sm.judge("DOM XSS", ["DOM XSS"]) == "hit"
 
+    import bounty_report as br
+    checks["bounty_no_evidence_owed"] = br.draft({})["status"] == "owed"
+    checks["bounty_with_evidence_ready"] = br.draft({"title":"x","evidence_sha256":"abc"})["status"] == "ready"
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
