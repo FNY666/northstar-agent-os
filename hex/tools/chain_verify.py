@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan"]
 
 
 def capability_matrix():
@@ -366,6 +366,10 @@ def verify():
     checks["payout_paid"] = pt.status({"paid":True})=="paid"
     checks["payout_submitted"] = pt.status({"submitted":True})=="submitted"
     checks["payout_owed"] = pt.status({}).startswith("owed")
+    import recon_plan as rp
+    checks["recon_ready"] = rp.plan({"a.example"})["status"]=="ready"
+    checks["recon_owed"] = rp.plan(set())["status"]=="owed"
+    checks["recon_steps"] = len(rp.plan({"a","b"})["steps"])==4
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
