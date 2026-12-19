@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track"]
 
 
 def capability_matrix():
@@ -362,6 +362,10 @@ def verify():
     checks["retest_reproduced"] = brt.verdict("a","b",True,True)=="reproduced"
     checks["retest_fixed"] = brt.verdict("a","b",False,True)=="fixed"
     checks["retest_self_blocked"] = brt.verdict("a","a",True,True).startswith("inconclusive")
+    import payout_track as pt
+    checks["payout_paid"] = pt.status({"paid":True})=="paid"
+    checks["payout_submitted"] = pt.status({"submitted":True})=="submitted"
+    checks["payout_owed"] = pt.status({}).startswith("owed")
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
