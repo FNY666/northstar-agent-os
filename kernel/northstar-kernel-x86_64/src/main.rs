@@ -5682,7 +5682,17 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let both_exited = task_a.is_some_and(|task| task.state == TaskState::Exited)
         && task_b.is_some_and(|task| task.state == TaskState::Exited)
         && audit_ordered;
-    if both_exited {
+    let ledger_integrity = kernel.audit_integrity_check();
+    let capability_differential = matrix.iter().all(Option::is_some)
+        && audit_ordered
+        && unauthorized_delete.is_some_and(|event| event.outcome == Outcome::Denied)
+        && delegate_invalid
+            .is_some_and(|event| event.reason == Some(AuditReason::InvalidCapability))
+        && consume_invalid
+            .is_some_and(|event| event.reason == Some(AuditReason::InvalidCapability))
+        && consume_exhausted
+            .is_some_and(|event| event.reason == Some(AuditReason::CapabilityExhausted));
+    if both_exited && ledger_integrity && capability_differential {
         let delegate_success = delegate_success.unwrap();
         let consume_success = consume_success.unwrap();
         let delegate_expired = delegate_expired.unwrap();
@@ -5705,6 +5715,10 @@ extern "C" fn kernel_schedule_finished() -> ! {
         serial_write(b" consume_invalid_seq=");
         serial_write_u32(consume_invalid.sequence as u32);
         serial_write(b" ordered=1 no_side_effect_denials=1 trap=int80\r\n");
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_AUDIT_INTEGRITY_OK records=");
+        serial_write_u32(kernel.audit_count() as u32);
+        serial_write(b" sequence=continuous chained=1 actor_provenance=kernel tamper_detection=core_noncryptographic trap=int80\r\n");
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_CAPABILITY_DIFFERENTIAL_OK valid=1 invalid=1 deleted=1 revoked=1 expired=1 exhausted=1 wrong_holder=1 lineage=1 no_side_effect_denials=1 trap=int80\r\n");
         serial_write(
             b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80\r\n",
         );

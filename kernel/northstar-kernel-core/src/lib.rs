@@ -414,6 +414,56 @@ pub struct AuditRecord {
     pub operation: Operation,
     pub outcome: Outcome,
     pub reason: Option<AuditReason>,
+    /// Non-cryptographic chained integrity tag; this is tamper-evidence, not
+    /// a cryptographic authenticity or collision-resistance guarantee.
+    pub integrity_tag: u64,
+}
+
+fn audit_mix(mut state: u64, value: u64) -> u64 {
+    state ^= value;
+    state = state.wrapping_mul(0x1000_0000_01b3);
+    state.rotate_left(13)
+}
+
+fn audit_option_id<T>(state: u64, value: Option<T>, id: impl FnOnce(T) -> u64) -> u64 {
+    match value {
+        Some(value) => audit_mix(audit_mix(state, 1), id(value)),
+        None => audit_mix(state, 0),
+    }
+}
+
+fn audit_operation_id(operation: Operation) -> u64 {
+    operation as u64
+}
+
+fn audit_outcome_id(outcome: Outcome) -> u64 {
+    outcome as u64
+}
+
+fn audit_reason_id(reason: AuditReason) -> u64 {
+    reason as u64
+}
+
+fn audit_fingerprint(record: &AuditRecord, previous: u64) -> u64 {
+    let mut state = audit_mix(0xcbf2_9ce4_8422_2325, previous);
+    state = audit_mix(state, record.sequence);
+    state = audit_option_id(state, record.actor_task, |task| task.get() as u64);
+    state = audit_option_id(state, record.actor_principal, |principal| {
+        principal.get() as u64
+    });
+    state = audit_mix(state, record.actor_job_id);
+    state = audit_mix(state, record.actor_run_id);
+    state = audit_mix(state, record.actor_session_id);
+    state = audit_option_id(state, record.target_task, |task| task.get() as u64);
+    state = audit_option_id(state, record.target_principal, |principal| {
+        principal.get() as u64
+    });
+    state = audit_option_id(state, record.target_capability, |handle| {
+        handle.get() as u64
+    });
+    state = audit_mix(state, audit_operation_id(record.operation));
+    state = audit_mix(state, audit_outcome_id(record.outcome));
+    audit_option_id(state, record.reason, audit_reason_id)
 }
 
 /// Kernel-created trap identity. Only crate-internal architecture glue may
@@ -513,7 +563,10 @@ impl Kernel {
             operation: Operation::KernelBoot,
             outcome: Outcome::Success,
             reason: None,
+            integrity_tag: 0,
         });
+        let genesis = audit[0].as_mut().expect("genesis audit record exists");
+        genesis.integrity_tag = audit_fingerprint(genesis, 0);
         Self {
             principals,
             tasks,
@@ -659,7 +712,7 @@ impl Kernel {
             session_id: 0,
             exit_code: None,
         });
-        self.audit[self.audit_count] = Some(AuditRecord {
+        let mut event = AuditRecord {
             sequence: self.next_audit_sequence,
             actor_task: caller.map(|task| task.id),
             actor_principal,
@@ -672,7 +725,13 @@ impl Kernel {
             operation,
             outcome,
             reason,
-        });
+            integrity_tag: 0,
+        };
+        let previous_tag = self.audit[self.audit_count - 1]
+            .expect("append-only audit prefix exists")
+            .integrity_tag;
+        event.integrity_tag = audit_fingerprint(&event, previous_tag);
+        self.audit[self.audit_count] = Some(event);
         self.audit_count += 1;
         self.next_audit_sequence = next_audit_sequence;
         result
@@ -1593,6 +1652,28 @@ impl Kernel {
         } else {
             None
         }
+    }
+
+    /// Validate append order and non-cryptographic chained fingerprints.
+    /// This detects ordinary truncation, reordering, duplication, sequence
+    /// gaps, and field edits, but is not cryptographic tamper resistance.
+    pub fn audit_integrity_check(&self) -> bool {
+        if self.audit_count == 0 || self.audit_count > MAX_AUDIT_RECORDS {
+            return false;
+        }
+        let mut previous_tag = 0;
+        for index in 0..self.audit_count {
+            let Some(record) = self.audit[index] else {
+                return false;
+            };
+            if record.sequence != index as u64
+                || record.integrity_tag != audit_fingerprint(&record, previous_tag)
+            {
+                return false;
+            }
+            previous_tag = record.integrity_tag;
+        }
+        self.audit[self.audit_count..].iter().all(Option::is_none)
     }
 
     fn principal_record(&self, principal_id: PrincipalId) -> Option<PrincipalRecord> {
@@ -3858,5 +3939,76 @@ mod tests {
         );
         assert_eq!(kernel.task_record(task).unwrap().state, TaskState::Running);
         assert!(!kernel.has_blocked_user_tasks());
+    }
+
+    #[test]
+    fn audit_integrity_detects_structural_and_field_tampering() {
+        for mutation in 0..7 {
+            let mut kernel = Kernel::boot();
+            dispatch_root(
+                &mut kernel,
+                Syscall::InspectTask {
+                    task_id: ROOT_TASK_ID,
+                },
+            )
+            .unwrap();
+            assert!(kernel.audit_integrity_check());
+            match mutation {
+                0 => kernel.audit_count -= 1,
+                1 => kernel.audit.swap(0, 1),
+                2 => kernel.audit[1] = kernel.audit[0],
+                3 => kernel.audit[1].as_mut().unwrap().sequence += 1,
+                4 => kernel.audit[1].as_mut().unwrap().actor_task = None,
+                5 => kernel.audit[1].as_mut().unwrap().outcome = Outcome::Denied,
+                6 => kernel.audit[1].as_mut().unwrap().reason = Some(AuditReason::NoAuthority),
+                _ => unreachable!(),
+            }
+            assert!(
+                !kernel.audit_integrity_check(),
+                "mutation {mutation} escaped"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_integrity_covers_capacity_minus_one_full_and_audit_full() {
+        let mut kernel = Kernel::boot();
+        for _ in 0..(MAX_AUDIT_RECORDS - 2) {
+            dispatch_root(
+                &mut kernel,
+                Syscall::InspectTask {
+                    task_id: ROOT_TASK_ID,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(kernel.audit_count(), MAX_AUDIT_RECORDS - 1);
+        assert!(kernel.audit_integrity_check());
+        dispatch_root(
+            &mut kernel,
+            Syscall::InspectTask {
+                task_id: ROOT_TASK_ID,
+            },
+        )
+        .unwrap();
+        assert_eq!(kernel.audit_count(), MAX_AUDIT_RECORDS);
+        assert!(kernel.audit_integrity_check());
+        let before = kernel.task_count();
+        assert_eq!(
+            dispatch_root(
+                &mut kernel,
+                Syscall::CreateTask {
+                    class: TaskClass::Agent,
+                    job_id: 9001,
+                    run_id: 1,
+                    session_id: 1,
+                },
+            ),
+            Err(KernelError::AuditFull)
+        );
+        assert_eq!(kernel.task_count(), before);
+        assert_eq!(kernel.audit_count(), MAX_AUDIT_RECORDS);
+        assert!(kernel.audit_is_sealed());
+        assert!(kernel.audit_integrity_check());
     }
 }
