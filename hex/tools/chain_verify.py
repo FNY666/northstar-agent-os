@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup"]
 
 
 def capability_matrix():
@@ -349,6 +349,11 @@ def verify():
     checks["scope_allow"] = sg.check("a.example", {"a.example"}) == "allow"
     checks["scope_block_out"] = sg.check("b.example", {"a.example"}).startswith("blocked")
     checks["scope_block_empty"] = sg.check("a.example", set()).startswith("blocked")
+    import finding_dedup as fd
+    f={"target":"a","type":"xss","endpoint":"/s"}
+    checks["dedup_new"] = fd.check(f,set())=="new"
+    checks["dedup_dup"] = fd.check(f,{("a","xss","/s")})=="duplicate"
+    checks["dedup_owed"] = fd.check({},set()).startswith("owed")
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
