@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon"]
 
 
 def capability_matrix():
@@ -382,6 +382,10 @@ def verify():
     checks["catalog_30plus"] = ac.count()>=30
     checks["catalog_has_sqli"] = ac.has("sqli")
     checks["catalog_no_fake"] = not ac.has("nonexistent_xyz")
+    import blackbox_recon as brc
+    checks["recon_plan_len"] = len(brc.plan())>=7
+    checks["recon_hit"] = brc.judge(True)=="hit"
+    checks["recon_miss"] = brc.judge(False)=="miss"
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
