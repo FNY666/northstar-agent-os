@@ -15,3 +15,12 @@ def judge(name,solved):
     if name in solved: return "hit"
     if solved: return "miss"
     return "inconclusive"
+
+# Juice extra plays (class: info disclosure)
+PLAYS.update({
+ "Error Handling": ("error_probe", "stack_trace"),
+ "Score Board": ("score_board", "challenges_list"),
+ "Admin Section": ("admin_route", "administration"),
+ "Zero Stars": ("feedback_zero", "rating_0"),
+ "Weird Crypto": ("crypto_weak", "md5_hash"),
+})
