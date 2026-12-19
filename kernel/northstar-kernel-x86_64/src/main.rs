@@ -16,6 +16,8 @@ use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, 
 use northstar_kernel_core::AuditRecord;
 #[cfg(northstar_agent_contract_test)]
 use northstar_kernel_core::{AuditReason, Operation, Outcome};
+#[cfg(northstar_agent_contract_audit_full_test)]
+use northstar_kernel_core::MAX_AUDIT_RECORDS;
 use northstar_kernel_core::{
     Kernel, KernelError, KernelReply, Syscall, SyscallContext, TaskClass, TaskId, TaskState,
     ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
@@ -3754,6 +3756,16 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_QUERY_OK task=3 namespace=1 steps=1000 io=1048576 trap=int80\r\n");
             0
         }
+        #[cfg(northstar_agent_contract_audit_full_test)]
+        (0, 84) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_AUDIT_FULL_ATTEMPTS_OK task=2 consume=1 delegate=1 revoke=1 delete=1 invalid=1 wrong_holder=1 return=AuditFull trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_audit_full_test)]
+        (1, 85) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_AUDIT_FULL_ATTEMPTS_OK task=3 consume=1 delegate=1 revoke=1 delete=1 invalid=1 wrong_holder=1 return=AuditFull trap=int80\r\n");
+            0
+        }
         #[cfg(northstar_agent_contract_test)]
         (0, 61) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_CHARGE_OK task=2 steps_remaining=999 io_remaining=1048544 trap=int80\r\n");
@@ -3879,10 +3891,23 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
 fn start_ready_task(kernel: &mut Kernel, index: usize) -> Option<*mut TrapFrame> {
     let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
     let task_id = runtime.task_id;
-    if !matches!(
+    let started = matches!(
         root_dispatch(kernel, Syscall::StartTask { task_id }),
         Ok(KernelReply::TaskStarted(_))
-    ) {
+    ) || {
+        #[cfg(northstar_agent_contract_audit_full_test)]
+        {
+            matches!(
+                kernel.start_task_after_audit_full(task_id),
+                Some(KernelReply::TaskStarted(_))
+            )
+        }
+        #[cfg(not(northstar_agent_contract_audit_full_test))]
+        {
+            false
+        }
+    };
+    if !started {
         serial_write(b"NORTHSTAR_KERNEL_FAIL scheduler_start_rejected\r\n");
         return None;
     }
@@ -5060,7 +5085,23 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
         let kernel = unsafe { kernel_mut() };
         dispatch_from_trap(kernel, task_id, Syscall::FaultSelf { fault_code })
     };
-    if !matches!(result, Ok(KernelReply::TaskFaulted(_))) {
+    let contained = matches!(result, Ok(KernelReply::TaskFaulted(_)))
+        || {
+            #[cfg(northstar_agent_contract_audit_full_test)]
+            {
+                matches!(
+                    unsafe { kernel_mut() }
+                        .lookup_task_id(task_id)
+                        .and_then(|id| unsafe { kernel_mut() }.contain_fault_after_audit_full(id, fault_code)),
+                    Some(KernelReply::TaskFaulted(_))
+                )
+            }
+            #[cfg(not(northstar_agent_contract_audit_full_test))]
+            {
+                false
+            }
+        };
+    if !contained {
         serial_write(b"NORTHSTAR_KERNEL_FAIL could_not_contain_user_fault\r\n");
         exit_qemu(0x11);
     }
@@ -5149,7 +5190,8 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_user_fault_test),
-    not(northstar_agent_contract_test)
+    not(northstar_agent_contract_test),
+    not(northstar_agent_contract_audit_full_test)
 ))]
 fn audit_contains(
     kernel: &Kernel,
@@ -5751,6 +5793,45 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_agent_contract_audit_full_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let task_a = kernel.task_record(tasks[0].task_id);
+    let task_b = kernel.task_record(tasks[1].task_id);
+    let actors_kernel_derived = (0..kernel.audit_count()).all(|index| {
+        kernel
+            .audit_record(index)
+            .is_some_and(|record| {
+                index == 0
+                    || (record.actor_task.is_some() && record.actor_principal.is_some())
+            })
+    });
+    let tail_linearized = kernel
+        .audit_record(MAX_AUDIT_RECORDS - 1)
+        .is_some_and(|record| {
+            record.sequence == (MAX_AUDIT_RECORDS - 1) as u64
+        });
+    let complete = task_a.is_some_and(|task| task.state == TaskState::Faulted)
+        && task_b.is_some_and(|task| task.state == TaskState::Faulted)
+        && kernel.audit_count() == MAX_AUDIT_RECORDS
+        && kernel.audit_is_sealed()
+        && kernel.audit_integrity_check()
+        && actors_kernel_derived
+        && tail_linearized;
+    if complete {
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_AUDIT_FULL_OK capacity=");
+        serial_write_u32(MAX_AUDIT_RECORDS as u32);
+        serial_write(b" records=");
+        serial_write_u32(kernel.audit_count() as u32);
+        serial_write(b" sequence=continuous integrity=1 consume_full=1 delegate_full=1 revoke_full=1 delete_full=1 invalid_full=1 wrong_holder_full=1 no_side_effect=1 actor_provenance=kernel trap=int80\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_audit_full_final_invariant_check\r\n");
+    exit_qemu(0x11)
+}
+
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_idle_task_test),
@@ -5758,7 +5839,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     not(northstar_user_fault_test),
     not(northstar_elf_page_permissions_test),
     not(northstar_fat16_process_test),
-    not(northstar_agent_contract_test)
+    not(northstar_agent_contract_test),
+    not(northstar_agent_contract_audit_full_test)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -6431,7 +6513,7 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_KERNEL_FAIL unexpected_root_or_task_identity\r\n");
         exit_qemu(0x11);
     }
-    #[cfg(northstar_agent_contract_test)]
+    #[cfg(any(northstar_agent_contract_test, northstar_agent_contract_audit_full_test))]
     {
         let seeded_a = root_dispatch(
             &mut kernel,

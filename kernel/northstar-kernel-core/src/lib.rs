@@ -1622,6 +1622,51 @@ impl Kernel {
         self.task_slot(task_id).and_then(|index| self.tasks[index])
     }
 
+    /// Contain a user exception when the append-only ledger is already sealed.
+    /// The transition is not a user capability operation: once full, the
+    /// ledger cannot emit a self-referential FaultSelf event, but a faulting
+    /// CPL3 task must still not return to user mode.
+    pub fn contain_fault_after_audit_full(
+        &mut self,
+        caller_task_id: TaskId,
+        fault_code: i32,
+    ) -> Option<KernelReply> {
+        if !self.audit_sealed {
+            return None;
+        }
+        let target_slot = self.task_slot(caller_task_id)?;
+        let mut target = self.tasks[target_slot]?;
+        if target.id == ROOT_TASK_ID
+            || !matches!(target.state, TaskState::Ready | TaskState::Running)
+        {
+            return None;
+        }
+        target.state = TaskState::Faulted;
+        target.exit_code = Some(fault_code);
+        self.tasks[target_slot] = Some(target);
+        self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
+        self.sleep_deadlines[target_slot] = None;
+        self.wake_waiting_parent(caller_task_id);
+        Some(KernelReply::TaskFaulted(caller_task_id))
+    }
+
+    /// Resume a scheduler-ready task after the ledger has sealed. Scheduling
+    /// is a kernel-internal transition and must not deadlock merely because a
+    /// user-visible StartTask audit event can no longer be appended.
+    pub fn start_task_after_audit_full(&mut self, task_id: TaskId) -> Option<KernelReply> {
+        if !self.audit_sealed {
+            return None;
+        }
+        let target_slot = self.task_slot(task_id)?;
+        let mut target = self.tasks[target_slot]?;
+        if target.state != TaskState::Ready {
+            return None;
+        }
+        target.state = TaskState::Running;
+        self.tasks[target_slot] = Some(target);
+        Some(KernelReply::TaskStarted(task_id))
+    }
+
     /// Number of queued scalar messages for an existing task. This is a
     /// read-only kernel inspection aid; it does not expose mailbox storage.
     pub fn pending_message_count(&self, task_id: TaskId) -> Option<usize> {
@@ -1676,6 +1721,11 @@ impl Kernel {
         self.audit[self.audit_count..].iter().all(Option::is_none)
     }
 
+    /// Whether the append-only audit ledger has entered its terminal full state.
+    pub const fn audit_is_sealed(&self) -> bool {
+        self.audit_sealed
+    }
+
     fn principal_record(&self, principal_id: PrincipalId) -> Option<PrincipalRecord> {
         self.principals
             .iter()
@@ -1694,10 +1744,6 @@ impl Kernel {
         self.task_count
     }
 
-    #[cfg(test)]
-    fn audit_is_sealed(&self) -> bool {
-        self.audit_sealed
-    }
 }
 
 #[cfg(test)]
@@ -2969,6 +3015,134 @@ mod tests {
             ),
             Err(KernelError::AuditFull)
         );
+    }
+
+    #[test]
+    fn audit_full_is_atomic_for_capability_success_and_denial_candidates() {
+        for operation_kind in 0..4 {
+            let mut kernel = Kernel::boot();
+            let task_a = create_running_skill(&mut kernel);
+            let task_b = create_running_skill(&mut kernel);
+            let parent = kernel
+                .agent_contract
+                .issue_capability(
+                    task_a,
+                    NamespaceId::from_raw(1).unwrap(),
+                    0xA0D1_F00D,
+                    CapabilityRights::READ,
+                )
+                .unwrap();
+
+            // Independent capacity model: one dispatch consumes one slot until
+            // the fixed 256-record ledger is full; full calls consume none.
+            while kernel.audit_count() < MAX_AUDIT_RECORDS - 1 {
+                dispatch_root(&mut kernel, Syscall::QueryContract).unwrap();
+            }
+            assert_eq!(kernel.audit_count(), MAX_AUDIT_RECORDS - 1);
+            assert!(kernel.audit_integrity_check());
+
+            let final_call = match operation_kind {
+                0 => Syscall::ConsumeCapability {
+                    handle: parent,
+                    required: CapabilityRights::READ,
+                    io_bytes: 1,
+                },
+                1 => Syscall::DelegateCapability {
+                    target_task: task_b,
+                    parent,
+                    rights: CapabilityRights::READ,
+                    remaining_uses: u32::MAX,
+                },
+                2 => Syscall::RevokeCapability { handle: parent },
+                3 => Syscall::DeleteCapability { handle: parent },
+                _ => unreachable!(),
+            };
+            let final_actor = if operation_kind < 2 {
+                task_a
+            } else {
+                ROOT_TASK_ID
+            };
+            let final_result = kernel.dispatch(
+                SyscallContext::from_kernel_current_task(final_actor),
+                final_call,
+            );
+            assert!(matches!(
+                (operation_kind, final_result),
+                (0, Ok(KernelReply::CapabilityConsumed(_)))
+                    | (1, Ok(KernelReply::CapabilityDelegated(_)))
+                    | (2, Ok(KernelReply::CapabilityRevoked(_)))
+                    | (3, Ok(KernelReply::CapabilityRevoked(_)))
+            ));
+            assert_eq!(kernel.audit_count(), MAX_AUDIT_RECORDS);
+            assert!(kernel.audit_integrity_check());
+            assert_eq!(
+                kernel.audit_record(MAX_AUDIT_RECORDS - 1).unwrap().sequence,
+                (MAX_AUDIT_RECORDS - 1) as u64
+            );
+
+            let attempts = [
+                (
+                    task_a,
+                    Syscall::ConsumeCapability {
+                        handle: parent,
+                        required: CapabilityRights::READ,
+                        io_bytes: 1,
+                    },
+                ),
+                (
+                    task_b,
+                    Syscall::ConsumeCapability {
+                        handle: parent,
+                        required: CapabilityRights::READ,
+                        io_bytes: 1,
+                    },
+                ),
+                (
+                    task_a,
+                    Syscall::DelegateCapability {
+                        target_task: task_b,
+                        parent,
+                        rights: CapabilityRights::READ,
+                        remaining_uses: u32::MAX,
+                    },
+                ),
+                (ROOT_TASK_ID, Syscall::RevokeCapability { handle: parent }),
+                (ROOT_TASK_ID, Syscall::DeleteCapability { handle: parent }),
+                (
+                    task_a,
+                    Syscall::ConsumeCapability {
+                        handle: CapabilityHandle::from_raw(0xFFFF_FFFE).unwrap(),
+                        required: CapabilityRights::READ,
+                        io_bytes: 1,
+                    },
+                ),
+            ];
+            for (actor, call) in attempts {
+                let contract_before = kernel.agent_contract;
+                let task_a_before = kernel.task_record(task_a);
+                let task_b_before = kernel.task_record(task_b);
+                let audit_before: std::vec::Vec<_> = kernel.audit_records().collect();
+                let count_before = kernel.audit_count();
+                let first_before = kernel.audit_record(0);
+                let last_before = kernel.audit_record(count_before - 1);
+                assert_eq!(
+                    kernel.dispatch(SyscallContext::from_kernel_current_task(actor), call),
+                    Err(KernelError::AuditFull)
+                );
+                assert_eq!(kernel.agent_contract, contract_before);
+                assert_eq!(kernel.task_record(task_a), task_a_before);
+                assert_eq!(kernel.task_record(task_b), task_b_before);
+                assert_eq!(kernel.audit_count(), count_before);
+                assert_eq!(
+                    kernel.audit_records().collect::<std::vec::Vec<_>>(),
+                    audit_before
+                );
+                assert_eq!(kernel.audit_record(0), first_before);
+                assert_eq!(kernel.audit_record(count_before - 1), last_before);
+                assert!(kernel.audit_is_sealed());
+                assert!(kernel.audit_integrity_check());
+            }
+        }
     }
 
     #[test]
