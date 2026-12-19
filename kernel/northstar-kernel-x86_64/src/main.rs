@@ -11,20 +11,24 @@ use core::slice::from_raw_parts;
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
 #[cfg(all(
     not(northstar_timer_preemption_test),
-    not(northstar_user_fault_test)
+    not(northstar_user_fault_test),
+    not(northstar_agent_contract_audit_full_test),
+    not(northstar_agent_contract_audit_integrity_tamper_test)
 ))]
 use northstar_kernel_core::AuditRecord;
-#[cfg(northstar_agent_contract_test)]
-use northstar_kernel_core::{AuditReason, Operation, Outcome};
 #[cfg(northstar_agent_contract_audit_full_test)]
 use northstar_kernel_core::MAX_AUDIT_RECORDS;
+#[cfg(northstar_agent_contract_test)]
+use northstar_kernel_core::{AuditReason, Operation, Outcome};
 use northstar_kernel_core::{
     Kernel, KernelError, KernelReply, Syscall, SyscallContext, TaskClass, TaskId, TaskState,
     ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
 };
 #[cfg(all(
     not(northstar_timer_preemption_test),
-    not(northstar_agent_contract_test)
+    not(northstar_agent_contract_test),
+    not(northstar_agent_contract_audit_full_test),
+    not(northstar_agent_contract_audit_integrity_tamper_test)
 ))]
 use northstar_kernel_core::{Operation, Outcome};
 mod trap_frame;
@@ -353,6 +357,12 @@ static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]);
 static mut CURRENT_TASK_INDEX: usize = 0;
 static mut CURRENT_TASK_ID: u32 = ROOT_TASK_ID.get();
 static mut OBSERVED_RING3_MASK: u8 = 0;
+#[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
+static mut OBSERVED_AUDIT_TAMPER_MASK: u8 = 0;
+#[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
+static mut AUDIT_TAMPER_BASELINE_COUNT: usize = 0;
+#[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
+static mut AUDIT_TAMPER_BASELINE_SEQUENCE: u64 = 0;
 static mut OBSERVED_SWITCHES: u32 = 0;
 static mut OBSERVED_DENIAL: bool = false;
 static mut OBSERVED_PRIVATE_WRITE: bool = false;
@@ -3493,6 +3503,24 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             serial_write(b"NORTHSTAR_ELF_PERMISSION_SIBLING_CONTINUED task=3\r\n");
             0
         }
+        #[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
+        (0, 86) => {
+            unsafe {
+                addr_of_mut!(OBSERVED_AUDIT_TAMPER_MASK)
+                    .write(addr_of!(OBSERVED_AUDIT_TAMPER_MASK).read() | 1);
+            }
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_AUDIT_INTEGRITY_TAMPER_ATTEMPTS_OK task=2 attempts=6 classification=InvalidState side_effects=0 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
+        (1, 87) => {
+            unsafe {
+                addr_of_mut!(OBSERVED_AUDIT_TAMPER_MASK)
+                    .write(addr_of!(OBSERVED_AUDIT_TAMPER_MASK).read() | 2);
+            }
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_AUDIT_INTEGRITY_TAMPER_ATTEMPTS_OK task=3 attempts=6 classification=InvalidState side_effects=0 trap=int80\r\n");
+            0
+        }
         #[cfg(northstar_elf_page_permissions_test)]
         (0, 50) => {
             unsafe { addr_of_mut!(OBSERVED_ELF_PTE_VALID_ACCESS).write(true) };
@@ -3902,7 +3930,17 @@ fn start_ready_task(kernel: &mut Kernel, index: usize) -> Option<*mut TrapFrame>
                 Some(KernelReply::TaskStarted(_))
             )
         }
-        #[cfg(not(northstar_agent_contract_audit_full_test))]
+        #[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
+        {
+            matches!(
+                kernel.start_task_after_audit_integrity_failure(task_id),
+                Some(KernelReply::TaskStarted(_))
+            )
+        }
+        #[cfg(all(
+            not(northstar_agent_contract_audit_full_test),
+            not(northstar_agent_contract_audit_integrity_tamper_test)
+        ))]
         {
             false
         }
@@ -5085,22 +5123,36 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
         let kernel = unsafe { kernel_mut() };
         dispatch_from_trap(kernel, task_id, Syscall::FaultSelf { fault_code })
     };
-    let contained = matches!(result, Ok(KernelReply::TaskFaulted(_)))
-        || {
-            #[cfg(northstar_agent_contract_audit_full_test)]
-            {
-                matches!(
-                    unsafe { kernel_mut() }
-                        .lookup_task_id(task_id)
-                        .and_then(|id| unsafe { kernel_mut() }.contain_fault_after_audit_full(id, fault_code)),
-                    Some(KernelReply::TaskFaulted(_))
-                )
-            }
-            #[cfg(not(northstar_agent_contract_audit_full_test))]
-            {
-                false
-            }
-        };
+    let contained = matches!(result, Ok(KernelReply::TaskFaulted(_))) || {
+        #[cfg(northstar_agent_contract_audit_full_test)]
+        {
+            matches!(
+                unsafe { kernel_mut() }
+                    .lookup_task_id(task_id)
+                    .and_then(
+                        |id| unsafe { kernel_mut() }.contain_fault_after_audit_full(id, fault_code)
+                    ),
+                Some(KernelReply::TaskFaulted(_))
+            )
+        }
+        #[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
+        {
+            matches!(
+                unsafe { kernel_mut() }
+                    .lookup_task_id(task_id)
+                    .and_then(|id| unsafe { kernel_mut() }
+                        .contain_fault_after_audit_integrity_failure(id, fault_code)),
+                Some(KernelReply::TaskFaulted(_))
+            )
+        }
+        #[cfg(all(
+            not(northstar_agent_contract_audit_full_test),
+            not(northstar_agent_contract_audit_integrity_tamper_test)
+        ))]
+        {
+            false
+        }
+    };
     if !contained {
         serial_write(b"NORTHSTAR_KERNEL_FAIL could_not_contain_user_fault\r\n");
         exit_qemu(0x11);
@@ -5191,7 +5243,8 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     not(northstar_timer_preemption_test),
     not(northstar_user_fault_test),
     not(northstar_agent_contract_test),
-    not(northstar_agent_contract_audit_full_test)
+    not(northstar_agent_contract_audit_full_test),
+    not(northstar_agent_contract_audit_integrity_tamper_test)
 ))]
 fn audit_contains(
     kernel: &Kernel,
@@ -5753,8 +5806,10 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && consume_exhausted
             .is_some_and(|event| event.reason == Some(AuditReason::CapabilityExhausted))
         && raw_zero_delete.is_some_and(|event| event.outcome == Outcome::Denied)
-        && raw_zero_consume.is_some_and(|event| event.reason == Some(AuditReason::InvalidCapability))
-        && raw_zero_delegate.is_some_and(|event| event.reason == Some(AuditReason::InvalidCapability));
+        && raw_zero_consume
+            .is_some_and(|event| event.reason == Some(AuditReason::InvalidCapability))
+        && raw_zero_delegate
+            .is_some_and(|event| event.reason == Some(AuditReason::InvalidCapability));
     if both_exited && ledger_integrity && capability_differential {
         let delegate_success = delegate_success.unwrap();
         let consume_success = consume_success.unwrap();
@@ -5793,6 +5848,39 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let task_a_faulted = kernel
+        .task_record(tasks[0].task_id)
+        .is_some_and(|task| task.state == TaskState::Faulted);
+    let task_b_faulted = kernel
+        .task_record(tasks[1].task_id)
+        .is_some_and(|task| task.state == TaskState::Faulted);
+    let baseline_count = unsafe { addr_of!(AUDIT_TAMPER_BASELINE_COUNT).read() };
+    let baseline_sequence = unsafe { addr_of!(AUDIT_TAMPER_BASELINE_SEQUENCE).read() };
+    let no_append = kernel.audit_count() == baseline_count
+        && kernel
+            .audit_record(kernel.audit_count().saturating_sub(1))
+            .is_some_and(|record| record.sequence == baseline_sequence);
+    let complete = task_a_faulted
+        && task_b_faulted
+        && unsafe { addr_of!(OBSERVED_AUDIT_TAMPER_MASK).read() } == 3
+        && !kernel.audit_integrity_check()
+        && no_append
+        && !kernel.audit_is_sealed();
+    if complete {
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_AUDIT_INTEGRITY_TAMPER_OK tamper_detected=1 fail_closed=1 side_effects=0 no_repair=1 no_append=1 classification=InvalidState tasks_faulted=2 trap=int80\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(
+        b"NORTHSTAR_KERNEL_FAIL agent_contract_audit_integrity_tamper_final_invariant_check\r\n",
+    );
+    exit_qemu(0x11)
+}
+
 #[cfg(northstar_agent_contract_audit_full_test)]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -5801,18 +5889,13 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let task_a = kernel.task_record(tasks[0].task_id);
     let task_b = kernel.task_record(tasks[1].task_id);
     let actors_kernel_derived = (0..kernel.audit_count()).all(|index| {
-        kernel
-            .audit_record(index)
-            .is_some_and(|record| {
-                index == 0
-                    || (record.actor_task.is_some() && record.actor_principal.is_some())
-            })
+        kernel.audit_record(index).is_some_and(|record| {
+            index == 0 || (record.actor_task.is_some() && record.actor_principal.is_some())
+        })
     });
     let tail_linearized = kernel
         .audit_record(MAX_AUDIT_RECORDS - 1)
-        .is_some_and(|record| {
-            record.sequence == (MAX_AUDIT_RECORDS - 1) as u64
-        });
+        .is_some_and(|record| record.sequence == (MAX_AUDIT_RECORDS - 1) as u64);
     let complete = task_a.is_some_and(|task| task.state == TaskState::Faulted)
         && task_b.is_some_and(|task| task.state == TaskState::Faulted)
         && kernel.audit_count() == MAX_AUDIT_RECORDS
@@ -5840,7 +5923,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     not(northstar_elf_page_permissions_test),
     not(northstar_fat16_process_test),
     not(northstar_agent_contract_test),
-    not(northstar_agent_contract_audit_full_test)
+    not(northstar_agent_contract_audit_full_test),
+    not(northstar_agent_contract_audit_integrity_tamper_test)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -6513,7 +6597,11 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_KERNEL_FAIL unexpected_root_or_task_identity\r\n");
         exit_qemu(0x11);
     }
-    #[cfg(any(northstar_agent_contract_test, northstar_agent_contract_audit_full_test))]
+    #[cfg(any(
+        northstar_agent_contract_test,
+        northstar_agent_contract_audit_full_test,
+        northstar_agent_contract_audit_integrity_tamper_test
+    ))]
     {
         let seeded_a = root_dispatch(
             &mut kernel,
@@ -6784,6 +6872,27 @@ extern "C" fn kernel_main() -> ! {
     ) {
         serial_write(b"NORTHSTAR_KERNEL_FAIL start_first_user_task\r\n");
         exit_qemu(0x11);
+    }
+    #[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
+    {
+        if !kernel.audit_integrity_test_corrupt_outcome()
+            || kernel.audit_integrity_check()
+            || kernel.audit_count() == 0
+        {
+            serial_write(
+                b"NORTHSTAR_KERNEL_FAIL agent_contract_audit_integrity_tamper_injection\r\n",
+            );
+            exit_qemu(0x11);
+        }
+        unsafe {
+            addr_of_mut!(AUDIT_TAMPER_BASELINE_COUNT).write(kernel.audit_count());
+            addr_of_mut!(AUDIT_TAMPER_BASELINE_SEQUENCE).write(
+                kernel
+                    .audit_record(kernel.audit_count() - 1)
+                    .map_or(u64::MAX, |record| record.sequence),
+            );
+        }
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_AUDIT_INTEGRITY_TAMPER_INJECTED detected=1 field=outcome\r\n");
     }
     unsafe {
         addr_of_mut!(KERNEL).write(MaybeUninit::new(kernel));

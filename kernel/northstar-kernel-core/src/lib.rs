@@ -604,6 +604,13 @@ impl Kernel {
         context: SyscallContext,
         call: Syscall,
     ) -> Result<KernelReply, KernelError> {
+        // Ledger corruption is terminal for dispatch: do not mutate the
+        // ledger, seal bit, capabilities, tasks, or any other kernel state.
+        // This check intentionally precedes AuditFull, so corruption remains
+        // distinguishable and deterministic even when capacity is exhausted.
+        if !self.audit_integrity_check() {
+            return Err(KernelError::InvalidTaskState);
+        }
         let Some(next_audit_sequence) = self.next_audit_sequence.checked_add(1) else {
             self.audit_sealed = true;
             return Err(KernelError::AuditFull);
@@ -733,6 +740,9 @@ impl Kernel {
         event.integrity_tag = audit_fingerprint(&event, previous_tag);
         self.audit[self.audit_count] = Some(event);
         self.audit_count += 1;
+        if self.audit_count == MAX_AUDIT_RECORDS {
+            self.audit_sealed = true;
+        }
         self.next_audit_sequence = next_audit_sequence;
         result
     }
@@ -1650,11 +1660,58 @@ impl Kernel {
         Some(KernelReply::TaskFaulted(caller_task_id))
     }
 
+    /// Contain a user exception after the append-only ledger has failed its
+    /// integrity check.  This is an internal safety transition, not a
+    /// capability operation; it deliberately emits no event and performs no
+    /// ledger repair, while ensuring CPL3 cannot resume after a fault.
+    pub fn contain_fault_after_audit_integrity_failure(
+        &mut self,
+        caller_task_id: TaskId,
+        fault_code: i32,
+    ) -> Option<KernelReply> {
+        if self.audit_integrity_check() {
+            return None;
+        }
+        let target_slot = self.task_slot(caller_task_id)?;
+        let mut target = self.tasks[target_slot]?;
+        if target.id == ROOT_TASK_ID
+            || !matches!(target.state, TaskState::Ready | TaskState::Running)
+        {
+            return None;
+        }
+        target.state = TaskState::Faulted;
+        target.exit_code = Some(fault_code);
+        self.tasks[target_slot] = Some(target);
+        self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
+        self.sleep_deadlines[target_slot] = None;
+        self.wake_waiting_parent(caller_task_id);
+        Some(KernelReply::TaskFaulted(caller_task_id))
+    }
+
     /// Resume a scheduler-ready task after the ledger has sealed. Scheduling
     /// is a kernel-internal transition and must not deadlock merely because a
     /// user-visible StartTask audit event can no longer be appended.
     pub fn start_task_after_audit_full(&mut self, task_id: TaskId) -> Option<KernelReply> {
         if !self.audit_sealed {
+            return None;
+        }
+        let target_slot = self.task_slot(task_id)?;
+        let mut target = self.tasks[target_slot]?;
+        if target.state != TaskState::Ready {
+            return None;
+        }
+        target.state = TaskState::Running;
+        self.tasks[target_slot] = Some(target);
+        Some(KernelReply::TaskStarted(task_id))
+    }
+
+    /// Start a ready task after integrity failure without appending an event;
+    /// this is an internal scheduler transition and never repairs the ledger.
+    pub fn start_task_after_audit_integrity_failure(
+        &mut self,
+        task_id: TaskId,
+    ) -> Option<KernelReply> {
+        if self.audit_integrity_check() {
             return None;
         }
         let target_slot = self.task_slot(task_id)?;
@@ -1706,6 +1763,9 @@ impl Kernel {
         if self.audit_count == 0 || self.audit_count > MAX_AUDIT_RECORDS {
             return false;
         }
+        if self.audit_sealed != (self.audit_count == MAX_AUDIT_RECORDS) {
+            return false;
+        }
         let mut previous_tag = 0;
         for index in 0..self.audit_count {
             let Some(record) = self.audit[index] else {
@@ -1726,6 +1786,21 @@ impl Kernel {
         self.audit_sealed
     }
 
+    /// Corrupt one audit field for the dedicated integrity-tamper boot test.
+    /// This is not reachable through dispatch or any syscall ABI; production
+    /// callers must never invoke it.
+    #[doc(hidden)]
+    pub fn audit_integrity_test_corrupt_outcome(&mut self) -> bool {
+        let Some(record) = self.audit.get_mut(1).and_then(Option::as_mut) else {
+            return false;
+        };
+        record.outcome = match record.outcome {
+            Outcome::Success => Outcome::Denied,
+            _ => Outcome::Success,
+        };
+        true
+    }
+
     fn principal_record(&self, principal_id: PrincipalId) -> Option<PrincipalRecord> {
         self.principals
             .iter()
@@ -1743,7 +1818,6 @@ impl Kernel {
     fn task_count(&self) -> usize {
         self.task_count
     }
-
 }
 
 #[cfg(test)]
@@ -4142,6 +4216,111 @@ mod tests {
                 !kernel.audit_integrity_check(),
                 "mutation {mutation} escaped"
             );
+        }
+    }
+
+    #[test]
+    fn audit_integrity_tamper_is_fail_closed_and_side_effect_free() {
+        for mutation in 0..12 {
+            let mut kernel = Kernel::boot();
+            let task = create_running_skill(&mut kernel);
+            let handle = match dispatch_root(
+                &mut kernel,
+                Syscall::IssueCapabilityWithLifetime {
+                    task_id: task,
+                    namespace: NamespaceId::from_raw(1).unwrap(),
+                    resource: 0xCAFE,
+                    rights: CapabilityRights::from_bits(1),
+                    remaining_uses: 2,
+                    expires_at_step: None,
+                    parent: None,
+                },
+            )
+            .unwrap()
+            {
+                KernelReply::CapabilityIssued(handle) => handle,
+                other => panic!("unexpected capability issue reply: {other:?}"),
+            };
+            assert!(kernel.audit_integrity_check());
+            let count_before = kernel.audit_count;
+            let contract_before = kernel.agent_contract;
+            let tasks_before = kernel.tasks;
+
+            match mutation {
+                0 => kernel.audit[0].as_mut().unwrap().sequence += 1,
+                1 => kernel.audit[0].as_mut().unwrap().integrity_tag ^= 1,
+                2 => kernel.audit[1].as_mut().unwrap().actor_task = None,
+                3 => kernel.audit[1].as_mut().unwrap().target_capability = Some(handle),
+                4 => kernel.audit[1].as_mut().unwrap().reason = Some(AuditReason::NoAuthority),
+                5 => kernel.audit[1].as_mut().unwrap().outcome = Outcome::Denied,
+                6 => kernel.audit[1].as_mut().unwrap().integrity_tag ^= 1,
+                7 => kernel.audit[2].as_mut().unwrap().sequence += 1,
+                8 => kernel.audit.swap(1, 2),
+                9 => kernel.audit[count_before] = kernel.audit[0],
+                10 => kernel.audit_count = MAX_AUDIT_RECORDS + 1,
+                11 => kernel.audit_sealed = true,
+                _ => unreachable!(),
+            }
+            assert!(
+                !kernel.audit_integrity_check(),
+                "mutation {mutation} escaped"
+            );
+            let tampered_audit = kernel.audit;
+            let tampered_count = kernel.audit_count;
+            let tampered_sequence = kernel.next_audit_sequence;
+            let tampered_sealed = kernel.audit_sealed;
+
+            for _ in 0..2 {
+                let calls = [
+                    (
+                        task,
+                        Syscall::ConsumeCapability {
+                            handle,
+                            required: CapabilityRights::from_bits(1),
+                            io_bytes: 1,
+                        },
+                    ),
+                    (
+                        ROOT_TASK_ID,
+                        Syscall::ConsumeCapability {
+                            handle,
+                            required: CapabilityRights::from_bits(1),
+                            io_bytes: 1,
+                        },
+                    ),
+                    (
+                        task,
+                        Syscall::ConsumeCapability {
+                            handle: CapabilityHandle::from_raw(99).unwrap(),
+                            required: CapabilityRights::from_bits(1),
+                            io_bytes: 1,
+                        },
+                    ),
+                    (
+                        task,
+                        Syscall::DelegateCapability {
+                            target_task: ROOT_TASK_ID,
+                            parent: handle,
+                            rights: CapabilityRights::from_bits(1),
+                            remaining_uses: 1,
+                        },
+                    ),
+                    (task, Syscall::RevokeCapability { handle }),
+                    (task, Syscall::DeleteCapability { handle }),
+                ];
+                for (caller, call) in calls {
+                    assert_eq!(
+                        kernel.dispatch(SyscallContext::from_kernel_current_task(caller), call),
+                        Err(KernelError::InvalidTaskState)
+                    );
+                    assert_eq!(kernel.agent_contract, contract_before);
+                    assert_eq!(kernel.tasks, tasks_before);
+                    assert_eq!(kernel.audit, tampered_audit);
+                    assert_eq!(kernel.audit_count, tampered_count);
+                    assert_eq!(kernel.next_audit_sequence, tampered_sequence);
+                    assert_eq!(kernel.audit_sealed, tampered_sealed);
+                }
+            }
         }
     }
 
