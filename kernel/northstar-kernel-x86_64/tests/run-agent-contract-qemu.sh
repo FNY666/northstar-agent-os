@@ -54,8 +54,16 @@ NORTHSTAR_AGENT_CONTRACT_DESCENDANT_REVOKED_DENIED task=3 handle=6 parent=5 fail
 NORTHSTAR_AGENT_CONTRACT_DELETE_CHILD_SURVIVED task=3 handle=8 deleted_parent=7 trap=int80
 NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=2 reason=root_admin_only fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=3 reason=root_admin_only fail_closed=1 trap=int80
-NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=2 reason=unknown_handle fail_closed=1 trap=int80
-NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=3 reason=unknown_handle fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=2 target_task=3 parent=99 outcome=not_found reason=invalid_handle fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=3 target_task=2 parent=99 outcome=not_found reason=invalid_handle fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELEGATE_OK actor=3 target_task=2 parent=2 child=9 outcome=success reason=none trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=3 target_task=2 parent=3 outcome=denied reason=expired fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=3 target_task=2 parent=4 outcome=denied reason=revoked fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=3 target_task=2 parent=7 outcome=not_found reason=deleted fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=2 target_task=3 parent=1 outcome=denied reason=exhausted fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_CONSUME_DENIED actor=3 target=99 outcome=not_found reason=invalid_handle fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_AUDIT_MATRIX_OK actor_delegate=3 target_task=2 target_delegate=9 actor_consume=3 target_consume=2
+NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80
 NORTHSTAR_TASK_EXITED task=2
 NORTHSTAR_TASK_EXITED task=3'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do

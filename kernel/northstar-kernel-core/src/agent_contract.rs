@@ -104,6 +104,8 @@ impl BudgetRecord {
 pub(crate) struct AgentContract {
     namespaces: [Option<NamespaceRecord>; MAX_NAMESPACES],
     capabilities: [Option<CapabilityRecord>; MAX_CAPABILITIES],
+    deleted_handles: [Option<CapabilityHandle>; MAX_CAPABILITIES],
+    deleted_count: usize,
     task_namespaces: [NamespaceId; MAX_TASKS],
     budgets: [BudgetRecord; MAX_TASKS],
     next_namespace: u32,
@@ -121,6 +123,8 @@ impl AgentContract {
         Self {
             namespaces,
             capabilities: [None; MAX_CAPABILITIES],
+            deleted_handles: [None; MAX_CAPABILITIES],
+            deleted_count: 0,
             task_namespaces: [ROOT_NAMESPACE_ID; MAX_TASKS],
             budgets: [BudgetRecord::DEFAULT; MAX_TASKS],
             next_namespace: 2,
@@ -362,6 +366,13 @@ impl AgentContract {
             .find(|record| record.handle == handle)
     }
 
+    pub fn was_deleted(&self, handle: CapabilityHandle) -> bool {
+        self.deleted_handles
+            .iter()
+            .flatten()
+            .any(|deleted| *deleted == handle)
+    }
+
     pub fn delete_capability(&mut self, handle: CapabilityHandle) -> Result<(), KernelError> {
         let slot = self
             .capabilities
@@ -369,6 +380,8 @@ impl AgentContract {
             .position(|record| record.is_some_and(|record| record.handle == handle))
             .ok_or(KernelError::CapabilityNotFound)?;
         self.capabilities[slot] = None;
+        self.deleted_handles[self.deleted_count % MAX_CAPABILITIES] = Some(handle);
+        self.deleted_count += 1;
         Ok(())
     }
 

@@ -11,8 +11,7 @@ use core::slice::from_raw_parts;
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
 #[cfg(all(
     not(northstar_timer_preemption_test),
-    not(northstar_user_fault_test),
-    not(northstar_agent_contract_test)
+    not(northstar_user_fault_test)
 ))]
 use northstar_kernel_core::AuditRecord;
 #[cfg(northstar_agent_contract_test)]
@@ -3776,6 +3775,26 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_test)]
+        (1, 74) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_OK actor=3 target_task=2 parent=2 child=9 outcome=success reason=none trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 75) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=3 target_task=2 parent=3 outcome=denied reason=expired fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 76) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=3 target_task=2 parent=4 outcome=denied reason=revoked fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 77) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=3 target_task=2 parent=7 outcome=not_found reason=deleted fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
         (0, 67) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_ONE_SHOT_DENIED task=2 handle=1 reason=exhausted fail_closed=1 trap=int80\r\n");
             0
@@ -3822,12 +3841,22 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         }
         #[cfg(northstar_agent_contract_test)]
         (0, 62) => {
-            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=2 reason=unknown_handle fail_closed=1 trap=int80\r\n");
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=2 target_task=3 parent=99 outcome=not_found reason=invalid_handle fail_closed=1 trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_test)]
         (1, 62) => {
-            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED task=3 reason=unknown_handle fail_closed=1 trap=int80\r\n");
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=3 target_task=2 parent=99 outcome=not_found reason=invalid_handle fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (0, 78) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=2 target_task=3 parent=1 outcome=denied reason=exhausted fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_test)]
+        (1, 79) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_CONSUME_DENIED actor=3 target=99 outcome=not_found reason=invalid_handle fail_closed=1 trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_test)]
@@ -5421,6 +5450,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let task_b = kernel.task_record(tasks[1].task_id);
     let audit_event = |operation: Operation,
                        actor: TaskId,
+                       target_task: Option<TaskId>,
                        capability: u32,
                        outcome: Outcome,
                        reason: Option<AuditReason>| {
@@ -5429,6 +5459,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
             .find(|event| {
                 event.operation == operation
                     && event.actor_task == Some(actor)
+                    && event.target_task == target_task
                     && event.target_capability.map(|handle| handle.get()) == Some(capability)
                     && event.outcome == outcome
                     && event.reason == reason
@@ -5437,6 +5468,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let root_delete = audit_event(
         Operation::DeleteCapability,
         ROOT_TASK_ID,
+        None,
         7,
         Outcome::Success,
         None,
@@ -5444,6 +5476,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let descendant_denied = audit_event(
         Operation::ConsumeCapability,
         tasks[1].task_id,
+        None,
         6,
         Outcome::Denied,
         Some(AuditReason::CapabilityRevoked),
@@ -5451,22 +5484,205 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let unauthorized_delete = audit_event(
         Operation::DeleteCapability,
         tasks[0].task_id,
+        None,
         7,
         Outcome::Denied,
         Some(AuditReason::NoAuthority),
     );
-    let audit_ordered = root_delete
-        .zip(descendant_denied)
-        .zip(unauthorized_delete)
-        .is_some_and(|((root, descendant), denied)| {
-            root.sequence < descendant.sequence && descendant.sequence < denied.sequence
+    let task2_consume_success = audit_event(
+        Operation::ConsumeCapability,
+        tasks[0].task_id,
+        None,
+        1,
+        Outcome::Success,
+        None,
+    );
+    let task2_consume_exhausted = audit_event(
+        Operation::ConsumeCapability,
+        tasks[0].task_id,
+        None,
+        1,
+        Outcome::Denied,
+        Some(AuditReason::CapabilityExhausted),
+    );
+    let delegate_success = audit_event(
+        Operation::DelegateCapability,
+        tasks[1].task_id,
+        Some(tasks[0].task_id),
+        9,
+        Outcome::Success,
+        None,
+    );
+    let delegate_expired = audit_event(
+        Operation::DelegateCapability,
+        tasks[1].task_id,
+        Some(tasks[0].task_id),
+        3,
+        Outcome::Denied,
+        Some(AuditReason::CapabilityExpired),
+    );
+    let delegate_revoked = audit_event(
+        Operation::DelegateCapability,
+        tasks[1].task_id,
+        Some(tasks[0].task_id),
+        4,
+        Outcome::Denied,
+        Some(AuditReason::CapabilityRevoked),
+    );
+    let delegate_deleted = audit_event(
+        Operation::DelegateCapability,
+        tasks[1].task_id,
+        Some(tasks[0].task_id),
+        7,
+        Outcome::NotFound,
+        Some(AuditReason::CapabilityDeleted),
+    );
+    let delegate_invalid = audit_event(
+        Operation::DelegateCapability,
+        tasks[1].task_id,
+        Some(tasks[0].task_id),
+        99,
+        Outcome::NotFound,
+        Some(AuditReason::InvalidCapability),
+    );
+    let delegate_exhausted = audit_event(
+        Operation::DelegateCapability,
+        tasks[0].task_id,
+        Some(tasks[1].task_id),
+        1,
+        Outcome::Denied,
+        Some(AuditReason::CapabilityExhausted),
+    );
+    let consume_success = audit_event(
+        Operation::ConsumeCapability,
+        tasks[1].task_id,
+        None,
+        2,
+        Outcome::Success,
+        None,
+    );
+    let consume_expired = audit_event(
+        Operation::ConsumeCapability,
+        tasks[1].task_id,
+        None,
+        3,
+        Outcome::Denied,
+        Some(AuditReason::CapabilityExpired),
+    );
+    let consume_revoked = audit_event(
+        Operation::ConsumeCapability,
+        tasks[1].task_id,
+        None,
+        4,
+        Outcome::Denied,
+        Some(AuditReason::CapabilityRevoked),
+    );
+    let consume_deleted = audit_event(
+        Operation::ConsumeCapability,
+        tasks[0].task_id,
+        None,
+        7,
+        Outcome::NotFound,
+        Some(AuditReason::CapabilityDeleted),
+    );
+    let consume_exhausted = audit_event(
+        Operation::ConsumeCapability,
+        tasks[0].task_id,
+        None,
+        1,
+        Outcome::Denied,
+        Some(AuditReason::CapabilityExhausted),
+    );
+    let consume_invalid = audit_event(
+        Operation::ConsumeCapability,
+        tasks[1].task_id,
+        None,
+        99,
+        Outcome::NotFound,
+        Some(AuditReason::InvalidCapability),
+    );
+    let matrix = [
+        root_delete,
+        descendant_denied,
+        unauthorized_delete,
+        delegate_success,
+        delegate_expired,
+        delegate_revoked,
+        delegate_deleted,
+        delegate_invalid,
+        delegate_exhausted,
+        consume_success,
+        consume_expired,
+        consume_revoked,
+        consume_deleted,
+        consume_exhausted,
+        consume_invalid,
+    ];
+    let ordered = |events: &[Option<AuditRecord>]| {
+        events.iter().all(Option::is_some)
+            && events
+                .windows(2)
+                .all(|window| window[0].unwrap().sequence < window[1].unwrap().sequence)
+    };
+    let unique = matrix.iter().enumerate().all(|(index, event)| {
+        event.is_some()
+            && matrix[index + 1..]
+                .iter()
+                .all(|other| other.is_some() && event.unwrap().sequence != other.unwrap().sequence)
+    });
+    let audit_ordered = unique
+        && ordered(&[
+            consume_success,
+            delegate_success,
+            delegate_expired,
+            delegate_revoked,
+            delegate_deleted,
+            consume_expired,
+            consume_revoked,
+            descendant_denied,
+            delegate_invalid,
+            consume_invalid,
+        ])
+        && ordered(&[
+            task2_consume_success,
+            task2_consume_exhausted,
+            delegate_exhausted,
+            consume_deleted,
+            unauthorized_delete,
+        ])
+        && root_delete
+            .zip(descendant_denied)
+            .zip(unauthorized_delete)
+            .is_some_and(|((root, descendant), denied)| {
+                root.sequence < descendant.sequence && descendant.sequence < denied.sequence
+            })
+        && (1..kernel.audit_count()).all(|index| {
+            kernel
+                .audit_record(index - 1)
+                .zip(kernel.audit_record(index))
+                .is_some_and(|(previous, current)| previous.sequence + 1 == current.sequence)
         });
     let both_exited = task_a.is_some_and(|task| task.state == TaskState::Exited)
         && task_b.is_some_and(|task| task.state == TaskState::Exited)
         && audit_ordered;
     if both_exited {
+        let delegate_success = delegate_success.unwrap();
+        let consume_success = consume_success.unwrap();
+        let delegate_expired = delegate_expired.unwrap();
+        let consume_invalid = consume_invalid.unwrap();
         serial_write(
-            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_fail_closed=1 trap=int80\r\n",
+            b"NORTHSTAR_AGENT_CONTRACT_AUDIT_MATRIX_OK actor_delegate=3 target_task=2 target_delegate=9 actor_consume=3 target_consume=2 delegate_success_seq=",
+        );
+        serial_write_u32(delegate_success.sequence as u32);
+        serial_write(b" consume_success_seq=");
+        serial_write_u32(consume_success.sequence as u32);
+        serial_write(b" delegate_expired_seq=");
+        serial_write_u32(delegate_expired.sequence as u32);
+        serial_write(b" consume_invalid_seq=");
+        serial_write_u32(consume_invalid.sequence as u32);
+        serial_write(b" ordered=1 no_side_effect_denials=1 trap=int80\r\n");
+        serial_write(
+            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80\r\n",
         );
         exit_qemu(0x10);
     }

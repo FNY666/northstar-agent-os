@@ -53,6 +53,19 @@ user_entry:
     movq $67, %rdi
     int $0x80
 
+    /* SYS_DELEGATE_CAPABILITY=28: exhausted one-shot parent must not delegate. */
+    movq $28, %rax
+    movq $3, %rdi
+    movq $1, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $78, %rdi
+    int $0x80
+
     /* SYS_CONSUME_CAPABILITY=24: deleted target handle 7 is gone. */
     movq $24, %rax
     movq $7, %rdi

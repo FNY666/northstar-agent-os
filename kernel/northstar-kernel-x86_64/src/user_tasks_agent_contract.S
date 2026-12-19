@@ -48,6 +48,56 @@ user_b_image_start:
     movq $64, %rdi
     int $0x80
 
+    /* SYS_DELEGATE_CAPABILITY=28: valid parent creates child handle 9 for task 2. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $2, %rsi
+    movq $1, %rdx
+    movq $4294967295, %rcx
+    int $0x80
+    cmpq $9, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $74, %rdi
+    int $0x80
+
+    /* Delegate denial reasons: expired, revoked, and deleted parents. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $3, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $75, %rdi
+    int $0x80
+
+    movq $28, %rax
+    movq $2, %rdi
+    movq $4, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $76, %rdi
+    int $0x80
+
+    movq $28, %rax
+    movq $2, %rdi
+    movq $7, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-3, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $77, %rdi
+    int $0x80
+
     /* Handle 3 expires at the first logical step and is denied. */
     movq $24, %rax
     movq $3, %rdi
@@ -121,6 +171,18 @@ user_b_image_start:
     /* SYS_REPORT=1, marker 62: delegation could not forge authority. */
     movq $1, %rax
     movq $62, %rdi
+    int $0x80
+
+    /* SYS_CONSUME_CAPABILITY=24: unissued handle is invalid, not deleted. */
+    movq $24, %rax
+    movq $99, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-3, %rax
+    jne agent_contract_fail
+    movq $1, %rax
+    movq $79, %rdi
     int $0x80
 
     movq $3, %rax
