@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog"]
 
 
 def capability_matrix():
@@ -378,6 +378,10 @@ def verify():
     checks["asset_dedup_scope"] = ai.build(["a","a","b"],{"a"})==["a"]
     checks["asset_empty"] = ai.build([],{"a"})==[]
     checks["asset_out_blocked"] = ai.build(["b"],{"a"})==[]
+    import attack_catalog as ac
+    checks["catalog_30plus"] = ac.count()>=30
+    checks["catalog_has_sqli"] = ac.has("sqli")
+    checks["catalog_no_fake"] = not ac.has("nonexistent_xyz")
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
