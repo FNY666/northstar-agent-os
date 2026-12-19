@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor"]
 
 
 def capability_matrix():
@@ -394,6 +394,10 @@ def verify():
     checks["param_dedup"] = pm.candidates(["id","id","q"])==["id","q"]
     checks["param_empty"] = pm.candidates([])==[]
     checks["param_blank"] = pm.candidates([""])==[]
+    import browser_executor as be
+    checks["browser_pack_ready"] = be.pack("http://127.0.0.1:3000","x")["status"]=="ready"
+    checks["browser_pack_owed"] = be.pack("","x")["status"]=="owed"
+    checks["browser_steps"] = len(be.pack("u","p")["steps"])==3
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
