@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity"]
 
 
 def capability_matrix():
@@ -354,6 +354,10 @@ def verify():
     checks["dedup_new"] = fd.check(f,set())=="new"
     checks["dedup_dup"] = fd.check(f,{("a","xss","/s")})=="duplicate"
     checks["dedup_owed"] = fd.check({},set()).startswith("owed")
+    import severity as sev
+    checks["severity_critical"] = sev.rate(5,4)=="critical"
+    checks["severity_low"] = sev.rate(1,1)=="low"
+    checks["severity_owed"] = sev.rate(None,3)=="owed"
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
