@@ -42,3 +42,12 @@ PLAYS.update({
  "Tianji Session": ("session_leak", "session"),
  "Tianji Products": ("unauth_products", "products"),
 })
+
+# Juice auth plays
+PLAYS.update({
+ "Login Bender": ("sqli_login", "token"),
+ "Login MC SafeSearch": ("weak_password", "token"),
+ "Reset Bender Password": ("password_reset", "token"),
+ "Reset Jim Password": ("password_reset", "token"),
+ "Reset Bjoern Password": ("password_reset", "token"),
+})
