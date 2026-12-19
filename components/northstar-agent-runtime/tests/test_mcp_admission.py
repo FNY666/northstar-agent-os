@@ -178,6 +178,68 @@ class ScannerTests(unittest.TestCase):
                     {f.rule for f in findings},
                 )
 
+    def test_mcp_filesystem_symlink_move_review_is_exact_pin_only(self):
+        rule = "MCP_SERVER_FILESYSTEM_SYMLINK_MOVE_REVIEW"
+        findings = scan_server(
+            "files",
+            {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem@2.5.0", "/workspace"],
+            },
+        )
+        hits = [finding for finding in findings if finding.rule == rule]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].severity, "high")
+        self.assertIn("issue #5976", hits[0].message)
+        self.assertIn("v2.9.0 released source", hits[0].message)
+        self.assertIn("not a published security advisory", hits[0].recommendation)
+
+        # The issue has no published affected range or fixed version. Do not
+        # infer either for other pins or for an unpinned selector.
+        for package_spec in (
+            "@modelcontextprotocol/server-filesystem@2.4.3",
+            "@modelcontextprotocol/server-filesystem@2.5.1",
+            "@modelcontextprotocol/server-filesystem",
+            "@modelcontextprotocol/server-filesystem@^2.5.0",
+        ):
+            with self.subTest(package_spec=package_spec):
+                findings = scan_server(
+                    "files",
+                    {"command": "npx", "args": ["-y", package_spec, "/workspace"]},
+                )
+                self.assertNotIn(rule, {finding.rule for finding in findings})
+
+    def test_mcp_filesystem_symlink_move_review_tightens_to_auth_and_is_ledgered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            write_config(
+                workspace,
+                ".mcp.json",
+                {
+                    "files": {
+                        "command": "npx",
+                        "args": [
+                            "-y",
+                            "@modelcontextprotocol/server-filesystem@2.5.0",
+                            "/workspace",
+                        ],
+                    }
+                },
+            )
+            report = scan_workspace(workspace)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.worst_for("files"), "high")
+
+            policy = AdmissionPolicy()
+            changes = auto_tighten(policy, workspace, report)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(changes[0].after, AdmissionLevel.auth)
+            self.assertEqual(changes[0].entry.decision, "applied")
+            self.assertEqual(policy.level_for("files"), AdmissionLevel.auth)
+            self.assertTrue(
+                verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0]
+            )
+
     def test_mcp_server_git_critical_advisories_match_exact_affected_pypi_pins(self):
         advisories = (
             "GHSA-3r4g-w7c3-fqrx",
