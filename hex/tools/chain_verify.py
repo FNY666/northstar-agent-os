@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine"]
 
 
 def capability_matrix():
@@ -390,6 +390,10 @@ def verify():
     checks["endpoint_api"] = ee.extract(["/api/x","/api/x","/other"])==["/api/x"]
     checks["endpoint_rest"] = ee.extract(["/rest/y"])==["/rest/y"]
     checks["endpoint_empty"] = ee.extract([])==[]
+    import param_mine as pm
+    checks["param_dedup"] = pm.candidates(["id","id","q"])==["id","q"]
+    checks["param_empty"] = pm.candidates([])==[]
+    checks["param_blank"] = pm.candidates([""])==[]
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
