@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check", "jwt_check", "cache_check", "rag_poison_check", "oauth_check"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check", "jwt_check", "cache_check", "rag_poison_check", "oauth_check", "cicd_check"]
 
 
 def capability_matrix():
@@ -416,6 +416,9 @@ def verify():
     import oauth_check as oc
     checks["oauth_redirect_hit"] = oc.judge(False,True)=="hit"
     checks["oauth_ok_miss"] = oc.judge(True,True)=="miss"
+    import cicd_check as cic
+    checks["cicd_hit"] = cic.judge(True,True)=="hit"
+    checks["cicd_miss"] = cic.judge(False,True)=="miss"
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
