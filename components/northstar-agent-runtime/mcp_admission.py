@@ -559,8 +559,9 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                         ),
                         recommendation=(
                             "Keep operator approval enabled and avoid move_file when the source may "
-                            "be a symlink. This is a review warning for the exact reported pin, not "
-                            "a published security advisory or a fixed-version claim."
+                            "be a symlink for this exact reported pin. Upstream merged a fix into v2/main; "
+                            "release PR #6003 proposes 2.6.0 but has not published it yet. This is not a "
+                            "published security advisory or an inferred version range."
                         ),
                     )
                 )

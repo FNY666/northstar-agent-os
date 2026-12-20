@@ -218,6 +218,8 @@ class ScannerTests(unittest.TestCase):
             "@modelcontextprotocol/server-filesystem@2026.8.30",
             "@modelcontextprotocol/server-filesystem@2.4.4",
             "@modelcontextprotocol/server-filesystem@2.5.1",
+            # The v2/main fix is merged, but the 2.6.0 release PR is still pending.
+            "@modelcontextprotocol/server-filesystem@2.6.0",
             "@modelcontextprotocol/server-filesystem",
             "@modelcontextprotocol/server-filesystem@^2.5.0",
         ):
