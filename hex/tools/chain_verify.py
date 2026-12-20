@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check", "jwt_check", "cache_check", "rag_poison_check", "oauth_check", "cicd_check", "saml_check", "smuggling_check", "mobile_check", "ssrf_check", "xxe_check", "platform_reader", "ssti_check", "idor_check"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check", "jwt_check", "cache_check", "rag_poison_check", "oauth_check", "cicd_check", "saml_check", "smuggling_check", "mobile_check", "ssrf_check", "xxe_check", "platform_reader", "ssti_check", "idor_check", "upload_check"]
 
 
 def capability_matrix():
@@ -444,6 +444,9 @@ def verify():
     import idor_check as ic
     checks["idor_hit"] = ic.judge(True)=="hit"
     checks["idor_miss"] = ic.judge(False)=="miss"
+    import upload_check as uc
+    checks["upload_hit"] = uc.judge(True)=="hit"
+    checks["upload_miss"] = uc.judge(False)=="miss"
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
