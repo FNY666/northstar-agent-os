@@ -7,3 +7,8 @@ def read(channel,backends):
         r=b(channel)
         if r: return r
     return None
+
+
+def douyin_parse(url):
+    if "douyin.com" not in url: return {"status":"owed"}
+    return {"status":"ready","url":url,"fields":["title","author","download"]}
