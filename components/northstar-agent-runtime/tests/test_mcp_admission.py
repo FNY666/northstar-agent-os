@@ -178,26 +178,45 @@ class ScannerTests(unittest.TestCase):
                     {f.rule for f in findings},
                 )
 
-    def test_mcp_filesystem_symlink_move_review_is_exact_pin_only(self):
+    def test_mcp_filesystem_symlink_move_review_matches_reported_pins_only(self):
         rule = "MCP_SERVER_FILESYSTEM_SYMLINK_MOVE_REVIEW"
-        findings = scan_server(
-            "files",
-            {
-                "command": "npx",
-                "args": ["-y", "@modelcontextprotocol/server-filesystem@2.5.0", "/workspace"],
-            },
+        reported_pins = (
+                "@modelcontextprotocol/server-filesystem@0.6.2",
+                "@modelcontextprotocol/server-filesystem@2025.3.28",
+                "@modelcontextprotocol/server-filesystem@2025.7.1",
+                "@modelcontextprotocol/server-filesystem@2025.8.21",
+                "@modelcontextprotocol/server-filesystem@2025.11.25",
+                "@modelcontextprotocol/server-filesystem@2025.12.18",
+                "@modelcontextprotocol/server-filesystem@2026.1.14",
+                "@modelcontextprotocol/server-filesystem@2026.8.31",
+                "@modelcontextprotocol/server-filesystem@2.0.0",
+                "@modelcontextprotocol/server-filesystem@2.2.0",
+                "@modelcontextprotocol/server-filesystem@2.3.0",
+                "@modelcontextprotocol/server-filesystem@2.4.3",
+                "@modelcontextprotocol/server-filesystem@2.5.0",
         )
-        hits = [finding for finding in findings if finding.rule == rule]
-        self.assertEqual(len(hits), 1)
-        self.assertEqual(hits[0].severity, "high")
-        self.assertIn("issue #5976", hits[0].message)
-        self.assertIn("v2.9.0 released source", hits[0].message)
-        self.assertIn("not a published security advisory", hits[0].recommendation)
+        for package_spec in reported_pins:
+            with self.subTest(package_spec=package_spec):
+                findings = scan_server(
+                    "files",
+                    {
+                        "command": "npx",
+                        "args": ["-y", package_spec, "/workspace"],
+                    },
+                )
+                hits = [finding for finding in findings if finding.rule == rule]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].severity, "high")
+                self.assertIn("issue #5976", hits[0].message)
+                self.assertIn("v2.9.0 released source", hits[0].message)
+                self.assertIn("not a published security advisory", hits[0].recommendation)
 
-        # The issue has no published affected range or fixed version. Do not
-        # infer either for other pins or for an unpinned selector.
+        # The report reproduces these exact pins, not a continuous range.
+        # Keep adjacent/intermediate and unpinned selectors outside the finding.
         for package_spec in (
-            "@modelcontextprotocol/server-filesystem@2.4.3",
+            "@modelcontextprotocol/server-filesystem@2025.3.29",
+            "@modelcontextprotocol/server-filesystem@2026.8.30",
+            "@modelcontextprotocol/server-filesystem@2.4.4",
             "@modelcontextprotocol/server-filesystem@2.5.1",
             "@modelcontextprotocol/server-filesystem",
             "@modelcontextprotocol/server-filesystem@^2.5.0",

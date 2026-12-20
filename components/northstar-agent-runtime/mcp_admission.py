@@ -163,10 +163,24 @@ MCP_SERVER_GIT_CRITICAL_ADVISORIES: tuple[str, ...] = (
     "GHSA-xg98-h8vw-5545",
 )
 
-#: Exact published npm pin whose released source matches the symlink-source
-#: move behavior reported in upstream issue #5976. This is a review marker for
-#: that pin only, not a claim about other versions or a published advisory.
-MCP_SERVER_FILESYSTEM_SYMLINK_MOVE_REVIEW_VERSION = "2.5.0"
+#: Exact npm pins independently reproduced in upstream issue #5976.
+#: Keep the set exact: the report tests these pins but establishes no range
+#: for intermediate, adjacent, or future versions.
+MCP_SERVER_FILESYSTEM_SYMLINK_MOVE_REVIEW_VERSIONS: tuple[str, ...] = (
+    "0.6.2",
+    "2025.3.28",
+    "2025.7.1",
+    "2025.8.21",
+    "2025.11.25",
+    "2025.12.18",
+    "2026.1.14",
+    "2026.8.31",
+    "2.0.0",
+    "2.2.0",
+    "2.3.0",
+    "2.4.3",
+    "2.5.0",
+)
 
 #: The latest published and reviewed mcp-server-git release. Future exact date
 #: pins get a high-severity review finding while the upstream v2/main line has
@@ -438,11 +452,11 @@ def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
 
 
 def _mcp_server_filesystem_needs_symlink_move_review(spec: _PackageSpec) -> bool:
-    """Whether an exact pin matches the upstream release tied to issue #5976."""
+    """Whether an exact pin was reproduced in upstream issue #5976."""
     return (
         spec.ecosystem == "npm"
         and spec.name == "@modelcontextprotocol/server-filesystem"
-        and spec.version == MCP_SERVER_FILESYSTEM_SYMLINK_MOVE_REVIEW_VERSION
+        and spec.version in MCP_SERVER_FILESYSTEM_SYMLINK_MOVE_REVIEW_VERSIONS
     )
 
 

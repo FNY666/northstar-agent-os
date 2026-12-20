@@ -1,17 +1,20 @@
-## Unreleased — review the reported filesystem move symlink behavior
+## Unreleased — review reproduced filesystem symlink move pins
 
 The latest published [MCP Servers v2.9.0 release](https://github.com/modelcontextprotocol/servers/releases/tag/v2.9.0)
 ships `@modelcontextprotocol/server-filesystem` `2.5.0`. Open upstream
 [issue #5976](https://github.com/modelcontextprotocol/servers/issues/5976)
 reports that `move_file` resolves a symlink source to its target, so a move
 can rename the target and leave the source link broken. The same resolution
-path appears in the released `v2.9.0` source.
+path appears in the released `v2.9.0` source. An independent follow-up
+[reproduces the behavior on 13 exact published pins](https://github.com/modelcontextprotocol/servers/issues/5976#issuecomment-7882467266):
+`0.6.2`, `2025.3.28`, `2025.7.1`, `2025.8.21`, `2025.11.25`, `2025.12.18`, `2026.1.14`, `2026.8.31`, `2.0.0`, `2.2.0`, `2.3.0`, `2.4.3`, `2.5.0`.
 
-Northstar now emits a separate high-severity review finding for the exact
-`2.5.0` pin. The issue is not a published security advisory and states no
-fixed version or affected range, so the finding makes no claims about other
-pins. The existing raise-only gate can tighten this finding to `auth`, with
-the decision recorded in the append-only admission ledger.
+Northstar emits a separate high-severity review finding for those exact pins.
+The upstream issue is not a published security advisory and states no fixed
+version or affected range, so the finding does not infer coverage for adjacent,
+intermediate, or future versions. The existing raise-only gate can tighten
+this finding to `auth`, with the decision recorded in the append-only
+admission ledger.
 
 ## Unreleased — the A07 timing probe measures the work the target did
 
