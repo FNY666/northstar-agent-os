@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check", "jwt_check", "cache_check", "rag_poison_check", "oauth_check", "cicd_check", "saml_check", "smuggling_check", "mobile_check", "ssrf_check", "xxe_check", "platform_reader", "ssti_check", "idor_check", "upload_check", "csrf_check", "lfi_check", "rce_check", "auth_bypass_check", "cors_check", "redirect_check", "graphql_check", "websocket_check", "prototype_check", "race_check", "business_logic_check", "rate_limit_check", "info_disclosure_check", "weak_session_check", "captcha_check", "deserialization_check", "host_header_check", "subdomain_check", "git_leak_check", "backup_check", "api_key_check", "s3_check", "docker_check", "k8s_check", "mfa_check"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check", "jwt_check", "cache_check", "rag_poison_check", "oauth_check", "cicd_check", "saml_check", "smuggling_check", "mobile_check", "ssrf_check", "xxe_check", "platform_reader", "ssti_check", "idor_check", "upload_check", "csrf_check", "lfi_check", "rce_check", "auth_bypass_check", "cors_check", "redirect_check", "graphql_check", "websocket_check", "prototype_check", "race_check", "business_logic_check", "rate_limit_check", "info_disclosure_check", "weak_session_check", "captcha_check", "deserialization_check", "host_header_check", "subdomain_check", "git_leak_check", "backup_check", "api_key_check", "s3_check", "docker_check", "k8s_check", "mfa_check", "password_reset_check"]
 
 
 def capability_matrix():
@@ -522,6 +522,9 @@ def verify():
     import mfa_check as mfc
     checks["mfa_hit"] = mfc.judge(True)=="hit"
     checks["mfa_miss"] = mfc.judge(False)=="miss"
+    import password_reset_check as prc
+    checks["pw_reset_hit"] = prc.judge(True)=="hit"
+    checks["pw_reset_miss"] = prc.judge(False)=="miss"
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
