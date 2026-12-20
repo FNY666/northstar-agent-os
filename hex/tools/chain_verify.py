@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check", "jwt_check", "cache_check", "rag_poison_check", "oauth_check", "cicd_check", "saml_check", "smuggling_check", "mobile_check", "ssrf_check", "xxe_check"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check", "jwt_check", "cache_check", "rag_poison_check", "oauth_check", "cicd_check", "saml_check", "smuggling_check", "mobile_check", "ssrf_check", "xxe_check", "platform_reader"]
 
 
 def capability_matrix():
@@ -434,6 +434,10 @@ def verify():
     import xxe_check as xc
     checks["xxe_hit"] = xc.judge(True)=="hit"
     checks["xxe_miss"] = xc.judge(False)=="miss"
+    import platform_reader as pr
+    checks["platform_channels"] = pr.doctor()["channels"]>=6
+    checks["platform_fallback"] = pr.read("x",[lambda c:None,lambda c:"ok"])=="ok"
+    checks["platform_doctor_live"] = pr.doctor(live=True)["live_test"] is True
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
