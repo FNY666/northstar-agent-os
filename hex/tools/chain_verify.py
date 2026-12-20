@@ -29,7 +29,7 @@ SLICES = ["dual_graph", "retester", "approval_gate", "frontier",
           "range_helpers", "evidence_ledger", "browser_driver",
           "pwn_helpers", "image_helpers", "skill_audit",
           "protocol_helpers", "evidence_refs", "spa_enum", "auth_enum",
-          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check"]
+          "firmware_helpers", "dvwa_plan", "skill_match", "bounty_report", "scope_gate", "finding_dedup", "severity", "bounty_retest", "payout_track", "recon_plan", "matchclass_guard", "asset_inventory", "attack_catalog", "blackbox_recon", "endpoint_enum", "param_mine", "browser_executor", "dvwa_probe", "juice_probe", "crapi_probe", "bola_check", "jwt_check"]
 
 
 def capability_matrix():
@@ -404,6 +404,9 @@ def verify():
     checks["bola_hit"] = bc.judge("a","b",200)=="hit"
     checks["bola_miss"] = bc.judge("a","b",403)=="miss"
     checks["bola_self"] = bc.judge("a","a",200)=="inconclusive"
+    import jwt_check as jc
+    checks["jwt_none_hit"] = jc.judge("none",False)=="hit"
+    checks["jwt_ok_miss"] = jc.judge("HS256",True)=="miss"
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
