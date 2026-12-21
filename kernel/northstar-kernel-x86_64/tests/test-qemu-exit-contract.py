@@ -19,7 +19,7 @@ SHUTDOWN_FLAGS = re.compile(r"(?<![\w-])-no-(?:shutdown|reboot)(?![\w-])")
 
 class QemuExitContractTests(unittest.TestCase):
     def test_every_guest_exit_launcher_maps_the_exit_device(self):
-        self.assertEqual(len(LAUNCHERS), 22)
+        self.assertEqual(len(LAUNCHERS), 23)
         for launcher in LAUNCHERS:
             if launcher.name in ("run-qemu.sh", "run-bios-multistage-qemu.sh"):
                 continue

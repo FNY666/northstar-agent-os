@@ -2100,7 +2100,7 @@ mod tests {
         assert_eq!(denied, 200);
 
         // Prove the attack sequence did not mutate the lineage. Root can
-        // delete the parent, while the existing child remains consumable.
+        // delete the parent, and the existing child is reclaimed with it.
         assert_eq!(
             dispatch_root(&mut kernel, Syscall::DeleteCapability { handle: parent },),
             Ok(KernelReply::CapabilityRevoked(parent))
@@ -2114,7 +2114,7 @@ mod tests {
                     io_bytes: 0,
                 },
             ),
-            Ok(KernelReply::CapabilityConsumed(child))
+            Err(KernelError::CapabilityNotFound)
         );
         let denied_delete_audits = kernel
             .audit_records()
@@ -3460,8 +3460,8 @@ mod tests {
             0
         );
 
-        // Revoke is currently idempotent: the second call has no extra state
-        // effect and still gets its own ordered success audit event.
+        // Revoke is terminal: the second call is a stable denied operation
+        // with no capability state effect.
         let duplicate = issue(&mut kernel, task_a, u32::MAX);
         assert_eq!(
             dispatch_root(&mut kernel, Syscall::RevokeCapability { handle: duplicate }),
@@ -3470,11 +3470,11 @@ mod tests {
         let snapshot = kernel.agent_contract.capability_record(duplicate);
         assert_eq!(
             dispatch_root(&mut kernel, Syscall::RevokeCapability { handle: duplicate }),
-            Ok(KernelReply::CapabilityRevoked(duplicate))
+            Err(KernelError::PermissionDenied)
         );
         assert_eq!(kernel.agent_contract.capability_record(duplicate), snapshot);
         assert_eq!(last(&kernel).operation, Operation::RevokeCapability);
-        assert_eq!(last(&kernel).outcome, Outcome::Success);
+        assert_eq!(last(&kernel).outcome, Outcome::Denied);
 
         let events: std::vec::Vec<_> = kernel.audit_records().collect();
         assert!(

@@ -269,6 +269,9 @@ impl AgentContract {
         if rights.bits() == 0 {
             return Err(KernelError::InvalidCapability);
         }
+        if remaining_uses == 0 {
+            return Err(KernelError::InvalidCapability);
+        }
         if let Some(parent_handle) = parent {
             let parent_record = self
                 .capabilities
@@ -277,6 +280,7 @@ impl AgentContract {
                 .find(|record| record.handle == parent_handle)
                 .ok_or(KernelError::CapabilityNotFound)?;
             if parent_record.revoked
+                || parent_record.remaining_uses == 0
                 || parent_record.namespace != namespace
                 || !parent_record.rights.contains(rights)
                 || parent_record
@@ -325,6 +329,9 @@ impl AgentContract {
         remaining_uses: u32,
         now_step: u64,
     ) -> Result<CapabilityHandle, KernelError> {
+        if remaining_uses == 0 {
+            return Err(KernelError::InvalidCapability);
+        }
         let parent_record = self
             .capabilities
             .iter()
@@ -334,6 +341,7 @@ impl AgentContract {
             .ok_or(KernelError::CapabilityNotFound)?;
         if parent_record.revoked
             || parent_record.owner != caller
+            || parent_record.remaining_uses == 0
             || parent_record
                 .expires_at_step
                 .is_some_and(|expires_at| now_step >= expires_at)
@@ -363,8 +371,9 @@ impl AgentContract {
         Ok(child)
     }
 
-    /// Remove exactly one capability record. Descendants keep their own
-    /// authority and become orphaned lineage records, but remain usable.
+    /// Remove a capability and every descendant in its lineage. Deletion is
+    /// terminal for the whole subtree and records every removed handle in the
+    /// bounded tombstone ring.
     pub fn capability_record(&self, handle: CapabilityHandle) -> Option<CapabilityRecord> {
         self.capabilities
             .iter()
@@ -381,14 +390,49 @@ impl AgentContract {
     }
 
     pub fn delete_capability(&mut self, handle: CapabilityHandle) -> Result<(), KernelError> {
-        let slot = self
+        let root_slot = self
             .capabilities
             .iter()
             .position(|record| record.is_some_and(|record| record.handle == handle))
             .ok_or(KernelError::CapabilityNotFound)?;
-        self.capabilities[slot] = None;
-        self.deleted_handles[self.deleted_count % MAX_CAPABILITIES] = Some(handle);
-        self.deleted_count += 1;
+        if self.capabilities[root_slot].is_some_and(|record| record.revoked) {
+            return Err(KernelError::PermissionDenied);
+        }
+        let mut to_delete = [false; MAX_CAPABILITIES];
+        to_delete[root_slot] = true;
+        loop {
+            let mut changed = false;
+            for index in 0..self.capabilities.len() {
+                if to_delete[index] {
+                    continue;
+                }
+                let Some(candidate) = self.capabilities[index] else {
+                    continue;
+                };
+                let is_descendant = candidate.parent.is_some_and(|parent| {
+                    self.capabilities.iter().enumerate().any(|(ancestor_index, record)| {
+                        to_delete[ancestor_index]
+                            && record.is_some_and(|ancestor| ancestor.handle == parent)
+                    })
+                });
+                if is_descendant {
+                    to_delete[index] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for index in 0..self.capabilities.len() {
+            if !to_delete[index] {
+                continue;
+            }
+            if let Some(record) = self.capabilities[index].take() {
+                self.deleted_handles[self.deleted_count % MAX_CAPABILITIES] = Some(record.handle);
+                self.deleted_count = self.deleted_count.saturating_add(1);
+            }
+        }
         Ok(())
     }
 
@@ -399,6 +443,9 @@ impl AgentContract {
             .flatten()
             .find(|record| record.handle == handle)
             .ok_or(KernelError::CapabilityNotFound)?;
+        if record.revoked {
+            return Err(KernelError::PermissionDenied);
+        }
         record.revoked = true;
         loop {
             let mut changed = false;
@@ -562,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_parent_removes_only_target_and_preserves_child() {
+    fn deleting_parent_cascades_to_child_and_grandchild_but_not_sibling() {
         let mut state = AgentContract::boot(PrincipalId(1));
         state.initialize_task(1, ROOT_NAMESPACE_ID);
         let parent = state
@@ -579,12 +626,28 @@ mod tests {
                 u32::MAX,
             )
             .unwrap();
+        let grandchild = state
+            .issue_capability_with_lineage(
+                TaskId(4), PrincipalId(1), Some(child), ROOT_NAMESPACE_ID, 0xAB,
+                CapabilityRights::READ, u32::MAX,
+            )
+            .unwrap();
+        let sibling = state
+            .issue_capability(TaskId(5), ROOT_NAMESPACE_ID, 0xCD, CapabilityRights::READ)
+            .unwrap();
         state.delete_capability(parent).unwrap();
+        for handle in [parent, child, grandchild] {
+            assert!(state.capability_record(handle).is_none());
+            assert!(state.was_deleted(handle));
+            assert_eq!(
+                state.consume_capability(1, TaskId(3), handle, CapabilityRights::READ, 0, 0),
+                Err(KernelError::CapabilityNotFound)
+            );
+        }
         assert_eq!(
-            state
-                .consume_capability(1, TaskId(3), child, CapabilityRights::READ, 0, 0)
+            state.consume_capability(1, TaskId(5), sibling, CapabilityRights::READ, 0, 0)
                 .map(|record| record.handle),
-            Ok(child)
+            Ok(sibling)
         );
         assert_eq!(
             state.delete_capability(parent),
@@ -615,6 +678,48 @@ mod tests {
         );
         assert_eq!(state.budget_for(1).steps_used, 0);
         assert_eq!(state.budget_for(1).io_used, 0);
+    }
+
+    #[test]
+    fn zero_use_and_exhausted_credentials_cannot_be_issued_or_delegated() {
+        let mut state = AgentContract::boot(PrincipalId(1));
+        assert_eq!(
+            state.issue_capability_with_lineage(
+                TaskId(2), PrincipalId(1), None, ROOT_NAMESPACE_ID, 1,
+                CapabilityRights::READ, 0,
+            ),
+            Err(KernelError::InvalidCapability)
+        );
+        let parent = state
+            .issue_capability_with_lineage(
+                TaskId(2), PrincipalId(1), None, ROOT_NAMESPACE_ID, 1,
+                CapabilityRights::READ, 1,
+            )
+            .unwrap();
+        assert_eq!(
+            state.delegate_capability(
+                TaskId(2), PrincipalId(1), parent, TaskId(3), CapabilityRights::READ, 0, 0,
+            ),
+            Err(KernelError::InvalidCapability)
+        );
+        let child = state
+            .delegate_capability(
+                TaskId(2), PrincipalId(1), parent, TaskId(3), CapabilityRights::READ, 1, 0,
+            )
+            .unwrap();
+        assert_eq!(state.capability_record(parent).unwrap().remaining_uses, 0);
+        assert_eq!(
+            state.delegate_capability(
+                TaskId(2), PrincipalId(1), parent, TaskId(4), CapabilityRights::READ, 1, 0,
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            state.delegate_capability(
+                TaskId(3), PrincipalId(1), child, TaskId(4), CapabilityRights::READ, 0, 0,
+            ),
+            Err(KernelError::InvalidCapability)
+        );
     }
 
     #[test]

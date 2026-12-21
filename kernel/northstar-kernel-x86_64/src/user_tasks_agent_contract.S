@@ -137,13 +137,13 @@ user_b_image_start:
     movq $80, %rdi
     int $0x80
 
-    /* Deleting parent handle 7 preserved child handle 8. */
+    /* Deleting parent handle 7 reclaimed child handle 8 transitively. */
     movq $24, %rax
     movq $8, %rdi
     movq $1, %rsi
     xorq %rdx, %rdx
     int $0x80
-    cmpq $8, %rax
+    cmpq $-3, %rax
     jne agent_contract_fail
     movq $1, %rax
     movq $71, %rdi

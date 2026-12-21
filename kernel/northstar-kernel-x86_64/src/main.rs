@@ -12,6 +12,7 @@ use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, 
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_user_fault_test),
+    not(northstar_agent_contract_lifecycle_test),
     not(northstar_agent_contract_audit_full_test),
     not(northstar_agent_contract_audit_integrity_tamper_test)
 ))]
@@ -27,6 +28,7 @@ use northstar_kernel_core::{
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_agent_contract_test),
+    not(northstar_agent_contract_lifecycle_test),
     not(northstar_agent_contract_audit_full_test),
     not(northstar_agent_contract_audit_integrity_tamper_test)
 ))]
@@ -3876,12 +3878,47 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         }
         #[cfg(northstar_agent_contract_test)]
         (1, 71) => {
-            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELETE_CHILD_SURVIVED task=3 handle=8 deleted_parent=7 trap=int80\r\n");
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_DELETE_CASCADE_DENIED task=3 handle=8 deleted_parent=7 reason=deleted fail_closed=1 trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_test)]
         (1, 66) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=3 reason=root_admin_only fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (0, 90) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_CHILD_OK actor=2 target_task=3 parent=1 child=9 outcome=success remaining_uses=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (0, 91) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_ONE_SHOT_OK actor=2 handle=10 success=1 exhausted=1 zero_side_effects=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 92) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_GRANDCHILD_OK actor=3 target_task=2 parent=9 child=10 outcome=success trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 93) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_WRONG_HOLDER_OK actor=3 handle=10 outcome=denied reason=permission_denied fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 94) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REVOKE_CASCADE_OK actor=3 handle=6 parent=5 outcome=denied reason=revoked fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 95) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELETE_CASCADE_OK actor=3 handle=8 parent=7 outcome=not_found reason=deleted fail_closed=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 96) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_CAPABILITY_LIFECYCLE_OK child=9 grandchild=10 one_shot=1 wrong_holder=1 revoke_cascade=1 delete_cascade=1 duplicate_admin_ops=1 trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_test)]
@@ -5243,6 +5280,7 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     not(northstar_timer_preemption_test),
     not(northstar_user_fault_test),
     not(northstar_agent_contract_test),
+    not(northstar_agent_contract_lifecycle_test),
     not(northstar_agent_contract_audit_full_test),
     not(northstar_agent_contract_audit_integrity_tamper_test)
 ))]
@@ -5523,6 +5561,24 @@ extern "C" fn kernel_schedule_finished() -> ! {
     serial_write_u32(unsafe { addr_of!(OBSERVED_SWITCHES).read() });
     serial_write(b"\r\n");
     serial_write(b"NORTHSTAR_KERNEL_FAIL fat16_process_spawn_final_invariant_check\r\n");
+    exit_qemu(0x11)
+}
+
+#[cfg(northstar_agent_contract_lifecycle_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let kernel = unsafe { kernel_mut() };
+    let both_exited = kernel
+        .task_record(tasks[0].task_id)
+        .is_some_and(|task| task.state == TaskState::Exited && task.exit_code == Some(0))
+        && kernel
+            .task_record(tasks[1].task_id)
+            .is_some_and(|task| task.state == TaskState::Exited && task.exit_code == Some(0));
+    if both_exited && kernel.audit_integrity_check() {
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_lifecycle_final_invariant_check\r\n");
     exit_qemu(0x11)
 }
 
@@ -5840,7 +5896,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         serial_write(b"NORTHSTAR_AGENT_CONTRACT_DIFFERENTIAL_DEEPENED_OK stepwise=1 outcome_reason_target=1 actor_kernel=1 sequence_linearized=1 integrity_chain=1 no_state_change_on_denial=1 trap=int80\r\n");
         serial_write(b"NORTHSTAR_AGENT_CONTRACT_HANDLE_BOUNDARY_OK raw_zero_consume=1 raw_zero_delegate=1 raw_zero_delete=1 typed_zero_rejected=1 tombstone_overflow_core=1 old_not_revived=1 recent_deleted=1 no_side_effect_denials=1 trap=int80\r\n");
         serial_write(
-            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80\r\n",
+            b"NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_cascade=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80\r\n",
         );
         exit_qemu(0x10);
     }
@@ -5923,6 +5979,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     not(northstar_elf_page_permissions_test),
     not(northstar_fat16_process_test),
     not(northstar_agent_contract_test),
+    not(northstar_agent_contract_lifecycle_test),
     not(northstar_agent_contract_audit_full_test),
     not(northstar_agent_contract_audit_integrity_tamper_test)
 ))]
@@ -6599,6 +6656,7 @@ extern "C" fn kernel_main() -> ! {
     }
     #[cfg(any(
         northstar_agent_contract_test,
+        northstar_agent_contract_lifecycle_test,
         northstar_agent_contract_audit_full_test,
         northstar_agent_contract_audit_integrity_tamper_test
     ))]
@@ -6749,6 +6807,9 @@ extern "C" fn kernel_main() -> ! {
             serial_write(b"NORTHSTAR_KERNEL_FAIL agent_contract_seed_capability\r\n");
             exit_qemu(0x11);
         }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_SEED_OK handles=1,2,3,4,5,6,7,8 parent_revoke=5 child=6 parent_delete=7 child=8\r\n");
+        #[cfg(not(northstar_agent_contract_lifecycle_test))]
         serial_write(b"NORTHSTAR_AGENT_CONTRACT_SEED_OK handles=1,2,3,4,5,6,7,8 rights=read one_shot=1 expiry_step=1 revoked=4,5 descendants=6 delete_parent=7 delete_child=8\r\n");
     }
     #[cfg(northstar_serial_shell)]

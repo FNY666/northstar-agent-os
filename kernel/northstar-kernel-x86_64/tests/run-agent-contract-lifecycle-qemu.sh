@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-agent-contract-lifecycle.XXXXXX")
+SERIAL="$BUILD_DIR/kernel.serial"
+QEMU=${QEMU:-qemu-system-x86_64}
+TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-45s}
+trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
+
+command -v "$QEMU" >/dev/null 2>&1 || { echo "QEMU not found" >&2; exit 1; }
+command -v timeout >/dev/null 2>&1 || { echo "timeout command is required" >&2; exit 1; }
+
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_TEST=1 \
+  NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR" \
+  "$ROOT/build.sh"
+set +e
+timeout "$TIMEOUT" "$QEMU" \
+  -machine pc,accel=tcg \
+  -m 64M \
+  -drive "file=$BUILD_DIR/northstar-kernel.img,format=raw,if=floppy" \
+  -boot order=a \
+  -serial "file:$SERIAL" \
+  -monitor none \
+  -display none \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04
+status=$?
+set -e
+printf 'Kernel lifecycle serial output:\n'
+cat "$SERIAL"
+if [ "$status" -ne 33 ]; then
+  echo "QEMU exited with status $status (expected 33)" >&2
+  exit 1
+fi
+
+required_markers='NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_SEED_OK handles=1,2,3,4,5,6,7,8 parent_revoke=5 child=6 parent_delete=7 child=8
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_CHILD_OK actor=2 target_task=3 parent=1 child=9 outcome=success remaining_uses=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_GRANDCHILD_OK actor=3 target_task=2 parent=9 child=10 outcome=success trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_WRONG_HOLDER_OK actor=3 handle=10 outcome=denied reason=permission_denied fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_ONE_SHOT_OK actor=2 handle=10 success=1 exhausted=1 zero_side_effects=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REVOKE_CASCADE_OK actor=3 handle=6 parent=5 outcome=denied reason=revoked fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELETE_CASCADE_OK actor=3 handle=8 parent=7 outcome=not_found reason=deleted fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_CAPABILITY_LIFECYCLE_OK child=9 grandchild=10 one_shot=1 wrong_holder=1 revoke_cascade=1 delete_cascade=1 duplicate_admin_ops=1 trap=int80
+NORTHSTAR_TASK_EXITED task=2
+NORTHSTAR_TASK_EXITED task=3'
+printf '%s\n' "$required_markers" | while IFS= read -r marker; do
+  if ! grep -Fq "$marker" "$SERIAL"; then
+    echo "required lifecycle evidence missing: $marker" >&2
+    exit 1
+  fi
+done
+if grep -Eq 'NORTHSTAR_KERNEL_FAIL|NORTHSTAR_AGENT_CONTRACT_FAIL|NORTHSTAR_SYSCALL_REJECTED invalid_report|unexpected user fault|PANIC' "$SERIAL"; then
+  echo "lifecycle QEMU reported a failure" >&2
+  exit 1
+fi
+echo "QEMU lifecycle agent-contract int 0x80 trap test passed"

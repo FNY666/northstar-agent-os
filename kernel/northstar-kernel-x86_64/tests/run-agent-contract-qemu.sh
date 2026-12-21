@@ -52,7 +52,7 @@ NORTHSTAR_AGENT_CONTRACT_EXPIRY_DENIED task=3 handle=3 expiry_step=1 fail_closed
 NORTHSTAR_AGENT_CONTRACT_REVOKED_DENIED task=3 handle=4 reason=revoked fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_DESCENDANT_REVOKED_DENIED task=3 handle=6 parent=5 fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_REVOKE_CONCURRENCY_OK actor_revoke=1 target_revoke=5 sequence_revoke=
-NORTHSTAR_AGENT_CONTRACT_DELETE_CHILD_SURVIVED task=3 handle=8 deleted_parent=7 trap=int80
+NORTHSTAR_AGENT_CONTRACT_DELETE_CASCADE_DENIED task=3 handle=8 deleted_parent=7 reason=deleted fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=2 reason=root_admin_only fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_REVOKE_DENIED task=3 reason=root_admin_only fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_DELEGATE_DENIED actor=2 target_task=3 parent=99 outcome=not_found reason=invalid_handle fail_closed=1 trap=int80
@@ -68,7 +68,7 @@ NORTHSTAR_AGENT_CONTRACT_AUDIT_INTEGRITY_OK records=
 NORTHSTAR_AGENT_CONTRACT_CAPABILITY_DIFFERENTIAL_OK valid=1 invalid=1 deleted=1 revoked=1 expired=1 exhausted=1 wrong_holder=1 lineage=1
 NORTHSTAR_AGENT_CONTRACT_DIFFERENTIAL_DEEPENED_OK stepwise=1 outcome_reason_target=1 actor_kernel=1 sequence_linearized=1 integrity_chain=1 no_state_change_on_denial=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_HANDLE_BOUNDARY_OK raw_zero_consume=1 raw_zero_delegate=1 raw_zero_delete=1 typed_zero_rejected=1 tombstone_overflow_core=1 old_not_revived=1 recent_deleted=1 no_side_effect_denials=1 trap=int80
-NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_single=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_OK tasks=2,3 query=1 charge=1 one_shot=1 expiry=1 revoke=1 descendants=1 delete_cascade=1 audit_events=ordered delegation_matrix=complete consume_matrix=complete delegation_fail_closed=1 trap=int80
 NORTHSTAR_TASK_EXITED task=2
 NORTHSTAR_TASK_EXITED task=3'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do

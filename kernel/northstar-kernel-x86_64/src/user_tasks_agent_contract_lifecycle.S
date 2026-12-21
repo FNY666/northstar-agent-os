@@ -1,0 +1,85 @@
+.section .user_images,"ax",@progbits
+.align 16
+.globl user_b_image_start
+.globl user_b_image_end
+.type user_b_image_start,@function
+user_b_image_start:
+    /* Start after task 2 has created child handle 9. */
+    movq $2, %rax
+    int $0x80
+
+    /* task 3 delegates child 9 to task 2 and creates grandchild 10. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $9, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $10, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $92, %rdi
+    int $0x80
+
+    /* task 3 is not the holder of grandchild 10. */
+    movq $24, %rax
+    movq $10, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $93, %rdi
+    int $0x80
+
+    /* Seeded revoked parent 5 makes descendant 6 fail closed. */
+    movq $24, %rax
+    movq $6, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $94, %rdi
+    int $0x80
+
+    /* Seeded deleted parent 7 makes descendant 8 not found. */
+    movq $24, %rax
+    movq $8, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-3, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $95, %rdi
+    int $0x80
+
+    /* CPL3 cannot repeat root-only revoke/delete operations. */
+    movq $23, %rax
+    movq $5, %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $29, %rax
+    movq $7, %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $96, %rdi
+    int $0x80
+
+    movq $3, %rax
+    xorq %rdi, %rdi
+    int $0x80
+
+lifecycle_fail:
+    movq $1, %rax
+    movq $99, %rdi
+    int $0x80
+    jmp lifecycle_fail
+
+user_b_image_end:

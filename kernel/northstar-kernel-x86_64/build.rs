@@ -202,7 +202,7 @@ fn main() {
     } else if agent_contract_audit_integrity_tamper_test {
         "src/user_tasks_agent_contract_audit_integrity_tamper.S"
     } else if agent_contract_lifecycle_test {
-        "src/user_tasks_agent_contract.S"
+        "src/user_tasks_agent_contract_lifecycle.S"
     } else if agent_contract_test {
         "src/user_tasks_agent_contract.S"
     } else {
@@ -356,7 +356,6 @@ fn main() {
     }
     if agent_contract_lifecycle_test {
         println!("cargo:rustc-cfg=northstar_agent_contract_lifecycle_test");
-        println!("cargo:rustc-cfg=northstar_agent_contract_test");
     }
     if agent_contract_audit_full_test {
         println!("cargo:rustc-cfg=northstar_agent_contract_audit_full_test");
