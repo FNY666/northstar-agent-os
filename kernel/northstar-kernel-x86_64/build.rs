@@ -58,6 +58,10 @@ fn main() {
     let brk_test = env::var("NORTHSTAR_BRK_TEST").ok().as_deref() == Some("1");
     let agent_contract_test =
         env::var("NORTHSTAR_AGENT_CONTRACT_TEST").ok().as_deref() == Some("1");
+    let agent_contract_lifecycle_test = env::var("NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_TEST")
+        .ok()
+        .as_deref()
+        == Some("1");
     let agent_contract_audit_full_test = env::var("NORTHSTAR_AGENT_CONTRACT_AUDIT_FULL_TEST")
         .ok()
         .as_deref()
@@ -102,6 +106,7 @@ fn main() {
         || demand_paging_test
         || brk_test
         || agent_contract_test
+        || agent_contract_lifecycle_test
         || agent_contract_audit_full_test
         || agent_contract_audit_integrity_tamper_test
         || ata_pio_test.is_some()
@@ -166,6 +171,7 @@ fn main() {
         demand_paging_test,
         brk_test,
         agent_contract_test,
+        agent_contract_lifecycle_test,
         agent_contract_audit_full_test,
         agent_contract_audit_integrity_tamper_test,
         ata_pio_test.is_some(),
@@ -195,6 +201,8 @@ fn main() {
         "src/user_tasks_agent_contract_audit_full.S"
     } else if agent_contract_audit_integrity_tamper_test {
         "src/user_tasks_agent_contract_audit_integrity_tamper.S"
+    } else if agent_contract_lifecycle_test {
+        "src/user_tasks_agent_contract.S"
     } else if agent_contract_test {
         "src/user_tasks_agent_contract.S"
     } else {
@@ -272,6 +280,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BRK_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_AGENT_CONTRACT_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_AGENT_CONTRACT_AUDIT_FULL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_AGENT_CONTRACT_AUDIT_INTEGRITY_TAMPER_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BIOS_LARGE_KERNEL_TEST");
@@ -295,6 +304,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_agent_contract_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_agent_contract_lifecycle_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_agent_contract_audit_full_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_agent_contract_audit_integrity_tamper_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_bios_large_kernel_test)");
@@ -342,6 +352,10 @@ fn main() {
         println!("cargo:rustc-cfg=northstar_brk_test");
     }
     if agent_contract_test {
+        println!("cargo:rustc-cfg=northstar_agent_contract_test");
+    }
+    if agent_contract_lifecycle_test {
+        println!("cargo:rustc-cfg=northstar_agent_contract_lifecycle_test");
         println!("cargo:rustc-cfg=northstar_agent_contract_test");
     }
     if agent_contract_audit_full_test {
