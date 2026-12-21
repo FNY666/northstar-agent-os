@@ -68,7 +68,7 @@ from typing import Any, Mapping, Sequence
 #: records the rule version it ran under, so "no findings" from an older rule
 #: set is reported as drift rather than trusted (same habit as
 #: ``skill_audit.RULES_VERSION``).
-RULES_VERSION = "mcp-admission-rules/5"
+RULES_VERSION = "mcp-admission-rules/6"
 
 #: Identity of admission decisions, reported in scan/policy dicts so a log line
 #: can say which rules produced it.
@@ -155,6 +155,12 @@ MCP_REMOTE_REVIEW_VERSION_RANGE = ((0, 1, 39), (0, 16, 7))
 #: each advisory marks every version below 2026.12.5 as affected.
 #: https://github.com/modelcontextprotocol/servers/releases/tag/v2.7.0
 MCP_SERVER_GIT_FIXED_VERSION = (2026, 12, 5)
+
+#: Upstream v2.8.0 completes the filesystem server fix for GHSA-xchx-7969-4mm4.
+#: Its release notes mark versions through 2.4.2 as affected and 2.4.3 as fixed.
+#: https://github.com/modelcontextprotocol/servers/releases/tag/v2.8.0
+MCP_SERVER_FILESYSTEM_FIXED_VERSION = (2, 4, 3)
+MCP_SERVER_FILESYSTEM_GHSA = "GHSA-xchx-7969-4mm4"
 MCP_SERVER_GIT_CRITICAL_ADVISORIES: tuple[str, ...] = (
     "GHSA-3r4g-w7c3-fqrx",
     "GHSA-72h3-v69g-xwxj",
@@ -381,7 +387,7 @@ def _published_package_cves(spec: _PackageSpec) -> tuple[str, ...]:
         return ()
     # The CVE table currently names mcp-remote 0.1.N; do not interpret arbitrary
     # semver selectors as exact evidence about what a registry will install.
-    # mcp-server-git's date pins are handled by _mcp_server_git_is_affected.
+    # mcp-server-git and server-filesystem exact pins are handled separately.
     match = re.fullmatch(r"0\.1\.(\d+)", spec.version)
     if match is None:
         return ()
@@ -426,6 +432,26 @@ def _mcp_server_git_is_affected(spec: _PackageSpec) -> bool:
     return version is not None and version < MCP_SERVER_GIT_FIXED_VERSION
 
 
+def _mcp_server_filesystem_version(spec: _PackageSpec) -> tuple[int, int, int] | None:
+    """Parse an exact npm server-filesystem semver pin."""
+    if (
+        spec.ecosystem != "npm"
+        or spec.name != "@modelcontextprotocol/server-filesystem"
+        or spec.version is None
+    ):
+        return None
+    match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", spec.version)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def _mcp_server_filesystem_is_affected(spec: _PackageSpec) -> bool:
+    """Whether an exact pin is in the upstream affected range through 2.4.2."""
+    version = _mcp_server_filesystem_version(spec)
+    return version is not None and version < MCP_SERVER_FILESYSTEM_FIXED_VERSION
+
+
 def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
     """Whether an exact pin is newer than the last release reviewed for repo trust."""
     version = _mcp_server_git_version(spec)
@@ -458,6 +484,23 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                             "Refuse this exact release until its remediation is verified against an "
                             "upstream security notice; this scan does not infer that a later version "
                             "fixed every listed issue."
+                        ),
+                    )
+                )
+            elif _mcp_server_filesystem_is_affected(spec):
+                findings.append(
+                    AdmissionFinding(
+                        rule="MCP_VULNERABLE_SERVER_PACKAGE",
+                        severity="critical",
+                        server=name,
+                        message=(
+                            f'server "{name}" pins @modelcontextprotocol/server-filesystem@{spec.version}, '
+                            f"within the upstream affected range through 2.4.2 ({MCP_SERVER_FILESYSTEM_GHSA}); "
+                            "a directory-rename race can write into a --read-only-dir path"
+                        ),
+                        recommendation=(
+                            "Upgrade to @modelcontextprotocol/server-filesystem@2.4.3, the upstream "
+                            "release that completes the fix, before admission."
                         ),
                     )
                 )
