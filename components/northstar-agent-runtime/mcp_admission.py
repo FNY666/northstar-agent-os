@@ -68,7 +68,7 @@ from typing import Any, Mapping, Sequence
 #: records the rule version it ran under, so "no findings" from an older rule
 #: set is reported as drift rather than trusted (same habit as
 #: ``skill_audit.RULES_VERSION``).
-RULES_VERSION = "mcp-admission-rules/5"
+RULES_VERSION = "mcp-admission-rules/6"
 
 #: Identity of admission decisions, reported in scan/policy dicts so a log line
 #: can say which rules produced it.
@@ -161,6 +161,25 @@ MCP_SERVER_GIT_CRITICAL_ADVISORIES: tuple[str, ...] = (
     "GHSA-crwj-9h86-9238",
     "GHSA-pjvq-3c9r-6h2q",
     "GHSA-xg98-h8vw-5545",
+)
+
+#: Exact npm pins independently reproduced in upstream issue #5976.
+#: Keep the set exact: the report tests these pins but establishes no range
+#: for intermediate, adjacent, or future versions.
+MCP_SERVER_FILESYSTEM_SYMLINK_MOVE_REVIEW_VERSIONS: tuple[str, ...] = (
+    "0.6.2",
+    "2025.3.28",
+    "2025.7.1",
+    "2025.8.21",
+    "2025.11.25",
+    "2025.12.18",
+    "2026.1.14",
+    "2026.8.31",
+    "2.0.0",
+    "2.2.0",
+    "2.3.0",
+    "2.4.3",
+    "2.5.0",
 )
 
 #: The latest published and reviewed mcp-server-git release. Future exact date
@@ -430,6 +449,17 @@ def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
     """Whether an exact pin is newer than the last release reviewed for repo trust."""
     version = _mcp_server_git_version(spec)
     return version is not None and version > MCP_SERVER_GIT_LAST_REVIEWED_VERSION
+
+
+def _mcp_server_filesystem_needs_symlink_move_review(spec: _PackageSpec) -> bool:
+    """Whether an exact pin was reproduced in upstream issue #5976."""
+    return (
+        spec.ecosystem == "npm"
+        and spec.name == "@modelcontextprotocol/server-filesystem"
+        and spec.version in MCP_SERVER_FILESYSTEM_SYMLINK_MOVE_REVIEW_VERSIONS
+    )
+
+
 def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFinding, ...]:
     """Scan one server entry. Pure function: no IO, no network, no model."""
     findings: list[AdmissionFinding] = []
@@ -515,6 +545,27 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                         ),
                     )
                 )
+            if _mcp_server_filesystem_needs_symlink_move_review(spec):
+                findings.append(
+                    AdmissionFinding(
+                        rule="MCP_SERVER_FILESYSTEM_SYMLINK_MOVE_REVIEW",
+                        severity="high",
+                        server=name,
+                        message=(
+                            f'server "{name}" pins @modelcontextprotocol/server-filesystem@{spec.version}; '
+                            "upstream issue #5976 reports that move_file resolves a symlink source "
+                            "to its target and can move that target instead. The same path behavior "
+                            "is present in the v2.9.0 released source."
+                        ),
+                        recommendation=(
+                            "Keep operator approval enabled and avoid move_file when the source may "
+                            "be a symlink for this exact reported pin. Upstream merged a fix into v2/main; "
+                            "release PR #6003 proposes 2.6.0 but has not published it yet. This is not a "
+                            "published security advisory or an inferred version range."
+                        ),
+                    )
+                )
+
             bad_versions = KNOWN_BAD_PACKAGES.get(spec.name)
             if bad_versions is not None and (spec.version is None or spec.version in bad_versions):
                 pinned = f"@{spec.version}" if spec.version else " (unpinned: cannot prove a clean version)"
