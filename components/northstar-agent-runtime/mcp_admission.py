@@ -68,7 +68,7 @@ from typing import Any, Mapping, Sequence
 #: records the rule version it ran under, so "no findings" from an older rule
 #: set is reported as drift rather than trusted (same habit as
 #: ``skill_audit.RULES_VERSION``).
-RULES_VERSION = "mcp-admission-rules/5"
+RULES_VERSION = "mcp-admission-rules/6"
 
 #: Identity of admission decisions, reported in scan/policy dicts so a log line
 #: can say which rules produced it.
@@ -163,13 +163,14 @@ MCP_SERVER_GIT_CRITICAL_ADVISORIES: tuple[str, ...] = (
     "GHSA-xg98-h8vw-5545",
 )
 
-#: The latest published and reviewed mcp-server-git release. Future exact date
-#: pins get a high-severity review finding while the upstream v2/main line has
-#: removed defenses against repository-supplied Git configuration and content.
-#: The current v2.7.0 release remains 2026.12.5; later versions are not
-#: characterized here as published vulnerabilities.
+#: The latest release reviewed for mcp-server-git repository trust is 2026.12.5.
+#: The v2.8.0 release (2026.12.11) follows Git's trusted-repository model and
+#: removes hardening against hostile repositories. Exact pins newer than this
+#: point, and selectors without a valid exact PyPI date pin, get a high-severity
+#: review finding. These are review findings, not CVE claims.
 #: Upstream threat-model decision: https://github.com/modelcontextprotocol/servers/issues/5839
 #: Release-note follow-up: https://github.com/modelcontextprotocol/servers/issues/5846
+#: Published release: https://github.com/modelcontextprotocol/servers/releases/tag/v2.8.0
 MCP_SERVER_GIT_LAST_REVIEWED_VERSION = (2026, 12, 5)
 
 #: Env var names that look like forwarded credentials (same shape as
@@ -427,9 +428,35 @@ def _mcp_server_git_is_affected(spec: _PackageSpec) -> bool:
 
 
 def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
-    """Whether an exact pin is newer than the last release reviewed for repo trust."""
+    """Whether a PyPI selector is newer than or cannot prove the reviewed repo trust."""
+    if spec.ecosystem != "pypi" or spec.name != "mcp-server-git":
+        return False
     version = _mcp_server_git_version(spec)
-    return version is not None and version > MCP_SERVER_GIT_LAST_REVIEWED_VERSION
+    # A range, alias, malformed date, or absent pin cannot establish that the
+    # installed server still uses the latest reviewed trust model.
+    return version is None or version > MCP_SERVER_GIT_LAST_REVIEWED_VERSION
+
+
+
+def _mcp_server_git_trust_selector(
+    command: str, args: Sequence[str], spec: _PackageSpec | None
+) -> _PackageSpec | None:
+    """Recover MCP Git PyPI ranges that the general package parser leaves opaque."""
+    if spec is not None and spec.ecosystem == "pypi" and spec.name == "mcp-server-git":
+        return spec
+    base = Path(command).name
+    base = re.sub(r"\.(exe|cmd|bat)$", "", base, flags=re.IGNORECASE).lower()
+    if base not in ("uvx", "pipx"):
+        return None
+    selector = _first_positional([str(arg) for arg in args])
+    prefix = "mcp-server-git"
+    if selector is None or not selector.startswith(prefix):
+        return None
+    constraint = selector[len(prefix):]
+    if re.fullmatch(r"(?:~=|>=|<=|!=|>|<).+", constraint) is None:
+        return None
+    return _PackageSpec(ecosystem="pypi", name=prefix, version=constraint)
+
 def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFinding, ...]:
     """Scan one server entry. Pure function: no IO, no network, no model."""
     findings: list[AdmissionFinding] = []
@@ -442,6 +469,7 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
     # 1. Malicious server package: exact name@version match on the blocklist.
     if command:
         spec = extract_package_spec(command, args)
+        git_spec = _mcp_server_git_trust_selector(command, args, spec)
         if spec is not None:
             vulnerability_ids = _published_package_cves(spec)
             if vulnerability_ids:
@@ -495,23 +523,28 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                         ),
                     )
                 )
-            elif _mcp_server_git_needs_trust_model_review(spec):
+            elif git_spec is not None and _mcp_server_git_needs_trust_model_review(git_spec):
+                reviewed_version = _mcp_server_git_version(git_spec)
+                version_status = (
+                    f"pins mcp-server-git@{git_spec.version}, newer than the latest reviewed release 2026.12.5"
+                    if reviewed_version is not None
+                    else f"uses a non-exact mcp-server-git selector ({git_spec.version or 'unpinned'})"
+                )
                 findings.append(
                     AdmissionFinding(
                         rule="MCP_SERVER_GIT_TRUST_MODEL_REVIEW",
                         severity="high",
                         server=name,
                         message=(
-                            f'server "{name}" pins mcp-server-git@{spec.version}, newer than the '
-                            "latest reviewed upstream release 2026.12.5; the upstream v2/main "
-                            "line has adopted a trusted-repository model and removed repository-content "
-                            "and program-execution hardening"
+                            f'server "{name}" {version_status}; upstream v2.8.0 follows a '
+                            "trusted-repository model and removes hardening against hostile repositories"
                         ),
                         recommendation=(
-                            "Review this exact release and its trust boundary before admission. "
-                            "This is a forward-looking review warning, not a published vulnerability "
-                            "claim. For untrusted repositories, require host approval and process-level "
-                            "filesystem isolation before use."
+                            "Review the resolved release and its trust boundary before admission. "
+                            "Pin to an exact reviewed PyPI release when the resolved version cannot be proved. "
+                            "For untrusted repositories, require host approval and process-level filesystem "
+                            "isolation. This is a forward-looking review warning, not a published "
+                            "vulnerability claim."
                         ),
                     )
                 )
