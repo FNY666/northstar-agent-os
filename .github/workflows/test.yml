@@ -229,6 +229,8 @@ jobs:
         # Reverting each core guard in a throwaway copy must turn its test red;
         # the untouched copy must stay green. ~1-2 minutes.
         run: python3 tools/verify_invariants.py
+      - name: Targeted MCP oversized-response outcome regression
+        run: python -m pytest -q tests/test_mcp_client.py -k oversized_call_response_is_unknown
   agent-runtime-pytest:
     name: Agent runtime (native pytest tests)
     runs-on: ubuntu-latest
