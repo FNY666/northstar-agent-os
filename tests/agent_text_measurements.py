@@ -1799,6 +1799,12 @@ def diff_scope_drift(root: Path = ROOT) -> list[str]:
         "scripts": "the delivery-seal tool",
         "skills": "the `skills/` copy",
         "tests": "the audit's own tests",
+        ".clusterfuzzlite": "`.clusterfuzzlite`",
+        "build-constraints.in": "`build-constraints.in`",
+        "build-constraints.lock": "`build-constraints.lock`",
+        "fuzz": "`fuzz/`",
+        "hex": "`hex/`",
+        "kernel": "`kernel/`",
     }
     present = set()
     for path in paths:
