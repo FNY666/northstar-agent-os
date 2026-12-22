@@ -173,6 +173,8 @@ NORTHSTAR_AGENT_CONTRACT_CAPABILITY_LIFECYCLE_OK tasks=2,3 delegate_depth=3 uses
 
 若 handle 编号因 seed 调整发生变化，marker 必须打印真实返回值，harness 不应硬编码未经 seed 校验的编号。
 
+当前实现已额外完成 budget 边界的真实 CPL3 覆盖：task 3 通过 ABI 26 将剩余 step 置为 1，使用 control capability 2 消耗最后一个允许步骤，随后再次 consume 返回 `BudgetExceeded`（ABI -4），且 capability uses 不变。harness 要求 `NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_BUDGET_OK` marker。
+
 ## harness 行为
 
 `run-agent-contract-lifecycle-qemu.sh` 应遵循现有 QEMU harness 风格：

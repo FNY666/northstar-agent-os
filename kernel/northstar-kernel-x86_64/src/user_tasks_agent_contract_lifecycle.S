@@ -72,6 +72,34 @@ user_b_image_start:
     movq $96, %rdi
     int $0x80
 
+    /* Leave exactly one step, consume the final control capability step, then
+       prove the next consume is rejected at the zero-budget boundary. */
+    movq $26, %rax
+    movq $999, %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    cmpq $1, %rax
+    jne lifecycle_fail
+
+    movq $24, %rax
+    movq $2, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $2, %rax
+    jne lifecycle_fail
+
+    movq $24, %rax
+    movq $2, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-4, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $97, %rdi
+    int $0x80
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80

@@ -39,7 +39,8 @@ NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_WRONG_HOLDER_OK actor=3 handle=10 outcome=den
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_ONE_SHOT_OK actor=2 handle=10 success=1 exhausted=1 zero_side_effects=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REVOKE_CASCADE_OK actor=3 handle=6 parent=5 outcome=denied reason=revoked fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELETE_CASCADE_OK actor=3 handle=8 parent=7 outcome=not_found reason=deleted fail_closed=1 trap=int80
-NORTHSTAR_AGENT_CONTRACT_CAPABILITY_LIFECYCLE_OK child=9 grandchild=10 one_shot=1 wrong_holder=1 revoke_cascade=1 delete_cascade=1 duplicate_admin_ops=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_BUDGET_OK charge_to_one=1 last_success=1 next_denied=1 budget_reason=BudgetExceeded no_side_effect=1 handle=2 trap=int80
+NORTHSTAR_AGENT_CONTRACT_CAPABILITY_LIFECYCLE_OK child=9 grandchild=10 one_shot=1 budget=1 wrong_holder=1 revoke_cascade=1 delete_cascade=1 duplicate_admin_ops=1 trap=int80
 NORTHSTAR_TASK_EXITED task=2
 NORTHSTAR_TASK_EXITED task=3'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do

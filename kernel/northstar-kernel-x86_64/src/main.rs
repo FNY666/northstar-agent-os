@@ -3918,8 +3918,18 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
         (1, 96) => {
-            serial_write(b"NORTHSTAR_AGENT_CONTRACT_CAPABILITY_LIFECYCLE_OK child=9 grandchild=10 one_shot=1 wrong_holder=1 revoke_cascade=1 delete_cascade=1 duplicate_admin_ops=1 trap=int80\r\n");
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_CAPABILITY_LIFECYCLE_OK child=9 grandchild=10 one_shot=1 budget=1 wrong_holder=1 revoke_cascade=1 delete_cascade=1 duplicate_admin_ops=1 trap=int80\r\n");
             0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 97) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_BUDGET_OK charge_to_one=1 last_success=1 next_denied=1 budget_reason=BudgetExceeded no_side_effect=1 handle=2 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 99) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_FAIL stage=budget\r\n");
+            exit_qemu(0x11);
         }
         #[cfg(northstar_agent_contract_test)]
         (0, 62) => {
