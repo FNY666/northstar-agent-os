@@ -43,6 +43,12 @@ Northstar Privileged Broker（可选；窄能力 API，不转交 root shell）
 Northstar Agent Workloads：非特权、按 run 隔离、可撤销、可审计
 ```
 
+### AVF：可选工作负载隔离候选，不是系统接管层
+
+Android Virtualization Framework（AVF）允许受保护虚拟机（pVM）与 Android Host 并行运行；AOSP 参考实现使用 pKVM/crosvm，并提供 Microdroid guest。AOSP 当前文档称 AVF 只支持 ARM64；其 Java API 是可选 API，不属于 bootclasspath。因此它可能成为**受支持设备上的 Agent Workload 隔离后端**，但不能作为 M1 Home/DPC 的依赖，也不能假设普通 APK 在所有 Android 设备都能调用。
+
+AVF 不会让 Northstar 接管 Android 的 Launcher、系统服务或设备管理权；它只是 Host OS 下的 guest 执行环境。文件、Binder、网络、生命周期、测量/证明和 API 权限还需要单独验证。Phase 1 先验证 managed-device shell；Phase 2 才探测 AVF 能力，若 guest/API 不可用就标记 unsupported，不静默退回成同等隔离。Agent workload 在 AVF guest 里仍不运行 root，除非一个单独、可审查的 guest policy 明确需要。
+
 ### 权限红线
 
 1. **root 不是 Agent 默认身份。** 如果将来系统服务需要特权，它必须和模型/工具进程分 UID、分进程、分接口；不能把 `uid=0`、root shell、ADB root 或通用任意命令暴露给模型。
@@ -85,7 +91,8 @@ README 当前把 Northstar 定义为 “a small agent runtime”，而组件文�
 
 - 复用现有 runtime/contract 语义，不复制第二套 policy engine；把设备 principal、app/user/profile、run id 绑定进请求和 receipt。
 - 所有 Android 特权能力经窄 Broker API；Agent 进程不持有 Broker credential/UID。
-- **验收**：重放、跨 profile、参数漂移、过期授权、tool output prompt injection、取消/超时均有负向测试；审批不是模型可伪造字段；未知执行结果进入 reconciliation。
+- 单独探测 AVF 是否可用；只有目标设备确实支持 AVF 且授权 API 可用时，才评估 pVM/Microdroid 作为 workload backend。记录 Android app sandbox 与 AVF pVM 两种 backend 的隔离证据；强隔离被请求但 AVF 不可用时 fail-closed，不静默冒充同等隔离。
+- **验收**：重放、跨 profile、参数漂移、过期授权、tool output prompt injection、取消/超时均有负向测试；审批不是模型可伪造字段；未知执行结果进入 reconciliation。AVF backend 只有在真实受支持的 ARM64 emulator/device 上通过 active probes 后才可标为 verified。
 
 ### Phase 3：决定是否做 AOSP system image
 
@@ -109,5 +116,6 @@ README 当前把 Northstar 定义为 “a small agent runtime”，而组件文�
 - [Android dedicated devices](https://developer.android.com/work/dpc/dedicated-devices)：专用设备 API 面向 fully managed device；custom Home app 可与 Lock Task 等机制组合，通常由管理员组件控制。
 - [DevicePolicyManager API](https://developer.android.com/reference/android/app/admin/DevicePolicyManager)：Device Owner 是可跨设备施加策略的强 DPC 类型；Managed Provisioning 有教育/同意流程。
 - [Android Verified Boot](https://source.android.com/docs/security/features/verifiedboot)：从硬件保护的信任根验证 boot、system、vendor 等分区，并包含 rollback protection。
+- [Android Virtualization Framework overview](https://source.android.com/docs/core/virtualization)：AVF 提供与 Host Android 并行的 pVM/Microdroid 执行环境；官方文档注明当前仅 ARM64 支持且 Java API 为可选能力。
 
 官方文档说明 API/平台边界，不证明本提案原型已实现或通过安全验证。
