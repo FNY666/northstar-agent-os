@@ -3957,6 +3957,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 108) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_EQUAL_OK actor=3 parent=9 child=11 requested_uses=1 parent_remaining_before=1 attenuation=equal outcome=success trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
         (1, 99) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_FAIL stage=budget\r\n");
             exit_qemu(0x11);

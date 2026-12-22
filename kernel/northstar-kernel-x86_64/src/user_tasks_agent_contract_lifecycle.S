@@ -47,6 +47,19 @@ user_b_image_start:
     movq $102, %rdi
     int $0x80
 
+    /* A request equal to child 9's remaining one use is accepted. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $9, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $11, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $108, %rdi
+    int $0x80
+
     /* task 3 is not the holder of grandchild 10 and cannot delegate it. */
     movq $28, %rax
     movq $2, %rdi

@@ -37,6 +37,7 @@ NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_CHILD_OK actor=2 target_task=3 paren
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_ZERO_DENIED actor=3 parent=9 requested_uses=0 reason=invalid_capability no_side_effect=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_ATTENUATION_DENIED actor=3 parent=9 requested_uses=2 parent_remaining=1 reason=permission_denied no_side_effect=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_GRANDCHILD_OK actor=3 target_task=2 parent=9 child=10 requested_uses=1 parent_remaining_before=2 attenuation=less_than outcome=success trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_EQUAL_OK actor=3 parent=9 child=11 requested_uses=1 parent_remaining_before=1 attenuation=equal outcome=success trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_WRONG_HOLDER_DELEGATE_OK actor=3 parent=10 outcome=denied reason=permission_denied no_side_effect=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_WRONG_HOLDER_OK actor=3 handle=10 outcome=denied reason=permission_denied fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_ONE_SHOT_OK actor=2 handle=10 success=1 exhausted=1 zero_side_effects=1 trap=int80
