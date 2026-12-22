@@ -178,6 +178,30 @@ user_b_image_start:
     movq $97, %rdi
     int $0x80
 
+    /* Let task 2 finish child uses and perform the root revoke first. */
+    movq $2, %rax
+    int $0x80
+
+    /* Root has now revoked parent 9; its holder and descendants fail closed. */
+    movq $24, %rax
+    movq $9, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $28, %rax
+    movq $2, %rdi
+    movq $9, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $112, %rdi
+    int $0x80
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80

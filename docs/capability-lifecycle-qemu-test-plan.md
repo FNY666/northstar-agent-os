@@ -178,6 +178,8 @@ NORTHSTAR_AGENT_CONTRACT_CAPABILITY_LIFECYCLE_OK tasks=2,3 delegate_depth=3 uses
 
 equal child handle 11 随后由目标 holder task 2 通过 ABI 24 成功消费最后一次使用，并立即再次消费得到稳定的 `PermissionDenied` exhausted 拒绝；harness 同时要求 `NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_EQUAL_CHILD_CONSUME_OK` 与 `NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_EQUAL_CHILD_EXHAUSTED_DENIED`，从而证明 equal attenuation 不仅创建成功，且其 uses 终态不可复活。
 
+阶段 D 的首个真实增量已接入：task 3 完成 delegate 矩阵后显式 yield，task 2 完成 handle 10/11 的既有成功与 exhausted 检查，再通过 report 同步点进入 root 控制路径，由内核 root dispatch 撤销真实 CPL3 创建链上的 parent handle 9；随后 task 3 恢复并经 ABI 24/28 验证 parent 9 及其 child/grandchild 的 consume/delegate 均以 revoked fail-closed，harness 要求 `NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_ROOT_REVOKE_OK` 与 `NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REVOKE_CASCADE_CPL3_OK`。该交错不依赖 QEMU 时序猜测，且 root revoke 发生在 child 使用成功之后。
+
 ## harness 行为
 
 `run-agent-contract-lifecycle-qemu.sh` 应遵循现有 QEMU harness 风格：

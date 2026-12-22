@@ -78,6 +78,13 @@ user_entry:
     movq $105, %rdi
     int $0x80
 
+    /* Root revoke is performed only after the successful child uses above. */
+    movq $1, %rax
+    movq $111, %rdi
+    int $0x80
+    movq $2, %rax
+    int $0x80
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80
