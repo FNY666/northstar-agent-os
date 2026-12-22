@@ -82,6 +82,9 @@ user_entry:
     movq $1, %rax
     movq $111, %rdi
     int $0x80
+    movq $1, %rax
+    movq $113, %rdi
+    int $0x80
     movq $2, %rax
     int $0x80
 
