@@ -47,7 +47,20 @@ user_b_image_start:
     movq $92, %rdi
     int $0x80
 
-    /* task 3 is not the holder of grandchild 10. */
+    /* task 3 is not the holder of grandchild 10 and cannot delegate it. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $10, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $104, %rdi
+    int $0x80
+
+    /* The same wrong-holder must also be denied on consume. */
     movq $24, %rax
     movq $10, %rdi
     movq $1, %rsi
