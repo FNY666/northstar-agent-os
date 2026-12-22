@@ -173,7 +173,7 @@ NORTHSTAR_AGENT_CONTRACT_CAPABILITY_LIFECYCLE_OK tasks=2,3 delegate_depth=3 uses
 
 若 handle 编号因 seed 调整发生变化，marker 必须打印真实返回值，harness 不应硬编码未经 seed 校验的编号。
 
-当前实现已额外完成 budget 边界的真实 CPL3 覆盖：task 3 通过 ABI 26 将剩余 step 置为 1，使用 control capability 2 消耗最后一个允许步骤，随后再次 consume 返回 `BudgetExceeded`（ABI -4），且 capability uses 不变。其后续 attenuation 覆盖先由 task 3 对 handle 9 请求 `remaining_uses=0`，断言 `InvalidCapability`（ABI -4）且无副作用；再请求大于父级剩余量的 `remaining_uses=2`，断言 `PermissionDenied` 且父级仍保持 1，最后以 1 成功委托生成 handle 10。task 3 随后对不属于自己的 handle 10 执行 delegate 与 consume，二者均断言 `PermissionDenied` 且无副作用。harness 要求 `NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_BUDGET_OK`、`NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_ZERO_DENIED`、`NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_ATTENUATION_DENIED` 与 `NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_WRONG_HOLDER_DELEGATE_OK` marker。
+当前实现已额外完成 budget 边界的真实 CPL3 覆盖：task 3 通过 ABI 26 将剩余 step 置为 1，使用 control capability 2 消耗最后一个允许步骤，随后再次 consume 返回 `BudgetExceeded`（ABI -4），且 capability uses 不变。其后续 attenuation 覆盖先由 task 3 对 handle 9 请求 `remaining_uses=0`，断言 `InvalidCapability`（ABI -4）且无副作用；再请求大于父级剩余量的 `remaining_uses=2`，断言 `PermissionDenied` 且父级仍保持 1，最后以 1 成功委托生成 handle 10。task 3 随后对不属于自己的 handle 10 执行 delegate 与 consume，二者均断言 `PermissionDenied` 且无副作用；task 2 在 handle 10 exhausted 后再尝试 delegate，断言稳定 `PermissionDenied` 且不创建 child。harness 要求 `NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_BUDGET_OK`、`NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_ZERO_DENIED`、`NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_ATTENUATION_DENIED`、`NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_WRONG_HOLDER_DELEGATE_OK` 与 `NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_EXHAUSTED_DELEGATE_DENIED` marker。
 
 ## harness 行为
 

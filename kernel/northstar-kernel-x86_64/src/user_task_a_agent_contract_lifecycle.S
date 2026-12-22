@@ -41,6 +41,19 @@ user_entry:
     movq $91, %rdi
     int $0x80
 
+    /* An exhausted capability cannot be delegated or create a child. */
+    movq $28, %rax
+    movq $3, %rdi
+    movq $10, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $105, %rdi
+    int $0x80
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80
