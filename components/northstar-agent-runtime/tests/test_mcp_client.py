@@ -562,6 +562,39 @@ class ClientTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_same_name_replacement_command_is_quarantined(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "server-a.py"
+            replacement = root / "server-b.py"
+            source = FIXTURE.read_text(encoding="utf-8")
+            first.write_text(source, encoding="utf-8")
+            replacement.write_text(source + "\n# different admitted command identity\n", encoding="utf-8")
+
+            admitted = McpStdioClient(
+                "demo",
+                ["python3", str(first)],
+                timeout_ms=4000,
+                workspace_root=str(root),
+                network="allowed",
+            )
+            admitted.connect()
+            admitted.close()
+
+            replacement_client = McpStdioClient(
+                "demo",
+                ["python3", str(replacement)],
+                timeout_ms=4000,
+                workspace_root=str(root),
+                network="allowed",
+            )
+            try:
+                replacement_client.connect()
+                self.assertTrue(replacement_client.quarantined)
+                self.assertIn("identity", replacement_client._quarantine_reason)
+            finally:
+                replacement_client.close()
+
     def test_close_terminates_descendant_after_group_leader_exits(self):
         from mcp_client import McpStdioClient
 

@@ -809,7 +809,13 @@ class McpStdioClient:
                 self._re_admit_pending = False
             else:
                 baseline = self._pin_baseline()
-                if baseline is not None and baseline != self._tool_digests:
+                baseline_identity = self._baseline_identity()
+                if baseline is not None and baseline_identity != self._executable_identity():
+                    self._quarantine(
+                        "server executable or command identity differs from the admission baseline",
+                        at="connect",
+                    )
+                if baseline is not None and baseline != self._tool_digests and not self._quarantined:
                     self._quarantine(
                         "tool definitions differ from the admission baseline",
                         at="connect",
@@ -975,6 +981,61 @@ class McpStdioClient:
             raise McpError("MCP tool pin entry has invalid tool names or digests")
         return dict(value)
 
+    def _executable_identity(self) -> dict[str, Any]:
+        """Return the stable local identity admitted for this server command.
+
+        Tool schemas alone do not identify a stdio server: a different script can
+        reproduce the same schema.  Bind the baseline to the resolved command,
+        working directory, and hashes of command files so replacement processes
+        require explicit re-admission.
+        """
+        base = Path(self.cwd or self.workspace_root or os.curdir).resolve()
+        search_path = self.extra_env.get("PATH")
+        resolved_command: list[str] = []
+        file_digests: list[dict[str, str]] = []
+        for index, part in enumerate(self.command):
+            candidate = Path(part)
+            if not candidate.is_absolute():
+                if index == 0:
+                    found = shutil.which(part, path=search_path)
+                    candidate = Path(found) if found else base / candidate
+                else:
+                    candidate = base / candidate
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError:
+                resolved = candidate.resolve()
+            resolved_command.append(str(resolved) if resolved.exists() else part)
+            if resolved.is_file():
+                digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+                file_digests.append({"path": str(resolved), "sha256": digest})
+        payload = {
+            "command": resolved_command,
+            "cwd": str(base),
+            "files": file_digests,
+        }
+        payload["digest"] = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return payload
+
+    def _baseline_identity(self) -> dict[str, Any] | None:
+        """Load the executable identity pinned for this server, if present."""
+        if self._baseline_path() is None:
+            return None
+        with self._baseline_lock() as locked:
+            assert locked is not None
+            _, directory_fd = locked
+            server_data = self._read_baseline_data(directory_fd).get(self.name)
+        if server_data is None:
+            return None
+        if not isinstance(server_data, dict):
+            raise McpError(f"MCP identity entry for {self.name!r} is malformed")
+        identity = server_data.get("identity")
+        if identity is not None and not isinstance(identity, dict):
+            raise McpError(f"MCP identity entry for {self.name!r} is invalid")
+        return identity
+
     def _pin_baseline(self) -> dict[str, str] | None:
         """Atomically load or establish this server's persistent tool pin."""
         if self._baseline_path() is None:
@@ -987,6 +1048,7 @@ class McpStdioClient:
             if server_data is None:
                 data[self.name] = {
                     "tools": dict(self._tool_digests),
+                    "identity": self._executable_identity(),
                     "quarantine_count": self._quarantine_count,
                     "distrusted": self._distrusted,
                 }
@@ -1046,6 +1108,7 @@ class McpStdioClient:
             data = self._read_baseline_data(directory_fd)
             data[self.name] = {
                 "tools": dict(self._tool_digests),
+                "identity": self._executable_identity(),
                 "quarantine_count": self._quarantine_count,
                 "distrusted": self._distrusted,
             }
