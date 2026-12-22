@@ -1,6 +1,10 @@
 # Northstar Agent OS 当前状态
 
 > 状态快照：2026-12-15。本文汇总当前工作区状态；代码、配置和测试输出是最终依据；历史批次、对标报告和设计草案保留原始时间点，不代表今天的实现状态。
+>
+> **产品边界补记（2026-12-22）：**Northstar 的 “Agent OS” 指运行在宿主平台之上的 Agent 控制与执行层。当前依赖 Linux/POSIX；Android managed-device Home/DPC 是新分支提案，尚未实现。仓库没有自有 boot chain、硬件驱动或 kernel-mode OS 内核。下方测试数字均保留原始验证日期，本补记不代表重新运行了全套测试。
+>
+> **产品边界补记（2026-12-22）：**Northstar 的 “Agent OS” 指运行在宿主平台之上的 Agent 控制与执行层。当前依赖 Linux/POSIX；Android managed-device Home/DPC 是新分支提案，尚未实现。仓库没有自有 boot chain、硬件驱动或 kernel-mode OS 内核。下方测试数字均保留原始验证日期，本补记不代表重新运行了全套测试。
 
 ## 现在能用什么
 

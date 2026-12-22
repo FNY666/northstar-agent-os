@@ -61,27 +61,27 @@
 - Consumes: the definitions and capability table from `docs/architecture/northstar-assimilative-agent-os.zh-CN.md`.
 - Produces: one consistent public description of the present product and future Android integration.
 
-- [ ] **Step 1: Read each target document and identify only current-state wording.**
+- [x] **Step 1: Read each target document and identify only current-state wording.**
 
   Do not rewrite historical dated reports. Do not change package names or API names.
 
-- [ ] **Step 2: State the current product truth in the English README.**
+- [x] **Step 2: State the current product truth in the English README.**
 
   Describe Northstar as an Agent OS control/execution layer hosted by Linux today; explicitly say it does not replace the host OS or own a boot chain/hardware drivers. Preserve the current programming-agent functionality and link the new architecture document.
 
-- [ ] **Step 3: Mirror the essential scope in the Simplified Chinese README.**
+- [x] **Step 3: Mirror the essential scope in the Simplified Chinese README.**
 
   Preserve existing translated feature claims. Add the current-vs-proposed boundary and link to the architecture document; do not imply Android integration has shipped.
 
-- [ ] **Step 4: Update the current-status snapshot and kernel README.**
+- [x] **Step 4: Update the current-status snapshot and kernel README.**
 
   `current-status.md` must label Android/DPC integration and an independent kernel as unimplemented. The kernel README must call `northstar-kernel` a userspace process/execution supervisor and distinguish optional Linux confinement from a complete OS/container/VM.
 
-- [ ] **Step 5: Reconcile the Agent OS kernel architecture version summary.**
+- [x] **Step 5: Reconcile the Agent OS kernel architecture version summary.**
 
   Use the code-backed current feature set and label any step-level resume or namespace additions that are not in current main. Keep dated test counts explicitly tied to their historical run date.
 
-- [ ] **Step 6: Run documentation verification and inspect the diff.**
+- [x] **Step 6: Run documentation verification and inspect the diff.**
 
   Run `python3 tests/docbuild.py verify`, then `git diff --check` and `git diff --stat`. Expected: documentation checks pass; only the five named current-state documents change in this task.
 
@@ -103,9 +103,11 @@ This is a separate implementation slice and must not be merged into Task 2.
 - Consumes: Android’s `DevicePolicyManager` and dedicated-device Home/Lock Task APIs; Northstar’s existing run/policy model only through an explicitly documented adapter boundary.
 - Produces: an unprivileged Android shell prototype that can show Northstar status and launch an allowed Agent UI; it does not grant arbitrary system or root commands.
 
-- [ ] **Step 1: Check for Android SDK, Java and emulator availability before creating the project.**
+- [x] **Step 1: Check for Android SDK, Java and emulator availability before creating the project.**
 
   Use `command -v java`, `command -v adb`, `command -v emulator`, inspect `ANDROID_HOME`/`ANDROID_SDK_ROOT` by presence only, and report exact missing tools. Do not install a large SDK into iSH.
+
+  **Observed 2026-12-22 in this iSH environment:** Java, Gradle, ADB and Android Emulator are absent; `ANDROID_HOME` and `ANDROID_SDK_ROOT` are unset. Android project implementation and emulator tests are blocked here; no APK or runtime capability is claimed. Resume this task on a host with a pinned Android SDK and disposable emulator.
 
 - [ ] **Step 2: If the toolchain is available, create the smallest Android app/DPC prototype.**
 

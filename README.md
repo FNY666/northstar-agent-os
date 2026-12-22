@@ -1,12 +1,12 @@
 # Northstar Agent OS
 
-**A small agent runtime with permission gates, budgets, and an audit trail.**
+**A governed Agent OS control and execution layer for AI agents, currently hosted by Linux.**
 
 > 中文名：北辰智能体系统
 
 [English](README.md) · [简体中文](docs/README.zh-CN.md) · [繁體中文](docs/README.zh-TW.md) · [日本語](docs/README.ja.md) · [Español](docs/README.es.md) · [한국어](docs/README.ko.md) · [Français](docs/README.fr.md) · [Deutsch](docs/README.de.md) · [Português (Brasil)](docs/README.pt-BR.md) · [Italiano](docs/README.it.md) · [Türkçe](docs/README.tr.md) · [Tiếng Việt](docs/README.vi.md)
 
-**In one sentence:** Northstar is a work-in-progress, governed programming-agent runtime: `northstar code` solves a repository task in an isolated Git worktree and delivers a patch, host-owned verification receipts, and an audit trail. The lower-level `agent` and `run` paths remain available for general governed tasks.
+**In one sentence:** Northstar is a work-in-progress Agent OS control and execution layer. Today it ships as a Linux-hosted governed programming-agent runtime plus an optional userspace process supervisor; it does not replace the host OS and has no Android integration yet. `northstar code` solves a repository task in an isolated Git worktree and delivers a patch, host-owned verification receipts, and an audit trail. The lower-level `agent` and `run` paths remain available for general governed tasks.
 > English is the canonical project entry. Translations mirror its scope and security claims; update them when this file changes.
 
 ## What it is
@@ -25,12 +25,14 @@ Absorb / refuse rules: [docs/next-gen-agent-blueprint.zh-CN.md](docs/next-gen-ag
 
 2026-11 ecosystem scan: [docs/ecosystem-survey-2026-11-25.zh-CN.md](docs/ecosystem-survey-2026-11-25.zh-CN.md).
 
+Android-hosted assimilation direction (proposal only; not shipped): [Northstar Android host architecture](docs/architecture/northstar-assimilative-agent-os.zh-CN.md).
+
 ## What ships today
 | Layer | What | Role |
 | --- | --- | --- |
 | **Product entry** | `northstar` / `bin/northstar` | Agent OS CLI (`code`, `agent`, `resume`; `run` is the explicit governed-loop path) |
 | **Runtime** | `components/northstar-agent-runtime/` | Governed loop: events, lifecycle hooks, three-layer permission gate, turn/tool/USD ceilings, subagents, append-only sessions, safe-boundary compaction, span tracing, MCP, skills, plugins |
-| **Process kernel** | `components/northstar-kernel/` (`bin/northstar-kernel`) | SQLite process table, priority admission, POSIX process-group supervision, singleton lock, crash recovery, resident `up --watch` with atomic heartbeat status, graceful shutdown, optional cgroup v2 limits/accounting, optional Landlock filesystem confinement, optional seccomp syscall denylist, optional user/mount/PID namespace launcher with private `/proc`, and optional rootfs/pivot_root view (all isolation default off; explicit requests fail closed) |
+| **Userspace process supervisor** | `components/northstar-kernel/` (`bin/northstar-kernel`) | SQLite process table, priority admission, POSIX process-group supervision, singleton lock, crash recovery, resident `up --watch` with atomic heartbeat status, graceful shutdown, optional cgroup v2 limits/accounting, optional Landlock filesystem confinement, optional seccomp syscall denylist, optional user/mount/PID namespace launcher with private `/proc`, and optional rootfs/pivot_root view (all isolation default off; explicit requests fail closed) |
 | **Execution adapter** | `components/northstar-codex-sidecar/` | Local Unix-socket worker: validates requests, runs Codex read-only, bounds I/O, redacts errors, cleans up timed-out process groups |
 | **Contract** | `components/northstar-run-contract/` | Versioned Run Request/Receipt, expiring HMAC Run Binding, strict adapter boundary |
 | **Host candidate** | `components/northstar-host/` | Explicit host policy grants and opaque private workspaces (local; not production identity) |

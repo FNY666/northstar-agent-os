@@ -1,6 +1,6 @@
 # Agent OS 内核：进程、调度与监督（v0.5d + v0.6 runtime 接入 + v0.8 rootfs 加固 + v0.9 durable journal）
 
-> 状态：2026-12-11 实现 v0.5c，并在 v0.6 接入 `northstar run --kernel`，v0.7 增加 runtime 资源预算，v0.8 把 rootfs 系统目录与额外 bind 升级为递归只读挂载，v0.9 把 kernel run 接入 durable-run 的事件历史与租约；v0.5d 增加可选的 network namespace。代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 76 项（1 项 x86_64 专用测试在 aarch64 上跳过）；runtime 包装测试 25 项，durable-run 全量 508 项。v0.5c/v0.5d 的 L/I/T 启动协议、rootfs/pivot_root、network namespace 与跨平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
+> 状态：2026-12-11 实现 v0.5c，并在 v0.6 接入 `northstar run --kernel`，v0.7 增加 runtime 资源预算，v0.8 把 rootfs 系统目录与额外 bind 升级为递归只读挂载，v0.9 把 kernel run 接入 durable-run 的事件历史与租约；v0.5d 增加可选的 network namespace。**本文中的“内核”指 Linux/POSIX Host 上的用户态进程/执行监督器，不是 kernel-mode OS 内核；Android M1 仍是提案、未实现。**代码在 [`components/northstar-kernel`](../../components/northstar-kernel/README.md)，测试 76 项（1 项 x86_64 专用测试在 aarch64 上跳过）；runtime 包装测试 25 项，durable-run 全量 508 项。v0.5c/v0.5d 的 L/I/T 启动协议、rootfs/pivot_root、network namespace 与跨平台策略见 [namespace launcher](namespace-launcher.zh-CN.md)，权限矩阵和实验见 [namespace 隔离评估](namespace-isolation-evaluation.zh-CN.md)。本文说明为什么需要这一层、它保证什么、不保证什么，以及下一步往哪里走。
 
 ## 1. 为什么 Agent OS 需要内核层
 

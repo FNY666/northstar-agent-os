@@ -1,8 +1,8 @@
 # northstar-kernel
 
-Northstar Agent OS 的本地内核 v0.8（runtime 接入 v0.6，资源预算 v0.7）：**进程表 + 调度器 + POSIX 子进程监督器 + 可选 cgroup v2 资源治理 + 可选 Landlock 文件系统隔离 + 可选 seccomp 系统调用拒绝列表 + 可选 user/mount/PID/network namespace + 可选 rootfs/pivot_root + 递归只读 rootfs bind + 常驻 watch**。
+Northstar Agent OS 的 Linux/POSIX 用户态进程监督器（当前能力含 v0.9 durable journal）：**进程表 + 调度器 + POSIX 子进程监督器 + 可选 cgroup v2 资源治理 + 可选 Landlock 文件系统隔离 + 可选 seccomp 系统调用拒绝列表 + 可选 user/mount/PID/network namespace + 可选 rootfs/pivot_root + 递归只读 rootfs bind + 常驻 watch**。
 
-它回答的是操作系统最基础的问题，而不是“模型该说什么”：
+它回答的是宿主 OS 之上的进程生命周期与调度问题，而不是 kernel-mode OS 内核或“模型该说什么”：
 
 - 谁被启动了（argv、cwd、优先级、标签）？
 - 谁在运行（内核 pid、OS pid、开始时间、日志）？

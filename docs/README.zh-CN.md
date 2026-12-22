@@ -1,12 +1,12 @@
 # Northstar Agent OS
 
-**一个带权限门、预算上限和审计日志的小型 agent 运行环境。**
+**一个受治理的 Agent OS 控制与执行层；当前运行在 Linux 宿主之上。**
 
 > 中文名：北辰智能体系统
 
 [English](../README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [Español](README.es.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Português (Brasil)](README.pt-BR.md) · [Italiano](README.it.md) · [Türkçe](README.tr.md) · [Tiếng Việt](README.vi.md)
 
-**一句话说明：** Northstar 是仍在打磨中的受治理编程 Agent 运行时：`northstar code` 在隔离 Git worktree 中完成仓库任务，交付补丁、宿主声明的验证回执和审计轨迹；`agent` 与 `run` 继续承载通用受治理任务。
+**一句话说明：** Northstar 是运行在宿主平台之上的受治理 Agent OS 控制与执行层。当前交付形态是 Linux 上的编程 Agent runtime 和可选用户态进程监督器；它不替代宿主 OS，也尚无 Android 集成。`northstar code` 在隔离 Git worktree 中完成仓库任务，交付补丁、宿主声明的验证回执和审计轨迹；`agent` 与 `run` 继续承载通用受治理任务。
 
 落盘会话会把成功读取且通过 SHA-256 校验的 `SKILL.md` 记为 `skill_loaded` 审计事件；记录包含路径和摘要，不包含技能指令正文。
 > English is the canonical project entry. Translations mirror its scope and security claims; update them when the canonical README changes.
@@ -20,14 +20,16 @@ Northstar 面向希望**把活交给 AI 同事**、并要求其在明确边界�
 - **治理循环路径：** `northstar run …` — 每个默认都显式（嵌入、CI、高阶用法）
 - **不变量：** 每次工具调用穿过权限门、hooks、预算天花板与审计；策略只能收紧  
 
-产品脊梁与路线图：[next-gen-agent-os.zh-CN.md](next-gen-agent-os.zh-CN.md)。  
+产品脊梁与路线图：[next-gen-agent-os.zh-CN.md](next-gen-agent-os.zh-CN.md)。
+
+Android 宿主同化方向提案（未实现）：[northstar-assimilative-agent-os.zh-CN.md](architecture/northstar-assimilative-agent-os.zh-CN.md)。
 对标全球顶级 agent：[benchmark-top-agents-2026-09.zh-CN.md](benchmark-top-agents-2026-09.zh-CN.md)（2026-09 本地实测版）、[benchmark-top-agents-2026-10.zh-CN.md](benchmark-top-agents-2026-10.zh-CN.md)（2026-10 公开资料横向调研版）。
 
 ## 当前发布了什么
 
 - **产品入口** `northstar` / `bin/northstar` — Agent OS CLI（`code` / `agent` / `resume`；`run` 是显式治理循环路径）
 - `../components/northstar-agent-runtime/` — 受治理智能体循环（事件、hooks、三层权限门、预算、子智能体、仅追加会话、MCP、skills、插件）  
-- `../components/northstar-kernel/`（`bin/northstar-kernel`）— 本地进程内核：SQLite 进程表、优先级准入、POSIX 进程组监督、单例锁、崩溃恢复、常驻 `up --watch` 与原子心跳状态、优雅停机、可选 cgroup v2 限额与记账、可选 Landlock 文件系统隔离、可选 seccomp 系统调用拒绝列表（所有隔离默认关闭）；v0.5 namespace 隔离已完成评估，尚未实现
+- `../components/northstar-kernel/`（`bin/northstar-kernel`）— Linux/POSIX 用户态进程监督器：SQLite 进程表、优先级准入、进程组监督、常驻 `up --watch` 与 durable-run 级 journal；可选 cgroup v2、Landlock、seccomp、user/mount/PID/network namespace 与 rootfs/pivot_root。它运行在宿主 Linux 上，不是 kernel-mode OS 或 Android 后端；隔离默认关闭，显式请求失败即拒绝。
 - `../components/northstar-codex-sidecar/` — **Northstar Codex Sidecar**，本地 Unix socket 服务：校验请求，以 read-only 模式运行 Codex，限制 I/O，脱敏错误，清理超时进程组
 - `../components/northstar-run-contract/` — 版本化 Run Request/Receipt、HMAC Run Binding、严格适配边界  
 - 以及 host / durable-run / agent-interop 等内核子系统（见英文 README 全表）
