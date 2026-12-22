@@ -439,6 +439,34 @@ class CrossProcessTests(RuntimeTestCase):
         lease.acquire()
         lease.release()
 
+    def test_replacing_metadata_path_cannot_bypass_live_lock(self):
+        path = self.workspace() / "s.lease"
+        replacement = self.workspace() / "replacement.lease"
+        backup = self.workspace() / "original.lease"
+        child = self._spawn(path, "run-child")
+        try:
+            replacement.write_text(
+                '{"owner_id":"attacker","expires_at":9999999999}\n',
+                encoding="utf-8",
+            )
+            os.replace(path, backup)
+            os.replace(replacement, path)
+
+            with self.assertRaises(SessionBusyError):
+                SessionLease(path, owner_id="run-parent", ttl_seconds=60).acquire()
+            self.assertTrue(inspect_lease(path).locked)
+        finally:
+            child.stdin.write("quit\n")
+            child.stdin.flush()
+            self.assertEqual(child.stdout.readline().strip(), "RELEASED")
+            for stream in (child.stdin, child.stdout, child.stderr):
+                stream.close()
+            child.wait(timeout=30)
+
+        lease = SessionLease(path, owner_id="run-parent", ttl_seconds=60)
+        lease.acquire()
+        lease.release()
+
     def test_a_child_dying_releases_the_kernel_lock(self):
         path = self.workspace() / "s.lease"
         child = subprocess.Popen(
@@ -505,7 +533,7 @@ class RuntimeIntegrationTests(RuntimeTestCase):
         # The point of the whole exercise: not one byte appended to a file someone holds.
         self.assertFalse((directory / "s-1.jsonl").exists())
         (directory / "s-1.lease").unlink()  # the refusal must not have created anything else
-        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual([path.name for path in directory.iterdir()], ["s-1.lease.lock"])
 
     def test_the_refusal_is_exactly_one_result_event(self):
         directory = self.temp_dir()
@@ -585,8 +613,12 @@ class RuntimeIntegrationTests(RuntimeTestCase):
         report = runtime.run_collect("delegate")
         self.assertEqual(report.subtype, "success", report.errors)
         self.assertEqual([item.agent for item in report.subagents], ["explorer"])
-        # One file, one lease, and the child's records are inside the parent's transcript.
-        self.assertEqual(sorted(path.name for path in directory.iterdir()), ["s-8.jsonl", "s-8.lease"])
+        # One transcript, advisory metadata, and one stable lock inode; the child's records
+        # are inside the parent's transcript.
+        self.assertEqual(
+            sorted(path.name for path in directory.iterdir()),
+            ["s-8.jsonl", "s-8.lease", "s-8.lease.lock"],
+        )
         records = [json.loads(line) for line in (directory / "s-8.jsonl").read_text().splitlines()]
         child_starts = [
             record for record in records if record.get("agent") == "explorer" and record.get("type") == "session_start"
@@ -800,7 +832,10 @@ class CliLeaseTests(RuntimeTestCase):
         finally:
             holder.release()
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(sorted(path.name for path in directory.iterdir()), ["fixed-4.jsonl", "fixed-4.lease"])
+        self.assertEqual(
+            sorted(path.name for path in directory.iterdir()),
+            ["fixed-4.jsonl", "fixed-4.lease", "fixed-4.lease.lock"],
+        )
 
     def test_sessions_list_and_show_surface_the_claim(self):
         directory = self.temp_dir()

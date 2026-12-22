@@ -54,8 +54,10 @@ try:  # POSIX only; the fallback is a refusal, not a weaker promise
 except ImportError:  # pragma: no cover - platform dependent
     fcntl = None  # type: ignore[assignment]
 
-#: Suffix for the lock file. It sits beside the transcript it protects.
+#: Suffix for the advisory metadata file. The kernel lock lives in the separate
+#: ``.lock`` sibling so replacing metadata cannot replace the live lock inode.
 LEASE_SUFFIX = ".lease"
+LOCK_SUFFIX = ".lock"
 
 #: "someone else holds it" is EAGAIN on Linux and EWOULDBLOCK on the BSDs; some libcs
 #: define them to the same number and some do not, so both spellings are always accepted.
@@ -279,9 +281,10 @@ def inspect_lease(path: str | Path, *, probe: bool = True) -> LeaseStatus:
     which is what :attr:`LeaseStatus.probed` exists to say.
     """
     file_path = Path(path)
+    lock_path = lock_path_for(file_path)
     owner, expires, readable = _read_metadata(file_path) if file_path.exists() else ("", 0, True)
-    if probe and file_path.exists():
-        locked, kernel_available, probe_readable = _probe_locked(file_path)
+    if probe and lock_path.exists():
+        locked, kernel_available, probe_readable = _probe_locked(lock_path)
     else:
         locked, kernel_available, probe_readable = False, fcntl is not None, True
     return LeaseStatus(
@@ -291,7 +294,7 @@ def inspect_lease(path: str | Path, *, probe: bool = True) -> LeaseStatus:
         locked=locked,
         kernel_lock_available=kernel_available,
         metadata_readable=readable and probe_readable,
-        probed=probe and file_path.exists(),
+            probed=probe and lock_path.exists(),
     )
 
 
@@ -313,6 +316,11 @@ def lease_path_for(directory: str | Path, session_id: str) -> Path:
     """``<directory>/<session_id>.lease`` - the sibling of the transcript it guards."""
     validate_owner_id(session_id)
     return Path(directory) / f"{session_id}{LEASE_SUFFIX}"
+
+
+def lock_path_for(path: str | Path) -> Path:
+    """Return the stable sibling inode used for flock arbitration."""
+    return Path(f"{path}{LOCK_SUFFIX}")
 
 
 class SessionLease:
@@ -358,7 +366,7 @@ class SessionLease:
             # the file's own word even when this object is the one holding the lock.
             owner_id=(owner or self.owner_id) if self.held else owner,
             expires_at=expires or (self._expiry() if self.held else 0),
-            locked=True if self.held else self.path.exists() and _probe_locked(self.path)[0],
+            locked=True if self.held else _probe_locked(lock_path_for(self.path))[0],
             kernel_lock_available=self.kernel_lock_available,
             metadata_readable=readable,
             # "we tested the kernel" - which on a host without flock nobody can do, and a
@@ -396,7 +404,11 @@ class SessionLease:
         except OSError as error:
             raise LeaseError(f"cannot create the lease directory: {error}") from error
         try:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, _PRIVATE_MODE)
+            fd = os.open(
+                lock_path_for(self.path),
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                _PRIVATE_MODE,
+            )
         except OSError as error:
             raise LeaseError(f"cannot open the lease file {self.path}: {error}") from error
         try:
@@ -437,14 +449,23 @@ class SessionLease:
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
+        metadata_fd: int | None = None
         try:
-            os.ftruncate(self._fd, 0)
-            os.lseek(self._fd, 0, os.SEEK_SET)
-            os.write(self._fd, body + b"\n")
-            os.fchmod(self._fd, _PRIVATE_MODE)
-            os.fsync(self._fd)
+            metadata_fd = os.open(
+                self.path,
+                os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                _PRIVATE_MODE,
+            )
+            os.ftruncate(metadata_fd, 0)
+            os.lseek(metadata_fd, 0, os.SEEK_SET)
+            os.write(metadata_fd, body + b"\n")
+            os.fchmod(metadata_fd, _PRIVATE_MODE)
+            os.fsync(metadata_fd)
         except OSError as error:
             raise LeaseError(f"cannot persist the lease: {error}") from error
+        finally:
+            if metadata_fd is not None:
+                os.close(metadata_fd)
 
     def heartbeat(self, *, ttl_seconds: int | None = None) -> LeaseStatus:
         """Extend the promise. A no-op when the lease is not held, so the loop can call
@@ -528,6 +549,7 @@ __all__ = [
     "SessionBusyError",
     "SessionLease",
     "inspect_lease",
+    "lock_path_for",
     "lease_path_for",
     "owner_id_for",
     "validate_owner_id",
