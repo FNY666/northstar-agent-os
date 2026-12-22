@@ -3990,14 +3990,17 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
         (0, 116) => {
-            let handle = CapabilityHandle::from_raw(2).expect("seed handle");
-            if root_dispatch(unsafe { kernel_mut() }, Syscall::DeleteCapability { handle })
+            let child = CapabilityHandle::from_raw(12).expect("child handle");
+            let parent = CapabilityHandle::from_raw(2).expect("parent handle");
+            if root_dispatch(unsafe { kernel_mut() }, Syscall::DeleteCapability { handle: child })
                 != Err(KernelError::CapabilityNotFound)
+                || root_dispatch(unsafe { kernel_mut() }, Syscall::DeleteCapability { handle: parent })
+                    != Err(KernelError::CapabilityNotFound)
             {
                 serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_FAIL stage=repeat_root_delete\r\n");
                 exit_qemu(0x11);
             }
-            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REPEAT_ROOT_DELETE_DENIED actor=1 parent=2 outcome=not_found reason=deleted no_second_transition=1 trap=int80\r\n");
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REPEAT_ROOT_DELETE_DENIED actor=1 parent=2 child=12 outcome=not_found reason=deleted no_second_transition=1 trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
