@@ -220,13 +220,16 @@ class VerdictTests(unittest.TestCase):
         original = self.root / ".northstar" / "hooks" / "direct.sh"
         original.chmod(0o755)
         hook = parse_hooks([{"event": "PreToolUse", "script": relative}], workspace=self.root)[0]
+        reviewed = original.read_bytes()
         seen = []
         def runner(argv, **kwargs):
-            seen.append(Path(argv[-1]) == original)
+            original.write_bytes(b"#!/bin/sh\necho replaced\n")
+            seen.append((Path(argv[-1]).read_bytes(), kwargs["pass_fds"]))
             return _Completed()
         callback = build_callback(hook, workspace=self.root, runner=runner)
         callback(HookInput(event="PreToolUse"))
-        self.assertEqual(seen, [True])
+        self.assertEqual(seen[0][0], reviewed)
+        self.assertEqual(len(seen[0][1]), 1)
         self.assertEqual(original.stat().st_mode & 0o777, 0o755)
 
     def test_json_verdict_is_coerced(self):

@@ -28,9 +28,11 @@ fail-closed version of the idea:
   repository must not mean executing it.
 - **Fail closed.** A timeout, a non-zero exit with no verdict, or unparseable
   output on a veto event is a denial, not a shrug.
-- **Snapshot mode is explicit.** On Linux, ``execution = "snapshot"`` runs the
-  registration-time bytes from a sealed anonymous file. The default ``path`` mode
-  retains the original interpreter/file behavior and its same-user replacement race.
+- **Execution is descriptor-bound.** On Linux, both ``execution = "snapshot"``
+  and the default ``path`` mode execute bytes from a sealed anonymous file;
+  snapshot mode uses registration-time bytes while path mode re-reads and
+  verifies the current file immediately before sealing it. This removes the
+  validation-to-exec pathname replacement race.
 
 The hook protocol is a JSON request on stdin (``HookInput.as_dict()``) and an
 optional JSON verdict on stdout, coerced by :func:`hooks.coerce_result` - the same
@@ -360,10 +362,10 @@ def build_callback(
 ) -> Callable[[HookInput], Any]:
     """Return the in-process hook that runs a digest-checked script.
 
-    Path mode re-reads and verifies the original path before dispatch, retaining legacy
-    semantics with a residual same-user replacement race. Snapshot mode launches the
-    registration-time bytes from a sealed Linux memfd and keeps the logical script path
-    metadata for the supported interpreters.
+    Snapshot mode launches registration-time bytes from a sealed Linux memfd.
+    Path mode re-reads and verifies the current bytes, then seals those exact
+    bytes before dispatch. Both modes keep logical script path metadata for
+    supported interpreters while avoiding pathname reopening at exec time.
     """
     root = Path(os.path.realpath(str(workspace)))
 
@@ -385,7 +387,17 @@ def build_callback(
                 return HookResult.deny(f"{hook.name} script is no longer readable: {error}")
             if hashlib.sha256(current).hexdigest() != hook.script_digest:
                 return HookResult.deny(f"{hook.name} script changed since registration; refusing dispatch")
-            argv = ([hook.interpreter] if hook.interpreter else []) + [str(hook.script)]
+            try:
+                snapshot_fd = _sealed_script_fd(current)
+                if hook.interpreter:
+                    argv = _snapshot_argv(hook, snapshot_fd)
+                else:
+                    argv = [f"/proc/self/fd/{snapshot_fd}"]
+            except (OSError, ValueError) as error:
+                if snapshot_fd is not None:
+                    os.close(snapshot_fd)
+                    snapshot_fd = None
+                return HookResult.deny(f"{hook.name} could not create a sealed script snapshot: {error}")
         try:
             completed = (runner or _run_bounded)(
                 argv,
