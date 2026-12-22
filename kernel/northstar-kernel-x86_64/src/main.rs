@@ -3947,6 +3947,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 106) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REVOKED_DELEGATE_DENIED actor=3 parent=6 outcome=denied reason=revoked no_side_effect=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
         (1, 99) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_FAIL stage=budget\r\n");
             exit_qemu(0x11);

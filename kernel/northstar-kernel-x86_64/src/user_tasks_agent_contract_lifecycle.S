@@ -72,7 +72,20 @@ user_b_image_start:
     movq $93, %rdi
     int $0x80
 
-    /* Seeded revoked parent 5 makes descendant 6 fail closed. */
+    /* Seeded revoked parent 5 makes descendant 6 fail closed for delegate. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $6, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $106, %rdi
+    int $0x80
+
+    /* The same revoked descendant must fail closed on consume. */
     movq $24, %rax
     movq $6, %rdi
     movq $1, %rsi
