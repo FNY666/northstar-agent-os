@@ -49,6 +49,10 @@ NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_EQUAL_CHILD_EXHAUSTED_DENIED actor=2 handle=1
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_ROOT_REVOKE_OK actor=1 parent=9 descendants=10,11 outcome=revoked cascade=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REPEAT_ROOT_REVOKE_DENIED actor=1 parent=9 outcome=denied reason=permission_denied no_second_transition=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REVOKE_CASCADE_CPL3_OK actor=3 parent=9 child=10 grandchild=11 consume_denied=1 delegate_denied=1 reason=revoked no_side_effect=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELETE_SUBTREE_READY actor=3 parent=2 child=12 outcome=success trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_ROOT_DELETE_OK actor=1 parent=2 descendants=12 outcome=deleted cascade=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REPEAT_ROOT_DELETE_DENIED actor=1 parent=2 outcome=not_found reason=deleted no_second_transition=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELETE_CASCADE_CPL3_OK actor=3 parent=2 child=12 consume_denied=1 delegate_denied=1 reason=deleted no_side_effect=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REVOKE_CASCADE_OK actor=3 handle=6 parent=5 outcome=denied reason=revoked fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELETE_CASCADE_OK actor=3 handle=8 parent=7 outcome=not_found reason=deleted fail_closed=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_BUDGET_OK charge_to_one=1 last_success=1 next_denied=1 budget_reason=BudgetExceeded no_side_effect=1 handle=2 trap=int80

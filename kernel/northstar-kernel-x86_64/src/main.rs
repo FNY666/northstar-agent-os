@@ -3979,8 +3979,40 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
+        (0, 114) => {
+            let handle = CapabilityHandle::from_raw(2).expect("seed handle");
+            if root_dispatch(unsafe { kernel_mut() }, Syscall::DeleteCapability { handle }).is_err() {
+                serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_FAIL stage=root_delete\r\n");
+                exit_qemu(0x11);
+            }
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_ROOT_DELETE_OK actor=1 parent=2 descendants=12 outcome=deleted cascade=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (0, 116) => {
+            let handle = CapabilityHandle::from_raw(2).expect("seed handle");
+            if root_dispatch(unsafe { kernel_mut() }, Syscall::DeleteCapability { handle })
+                != Err(KernelError::CapabilityNotFound)
+            {
+                serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_FAIL stage=repeat_root_delete\r\n");
+                exit_qemu(0x11);
+            }
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REPEAT_ROOT_DELETE_DENIED actor=1 parent=2 outcome=not_found reason=deleted no_second_transition=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
         (1, 112) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REVOKE_CASCADE_CPL3_OK actor=3 parent=9 child=10 grandchild=11 consume_denied=1 delegate_denied=1 reason=revoked no_side_effect=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 115) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELETE_CASCADE_CPL3_OK actor=3 parent=2 child=12 consume_denied=1 delegate_denied=1 reason=deleted no_side_effect=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (1, 117) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELETE_SUBTREE_READY actor=3 parent=2 child=12 outcome=success trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]

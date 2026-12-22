@@ -60,6 +60,19 @@ user_b_image_start:
     movq $108, %rdi
     int $0x80
 
+    /* Build a separate live subtree for delete: parent 2 -> child 12. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $2, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $12, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $117, %rdi
+    int $0x80
+
     /* task 3 is not the holder of grandchild 10 and cannot delegate it. */
     movq $28, %rax
     movq $2, %rdi
@@ -200,6 +213,28 @@ user_b_image_start:
     jne lifecycle_fail
     movq $1, %rax
     movq $112, %rdi
+    int $0x80
+
+    /* Wait for root delete, then deleted lineage parent 2/child 12 is not-found. */
+    movq $2, %rax
+    int $0x80
+    movq $24, %rax
+    movq $2, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-3, %rax
+    jne lifecycle_fail
+    movq $28, %rax
+    movq $2, %rdi
+    movq $2, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-3, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $115, %rdi
     int $0x80
 
     movq $3, %rax
