@@ -171,6 +171,34 @@ class BudgetAccumulationTests(unittest.TestCase):
 
 
 class RuntimeCeilingTests(RuntimeTestCase):
+    def test_injected_budget_cannot_widen_runtime_ceiling(self):
+        from loop import RuntimeConfigurationError
+
+        with self.assertRaisesRegex(RuntimeConfigurationError, "no greater than"):
+            self.runtime(
+                provider=self.provider([text_turn("unreachable")]),
+                max_budget_usd=0.001,
+                budget=Budget(max_budget_usd=100.0),
+            )
+
+    def test_injected_unlimited_budget_cannot_remove_runtime_ceiling(self):
+        from loop import RuntimeConfigurationError
+
+        with self.assertRaisesRegex(RuntimeConfigurationError, "finite"):
+            self.runtime(
+                provider=self.provider([text_turn("unreachable")]),
+                max_budget_usd=0.001,
+                budget=Budget(),
+            )
+
+    def test_injected_budget_at_or_below_runtime_ceiling_remains_valid(self):
+        runtime = self.runtime(
+            provider=self.provider([text_turn("ok")]),
+            max_budget_usd=0.001,
+            budget=Budget(max_budget_usd=0.001),
+        )
+        self.assertEqual(runtime.budget.max_budget_usd, 0.001)
+
     def test_cost_is_taken_from_reported_usage_not_from_text_length(self):
         provider = self.provider([text_turn("x" * 40_000)])
         report = self.drive(self.runtime(provider=provider))

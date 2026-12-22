@@ -1068,6 +1068,14 @@ class AgentRuntime:
                 workspace=self.config.workspace,
             )
         self.budget = budget if isinstance(budget, Budget) else Budget(max_budget_usd=self.config.max_budget_usd)
+        configured_budget = self.config.max_budget_usd
+        if configured_budget is not None and isinstance(budget, Budget):
+            injected_budget = budget.max_budget_usd
+            if injected_budget is None or injected_budget > configured_budget:
+                raise RuntimeConfigurationError(
+                    "injected Budget.max_budget_usd must be finite and no greater than "
+                    f"RuntimeConfig.max_budget_usd ({configured_budget})"
+                )
         self.tools = tools if isinstance(tools, ToolRegistry) else build_default_registry(include_describe=self.config.include_describe_tool)
         # The sidecar is the only execution path this runtime knows about, and it
         # exists only when the host handed over a socket.
