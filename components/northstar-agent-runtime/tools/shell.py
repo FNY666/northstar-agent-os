@@ -140,6 +140,17 @@ def parse_shell_argv(payload: dict[str, Any]) -> tuple[str, ...]:
     return (_resolve_sh(), "-c", command)
 
 
+def _has_deferred_expansion(argv: tuple[str, ...]) -> bool:
+    """Whether the shell, rather than this preflight, will choose a path.
+
+    A pinned skill script cannot be safely authorized from the lexical command: a
+    variable, command substitution, glob, or brace expansion may select different
+    bytes after this function returns.  Refusing these constructs is deliberately
+    conservative; it is safer than attempting to emulate every shell dialect.
+    """
+    return any(any(marker in token for marker in ("$", "`", "*", "?", "[", "]", "{", "}")) for token in argv)
+
+
 def shell_handler(payload: dict[str, Any], ctx: "ToolContext") -> Any:
     """Run one governed command in the configured OS sandbox backend."""
     # Local import: tools/__init__ registers this handler, so a top-level import
@@ -220,6 +231,12 @@ def shell_handler(payload: dict[str, Any], ctx: "ToolContext") -> Any:
         # spawn so post-setup edits cannot silently replace reviewed script bytes.
         pins = ctx.service("skill_digests") or {}
         if pins:
+            if _has_deferred_expansion(argv):
+                return ToolResult.error(
+                    "pinned skill scripts cannot be reached through shell expansion; "
+                    "use a literal reviewed path",
+                    skill_integrity="failed",
+                )
             candidates = list(argv)
             if len(argv) >= 3 and argv[1] == "-c":
                 try:

@@ -364,6 +364,43 @@ class LockTests(unittest.TestCase):
         self.assertTrue(result.is_error)
         self.assertIn("changed after run setup", result.content)
 
+    def test_shell_refuses_variable_expansion_that_could_select_pinned_script(self):
+        from skills import discover_skills
+        from tools import ToolContext, ToolSandbox
+        from tools.skill_scripts import discover_skill_scripts
+        from tools.shell import shell_handler
+
+        script = self.folder / "scripts" / "helper.py"
+        script.parent.mkdir()
+        script.write_text("print('reviewed')\n", encoding="utf-8")
+        scripts = discover_skill_scripts(self.root, discover_skills(self.root))
+        pins = {item.relative: item.digest for item in scripts}
+        ctx = ToolContext(sandbox=ToolSandbox(self.root), services={"skill_digests": pins})
+
+        result = shell_handler(
+            {"command": f"X={scripts[0].relative}; python $X"},
+            ctx,
+        )
+        self.assertTrue(result.is_error)
+        self.assertIn("cannot be reached through shell expansion", result.content)
+
+    def test_shell_refuses_glob_expansion_that_could_select_pinned_script(self):
+        from skills import discover_skills
+        from tools import ToolContext, ToolSandbox
+        from tools.skill_scripts import discover_skill_scripts
+        from tools.shell import shell_handler
+
+        script = self.folder / "scripts" / "helper.py"
+        script.parent.mkdir()
+        script.write_text("print('reviewed')\n", encoding="utf-8")
+        scripts = discover_skill_scripts(self.root, discover_skills(self.root))
+        pins = {item.relative: item.digest for item in scripts}
+        ctx = ToolContext(sandbox=ToolSandbox(self.root), services={"skill_digests": pins})
+
+        result = shell_handler({"command": "python .northstar/skills/one/scripts/*.py"}, ctx)
+        self.assertTrue(result.is_error)
+        self.assertIn("cannot be reached through shell expansion", result.content)
+
     def test_lock_symlink_is_refused_without_touching_external_target(self):
         import tempfile
         outside = Path(tempfile.mkdtemp(prefix="nsar-lock-outside-")) / "target.json"
