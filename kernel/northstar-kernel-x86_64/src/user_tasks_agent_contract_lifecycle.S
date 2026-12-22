@@ -97,7 +97,20 @@ user_b_image_start:
     movq $94, %rdi
     int $0x80
 
-    /* Seeded deleted parent 7 makes descendant 8 not found. */
+    /* Seeded deleted parent 7 makes descendant 8 not found for delegate. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $8, %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-3, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $107, %rdi
+    int $0x80
+
+    /* The same deleted descendant must fail closed on consume. */
     movq $24, %rax
     movq $8, %rdi
     movq $1, %rsi
