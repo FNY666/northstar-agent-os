@@ -1,0 +1,21 @@
+{
+  "source_ref": "1bb7b20af583389debeed5154b3e27271a673c2a",
+  "wave": 1,
+  "units_completed": 10,
+  "units_with_candidates": 8,
+  "units_without_candidates": 2,
+  "candidates": [
+    {"fingerprint":"permission-engine-signed-receipt-verifies-signature-only-no-current-call-binding","coverage_id":"approval::agent-to-gate::consent::consent-bypass","title":"Signed approval receipt replay bypasses per-call consent boundary","severity_hint":"high","validation_status":"pending"},
+    {"fingerprint":"provider-sdk-retries-compose-with-runtime-retry-policy","coverage_id":"provider::provider-to-retry-policy::provider-retry::transient-amplifier","title":"Provider SDK retry knob can multiply the governed provider retry budget","severity_hint":"medium","validation_status":"pending"},
+    {"fingerprint":"session-lease-path-replacement-bypasses-live-flock","coverage_id":"session::session-to-lease-holder::session-lease::lease-bypass","title":"Replacing or unlinking the lease pathname bypasses the live session lock","severity_hint":"high","validation_status":"pending"},
+    {"fingerprint":"northstar/skill-script-integrity-shell-expansion-bypass","coverage_id":"skill::skill-to-loader::skill-scripts::skill-script-escape","title":"Skill-script digest enforcement can be bypassed by shell path construction across opaque nested commands","severity_hint":"high","validation_status":"pending"},
+    {"fingerprint":"budget-cap-config-vs-injected-meter","coverage_id":"tool-call::agent-to-gate::budget::budget-bypass","title":"Injected Budget object can widen the configured max_budget_usd ceiling","severity_hint":"high","validation_status":"pending"},
+    {"fingerprint":"northstar/plugin-hook-path-mode-toctou","coverage_id":"plugin::plugin-to-host::plugin-load::supply-chain","title":"Path-mode plugin hooks can execute bytes replaced after digest validation","severity_hint":"high","validation_status":"pending"},
+    {"fingerprint":"audit-cli-pubkey-does-not-require-signatures","coverage_id":"audit::audit-writer-to-verifier::audit-chain::audit-tampering","title":"CLI verification accepts signature-stripped feeds even when a public key is supplied","severity_hint":"high","validation_status":"pending"},
+    {"fingerprint":"mcp-server-identity-not-bound-to-executable-or-process","coverage_id":"mcp::mcp-server-to-client::mcp-client::mcp-server-impersonation","title":"MCP admission pins the logical tool surface, not the server executable identity","severity_hint":"high","validation_status":"pending"}
+  ],
+  "no_candidate_units": [
+    {"coverage_id":"approval::gate-to-host-callback::approval-binding::approval-replay","result":"covered","note":"45 focused tests passed; broader collection blocked by unavailable attack_engine module"},
+    {"coverage_id":"tool-call::tool-to-effect::os-sandbox::sandbox-escape","result":"candidate","note":"candidate emitted; unresolved contract question is whether process fallback is within advertised sandbox boundary"}
+  ]
+}
