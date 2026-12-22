@@ -56,11 +56,8 @@ class AnthropicProvider(Provider):
         max_tokens: int = 4096,
         temperature: float | None = None,
         prompt_cache: bool = True,
-        #: ``0`` by default, and that is a decision rather than a preference: the runtime owns
-        #: the retry budget (provider_retry.py), and an SDK loop underneath it multiplies the
-        #: request count into something no policy file ever approved. An embedder who really
-        #: wants the SDK's loop can still set it, in which case this component's policy should
-        #: be set to ``max_attempts = 1`` so exactly one loop is in charge.
+        #: The runtime owns the retry budget (provider_retry.py). A non-zero SDK loop would
+        #: multiply request count, cost, and delay beneath the runtime policy, so it is refused.
         max_retries: int = 0,
         timeout: float | None = None,
         extra_headers: dict[str, str] | None = None,
@@ -68,6 +65,8 @@ class AnthropicProvider(Provider):
     ) -> None:
         if max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries != 0:
+            raise ValueError("max_retries must be 0; runtime RetryPolicy is the sole retry owner")
         if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
         self.model = model

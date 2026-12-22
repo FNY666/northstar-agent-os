@@ -587,10 +587,14 @@ class ProviderWiringTests(unittest.TestCase):
         self.assertEqual(0, AnthropicProvider(client=object())._client_kwargs["max_retries"])
         self.assertEqual(0, OpenAICompatProvider(client=object())._client_kwargs["max_retries"])
 
-    def test_an_embedder_may_still_choose_the_sdk_loop(self):
+    def test_a_nonzero_sdk_retry_loop_is_rejected(self):
         from providers.anthropic import AnthropicProvider
+        from providers.openai_compat import OpenAICompatProvider
 
-        self.assertEqual(4, AnthropicProvider(client=object(), max_retries=4)._client_kwargs["max_retries"])
+        with self.assertRaisesRegex(ValueError, "sole retry owner"):
+            AnthropicProvider(client=object(), max_retries=4)
+        with self.assertRaisesRegex(ValueError, "sole retry owner"):
+            OpenAICompatProvider(client=object(), max_retries=4)
 
     def test_a_wrapped_sdk_error_arrives_classified(self):
         class _GatewayError(Exception):

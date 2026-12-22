@@ -144,9 +144,8 @@ class OpenAICompatProvider(Provider):
         max_tokens: int = 4096,
         temperature: float | None = None,
         token_limit_field: str = "auto",
-        #: ``0`` by default: the runtime owns the retry budget (provider_retry.py), and a
-        #: second loop inside the SDK would multiply the request count past what any policy
-        #: file approved. Set it only if you are deliberately letting the client retry.
+        #: The runtime owns the retry budget (provider_retry.py). A non-zero SDK loop would
+        #: multiply request count, cost, and delay beneath the runtime policy, so it is refused.
         max_retries: int = 0,
         timeout: float | None = None,
         extra_headers: dict[str, str] | None = None,
@@ -157,6 +156,8 @@ class OpenAICompatProvider(Provider):
     ) -> None:
         if max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries != 0:
+            raise ValueError("max_retries must be 0; runtime RetryPolicy is the sole retry owner")
         if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
         if token_limit_field not in {"auto", "max_tokens", "max_completion_tokens", "none"}:
