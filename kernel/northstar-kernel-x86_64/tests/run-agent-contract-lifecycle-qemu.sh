@@ -34,6 +34,7 @@ fi
 
 required_markers='NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_SEED_OK handles=1,2,3,4,5,6,7,8 parent_revoke=5 child=6 parent_delete=7 child=8
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_CHILD_OK actor=2 target_task=3 parent=1 child=9 outcome=success remaining_uses=1 trap=int80
+NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_ZERO_DENIED actor=3 parent=9 requested_uses=0 reason=invalid_capability no_side_effect=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_ATTENUATION_DENIED actor=3 parent=9 requested_uses=2 parent_remaining=1 reason=permission_denied no_side_effect=1 trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_GRANDCHILD_OK actor=3 target_task=2 parent=9 child=10 outcome=success trap=int80
 NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_WRONG_HOLDER_OK actor=3 handle=10 outcome=denied reason=permission_denied fail_closed=1 trap=int80

@@ -8,6 +8,19 @@ user_b_image_start:
     movq $2, %rax
     int $0x80
 
+    /* A zero-use child credential request is invalid and must be rejected. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $9, %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-4, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $103, %rdi
+    int $0x80
+
     /* A request larger than child 9's remaining use budget is rejected. */
     movq $28, %rax
     movq $2, %rdi
