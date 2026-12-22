@@ -3888,7 +3888,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
         (0, 90) => {
-            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_CHILD_OK actor=2 target_task=3 parent=1 child=9 outcome=success remaining_uses=1 trap=int80\r\n");
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_CHILD_OK actor=2 target_task=3 parent=1 child=9 outcome=success remaining_uses=2 trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
@@ -3898,7 +3898,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
         (1, 92) => {
-            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_GRANDCHILD_OK actor=3 target_task=2 parent=9 child=10 outcome=success trap=int80\r\n");
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_DELEGATE_GRANDCHILD_OK actor=3 target_task=2 parent=9 child=10 requested_uses=1 parent_remaining_before=2 attenuation=less_than outcome=success trap=int80\r\n");
             0
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
@@ -6708,7 +6708,11 @@ extern "C" fn kernel_main() -> ! {
                 namespace: NamespaceId::from_raw(1).unwrap(),
                 resource: 0xA11CE,
                 rights: CapabilityRights::from_bits(1),
-                remaining_uses: 1,
+                remaining_uses: if cfg!(northstar_agent_contract_lifecycle_test) {
+                    2
+                } else {
+                    1
+                },
                 expires_at_step: None,
                 parent: None,
             },

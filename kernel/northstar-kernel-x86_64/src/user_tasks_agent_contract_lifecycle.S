@@ -21,20 +21,7 @@ user_b_image_start:
     movq $103, %rdi
     int $0x80
 
-    /* A request larger than child 9's remaining use budget is rejected. */
-    movq $28, %rax
-    movq $2, %rdi
-    movq $9, %rsi
-    movq $1, %rdx
-    movq $2, %rcx
-    int $0x80
-    cmpq $-2, %rax
-    jne lifecycle_fail
-    movq $1, %rax
-    movq $102, %rdi
-    int $0x80
-
-    /* task 3 delegates child 9 to task 2 and creates grandchild 10. */
+    /* One use is strictly less than child 9's remaining two uses. */
     movq $28, %rax
     movq $2, %rdi
     movq $9, %rsi
@@ -45,6 +32,19 @@ user_b_image_start:
     jne lifecycle_fail
     movq $1, %rax
     movq $92, %rdi
+    int $0x80
+
+    /* A request larger than child 9's remaining one use is rejected. */
+    movq $28, %rax
+    movq $2, %rdi
+    movq $9, %rsi
+    movq $1, %rdx
+    movq $2, %rcx
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $102, %rdi
     int $0x80
 
     /* task 3 is not the holder of grandchild 10 and cannot delegate it. */

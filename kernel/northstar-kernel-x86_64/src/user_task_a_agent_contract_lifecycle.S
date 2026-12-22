@@ -8,7 +8,7 @@ user_entry:
     movq $3, %rdi
     movq $1, %rsi
     movq $1, %rdx
-    movq $1, %rcx
+    movq $2, %rcx
     int $0x80
     cmpq $9, %rax
     jne lifecycle_fail
