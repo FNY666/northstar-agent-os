@@ -539,6 +539,7 @@ def run_audit(args: argparse.Namespace) -> int:
         result = verify_file(
             args.feed,
             public_key=pubkey,
+            require_signatures=pubkey is not None,
             expect_session_id=args.expect_session_id or None,
             expect_run_id=args.expect_run_id or None,
             strict=bool(args.strict),

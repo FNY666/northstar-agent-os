@@ -737,6 +737,16 @@ class CliAuditTests(unittest.TestCase):
             code, out, _err = run_cli("audit", "verify", "--pubkey", pubkey.hex(), str(feed))
             self.assertEqual(code, 0, out + _err)
 
+    def test_verify_with_pubkey_rejects_unsigned_feed(self):
+        _seed, pubkey = generate_keypair()
+        records = chain_records([sample_audit(i) for i in range(2)], component="c")
+        with tempfile.TemporaryDirectory() as directory:
+            feed = self._write_feed(directory, "f.ndjson", to_lines(records))
+            code, out, _err = run_cli("audit", "verify", "--json", "--pubkey", pubkey.hex(), str(feed))
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["status"], "BROKEN")
+            self.assertIn("signature is required", json.loads(out)["reason"])
+
 
 def strict_record(seq, ts, nonce=None):
     """A top-level audit record with an explicit timestamp (and optional nonce)."""
