@@ -3947,6 +3947,16 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_agent_contract_lifecycle_test)]
+        (0, 109) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_EQUAL_CHILD_CONSUME_OK actor=2 handle=11 success=1 remaining_uses=0 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
+        (0, 110) => {
+            serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_EQUAL_CHILD_EXHAUSTED_DENIED actor=2 handle=11 outcome=denied reason=permission_denied no_side_effect=1 trap=int80\r\n");
+            0
+        }
+        #[cfg(northstar_agent_contract_lifecycle_test)]
         (1, 106) => {
             serial_write(b"NORTHSTAR_AGENT_CONTRACT_LIFECYCLE_REVOKED_DELEGATE_DENIED actor=3 parent=6 outcome=denied reason=revoked no_side_effect=1 trap=int80\r\n");
             0

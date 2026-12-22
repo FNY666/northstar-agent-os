@@ -41,6 +41,30 @@ user_entry:
     movq $91, %rdi
     int $0x80
 
+    /* Equal attenuation created handle 11 for task 2; consume its only use. */
+    movq $24, %rax
+    movq $11, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $11, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $109, %rdi
+    int $0x80
+
+    /* The equal child is now exhausted and cannot be consumed again. */
+    movq $24, %rax
+    movq $11, %rdi
+    movq $1, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $-2, %rax
+    jne lifecycle_fail
+    movq $1, %rax
+    movq $110, %rdi
+    int $0x80
+
     /* An exhausted capability cannot be delegated or create a child. */
     movq $28, %rax
     movq $3, %rdi
