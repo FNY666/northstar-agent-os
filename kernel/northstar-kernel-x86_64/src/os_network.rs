@@ -210,11 +210,8 @@ struct TcpControlBlock {
     receive_next: u32,
     receive_reassembly: tcp::ReceiveReassembly,
     peer_window: u16,
+    send_window: tcp::SendWindow,
     pending: bool,
-    pending_sequence: u32,
-    pending_flags: u8,
-    pending_length: usize,
-    pending_payload: [u8; tcp::MAX_PAYLOAD_BYTES],
     pending_since: u32,
     retries: u8,
     polls: u32,
@@ -248,11 +245,8 @@ impl TcpControlBlock {
             receive_next: 0,
             receive_reassembly: tcp::ReceiveReassembly::new(),
             peer_window: 0,
+            send_window: tcp::SendWindow::new(),
             pending: false,
-            pending_sequence: 0,
-            pending_flags: 0,
-            pending_length: 0,
-            pending_payload: [0; tcp::MAX_PAYLOAD_BYTES],
             pending_since: 0,
             retries: 0,
             polls: 0,
@@ -2325,56 +2319,68 @@ fn tcp_resolve_neighbor(next_hop: [u8; 4]) -> Result<(), i64> {
 }
 
 fn tcp_queue_pending(flags: u8, payload: &[u8]) -> Result<(), TcpFailure> {
-    if payload.len() > tcp::MAX_PAYLOAD_BYTES {
+    if payload.len() > tcp::MSS_BYTES {
         return Err(TcpFailure::Protocol);
     }
     unsafe {
         let connection = &mut *addr_of_mut!(TCP_CONNECTION);
-        if connection.state == TcpState::Closed || connection.pending {
+        if connection.state == TcpState::Closed || connection.send_window.available_slots() == 0 {
             return Err(TcpFailure::Protocol);
         }
-        let mut consumed = payload.len() as u32;
-        if flags & tcp::SYN != 0 {
-            consumed = consumed.wrapping_add(1);
-        }
-        if flags & tcp::FIN != 0 {
-            consumed = consumed.wrapping_add(1);
-        }
+        let was_empty = connection.send_window.is_empty();
+        let sequence = connection.send_next;
+        connection
+            .send_window
+            .queue(sequence, flags, payload)
+            .map_err(|_| TcpFailure::Protocol)?;
+        let consumed = payload.len() as u32
+            + u32::from(flags & tcp::SYN != 0)
+            + u32::from(flags & tcp::FIN != 0);
         connection.pending = true;
-        connection.pending_sequence = connection.send_next;
-        connection.pending_flags = flags;
-        connection.pending_length = payload.len();
-        connection.pending_payload[..payload.len()].copy_from_slice(payload);
         connection.send_next = connection.send_next.wrapping_add(consumed);
-        connection.pending_since = connection.polls;
-        connection.retries = 0;
+        if was_empty {
+            connection.pending_since = connection.polls;
+            connection.retries = 0;
+        }
     }
     Ok(())
 }
 
-fn tcp_send_pending() -> Result<(), TcpFailure> {
-    let (sequence, acknowledgement, flags, window, payload, length) = unsafe {
+fn tcp_send_window_segment(index: usize) -> Result<(), TcpFailure> {
+    let (segment, acknowledgement, window) = unsafe {
         let connection = &*addr_of!(TCP_CONNECTION);
-        if !connection.pending {
-            return Err(TcpFailure::Protocol);
-        }
-        let mut payload = [0u8; tcp::MAX_PAYLOAD_BYTES];
-        payload[..connection.pending_length]
-            .copy_from_slice(&connection.pending_payload[..connection.pending_length]);
+        let segment = connection
+            .send_window
+            .segment(index)
+            .ok_or(TcpFailure::Protocol)?;
         (
-            connection.pending_sequence,
-            if connection.pending_flags & tcp::ACK != 0 {
+            segment,
+            if segment.flags & tcp::ACK != 0 {
                 connection.receive_next
             } else {
                 0
             },
-            connection.pending_flags,
             tcp_receive_window(connection),
-            payload,
-            connection.pending_length,
         )
     };
-    tcp_send_packet(sequence, acknowledgement, flags, window, &payload[..length])
+    tcp_send_packet(
+        segment.sequence,
+        acknowledgement,
+        segment.flags,
+        window,
+        &segment.payload[..segment.length],
+    )
+}
+
+fn tcp_send_pending() -> Result<(), TcpFailure> {
+    let count = unsafe { (*addr_of!(TCP_CONNECTION)).send_window.len() };
+    if count == 0 {
+        return Err(TcpFailure::Protocol);
+    }
+    for index in 0..count {
+        tcp_send_window_segment(index)?;
+    }
+    Ok(())
 }
 
 fn tcp_send_ack() -> Result<(), TcpFailure> {
@@ -2473,7 +2479,10 @@ fn tcp_wait_for(condition: TcpWaitCondition) -> Result<(), TcpFailure> {
             let ready = match condition {
                 TcpWaitCondition::State(state) => connection.state == state,
                 TcpWaitCondition::PendingClear => !connection.pending,
-                TcpWaitCondition::Window(bytes) => connection.peer_window as usize >= bytes,
+                TcpWaitCondition::Window(bytes) => {
+                    connection.send_window.available_slots() != 0
+                        && tcp_send_window_available(connection) >= bytes
+                }
             };
             (connection.failure, ready)
         };
@@ -2500,9 +2509,17 @@ fn tcp_wait_for_window(bytes: usize) -> Result<(), TcpFailure> {
     tcp_wait_for(TcpWaitCondition::Window(bytes))
 }
 
-/// Send a bounded stream one cumulatively-acknowledged segment at a time.
-/// A zero peer window waits under the normal connection poll limit; a smaller
-/// positive window directly reduces the next segment below the fixed MSS.
+fn tcp_send_window_available(connection: &TcpControlBlock) -> usize {
+    let outstanding = connection
+        .send_next
+        .wrapping_sub(connection.send_unacknowledged) as usize;
+    tcp::SEND_WINDOW_BYTES
+        .saturating_sub(outstanding)
+        .min((connection.peer_window as usize).saturating_sub(outstanding))
+}
+
+/// Fill a fixed-capacity flight up to the peer's currently advertised window.
+/// Zero-window waits, retransmission, and cumulative-ACK progress remain bounded.
 fn tcp_send_stream(payload: &[u8]) -> Result<usize, TcpFailure> {
     if payload.is_empty() || payload.len() > tcp::MAX_STREAM_BYTES {
         return Err(TcpFailure::Protocol);
@@ -2511,21 +2528,29 @@ fn tcp_send_stream(payload: &[u8]) -> Result<usize, TcpFailure> {
     let mut segments = 0usize;
     while offset < payload.len() {
         tcp_wait_for_window(1)?;
-        let peer_window = unsafe { (*addr_of!(TCP_CONNECTION)).peer_window as usize };
-        let length = tcp::MSS_BYTES
-            .min(peer_window)
-            .min(payload.len().saturating_sub(offset));
-        if length == 0 {
-            return Err(TcpFailure::Protocol);
+        let (mut window_bytes, mut available_slots) = unsafe {
+            let connection = &*addr_of!(TCP_CONNECTION);
+            (
+                tcp_send_window_available(connection),
+                connection.send_window.available_slots(),
+            )
+        };
+        while offset < payload.len() && window_bytes != 0 && available_slots != 0 {
+            let length = tcp::MSS_BYTES
+                .min(window_bytes)
+                .min(payload.len().saturating_sub(offset));
+            let end = offset + length;
+            let flags = tcp::ACK | if end == payload.len() { tcp::PSH } else { 0 };
+            tcp_queue_pending(flags, &payload[offset..end])?;
+            let index = unsafe { (*addr_of!(TCP_CONNECTION)).send_window.len() - 1 };
+            tcp_send_window_segment(index)?;
+            offset = end;
+            segments += 1;
+            available_slots -= 1;
+            window_bytes -= length;
         }
-        let end = offset + length;
-        let flags = tcp::ACK | if end == payload.len() { tcp::PSH } else { 0 };
-        tcp_queue_pending(flags, &payload[offset..end])?;
-        tcp_send_pending()?;
-        tcp_wait_for_pending_clear()?;
-        offset = end;
-        segments += 1;
     }
+    tcp_wait_for_pending_clear()?;
     Ok(segments)
 }
 
@@ -2585,7 +2610,11 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
             }
             connection.retries += 1;
             connection.pending_since = connection.polls;
-            Some((connection.retries, connection.pending_flags))
+            let flags = connection
+                .send_window
+                .segment(0)
+                .map_or(0, |segment| segment.flags);
+            Some((connection.retries, flags))
         } else {
             None
         }
@@ -2729,17 +2758,36 @@ fn tcp_sequence_drop_reason(sequence: u32, expected: u32) -> &'static [u8] {
     }
 }
 
-/// With one outstanding segment, only the current cumulative ACK boundary and
-/// the previous boundary (a duplicate ACK) are valid; partial/future ACKs fail.
+/// Accept duplicate, partial, and cumulative ACKs only within the transmitted
+/// sequence range, using TCP serial-number arithmetic across wraparound.
 fn tcp_ack_is_valid(connection: &TcpControlBlock, acknowledgement: u32) -> bool {
-    if connection.pending {
-        connection.pending_sequence == connection.send_unacknowledged
-            && (acknowledgement == connection.send_unacknowledged
-                || acknowledgement == connection.send_next)
-    } else {
-        connection.send_unacknowledged == connection.send_next
-            && acknowledgement == connection.send_next
+    tcp::SendWindow::acknowledgement_advance(
+        acknowledgement,
+        connection.send_unacknowledged,
+        connection.send_next,
+    )
+    .is_some()
+}
+
+fn tcp_apply_ack(
+    connection: &mut TcpControlBlock,
+    acknowledgement: u32,
+) -> Result<tcp::SendAck, TcpFailure> {
+    let acknowledged = connection
+        .send_window
+        .acknowledge(
+            acknowledgement,
+            connection.send_unacknowledged,
+            connection.send_next,
+        )
+        .map_err(|_| TcpFailure::Protocol)?;
+    if acknowledged.advanced != 0 {
+        connection.send_unacknowledged = acknowledgement;
+        connection.pending = !connection.send_window.is_empty();
+        connection.pending_since = connection.polls;
+        connection.retries = 0;
     }
+    Ok(acknowledged)
 }
 
 fn tcp_segment_sequence_acceptable(connection: &TcpControlBlock, segment: TcpSegment<'_>) -> bool {
@@ -2827,6 +2875,7 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 && segment.payload.is_empty()
             {
                 connection.send_unacknowledged = segment.acknowledgement;
+                connection.send_window.clear();
                 connection.pending = false;
                 connection.retries = 0;
                 connection.receive_next = segment.sequence.wrapping_add(1);
@@ -2871,11 +2920,16 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
             drop_reason = Some(b"acknowledgement");
         } else {
             connection.peer_window = segment.window;
-            if segment.acknowledgement == connection.send_next && connection.pending {
-                let acknowledged_flags = connection.pending_flags;
-                connection.send_unacknowledged = segment.acknowledgement;
-                connection.pending = false;
-                connection.retries = 0;
+            let acknowledged_flags = match tcp_apply_ack(connection, segment.acknowledgement) {
+                Ok(acknowledged) => Some(acknowledged.acknowledged_flags),
+                Err(_) => {
+                    connection.failure = Some(TcpFailure::Protocol);
+                    drop_reason = Some(b"acknowledgement_state");
+                    send_ack = true;
+                    None
+                }
+            };
+            if let Some(acknowledged_flags) = acknowledged_flags {
                 if acknowledged_flags & tcp::FIN != 0 {
                     connection.state = match connection.state {
                         TcpState::FinWait1 if connection.peer_fin => TcpState::TimeWait,
@@ -2885,36 +2939,38 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                         state => state,
                     };
                 }
-            }
-            if connection.peer_fin && (!segment.payload.is_empty() || segment.flags & tcp::FIN != 0)
-            {
-                drop_reason = Some(b"after_fin");
-                send_ack = true;
-            } else if !segment.payload.is_empty() || segment.flags & tcp::FIN != 0 {
-                let active_user_slot = addr_of!(TCP_ACTIVE_USER_SLOT).read();
-                let capacity = if active_user_slot.is_some() {
-                    tcp::MAX_STREAM_BYTES
-                } else {
-                    tcp::MAX_SHELL_STREAM_BYTES
-                };
-                match tcp_reassemble_connection(connection, active_user_slot, segment, capacity) {
-                    Ok(outcome) => {
-                        tcp_report_reassembly(outcome);
-                        if outcome.fin_consumed {
-                            connection.state = match connection.state {
-                                TcpState::Established => TcpState::CloseWait,
-                                TcpState::FinWait1 => TcpState::Closing,
-                                TcpState::FinWait2 | TcpState::Closing => TcpState::TimeWait,
-                                TcpState::LastAck | TcpState::CloseWait => connection.state,
-                                state => state,
-                            };
+                if connection.peer_fin
+                    && (!segment.payload.is_empty() || segment.flags & tcp::FIN != 0)
+                {
+                    drop_reason = Some(b"after_fin");
+                    send_ack = true;
+                } else if !segment.payload.is_empty() || segment.flags & tcp::FIN != 0 {
+                    let active_user_slot = addr_of!(TCP_ACTIVE_USER_SLOT).read();
+                    let capacity = if active_user_slot.is_some() {
+                        tcp::MAX_STREAM_BYTES
+                    } else {
+                        tcp::MAX_SHELL_STREAM_BYTES
+                    };
+                    match tcp_reassemble_connection(connection, active_user_slot, segment, capacity)
+                    {
+                        Ok(outcome) => {
+                            tcp_report_reassembly(outcome);
+                            if outcome.fin_consumed {
+                                connection.state = match connection.state {
+                                    TcpState::Established => TcpState::CloseWait,
+                                    TcpState::FinWait1 => TcpState::Closing,
+                                    TcpState::FinWait2 | TcpState::Closing => TcpState::TimeWait,
+                                    TcpState::LastAck | TcpState::CloseWait => connection.state,
+                                    state => state,
+                                };
+                            }
+                            send_ack = true;
                         }
-                        send_ack = true;
-                    }
-                    Err(_) => {
-                        drop_reason = Some(b"reassembly_state");
-                        connection.failure = Some(TcpFailure::Protocol);
-                        send_ack = true;
+                        Err(_) => {
+                            drop_reason = Some(b"reassembly_state");
+                            connection.failure = Some(TcpFailure::Protocol);
+                            send_ack = true;
+                        }
                     }
                 }
             }

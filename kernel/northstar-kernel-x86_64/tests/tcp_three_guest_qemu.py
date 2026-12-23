@@ -315,11 +315,22 @@ class EthernetSwitch:
             if (self.bad_ack_enabled and source == 1 and not meta["payload"]
                     and meta["flags"] & 0x10 and not meta["flags"] & 0x05
                     and not self.bad_ack_sent):
-                end = self.server_data_end.get((CLIENT_A_IP, meta["source_port"]))
-                if end is not None and meta["acknowledgement"] == end:
-                    self.bad_ack_sent = True
-                    invalid_ack = rewrite(frame, acknowledgement=end + 1)
-                    self._forward(source, invalid_ack, injected=True)
+                key = (CLIENT_A_IP, meta["source_port"])
+                end = self.server_data_end.get(key)
+                server_isn = self.syn_isn.get(key)
+                if end is not None and server_isn is not None:
+                    first_data_ack = (server_isn + 1) & 0xFFFFFFFF
+                    acknowledged = (meta["acknowledgement"] - first_data_ack) & 0xFFFFFFFF
+                    sent = (end - first_data_ack) & 0xFFFFFFFF
+                    if 0 < acknowledged <= sent:
+                        self.bad_ack_sent = True
+                        # Probe the first real response ACK while data is in flight.
+                        # The 4 KiB jump exceeds this bounded 512-byte stream and
+                        # the sender's 1,024-byte maximum flight, even with a FIN.
+                        invalid_ack = rewrite(
+                            frame, acknowledgement=meta["acknowledgement"] + 0x1000
+                        )
+                        self._forward(source, invalid_ack, injected=True)
 
         self._forward(source, frame, injected=injected)
 
@@ -485,29 +496,49 @@ def audit_stream(relay: EthernetSwitch, source_ip: str, destination_ip: str,
         if event["sequence"] not in seen:
             seen.add(event["sequence"])
             unique.append(event)
+    if not unique or any(len(item["payload"]) > 64 for item in unique):
+        raise RuntimeError("stream missing or exceeded the 64-byte MSS")
+    if source_ip == SERVER_IP:
+        initial_sequence = relay.syn_isn.get(
+            (destination_ip, unique[0]["destination_port"]),
+        )
+    else:
+        initial_sequence = relay.client_isn.get(
+            (source_ip, unique[0]["source_port"]),
+        )
+    if initial_sequence is None:
+        raise RuntimeError("stream audit lacks the connection's initial sequence number")
+    stream_start = (initial_sequence + 1) & 0xFFFFFFFF
+    unique.sort(key=lambda item: (item["sequence"] - stream_start) & 0xFFFFFFFF)
     actual = b"".join(event["payload"] for event in unique)
     if actual != expected:
         raise RuntimeError(
             f"stream {source_ip}->{destination_ip}:{port} mismatch {len(actual)} != {len(expected)}"
         )
-    if not unique or any(len(item["payload"]) > 64 for item in unique):
-        raise RuntimeError("stream missing or exceeded the 64-byte MSS")
-    seq = unique[0]["sequence"]
-    boundaries = set()
+    seq = stream_start
+    boundaries = []
     for item in unique:
         if item["sequence"] != seq:
-            raise RuntimeError("stream sequence boundaries were not contiguous")
+            raise RuntimeError(
+                "stream sequence boundaries were not contiguous after ordering by sequence space"
+            )
         seq = (seq + len(item["payload"])) & 0xFFFFFFFF
-        boundaries.add(seq)
+        boundaries.append((seq - stream_start) & 0xFFFFFFFF)
     receiver_acks = [event for event in events
                      if event["source_ip"] == destination_ip
                      and event["destination_ip"] == source_ip
                      and (event["source_port"] == port if destination_ip == SERVER_IP
                           else event["destination_port"] == port)
                      and event["flags"] & 0x10]
-    acknowledged = {item["acknowledgement"] for item in receiver_acks}
-    if boundaries - acknowledged:
-        raise RuntimeError(f"missing cumulative ACK boundaries: {sorted(boundaries - acknowledged)}")
+    ack_offsets = [((event["acknowledgement"] - stream_start) & 0xFFFFFFFF)
+                   for event in receiver_acks]
+    ack_offsets = [offset for offset in ack_offsets if offset <= len(expected) + 1]
+    if len(expected) not in ack_offsets:
+        raise RuntimeError("receiver did not cumulatively ACK the complete data stream")
+    highest_acknowledged = max(ack_offsets, default=0)
+    uncovered = [boundary for boundary in boundaries if boundary > highest_acknowledged]
+    if uncovered:
+        raise RuntimeError(f"cumulative ACK did not cover sequence boundaries: {uncovered}")
     return [len(item["payload"]) for item in unique]
 
 

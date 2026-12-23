@@ -597,6 +597,7 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     && segment.acknowledgement == peer.send_next
                 {
                     peer.send_unacknowledged = segment.acknowledgement;
+                    peer.send_window.clear();
                     peer.pending = false;
                     peer.retries = 0;
                     peer.peer_window = segment.window;
@@ -662,33 +663,39 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     peer.last_activity_poll = peer.polls;
                     peer.peer_window = segment.window;
                     note_server_activity();
-                    if segment.acknowledgement == peer.send_next && peer.pending {
-                        let acknowledged_flags = peer.pending_flags;
-                        peer.send_unacknowledged = segment.acknowledgement;
-                        peer.pending = false;
-                        peer.retries = 0;
+                    let acknowledged_flags =
+                        match super::tcp_apply_ack(peer, segment.acknowledgement) {
+                            Ok(acknowledged) => Some(acknowledged.acknowledged_flags),
+                            Err(_) => {
+                                peer.failure = Some(TcpFailure::Protocol);
+                                send_ack = true;
+                                drop_reason = Some(b"acknowledgement_state");
+                                None
+                            }
+                        };
+                    if let Some(acknowledged_flags) = acknowledged_flags {
                         if acknowledged_flags & tcp::FIN != 0 && peer.state == TcpState::LastAck {
                             peer.state = TcpState::Closed;
                         }
-                    }
-                    if peer.peer_fin
-                        && (!segment.payload.is_empty() || segment.flags & tcp::FIN != 0)
-                    {
-                        send_ack = true;
-                        drop_reason = Some(b"after_fin");
-                    } else if !segment.payload.is_empty() || segment.flags & tcp::FIN != 0 {
-                        match reassemble_segment(peer, segment) {
-                            Ok(outcome) => {
-                                super::tcp_report_reassembly(outcome);
-                                if outcome.fin_consumed && peer.state == TcpState::Established {
-                                    peer.state = TcpState::CloseWait;
+                        if peer.peer_fin
+                            && (!segment.payload.is_empty() || segment.flags & tcp::FIN != 0)
+                        {
+                            send_ack = true;
+                            drop_reason = Some(b"after_fin");
+                        } else if !segment.payload.is_empty() || segment.flags & tcp::FIN != 0 {
+                            match reassemble_segment(peer, segment) {
+                                Ok(outcome) => {
+                                    super::tcp_report_reassembly(outcome);
+                                    if outcome.fin_consumed && peer.state == TcpState::Established {
+                                        peer.state = TcpState::CloseWait;
+                                    }
+                                    send_ack = true;
                                 }
-                                send_ack = true;
-                            }
-                            Err(_) => {
-                                send_ack = true;
-                                drop_reason = Some(b"reassembly_state");
-                                peer.failure = Some(TcpFailure::Protocol);
+                                Err(_) => {
+                                    send_ack = true;
+                                    drop_reason = Some(b"reassembly_state");
+                                    peer.failure = Some(TcpFailure::Protocol);
+                                }
                             }
                         }
                     }
@@ -778,7 +785,11 @@ fn service_connections() -> Result<(), TcpFailure> {
                     let peer = connection_mut(slot);
                     peer.retries = retry_count;
                     peer.pending_since = peer.polls;
-                    Some(Ok((retry_count, peer.pending_flags)))
+                    let flags = peer
+                        .send_window
+                        .segment(0)
+                        .map_or(0, |segment| segment.flags);
+                    Some(Ok((retry_count, flags)))
                 }
             } else {
                 None
@@ -818,42 +829,48 @@ fn service_connections() -> Result<(), TcpFailure> {
             crate::serial_write(b"\r\n");
         }
 
-        let send_stream = {
-            let peer = connection(slot);
-            peer.message_ready
-                && !peer.pending
-                && peer.server_echo_offset < peer.received_length
-                && peer.peer_window != 0
-                && matches!(peer.state, TcpState::Established | TcpState::CloseWait)
-        };
-        if send_stream {
-            let (offset, end, flags, payload) = {
+        loop {
+            let next_segment = {
                 let peer = connection(slot);
-                let available = peer.received_length.saturating_sub(peer.server_echo_offset);
-                let length = tcp::MSS_BYTES.min(peer.peer_window as usize).min(available);
-                let start = peer.server_echo_offset;
-                let end = start + length;
-                let mut payload = [0u8; tcp::MSS_BYTES];
-                payload[..length].copy_from_slice(&peer.received_payload[start..end]);
-                (
-                    start,
-                    end,
-                    tcp::ACK
-                        | if end == peer.received_length {
-                            tcp::PSH
-                        } else {
-                            0
-                        },
-                    (payload, length),
-                )
+                if !peer.message_ready
+                    || peer.server_echo_offset >= peer.received_length
+                    || !matches!(peer.state, TcpState::Established | TcpState::CloseWait)
+                    || peer.send_window.available_slots() == 0
+                {
+                    None
+                } else {
+                    let window_bytes = super::tcp_send_window_available(peer);
+                    let available = peer.received_length.saturating_sub(peer.server_echo_offset);
+                    let length = tcp::MSS_BYTES.min(window_bytes).min(available);
+                    if length == 0 {
+                        None
+                    } else {
+                        let start = peer.server_echo_offset;
+                        let end = start + length;
+                        let mut payload = [0u8; tcp::MSS_BYTES];
+                        payload[..length].copy_from_slice(&peer.received_payload[start..end]);
+                        Some((
+                            peer.send_window.len(),
+                            end,
+                            tcp::ACK
+                                | if end == peer.received_length {
+                                    tcp::PSH
+                                } else {
+                                    0
+                                },
+                            payload,
+                            length,
+                        ))
+                    }
+                }
             };
-            if end <= offset || payload.1 == 0 {
-                return Err(TcpFailure::Protocol);
-            }
-            queue_pending(slot, flags, &payload.0[..payload.1])?;
+            let Some((index, end, flags, payload, length)) = next_segment else {
+                break;
+            };
+            queue_pending(slot, flags, &payload[..length])?;
             connection_mut(slot).server_echo_offset = end;
             connection_mut(slot).server_echo_segments += 1;
-            send_pending(slot)?;
+            send_window_segment(slot, index)?;
         }
 
         let finish_stream = {
@@ -890,7 +907,11 @@ fn service_connections() -> Result<(), TcpFailure> {
 }
 
 fn retransmission_limit(peer: &TcpControlBlock) -> u8 {
-    if peer.pending_flags & tcp::FIN != 0 {
+    if peer
+        .send_window
+        .last_flags()
+        .is_some_and(|flags| flags & tcp::FIN != 0)
+    {
         TCP_SERVER_FIN_MAX_RETRANSMISSIONS
     } else {
         tcp::MAX_RETRANSMISSIONS
@@ -958,60 +979,64 @@ fn write_failure(failure: TcpFailure) {
 }
 
 fn queue_pending(slot: usize, flags: u8, payload: &[u8]) -> Result<(), TcpFailure> {
-    if payload.len() > tcp::MAX_PAYLOAD_BYTES {
+    if payload.len() > tcp::MSS_BYTES {
         return Err(TcpFailure::Protocol);
     }
     let peer = connection_mut(slot);
-    if peer.state == TcpState::Closed || peer.pending {
+    if peer.state == TcpState::Closed || peer.send_window.available_slots() == 0 {
         return Err(TcpFailure::Protocol);
     }
-    let mut consumed = payload.len() as u32;
-    if flags & tcp::SYN != 0 {
-        consumed = consumed.wrapping_add(1);
-    }
-    if flags & tcp::FIN != 0 {
-        consumed = consumed.wrapping_add(1);
-    }
+    let was_empty = peer.send_window.is_empty();
+    let sequence = peer.send_next;
+    peer.send_window
+        .queue(sequence, flags, payload)
+        .map_err(|_| TcpFailure::Protocol)?;
+    let consumed =
+        payload.len() as u32 + u32::from(flags & tcp::SYN != 0) + u32::from(flags & tcp::FIN != 0);
     peer.pending = true;
-    peer.pending_sequence = peer.send_next;
-    peer.pending_flags = flags;
-    peer.pending_length = payload.len();
-    peer.pending_payload[..payload.len()].copy_from_slice(payload);
     peer.send_next = peer.send_next.wrapping_add(consumed);
-    peer.pending_since = peer.polls;
-    peer.retries = 0;
+    if was_empty {
+        peer.pending_since = peer.polls;
+        peer.retries = 0;
+    }
     Ok(())
 }
 
 fn send_pending(slot: usize) -> Result<(), TcpFailure> {
-    let (sequence, acknowledgement, flags, window, payload, length) = {
+    let count = connection(slot).send_window.len();
+    if count == 0 {
+        return Err(TcpFailure::Protocol);
+    }
+    for index in 0..count {
+        send_window_segment(slot, index)?;
+    }
+    Ok(())
+}
+
+fn send_window_segment(slot: usize, index: usize) -> Result<(), TcpFailure> {
+    let (segment, acknowledgement, window) = {
         let peer = connection(slot);
-        if !peer.pending {
-            return Err(TcpFailure::Protocol);
-        }
-        let mut payload = [0u8; tcp::MAX_PAYLOAD_BYTES];
-        payload[..peer.pending_length]
-            .copy_from_slice(&peer.pending_payload[..peer.pending_length]);
+        let segment = peer
+            .send_window
+            .segment(index)
+            .ok_or(TcpFailure::Protocol)?;
         (
-            peer.pending_sequence,
-            if peer.pending_flags & tcp::ACK != 0 {
+            segment,
+            if segment.flags & tcp::ACK != 0 {
                 peer.receive_next
             } else {
                 0
             },
-            peer.pending_flags,
             receive_window(peer),
-            payload,
-            peer.pending_length,
         )
     };
     send_packet(
         slot,
-        sequence,
+        segment.sequence,
         acknowledgement,
-        flags,
+        segment.flags,
         window,
-        &payload[..length],
+        &segment.payload[..segment.length],
     )
 }
 

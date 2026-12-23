@@ -45,8 +45,215 @@ pub struct Segment<'a> {
     pub payload: &'a [u8],
 }
 
-const REASSEMBLY_WORDS: usize = MAX_STREAM_BYTES.div_ceil(64);
+pub const SEND_WINDOW_SEGMENTS: usize = 16;
+pub const SEND_WINDOW_BYTES: usize = SEND_WINDOW_SEGMENTS * MSS_BYTES;
 const SERIAL_HALF_RANGE: u32 = 1 << 31;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutboundSegment {
+    pub sequence: u32,
+    pub flags: u8,
+    pub payload: [u8; MSS_BYTES],
+    pub length: usize,
+}
+
+impl OutboundSegment {
+    const fn empty() -> Self {
+        Self {
+            sequence: 0,
+            flags: 0,
+            payload: [0; MSS_BYTES],
+            length: 0,
+        }
+    }
+
+    pub const fn sequence_length(&self) -> usize {
+        self.length + (self.flags & SYN != 0) as usize + (self.flags & FIN != 0) as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SendWindowError {
+    Full,
+    EmptySegment,
+    PayloadTooLarge,
+    InvalidAcknowledgement,
+    InconsistentState,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SendAck {
+    pub advanced: u32,
+    pub acknowledged_flags: u8,
+}
+
+/// Fixed-capacity outstanding TCP data. Payload bytes stay kernel-owned until
+/// their sequence space is cumulatively acknowledged; partial ACKs trim only
+/// the acknowledged prefix so the remaining suffix can be retransmitted.
+#[derive(Clone, Copy)]
+pub struct SendWindow {
+    segments: [Option<OutboundSegment>; SEND_WINDOW_SEGMENTS],
+    length: usize,
+    peak_segments: usize,
+    peak_bytes: usize,
+}
+
+impl SendWindow {
+    pub const fn new() -> Self {
+        Self {
+            segments: [None; SEND_WINDOW_SEGMENTS],
+            length: 0,
+            peak_segments: 0,
+            peak_bytes: 0,
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    pub const fn len(&self) -> usize {
+        self.length
+    }
+
+    pub const fn available_slots(&self) -> usize {
+        SEND_WINDOW_SEGMENTS - self.length
+    }
+
+    pub const fn peak_segments(&self) -> usize {
+        self.peak_segments
+    }
+
+    pub const fn peak_bytes(&self) -> usize {
+        self.peak_bytes
+    }
+
+    pub fn segment(&self, index: usize) -> Option<OutboundSegment> {
+        if index >= self.length {
+            return None;
+        }
+        self.segments[index]
+    }
+
+    pub fn last_flags(&self) -> Option<u8> {
+        self.length
+            .checked_sub(1)
+            .and_then(|index| self.segments[index].map(|segment| segment.flags))
+    }
+
+    pub fn queue(
+        &mut self,
+        sequence: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Result<(), SendWindowError> {
+        if payload.len() > MSS_BYTES {
+            return Err(SendWindowError::PayloadTooLarge);
+        }
+        if payload.is_empty() && flags & (SYN | FIN) == 0 {
+            return Err(SendWindowError::EmptySegment);
+        }
+        if self.length == SEND_WINDOW_SEGMENTS {
+            return Err(SendWindowError::Full);
+        }
+        let mut segment = OutboundSegment::empty();
+        segment.sequence = sequence;
+        segment.flags = flags;
+        segment.length = payload.len();
+        segment.payload[..payload.len()].copy_from_slice(payload);
+        self.segments[self.length] = Some(segment);
+        self.length += 1;
+        let outstanding_bytes = self.segments[..self.length]
+            .iter()
+            .flatten()
+            .map(OutboundSegment::sequence_length)
+            .sum();
+        self.peak_segments = self.peak_segments.max(self.length);
+        self.peak_bytes = self.peak_bytes.max(outstanding_bytes);
+        Ok(())
+    }
+
+    /// Whether `acknowledgement` is a duplicate ACK or advances within the
+    /// currently transmitted sequence range, using RFC serial-number ordering.
+    pub fn acknowledgement_advance(
+        acknowledgement: u32,
+        send_unacknowledged: u32,
+        send_next: u32,
+    ) -> Option<u32> {
+        let outstanding = send_next.wrapping_sub(send_unacknowledged);
+        let advance = acknowledgement.wrapping_sub(send_unacknowledged);
+        (outstanding < SERIAL_HALF_RANGE && advance <= outstanding).then_some(advance)
+    }
+
+    /// Drop fully acknowledged segments and trim a partially acknowledged data
+    /// segment. The caller updates `send_unacknowledged` to the accepted ACK.
+    pub fn acknowledge(
+        &mut self,
+        acknowledgement: u32,
+        send_unacknowledged: u32,
+        send_next: u32,
+    ) -> Result<SendAck, SendWindowError> {
+        let advance =
+            Self::acknowledgement_advance(acknowledgement, send_unacknowledged, send_next)
+                .ok_or(SendWindowError::InvalidAcknowledgement)?;
+        if advance == 0 {
+            return Ok(SendAck::default());
+        }
+
+        let mut remaining = advance as usize;
+        let mut acknowledged_flags = 0u8;
+        while remaining != 0 {
+            let Some(mut segment) = self.segments[0] else {
+                return Err(SendWindowError::InconsistentState);
+            };
+            let sequence_length = segment.sequence_length();
+            if remaining >= sequence_length {
+                remaining -= sequence_length;
+                acknowledged_flags |= segment.flags;
+                self.remove_first();
+                continue;
+            }
+
+            let syn_bytes = usize::from(segment.flags & SYN != 0);
+            if remaining < syn_bytes {
+                return Err(SendWindowError::InconsistentState);
+            }
+            let data_bytes = remaining - syn_bytes;
+            if data_bytes > segment.length {
+                return Err(SendWindowError::InconsistentState);
+            }
+            if syn_bytes != 0 {
+                segment.flags &= !SYN;
+                acknowledged_flags |= SYN;
+            }
+            if data_bytes != 0 {
+                segment.payload.copy_within(data_bytes..segment.length, 0);
+                segment.length -= data_bytes;
+            }
+            segment.sequence = acknowledgement;
+            self.segments[0] = Some(segment);
+            remaining = 0;
+        }
+        Ok(SendAck {
+            advanced: advance,
+            acknowledged_flags,
+        })
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    fn remove_first(&mut self) {
+        for index in 1..self.length {
+            self.segments[index - 1] = self.segments[index];
+        }
+        self.length -= 1;
+        self.segments[self.length] = None;
+    }
+}
+
+const REASSEMBLY_WORDS: usize = MAX_STREAM_BYTES.div_ceil(64);
 
 /// Fixed-capacity receive state; payload bytes live in the caller's application buffer.
 #[derive(Clone, Copy)]
@@ -411,6 +618,111 @@ mod tests {
 
     const CLIENT: [u8; 4] = [192, 0, 2, 1];
     const SERVER: [u8; 4] = [192, 0, 2, 2];
+
+    #[test]
+    fn send_window_is_fixed_capacity_and_cumulative_ack_frees_slots() {
+        let mut window = SendWindow::new();
+        let payload = [0x5a; MSS_BYTES];
+        let mut next = 0x1000u32;
+        for _ in 0..SEND_WINDOW_SEGMENTS {
+            window.queue(next, ACK, &payload).unwrap();
+            next = next.wrapping_add(MSS_BYTES as u32);
+        }
+        assert_eq!(window.len(), SEND_WINDOW_SEGMENTS);
+        assert_eq!(window.available_slots(), 0);
+        assert_eq!(window.peak_segments(), SEND_WINDOW_SEGMENTS);
+        assert_eq!(window.peak_bytes(), SEND_WINDOW_BYTES);
+        assert_eq!(
+            window.queue(next, ACK, &payload),
+            Err(SendWindowError::Full)
+        );
+
+        let acknowledged = window.acknowledge(0x1040, 0x1000, next).unwrap();
+        assert_eq!(acknowledged.advanced, MSS_BYTES as u32);
+        assert_eq!(window.len(), SEND_WINDOW_SEGMENTS - 1);
+        window.queue(next, ACK, &payload).unwrap();
+        assert_eq!(window.len(), SEND_WINDOW_SEGMENTS);
+        assert_eq!(window.last_flags(), Some(ACK));
+        window.clear();
+        assert!(window.is_empty());
+        assert_eq!(window.peak_segments(), 0);
+        assert_eq!(window.peak_bytes(), 0);
+    }
+
+    #[test]
+    fn send_window_partial_ack_trims_only_the_unacknowledged_suffix() {
+        let mut window = SendWindow::new();
+        window.queue(100, ACK | PSH, b"abcdef").unwrap();
+
+        let acknowledged = window.acknowledge(103, 100, 106).unwrap();
+        assert_eq!(acknowledged.advanced, 3);
+        assert_eq!(window.len(), 1);
+        let remaining = window.segment(0).unwrap();
+        assert_eq!(remaining.sequence, 103);
+        assert_eq!(remaining.flags, ACK | PSH);
+        assert_eq!(remaining.length, 3);
+        assert_eq!(&remaining.payload[..remaining.length], b"def");
+    }
+
+    #[test]
+    fn send_window_cumulative_ack_crosses_segments_and_wraps_sequence_space() {
+        let mut window = SendWindow::new();
+        let full = [0x31; MSS_BYTES];
+        window.queue(0xffff_ffe0, ACK, &full).unwrap();
+        window.queue(0x20, ACK | PSH, &[0x42; 32]).unwrap();
+
+        let acknowledged = window.acknowledge(0x30, 0xffff_ffe0, 0x40).unwrap();
+        assert_eq!(acknowledged.advanced, 0x50);
+        assert_eq!(window.len(), 1);
+        let remaining = window.segment(0).unwrap();
+        assert_eq!(remaining.sequence, 0x30);
+        assert_eq!(remaining.length, 16);
+        assert_eq!(&remaining.payload[..remaining.length], &[0x42; 16]);
+        assert_eq!(remaining.flags, ACK | PSH);
+        assert_eq!(
+            SendWindow::acknowledgement_advance(0xffff_ffff, 0x30, 0x40),
+            None
+        );
+    }
+
+    #[test]
+    fn send_window_rejects_future_and_stale_acknowledgements_without_mutation() {
+        let mut window = SendWindow::new();
+        window.queue(0x100, ACK, &[1, 2, 3, 4]).unwrap();
+        let before = window.segment(0).unwrap();
+
+        assert_eq!(
+            window.acknowledge(0x105, 0x100, 0x104),
+            Err(SendWindowError::InvalidAcknowledgement)
+        );
+        assert_eq!(
+            window.acknowledge(0x0ff, 0x100, 0x104),
+            Err(SendWindowError::InvalidAcknowledgement)
+        );
+        assert_eq!(window.segment(0), Some(before));
+    }
+
+    #[test]
+    fn send_window_counts_syn_and_fin_sequence_space_independently() {
+        let mut window = SendWindow::new();
+        window.queue(10, SYN, &[]).unwrap();
+        assert_eq!(window.segment(0).unwrap().sequence_length(), 1);
+        assert_eq!(
+            window.acknowledge(11, 10, 11).unwrap().acknowledged_flags,
+            SYN
+        );
+        window.queue(11, ACK | PSH, b"hello").unwrap();
+        window.queue(16, FIN | ACK, &[]).unwrap();
+        assert_eq!(window.segment(1).unwrap().sequence_length(), 1);
+
+        let data_ack = window.acknowledge(16, 11, 17).unwrap();
+        assert_eq!(data_ack.advanced, 5);
+        assert_eq!(data_ack.acknowledged_flags, ACK | PSH);
+        assert_eq!(window.len(), 1);
+        let fin_ack = window.acknowledge(17, 16, 17).unwrap();
+        assert_eq!(fin_ack.acknowledged_flags, FIN | ACK);
+        assert!(window.is_empty());
+    }
 
     #[test]
     fn build_parse_round_trip_and_odd_length_payload() {
