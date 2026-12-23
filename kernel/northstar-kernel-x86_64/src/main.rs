@@ -121,6 +121,8 @@ const USER_DATA_SELECTOR: u64 = 0x23;
 const USER_CODE_SELECTOR: u64 = 0x2b;
 const TSS_SELECTOR: u16 = 0x30;
 const IDT_TIMER_VECTOR: u64 = 32;
+const IDT_PIC_IRQ_VECTOR_START: u64 = 34;
+const IDT_PIC_IRQ_VECTOR_END: u64 = 47;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 const IDT_KEYBOARD_VECTOR: u64 = 33;
 const IDT_SYSCALL_VECTOR: u64 = 128;
@@ -441,6 +443,8 @@ const EMPTY_IDT_ENTRY: IdtEntry = IdtEntry {
 
 static mut KERNEL: MaybeUninit<Kernel> = MaybeUninit::uninit();
 static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
+#[cfg(northstar_e1000_test)]
+static mut E1000_TEST_IDT: [IdtEntry; 48] = [EMPTY_IDT_ENTRY; 48];
 static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
 static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
     [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
@@ -629,6 +633,9 @@ static mut ELF_LOAD_SCRATCH: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PA
 static mut IDLE_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
 #[unsafe(no_mangle)]
 static mut IDLE_FPU_STATE: FpuState = FpuState([0; 512]);
+#[allow(dead_code)]
+#[unsafe(no_mangle)]
+static mut E1000_TEST_IRQ_FPU_STATE: FpuState = FpuState([0; 512]);
 
 #[cfg(any(
     northstar_process_lifecycle_test,
@@ -641,6 +648,7 @@ static PROCESS_CHILD_ELF: &[u8] = include_bytes!(env!("NORTHSTAR_PROCESS_CHILD_E
 
 unsafe extern "C" {
     static isr_stub_table: [u64; 256];
+    fn isr_e1000_test();
     static mut gdt_tss_low: u64;
     static mut gdt_tss_high: u64;
     static __kernel_start: u8;
@@ -744,7 +752,7 @@ fn initialize_ps2_keyboard() -> bool {
     ps2_wait_output() == Some(0xfa)
 }
 
-fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool) {
+fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool, nic_irq: Option<u8>) {
     // Mask both legacy PICs before remapping IRQs away from CPU exceptions.
     port_out(0x21, 0xff);
     port_out(0xa1, 0xff);
@@ -765,6 +773,7 @@ fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool) {
 
     // Keep test IRQ policy intact while enabling only explicitly requested devices.
     let mut master_mask = 0xffu8;
+    let mut slave_mask = 0xffu8;
     if timer_enabled {
         master_mask &= !0x01;
     }
@@ -775,8 +784,16 @@ fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool) {
     if keyboard_ready {
         master_mask &= !0x02;
     }
+    if let Some(irq) = nic_irq.filter(|irq| (3..=15).contains(irq)) {
+        if irq < 8 {
+            master_mask &= !(1 << irq);
+        } else {
+            slave_mask &= !(1 << (irq - 8));
+            master_mask &= !(1 << 2);
+        }
+    }
     port_out(0x21, master_mask);
-    port_out(0xa1, 0xff);
+    port_out(0xa1, slave_mask);
     if timer_enabled {
         serial_write(b"NORTHSTAR_TIMER_READY hz=100 vector=32\r\n");
     } else {
@@ -4762,7 +4779,12 @@ fn install_tss_and_idt() {
         addr_of_mut!(gdt_tss_low).write_unaligned(low);
         addr_of_mut!(gdt_tss_high).write_unaligned(high);
         asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nomem, nostack, preserves_flags));
+    }
+    install_idt();
+}
 
+fn install_idt() {
+    unsafe {
         let idt_ptr = addr_of_mut!(IDT).cast::<IdtEntry>();
         let stubs = addr_of!(isr_stub_table).cast::<u64>();
         for vector in 0..256usize {
@@ -4784,6 +4806,33 @@ fn install_tss_and_idt() {
         }
         let idtr = IdtRegister {
             limit: (size_of::<IdtEntry>() * 256 - 1) as u16,
+            base: idt_ptr as u64,
+        };
+        asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
+    }
+}
+
+#[cfg(northstar_e1000_test)]
+fn install_e1000_test_idt(irq_line: u8) {
+    if !(3..=15).contains(&irq_line) {
+        serial_write(b"NORTHSTAR_E1000_TEST_FAIL reason=invalid_irq_route\r\n");
+        exit_qemu(0x11);
+    }
+    let vector = 32usize + irq_line as usize;
+    unsafe {
+        let idt_ptr = addr_of_mut!(E1000_TEST_IDT).cast::<IdtEntry>();
+        let handler = isr_e1000_test as *const () as usize as u64;
+        idt_ptr.add(vector).write(IdtEntry {
+            offset_low: handler as u16,
+            selector: KERNEL_CODE_SELECTOR,
+            ist: 0,
+            attributes: 0x8e,
+            offset_middle: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            reserved: 0,
+        });
+        let idtr = IdtRegister {
+            limit: (size_of::<IdtEntry>() * 48 - 1) as u16,
             base: idt_ptr as u64,
         };
         asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
@@ -5622,10 +5671,13 @@ extern "C" fn kernel_idle_network_service_once() {
         // The assembly idle loop enters with interrupts disabled; this bounded
         // pump may touch e1000/DHCP state but never runs inside an IRQ handler.
         os_network::service_once();
+        e1000::note_idle_hlt();
         unsafe {
             if !addr_of!(OBSERVED_IDLE_NETWORK_PUMP).read() {
                 addr_of_mut!(OBSERVED_IDLE_NETWORK_PUMP).write(true);
-                serial_write(b"NORTHSTAR_IDLE_NETWORK_PUMP cpl=0 irq=0 bounded_rx=1\r\n");
+                serial_write(
+                    b"NORTHSTAR_IDLE_NETWORK_PUMP cpl=0 irq=event_top_half bounded_rx=1 idle=sti_hlt\r\n",
+                );
             }
         }
     }
@@ -5698,6 +5750,23 @@ fn handle_keyboard_interrupt() {
         }
     }
     port_out(0x20, 0x20); // IRQ1 is serviced by the master 8259 PIC.
+}
+
+fn handle_pic_irq_interrupt(frame_ptr: *mut TrapFrame, vector: u64) -> *mut TrapFrame {
+    let irq = (vector - IDT_TIMER_VECTOR) as u8;
+    let is_e1000_line = e1000::interrupt_line() == Some(irq);
+    if is_e1000_line {
+        // Reading ICR first deasserts level-triggered PCI INTx before PIC EOI.
+        let _ = e1000::handle_interrupt();
+    }
+    if irq >= 8 {
+        port_out(0xa0, 0x20);
+    }
+    port_out(0x20, 0x20);
+    if is_e1000_line {
+        e1000::note_pic_eoi();
+    }
+    frame_ptr
 }
 
 fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
@@ -7464,6 +7533,9 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         serial_write(b"\r\n");
         exit_qemu(0x11);
     }
+    if (IDT_PIC_IRQ_VECTOR_START..=IDT_PIC_IRQ_VECTOR_END).contains(&vector) {
+        return handle_pic_irq_interrupt(frame_ptr, vector);
+    }
     #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
     if vector == IDT_KEYBOARD_VECTOR && cs & 3 == 0 {
         handle_keyboard_interrupt();
@@ -8527,7 +8599,7 @@ fn report_pci_e1000(functions: usize, result: &Result<Option<e1000::DeviceInfo>,
             } else {
                 b" link=down"
             });
-            serial_write(b" dma=static_bounded_polling ring=8\r\n");
+            serial_write(b" dma=static_bounded_interrupt_rx ring=8\r\n");
         }
         Err(error) => {
             serial_write(b" e1000=unavailable\r\nNORTHSTAR_E1000_INIT_ERROR reason=");
@@ -8563,6 +8635,28 @@ extern "C" fn kernel_main() -> ! {
         cfg!(northstar_fat16_boot) && matches!(e1000_result.as_ref(), Ok(Some(_)));
     #[cfg(northstar_fat16_boot)]
     os_network::initialize(&e1000_result);
+    #[cfg(northstar_e1000_test)]
+    {
+        if let Some(irq_line) = e1000::interrupt_line() {
+            install_e1000_test_idt(irq_line);
+        }
+        initialize_pic_pit(false, false, e1000::interrupt_line());
+        if let Ok(Some(info)) = e1000_result {
+            if let Err(error) = e1000::enable_interrupts() {
+                serial_write(b"NORTHSTAR_E1000_IRQ_ENABLE_FAIL reason=");
+                serial_write(e1000::error_name(error));
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            serial_write(b"NORTHSTAR_E1000_IRQ_READY line=");
+            serial_write_u32(info.irq_line as u32);
+            serial_write(b" pin=");
+            serial_write_u32(info.irq_pin as u32);
+            serial_write(b" route=pic_intx rx=ims\r\n");
+            unsafe { asm!("sti", options(nomem, nostack)) };
+        }
+        e1000_test::run(e1000_result, env!("NORTHSTAR_E1000_TEST_SCENARIO"));
+    }
     #[cfg(northstar_udp_user_api_test)]
     if os_network::udp_user_api_handle_guard_test(ROOT_TASK_ID.get()) {
         serial_write(
@@ -8572,8 +8666,6 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_UDP_USER_API_HANDLE_GUARD_FAIL\r\n");
         exit_qemu(0x11);
     }
-    #[cfg(northstar_e1000_test)]
-    e1000_test::run(e1000_result, env!("NORTHSTAR_E1000_TEST_SCENARIO"));
     #[cfg(northstar_high_frame_test)]
     drain_legacy_low_frames();
     let mut kernel = unsafe { Kernel::boot_in_place(&mut *addr_of_mut!(KERNEL)) };
@@ -8754,7 +8846,21 @@ extern "C" fn kernel_main() -> ! {
             || cfg!(northstar_idle_task_test)
             || network_timer_enabled,
         cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
+        e1000::interrupt_line(),
     );
+    if let Ok(Some(info)) = e1000_result {
+        if let Err(error) = e1000::enable_interrupts() {
+            serial_write(b"NORTHSTAR_E1000_IRQ_ENABLE_FAIL reason=");
+            serial_write(e1000::error_name(error));
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        serial_write(b"NORTHSTAR_E1000_IRQ_READY line=");
+        serial_write_u32(info.irq_line as u32);
+        serial_write(b" pin=");
+        serial_write_u32(info.irq_pin as u32);
+        serial_write(b" route=pic_intx rx=ims\r\n");
+    }
     #[cfg(northstar_fat16_boot)]
     let _ = os_network::initialize_monotonic_clock();
     #[cfg(northstar_ata_pio_test)]

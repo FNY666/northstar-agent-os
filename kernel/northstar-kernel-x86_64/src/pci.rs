@@ -34,6 +34,8 @@ pub enum ConfigError {
     FunctionOutOfRange,
     RegisterOutOfRange,
     RegisterUnaligned,
+    MalformedCapabilityList,
+    MessageSignaledInterruptStillEnabled,
 }
 
 /// Encode the CF8 mechanism-1 address register value for a dword config access.
@@ -107,6 +109,75 @@ pub unsafe fn write_config(
     Ok(())
 }
 
+/// Disable MSI/MSI-X so a legacy INTx driver can use the PCI interrupt line.
+/// Returns true when at least one enabled message-signaled mode was cleared.
+pub unsafe fn disable_message_signaled_interrupts(
+    address: PciAddress,
+) -> Result<bool, ConfigError> {
+    disable_message_signaled_interrupts_with(
+        address,
+        |address, register| unsafe { read_config(address, register) },
+        |address, register, value| unsafe { write_config(address, register, value) },
+    )
+}
+
+fn disable_message_signaled_interrupts_with<R, W>(
+    address: PciAddress,
+    mut read: R,
+    mut write: W,
+) -> Result<bool, ConfigError>
+where
+    R: FnMut(PciAddress, u8) -> Result<u32, ConfigError>,
+    W: FnMut(PciAddress, u8, u32) -> Result<(), ConfigError>,
+{
+    const STATUS_CAPABILITIES_LIST: u32 = 1 << 20;
+    const MSI_ENABLE: u32 = 1 << 16;
+    const MSIX_ENABLE: u32 = 1 << 31;
+
+    if read(address, 0x04)? & STATUS_CAPABILITIES_LIST == 0 {
+        return Ok(false);
+    }
+    let mut pointer = read(address, 0x34)? as u8;
+    if pointer == 0 {
+        return Err(ConfigError::MalformedCapabilityList);
+    }
+
+    let mut visited = [0u64; 4];
+    let mut disabled = false;
+    for _ in 0..48 {
+        if !(0x40..=0xfc).contains(&pointer) || pointer & 3 != 0 {
+            return Err(ConfigError::MalformedCapabilityList);
+        }
+        let slot = pointer as usize / 4;
+        let visited_mask = 1u64 << (slot % 64);
+        let visited_word = &mut visited[slot / 64];
+        if *visited_word & visited_mask != 0 {
+            return Err(ConfigError::MalformedCapabilityList);
+        }
+        *visited_word |= visited_mask;
+
+        let capability = read(address, pointer)?;
+        let enable_mask = match capability as u8 {
+            0x05 => MSI_ENABLE,
+            0x11 => MSIX_ENABLE,
+            _ => 0,
+        };
+        if capability & enable_mask != 0 {
+            write(address, pointer, capability & !enable_mask)?;
+            if read(address, pointer)? & enable_mask != 0 {
+                return Err(ConfigError::MessageSignaledInterruptStillEnabled);
+            }
+            disabled = true;
+        }
+
+        pointer = (capability >> 8) as u8;
+        if pointer == 0 {
+            return Ok(disabled);
+        }
+    }
+    Err(ConfigError::MalformedCapabilityList)
+}
+
 /// Enumerate all 256 buses with bounded device/function counts.
 ///
 /// `read` must return `u32::MAX` for an inaccessible/absent config dword. `visit`
@@ -172,4 +243,75 @@ fn report_function<V>(
         header_type: (header >> 16) as u8,
     });
     *found += 1;
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const ADDRESS: PciAddress = PciAddress {
+        bus: 0,
+        device: 3,
+        function: 0,
+    };
+
+    #[test]
+    fn disables_msi_and_msix_without_changing_other_control_bits() {
+        let config = RefCell::new([0u32; 64]);
+        config.borrow_mut()[0x04 / 4] = 1 << 20;
+        config.borrow_mut()[0x34 / 4] = 0x40;
+        config.borrow_mut()[0x40 / 4] = (0x0181 << 16) | (0x48 << 8) | 0x05;
+        config.borrow_mut()[0x48 / 4] = (0x8003 << 16) | 0x11;
+
+        let disabled = disable_message_signaled_interrupts_with(
+            ADDRESS,
+            |_, register| Ok(config.borrow()[register as usize / 4]),
+            |_, register, value| {
+                config.borrow_mut()[register as usize / 4] = value;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(disabled);
+        let registers = config.borrow();
+        assert_eq!(registers[0x40 / 4] & 0xffff_0000, 0x0180 << 16);
+        assert_eq!(registers[0x48 / 4] & 0xffff_0000, 0x0003 << 16);
+        assert_eq!(registers[0x40 / 4] & 0xffff, (0x48 << 8) | 0x05);
+        assert_eq!(registers[0x48 / 4] & 0xffff, 0x11);
+    }
+
+    #[test]
+    fn no_capability_list_leaves_interrupt_mode_unchanged() {
+        let config = [0u32; 64];
+        assert_eq!(
+            disable_message_signaled_interrupts_with(
+                ADDRESS,
+                |_, register| Ok(config[register as usize / 4]),
+                |_, _, _| Ok(()),
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn malformed_capability_cycle_is_rejected_within_the_walk_bound() {
+        let config = RefCell::new([0u32; 64]);
+        config.borrow_mut()[0x04 / 4] = 1 << 20;
+        config.borrow_mut()[0x34 / 4] = 0x40;
+        config.borrow_mut()[0x40 / 4] = (0x40 << 8) | 0x01;
+
+        assert_eq!(
+            disable_message_signaled_interrupts_with(
+                ADDRESS,
+                |_, register| Ok(config.borrow()[register as usize / 4]),
+                |_, register, value| {
+                    config.borrow_mut()[register as usize / 4] = value;
+                    Ok(())
+                },
+            ),
+            Err(ConfigError::MalformedCapabilityList)
+        );
+    }
 }

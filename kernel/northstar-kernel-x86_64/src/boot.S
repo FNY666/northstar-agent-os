@@ -304,6 +304,20 @@ ISR_ERR   30
 ISR_NOERR 31
 ISR_NOERR 32
 ISR_NOERR 33
+ISR_NOERR 34
+ISR_NOERR 35
+ISR_NOERR 36
+ISR_NOERR 37
+ISR_NOERR 38
+ISR_NOERR 39
+ISR_NOERR 40
+ISR_NOERR 41
+ISR_NOERR 42
+ISR_NOERR 43
+ISR_NOERR 44
+ISR_NOERR 45
+ISR_NOERR 46
+ISR_NOERR 47
 
 .globl isr_syscall
 .type isr_syscall,@function
@@ -417,6 +431,51 @@ restore_trap_frame:
     addq $16, %rsp              /* vector and normalized error code */
     iretq
 
+.section .text.e1000_test_irq,"ax"
+.code64
+.globl isr_e1000_test
+.type isr_e1000_test,@function
+isr_e1000_test:
+    cld
+    pushq %rax
+    pushq %rbx
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %rbp
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %r12
+    andq $-16, %rsp
+    fxsave64 E1000_TEST_IRQ_FPU_STATE(%rip)
+    call e1000_test_irq_dispatch
+    fxrstor64 E1000_TEST_IRQ_FPU_STATE(%rip)
+    movq %r12, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rbx
+    popq %rax
+    iretq
+.size isr_e1000_test, .-isr_e1000_test
+
 .section .rodata.isr_stub_table,"a",@progbits
 .align 8
 .globl isr_stub_table
@@ -427,7 +486,9 @@ isr_stub_table:
     .quad isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31
     .quad isr_32
     .quad isr_33
-    .rept 94
+    .quad isr_34, isr_35, isr_36, isr_37, isr_38, isr_39, isr_40
+    .quad isr_41, isr_42, isr_43, isr_44, isr_45, isr_46, isr_47
+    .rept 80
     .quad isr_unexpected
     .endr
     .quad isr_syscall

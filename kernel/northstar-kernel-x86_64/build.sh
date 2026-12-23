@@ -94,8 +94,9 @@ if [ "$ROOT_SHELL_BUILD" = 1 ] \
   || [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
   || [ "${NORTHSTAR_SERIAL_SHELL_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_SERIAL_CONSOLE:-0}" = 1 ] \
-  || [ "${NORTHSTAR_FAT16_TEST+x}" = x ]; then
-  echo "FAT16 boot build: enabling size optimization for the BIOS real-mode load window"
+  || [ "${NORTHSTAR_FAT16_TEST+x}" = x ] \
+  || [ "$E1000_TEST" = 1 ]; then
+  echo "BIOS load-window build: enabling size optimization for the real-mode load window"
   CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_TARGET_DIR="$BUILD_DIR/cargo-target" cargo build \
     --manifest-path "$ROOT/Cargo.toml" \
     --target "$TARGET" --release

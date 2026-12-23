@@ -1,4 +1,4 @@
-//! Boot-time integration tests for the polling e1000 driver.
+//! Boot-time integration tests for the interrupt-driven e1000 driver.
 
 use crate::e1000::{self, DeviceInfo, Error};
 use crate::network::{parse_ethernet_header, FrameError, MAX_ETHERNET_FRAME_BYTES};
@@ -11,6 +11,18 @@ const TEST_POLL_SPINS: usize = 250_000;
 const TEST_STARTUP_SPINS: usize = 20_000_000;
 const NO_LINK_POLL_LIMIT: usize = 250_000;
 const PAYLOAD_MAGIC: &[u8; 8] = b"NSTARL2!";
+
+#[unsafe(no_mangle)]
+extern "C" fn e1000_test_irq_dispatch() {
+    let _ = e1000::handle_interrupt();
+    if let Some(irq_line) = e1000::interrupt_line() {
+        if irq_line >= 8 {
+            crate::port_out(0xa0, 0x20);
+        }
+    }
+    crate::port_out(0x20, 0x20);
+    e1000::note_pic_eoi();
+}
 
 pub fn run(result: Result<Option<DeviceInfo>, Error>, scenario: &str) -> ! {
     match scenario {
@@ -53,6 +65,25 @@ fn run_pair(info: DeviceInfo) -> ! {
     crate::serial_write(b" peer=");
     write_mac(peer);
     crate::serial_write(b" ring=8 max_frame=1514\r\n");
+    let mut empty_probe = [0u8; MAX_ETHERNET_FRAME_BYTES];
+    let reads_before_empty_probe = e1000::interrupt_counters().2;
+    for _ in 0..4_096 {
+        match e1000::receive_frame(&mut empty_probe) {
+            Ok(None) => {}
+            Ok(Some(_)) => fail_message(b"unexpected_rx_before_peer_transmit"),
+            Err(error) => fail(error),
+        }
+    }
+    let reads_after_empty_probe = e1000::interrupt_counters().2;
+    if reads_after_empty_probe != reads_before_empty_probe {
+        crate::serial_write(b"NORTHSTAR_E1000_EMPTY_RX_DESCRIPTOR_READ_FAIL before=");
+        crate::serial_write_u32(reads_before_empty_probe as u32);
+        crate::serial_write(b" after=");
+        crate::serial_write_u32(reads_after_empty_probe as u32);
+        crate::serial_write(b"\r\n");
+        crate::exit_qemu(0x11);
+    }
+    crate::serial_write(b"NORTHSTAR_E1000_EMPTY_RX_EVENT_GATED descriptor_reads=0\r\n");
     // Both QEMU VMs are resumed by separate QMP connections. Give the slower
     // peer time to finish reset, PCI bus-master enable, and RX ring setup before
     // the first test frame can be sent and dropped during initialization.
@@ -191,6 +222,35 @@ fn run_pair(info: DeviceInfo) -> ! {
     crate::serial_write(b" payload=byte_exact tx_ring_wraps=");
     crate::serial_write_u32(tx_wraps);
     crate::serial_write(b"\r\n");
+    let (irq_entries, rx_irq_entries, descriptor_reads, idle_hlt_waits, pic_eois) =
+        e1000::interrupt_counters();
+    if irq_entries == 0
+        || rx_irq_entries == 0
+        || descriptor_reads < rx_packets
+        || pic_eois < irq_entries
+    {
+        crate::serial_write(b"NORTHSTAR_E1000_IRQ_EVIDENCE_FAIL irq=");
+        crate::serial_write_u32(irq_entries as u32);
+        crate::serial_write(b" rx_irq=");
+        crate::serial_write_u32(rx_irq_entries as u32);
+        crate::serial_write(b" desc_reads=");
+        crate::serial_write_u32(descriptor_reads as u32);
+        crate::serial_write(b" pic_eoi=");
+        crate::serial_write_u32(pic_eois as u32);
+        crate::serial_write(b"\r\n");
+        crate::exit_qemu(0x11);
+    }
+    crate::serial_write(b"NORTHSTAR_E1000_IRQ_RX_EVIDENCE irq=");
+    crate::serial_write_u32(irq_entries as u32);
+    crate::serial_write(b" rx_irq=");
+    crate::serial_write_u32(rx_irq_entries as u32);
+    crate::serial_write(b" desc_reads=");
+    crate::serial_write_u32(descriptor_reads as u32);
+    crate::serial_write(b" pic_eoi=");
+    crate::serial_write_u32(pic_eois as u32);
+    crate::serial_write(b" idle_hlt=");
+    crate::serial_write_u32(idle_hlt_waits as u32);
+    crate::serial_write(b"\r\n");
     crate::serial_write(b"NORTHSTAR_E1000_RX_MATCH frames=");
     crate::serial_write_u32(rx_packets as u32);
     crate::serial_write(b" matched_bytes=");
@@ -240,6 +300,19 @@ fn run_link_timeout(info: DeviceInfo) -> ! {
             }
         }
         core::hint::spin_loop();
+    }
+    let (irq_entries, rx_irq_entries, descriptor_reads, _, pic_eois) = e1000::interrupt_counters();
+    if rx_irq_entries != 0 || descriptor_reads != 0 || pic_eois != irq_entries {
+        crate::serial_write(b"NORTHSTAR_E1000_NO_LINK_IRQ_BOUND_FAIL irq=");
+        crate::serial_write_u32(irq_entries as u32);
+        crate::serial_write(b" rx_irq=");
+        crate::serial_write_u32(rx_irq_entries as u32);
+        crate::serial_write(b" desc_reads=");
+        crate::serial_write_u32(descriptor_reads as u32);
+        crate::serial_write(b" pic_eoi=");
+        crate::serial_write_u32(pic_eois as u32);
+        crate::serial_write(b"\r\n");
+        crate::exit_qemu(0x11);
     }
     if let Err(error) = e1000::drain_tx() {
         fail(error);
@@ -363,6 +436,7 @@ fn write_error(error: Error) {
         Error::DmaAddressOutOfRange => b"dma_bounds",
         Error::ResetTimeout => b"reset_timeout",
         Error::InvalidMacAddress => b"invalid_mac",
+        Error::InvalidInterruptRoute => b"invalid_irq_route",
         Error::NotInitialized => b"not_initialized",
         Error::TxTimeout => b"tx_timeout",
         Error::TxDeviceError => b"tx_device_error",

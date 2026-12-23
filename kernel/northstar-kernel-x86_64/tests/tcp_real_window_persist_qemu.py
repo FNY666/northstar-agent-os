@@ -215,7 +215,9 @@ def main() -> None:
             client[0], client[2], b"NORTHSTAR_CPL3_TCP_PERSIST_START", 0, 60,
         )
         client_cursor, client_output = shell.wait_for(
-            client[0], client[2], b"NORTHSTAR_CPL3_TCP_PERSIST_RESET_OK", client_cursor, 120,
+            client[0], client[2],
+            b"NORTHSTAR_CPL3_TCP_PERSIST_RESET_OK send_513=1 receiver_capacity=512 reset_errno=104",
+            client_cursor, 120,
         )
         contains(
             client_output,

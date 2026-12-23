@@ -1,4 +1,4 @@
-//! Polling-only Intel 82540EM/e1000 driver for the QEMU `e1000` device.
+//! Interrupt-driven RX and bounded-ring Intel 82540EM/e1000 driver.
 //!
 //! DMA descriptors and packet buffers are static kernel BSS objects. They are
 //! identity-mapped, below 1 GiB, never handed to task allocators, and retained
@@ -7,7 +7,7 @@
 
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, read_volatile, write_volatile};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 use crate::network::{
     parse_ethernet_header, FrameError, RingError, TxRingState, E1000_RING_DESCRIPTORS,
@@ -18,6 +18,7 @@ use crate::pci::{self, PciAddress, PciDevice};
 const REG_CTRL: u32 = 0x0000;
 const REG_STATUS: u32 = 0x0008;
 const REG_ICR: u32 = 0x00c0;
+const REG_IMS: u32 = 0x00d0;
 const REG_IMC: u32 = 0x00d8;
 const REG_RCTL: u32 = 0x0100;
 const REG_TCTL: u32 = 0x0400;
@@ -54,10 +55,16 @@ const TCTL_CT: u32 = 0x0f << 4;
 const TCTL_COLD: u32 = 0x40 << 12;
 const PCI_COMMAND: u8 = 0x04;
 const PCI_BAR0: u8 = 0x10;
+const PCI_INTERRUPT_LINE_PIN: u8 = 0x3c;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 const RAH_ADDRESS_VALID: u32 = 1 << 31;
+const ICR_RXDMT0: u32 = 1 << 4;
+const ICR_RXO: u32 = 1 << 6;
+const ICR_RXT0: u32 = 1 << 7;
+const RX_INTERRUPT_CAUSES: u32 = ICR_RXDMT0 | ICR_RXO | ICR_RXT0;
+const RX_INTERRUPT_MASK: u32 = RX_INTERRUPT_CAUSES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -71,6 +78,7 @@ pub enum Error {
     DmaAddressOutOfRange,
     ResetTimeout,
     InvalidMacAddress,
+    InvalidInterruptRoute,
     NotInitialized,
     TxTimeout,
     TxDeviceError,
@@ -87,6 +95,8 @@ pub struct DeviceInfo {
     pub bar0_size: u32,
     pub mac: [u8; 6],
     pub link_up: bool,
+    pub irq_line: u8,
+    pub irq_pin: u8,
 }
 
 #[repr(C, align(16))]
@@ -165,6 +175,15 @@ struct Driver {
 
 static mut DRIVER: MaybeUninit<Driver> = MaybeUninit::uninit();
 static mut DRIVER_READY: bool = false;
+static INTERRUPTS_ENABLED: AtomicBool = AtomicBool::new(false);
+static RX_INTERRUPT_PENDING: AtomicBool = AtomicBool::new(false);
+static IRQ_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static RX_IRQ_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static RX_DESCRIPTOR_READS: AtomicU64 = AtomicU64::new(0);
+static RX_HLT_WAITS: AtomicU64 = AtomicU64::new(0);
+static PIC_EOIS: AtomicU64 = AtomicU64::new(0);
+#[cfg(northstar_fat16_boot)]
+static RX_INTERRUPT_WAIT_SPINS: AtomicU64 = AtomicU64::new(0);
 
 /// Enumerate the complete PCI mechanism-1 space and initialize the first
 /// supported Intel 82540EM function, if present.
@@ -206,17 +225,27 @@ pub unsafe fn initialize(
         return Err(Error::UnsupportedPciClass);
     }
 
+    let interrupt_route = read_config(device.address, PCI_INTERRUPT_LINE_PIN)?;
+    let irq_line = interrupt_route as u8;
+    let irq_pin = (interrupt_route >> 8) as u8;
+    if !(3..=15).contains(&irq_line) || !(1..=4).contains(&irq_pin) {
+        return Err(Error::InvalidInterruptRoute);
+    }
+    let _ = unsafe { pci::disable_message_signaled_interrupts(device.address) }
+        .map_err(Error::Config)?;
+
     let (bar0, bar0_size, original_command) = unsafe { probe_bar0(device.address)? };
     if !map_mmio(bar0 as u64, bar0_size) {
         restore_command(device.address, original_command);
         return Err(Error::MmioMapFailed);
     }
-    let enabled_command =
-        original_command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_DISABLE;
+    let enabled_command = (original_command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER)
+        & !PCI_COMMAND_INTX_DISABLE;
     write_command(device.address, enabled_command)?;
     let command_after = read_config(device.address, PCI_COMMAND)? as u16;
     if command_after & (PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER)
         != (PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER)
+        || command_after & PCI_COMMAND_INTX_DISABLE != 0
     {
         restore_command(device.address, original_command);
         return Err(Error::UnsupportedPciDevice);
@@ -265,6 +294,8 @@ pub unsafe fn initialize(
         bar0_size,
         mac,
         link_up,
+        irq_line,
+        irq_pin,
     };
     unsafe {
         addr_of_mut!(DRIVER).write(MaybeUninit::new(Driver {
@@ -476,11 +507,15 @@ pub fn send_frame(frame: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Poll one RX descriptor. Invalid/error frames are recycled and returned as an
-/// explicit error; valid bytes are copied out before DMA ownership is restored.
+/// Consume at most one event-gated RX descriptor. Invalid/error frames are
+/// recycled and returned as an explicit error; valid bytes are copied out first.
 pub fn receive_frame(output: &mut [u8]) -> Result<Option<usize>, Error> {
+    service_interrupt_window();
     if !unsafe { addr_of!(DRIVER_READY).read() } {
         return Err(Error::NotInitialized);
+    }
+    if !RX_INTERRUPT_PENDING.swap(false, Ordering::AcqRel) {
+        return Ok(None);
     }
     let driver =
         unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }.ok_or(Error::NotInitialized)?;
@@ -493,10 +528,15 @@ pub fn receive_frame(output: &mut [u8]) -> Result<Option<usize>, Error> {
             .cast::<RxDescriptor>()
             .add(index)
     };
+    RX_DESCRIPTOR_READS.fetch_add(1, Ordering::Relaxed);
     let status = unsafe { read_volatile(addr_of!((*descriptor).status)) };
     if status & RX_STATUS_DD == 0 {
         return Ok(None);
     }
+    // Keep the worker eligible to drain the next completed descriptor. Clearing
+    // pending before reading DD ensures an IRQ arriving during the check cannot
+    // be overwritten by a later false store.
+    RX_INTERRUPT_PENDING.store(true, Ordering::Release);
     let length = unsafe { read_volatile(addr_of!((*descriptor).length)) } as usize;
     let errors = unsafe { read_volatile(addr_of!((*descriptor).errors)) };
     let mut result = if errors != 0 || status & RX_STATUS_EOP == 0 {
@@ -629,6 +669,131 @@ pub fn rx_debug_state() -> Result<(u32, u32, u32, u32, u8, u16), Error> {
     ))
 }
 
+/// Enable legacy PCI INTx only after the IDT and PIC route have been installed.
+pub fn enable_interrupts() -> Result<(), Error> {
+    if !unsafe { addr_of!(DRIVER_READY).read() } {
+        return Err(Error::NotInitialized);
+    }
+    let driver =
+        unsafe { addr_of!(DRIVER).cast::<Driver>().as_ref() }.ok_or(Error::NotInitialized)?;
+    mmio_write(driver.base, REG_IMC, u32::MAX);
+    let causes = mmio_read(driver.base, REG_ICR);
+    let descriptors = addr_of!(RX_DESCRIPTORS).cast::<RxDescriptor>();
+    let mut rx_pending = causes & RX_INTERRUPT_CAUSES != 0;
+    for offset in 0..E1000_RING_DESCRIPTORS {
+        let index = (driver.rx_next + offset) % E1000_RING_DESCRIPTORS;
+        let descriptor = unsafe { descriptors.add(index) };
+        if unsafe { read_volatile(addr_of!((*descriptor).status)) } & RX_STATUS_DD != 0 {
+            rx_pending = true;
+            break;
+        }
+    }
+    RX_INTERRUPT_PENDING.store(rx_pending, Ordering::Release);
+
+    let command = read_config(driver.info.pci, PCI_COMMAND)? as u16;
+    write_command(driver.info.pci, command & !PCI_COMMAND_INTX_DISABLE)?;
+    if read_config(driver.info.pci, PCI_COMMAND)? as u16 & PCI_COMMAND_INTX_DISABLE != 0 {
+        return Err(Error::UnsupportedPciDevice);
+    }
+    INTERRUPTS_ENABLED.store(true, Ordering::Release);
+    mmio_write(driver.base, REG_IMS, RX_INTERRUPT_MASK);
+    let _ = mmio_read(driver.base, REG_STATUS);
+    Ok(())
+}
+
+pub fn interrupt_line() -> Option<u8> {
+    if !unsafe { addr_of!(DRIVER_READY).read() } {
+        return None;
+    }
+    unsafe { addr_of!(DRIVER).cast::<Driver>().as_ref() }.map(|driver| driver.info.irq_line)
+}
+
+/// Minimal hard-IRQ top half: read-to-clear ICR and publish bounded RX work.
+pub fn handle_interrupt() -> u32 {
+    if !INTERRUPTS_ENABLED.load(Ordering::Acquire) || !unsafe { addr_of!(DRIVER_READY).read() } {
+        return 0;
+    }
+    let Some(driver) = (unsafe { addr_of!(DRIVER).cast::<Driver>().as_ref() }) else {
+        return 0;
+    };
+    let causes = mmio_read(driver.base, REG_ICR);
+    IRQ_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    if causes & RX_INTERRUPT_CAUSES != 0 {
+        RX_IRQ_ENTRIES.fetch_add(1, Ordering::Relaxed);
+        RX_INTERRUPT_PENDING.store(true, Ordering::Release);
+    }
+    causes
+}
+
+/// Snapshot top-half, PIC EOI, idle-wait, and descriptor-read evidence.
+pub fn interrupt_counters() -> (u64, u64, u64, u64, u64) {
+    (
+        IRQ_ENTRIES.load(Ordering::Relaxed),
+        RX_IRQ_ENTRIES.load(Ordering::Relaxed),
+        RX_DESCRIPTOR_READS.load(Ordering::Relaxed),
+        RX_HLT_WAITS.load(Ordering::Relaxed),
+        PIC_EOIS.load(Ordering::Relaxed),
+    )
+}
+
+pub fn note_pic_eoi() {
+    PIC_EOIS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn note_idle_hlt() {
+    RX_HLT_WAITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Allow bounded polling callers to receive device IRQs between iterations.
+/// The PIT is masked only during the short IRQ-enabled window so the existing
+/// poll-count and TCP timer behavior stays deterministic during synchronous calls.
+pub fn service_interrupt_window() {
+    if !INTERRUPTS_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let flags: u64;
+    unsafe {
+        core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags));
+        if flags & (1 << 9) == 0 {
+            #[cfg(northstar_fat16_boot)]
+            {
+                if RX_INTERRUPT_PENDING.load(Ordering::Acquire) {
+                    RX_INTERRUPT_WAIT_SPINS.store(0, Ordering::Relaxed);
+                    return;
+                }
+                let spins = RX_INTERRUPT_WAIT_SPINS.fetch_add(1, Ordering::Relaxed);
+                if spins & 0x7fff == 0x7fff {
+                    let master_mask = crate::port_in(0x21);
+                    crate::port_out(0x21, master_mask | 0x01);
+                    core::arch::asm!("sti", options(nomem, nostack));
+                    for _ in 0..4_096 {
+                        core::hint::spin_loop();
+                    }
+                    core::arch::asm!("cli", options(nomem, nostack));
+                    crate::port_out(0x21, master_mask);
+                    return;
+                }
+            }
+            #[cfg(not(northstar_fat16_boot))]
+            {
+                core::arch::asm!("sti", "pause", "cli", options(nomem, nostack));
+            }
+        }
+    }
+}
+
+/// Wait at most `max_windows` interrupt windows for an RX event.
+pub fn wait_for_rx_event(max_windows: u32) -> bool {
+    for _ in 0..max_windows {
+        if RX_INTERRUPT_PENDING.load(Ordering::Acquire) {
+            return true;
+        }
+        service_interrupt_window();
+        core::hint::spin_loop();
+    }
+    RX_INTERRUPT_PENDING.load(Ordering::Acquire)
+}
+
 fn read_config(address: PciAddress, register: u8) -> Result<u32, Error> {
     unsafe { pci::read_config(address, register) }.map_err(Error::Config)
 }
@@ -665,6 +830,7 @@ pub fn error_name(error: Error) -> &'static [u8] {
         Error::DmaAddressOutOfRange => b"dma_address_out_of_range",
         Error::ResetTimeout => b"reset_timeout",
         Error::InvalidMacAddress => b"invalid_mac_address",
+        Error::InvalidInterruptRoute => b"invalid_interrupt_route",
         Error::NotInitialized => b"not_initialized",
         Error::TxTimeout => b"tx_timeout",
         Error::TxDeviceError => b"tx_device_error",

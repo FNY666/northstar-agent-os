@@ -1,4 +1,4 @@
-//! Narrow OS_ROOT IPv4/ICMP/UDP service over the bounded polling e1000 driver.
+//! Narrow OS_ROOT IPv4/ICMP/UDP service over the bounded interrupt-driven e1000 RX path.
 //!
 //! The stack, DMA-copy buffers, and one pending UDP datagram remain supervisor-owned.
 //! Callers are serialized on this single-core kernel: the shell polls from its read
@@ -906,6 +906,18 @@ pub fn ping(index: usize, address: u64) -> i64 {
     crate::serial_write_u32(arp_requests as u32);
     crate::serial_write(b" polls=");
     crate::serial_write_u32(PING_POLL_LIMIT as u32);
+    let (irq_entries, rx_irq_entries, descriptor_reads, idle_hlt_waits, pic_eois) =
+        crate::e1000::interrupt_counters();
+    crate::serial_write(b" irq_entries=");
+    crate::serial_write_u32(irq_entries as u32);
+    crate::serial_write(b" rx_irq_entries=");
+    crate::serial_write_u32(rx_irq_entries as u32);
+    crate::serial_write(b" descriptor_reads=");
+    crate::serial_write_u32(descriptor_reads as u32);
+    crate::serial_write(b" idle_hlt_waits=");
+    crate::serial_write_u32(idle_hlt_waits as u32);
+    crate::serial_write(b" pic_eois=");
+    crate::serial_write_u32(pic_eois as u32);
     crate::serial_write(b"\r\n");
     ERROR_TIMEOUT
 }

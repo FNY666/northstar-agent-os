@@ -192,7 +192,7 @@ def run_case(name: str, define: str, mode: str, lease: int, t1: int, t2: int,
             idle_markers = (
                 b"NORTHSTAR_DHCP_LIFECYCLE_IDLE_SLEEP_START",
                 b"NORTHSTAR_IDLE_ENTER all_user_tasks_blocked=1",
-                b"NORTHSTAR_IDLE_NETWORK_PUMP cpl=0 irq=0 bounded_rx=1",
+                b"NORTHSTAR_IDLE_NETWORK_PUMP cpl=0 irq=event_top_half bounded_rx=1 idle=sti_hlt",
                 b"NORTHSTAR_DHCP_LIFECYCLE_IDLE_SLEEP_RESUMED",
             )
             positions = [output.find(marker) for marker in idle_markers]
@@ -242,7 +242,7 @@ def main() -> None:
         (b"NORTHSTAR_NET_DHCP_CLOCK_READY",
          b"NORTHSTAR_DHCP_LIFECYCLE_IDLE_SLEEP_START",
          b"NORTHSTAR_IDLE_ENTER all_user_tasks_blocked=1",
-         b"NORTHSTAR_IDLE_NETWORK_PUMP cpl=0 irq=0 bounded_rx=1",
+         b"NORTHSTAR_IDLE_NETWORK_PUMP cpl=0 irq=event_top_half bounded_rx=1 idle=sti_hlt",
          b"NORTHSTAR_DHCP_LIFECYCLE_IDLE_SLEEP_RESUMED",
          b"NORTHSTAR_DHCP_LIFECYCLE_IDLE_RENEWAL_OK"),
         expect_rebind=False, timeout=30,
