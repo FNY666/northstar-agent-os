@@ -327,9 +327,7 @@ fn parse_server_arguments(arguments: &[u8]) -> Option<(u16, usize)> {
 
 /// Handle one IPv4/TCP frame while the OS_ROOT shell owns the listener syscall.
 pub(super) fn service_frame(frame_length: usize) {
-    if !is_active() {
-        return;
-    }
+    let listener_active = is_active();
     let receive = unsafe { &*addr_of!(super::RECEIVE_BUFFER) };
     let Some(frame) = receive.get(..frame_length) else {
         return;
@@ -346,11 +344,15 @@ pub(super) fn service_frame(frame_length: usize) {
     if ipv4.protocol != 6 {
         return;
     }
-    let (local_ip, local_port) = unsafe {
-        (
-            addr_of!(SERVER_LOCAL_IP).read(),
-            addr_of!(SERVER_LOCAL_PORT).read(),
-        )
+    let (local_ip, local_port) = if listener_active {
+        unsafe {
+            (
+                addr_of!(SERVER_LOCAL_IP).read(),
+                addr_of!(SERVER_LOCAL_PORT).read(),
+            )
+        }
+    } else {
+        (unsafe { super::network_stack_mut().local_ip() }, 0)
     };
     if ipv4.destination != local_ip {
         return;
@@ -377,9 +379,32 @@ pub(super) fn service_frame(frame_length: usize) {
         crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_DROP reason=neighbor_mac\r\n");
         return;
     }
+    if !listener_active {
+        if segment.flags & tcp::RST == 0 {
+            crate::serial_write(b"NORTHSTAR_NET_TCP_CLOSED_PORT_RESET port=");
+            crate::serial_write_u32(segment.destination_port as u32);
+            crate::serial_write(b"\r\n");
+            let local_mac = unsafe { super::network_stack_mut().local_mac() };
+            let _ = send_reset(
+                local_ip,
+                ipv4.source,
+                local_mac,
+                ethernet.source,
+                segment.destination_port,
+                segment.source_port,
+                segment,
+            );
+        }
+        return;
+    }
     if segment.destination_port != local_port {
-        if unsafe { addr_of!(USER_LISTENER_MODE).read() } && segment.flags & tcp::RST == 0 {
-            crate::serial_write(b"NORTHSTAR_NET_TCP_USER_REJECT reason=port_unbound port=");
+        if segment.flags & tcp::RST == 0 {
+            let user_mode = unsafe { addr_of!(USER_LISTENER_MODE).read() };
+            crate::serial_write(if user_mode {
+                b"NORTHSTAR_NET_TCP_USER_REJECT reason=port_unbound port=" as &[u8]
+            } else {
+                b"NORTHSTAR_NET_TCP_SERVER_REJECT reason=port_unbound port="
+            });
             crate::serial_write_u32(segment.destination_port as u32);
             crate::serial_write(b"\r\n");
             let local_mac = unsafe { super::network_stack_mut().local_mac() };
@@ -1113,20 +1138,8 @@ fn send_reset(
     remote_port: u16,
     received: tcp::Segment<'_>,
 ) -> Result<(), TcpFailure> {
-    if received.flags & tcp::RST != 0 {
+    let Some((sequence, acknowledgement, flags)) = tcp::reset_response_fields(received) else {
         return Ok(());
-    }
-    let (sequence, acknowledgement, flags) = if received.flags & tcp::ACK != 0 {
-        (received.acknowledgement, 0, tcp::RST)
-    } else {
-        let consumed = received.payload.len() as u32
-            + u32::from(received.flags & tcp::SYN != 0)
-            + u32::from(received.flags & tcp::FIN != 0);
-        (
-            0,
-            received.sequence.wrapping_add(consumed),
-            tcp::RST | tcp::ACK,
-        )
     };
     let output = unsafe { &mut *addr_of_mut!(super::TRANSMIT_BUFFER) };
     let tcp_start = network::ETHERNET_HEADER_BYTES + network::IPV4_HEADER_BYTES;

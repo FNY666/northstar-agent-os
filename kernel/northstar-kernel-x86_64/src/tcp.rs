@@ -76,6 +76,22 @@ pub fn parse_segment(
     })
 }
 
+/// Return the sequence, acknowledgement, and flags for a reset to a received segment.
+/// A received RST is deliberately ignored to prevent reset loops.
+pub fn reset_response_fields(received: Segment<'_>) -> Option<(u32, u32, u8)> {
+    if received.flags & RST != 0 {
+        return None;
+    }
+    if received.flags & ACK != 0 {
+        Some((received.acknowledgement, 0, RST))
+    } else {
+        let consumed = received.payload.len() as u32
+            + u32::from(received.flags & SYN != 0)
+            + u32::from(received.flags & FIN != 0);
+        Some((0, received.sequence.wrapping_add(consumed), RST | ACK))
+    }
+}
+
 /// Build one option-free TCP segment and fill its IPv4 pseudo-header checksum.
 pub fn build_segment(
     source: [u8; 4],
@@ -283,5 +299,47 @@ mod tests {
         let mut output = [0u8; MAX_SEGMENT_BYTES];
         let length = build_segment(CLIENT, SERVER, 1, 2, 0, 0, ACK, 0, b"x", &mut output).unwrap();
         assert_eq!(tcp_checksum(CLIENT, SERVER, &output[..length]), 0);
+    }
+
+    #[test]
+    fn reset_for_ack_segment_uses_acknowledgement_as_sequence() {
+        let received = Segment {
+            source_port: 1000,
+            destination_port: 2000,
+            sequence: 0xffff_fffc,
+            acknowledgement: 0x1234_5678,
+            flags: ACK | FIN | PSH,
+            window: 4096,
+            payload: b"ignored for ACK reset sequence",
+        };
+        assert_eq!(reset_response_fields(received), Some((0x1234_5678, 0, RST)));
+    }
+
+    #[test]
+    fn reset_for_non_ack_counts_payload_syn_and_fin_with_sequence_wrap() {
+        let received = Segment {
+            source_port: 1000,
+            destination_port: 2000,
+            sequence: 0xffff_fffd,
+            acknowledgement: 0,
+            flags: SYN | FIN | PSH,
+            window: 4096,
+            payload: b"abc",
+        };
+        assert_eq!(reset_response_fields(received), Some((0, 2, RST | ACK)));
+    }
+
+    #[test]
+    fn reset_is_not_sent_in_response_to_an_incoming_rst() {
+        let received = Segment {
+            source_port: 1000,
+            destination_port: 2000,
+            sequence: 1,
+            acknowledgement: 2,
+            flags: RST,
+            window: 0,
+            payload: b"",
+        };
+        assert_eq!(reset_response_fields(received), None);
     }
 }

@@ -2668,9 +2668,7 @@ fn tcp_service_frame(frame_length: usize) {
         if tcp_time_wait_handle_segment(ipv4.source, ipv4.destination, segment, ethernet.source) {
             return;
         }
-        if tcp_server::is_active() {
-            tcp_server::service_frame(frame_length);
-        }
+        tcp_server::service_frame(frame_length);
         return;
     };
     let expected_mac = unsafe { network_stack_mut().arp_lookup(next_hop) };

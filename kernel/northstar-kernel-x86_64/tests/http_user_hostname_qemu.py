@@ -38,6 +38,15 @@ TOO_LARGE_BODY = bytes(index & 0xFF for index in range(4097))
 EXTENSIONLESS_BODY = b"Extensionless FAT16 root file.\n"
 NESTED_BODY = b"Nested file bytes from FAT16 WEB/ASSETS, not fallback.\n"
 
+def internet_checksum(data: bytes) -> int:
+    if len(data) & 1:
+        data += b"\x00"
+    total = sum(int.from_bytes(data[index:index + 2], "big")
+                for index in range(0, len(data), 2))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return (~total) & 0xffff
+
 def http_request(path: bytes, host: bytes) -> bytes:
     return (b"GET " + path + b" HTTP/1.0\r\nHost: " + host
             + b"\r\nConnection: close\r\n\r\n")
@@ -378,8 +387,14 @@ class HttpDhcpL2Switch:
             "source_port": int.from_bytes(frame[tcp_start:tcp_start + 2], "big"),
             "destination_port": int.from_bytes(frame[tcp_start + 2:tcp_start + 4], "big"),
             "sequence": int.from_bytes(frame[tcp_start + 4:tcp_start + 8], "big"),
+            "acknowledgement": int.from_bytes(frame[tcp_start + 8:tcp_start + 12], "big"),
             "flags": frame[tcp_start + 13],
             "payload": bytes(frame[tcp_start + header_length:tcp_start + tcp_length]),
+            "ip_checksum_valid": internet_checksum(bytes(ip[:ihl])) == 0,
+            "tcp_checksum_valid": internet_checksum(
+                bytes(ip[12:20]) + b"\x00\x06" + tcp_length.to_bytes(2, "big")
+                + bytes(frame[tcp_start:tcp_start + tcp_length])
+            ) == 0,
             "source_side": None,
         }
     @staticmethod
@@ -565,6 +580,9 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
             client_cursor, client_output = shell.wait_for(
                 client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=42 body=",
                 client_cursor, 180,
+            )
+            client_cursor, client_output = shell.wait_for(
+                client[0], client[2], FAT16_BODY, client_cursor, 45,
             )
             server_cursor, server_output = shell.wait_for(
                 server[0], server[2], b"NORTHSTAR_HTTP_SERVER_SUCCESS", server_cursor, 120,
@@ -1191,13 +1209,15 @@ def run_shell_http_serve_case(shell_image: Path, shell_disk: Path,
         contains(overflow_output, b"NORTHSTAR_HTTP_GET_FAIL reason=connect",
                  "the sixth connection failed after the fixed request budget")
         contains(overflow_output,
-                 b"NORTHSTAR_NET_TCP_FAILURE phase=user_handshake reason=timeout retries=3 polls=40000000",
-                 "the sixth connection timed out during the bounded TCP handshake after listener close")
+                 b"NORTHSTAR_NET_TCP_FAILURE phase=user_handshake reason=refused",
+                 "the sixth connection received an immediate TCP refusal after listener close")
 
         stop_marker = b"NORTHSTAR_HTTP_SERVER_STOP requests=5 limit=5 reason=request_limit listener_closed=1"
         server_cursor, _ = shell.wait_for(server[0], server[2], stop_marker, server_cursor, 120)
         server_cursor, _ = shell.wait_for(server[0], server[2], b"child exit code: 0", server_cursor, 90)
         server_cursor, _ = shell.wait_for(server[0], server[2], b"northstar# ", server_cursor, 45)
+        reset_marker = b"NORTHSTAR_NET_TCP_CLOSED_PORT_RESET port=8088"
+        server_cursor, _ = shell.wait_for(server[0], server[2], reset_marker, server_cursor, 45)
         server_output = shell.serial_bytes(server[2])[serve_start:server_cursor]
         contains(server_output, stop_marker, "HTTPD closed the listener exactly at its five-request cap")
         for count, (_path, status, _body) in enumerate(sequential_cases, start=1):
@@ -1261,6 +1281,30 @@ def run_shell_http_serve_case(shell_image: Path, shell_disk: Path,
         overflow_port = next(iter(overflow_ports))
         if client_data_by_port.get(overflow_port) or server_data_by_port.get(overflow_port):
             raise RuntimeError("the sixth connection carried HTTP request or response payload after listener close")
+        overflow_syns = [event for event in client_tcp
+                         if int(event["source_port"]) == overflow_port
+                         and int(event["flags"]) & 0x02
+                         and not int(event["flags"]) & 0x10]
+        if len(overflow_syns) != 1 or overflow_syns[0]["payload"]:
+            raise RuntimeError(f"closed-port refusal was not prompt and payload-free: {overflow_syns!r}")
+        overflow_syn = overflow_syns[0]
+        closed_port_resets = [event for event in server_tcp
+                              if int(event["destination_port"]) == overflow_port]
+        if len(closed_port_resets) != 1:
+            raise RuntimeError(f"closed-port attempt did not receive exactly one TCP response: {closed_port_resets!r}")
+        reset = closed_port_resets[0]
+        expected_ack = (int(overflow_syn["sequence"]) + 1) & 0xffffffff
+        if reset["source_ip"] != HTTP_IP or reset["destination_ip"] != CLIENT_IP \
+                or int(reset["source_port"]) != 8088 \
+                or int(reset["destination_port"]) != overflow_port \
+                or int(reset["flags"]) != 0x14 \
+                or int(reset["sequence"]) != 0 \
+                or int(reset["acknowledgement"]) != expected_ack \
+                or reset["payload"] \
+                or not reset["ip_checksum_valid"] or not reset["tcp_checksum_valid"]:
+            raise RuntimeError(f"closed-port RST|ACK fields/checksums were invalid: SYN={overflow_syn!r}, RST={reset!r}")
+        contains(server_output, reset_marker,
+                 "kernel handled the sixth SYN after the HTTP listener closed")
         dns_output = shell.serial_bytes(dns[2])[dns_cursor:]
         dns_success_marker = b"NORTHSTAR_HTTP_DNS_RESPONDER_SUCCESS query=northstar.test A=192.0.2.2 cpl3=1"
         if dns_output.count(dns_success_marker) != 6 \
@@ -1277,9 +1321,9 @@ def run_shell_http_serve_case(shell_image: Path, shell_disk: Path,
                 raise RuntimeError(f"default HTTP shell guest {index} reported a kernel invariant failure")
         if shell.serial_bytes(server[2]).count(b"NORTHSTAR_HTTP_SERVER_START port=8088 limit=5") != 2:
             raise RuntimeError("idle and multi-request HTTPD runs did not start exactly once each")
-        print("PASS: default shell HTTPD stopped after bounded idle, then served five exact sequential requests (200/404/400/200/413); sixth handshake timed out after listener close")
+        print("PASS: default shell HTTPD stopped after bounded idle, then served five exact sequential requests (200/404/400/200/413); sixth handshake received an exact checksum-valid closed-port RST|ACK")
         print("PASS: ordinary dynamic root child was denied TCP 30-37, DHCP, and UDP-open")
-        print("NORTHSTAR_HTTP_SERVE_SHELL_QEMU_OK command=http-serve child_elf=HTTPD.ELF sequential_requests=5 idle_timeout=1 request_limit=1 sixth_handshake_timeout=1 exact_wire=1 dhcp=1 dns=1 child_wait=1 prompt=1 tcp_permissions=narrow")
+        print("NORTHSTAR_HTTP_SERVE_SHELL_QEMU_OK command=http-serve child_elf=HTTPD.ELF sequential_requests=5 idle_timeout=1 request_limit=1 sixth_handshake_refused=1 exact_wire=1 dhcp=1 dns=1 child_wait=1 prompt=1 tcp_permissions=narrow")
     except Exception:
         for index, node in enumerate(nodes):
             output = shell.serial_bytes(node[2])
