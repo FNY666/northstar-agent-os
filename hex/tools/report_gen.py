@@ -64,3 +64,11 @@ def main(argv):
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv))
+
+
+def write_report(run, path, allowed_root=None, title="Hex run report"):
+    """Runtime caller: report lands only via write_gate acceptance."""
+    import os as _os, sys as _sys
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    from write_gate import write_verified
+    return write_verified(path, generate(run, title), allowed_root)
