@@ -239,6 +239,58 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             finally:
                 isolated.cleanup()
 
+    def test_workspace_refuses_external_object_storage_directory(self):
+        from code_task import _reject_external_git_object_alternates
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            external_objects = parent / "external-objects"
+            external_objects.mkdir()
+
+            def fake_git(_root, *arguments, **_kwargs):
+                if arguments[-2:] == ("--git-path", "objects"):
+                    output = str(external_objects)
+                elif arguments[-2:] == ("--git-common-dir",):
+                    output = str(source / ".git")
+                else:
+                    raise AssertionError(arguments)
+                return subprocess.CompletedProcess(
+                    ["git", *arguments], 0, output.encode("utf-8") + b"\n", b""
+                )
+
+            with patch("code_task._run_git", side_effect=fake_git):
+                with self.assertRaisesRegex(
+                    CodeTaskError, "external Git object storage directory"
+                ):
+                    _reject_external_git_object_alternates(source)
+
+    def test_workspace_refuses_external_object_storage_directory(self):
+        from code_task import _reject_external_git_object_alternates
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            external_objects = parent / "external-objects"
+            external_objects.mkdir()
+
+            def fake_git(_root, *arguments, **_kwargs):
+                if arguments[-2:] == ("--git-path", "objects"):
+                    output = str(external_objects)
+                elif arguments == ("rev-parse", "--git-common-dir"):
+                    output = str(source / ".git")
+                else:
+                    raise AssertionError(arguments)
+                return subprocess.CompletedProcess(
+                    ["git", *arguments], 0, output.encode("utf-8") + b"\n", b""
+                )
+
+            with patch("code_task._run_git", side_effect=fake_git):
+                with self.assertRaisesRegex(
+                    CodeTaskError, "external Git object storage directory"
+                ):
+                    _reject_external_git_object_alternates(source)
+
     def test_workspace_refuses_gitfile_pointing_at_an_external_repository(self):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)

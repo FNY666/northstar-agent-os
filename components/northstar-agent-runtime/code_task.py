@@ -2044,10 +2044,22 @@ def _reject_external_git_object_alternates(repository: Path) -> None:
         lexical_path = Path(os.path.abspath(objects_dir))
         resolved_path = objects_dir.resolve(strict=True)
         objects_stat = objects_dir.lstat()
-    except (OSError, RuntimeError, ValueError) as error:
+        common_output = _run_git(repository, "rev-parse", "--git-common-dir").stdout
+        raw_common = Path(os.fsdecode(common_output.rstrip(b"\r\n")))
+        if not raw_common.is_absolute():
+            raw_common = repository / raw_common
+        common_git_dir = raw_common.resolve(strict=True)
+        expected_objects = (common_git_dir / "objects").resolve(strict=True)
+    except (OSError, RuntimeError, ValueError, CodeTaskError) as error:
         raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
     if lexical_path != resolved_path or not stat.S_ISDIR(objects_stat.st_mode):
         raise CodeTaskError("code workspace refuses redirected Git object metadata")
+    # Git 2.98+ has an experimental object-storage extension that can move its
+    # database outside the common Git directory. Repository-local config is
+    # untrusted here, so only the standard in-repository object directory is
+    # admitted; external storage requires a separate host-owned trust decision.
+    if resolved_path != expected_objects:
+        raise CodeTaskError("code workspace refuses an external Git object storage directory")
 
     info_dir = objects_dir / "info"
     try:

@@ -167,7 +167,8 @@ rejected before repository data is processed. Index path checks operate on raw
 bytes so valid POSIX names outside UTF-8 remain usable. Index output is streamed
 with a 64 MiB hard capture ceiling; small Git metadata records are opened without
 following symlinks and have explicit byte caps, and object-store enumeration has
-an entry ceiling.
+an entry ceiling. Experimental external Git object-storage backends are refused
+unless a separate host-owned trust decision is added.
 
 Before declared checks run, the host independently proves that the patch
 replays from the recorded start commit and audits the final diff for protected
