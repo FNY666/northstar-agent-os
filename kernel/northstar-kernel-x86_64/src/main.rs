@@ -229,6 +229,10 @@ const SYS_NET_UDP_SOCKET_CLOSE: u64 = 42;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_CONFIG_SNAPSHOT: u64 = 43;
 #[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_SHUTDOWN_WRITE: u64 = 77;
+#[cfg(northstar_fat16_boot)]
+const SYS_NET_TCP_SOCKET_RECV_WAITALL: u64 = 78;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 640;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -5894,6 +5898,73 @@ fn handle_munmap(index: usize, task_id: u32, start: u64, length: u64) -> i64 {
     }
 }
 
+#[cfg(northstar_fat16_boot)]
+fn tcp_socket_receive_to_user(
+    index: usize,
+    task_id: u32,
+    handle: u64,
+    address: u64,
+    capacity: usize,
+    wait_all: bool,
+) -> i64 {
+    if capacity > tcp::MAX_STREAM_BYTES {
+        return ABI_MESSAGE_TOO_LARGE;
+    }
+    if capacity == 0 {
+        return 0;
+    }
+    if !user_range_is_accessible(index, address, capacity, true) {
+        return ABI_BAD_ADDRESS;
+    }
+    if wait_all {
+        let ready = os_network::tcp_socket_wait_receive_available(task_id, handle, capacity);
+        if ready < 0 {
+            return ready;
+        }
+    }
+
+    let mut payload = [0u8; TCP_SOCKET_SYSCALL_CHUNK_BYTES];
+    let mut offset = 0usize;
+    loop {
+        let chunk_length = (capacity - offset).min(payload.len());
+        let received =
+            os_network::tcp_socket_receive_peek(task_id, handle, &mut payload[..chunk_length]);
+        if received < 0 {
+            return if offset == 0 { received } else { offset as i64 };
+        }
+        if received == 0 {
+            return offset as i64;
+        }
+        let received = received as usize;
+        let Some(destination) = address.checked_add(offset as u64) else {
+            return if offset == 0 {
+                ABI_BAD_ADDRESS
+            } else {
+                offset as i64
+            };
+        };
+        if !copy_to_user(index, destination, &payload[..received]) {
+            return if offset == 0 {
+                ABI_BAD_ADDRESS
+            } else {
+                offset as i64
+            };
+        }
+        let committed = os_network::tcp_socket_receive_commit(task_id, handle, received);
+        if committed < 0 || committed as usize != received {
+            return if offset == 0 {
+                committed
+            } else {
+                offset as i64
+            };
+        }
+        offset += received;
+        if !wait_all || received != chunk_length || offset == capacity {
+            return offset as i64;
+        }
+    }
+}
+
 fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
     let index = current_index();
     let task_id = current_id();
@@ -6445,58 +6516,50 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 serial_write(os_root_tcp_denial_reason(index, task_id));
                 serial_write(b"\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
-            } else if frame.rdx as usize > tcp::MAX_STREAM_BYTES {
-                frame.rax = ABI_MESSAGE_TOO_LARGE as u64;
-            } else if frame.rdx == 0 {
-                frame.rax = 0;
-            } else if !user_range_is_accessible(index, frame.rsi, frame.rdx as usize, true) {
-                frame.rax = ABI_BAD_ADDRESS as u64;
             } else {
-                let capacity = frame.rdx as usize;
-                let mut payload = [0u8; TCP_SOCKET_SYSCALL_CHUNK_BYTES];
-                let mut offset = 0usize;
-                let mut result = 0i64;
-                while offset < capacity {
-                    let chunk_length = (capacity - offset).min(payload.len());
-                    let received = os_network::tcp_socket_receive(
-                        task_id,
-                        frame.rdi,
-                        &mut payload[..chunk_length],
-                    );
-                    if received < 0 {
-                        result = if offset == 0 { received } else { offset as i64 };
-                        break;
-                    }
-                    if received == 0 {
-                        result = offset as i64;
-                        break;
-                    }
-                    let Some(destination) = frame.rsi.checked_add(offset as u64) else {
-                        result = if offset == 0 {
-                            ABI_BAD_ADDRESS
-                        } else {
-                            offset as i64
-                        };
-                        break;
-                    };
-                    if !copy_to_user(index, destination, &payload[..received as usize]) {
-                        result = if offset == 0 {
-                            ABI_BAD_ADDRESS
-                        } else {
-                            offset as i64
-                        };
-                        break;
-                    }
-                    offset += received as usize;
-                    if received as usize != chunk_length {
-                        result = offset as i64;
-                        break;
-                    }
-                }
-                if offset == capacity {
-                    result = offset as i64;
-                }
-                frame.rax = result as u64;
+                frame.rax = tcp_socket_receive_to_user(
+                    index,
+                    task_id,
+                    frame.rdi,
+                    frame.rsi,
+                    frame.rdx as usize,
+                    false,
+                ) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_RECV_WAITALL => {
+            if !os_root_tcp_stream_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=recv_waitall reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = tcp_socket_receive_to_user(
+                    index,
+                    task_id,
+                    frame.rdi,
+                    frame.rsi,
+                    frame.rdx as usize,
+                    true,
+                ) as u64;
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_NET_TCP_SOCKET_SHUTDOWN_WRITE => {
+            if !os_root_tcp_stream_authorized(index, task_id) {
+                serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
+                serial_write_u32(task_id);
+                serial_write(b" operation=shutdown_write reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
+                frame.rax = ABI_PERMISSION_DENIED as u64;
+            } else {
+                frame.rax = os_network::tcp_socket_shutdown_write(task_id, frame.rdi) as u64;
             }
             frame as *mut TrapFrame
         }

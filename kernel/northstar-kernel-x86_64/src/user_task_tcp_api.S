@@ -24,6 +24,12 @@ user_entry:
     cmpq $-9, %rax
     jne root_fail
 
+    movq $77, %rax
+    movq $0xdeadbeef, %rdi
+    int $0x80
+    cmpq $-9, %rax
+    jne root_fail
+
     movq $31, %rax
     movq %r12, %rdi
     leaq root_payload(%rip), %rsi
@@ -92,7 +98,13 @@ root_format_handle:
     cmpq $(root_payload_end-root_payload), %rax
     jne root_fail
 
-    movq $32, %rax
+    movq $77, %rax
+    movq %r12, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne root_fail
+
+    movq $78, %rax
     movq %r12, %rdi
     leaq root_receive_buffer(%rip), %rsi
     movq $512, %rdx

@@ -294,7 +294,7 @@ struct UserTcpSocket {
     generation: u64,
     in_use: bool,
     send_closed: bool,
-    receive_offset: usize,
+    received_total: usize,
     connection: TcpControlBlock,
     received_payload: [u8; tcp::MAX_STREAM_BYTES],
 }
@@ -307,7 +307,7 @@ impl UserTcpSocket {
             generation: 0,
             in_use: false,
             send_closed: false,
-            receive_offset: 0,
+            received_total: 0,
             connection: TcpControlBlock::new(),
             received_payload: [0; tcp::MAX_STREAM_BYTES],
         }
@@ -379,7 +379,7 @@ fn user_tcp_socket_reset(index: usize, generation: u64) {
     socket.generation = generation;
     socket.in_use = false;
     socket.send_closed = false;
-    socket.receive_offset = 0;
+    socket.received_total = 0;
     socket.connection = TcpControlBlock::new();
     socket.received_payload.fill(0);
 }
@@ -1744,12 +1744,13 @@ fn user_tcp_install_accepted(owner_task: u32, connection: TcpControlBlock) -> Re
     socket.generation = generation;
     socket.in_use = true;
     socket.send_closed = false;
-    socket.receive_offset = 0;
     socket.connection = connection;
+    socket.received_total = connection
+        .receive_reassembly
+        .buffered_bytes(tcp::MAX_SHELL_STREAM_BYTES);
     socket.received_payload.fill(0);
-    let initial_length = connection.received_length.min(tcp::MAX_SHELL_STREAM_BYTES);
-    socket.received_payload[..initial_length]
-        .copy_from_slice(&connection.received_payload[..initial_length]);
+    socket.received_payload[..tcp::MAX_SHELL_STREAM_BYTES]
+        .copy_from_slice(&connection.received_payload);
     Ok(handle)
 }
 
@@ -1872,7 +1873,7 @@ pub fn tcp_socket_connect(owner_task: u32, target: [u8; 4], destination_port: u1
         socket.generation = generation;
         socket.in_use = true;
         socket.send_closed = false;
-        socket.receive_offset = 0;
+        socket.received_total = 0;
         socket.connection = connection;
     }
 
@@ -1912,7 +1913,7 @@ pub fn tcp_socket_connect(owner_task: u32, target: [u8; 4], destination_port: u1
     handle as i64
 }
 
-/// Send one or more bounded chunks (8 KiB total) through a task-owned socket.
+/// Send one bounded chunk (up to 8 KiB per call) through a task-owned socket.
 pub fn tcp_socket_send(owner_task: u32, handle: u64, payload: &[u8]) -> i64 {
     if payload.is_empty() {
         return ERROR_INVALID_ARGUMENT;
@@ -1931,14 +1932,6 @@ pub fn tcp_socket_send(owner_task: u32, handle: u64, payload: &[u8]) -> i64 {
     {
         return ERROR_INVALID_ARGUMENT;
     }
-    let old_length = socket.connection.application_length;
-    let Some(end) = old_length.checked_add(payload.len()) else {
-        return ERROR_MESSAGE_TOO_LARGE;
-    };
-    if end > tcp::MAX_STREAM_BYTES {
-        return ERROR_MESSAGE_TOO_LARGE;
-    }
-    user_tcp_socket_mut(index).connection.application_length = end;
     let saved = unsafe { user_tcp_activate(index) };
     let result = match tcp_send_stream(payload) {
         Ok(segments) => {
@@ -1958,10 +1951,13 @@ pub fn tcp_socket_send(owner_task: u32, handle: u64, payload: &[u8]) -> i64 {
     result
 }
 
-fn tcp_socket_shutdown_write(owner_task: u32, handle: u64) -> Result<usize, i64> {
-    let index = user_tcp_socket_index(owner_task, handle)?;
+pub fn tcp_socket_shutdown_write(owner_task: u32, handle: u64) -> i64 {
+    let index = match user_tcp_socket_index(owner_task, handle) {
+        Ok(index) => index,
+        Err(error) => return error,
+    };
     if user_tcp_socket(index).send_closed {
-        return Ok(index);
+        return 0;
     }
     let saved = unsafe { user_tcp_activate(index) };
     let result = (|| {
@@ -1992,15 +1988,35 @@ fn tcp_socket_shutdown_write(owner_task: u32, handle: u64) -> Result<usize, i64>
     match result {
         Ok(()) => {
             user_tcp_socket_mut(index).send_closed = true;
-            Ok(index)
+            0
         }
-        Err(error) => Err(error),
+        Err(error) => error,
     }
 }
 
-/// Read from the bounded stream. Clients half-close when receiving; accepted server
-/// sockets keep their send side open and wait for the peer's FIN.
-pub fn tcp_socket_receive(owner_task: u32, handle: u64, output: &mut [u8]) -> i64 {
+/// Wait until at least `minimum` contiguous bytes are queued, or the peer has sent FIN.
+pub fn tcp_socket_wait_receive_available(owner_task: u32, handle: u64, minimum: usize) -> i64 {
+    if minimum > tcp::MAX_STREAM_BYTES {
+        return ERROR_MESSAGE_TOO_LARGE;
+    }
+    let index = match user_tcp_socket_index(owner_task, handle) {
+        Ok(index) => index,
+        Err(error) => return error,
+    };
+    let saved = unsafe { user_tcp_activate(index) };
+    let wait_result = tcp_wait_for_receive_bytes(minimum)
+        .map_err(|failure| tcp_fail(failure, b"user_receive_wait"));
+    let available = unsafe { (*addr_of!(TCP_CONNECTION)).received_length };
+    unsafe { user_tcp_deactivate(index, saved) };
+    match wait_result {
+        Ok(()) => available as i64,
+        Err(error) => error,
+    }
+}
+
+/// Copy currently queued stream bytes without consuming them. The caller commits only
+/// after the copy to its user buffer succeeds.
+pub fn tcp_socket_receive_peek(owner_task: u32, handle: u64, output: &mut [u8]) -> i64 {
     if output.is_empty() {
         return 0;
     }
@@ -2011,34 +2027,99 @@ pub fn tcp_socket_receive(owner_task: u32, handle: u64, output: &mut [u8]) -> i6
         Ok(index) => index,
         Err(error) => return error,
     };
-    if !user_tcp_socket(index).connection.server_side {
-        if let Err(error) = tcp_socket_shutdown_write(owner_task, handle) {
-            tcp_socket_cleanup_slot(index, true);
-            return error;
-        }
-    }
     let saved = unsafe { user_tcp_activate(index) };
-    let wait_result = tcp_wait_for_peer_fin().map_err(|failure| tcp_fail(failure, b"user_receive"));
+    let wait_result =
+        tcp_wait_for_receive_bytes(1).map_err(|failure| tcp_fail(failure, b"user_receive"));
+    let available = unsafe { (*addr_of!(TCP_CONNECTION)).received_length };
+    let peer_fin = unsafe { (*addr_of!(TCP_CONNECTION)).peer_fin };
     unsafe { user_tcp_deactivate(index, saved) };
     if let Err(error) = wait_result {
-        tcp_socket_cleanup_slot(index, true);
         return error;
     }
-    let socket = user_tcp_socket_mut(index);
-    let start = socket.receive_offset.min(socket.connection.received_length);
-    let end = socket
-        .connection
-        .received_length
-        .min(start.saturating_add(output.len()));
-    let length = end - start;
-    output[..length].copy_from_slice(&socket.received_payload[start..end]);
-    socket.receive_offset = end;
-    crate::serial_write(b"NORTHSTAR_NET_TCP_USER_RX bytes=");
-    crate::serial_write_u32(length as u32);
-    crate::serial_write(b" total=");
-    crate::serial_write_u32(socket.connection.received_length as u32);
-    crate::serial_write(b" checksum=valid sequence=contiguous\r\n");
+    let length = available.min(output.len());
+    if length == 0 && !peer_fin {
+        return ERROR_IO;
+    }
+    output[..length].copy_from_slice(&user_tcp_socket(index).received_payload[..length]);
     length as i64
+}
+
+/// Commit a successful user copy, slide the bounded receive buffer, and immediately
+/// advertise the newly available receive window in a real ACK-only segment.
+pub fn tcp_socket_receive_commit(owner_task: u32, handle: u64, consumed: usize) -> i64 {
+    if consumed == 0 {
+        return 0;
+    }
+    let index = match user_tcp_socket_index(owner_task, handle) {
+        Ok(index) => index,
+        Err(error) => return error,
+    };
+    let saved = unsafe { user_tcp_activate(index) };
+    let consume_result = unsafe {
+        let connection = &mut *addr_of_mut!(TCP_CONNECTION);
+        let socket = user_tcp_socket_mut(index);
+        connection.receive_reassembly.consume_prefix(
+            consumed,
+            &mut socket.received_payload,
+            tcp::MAX_STREAM_BYTES,
+            &mut connection.receive_next,
+            &mut connection.received_length,
+            connection.peer_fin,
+        )
+    };
+    if consume_result.is_err() {
+        unsafe { user_tcp_deactivate(index, saved) };
+        return ERROR_INVALID_ARGUMENT;
+    }
+    let (window, acknowledgement, peer_fin, total) = unsafe {
+        let connection = &*addr_of!(TCP_CONNECTION);
+        (
+            tcp_receive_window(connection),
+            connection.receive_next,
+            connection.peer_fin,
+            user_tcp_socket(index).received_total,
+        )
+    };
+    let ack_result = tcp_send_ack();
+    unsafe { user_tcp_deactivate(index, saved) };
+    crate::serial_write(b"NORTHSTAR_NET_TCP_USER_RX bytes=");
+    crate::serial_write_u32(consumed as u32);
+    crate::serial_write(b" total=");
+    crate::serial_write_u32(total as u32);
+    crate::serial_write(b" checksum=valid sequence=contiguous\r\n");
+    match ack_result {
+        Ok(()) => {
+            crate::serial_write(b"NORTHSTAR_NET_TCP_USER_WINDOW_UPDATE consumed=");
+            crate::serial_write_u32(consumed as u32);
+            crate::serial_write(b" advertised=");
+            crate::serial_write_u32(window as u32);
+            crate::serial_write(b" ack=");
+            crate::serial_write_u32(acknowledgement);
+            crate::serial_write(b" fin=");
+            crate::serial_write_byte(if peer_fin { b'1' } else { b'0' });
+            crate::serial_write(b"\r\n");
+        }
+        Err(failure) => {
+            crate::serial_write(b"NORTHSTAR_NET_TCP_USER_WINDOW_UPDATE_SEND_FAILED consumed=");
+            crate::serial_write_u32(consumed as u32);
+            crate::serial_write(b" advertised=");
+            crate::serial_write_u32(window as u32);
+            crate::serial_write(b" ack=");
+            crate::serial_write_u32(acknowledgement);
+            crate::serial_write(b" failure=");
+            match failure {
+                TcpFailure::Refused => crate::serial_write(b"refused"),
+                TcpFailure::Reset => crate::serial_write(b"reset"),
+                TcpFailure::Timeout => crate::serial_write(b"timeout"),
+                TcpFailure::Protocol => crate::serial_write(b"protocol"),
+                TcpFailure::Io => crate::serial_write(b"io"),
+            }
+            crate::serial_write(b"\r\n");
+        }
+    }
+    // The copy and buffer commit already succeeded. Never report a negative receive
+    // length after delivering those bytes; a later duplicate segment can trigger ACK.
+    consumed as i64
 }
 
 /// Close a task-owned socket and release its fixed slot. On unexpected task exit,
@@ -2050,8 +2131,9 @@ pub fn tcp_socket_close(owner_task: u32, handle: u64) -> i64 {
     };
     let mut result = 0;
     if !user_tcp_socket(index).send_closed {
-        if let Err(error) = tcp_socket_shutdown_write(owner_task, handle) {
-            result = error;
+        let shutdown = tcp_socket_shutdown_write(owner_task, handle);
+        if shutdown < 0 {
+            result = shutdown;
         }
     }
     if result == 0 && !user_tcp_socket(index).connection.peer_fin {
@@ -2397,6 +2479,9 @@ fn tcp_receive_window(connection: &TcpControlBlock) -> u16 {
     } else {
         tcp::MAX_SHELL_STREAM_BYTES
     };
+    // The receive right edge is capacity bytes beyond the rebased stream origin.
+    // Out-of-order bytes occupy slots inside that edge; counting them again would
+    // shrink the window on otherwise identical duplicate ACKs and suppress recovery.
     tcp::advertised_receive_window(capacity, connection.received_length)
 }
 
@@ -2762,6 +2847,65 @@ fn tcp_wait_for_peer_fin() -> Result<(), TcpFailure> {
     Err(TcpFailure::Timeout)
 }
 
+fn tcp_wait_for_receive_bytes(minimum: usize) -> Result<(), TcpFailure> {
+    if minimum == 0 {
+        return Ok(());
+    }
+    let base_budget = TCP_CLOSE_POLL_LIMIT as u64;
+    let polls_per_segment = tcp::RETRY_POLL_LIMIT as u64;
+    let max_segments = tcp::MAX_STREAM_BYTES.div_ceil(tcp::MSS_BYTES) as u64;
+    let max_budget =
+        base_budget + max_segments * polls_per_segment + TCP_PERSIST_WAIT_POLL_LIMIT as u64;
+    let mut budget = base_budget;
+    let mut polls = 0u64;
+    let mut observed_segments = 0u64;
+    let mut persist_grace_applied = false;
+    let mut observed_peer_activity =
+        unsafe { (*addr_of!(TCP_CONNECTION)).peer_activity_generation };
+
+    while polls < budget {
+        let (failure, peer_fin, received_length, peer_activity_generation) = unsafe {
+            let connection = &*addr_of!(TCP_CONNECTION);
+            (
+                connection.failure,
+                connection.peer_fin,
+                connection.received_length,
+                connection.peer_activity_generation,
+            )
+        };
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        if received_length >= minimum || peer_fin {
+            return Ok(());
+        }
+
+        let received_segments = received_length.div_ceil(tcp::MSS_BYTES) as u64;
+        if received_segments > observed_segments {
+            budget = budget
+                .saturating_add((received_segments - observed_segments) * polls_per_segment)
+                .min(max_budget);
+            observed_segments = received_segments;
+            if !persist_grace_applied {
+                budget = budget
+                    .saturating_add(TCP_PERSIST_WAIT_POLL_LIMIT as u64)
+                    .min(max_budget);
+                persist_grace_applied = true;
+            }
+        }
+        let new_peer_activity = peer_activity_generation.wrapping_sub(observed_peer_activity);
+        if new_peer_activity != 0 {
+            budget = budget
+                .saturating_add(u64::from(new_peer_activity) * polls_per_segment)
+                .min(max_budget);
+            observed_peer_activity = peer_activity_generation;
+        }
+        tcp_poll_step()?;
+        polls += 1;
+    }
+    Err(TcpFailure::Timeout)
+}
+
 fn tcp_poll_step() -> Result<(), TcpFailure> {
     let retry = unsafe {
         let connection = &mut *addr_of_mut!(TCP_CONNECTION);
@@ -3057,7 +3201,7 @@ fn tcp_reassemble_connection(
 ) -> Result<tcp::ReassemblyOutcome, tcp::ReassemblyError> {
     if let Some(index) = active_user_slot {
         let socket = user_tcp_socket_mut(index);
-        connection.receive_reassembly.process(
+        let outcome = connection.receive_reassembly.process(
             segment.sequence,
             segment.payload,
             segment.flags,
@@ -3067,7 +3211,12 @@ fn tcp_reassemble_connection(
             &mut connection.received_length,
             &mut connection.peer_fin,
             &mut connection.message_ready,
-        )
+        )?;
+        socket.received_total = socket
+            .received_total
+            .saturating_add(outcome.inserted_bytes)
+            .saturating_sub(outcome.discarded_after_fin_bytes);
+        Ok(outcome)
     } else {
         connection.receive_reassembly.process(
             segment.sequence,

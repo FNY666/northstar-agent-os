@@ -54,6 +54,14 @@ static inline long ns_tcp_receive(long handle, void *data, size_t capacity) {
     return ns_tcp_syscall3(32, handle, (long)data, (long)capacity);
 }
 
+static inline long ns_tcp_receive_waitall(long handle, void *data, size_t capacity) {
+    return ns_tcp_syscall3(78, handle, (long)data, (long)capacity);
+}
+
+static inline long ns_tcp_shutdown_write(long handle) {
+    return ns_tcp_syscall1(77, handle);
+}
+
 static inline long ns_tcp_close(long handle) {
     return ns_tcp_syscall1(33, handle);
 }

@@ -116,6 +116,9 @@ def main() -> None:
             (b"NORTHSTAR_NET_TCP_USER_RX bytes=195 total=195 checksum=valid sequence=contiguous", "child echo receive"),
             (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=connect reason=principal_not_os_root", "non-root connect denial"),
             (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=send reason=principal_not_os_root", "non-root send denial before user copy"),
+            (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=recv reason=principal_not_os_root", "non-root streaming receive denial"),
+            (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=recv_waitall reason=principal_not_os_root", "non-root wait-all receive denial"),
+            (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=shutdown_write reason=principal_not_os_root", "non-root write half-close denial"),
             (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=close reason=principal_not_os_root", "non-root close denial"),
             (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=bind reason=principal_not_os_root", "non-root bind denial"),
             (b"NORTHSTAR_NET_TCP_USER_DENIED task=3 operation=listen reason=principal_not_os_root", "non-root listen denial"),
@@ -125,7 +128,7 @@ def main() -> None:
             contains(output, marker, description)
         contains(
             output,
-            b"NORTHSTAR_TCP_USER_API_CHILD_SUCCESS cross_task_handle_denied=1 connect=1 stream_gt_mss=1 echo_verified=1 exit_cleanup=1",
+            b"NORTHSTAR_TCP_USER_API_CHILD_SUCCESS cross_task_handle_denied=1 connect=1 stream_gt_mss=1 wait_all_echo=1 echo_verified=1 exit_cleanup=1",
             "cross-task handle rejection and exit-time socket cleanup test",
         )
         contains(output, b"NORTHSTAR_TCP_USER_API_ROOT_SUCCESS stream_gt_mss=1 invalid_handle=1 invalid_pointer=1 invalid_length=1 child_handle_isolation=1", "root user-mode proof")

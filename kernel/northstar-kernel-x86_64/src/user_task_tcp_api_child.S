@@ -54,7 +54,13 @@ child_add_nibble:
     cmpq $(child_payload_end-child_payload), %rax
     jne child_fail
 
-    movq $32, %rax
+    movq $77, %rax
+    movq %r12, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne child_fail
+
+    movq $78, %rax
     movq %r12, %rdi
     leaq child_receive_buffer(%rip), %rsi
     movq $8193, %rdx
@@ -70,7 +76,7 @@ child_add_nibble:
     cmpq $-14, %rax
     jne child_fail
 
-    movq $32, %rax
+    movq $78, %rax
     movq %r12, %rdi
     leaq child_receive_buffer(%rip), %rsi
     movq $512, %rdx
@@ -106,7 +112,7 @@ child_fail:
 hex_digits:
     .ascii "0123456789abcdef"
 child_success_marker:
-    .ascii "NORTHSTAR_TCP_USER_API_CHILD_SUCCESS cross_task_handle_denied=1 connect=1 stream_gt_mss=1 echo_verified=1 exit_cleanup=1\r\n"
+    .ascii "NORTHSTAR_TCP_USER_API_CHILD_SUCCESS cross_task_handle_denied=1 connect=1 stream_gt_mss=1 wait_all_echo=1 echo_verified=1 exit_cleanup=1\r\n"
 .set child_success_marker_len, . - child_success_marker
 child_fail_marker:
     .ascii "NORTHSTAR_TCP_USER_API_CHILD_FAIL\r\n"

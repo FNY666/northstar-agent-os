@@ -751,6 +751,71 @@ impl ReceiveReassembly {
         *self = Self::new();
     }
 
+    /// Count every occupied byte, including segments buffered beyond a gap.
+    pub fn buffered_bytes(&self, capacity: usize) -> usize {
+        (0..capacity)
+            .filter(|offset| self.occupied[offset / 64] & (1u64 << (offset % 64)) != 0)
+            .count()
+    }
+
+    /// Release an application-consumed prefix and rebase all buffered sequence ranges.
+    /// The TCP receive edge is unchanged; only the bounded storage origin moves forward.
+    pub fn consume_prefix(
+        &mut self,
+        consumed: usize,
+        output: &mut [u8],
+        capacity: usize,
+        receive_next: &mut u32,
+        received_length: &mut usize,
+        peer_fin: bool,
+    ) -> Result<(), ReassemblyError> {
+        if !self.initialized {
+            return Err(ReassemblyError::NotInitialized);
+        }
+        if capacity > MAX_STREAM_BYTES || capacity > output.len() {
+            return Err(ReassemblyError::InvalidCapacity);
+        }
+        if *received_length > capacity
+            || consumed > *received_length
+            || *receive_next
+                != self
+                    .origin
+                    .wrapping_add(*received_length as u32)
+                    .wrapping_add(u32::from(peer_fin))
+        {
+            return Err(ReassemblyError::StateMismatch);
+        }
+        if self
+            .pending_fin_offset
+            .is_some_and(|offset| (offset as usize) < consumed)
+            || self
+                .pending_push_offset
+                .is_some_and(|offset| (offset as usize) < consumed)
+        {
+            return Err(ReassemblyError::StateMismatch);
+        }
+
+        let old_occupied = self.occupied;
+        self.occupied.fill(0);
+        for destination in 0..capacity.saturating_sub(consumed) {
+            let source = destination + consumed;
+            if old_occupied[source / 64] & (1u64 << (source % 64)) != 0 {
+                self.occupied[destination / 64] |= 1u64 << (destination % 64);
+            }
+        }
+        output.copy_within(consumed..capacity, 0);
+        output[capacity - consumed..capacity].fill(0);
+        self.pending_fin_offset = self
+            .pending_fin_offset
+            .map(|offset| offset - consumed as u16);
+        self.pending_push_offset = self
+            .pending_push_offset
+            .map(|offset| offset - consumed as u16);
+        self.origin = self.origin.wrapping_add(consumed as u32);
+        *received_length -= consumed;
+        Ok(())
+    }
+
     /// Insert newly received bytes, preserving the first copy of overlapping data.
     /// `receive_next` advances only across a complete contiguous prefix; FIN is consumed
     /// only once all bytes before it have arrived, and PSH becomes ready at its boundary.
@@ -1819,6 +1884,103 @@ mod tests {
         assert_eq!(receive_next, origin.wrapping_add(5));
         assert!(peer_fin);
         assert!(message_ready);
+    }
+
+    #[test]
+    fn consumed_prefix_rebases_out_of_order_fin_and_reopens_window_across_wrap() {
+        let origin = 0xffff_fffc;
+        let mut reassembly = ReceiveReassembly::new();
+        reassembly.begin(origin);
+        let mut output = [0u8; 16];
+        let mut receive_next = origin;
+        let mut received_length = 0;
+        let mut peer_fin = false;
+        let mut message_ready = false;
+
+        reassembly
+            .process(
+                origin,
+                b"abcdefgh",
+                ACK | PSH,
+                &mut output,
+                16,
+                &mut receive_next,
+                &mut received_length,
+                &mut peer_fin,
+                &mut message_ready,
+            )
+            .unwrap();
+        assert_eq!(reassembly.buffered_bytes(16), 8);
+        assert_eq!(advertised_receive_window(16, received_length), 8);
+        reassembly
+            .process(
+                origin.wrapping_add(12),
+                b"mnop",
+                ACK,
+                &mut output,
+                16,
+                &mut receive_next,
+                &mut received_length,
+                &mut peer_fin,
+                &mut message_ready,
+            )
+            .unwrap();
+        let queued_fin = reassembly
+            .process(
+                origin.wrapping_add(16),
+                b"",
+                ACK | FIN,
+                &mut output,
+                16,
+                &mut receive_next,
+                &mut received_length,
+                &mut peer_fin,
+                &mut message_ready,
+            )
+            .unwrap();
+        assert!(queued_fin.fin_queued);
+        assert!(!peer_fin);
+        assert_eq!(reassembly.buffered_bytes(16), 12);
+        assert_eq!(advertised_receive_window(16, received_length), 8);
+
+        reassembly
+            .consume_prefix(
+                5,
+                &mut output,
+                16,
+                &mut receive_next,
+                &mut received_length,
+                peer_fin,
+            )
+            .unwrap();
+        assert_eq!(receive_next, origin.wrapping_add(8));
+        assert_eq!(received_length, 3);
+        assert_eq!(reassembly.buffered_bytes(16), 7);
+        assert_eq!(advertised_receive_window(16, received_length), 13);
+        assert_eq!(&output[..3], b"fgh");
+        assert_eq!(reassembly.pending_fin_offset, Some(11));
+
+        let completed = reassembly
+            .process(
+                receive_next,
+                b"ijklmnop",
+                ACK,
+                &mut output,
+                16,
+                &mut receive_next,
+                &mut received_length,
+                &mut peer_fin,
+                &mut message_ready,
+            )
+            .unwrap();
+        assert_eq!(completed.advanced_bytes, 8);
+        assert_eq!(completed.duplicate_bytes, 4);
+        assert!(completed.fin_consumed);
+        assert!(peer_fin);
+        assert_eq!(received_length, 11);
+        assert_eq!(receive_next, origin.wrapping_add(17));
+        assert_eq!(&output[..received_length], b"fghijklmnop");
+        assert_eq!(reassembly.buffered_bytes(16), 11);
     }
 
     #[test]

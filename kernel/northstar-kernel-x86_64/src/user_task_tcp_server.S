@@ -83,7 +83,7 @@ user_entry:
     movq %rax, %r14
 
     # First accepted client sends its payload then half-closes; echo it.
-    movq $32, %rax
+    movq $78, %rax
     movq %r13, %rdi
     leaq server_rx_one(%rip), %rsi
     movq $(server_rx_one_end-server_rx_one), %rdx
@@ -105,7 +105,7 @@ user_entry:
     jne server_fail
 
     # The second stream remains live in the other fixed socket slot.
-    movq $32, %rax
+    movq $78, %rax
     movq %r14, %rdi
     leaq server_rx_two(%rip), %rsi
     movq $512, %rdx

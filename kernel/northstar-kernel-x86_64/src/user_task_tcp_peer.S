@@ -47,7 +47,18 @@ user_entry:
     cmpq $(peer_payload_two_end-peer_payload_two), %rax
     jne peer_fail
 
-    movq $32, %rax
+    movq $77, %rax
+    movq %r12, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne peer_fail
+    movq $77, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne peer_fail
+
+    movq $78, %rax
     movq %r12, %rdi
     leaq peer_receive_one(%rip), %rsi
     movq $(peer_receive_one_end-peer_receive_one), %rdx
@@ -60,7 +71,7 @@ user_entry:
     repe cmpsb
     jne peer_fail
 
-    movq $32, %rax
+    movq $78, %rax
     movq %r13, %rdi
     leaq peer_receive_two(%rip), %rsi
     movq $512, %rdx
