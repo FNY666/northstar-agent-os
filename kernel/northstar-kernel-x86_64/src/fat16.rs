@@ -4155,6 +4155,8 @@ impl Volume {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn select_fat16_primary_partition<E>(
     mbr: &[u8; SECTOR_SIZE],
     device_sectors: u32,
