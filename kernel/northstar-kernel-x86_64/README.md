@@ -12,7 +12,7 @@
 
 `http-get URL` 启动 FAT16 根目录中的 `HTTPGET.ELF`，URL 参数最多 128 字节；客户端使用 HTTP/1.0 GET，响应头最多 256 字节、响应体最多 256 字节、完整响应最多 512 字节，并打印状态码和响应体。域名通过 DHCP 租约提供的 DNS 配置解析，IPv4 字面地址可直接连接。`tests/http_user_hostname_qemu.py` 的默认 shell QEMU 场景验证键盘命令、DHCP、DNS、TCP 请求和 FAT16 响应内容。
 
-默认 FAT16 根目录也包含 `HTTPD.ELF`；OS_ROOT shell 的 `http-serve`（不带参数）启动这个单请求只读 HTTP responder，完成一次 TCP 8088 请求后等待子任务退出并恢复 shell 提示符。内核只在 shell 启动该指定 ELF 时授予所需的服务端 TCP 能力；它不能调用 connect、DHCP 或 UDP，普通 shell 子任务也不会继承网络权限。服务端路径、协议与大小边界见 [`README.http-user-client.md`](README.http-user-client.md)。`tests/http_user_hostname_qemu.py` 的真实 QEMU 场景验证 shell 命令、精确 FAT16 文件响应、子进程回收和权限隔离。
+默认 FAT16 根目录也包含 `HTTPD.ELF`；OS_ROOT shell 的 `http-serve`（不带参数）启动只读 HTTP responder，逐个处理最多五条 TCP 8088 `Connection: close` 请求，达到上限或 accept 有界空闲超时后关闭 listener、退出子任务并恢复 shell 提示符。内核只在 shell 启动该指定 ELF 时授予所需的服务端 TCP 能力；它不能调用 connect、DHCP 或 UDP，普通 shell 子任务也不会继承网络权限。服务端路径、协议与大小边界见 [`README.http-user-client.md`](README.http-user-client.md)。`tests/http_user_hostname_qemu.py` 的真实 QEMU 场景验证顺序请求、精确 FAT16 文件响应、请求上限、空闲退出、子进程回收和权限隔离。
 
 `NORTHSTAR_SERIAL_SHELL=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 可启用串口交互后端作兼容/诊断用途。VGA/PS/2 默认路径使用 set-1 扫描码、有界 64-byte 键盘队列及 640-byte 行编辑器；队列饱和会丢弃新字节并让当前行丢弃到 Enter 后恢复。
 

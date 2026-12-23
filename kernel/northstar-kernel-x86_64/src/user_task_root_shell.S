@@ -2405,7 +2405,7 @@ http_get_wait_error_text:
     .ascii "error: HTTPGET.ELF process wait failed\r\n"
 .set http_get_wait_error_text_len, .-http_get_wait_error_text
 http_serve_usage_text:
-    .ascii "usage: http-serve (starts one read-only HTTP/1.0 request responder on TCP port 8088)\r\n"
+    .ascii "usage: http-serve (serves up to 5 sequential read-only HTTP/1.0 requests on TCP port 8088)\r\n"
 .set http_serve_usage_text_len, .-http_serve_usage_text
 http_serve_launch_error_text:
     .ascii "error: HTTPD.ELF could not be started\r\n"

@@ -222,7 +222,7 @@ if [ "$ROOT_SHELL_BUILD" = 1 ] && [ "${NORTHSTAR_USER_ELF+x}" != x ]; then
     cp "$NORTHSTAR_HTTPD_ELF_OVERRIDE" "$HTTPD_ELF"
   else
     mkdir -p "$HTTPD_OBJ_DIR"
-    HTTPD_FLAGS="-m64 -std=c11 -Wall -Wextra -Werror -Os -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -I$ROOT/src"
+    HTTPD_FLAGS="-m64 -std=c11 -Wall -Wextra -Werror -Os -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -DNORTHSTAR_HTTP_MAX_REQUESTS=5 -I$ROOT/src"
     gcc $HTTPD_FLAGS -c "$ROOT/src/user_http_responder.c" -o "$HTTPD_OBJ_DIR/user_http_responder.o"
     ld -m elf_x86_64 -s -z max-page-size=0x200 \
       -T "$ROOT/user_elf.ld" --build-id=none -o "$HTTPD_ELF" \

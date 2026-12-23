@@ -5,6 +5,12 @@
 #define REQUEST_CAPACITY 256u
 #define FAT16_MAX_PATH_BYTES 51u
 #define FAT16_MAX_PATH_COMPONENTS 4u
+#ifndef NORTHSTAR_HTTP_MAX_REQUESTS
+#define NORTHSTAR_HTTP_MAX_REQUESTS 5u
+#endif
+#if NORTHSTAR_HTTP_MAX_REQUESTS < 1 || NORTHSTAR_HTTP_MAX_REQUESTS > 5
+#error "NORTHSTAR_HTTP_MAX_REQUESTS must be between 1 and 5"
+#endif
 
 #ifdef NORTHSTAR_HTTP_LITERAL_TEST
 static const uint8_t expected_host[] = "Host: 192.0.2.2:8088\r\n";
@@ -292,10 +298,13 @@ void user_entry(void) {
     size_t response_length = 0;
     size_t body_length = 0;
     unsigned status = 200u;
+    unsigned request_count = 0u;
     long file_handle = -1;
     long result;
 
-    write_text("NORTHSTAR_HTTP_SERVER_START port=8088\r\n");
+    write_text("NORTHSTAR_HTTP_SERVER_START port=8088 limit=");
+    write_u16(NORTHSTAR_HTTP_MAX_REQUESTS);
+    write_text("\r\n");
     listener_handle = ns_tcp_bind(0u, HTTP_PORT);
     if (listener_handle <= 0) {
         fail("bind");
@@ -303,63 +312,86 @@ void user_entry(void) {
     if (ns_tcp_listen(listener_handle, 1u) != 0) {
         fail("listen");
     }
-    write_text("NORTHSTAR_HTTP_SERVER_READY port=8088\r\n");
+    write_text("NORTHSTAR_HTTP_SERVER_READY port=8088 limit=");
+    write_u16(NORTHSTAR_HTTP_MAX_REQUESTS);
+    write_text("\r\n");
 
-    socket_handle = ns_tcp_accept(listener_handle);
-    if (socket_handle <= 0) {
-        fail("accept");
-    }
-    result = ns_tcp_receive(socket_handle, request, sizeof(request));
-    if (result <= 0 || (size_t)result > sizeof(request)) {
-        fail("request_read");
-    }
-    if (!parse_request_path(request, (size_t)result, file_name)) {
-        status = 400u;
-        file_bytes[0] = 'B'; file_bytes[1] = 'a'; file_bytes[2] = 'd';
-        file_bytes[3] = ' '; file_bytes[4] = 'R'; file_bytes[5] = 'e';
-        file_bytes[6] = 'q'; file_bytes[7] = 'u'; file_bytes[8] = 'e';
-        file_bytes[9] = 's'; file_bytes[10] = 't'; file_bytes[11] = '\n';
-        body_length = 12u;
-        write_text("NORTHSTAR_HTTP_SERVER_PATH_REJECTED reason=invalid_or_traversal\r\n");
-    } else {
-        file_handle = ns_fat16_open(file_name);
-        if (file_handle == -2) {
-            status = 404u;
-            for (body_length = 0; body_length < sizeof(body_not_found) - 1u; ++body_length) {
-                file_bytes[body_length] = body_not_found[body_length];
-            }
-        } else if (file_handle == -22) {
+    while (request_count < NORTHSTAR_HTTP_MAX_REQUESTS) {
+        response_length = 0u;
+        body_length = 0u;
+        status = 200u;
+        file_handle = -1;
+        file_name[0] = '\0';
+        result = ns_tcp_accept(listener_handle);
+        if (result == NS_TCP_ERROR_TIMEOUT) {
+            break;
+        }
+        if (result <= 0) {
+            fail("accept");
+        }
+        socket_handle = result;
+        ++request_count;
+        result = ns_tcp_receive(socket_handle, request, sizeof(request));
+        if (result <= 0 || (size_t)result > sizeof(request)) {
+            fail("request_read");
+        }
+        if (!parse_request_path(request, (size_t)result, file_name)) {
             status = 400u;
-            for (body_length = 0; body_length < sizeof(body_bad_request) - 1u; ++body_length) {
-                file_bytes[body_length] = body_bad_request[body_length];
-            }
-        } else if (file_handle <= 0) {
-            status = 500u;
-            for (body_length = 0; body_length < sizeof(body_server_error) - 1u; ++body_length) {
-                file_bytes[body_length] = body_server_error[body_length];
-            }
+            file_bytes[0] = 'B'; file_bytes[1] = 'a'; file_bytes[2] = 'd';
+            file_bytes[3] = ' '; file_bytes[4] = 'R'; file_bytes[5] = 'e';
+            file_bytes[6] = 'q'; file_bytes[7] = 'u'; file_bytes[8] = 'e';
+            file_bytes[9] = 's'; file_bytes[10] = 't'; file_bytes[11] = '\n';
+            body_length = 12u;
+            write_text("NORTHSTAR_HTTP_SERVER_PATH_REJECTED reason=invalid_or_traversal\r\n");
         } else {
-            result = ns_fat16_read(file_handle, file_bytes, sizeof(file_bytes));
-            if (result < 0) {
+            file_handle = ns_fat16_open(file_name);
+            if (file_handle == -2) {
+                status = 404u;
+                for (body_length = 0; body_length < sizeof(body_not_found) - 1u; ++body_length) {
+                    file_bytes[body_length] = body_not_found[body_length];
+                }
+            } else if (file_handle == -22) {
+                status = 400u;
+                for (body_length = 0; body_length < sizeof(body_bad_request) - 1u; ++body_length) {
+                    file_bytes[body_length] = body_bad_request[body_length];
+                }
+            } else if (file_handle <= 0) {
                 status = 500u;
                 for (body_length = 0; body_length < sizeof(body_server_error) - 1u; ++body_length) {
                     file_bytes[body_length] = body_server_error[body_length];
                 }
-            } else if ((size_t)result == NS_HTTP_MAX_BODY_BYTES) {
-                long probe_result = ns_fat16_read(file_handle, &probe_byte, 1u);
-                if (probe_result < 0) {
+            } else {
+                result = ns_fat16_read(file_handle, file_bytes, sizeof(file_bytes));
+                if (result < 0) {
                     status = 500u;
                     for (body_length = 0; body_length < sizeof(body_server_error) - 1u; ++body_length) {
                         file_bytes[body_length] = body_server_error[body_length];
                     }
-                } else if (probe_result > 0) {
-                    status = 413u;
-                    for (body_length = 0; body_length < sizeof(body_too_large) - 1u; ++body_length) {
-                        file_bytes[body_length] = body_too_large[body_length];
+                } else if ((size_t)result == NS_HTTP_MAX_BODY_BYTES) {
+                    long probe_result = ns_fat16_read(file_handle, &probe_byte, 1u);
+                    if (probe_result < 0) {
+                        status = 500u;
+                        for (body_length = 0; body_length < sizeof(body_server_error) - 1u; ++body_length) {
+                            file_bytes[body_length] = body_server_error[body_length];
+                        }
+                    } else if (probe_result > 0) {
+                        status = 413u;
+                        for (body_length = 0; body_length < sizeof(body_too_large) - 1u; ++body_length) {
+                            file_bytes[body_length] = body_too_large[body_length];
+                        }
+                        write_text("NORTHSTAR_HTTP_SERVER_FILE_REJECTED reason=body_limit file=");
+                        write_text(file_name);
+                        write_text(" limit=4096 probed=4097\r\n");
+                    } else {
+                        body_length = (size_t)result;
+                        write_text("NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=");
+                        write_text(file_name);
+                        write_text(" bytes=");
+                        write_u16(body_length);
+                        write_text(" source=fat16_");
+                        write_text(path_is_nested(file_name) ? "subdirectory" : "root");
+                        write_text("\r\n");
                     }
-                    write_text("NORTHSTAR_HTTP_SERVER_FILE_REJECTED reason=body_limit file=");
-                    write_text(file_name);
-                    write_text(" limit=4096 probed=4097\r\n");
                 } else {
                     body_length = (size_t)result;
                     write_text("NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=");
@@ -370,62 +402,67 @@ void user_entry(void) {
                     write_text(path_is_nested(file_name) ? "subdirectory" : "root");
                     write_text("\r\n");
                 }
-            } else {
-                body_length = (size_t)result;
-                write_text("NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=");
-                write_text(file_name);
-                write_text(" bytes=");
-                write_u16(body_length);
-                write_text(" source=fat16_");
-                write_text(path_is_nested(file_name) ? "subdirectory" : "root");
-                write_text("\r\n");
-            }
-            if (ns_fat16_close(file_handle) != 0) {
+                if (ns_fat16_close(file_handle) != 0) {
+                    file_handle = -1;
+                    fail("file_close");
+                }
                 file_handle = -1;
-                fail("file_close");
             }
-            file_handle = -1;
         }
-    }
-    if (status == 404u) {
-        body_length = sizeof(body_not_found) - 1u;
-        write_text("NORTHSTAR_HTTP_SERVER_FILE_MISSING file=");
-        write_text(file_name);
-        write_text(" status=404\r\n");
-    } else if (status == 400u && body_length == 0u) {
-        body_length = sizeof(body_bad_request) - 1u;
-    } else if (status == 413u) {
-        body_length = sizeof(body_too_large) - 1u;
-    } else if (status == 500u) {
-        body_length = sizeof(body_server_error) - 1u;
-    }
-    if (!build_response(status, file_bytes, body_length, response, &response_length)) {
-        fail("response_bounds");
-    }
-    if (ns_tcp_send(socket_handle, response, response_length) != (long)response_length) {
-        fail("send");
-    }
-    if (ns_tcp_close(socket_handle) != 0) {
+        if (status == 404u) {
+            body_length = sizeof(body_not_found) - 1u;
+            write_text("NORTHSTAR_HTTP_SERVER_FILE_MISSING file=");
+            write_text(file_name);
+            write_text(" status=404\r\n");
+        } else if (status == 400u && body_length == 0u) {
+            body_length = sizeof(body_bad_request) - 1u;
+        } else if (status == 413u) {
+            body_length = sizeof(body_too_large) - 1u;
+        } else if (status == 500u) {
+            body_length = sizeof(body_server_error) - 1u;
+        }
+        if (!build_response(status, file_bytes, body_length, response, &response_length)) {
+            fail("response_bounds");
+        }
+        if (ns_tcp_send(socket_handle, response, response_length) != (long)response_length) {
+            fail("send");
+        }
+        if (ns_tcp_close(socket_handle) != 0) {
+            socket_handle = -1;
+            fail("socket_close");
+        }
         socket_handle = -1;
-        fail("socket_close");
+
+        write_text("NORTHSTAR_HTTP_SERVER_SUCCESS status=");
+        write_u16(status);
+        write_text(" content_length=");
+        write_u16(body_length);
+        if (status == 200u) {
+            write_text(" file=");
+            write_text(file_name);
+        }
+        write_text(" response_bytes=");
+        write_u16(response_length);
+        write_text(" fat16=1 bounded=1 close=1\r\n");
+        write_text("NORTHSTAR_HTTP_SERVER_REQUEST_COMPLETE count=");
+        write_u16(request_count);
+        write_text(" status=");
+        write_u16(status);
+        write_text("\r\n");
     }
-    socket_handle = -1;
+
     if (ns_tcp_close_listener(listener_handle) != 0) {
         listener_handle = -1;
         fail("listener_close");
     }
     listener_handle = -1;
-
-    write_text("NORTHSTAR_HTTP_SERVER_SUCCESS status=");
-    write_u16(status);
-    write_text(" content_length=");
-    write_u16(body_length);
-    if (status == 200u) {
-        write_text(" file=");
-        write_text(file_name);
-    }
-    write_text(" response_bytes=");
-    write_u16(response_length);
-    write_text(" fat16=1 bounded=1 close=1\r\n");
+    write_text("NORTHSTAR_HTTP_SERVER_STOP requests=");
+    write_u16(request_count);
+    write_text(" limit=");
+    write_u16(NORTHSTAR_HTTP_MAX_REQUESTS);
+    write_text(" reason=");
+    write_text(request_count == NORTHSTAR_HTTP_MAX_REQUESTS
+                   ? "request_limit" : "accept_timeout");
+    write_text(" listener_closed=1\r\n");
     ns_process_exit(0);
 }

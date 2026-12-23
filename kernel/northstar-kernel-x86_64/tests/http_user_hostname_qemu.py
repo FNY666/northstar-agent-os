@@ -1048,13 +1048,11 @@ def run_shell_http_serve_case(shell_image: Path, shell_disk: Path,
     shutil.copyfile(shell_disk, client_disk)
     shutil.copyfile(shell_image, server_boot)
     shutil.copyfile(shell_image, client_boot)
+    add_fat16_root_files(server_disk)
     add_fat16_root_files(client_disk, {"NETDENY.ELF": tcp_probe_elf.read_bytes()})
     relay = HttpDhcpL2Switch(include_dns=True)
     nodes = []
     try:
-        dns = shell.launch(test_dir / "dns.serial", test_dir / "dns.qmp",
-                           dns_disk, dns_image, guest_network(relay, 1, DNS_MAC))
-        nodes.append(dns)
         server = shell.launch(test_dir / "server.serial", test_dir / "server.qmp",
                               server_disk, server_boot,
                               guest_network(relay, 2, HTTP_MAC))
@@ -1063,11 +1061,6 @@ def run_shell_http_serve_case(shell_image: Path, shell_disk: Path,
                               client_disk, client_boot,
                               guest_network(relay, 0, CLIENT_MAC))
         nodes.append(client)
-        shell.qmp_call(dns[1], "cont")
-        dns_cursor, _ = shell.wait_for(
-            dns[0], dns[2], b"NORTHSTAR_HTTP_DNS_RESPONDER_READY port=53 address=192.0.2.3 cpl3=1",
-            0, 90,
-        )
         shell.qmp_call(server[1], "cont")
         server_cursor, _ = shell.wait_for(
             server[0], server[2], b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640",
@@ -1104,57 +1097,122 @@ def run_shell_http_serve_case(shell_image: Path, shell_disk: Path,
         )
         server_cursor, _ = shell.wait_for(server[0], server[2], b"northstar# ", server_cursor, 45)
 
+        idle_start = server_cursor
+        type_shell_command(server[1], "http-serve\n")
+        server_cursor, _ = shell.wait_for(
+            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_READY port=8088 limit=5", idle_start, 90,
+        )
+        idle_marker = b"NORTHSTAR_HTTP_SERVER_STOP requests=0 limit=5 reason=accept_timeout listener_closed=1"
+        server_cursor, _ = shell.wait_for(server[0], server[2], idle_marker, server_cursor, 180)
+        server_cursor, _ = shell.wait_for(server[0], server[2], b"child exit code: 0", server_cursor, 90)
+        server_cursor, _ = shell.wait_for(server[0], server[2], b"northstar# ", server_cursor, 45)
+        idle_output = shell.serial_bytes(server[2])[idle_start:server_cursor]
+        contains(idle_output, idle_marker, "idle HTTPD closed its listener after the bounded accept timeout")
+        if any(event["destination_ip"] == HTTP_IP and event["destination_port"] == 8088
+               for event in relay.tcp_events):
+            raise RuntimeError("idle-shutdown scenario unexpectedly received a TCP connection")
+
+        dns = shell.launch(test_dir / "dns.serial", test_dir / "dns.qmp",
+                           dns_disk, dns_image, guest_network(relay, 1, DNS_MAC))
+        nodes.append(dns)
+        shell.qmp_call(dns[1], "cont")
+        dns_cursor, _ = shell.wait_for(
+            dns[0], dns[2], b"NORTHSTAR_HTTP_DNS_RESPONDER_READY port=53 address=192.0.2.3 cpl3=1",
+            0, 90,
+        )
+
         serve_start = server_cursor
         type_shell_command(server[1], "http-serve\n")
-        server_cursor, server_output = shell.wait_for(
-            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_READY port=8088", serve_start, 90,
+        server_cursor, _ = shell.wait_for(
+            server[0], server[2], b"NORTHSTAR_HTTP_SERVER_READY port=8088 limit=5", serve_start, 90,
         )
-        client_start = client_cursor
-        type_shell_command(client[1], "http-get http://northstar.test:8088/README.TXT\n")
-        client_cursor, client_output = shell.wait_for(
-            client[0], client[2],
-            b"NORTHSTAR_HTTP_GET_START url=http://northstar.test:8088/README.TXT",
-            client_start, 90,
+        sequential_cases = (
+            ("/README.TXT", 200, README_BODY),
+            ("/MISSING.TXT", 404, b"Not Found\n"),
+            ("/TOOLONG99.TXT", 400, b"Bad Request\n"),
+            ("/WEB/ASSETS/NOTE.TXT", 200, NESTED_BODY),
+            ("/LARGE.BIN", 413, b"Payload Too Large\n"),
         )
-        client_cursor, client_output = shell.wait_for(
+        for path, status, body in sequential_cases:
+            url = f"http://northstar.test:8088{path}"
+            client_start = client_cursor
+            type_shell_command(client[1], f"http-get {url}\n")
+            client_cursor, _ = shell.wait_for(
+                client[0], client[2], f"NORTHSTAR_HTTP_GET_START url={url}".encode(), client_start, 90,
+            )
+            client_cursor, _ = shell.wait_for(
+                client[0], client[2], b"NORTHSTAR_HTTP_GET_DHCP_OK syscall=25 lease_snapshot=ready",
+                client_cursor, 180,
+            )
+            client_cursor, _ = shell.wait_for(
+                client[0], client[2],
+                b"NORTHSTAR_HTTP_GET_RESOLVED host=northstar.test address=192.0.2.2 source=dhcp_dns_snapshot",
+                client_cursor, 180,
+            )
+            success_marker = (
+                f"NORTHSTAR_HTTP_GET_SUCCESS status={status} content_length={len(body)}"
+            ).encode()
+            client_cursor, _ = shell.wait_for(
+                client[0], client[2], success_marker, client_cursor, 180,
+            )
+            client_cursor, _ = shell.wait_for(
+                client[0], client[2], b"child exit code: 0", client_cursor, 90,
+            )
+            client_cursor, _ = shell.wait_for(
+                client[0], client[2], b"northstar# ", client_cursor, 45,
+            )
+            client_output = shell.serial_bytes(client[2])[client_start:client_cursor]
+            contains(client_output, body, f"shell http-get received exact response body for {path}")
+
+        overflow_start = client_cursor
+        overflow_url = "http://northstar.test:8088/README.TXT"
+        type_shell_command(client[1], f"http-get {overflow_url}\n")
+        client_cursor, _ = shell.wait_for(
+            client[0], client[2], f"NORTHSTAR_HTTP_GET_START url={overflow_url}".encode(),
+            overflow_start, 90,
+        )
+        client_cursor, _ = shell.wait_for(
             client[0], client[2], b"NORTHSTAR_HTTP_GET_DHCP_OK syscall=25 lease_snapshot=ready",
             client_cursor, 180,
         )
-        client_cursor, client_output = shell.wait_for(
+        client_cursor, _ = shell.wait_for(
             client[0], client[2],
             b"NORTHSTAR_HTTP_GET_RESOLVED host=northstar.test address=192.0.2.2 source=dhcp_dns_snapshot",
             client_cursor, 180,
         )
-        client_cursor, client_output = shell.wait_for(
-            client[0], client[2], b"NORTHSTAR_HTTP_GET_SUCCESS status=200 content_length=33",
-            client_cursor, 180,
+        client_cursor, _ = shell.wait_for(
+            client[0], client[2], b"NORTHSTAR_HTTP_GET_FAIL reason=connect", client_cursor, 120,
         )
-        contains(client_output[client_start:], README_BODY,
-                 "shell-launched HTTPGET received every exact byte of the default FAT16 README")
-        client_cursor, _ = shell.wait_for(client[0], client[2], b"child exit code: 0", client_cursor, 90)
+        client_cursor, _ = shell.wait_for(
+            client[0], client[2], b"child exit code: 1", client_cursor, 90,
+        )
         client_cursor, _ = shell.wait_for(client[0], client[2], b"northstar# ", client_cursor, 45)
+        overflow_output = shell.serial_bytes(client[2])[overflow_start:client_cursor]
+        contains(overflow_output, b"NORTHSTAR_HTTP_GET_FAIL reason=connect",
+                 "the sixth connection failed after the fixed request budget")
+        contains(overflow_output,
+                 b"NORTHSTAR_NET_TCP_FAILURE phase=user_handshake reason=timeout retries=3 polls=40000000",
+                 "the sixth connection timed out during the bounded TCP handshake after listener close")
 
-        server_cursor, server_output = shell.wait_for(
-            server[0], server[2],
-            b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=README.TXT bytes=33 source=fat16_root",
-            server_cursor, 90,
-        )
-        server_cursor, server_output = shell.wait_for(
-            server[0], server[2],
-            b"NORTHSTAR_HTTP_SERVER_SUCCESS status=200 content_length=33 file=README.TXT",
-            server_cursor, 90,
-        )
-        contains(server_output, b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=README.TXT bytes=33 source=fat16_root",
-                 "HTTPD read README.TXT from its own FAT16 root volume")
-        server_cursor, _ = shell.wait_for(server[0], server[2], b"child exit code: 0", server_cursor, 45)
+        stop_marker = b"NORTHSTAR_HTTP_SERVER_STOP requests=5 limit=5 reason=request_limit listener_closed=1"
+        server_cursor, _ = shell.wait_for(server[0], server[2], stop_marker, server_cursor, 120)
+        server_cursor, _ = shell.wait_for(server[0], server[2], b"child exit code: 0", server_cursor, 90)
         server_cursor, _ = shell.wait_for(server[0], server[2], b"northstar# ", server_cursor, 45)
-        dns_cursor, dns_output = shell.wait_for(
-            dns[0], dns[2],
-            b"NORTHSTAR_HTTP_DNS_RESPONDER_SUCCESS query=northstar.test A=192.0.2.2 cpl3=1",
-            dns_cursor, 180,
-        )
-        contains(dns_output, b"NORTHSTAR_HTTP_DNS_RESPONDER_SUCCESS",
-                 "DNS peer resolved the shell HTTP client hostname")
+        server_output = shell.serial_bytes(server[2])[serve_start:server_cursor]
+        contains(server_output, stop_marker, "HTTPD closed the listener exactly at its five-request cap")
+        for count, (_path, status, _body) in enumerate(sequential_cases, start=1):
+            contains(server_output,
+                     f"NORTHSTAR_HTTP_SERVER_REQUEST_COMPLETE count={count} status={status}".encode(),
+                     f"HTTPD reset state and completed sequential response {count} with status {status}")
+        if server_output.count(b"NORTHSTAR_HTTP_SERVER_REQUEST_COMPLETE") != len(sequential_cases):
+            raise RuntimeError("HTTPD completed more or fewer than five bounded sequential requests")
+        accepted_tasks = re.findall(rb"NORTHSTAR_NET_TCP_USER_ACCEPT task=(\d+)", server_output)
+        if len(accepted_tasks) != len(sequential_cases) or len(set(accepted_tasks)) != 1:
+            raise RuntimeError(f"HTTPD did not accept exactly five connections in one responder task: {accepted_tasks!r}")
+        contains(server_output, b"NORTHSTAR_HTTP_SERVER_FILE_READ_OK file=WEB/ASSETS/NOTE.TXT",
+                 "HTTPD served a nested file after prior 404 and 400 responses")
+        contains(server_output, b"NORTHSTAR_HTTP_SERVER_FILE_REJECTED reason=body_limit file=LARGE.BIN limit=4096 probed=4097",
+                 "HTTPD preserved the 4,096-byte body cap after earlier requests")
 
         client_tcp = get_tcp_payloads(relay, source_side=0, source_ip=CLIENT_IP,
                                       destination_ip=HTTP_IP, source_port=None,
@@ -1162,27 +1220,66 @@ def run_shell_http_serve_case(shell_image: Path, shell_disk: Path,
         server_tcp = get_tcp_payloads(relay, source_side=2, source_ip=HTTP_IP,
                                       destination_ip=CLIENT_IP, source_port=8088,
                                       destination_port=None)
-        client_data = [event for event in client_tcp if event["payload"]]
-        server_data = [event for event in server_tcp if event["payload"]]
-        expected_request = http_request(b"/README.TXT", b"northstar.test:8088")
-        expected_response = http_response(200, README_BODY)
-        if len(client_data) != (len(expected_request) + 63) // 64 \
-                or reassemble_payload(client_data) != expected_request:
-            raise RuntimeError(f"default shell client request differed from exact HTTP bytes: {client_tcp!r}")
-        if len(server_data) != (len(expected_response) + 63) // 64 \
-                or reassemble_payload(server_data) != expected_response:
-            raise RuntimeError(f"default shell HTTPD response differed from exact FAT16 bytes: {server_tcp!r}")
-        if len({event["source_port"] for event in client_data}) != 1:
-            raise RuntimeError("http-get unexpectedly used more than one TCP source port")
+        client_data_by_port: dict[int, list[dict[str, object]]] = {}
+        server_data_by_port: dict[int, list[dict[str, object]]] = {}
+        for event in client_tcp:
+            if event["payload"]:
+                client_data_by_port.setdefault(int(event["source_port"]), []).append(event)
+        for event in server_tcp:
+            if event["payload"]:
+                server_data_by_port.setdefault(int(event["destination_port"]), []).append(event)
+        if len(client_data_by_port) != len(sequential_cases) \
+                or len(server_data_by_port) != len(sequential_cases):
+            raise RuntimeError("wire trace did not contain exactly five independent HTTP data flows")
+        successful_ports: set[int] = set()
+        for path, status, body in sequential_cases:
+            expected_request = http_request(path.encode(), b"northstar.test:8088")
+            matching_ports = [port for port, events in client_data_by_port.items()
+                              if reassemble_payload(events) == expected_request]
+            if len(matching_ports) != 1:
+                raise RuntimeError(f"HTTP request wire bytes were not exact for {path}: {client_tcp!r}")
+            source_port = matching_ports[0]
+            successful_ports.add(source_port)
+            request_events = client_data_by_port[source_port]
+            if len(request_events) != (len(expected_request) + 63) // 64:
+                raise RuntimeError(f"HTTP request segmentation changed for {path}: {request_events!r}")
+            expected_response = http_response(status, body)
+            response_events = server_data_by_port.get(source_port, [])
+            if reassemble_payload(response_events) != expected_response \
+                    or len(response_events) != (len(expected_response) + 63) // 64:
+                raise RuntimeError(f"exact HTTP response bytes/status differed for {path}: {response_events!r}")
+        client_syn_ports = {
+            int(event["source_port"]) for event in client_tcp
+            if int(event["flags"]) & 0x02 and not int(event["flags"]) & 0x10
+        }
+        if len(client_syn_ports) != len(sequential_cases) + 1 \
+                or not successful_ports.issubset(client_syn_ports):
+            raise RuntimeError(f"expected five HTTP connections and one failed sixth handshake: {client_tcp!r}")
+        overflow_ports = client_syn_ports - successful_ports
+        if len(overflow_ports) != 1:
+            raise RuntimeError(f"expected exactly one sixth connection attempt: {overflow_ports!r}")
+        overflow_port = next(iter(overflow_ports))
+        if client_data_by_port.get(overflow_port) or server_data_by_port.get(overflow_port):
+            raise RuntimeError("the sixth connection carried HTTP request or response payload after listener close")
+        dns_output = shell.serial_bytes(dns[2])[dns_cursor:]
+        dns_success_marker = b"NORTHSTAR_HTTP_DNS_RESPONDER_SUCCESS query=northstar.test A=192.0.2.2 cpl3=1"
+        if dns_output.count(dns_success_marker) != 6 \
+                or b"NORTHSTAR_HTTP_DNS_RESPONDER_STOP max_queries_reached=1" not in dns_output:
+            raise RuntimeError("the bounded DNS guest did not answer and clean up after all six hostname lookups")
+        dns_responses = [response for response in relay.dns_responses
+                         if response[0] == DNS_IP and response[1] == CLIENT_IP
+                         and response[2] == 53 and response[5] == 1]
+        if len(dns_responses) != 6:
+            raise RuntimeError(f"expected six DNS answers from the separate .3 guest: {dns_responses!r}")
         dhcp_checks(relay, include_dns=True)
         for index, node in enumerate(nodes):
             if b"NORTHSTAR_KERNEL_FAIL" in shell.serial_bytes(node[2]):
                 raise RuntimeError(f"default HTTP shell guest {index} reported a kernel invariant failure")
-        if shell.serial_bytes(server[2]).count(b"NORTHSTAR_HTTP_SERVER_START") != 1:
-            raise RuntimeError("http-serve started more or fewer than one responder child")
-        print("PASS: default OS_ROOT shell started HTTPD.ELF, served exact FAT16 README bytes, waited for exit, and restored its prompt")
-        print("PASS: ordinary dynamic root child was denied TCP 30-37, DHCP, and UDP open")
-        print("NORTHSTAR_HTTP_SERVE_SHELL_QEMU_OK command=http-serve child_elf=HTTPD.ELF tcp=1 dhcp=1 dns=1 fat16_readme_exact=1 child_wait=1 prompt=1")
+        if shell.serial_bytes(server[2]).count(b"NORTHSTAR_HTTP_SERVER_START port=8088 limit=5") != 2:
+            raise RuntimeError("idle and multi-request HTTPD runs did not start exactly once each")
+        print("PASS: default shell HTTPD stopped after bounded idle, then served five exact sequential requests (200/404/400/200/413); sixth handshake timed out after listener close")
+        print("PASS: ordinary dynamic root child was denied TCP 30-37, DHCP, and UDP-open")
+        print("NORTHSTAR_HTTP_SERVE_SHELL_QEMU_OK command=http-serve child_elf=HTTPD.ELF sequential_requests=5 idle_timeout=1 request_limit=1 sixth_handshake_timeout=1 exact_wire=1 dhcp=1 dns=1 child_wait=1 prompt=1 tcp_permissions=narrow")
     except Exception:
         for index, node in enumerate(nodes):
             output = shell.serial_bytes(node[2])
@@ -1254,10 +1351,14 @@ def main() -> None:
             ("boundary", "NORTHSTAR_HTTP_TEST_BOUNDARY=1"),
         )
     }
-    server_elf = build_c_elf("server-hostname", ("user_http_responder.c",))
+    server_elf = build_c_elf("server-hostname", ("user_http_responder.c",),
+                             ("NORTHSTAR_HTTP_MAX_REQUESTS=1",))
     literal_server_elf = build_c_elf("server-ipv4-literal", ("user_http_responder.c",),
-                                    ("NORTHSTAR_HTTP_LITERAL_TEST=1",))
+                                    ("NORTHSTAR_HTTP_LITERAL_TEST=1",
+                                     "NORTHSTAR_HTTP_MAX_REQUESTS=1"))
     dns_a_elf = build_c_elf("dns-a", dns_sources)
+    dns_multi_elf = build_c_elf("dns-multi-query", dns_sources,
+                                ("NORTHSTAR_HTTP_DNS_MAX_QUERIES=6",))
     dns_nx_elf = build_c_elf("dns-nxdomain", dns_sources,
                             ("NORTHSTAR_HTTP_DNS_NXDOMAIN_TEST=1",))
     tcp_probe_elf = build_c_elf("tcp-capability-probe", ("user_tcp_capability_probe.c",))
@@ -1280,6 +1381,7 @@ def main() -> None:
     add_fat16_root_files(server_disk)
     add_fat16_root_files(literal_server_disk)
     dns_a_image, dns_a_disk = build_guest("dns-a", dns_a_elf)
+    dns_multi_image, dns_multi_disk = build_guest("dns-multi-query", dns_multi_elf)
     dns_nx_image, dns_nx_disk = build_guest("dns-nxdomain", dns_nx_elf)
     shell_image, shell_disk = build_default_shell_guest()
     httpd_probe_image, httpd_probe_disk = build_default_shell_guest(
@@ -1304,7 +1406,7 @@ def main() -> None:
     run_literal_pair(literal_image, literal_disk, literal_server_image, literal_server_disk)
     run_shell_http_get_case(shell_image, shell_disk, dns_a_image, dns_a_disk,
                             server_image, server_disk)
-    run_shell_http_serve_case(shell_image, shell_disk, dns_a_image, dns_a_disk,
+    run_shell_http_serve_case(shell_image, shell_disk, dns_multi_image, dns_multi_disk,
                               tcp_probe_elf)
     run_httpd_capability_probe_case(httpd_probe_image, httpd_probe_disk)
     print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 fat16_404=1 nested_fat16=1 traversal=1 invalid_83=1 body_4096=1 body_4097_rejected=1 shell_httpget_nonroot_cwd=1 shell_httpserve=1 child_tcp_denied=1 httpd_connect_dhcp_udp_denied=1")

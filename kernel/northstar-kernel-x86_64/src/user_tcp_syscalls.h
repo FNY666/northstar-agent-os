@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define NS_TCP_ERROR_TIMEOUT (-110L)
+
 static inline long ns_tcp_syscall0(long number) {
     long result;
     __asm__ volatile("int $0x80"
