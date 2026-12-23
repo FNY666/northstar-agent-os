@@ -567,6 +567,7 @@ fn accept_syn(
 fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
     let mut send_ack = false;
     let mut retransmit_syn_ack = false;
+    let mut retransmit_fast = false;
     let mut connected = false;
     let mut drop_reason: Option<&'static [u8]> = None;
     {
@@ -601,6 +602,8 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     peer.pending = false;
                     peer.retries = 0;
                     peer.peer_window = segment.window;
+                    peer.fast_retransmit
+                        .reset_baseline(segment.acknowledgement, segment.window);
                     peer.state = TcpState::Established;
                     peer.last_activity_poll = peer.polls;
                     note_server_activity();
@@ -651,11 +654,18 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     )
                 {
                     send_ack = true;
-                    drop_reason = Some(if segment.flags & tcp::ACK == 0 {
+                    let reason = if segment.flags & tcp::ACK == 0 {
                         &b"ack_flag"[..]
                     } else {
                         super::tcp_sequence_drop_reason(segment.sequence, peer.receive_next)
-                    });
+                    };
+                    if reason == b"duplicate_data"
+                        && super::tcp_ack_is_valid(peer, segment.acknowledgement)
+                    {
+                        peer.last_activity_poll = peer.polls;
+                        note_server_activity();
+                    }
+                    drop_reason = Some(reason);
                 } else if !super::tcp_ack_is_valid(peer, segment.acknowledgement) {
                     send_ack = true;
                     drop_reason = Some(b"acknowledgement");
@@ -663,6 +673,22 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     peer.last_activity_poll = peer.polls;
                     peer.peer_window = segment.window;
                     note_server_activity();
+                    let oldest_segment_has_data = peer
+                        .send_window
+                        .segment(0)
+                        .map_or(false, |window_segment| window_segment.length != 0);
+                    if peer.fast_retransmit.observe_ack(
+                        segment.acknowledgement,
+                        peer.send_unacknowledged,
+                        peer.send_next,
+                        segment.flags,
+                        segment.payload.len(),
+                        segment.window,
+                        oldest_segment_has_data,
+                    ) {
+                        peer.pending_since = peer.polls;
+                        retransmit_fast = true;
+                    }
                     let acknowledged_flags =
                         match super::tcp_apply_ack(peer, segment.acknowledgement) {
                             Ok(acknowledged) => Some(acknowledged.acknowledged_flags),
@@ -740,6 +766,14 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
         crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_DUPLICATE_SYN retransmit=syn_ack slot=");
         crate::serial_write_u32(slot as u32);
         crate::serial_write(b"\r\n");
+    }
+    if retransmit_fast {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_FAST_RETRANSMIT slot=");
+        crate::serial_write_u32(slot as u32);
+        crate::serial_write(b" segment=oldest_unacknowledged\r\n");
+        if let Err(failure) = send_window_segment(slot, 0) {
+            connection_mut(slot).failure = Some(failure);
+        }
     }
     if send_ack {
         if let Err(failure) = send_ack_for(slot) {

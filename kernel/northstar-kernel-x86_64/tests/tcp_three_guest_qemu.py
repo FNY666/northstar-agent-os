@@ -542,6 +542,75 @@ def audit_stream(relay: EthernetSwitch, source_ip: str, destination_ip: str,
     return [len(item["payload"]) for item in unique]
 
 
+def assert_single_fast_retransmission(relay: EthernetSwitch, port: int,
+                                      expected: bytes, missing_offset: int):
+    with relay.lock:
+        events = list(relay.events)
+    data = [(index, event) for index, event in enumerate(events)
+            if event["source_ip"] == CLIENT_A_IP
+            and event["destination_ip"] == SERVER_IP
+            and event["destination_port"] == port
+            and event["payload"] and not event["injected"]]
+    dropped = [event for _, event in data if not event["forwarded"]]
+    if len(dropped) != 1:
+        raise RuntimeError(
+            f"three-guest fast-retransmit case dropped {len(dropped)} client-A data segments; expected one"
+        )
+    first_sequence = data[0][1]["sequence"]
+    missing_sequence = (first_sequence + missing_offset) & 0xFFFFFFFF
+    if dropped[0]["sequence"] != missing_sequence:
+        raise RuntimeError(
+            f"three-guest relay dropped sequence {dropped[0]['sequence']}, expected {missing_sequence}"
+        )
+
+    expected_sequences = [
+        (first_sequence + offset) & 0xFFFFFFFF
+        for offset in range(0, len(expected), 64)
+    ]
+    counts = {}
+    payloads = {}
+    for _, event in data:
+        sequence = event["sequence"]
+        counts[sequence] = counts.get(sequence, 0) + 1
+        previous = payloads.setdefault(sequence, event["payload"])
+        if previous != event["payload"]:
+            raise RuntimeError("three-guest retransmission changed payload bytes")
+        if not event["tcp_checksum_valid"]:
+            raise RuntimeError("three-guest client data frame had an invalid TCP checksum")
+    expected_counts = {sequence: (2 if sequence == missing_sequence else 1)
+                       for sequence in expected_sequences}
+    if counts != expected_counts:
+        raise RuntimeError(
+            f"three-guest fast retransmit did not resend only the single lost segment: "
+            f"observed {counts}, expected {expected_counts}"
+        )
+    if b"".join(payloads[sequence] for sequence in expected_sequences) != expected:
+        raise RuntimeError("three-guest retransmitted frames did not preserve the exact byte stream")
+
+    retransmission_index, _ = next(
+        (index, event) for index, event in data
+        if event["sequence"] == missing_sequence and event["forwarded"]
+    )
+    duplicate_acks = [
+        (index, event) for index, event in enumerate(events)
+        if event["source_ip"] == SERVER_IP
+        and event["destination_ip"] == CLIENT_A_IP
+        and event["source_port"] == port
+        and event["destination_port"] == data[0][1]["source_port"]
+        and event["flags"] == 0x10 and not event["payload"]
+        and event["acknowledgement"] == missing_sequence
+        and event["forwarded"] and not event["injected"]
+        and index < retransmission_index
+    ]
+    if len(duplicate_acks) < 3:
+        raise RuntimeError(
+            f"three-guest fast retransmission followed only {len(duplicate_acks)} "
+            "forwarded pure duplicate ACKs"
+        )
+    if len({event["window"] for _, event in duplicate_acks}) != 1:
+        raise RuntimeError("three-guest qualifying duplicate ACKs changed the advertised window")
+
+
 def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
     server, client_a, client_b = nodes
     c_server, c_a, c_b = cursors
@@ -617,8 +686,15 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
     echo_b_segments = audit_stream(relay, SERVER_IP, CLIENT_B_IP, port, payload_b)
     if relay.dropped_data != 1:
         raise RuntimeError(f"expected exactly one client-A dropped segment, got {relay.dropped_data}")
-    shell.assert_contains(output_a, b"NORTHSTAR_NET_TCP_RETRANSMIT retry=1 flags=16",
-                          "client A retransmitted its deliberately lost segment")
+    shell.assert_contains(
+        output_a, b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT segment=oldest_unacknowledged",
+        "client A fast-retransmitted its deliberately lost segment",
+    )
+    if output_a.count(b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT") != 1:
+        raise RuntimeError("client A fast-retransmitted more than once for its single lost segment")
+    if b"NORTHSTAR_NET_TCP_RETRANSMIT retry=" in output_a:
+        raise RuntimeError("client A used an RTO retry despite qualifying duplicate ACKs")
+    assert_single_fast_retransmission(relay, port, payload_a, missing_offset=128)
     shell.assert_contains(
         output_server, b"NORTHSTAR_NET_TCP_REASSEMBLY action=buffered",
         "server buffered the valid out-of-order tail",

@@ -211,6 +211,7 @@ struct TcpControlBlock {
     receive_reassembly: tcp::ReceiveReassembly,
     peer_window: u16,
     send_window: tcp::SendWindow,
+    fast_retransmit: tcp::FastRetransmit,
     pending: bool,
     pending_since: u32,
     retries: u8,
@@ -246,6 +247,7 @@ impl TcpControlBlock {
             receive_reassembly: tcp::ReceiveReassembly::new(),
             peer_window: 0,
             send_window: tcp::SendWindow::new(),
+            fast_retransmit: tcp::FastRetransmit::new(),
             pending: false,
             pending_since: 0,
             retries: 0,
@@ -2859,6 +2861,7 @@ pub(super) fn tcp_report_reassembly(outcome: tcp::ReassemblyOutcome) {
 
 fn tcp_handle_segment(segment: TcpSegment<'_>) {
     let mut send_ack = false;
+    let mut retransmit_fast = false;
     let mut drop_reason: Option<&'static [u8]> = None;
     unsafe {
         let connection = &mut *addr_of_mut!(TCP_CONNECTION);
@@ -2881,6 +2884,9 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 connection.receive_next = segment.sequence.wrapping_add(1);
                 connection.receive_reassembly.begin(connection.receive_next);
                 connection.peer_window = segment.window;
+                connection
+                    .fast_retransmit
+                    .reset_baseline(segment.acknowledgement, segment.window);
                 connection.state = TcpState::Established;
                 send_ack = true;
             } else {
@@ -2920,6 +2926,22 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
             drop_reason = Some(b"acknowledgement");
         } else {
             connection.peer_window = segment.window;
+            let oldest_segment_has_data = connection
+                .send_window
+                .segment(0)
+                .map_or(false, |window_segment| window_segment.length != 0);
+            if connection.fast_retransmit.observe_ack(
+                segment.acknowledgement,
+                connection.send_unacknowledged,
+                connection.send_next,
+                segment.flags,
+                segment.payload.len(),
+                segment.window,
+                oldest_segment_has_data,
+            ) {
+                connection.pending_since = connection.polls;
+                retransmit_fast = true;
+            }
             let acknowledged_flags = match tcp_apply_ack(connection, segment.acknowledgement) {
                 Ok(acknowledged) => Some(acknowledged.acknowledged_flags),
                 Err(_) => {
@@ -2980,6 +3002,12 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
         crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=");
         crate::serial_write(reason);
         crate::serial_write(b"\r\n");
+    }
+    if retransmit_fast {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT segment=oldest_unacknowledged\r\n");
+        if let Err(failure) = tcp_send_window_segment(0) {
+            unsafe { (*addr_of_mut!(TCP_CONNECTION)).failure = Some(failure) };
+        }
     }
     if send_ack {
         if let Err(failure) = tcp_send_ack() {

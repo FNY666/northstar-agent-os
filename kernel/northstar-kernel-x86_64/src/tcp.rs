@@ -253,6 +253,90 @@ impl SendWindow {
     }
 }
 
+pub const FAST_RETRANSMIT_DUP_ACK_THRESHOLD: u8 = 3;
+
+/// Per-connection bookkeeping for one bounded fast retransmit at each ACK edge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FastRetransmit {
+    previous_acknowledgement: Option<u32>,
+    previous_window: u16,
+    duplicate_ack_count: u8,
+    triggered: bool,
+}
+
+impl FastRetransmit {
+    pub const fn new() -> Self {
+        Self {
+            previous_acknowledgement: None,
+            previous_window: 0,
+            duplicate_ack_count: 0,
+            triggered: false,
+        }
+    }
+
+    /// Establish the last accepted ACK/window baseline, such as after handshake.
+    pub fn reset_baseline(&mut self, acknowledgement: u32, advertised_window: u16) {
+        self.previous_acknowledgement = Some(acknowledgement);
+        self.previous_window = advertised_window;
+        self.duplicate_ack_count = 0;
+        self.triggered = false;
+    }
+
+    pub const fn duplicate_ack_count(&self) -> u8 {
+        self.duplicate_ack_count
+    }
+
+    pub const fn triggered(&self) -> bool {
+        self.triggered
+    }
+
+    /// Count only valid, pure duplicate ACKs for outstanding data with an
+    /// unchanged advertised window. Invalid ACKs do not change recovery state.
+    pub fn observe_ack(
+        &mut self,
+        acknowledgement: u32,
+        send_unacknowledged: u32,
+        send_next: u32,
+        flags: u8,
+        payload_length: usize,
+        advertised_window: u16,
+        oldest_segment_has_data: bool,
+    ) -> bool {
+        if SendWindow::acknowledgement_advance(acknowledgement, send_unacknowledged, send_next)
+            .is_none()
+        {
+            return false;
+        }
+
+        let eligible_duplicate = acknowledgement == send_unacknowledged
+            && send_next != send_unacknowledged
+            && flags == ACK
+            && payload_length == 0
+            && oldest_segment_has_data;
+        if !eligible_duplicate {
+            self.reset_baseline(acknowledgement, advertised_window);
+            return false;
+        }
+
+        if self.previous_acknowledgement != Some(acknowledgement)
+            || self.previous_window != advertised_window
+        {
+            self.reset_baseline(acknowledgement, advertised_window);
+            return false;
+        }
+        if self.triggered {
+            return false;
+        }
+
+        self.duplicate_ack_count = self.duplicate_ack_count.saturating_add(1);
+        if self.duplicate_ack_count >= FAST_RETRANSMIT_DUP_ACK_THRESHOLD {
+            self.triggered = true;
+            return true;
+        }
+        false
+    }
+}
+
 const REASSEMBLY_WORDS: usize = MAX_STREAM_BYTES.div_ceil(64);
 
 /// Fixed-capacity receive state; payload bytes live in the caller's application buffer.
@@ -722,6 +806,72 @@ mod tests {
         let fin_ack = window.acknowledge(17, 16, 17).unwrap();
         assert_eq!(fin_ack.acknowledged_flags, FIN | ACK);
         assert!(window.is_empty());
+    }
+
+    #[test]
+    fn fast_retransmit_triggers_at_three_duplicate_acks_once_per_ack_edge() {
+        let mut recovery = FastRetransmit::new();
+        recovery.reset_baseline(100, 64);
+
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert_eq!(
+            recovery.duplicate_ack_count(),
+            FAST_RETRANSMIT_DUP_ACK_THRESHOLD
+        );
+        assert!(recovery.triggered());
+    }
+
+    #[test]
+    fn fast_retransmit_restarts_after_partial_ack_across_sequence_wrap() {
+        let mut recovery = FastRetransmit::new();
+        recovery.reset_baseline(0xffff_ffe0, 64);
+
+        assert!(!recovery.observe_ack(0xffff_ffe0, 0xffff_ffe0, 0x40, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(0xffff_ffe0, 0xffff_ffe0, 0x40, ACK, 0, 64, true));
+        // This advances 32 bytes into the first segment and crosses 0xffffffff.
+        assert!(!recovery.observe_ack(0, 0xffff_ffe0, 0x40, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(0, 0, 0x40, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(0, 0, 0x40, ACK, 0, 64, true));
+        assert!(recovery.observe_ack(0, 0, 0x40, ACK, 0, 64, true));
+    }
+
+    #[test]
+    fn fast_retransmit_ignores_invalid_acknowledgements_without_counting_them() {
+        let mut recovery = FastRetransmit::new();
+        recovery.reset_baseline(100, 64);
+
+        assert!(!recovery.observe_ack(357, 100, 356, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(99, 100, 356, ACK, 0, 64, true));
+        assert_eq!(recovery.duplicate_ack_count(), 0);
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+    }
+
+    #[test]
+    fn fast_retransmit_requires_outstanding_data_pure_acks_and_stable_window() {
+        let mut recovery = FastRetransmit::new();
+        recovery.reset_baseline(100, 64);
+
+        assert!(!recovery.observe_ack(100, 100, 100, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, false));
+        assert!(!recovery.observe_ack(100, 100, 356, ACK | PSH, 1, 64, true));
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(!recovery.triggered());
+        assert!(recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+
+        let mut changed_window = FastRetransmit::new();
+        changed_window.reset_baseline(200, 128);
+        assert!(!changed_window.observe_ack(200, 200, 456, ACK, 0, 128, true));
+        assert!(!changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
+        assert_eq!(changed_window.duplicate_ack_count(), 0);
+        assert!(!changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
+        assert!(!changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
+        assert!(changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
     }
 
     #[test]
