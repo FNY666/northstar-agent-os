@@ -568,6 +568,7 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
     let mut send_ack = false;
     let mut retransmit_syn_ack = false;
     let mut retransmit_fast = false;
+    let mut retransmit_partial_ack = false;
     let mut connected = false;
     let mut drop_reason: Option<&'static [u8]> = None;
     {
@@ -677,6 +678,7 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                         .send_window
                         .segment(0)
                         .map_or(false, |window_segment| window_segment.length != 0);
+                    let in_recovery = peer.fast_retransmit.in_recovery();
                     if peer.fast_retransmit.observe_ack(
                         segment.acknowledgement,
                         peer.send_unacknowledged,
@@ -687,7 +689,11 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                         oldest_segment_has_data,
                     ) {
                         peer.pending_since = peer.polls;
-                        retransmit_fast = true;
+                        if in_recovery {
+                            retransmit_partial_ack = true;
+                        } else {
+                            retransmit_fast = true;
+                        }
                     }
                     let acknowledged_flags =
                         match super::tcp_apply_ack(peer, segment.acknowledgement) {
@@ -771,6 +777,14 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
         crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_FAST_RETRANSMIT slot=");
         crate::serial_write_u32(slot as u32);
         crate::serial_write(b" segment=oldest_unacknowledged\r\n");
+        if let Err(failure) = send_window_segment(slot, 0) {
+            connection_mut(slot).failure = Some(failure);
+        }
+    }
+    if retransmit_partial_ack {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_FAST_RECOVERY slot=");
+        crate::serial_write_u32(slot as u32);
+        crate::serial_write(b" partial_ack=1 segment=oldest_unacknowledged\r\n");
         if let Err(failure) = send_window_segment(slot, 0) {
             connection_mut(slot).failure = Some(failure);
         }

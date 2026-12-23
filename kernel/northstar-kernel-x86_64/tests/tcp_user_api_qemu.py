@@ -130,7 +130,9 @@ def main() -> None:
         )
         contains(output, b"NORTHSTAR_TCP_USER_API_ROOT_SUCCESS stream_gt_mss=1 invalid_handle=1 invalid_pointer=1 invalid_length=1 child_handle_isolation=1", "root user-mode proof")
         client_cursor, output = shell.wait_for(
-            client[0], client[2], b"NORTHSTAR_TCP_USER_API_KERNEL_OK", client_cursor, 20,
+            client[0], client[2],
+            b"NORTHSTAR_TCP_USER_API_KERNEL_OK root_exit=0 nonroot_exit=0 child_reaped=1 socket_slots_released=1 fault_contained=0\r\n",
+            client_cursor, 20,
         )
         contains(output, b"socket_slots_released=1", "kernel socket slot cleanup invariant")
         if b"NORTHSTAR_KERNEL_FAIL" in shell.serial_bytes(client[2]):

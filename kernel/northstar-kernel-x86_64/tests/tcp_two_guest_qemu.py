@@ -46,8 +46,10 @@ class EthernetRelay:
         self.server_port = 0
         self.drop_data_side = None
         self.drop_data_offset = 0
+        self.drop_data_offsets = (0,)
         self.drop_data_base_sequence = None
         self.dropped_data = 0
+        self.dropped_data_offsets = []
         self.drop_final_ack_side = None
         self.dropped_final_acks = 0
         self.duplicate_data_side = None
@@ -116,6 +118,7 @@ class EthernetRelay:
     def set_faults(self, *, drop_synacks: int = 0, corrupt_syn: bool = False,
                    urg_syn: bool = False, second_syn: bool = False,
                    server_port: int = 0, drop_data_side=None, drop_data_offset: int = 0,
+                   drop_data_offsets: tuple[int, ...] | None = None,
                    drop_final_ack_side=None,
                    duplicate_data_side=None, out_of_order_data_side=None,
                    window_clamp_side=None, window_clamp=None,
@@ -133,8 +136,13 @@ class EthernetRelay:
             self.server_port = server_port
             self.drop_data_side = drop_data_side
             self.drop_data_offset = drop_data_offset
+            offsets = (drop_data_offset,) if drop_data_offsets is None else tuple(drop_data_offsets)
+            if any(offset < 0 for offset in offsets) or len(set(offsets)) != len(offsets):
+                raise ValueError("data-loss offsets must be unique non-negative sequence offsets")
+            self.drop_data_offsets = offsets
             self.drop_data_base_sequence = None
             self.dropped_data = 0
+            self.dropped_data_offsets = []
             self.drop_final_ack_side = drop_final_ack_side
             self.dropped_final_acks = 0
             self._awaiting_final_ack_data = drop_final_ack_side is not None
@@ -697,16 +705,20 @@ class EthernetRelay:
                     metadata = self._tcp_metadata(frame)
                     with self.lock:
                         should_drop = False
-                        if self.drop_data_side == source_side and not self._did_drop_data:
+                        if self.drop_data_side == source_side:
                             if self.drop_data_base_sequence is None:
                                 self.drop_data_base_sequence = metadata["sequence"]
-                            target_sequence = (
-                                self.drop_data_base_sequence + self.drop_data_offset
+                            sequence_offset = (
+                                metadata["sequence"] - self.drop_data_base_sequence
                             ) & 0xFFFFFFFF
-                            should_drop = metadata["sequence"] == target_sequence
+                            should_drop = (
+                                sequence_offset in self.drop_data_offsets
+                                and sequence_offset not in self.dropped_data_offsets
+                            )
                         if should_drop:
                             self._did_drop_data = True
-                            self.dropped_data += 1
+                            self.dropped_data_offsets.append(sequence_offset)
+                            self.dropped_data = len(self.dropped_data_offsets)
                         inject_ooo = (not should_drop
                                       and self.out_of_order_data_side == source_side
                                       and not self._did_out_of_order_data)
@@ -989,6 +1001,109 @@ def assert_fast_retransmit(relay: EthernetRelay, sending_side: int, port: int,
         )
 
 
+def assert_partial_ack_recovery(relay: EthernetRelay, sending_side: int, port: int,
+                                expected: bytes, missing_offsets: tuple[int, ...],
+                                *, as_client: bool):
+    with relay.lock:
+        events = list(relay.tcp_events)
+    data = [event for event in events
+            if event["source_side"] == sending_side
+            and (event["destination_port"] == port if as_client
+                 else event["source_port"] == port)
+            and event["payload"] and not event["injected"]]
+    if not data:
+        raise RuntimeError("partial-ACK recovery audit observed no TCP data frames")
+    first_sequence = data[0]["sequence"]
+    dropped = [event for event in data if not event["forwarded"]]
+    dropped_offsets = sorted(
+        (event["sequence"] - first_sequence) & 0xFFFFFFFF for event in dropped
+    )
+    if dropped_offsets != sorted(missing_offsets):
+        raise RuntimeError(
+            f"relay dropped sequence offsets {dropped_offsets}, expected {sorted(missing_offsets)}"
+        )
+    if any(not event["ip_checksum_valid"] or not event["tcp_checksum_valid"]
+           for event in data):
+        raise RuntimeError("a data or retransmission frame had an invalid IP/TCP checksum")
+
+    expected_sequences = [
+        (first_sequence + offset) & 0xFFFFFFFF
+        for offset in range(0, len(expected), 64)
+    ]
+    segment_counts = {}
+    segment_payloads = {}
+    for event in data:
+        sequence = event["sequence"]
+        segment_counts[sequence] = segment_counts.get(sequence, 0) + 1
+        previous = segment_payloads.setdefault(sequence, event["payload"])
+        if previous != event["payload"]:
+            raise RuntimeError("partial-ACK retransmission changed a sequence's payload bytes")
+    if set(segment_counts) != set(expected_sequences):
+        raise RuntimeError("partial-ACK recovery observed unexpected or missing data sequence numbers")
+    if b"".join(segment_payloads[sequence] for sequence in expected_sequences) != expected:
+        raise RuntimeError("partial-ACK recovery changed the exact application byte stream")
+    missing_sequences = {
+        (first_sequence + offset) & 0xFFFFFFFF for offset in missing_offsets
+    }
+    expected_counts = {
+        sequence: (2 if sequence in missing_sequences else 1)
+        for sequence in expected_sequences
+    }
+    if segment_counts != expected_counts:
+        raise RuntimeError(
+            "recovery retransmitted data outside the two missing sequence ranges: "
+            f"observed={segment_counts}, expected={expected_counts}"
+        )
+
+    sender = data[0]
+    receiver_side = 1 - sending_side
+    receiver_port = sender["destination_port"]
+    sender_port = sender["source_port"]
+    acknowledgements = [
+        event for event in events
+        if event["source_side"] == receiver_side and event["forwarded"]
+        and event["source_port"] == receiver_port
+        and event["destination_port"] == sender_port
+        and event["flags"] == 0x10 and not event["payload"]
+    ]
+    first_missing = (first_sequence + missing_offsets[0]) & 0xFFFFFFFF
+    second_missing = (first_sequence + missing_offsets[1]) & 0xFFFFFFFF
+    retransmissions = {}
+    for sequence in (first_missing, second_missing):
+        matches = [event for event in data
+                   if event["sequence"] == sequence and event["forwarded"]]
+        if not matches:
+            raise RuntimeError(f"missing sequence {sequence} was never retransmitted")
+        retransmissions[sequence] = matches[0]
+    first_retransmission = retransmissions[first_missing]
+    second_retransmission = retransmissions[second_missing]
+    if first_retransmission["timestamp"] >= second_retransmission["timestamp"]:
+        raise RuntimeError("the second missing sequence was retransmitted before the first hole")
+
+    duplicate_acks = [event for event in acknowledgements
+                      if event.get("wire_acknowledgement", event["acknowledgement"])
+                      == first_missing
+                      and event["timestamp"] < first_retransmission["timestamp"]]
+    if len(duplicate_acks) < 3:
+        raise RuntimeError(
+            f"first fast retransmit followed only {len(duplicate_acks)} duplicate ACKs"
+        )
+    partial_acks = [event for event in acknowledgements
+                    if event.get("wire_acknowledgement", event["acknowledgement"])
+                    == second_missing
+                    and first_retransmission["timestamp"] < event["timestamp"]
+                    < second_retransmission["timestamp"]]
+    if not partial_acks:
+        raise RuntimeError("second hole retransmission was not preceded by its partial ACK")
+    recovery_edge = (first_sequence + len(expected)) & 0xFFFFFFFF
+    if not any(
+        event.get("wire_acknowledgement", event["acknowledgement"]) == recovery_edge
+        and event["timestamp"] > second_retransmission["timestamp"]
+        for event in acknowledgements
+    ):
+        raise RuntimeError("receiver did not acknowledge the saved recovery edge after both holes")
+
+
 def _unique_direction_data(events, sending_side: int, port: int, *, as_client: bool):
     source_port = None if as_client else port
     destination_port = port if as_client else None
@@ -1221,7 +1336,8 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
                  sequence_wrap: bool = False,
                  drop_data_direction: str | None = None,
                  drop_data_offset: int = 0,
-                 fast_retransmit_data: bool = False):
+                 fast_retransmit_data: bool = False,
+                 fast_recovery_offsets: tuple[int, ...] = ()):
     payload = text.encode("ascii")
     side_for_ip = {"192.0.2.1": 1, "192.0.2.2": 0}
     client_side = side_for_ip[client_ip]
@@ -1237,6 +1353,22 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         raise RuntimeError("fast-retransmit validation requires a configured data-loss direction")
     if fast_retransmit_data and drop_data_offset <= 0:
         raise RuntimeError("fast-retransmit validation requires an interior segment offset")
+    if fast_retransmit_data and fast_recovery_offsets:
+        raise RuntimeError("single-loss and multi-loss recovery modes are mutually exclusive")
+    recovery_offsets = tuple(sorted(fast_recovery_offsets))
+    if recovery_offsets:
+        if drop_side is None:
+            raise RuntimeError("partial-ACK recovery validation requires a data-loss direction")
+        if (len(recovery_offsets) < 2
+                or len(set(recovery_offsets)) != len(recovery_offsets)
+                or any(offset <= 0 or offset + 64 >= len(payload) or offset % 64
+                       for offset in recovery_offsets)
+                or any(right - left <= 64
+                       for left, right in zip(recovery_offsets, recovery_offsets[1:]))):
+            raise RuntimeError(
+                "partial-ACK recovery offsets must be distinct interior MSS boundaries "
+                "with at least one delivered segment between holes"
+            )
     if out_of_order_data and out_of_order_echo_data:
         raise RuntimeError("one exchange cannot inject in both directions with a single relay fault slot")
     out_of_order_side = (
@@ -1251,6 +1383,7 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         server_port=port,
         drop_data_side=drop_side,
         drop_data_offset=drop_data_offset,
+        drop_data_offsets=recovery_offsets or None,
         drop_final_ack_side=client_side if drop_final_ack else None,
         duplicate_data_side=client_side if duplicate_data else None,
         out_of_order_data_side=out_of_order_side,
@@ -1262,8 +1395,8 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         sequence_wrap_client_side=client_side if sequence_wrap else None,
         # Give the real guest polling loop time to consume each forwarded data
         # frame; this changes timing only, not packet contents, order, or loss.
-        paced_data_side=drop_side if fast_retransmit_data else None,
-        data_forward_delay=0.050 if fast_retransmit_data else 0.0,
+        paced_data_side=drop_side if fast_retransmit_data or recovery_offsets else None,
+        data_forward_delay=0.050 if fast_retransmit_data or recovery_offsets else 0.0,
     )
     client_output_start = client_cursor
     server_output_start = server_cursor
@@ -1335,13 +1468,15 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
     client_segments = audit_data_stream(
         relay, client_side, port, payload, client_limit, as_client=True,
         require_every_boundary_ack=(
-            hold_acks_until_data_segments is None and not fast_retransmit_data
+            hold_acks_until_data_segments is None
+            and not fast_retransmit_data and not recovery_offsets
         ),
     )
     server_segments = audit_data_stream(
         relay, server_side, port, payload, 64, as_client=False,
         require_every_boundary_ack=(
-            hold_acks_until_data_segments is None and not fast_retransmit_data
+            hold_acks_until_data_segments is None
+            and not fast_retransmit_data and not recovery_offsets
         ),
     )
     assert_fin_after_data_ack(relay, client_side, port, len(payload), as_client=True)
@@ -1469,6 +1604,50 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
             + ("; one subsequent retry=1 RTO fallback was bounded" if rto_fallback
                else "; no data RTO fallback occurred")
         )
+    if recovery_offsets:
+        if relay.dropped_data_offsets != list(recovery_offsets):
+            raise RuntimeError(
+                f"relay dropped offsets {relay.dropped_data_offsets}; expected {list(recovery_offsets)}"
+            )
+        if drop_side == client_side:
+            sender_output = client_output
+            fast_marker = b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT segment=oldest_unacknowledged"
+            partial_marker = b"NORTHSTAR_NET_TCP_FAST_RECOVERY partial_ack=1 segment=oldest_unacknowledged"
+            rto_lines = [line for line in sender_output.splitlines()
+                         if b"NORTHSTAR_NET_TCP_RETRANSMIT retry=" in line
+                         and b"flags=16" in line]
+        else:
+            sender_output = server_output
+            fast_marker = (
+                b"NORTHSTAR_NET_TCP_SERVER_FAST_RETRANSMIT "
+                b"slot=0 segment=oldest_unacknowledged"
+            )
+            partial_marker = (
+                b"NORTHSTAR_NET_TCP_SERVER_FAST_RECOVERY slot=0 partial_ack=1 "
+                b"segment=oldest_unacknowledged"
+            )
+            rto_lines = [line for line in sender_output.splitlines()
+                         if b"NORTHSTAR_NET_TCP_SERVER_RETRANSMIT slot=" in line
+                         and b"flags=16" in line]
+        assert_contains(sender_output, fast_marker, "sender entered bounded fast recovery")
+        if sender_output.count(fast_marker) != 1:
+            raise RuntimeError("one multi-loss flight entered fast recovery more than once")
+        assert_contains(sender_output, partial_marker, "sender retransmitted after a partial ACK")
+        if sender_output.count(partial_marker) != len(recovery_offsets) - 1:
+            raise RuntimeError(
+                "partial-ACK recovery did not retransmit each newly exposed hole exactly once"
+            )
+        if rto_lines:
+            raise RuntimeError(f"multi-loss flight used a data RTO fallback: {rto_lines!r}")
+        assert_partial_ack_recovery(
+            relay, drop_side, port, payload, recovery_offsets,
+            as_client=drop_side == client_side,
+        )
+        print(
+            f"PASS: {('client' if drop_side == client_side else 'server')} recovered "
+            f"separated holes {recovery_offsets} with partial ACKs, retransmitted only "
+            "the missing sequences, and completed without data RTO fallback"
+        )
     if drop_final_ack and relay.dropped_final_acks < 1:
         raise RuntimeError(
             f"relay dropped {relay.dropped_final_acks} final ACKs; expected at least one"
@@ -1504,12 +1683,13 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         f"client segments={client_segments}, server segments={server_segments}, "
         f"cumulative ACKs and FIN close verified"
     )
-    if (drop_data or fast_retransmit_data or duplicate_data
+    if (drop_data or fast_retransmit_data or recovery_offsets or duplicate_data
             or out_of_order_side is not None or advertised_window is not None):
         print(
             f"PASS: transparent L2 relay fault injection loss={relay.dropped_data}, "
             f"duplicate={relay.duplicated_data}, out_of_order={relay.injected_out_of_order}, "
-            f"advertised_window={advertised_window}, drop_offset={drop_data_offset}"
+            f"advertised_window={advertised_window}, drop_offset={drop_data_offset}, "
+            f"drop_offsets={recovery_offsets}"
         )
     return server_cursor, client_cursor
 
@@ -1549,6 +1729,20 @@ def main():
             "192.0.2.2", "192.0.2.1", 8087, stream_payload(), relay,
             drop_data_direction="server_to_client", drop_data_offset=256,
             fast_retransmit_data=True,
+        )
+        # Drop two separated segments in each sender direction. The first
+        # fast retransmit must expose the second hole through a partial ACK.
+        cursors[0], cursors[1] = run_exchange(
+            nodes[0], nodes[1], cursors[0], cursors[1],
+            "192.0.2.2", "192.0.2.1", 8088, stream_payload(), relay,
+            drop_data_direction="client_to_server",
+            fast_recovery_offsets=(128, 320),
+        )
+        cursors[0], cursors[1] = run_exchange(
+            nodes[0], nodes[1], cursors[0], cursors[1],
+            "192.0.2.2", "192.0.2.1", 8089, stream_payload(), relay,
+            drop_data_direction="server_to_client",
+            fast_recovery_offsets=(128, 320),
         )
         # Reverse roles and inject server-to-client out-of-order echo data, so
         # both the listener and the client receive path are exercised in QEMU.
@@ -1716,7 +1910,7 @@ def main():
         assert_contains(timeout_output, b"NORTHSTAR_NET_TCP_FAILURE phase=server_accept reason=timeout", "bounded idle listener timeout")
         assert_contains(timeout_output, b"NORTHSTAR_NET_TCP_LISTEN", "listener startup before timeout")
         print("PASS: invalid server port rejected and idle listener returned after its bounded poll timeout")
-        print("NORTHSTAR_TCP_TWO_GUEST_QEMU_OK northstar_client=1 northstar_server=1 bidirectional_512=1 final_ack_with_data=1 mss_boundaries=1 cumulative_ack=1 full_flight_8=1 partial_ack=1 sequence_wrap=1 fin_after_ack=1 data_retransmit=1 bounded_retries=3 duplicate_data=1 out_of_order=1 small_window=32 zero_window=1 fin_close=1 duplicate_syn=1 lost_synack=2 bad_checksum=1 second_connection_reset=1 unsupported_flags=1 invalid_port=1 server_timeout=1 python_tcp_endpoint=0")
+        print("NORTHSTAR_TCP_TWO_GUEST_QEMU_OK northstar_client=1 northstar_server=1 bidirectional_512=1 final_ack_with_data=1 mss_boundaries=1 cumulative_ack=1 full_flight_8=1 partial_ack=1 partial_ack_multi_loss=2 sequence_wrap=1 fin_after_ack=1 data_retransmit=1 bounded_retries=3 duplicate_data=1 out_of_order=1 small_window=32 zero_window=1 fin_close=1 duplicate_syn=1 lost_synack=2 bad_checksum=1 second_connection_reset=1 unsupported_flags=1 invalid_port=1 server_timeout=1 python_tcp_endpoint=0")
     finally:
         shell.stop(nodes)
         if relay is not None:

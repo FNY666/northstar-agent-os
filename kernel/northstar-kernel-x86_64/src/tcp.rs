@@ -255,13 +255,14 @@ impl SendWindow {
 
 pub const FAST_RETRANSMIT_DUP_ACK_THRESHOLD: u8 = 3;
 
-/// Per-connection bookkeeping for one bounded fast retransmit at each ACK edge.
+/// Per-connection bookkeeping for bounded fast recovery through one saved send edge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FastRetransmit {
     previous_acknowledgement: Option<u32>,
     previous_window: u16,
     duplicate_ack_count: u8,
     triggered: bool,
+    recovery_point: Option<u32>,
 }
 
 impl FastRetransmit {
@@ -271,15 +272,17 @@ impl FastRetransmit {
             previous_window: 0,
             duplicate_ack_count: 0,
             triggered: false,
+            recovery_point: None,
         }
     }
 
-    /// Establish the last accepted ACK/window baseline, such as after handshake.
+    /// Establish a new ACK/window baseline and leave any prior recovery episode.
     pub fn reset_baseline(&mut self, acknowledgement: u32, advertised_window: u16) {
         self.previous_acknowledgement = Some(acknowledgement);
         self.previous_window = advertised_window;
         self.duplicate_ack_count = 0;
         self.triggered = false;
+        self.recovery_point = None;
     }
 
     pub const fn duplicate_ack_count(&self) -> u8 {
@@ -290,8 +293,17 @@ impl FastRetransmit {
         self.triggered
     }
 
+    pub const fn in_recovery(&self) -> bool {
+        self.recovery_point.is_some()
+    }
+
+    pub const fn recovery_point(&self) -> Option<u32> {
+        self.recovery_point
+    }
+
     /// Count only valid, pure duplicate ACKs for outstanding data with an
-    /// unchanged advertised window. Invalid ACKs do not change recovery state.
+    /// unchanged advertised window. A partial ACK in recovery requests an
+    /// immediate retransmission of the newly exposed oldest data segment.
     pub fn observe_ack(
         &mut self,
         acknowledgement: u32,
@@ -302,10 +314,25 @@ impl FastRetransmit {
         advertised_window: u16,
         oldest_segment_has_data: bool,
     ) -> bool {
-        if SendWindow::acknowledgement_advance(acknowledgement, send_unacknowledged, send_next)
-            .is_none()
-        {
+        let Some(advance) =
+            SendWindow::acknowledgement_advance(acknowledgement, send_unacknowledged, send_next)
+        else {
             return false;
+        };
+
+        if let Some(recovery_point) = self.recovery_point {
+            if advance == 0 {
+                return false;
+            }
+            if acknowledgement.wrapping_sub(recovery_point) < SERIAL_HALF_RANGE {
+                self.reset_baseline(acknowledgement, advertised_window);
+                return false;
+            }
+
+            self.previous_acknowledgement = Some(acknowledgement);
+            self.previous_window = advertised_window;
+            self.duplicate_ack_count = 0;
+            return oldest_segment_has_data;
         }
 
         let eligible_duplicate = acknowledgement == send_unacknowledged
@@ -331,6 +358,7 @@ impl FastRetransmit {
         self.duplicate_ack_count = self.duplicate_ack_count.saturating_add(1);
         if self.duplicate_ack_count >= FAST_RETRANSMIT_DUP_ACK_THRESHOLD {
             self.triggered = true;
+            self.recovery_point = Some(send_next);
             return true;
         }
         false
@@ -872,6 +900,122 @@ mod tests {
         assert!(!changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
         assert!(!changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
         assert!(changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
+    }
+
+    #[test]
+    fn fast_recovery_retransmits_each_partial_ack_hole_until_wrapped_recovery_point() {
+        let base: u32 = 0xffff_ffc0;
+        let recovery_point = base.wrapping_add(512);
+        let mut window = SendWindow::new();
+        for offset in (0..512).step_by(64) {
+            let payload = [offset as u8; 64];
+            window
+                .queue(base.wrapping_add(offset), ACK | PSH, &payload)
+                .unwrap();
+        }
+
+        let mut recovery = FastRetransmit::new();
+        recovery.reset_baseline(base, 512);
+        assert!(!recovery.observe_ack(base, base, recovery_point, ACK, 0, 512, true));
+        assert!(!recovery.observe_ack(base, base, recovery_point, ACK, 0, 512, true));
+        assert!(recovery.observe_ack(base, base, recovery_point, ACK, 0, 512, true));
+        assert_eq!(recovery.recovery_point(), Some(recovery_point));
+
+        let before_invalid = recovery;
+        assert!(!recovery.observe_ack(
+            recovery_point.wrapping_add(1),
+            base,
+            recovery_point,
+            ACK,
+            0,
+            512,
+            true,
+        ));
+        assert_eq!(recovery, before_invalid);
+        assert!(!recovery.observe_ack(
+            base.wrapping_sub(1),
+            base,
+            recovery_point,
+            ACK,
+            0,
+            512,
+            true,
+        ));
+        assert_eq!(recovery, before_invalid);
+
+        // First hole starts at offset 128; cumulative ACK crosses the wrap edge
+        // and must retransmit the newly exposed, partially trimmed queue head.
+        let first_partial_ack = base.wrapping_add(128);
+        assert!(recovery.observe_ack(first_partial_ack, base, recovery_point, ACK, 0, 512, true,));
+        window
+            .acknowledge(first_partial_ack, base, recovery_point)
+            .unwrap();
+        assert_eq!(window.segment(0).unwrap().sequence, first_partial_ack);
+        assert_eq!(window.segment(0).unwrap().length, 64);
+        assert!(!recovery.observe_ack(
+            first_partial_ack,
+            first_partial_ack,
+            recovery_point,
+            ACK,
+            0,
+            512,
+            true,
+        ));
+
+        // The second missing segment at offset 320 becomes the queue head only
+        // after a second partial ACK, and is independently retransmit-eligible.
+        let second_partial_ack = base.wrapping_add(320);
+        assert!(recovery.observe_ack(
+            second_partial_ack,
+            first_partial_ack,
+            recovery_point,
+            ACK,
+            0,
+            512,
+            true,
+        ));
+        window
+            .acknowledge(second_partial_ack, first_partial_ack, recovery_point)
+            .unwrap();
+        assert_eq!(window.segment(0).unwrap().sequence, second_partial_ack);
+        assert_eq!(window.segment(0).unwrap().length, 64);
+        assert!(recovery.in_recovery());
+
+        assert!(!recovery.observe_ack(
+            recovery_point,
+            second_partial_ack,
+            recovery_point,
+            ACK,
+            0,
+            512,
+            true,
+        ));
+        window
+            .acknowledge(recovery_point, second_partial_ack, recovery_point)
+            .unwrap();
+        assert!(window.is_empty());
+        assert!(!recovery.in_recovery());
+        assert_eq!(recovery.recovery_point(), None);
+        assert!(!recovery.triggered());
+    }
+
+    #[test]
+    fn fast_recovery_exits_when_ack_crosses_saved_edge_after_new_data_is_queued() {
+        let base = 100;
+        let recovery_point = base + 256;
+        let next = recovery_point + 64;
+        let mut recovery = FastRetransmit::new();
+        recovery.reset_baseline(base, 512);
+        assert!(!recovery.observe_ack(base, base, recovery_point, ACK, 0, 512, true));
+        assert!(!recovery.observe_ack(base, base, recovery_point, ACK, 0, 512, true));
+        assert!(recovery.observe_ack(base, base, recovery_point, ACK, 0, 512, true));
+
+        let partial_ack = base + 64;
+        assert!(recovery.observe_ack(partial_ack, base, next, ACK, 0, 512, true));
+        assert!(recovery.in_recovery());
+        assert!(!recovery.observe_ack(next, partial_ack, next, ACK, 0, 512, true));
+        assert!(!recovery.in_recovery());
+        assert_eq!(recovery.recovery_point(), None);
     }
 
     #[test]

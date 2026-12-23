@@ -2862,6 +2862,7 @@ pub(super) fn tcp_report_reassembly(outcome: tcp::ReassemblyOutcome) {
 fn tcp_handle_segment(segment: TcpSegment<'_>) {
     let mut send_ack = false;
     let mut retransmit_fast = false;
+    let mut retransmit_partial_ack = false;
     let mut drop_reason: Option<&'static [u8]> = None;
     unsafe {
         let connection = &mut *addr_of_mut!(TCP_CONNECTION);
@@ -2930,6 +2931,7 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 .send_window
                 .segment(0)
                 .map_or(false, |window_segment| window_segment.length != 0);
+            let in_recovery = connection.fast_retransmit.in_recovery();
             if connection.fast_retransmit.observe_ack(
                 segment.acknowledgement,
                 connection.send_unacknowledged,
@@ -2940,7 +2942,11 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 oldest_segment_has_data,
             ) {
                 connection.pending_since = connection.polls;
-                retransmit_fast = true;
+                if in_recovery {
+                    retransmit_partial_ack = true;
+                } else {
+                    retransmit_fast = true;
+                }
             }
             let acknowledged_flags = match tcp_apply_ack(connection, segment.acknowledgement) {
                 Ok(acknowledged) => Some(acknowledged.acknowledged_flags),
@@ -3005,6 +3011,14 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
     }
     if retransmit_fast {
         crate::serial_write(b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT segment=oldest_unacknowledged\r\n");
+        if let Err(failure) = tcp_send_window_segment(0) {
+            unsafe { (*addr_of_mut!(TCP_CONNECTION)).failure = Some(failure) };
+        }
+    }
+    if retransmit_partial_ack {
+        crate::serial_write(
+            b"NORTHSTAR_NET_TCP_FAST_RECOVERY partial_ack=1 segment=oldest_unacknowledged\r\n",
+        );
         if let Err(failure) = tcp_send_window_segment(0) {
             unsafe { (*addr_of_mut!(TCP_CONNECTION)).failure = Some(failure) };
         }
