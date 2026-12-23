@@ -223,6 +223,22 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
                     source, evidence_root=parent / "evidence"
                 ).prepare()
 
+    def test_workspace_accepts_standard_commit_graph_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            git(source, "commit-graph", "write", "--reachable", "--split")
+            graph_dir = source / ".git" / "objects" / "info" / "commit-graphs"
+            self.assertTrue(graph_dir.is_dir())
+            self.assertTrue(any(graph_dir.iterdir()))
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertIsNotNone(isolated.worktree)
+            finally:
+                isolated.cleanup()
+
     def test_workspace_refuses_gitfile_pointing_at_an_external_repository(self):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)
@@ -252,6 +268,46 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             repository = self.make_repository(Path(temporary))
             environment = _git_environment_for_repository(repository)
             self.assertEqual(environment.get("GIT_NO_LAZY_FETCH"), "1")
+
+    def test_git_output_limit_stops_child_before_buffering_large_stdout(self):
+        import time
+        from code_task import _run_git_with_output_limit
+
+        command = [
+            sys.executable,
+            "-c",
+            "import sys,time; sys.stdout.buffer.write(b'x'*1000000); "
+            "sys.stdout.flush(); time.sleep(10)",
+        ]
+        started = time.monotonic()
+        with self.assertRaisesRegex(CodeTaskError, "index exceeds the safety limit"):
+            _run_git_with_output_limit(
+                command,
+                os.environ.copy(),
+                max_bytes=4096,
+                timeout=5,
+            )
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_bounded_git_metadata_reader_refuses_symlinks_and_oversized_files(self):
+        from code_task import _read_regular_file_bounded
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            real = parent / "real"
+            real.write_text("safe\n", encoding="utf-8")
+            link = parent / "link"
+            link.symlink_to(real)
+            with self.assertRaisesRegex(CodeTaskError, "cannot safely read|not a regular file"):
+                _read_regular_file_bounded(
+                    link, max_bytes=16, description="test metadata"
+                )
+            large = parent / "large"
+            large.write_bytes(b"x" * 100)
+            with self.assertRaisesRegex(CodeTaskError, "inspection limit"):
+                _read_regular_file_bounded(
+                    large, max_bytes=32, description="test metadata"
+                )
 
     def test_git_version_gate_requires_config_and_lazy_fetch_support(self):
         from code_task import _git_supports_safe_environment

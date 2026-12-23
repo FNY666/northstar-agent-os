@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import subprocess
 import stat
 import tempfile
@@ -1026,6 +1027,63 @@ def find_orphan_dissents(
     return [dissent for dissent in dissents if dissent.get("dissent_sha256") not in witnessed]
 
 
+def _run_git_with_output_limit(
+    arguments: Sequence[str],
+    environment: dict[str, str],
+    *,
+    max_bytes: int,
+    timeout: float,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run Git while bounding captured output before it enters Python memory."""
+    process: subprocess.Popen[bytes] | None = None
+    selector = selectors.DefaultSelector()
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        process = subprocess.Popen(
+            list(arguments),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            cwd=os.sep,
+        )
+        if process.stdout is None:
+            raise CodeTaskError("cannot safely capture Git output")
+        selector.register(process.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + timeout
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CodeTaskError("repository Git index inspection timed out")
+            for key, _ in selector.select(min(remaining, 0.25)):
+                chunk = os.read(key.fd, min(64 * 1024, max_bytes + 1 - total))
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise CodeTaskError("repository Git index exceeds the safety limit")
+                chunks.append(chunk)
+        returncode = process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        return subprocess.CompletedProcess(
+            list(arguments), returncode, b"".join(chunks), b""
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise CodeTaskError("cannot safely inspect the repository Git index") from error
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.SubprocessError:
+                    pass
+            if process.stdout is not None:
+                process.stdout.close()
+        selector.close()
+
+
 def _validate_repository_index_paths(
     root: str | Path,
     environment: dict[str, str],
@@ -1047,19 +1105,14 @@ def _validate_repository_index_paths(
     except (OSError, RuntimeError, ValueError) as error:
         raise CodeTaskError("cannot safely resolve the repository boundary") from error
 
-    index = subprocess.run(
+    index = _run_git_with_output_limit(
         ["git", "-C", str(repository), "ls-files", "--stage", "-z"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=environment,
+        environment,
+        max_bytes=MAX_GIT_OUTPUT_BYTES,
         timeout=30,
-        check=False,
     )
     if index.returncode != 0:
         raise CodeTaskError("cannot safely inspect the repository Git index")
-    if len(index.stdout) > MAX_GIT_OUTPUT_BYTES:
-        raise CodeTaskError("repository Git index exceeds the safety limit")
     for entry in index.stdout.split(b"\0"):
         if not entry:
             continue
@@ -1793,24 +1846,51 @@ def validate_check_exclusions(
 MAX_GIT_METADATA_BYTES = 1024 * 1024
 
 
+def _read_regular_file_bounded(path: Path, *, max_bytes: int, description: str) -> bytes:
+    """Read one regular file through a no-follow descriptor with a hard byte cap."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    before = None
+    if not nofollow:
+        try:
+            before = path.lstat()
+        except OSError as error:
+            raise CodeTaskError(f"cannot safely inspect workspace Git {description}") from error
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(path, flags)
+        metadata = os.fstat(descriptor)
+        if before is not None and (before.st_dev, before.st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise CodeTaskError(f"workspace Git {description} changed during inspection")
+        if not stat.S_ISREG(metadata.st_mode):
+            raise CodeTaskError(f"workspace Git {description} is not a regular file")
+        if metadata.st_size > max_bytes:
+            raise CodeTaskError(f"workspace Git {description} exceeds the inspection limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise CodeTaskError(f"workspace Git {description} exceeds the inspection limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except CodeTaskError:
+        raise
+    except OSError as error:
+        raise CodeTaskError(f"cannot safely read workspace Git {description}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 def _read_git_metadata_line(path: Path, description: str) -> str:
     """Read a Git pointer record, trimming only Git's trailing CR/LF bytes."""
-    try:
-        metadata_stat = path.lstat()
-    except FileNotFoundError as error:
-        raise CodeTaskError(f"workspace Git {description} is missing") from error
-    except OSError as error:
-        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
-    if not stat.S_ISREG(metadata_stat.st_mode):
-        raise CodeTaskError(f"workspace Git {description} is not a regular file")
-    if metadata_stat.st_size > MAX_GIT_METADATA_BYTES:
-        raise CodeTaskError("workspace Git metadata exceeds the inspection limit")
-    try:
-        contents = path.read_bytes()
-    except OSError as error:
-        raise CodeTaskError("cannot safely read workspace Git metadata") from error
-    if len(contents) > MAX_GIT_METADATA_BYTES:
-        raise CodeTaskError("workspace Git metadata exceeds the inspection limit")
+    contents = _read_regular_file_bounded(
+        path, max_bytes=MAX_GIT_METADATA_BYTES, description=description
+    )
     try:
         return contents.rstrip(b"\r\n").decode("utf-8", errors="strict")
     except UnicodeDecodeError as error:
@@ -1902,7 +1982,7 @@ def _validate_git_object_store_tree(objects_dir: Path) -> None:
     """Reject symlinks and special files in Git's object-store namespace."""
     count = 0
 
-    def visit(directory: Path, *, allow_object_subdirectories: bool) -> None:
+    def visit(directory: Path, *, allowed_directories: frozenset[str]) -> None:
         nonlocal count
         try:
             with os.scandir(directory) as entries:
@@ -1924,17 +2004,14 @@ def _validate_git_object_store_tree(objects_dir: Path) -> None:
                         )
                     if stat.S_ISDIR(mode):
                         name = entry.name
-                        is_object_prefix = (
-                            len(name) == 2
-                            and all(character in "0123456789abcdefABCDEF" for character in name)
-                        )
-                        if not allow_object_subdirectories or not (
-                            name in {"info", "pack"} or is_object_prefix
-                        ):
+                        if name not in allowed_directories:
                             raise CodeTaskError(
                                 "code workspace refuses redirected Git object metadata"
                             )
-                        visit(Path(entry.path), allow_object_subdirectories=False)
+                        child_directories = (
+                            frozenset({"commit-graphs"}) if name == "info" else frozenset()
+                        )
+                        visit(Path(entry.path), allowed_directories=child_directories)
                     elif not stat.S_ISREG(mode):
                         raise CodeTaskError(
                             "code workspace refuses redirected Git object metadata"
@@ -1942,7 +2019,13 @@ def _validate_git_object_store_tree(objects_dir: Path) -> None:
         except OSError as error:
             raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
 
-    visit(objects_dir, allow_object_subdirectories=True)
+    object_prefixes = frozenset(
+        f"{value:02x}" for value in range(256)
+    )
+    visit(
+        objects_dir,
+        allowed_directories=object_prefixes | frozenset({"info", "pack"}),
+    )
 
 
 def _reject_external_git_object_alternates(repository: Path) -> None:
@@ -1991,12 +2074,11 @@ def _reject_external_git_object_alternates(repository: Path) -> None:
                 raise CodeTaskError("code workspace refuses redirected Git object metadata")
             if alternate_stat.st_size > MAX_GIT_ALTERNATES_BYTES:
                 raise CodeTaskError("code workspace Git object metadata exceeds the inspection limit")
-            try:
-                contents = alternate_file.read_bytes()
-            except OSError as error:
-                raise CodeTaskError("cannot safely read workspace Git object metadata") from error
-            if len(contents) > MAX_GIT_ALTERNATES_BYTES:
-                raise CodeTaskError("code workspace Git object metadata exceeds the inspection limit")
+            contents = _read_regular_file_bounded(
+                alternate_file,
+                max_bytes=MAX_GIT_ALTERNATES_BYTES,
+                description="object alternates",
+            )
             # Git treats '#' as a comment only when it is the first byte of a line.
             # A whitespace-prefixed '#' is a pathname and must not be ignored.
             if any(line and not line.startswith(b"#") for line in contents.split(b"\n")):
