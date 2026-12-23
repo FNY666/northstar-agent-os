@@ -175,6 +175,10 @@ const SYS_FS_SPACE: u64 = 54;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_COPY_TREE: u64 = 74;
 #[cfg(northstar_fat16_boot)]
+const SYS_FS_CHDIR: u64 = 75;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_GETCWD: u64 = 76;
+#[cfg(northstar_fat16_boot)]
 const SYS_NET_PING: u64 = 22;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_UDP_SEND: u64 = 23;
@@ -344,6 +348,8 @@ struct RuntimeTask {
     user_entry: u64,
     saved_frame: *mut TrapFrame,
     dynamic_child: bool,
+    cwd: [u8; fat16::MAX_PATH_BYTES],
+    cwd_len: u8,
     #[cfg(northstar_fat16_boot)]
     http_get_network_capability: bool,
     fault_record: Option<UserFaultRecord>,
@@ -378,6 +384,8 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     user_entry: 0,
     saved_frame: core::ptr::null_mut(),
     dynamic_child: false,
+    cwd: [0; fat16::MAX_PATH_BYTES],
+    cwd_len: 0,
     #[cfg(northstar_fat16_boot)]
     http_get_network_capability: false,
     fault_record: None,
@@ -2303,25 +2311,7 @@ fn copy_to_user(index: usize, address: u64, input: &[u8]) -> bool {
 
 #[cfg(northstar_fat16_boot)]
 fn read_user_path(index: usize, address: u64) -> Result<([u8; fat16::MAX_PATH_BYTES], usize), i64> {
-    let mut path = [0u8; fat16::MAX_PATH_BYTES];
-    for offset in 0..=path.len() {
-        let source = address.checked_add(offset as u64).ok_or(ABI_BAD_ADDRESS)?;
-        let mut byte = [0u8; 1];
-        if !copy_from_user(index, source, &mut byte) {
-            return Err(ABI_BAD_ADDRESS);
-        }
-        if byte[0] == 0 {
-            if offset == 0 || path[..offset].iter().any(|value| !value.is_ascii()) {
-                return Err(ABI_INVALID_ARGUMENT);
-            }
-            return Ok((path, offset));
-        }
-        if offset == path.len() {
-            return Err(ABI_NAME_TOO_LONG);
-        }
-        path[offset] = byte[0];
-    }
-    Err(ABI_NAME_TOO_LONG)
+    read_user_normalized_path(index, address, false)
 }
 
 #[cfg(northstar_fat16_boot)]
@@ -2329,7 +2319,16 @@ fn read_user_directory_path(
     index: usize,
     address: u64,
 ) -> Result<([u8; fat16::MAX_PATH_BYTES], usize), i64> {
-    let mut path = [0u8; fat16::MAX_PATH_BYTES];
+    read_user_normalized_path(index, address, true)
+}
+
+#[cfg(northstar_fat16_boot)]
+fn read_user_normalized_path(
+    index: usize,
+    address: u64,
+    empty_means_root: bool,
+) -> Result<([u8; fat16::MAX_PATH_BYTES], usize), i64> {
+    let mut path = [0u8; fat16::MAX_PATH_INPUT_BYTES];
     for offset in 0..=path.len() {
         let source = address.checked_add(offset as u64).ok_or(ABI_BAD_ADDRESS)?;
         let mut byte = [0u8; 1];
@@ -2337,10 +2336,24 @@ fn read_user_directory_path(
             return Err(ABI_BAD_ADDRESS);
         }
         if byte[0] == 0 {
+            if offset == 0 {
+                if empty_means_root {
+                    return Ok(([0; fat16::MAX_PATH_BYTES], 0));
+                }
+                return Err(ABI_INVALID_ARGUMENT);
+            }
             if path[..offset].iter().any(|value| !value.is_ascii()) {
                 return Err(ABI_INVALID_ARGUMENT);
             }
-            return Ok((path, offset));
+            let input = core::str::from_utf8(&path[..offset]).map_err(|_| ABI_INVALID_ARGUMENT)?;
+            let runtime = runtime_task(index);
+            let cwd_length = usize::from(runtime.cwd_len);
+            if cwd_length > fat16::MAX_PATH_BYTES {
+                return Err(ABI_INVALID_ARGUMENT);
+            }
+            let cwd = core::str::from_utf8(&runtime.cwd[..cwd_length])
+                .map_err(|_| ABI_INVALID_ARGUMENT)?;
+            return fat16::normalize_path(input, cwd).map_err(|_| ABI_INVALID_ARGUMENT);
         }
         if offset == path.len() {
             return Err(ABI_NAME_TOO_LONG);
@@ -3351,6 +3364,81 @@ fn handle_fs_stat(index: usize, path_address: u64, output_address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn handle_fs_chdir(index: usize, path_address: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    let mut runtime = runtime_task(index);
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let (path_bytes, path_len) = match read_user_directory_path(index, path_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let metadata = match volume.stat_path(&mut device, path) {
+        Ok(metadata) => metadata,
+        Err(error) => return fat16_error_code(error),
+    };
+    if metadata.attributes & 0x10 == 0 {
+        return ABI_NOT_DIRECTORY;
+    }
+    runtime.cwd = [0; fat16::MAX_PATH_BYTES];
+    runtime.cwd[..path_len].copy_from_slice(&path_bytes[..path_len]);
+    runtime.cwd_len = path_len as u8;
+    unsafe {
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(index)
+            .write(runtime);
+    }
+    0
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_getcwd(index: usize, address: u64, capacity: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    let runtime = runtime_task(index);
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let cwd_length = usize::from(runtime.cwd_len);
+    if cwd_length > fat16::MAX_PATH_BYTES {
+        return ABI_INVALID_ARGUMENT;
+    }
+    let output_length = cwd_length + 2;
+    if usize::try_from(capacity).map_or(true, |value| value < output_length) {
+        return ABI_READ_TOO_LARGE;
+    }
+    if !user_range_is_accessible(index, address, output_length, true) {
+        return ABI_BAD_ADDRESS;
+    }
+    let mut output = [0u8; fat16::MAX_PATH_INPUT_BYTES + 1];
+    output[0] = b'/';
+    output[1..1 + cwd_length].copy_from_slice(&runtime.cwd[..cwd_length]);
+    output[output_length - 1] = 0;
+    if !copy_to_user(index, address, &output[..output_length]) {
+        return ABI_BAD_ADDRESS;
+    }
+    (output_length - 1) as i64
+}
+
+#[cfg(northstar_fat16_boot)]
 fn load_fat16_child_image(path: &str) -> Result<LoadedImage, i64> {
     let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
     if sector_count == 0 {
@@ -3577,6 +3665,8 @@ fn spawn_fat16_child(
         user_entry: loaded.entry,
         saved_frame: core::ptr::null_mut(),
         dynamic_child: true,
+        cwd: runtimes[parent_index].cwd,
+        cwd_len: runtimes[parent_index].cwd_len,
         #[cfg(northstar_fat16_boot)]
         http_get_network_capability: parent_index == 0 && path.eq_ignore_ascii_case("HTTPGET.ELF"),
         fault_record: None,
@@ -3916,6 +4006,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 user_entry: loaded.entry,
                 saved_frame: core::ptr::null_mut(),
                 dynamic_child: false,
+                cwd: [0; fat16::MAX_PATH_BYTES],
+                cwd_len: 0,
                 #[cfg(northstar_fat16_boot)]
                 http_get_network_capability: false,
                 fault_record: None,
@@ -3941,6 +4033,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 user_entry: USER_CODE,
                 saved_frame: core::ptr::null_mut(),
                 dynamic_child: false,
+                cwd: [0; fat16::MAX_PATH_BYTES],
+                cwd_len: 0,
                 #[cfg(northstar_fat16_boot)]
                 http_get_network_capability: false,
                 fault_record: None,
@@ -4183,6 +4277,8 @@ fn create_process_child(
         user_entry: loaded.entry,
         saved_frame: core::ptr::null_mut(),
         dynamic_child: true,
+        cwd: [0; fat16::MAX_PATH_BYTES],
+        cwd_len: 0,
         #[cfg(northstar_fat16_boot)]
         http_get_network_capability: false,
         fault_record: None,
@@ -6586,6 +6682,16 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         #[cfg(northstar_fat16_boot)]
         SYS_FS_COPY_TREE => {
             frame.rax = handle_fs_copy_tree(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_CHDIR => {
+            frame.rax = handle_fs_chdir(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_GETCWD => {
+            frame.rax = handle_fs_getcwd(index, frame.rdi, frame.rsi) as u64;
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]

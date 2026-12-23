@@ -2,8 +2,11 @@
 .global user_entry
 .type user_entry,@function
 user_entry:
+    cld
     testq %rsi, %rsi
     jz child_no_arguments
+    cmpq $9, %rsi
+    je child_check_cwd_argument
     cmpq $11, %rsi
     je child_check_phrase
     cmpq $128, %rsi
@@ -29,6 +32,41 @@ child_check_128_loop:
     leaq child_128_result(%rip), %rdi
     movq $child_128_result_len, %rsi
     jmp child_write_result
+child_check_cwd_argument:
+    movq %rdi, %rsi
+    leaq expected_cwd_argument(%rip), %rdi
+    movq $9, %rcx
+    repe cmpsb
+    jne child_argument_failure
+    movq $76, %rax
+    leaq child_cwd_buffer(%rip), %rdi
+    movq $64, %rsi
+    int $0x80
+    cmpq $18, %rax
+    jne child_cwd_failure
+    leaq child_cwd_buffer(%rip), %rdi
+    leaq expected_cwd_path(%rip), %rsi
+    movq $18, %rcx
+    repe cmpsb
+    jne child_cwd_failure
+    movq $56, %rax
+    leaq relative_probe_path(%rip), %rdi
+    leaq child_stat_buffer(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    js child_cwd_failure
+    testb $0x10, child_stat_buffer+11(%rip)
+    jnz child_cwd_failure
+    cmpl $2, child_stat_buffer+12(%rip)
+    jne child_cwd_failure
+    leaq child_cwd_result(%rip), %rdi
+    movq $child_cwd_result_len, %rsi
+    movq $16, %rax
+    int $0x80
+    movq $3, %rax
+    xorq %rdi, %rdi
+    int $0x80
+    jmp child_halt
 child_no_arguments:
     leaq child_result(%rip), %rdi
     movq $child_result_len, %rsi
@@ -47,6 +85,16 @@ child_argument_failure:
     movq $3, %rax
     movq $24, %rdi
     int $0x80
+    jmp child_halt
+child_cwd_failure:
+    leaq child_cwd_failure_result(%rip), %rdi
+    movq $child_cwd_failure_result_len, %rsi
+    movq $16, %rax
+    int $0x80
+    movq $3, %rax
+    movq $25, %rdi
+    int $0x80
+    jmp child_halt
 child_halt:
     jmp child_halt
 
@@ -56,17 +104,33 @@ child_result:
 .set child_result_len, .-child_result
 expected_arguments:
     .ascii "hello world"
+expected_cwd_argument:
+    .ascii "check-cwd"
+expected_cwd_path:
+    .ascii "/WORK/ARCHIVE/DEEP"
+relative_probe_path:
+    .asciz "END.TXT"
 child_argument_result:
     .ascii "CHILD: exact argument bytes received.\r\n"
 .set child_argument_result_len, .-child_argument_result
 child_128_result:
     .ascii "CHILD: all 128 argument bytes received.\r\n"
 .set child_128_result_len, .-child_128_result
+child_cwd_result:
+    .ascii "CHILD: inherited cwd and relative stat passed.\r\n"
+.set child_cwd_result_len, .-child_cwd_result
 child_argument_failure_result:
     .ascii "CHILD: argument verification failed.\r\n"
 .set child_argument_failure_result_len, .-child_argument_failure_result
+child_cwd_failure_result:
+    .ascii "CHILD: inherited cwd verification failed.\r\n"
+.set child_cwd_failure_result_len, .-child_cwd_failure_result
 
 .section .bss.root_shell_child,"aw",@nobits
 .align 16
 child_state:
     .skip 8
+child_cwd_buffer:
+    .skip 64
+child_stat_buffer:
+    .skip 16

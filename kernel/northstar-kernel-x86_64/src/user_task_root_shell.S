@@ -219,7 +219,7 @@ cp_cleanup_failed:
     jmp shell_prompt
 check_basic_commands:
     cmpq $4, %r12
-    jne check_df_command
+    jb check_cd_command
     leaq input_buffer(%rip), %rdi
     leaq help_literal(%rip), %rsi
     movq $4, %rcx
@@ -229,7 +229,78 @@ check_basic_commands:
     leaq list_literal(%rip), %rsi
     movq $4, %rcx
     repe cmpsb
+    jne check_cd_command
+    cmpq $4, %r12
     je list_root
+    jmp check_list_path
+check_cd_command:
+    cmpq $2, %r12
+    jb check_pwd_command
+    leaq input_buffer(%rip), %rdi
+    leaq cd_literal(%rip), %rsi
+    movq $2, %rcx
+    repe cmpsb
+    jne check_pwd_command
+    cmpq $2, %r12
+    je cd_to_root
+    cmpb $' ', input_buffer+2(%rip)
+    jne unknown_command
+    cmpq $4, %r12
+    jb cd_usage
+    leaq input_buffer+3(%rip), %rdi
+    jmp cd_call
+cd_to_root:
+    leaq root_path(%rip), %rdi
+cd_call:
+    movq $75, %rax
+    int $0x80
+    testq %rax, %rax
+    js cd_error
+    jmp shell_prompt
+cd_usage:
+    leaq cd_usage_text(%rip), %rdi
+    movq $cd_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cd_error:
+    cmpq $-2, %rax
+    je file_not_found
+    cmpq $-20, %rax
+    je list_not_directory
+    cmpq $-22, %rax
+    je invalid_filename
+    cmpq $-36, %rax
+    je filename_too_long
+    leaq cwd_error_text(%rip), %rdi
+    movq $cwd_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+check_pwd_command:
+    cmpq $3, %r12
+    jne check_df_command
+    leaq input_buffer(%rip), %rdi
+    leaq pwd_literal(%rip), %rsi
+    movq $3, %rcx
+    repe cmpsb
+    jne check_df_command
+    movq $76, %rax
+    leaq cwd_buffer(%rip), %rdi
+    movq $53, %rsi
+    int $0x80
+    testq %rax, %rax
+    js cwd_query_failed
+    leaq cwd_buffer(%rip), %rdi
+    movq %rax, %rsi
+    call tty_write
+    leaq line_break(%rip), %rdi
+    movq $2, %rsi
+    call tty_write
+    jmp shell_prompt
+cwd_query_failed:
+    leaq cwd_error_text(%rip), %rdi
+    movq $cwd_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 check_df_command:
     cmpq $2, %r12
     jne check_list_path
@@ -291,7 +362,7 @@ check_list_path:
     je list_usage
     jmp list_files
 list_root:
-    leaq list_root_path(%rip), %r12
+    leaq list_current_path(%rip), %r12
     jmp list_files
 check_stat_command:
     cmpq $4, %r12
@@ -307,128 +378,20 @@ check_stat_command:
     jne unknown_command
     cmpq $5, %r12
     jbe stat_usage
-    leaq input_buffer+5(%rip), %r13
-    leaq input_buffer(%rip), %r14
-    addq %r12, %r14
-    movq %r14, %rax
-    subq %r13, %rax
-    cmpq $51, %rax
-    ja filename_too_long
-    xorq %rbx, %rbx
-    xorq %r9, %r9
-    movq %r13, %r15
-stat_scan_path:
-    cmpq %r14, %r15
-    jae stat_path_scanned
-    movb (%r15), %al
-    cmpb $' ', %al
-    je stat_usage
-    cmpb $'/', %al
-    jne stat_scan_next
-    movq %r15, %rbx
-    incq %r9
-    cmpq $3, %r9
-    ja stat_usage
-stat_scan_next:
-    incq %r15
-    jmp stat_scan_path
-stat_path_scanned:
-    testq %rbx, %rbx
-    jz stat_root_parent
-    cmpq %r13, %rbx
-    je stat_usage
-    leaq 1(%rbx), %r15
-    cmpq %r14, %r15
-    jae stat_usage
-    movb $0, (%rbx)
-    movq %r13, %r8
-    jmp stat_leaf_ready
-stat_root_parent:
-    movq %r13, %r15
-    leaq list_root_path(%rip), %r8
-stat_leaf_ready:
-    movq %r14, %rax
-    subq %r15, %rax
-    testq %rax, %rax
-    jz stat_usage
-    cmpq $12, %rax
-    ja filename_too_long
-    xorq %r13, %r13
-stat_read_page:
-    movq $44, %rax
-    movq %r8, %rdi
-    leaq root_names(%rip), %rsi
-    movq $32, %rdx
-    movq %r13, %rcx
+stat_syscall:
+    movq $56, %rax
+    leaq input_buffer+5(%rip), %rdi
+    leaq stat_entry(%rip), %rsi
     int $0x80
     testq %rax, %rax
     js stat_read_error
-    movq %rax, %r14
-    movq %rcx, %r13
-    testq %r14, %r14
-    jz file_not_found
-    xorq %r12, %r12
-stat_check_entry:
-    cmpq %r14, %r12
-    jae stat_read_page
-    leaq root_names(%rip), %rbx
-    movq %r12, %rax
-    shlq $4, %rax
-    addq %rax, %rbx
-    leaq list_name_buffer(%rip), %rdi
-    xorq %r11, %r11
-    xorq %r10, %r10
-stat_base_name:
-    cmpq $8, %r10
-    je stat_extension
-    movb (%rbx,%r10), %al
-    cmpb $' ', %al
-    je stat_extension
-    movb %al, (%rdi,%r11)
-    incq %r10
-    incq %r11
-    jmp stat_base_name
-stat_extension:
-    cmpb $' ', 8(%rbx)
-    je stat_name_built
-    movb $'.', (%rdi,%r11)
-    incq %r11
-    movq $8, %r10
-stat_extension_chars:
-    cmpq $11, %r10
-    je stat_name_built
-    movb (%rbx,%r10), %al
-    cmpb $' ', %al
-    je stat_name_built
-    movb %al, (%rdi,%r11)
-    incq %r10
-    incq %r11
-    jmp stat_extension_chars
-stat_name_built:
-    movb $0, (%rdi,%r11)
-    xorq %r10, %r10
-stat_compare_name:
-    movb (%r15,%r10), %al
-    movb (%rdi,%r10), %dl
-    testb %al, %al
-    jz stat_compare_end
-    cmpb $'a', %al
-    jb stat_compare_case_done
-    cmpb $'z', %al
-    ja stat_compare_case_done
-    subb $32, %al
-stat_compare_case_done:
-    cmpb %dl, %al
-    jne stat_next_entry
-    incq %r10
-    jmp stat_compare_name
-stat_compare_end:
-    testb %dl, %dl
-    jne stat_next_entry
+    leaq stat_entry(%rip), %rbx
     jmp stat_found
-stat_next_entry:
-    incq %r12
-    jmp stat_check_entry
+stat_usage:
+    leaq stat_usage_text(%rip), %rdi
+    movq $stat_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 stat_found:
     testb $0x10, 11(%rbx)
     jnz stat_directory_result
@@ -457,11 +420,6 @@ stat_format_size:
 stat_directory_result:
     leaq stat_directory_text(%rip), %rdi
     movq $stat_directory_text_len, %rsi
-    call tty_write
-    jmp shell_prompt
-stat_usage:
-    leaq stat_usage_text(%rip), %rdi
-    movq $stat_usage_text_len, %rsi
     call tty_write
     jmp shell_prompt
 stat_read_error:
@@ -2267,8 +2225,14 @@ df_literal:
     .ascii "df"
 list_literal:
     .ascii "list"
-list_root_path:
+list_current_path:
+    .asciz "."
+root_path:
     .byte 0
+cd_literal:
+    .ascii "cd"
+pwd_literal:
+    .ascii "pwd"
 stat_literal:
     .ascii "stat"
 cat_literal:
@@ -2300,7 +2264,7 @@ run_literal:
 http_get_literal:
     .ascii "http-get"
 httpget_elf_path:
-    .asciz "HTTPGET.ELF"
+    .asciz "/HTTPGET.ELF"
 cp_literal:
     .ascii "cp"
 mkdir_literal:
@@ -2318,7 +2282,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
 .set help_text_command_len, .-help_text
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
@@ -2344,7 +2308,7 @@ help_text_rest_4:
 .set help_text_rest_4_len, .-help_text_rest_4
 help_text_rest_5:
     .ascii "rm, rm -r, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
-    .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
+    .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (PATH defaults to the current directory; directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
     .ascii "df reports allocatable FAT16 data bytes and free clusters after checking all FAT copies.\r\n"
     .ascii "run PATH.ELF [ARGS] launches an ELF; ARGS is one unparsed byte string of up to 128 bytes, passed in RDI/RSI to the child entry.\r\n"
 .set help_text_rest_5_len, .-help_text_rest_5
@@ -2400,6 +2364,12 @@ touch_exists_text:
 touch_usage_text:
     .ascii "usage: touch PATH (new empty FAT16 8.3 file)\r\n"
 .set touch_usage_text_len, .-touch_usage_text
+cd_usage_text:
+    .ascii "usage: cd [PATH] (no PATH returns to the FAT16 root)\r\n"
+.set cd_usage_text_len, .-cd_usage_text
+cwd_error_text:
+    .ascii "error: current directory operation failed; cwd unchanged\r\n"
+.set cwd_error_text_len, .-cwd_error_text
 chmod_writable_success_text:
     .ascii "file made writable\r\n"
 .set chmod_writable_success_text_len, .-chmod_writable_success_text
@@ -2789,3 +2759,7 @@ udp_receive_buffer:
     .skip 512
 status_buffer:
     .skip 16
+stat_entry:
+    .skip 16
+cwd_buffer:
+    .skip 53

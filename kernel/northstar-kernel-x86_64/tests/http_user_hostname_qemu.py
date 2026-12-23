@@ -818,6 +818,24 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
         client_cursor, client_output = shell.wait_for(
             client[0], client[2], b"northstar# ", client_cursor, 45,
         )
+        type_shell_command(client[1], "mkdir HTTPDIR\n")
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"directory created", client_cursor, 45,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"northstar# ", client_cursor, 45,
+        )
+        type_shell_command(client[1], "cd HTTPDIR\n")
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"northstar# ", client_cursor, 45,
+        )
+        type_shell_command(client[1], "pwd\n")
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"/HTTPDIR\r\n", client_cursor, 45,
+        )
+        client_cursor, client_output = shell.wait_for(
+            client[0], client[2], b"northstar# ", client_cursor, 45,
+        )
         command = "http-get http://northstar.test:8088/BOUNDARY.BIN FETCHED.BIN\n"
         type_shell_command(client[1], command)
         client_cursor, client_output = shell.wait_for(
@@ -1075,6 +1093,6 @@ def main() -> None:
     run_literal_pair(literal_image, literal_disk, literal_server_image, literal_server_disk)
     run_shell_http_get_case(shell_image, shell_disk, dns_a_image, dns_a_disk,
                             server_image, server_disk)
-    print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 fat16_404=1 nested_fat16=1 traversal=1 invalid_83=1 body_4096=1 body_4097_rejected=1")
+    print("NORTHSTAR_HTTP_HOSTNAME_TESTS_OK hostname=1 ipv4_literal=1 no_dns=1 nxdomain=1 invalid_host=1 fat16_404=1 nested_fat16=1 traversal=1 invalid_83=1 body_4096=1 body_4097_rejected=1 shell_httpget_nonroot_cwd=1")
 if __name__ == "__main__":
     main()

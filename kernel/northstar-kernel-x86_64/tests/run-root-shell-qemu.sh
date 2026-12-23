@@ -222,7 +222,7 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
+    cursor, _ = wait_for(b"Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor, _ = wait_for(b"a full nested destination parent may grow to the 4096-entry scan limit.", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
@@ -484,11 +484,11 @@ try:
     cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
-    type_text("write BAD//NAME.TXT invalid\n")
+    type_text("write TOOLONG99.TXT invalid\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
-    type_text("touch BAD//NAME.TXT\n")
+    type_text("touch TOOLONG99.TXT\n")
     cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("touch MISSING/CHILD.TXT\n")
@@ -541,7 +541,7 @@ try:
     type_text("mkdir -p README.TXT/CHILD\n")
     cursor, _ = wait_for(b"error: path is not a directory", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
-    type_text("mkdir -p BAD//NAME\n")
+    type_text("mkdir -p TOOLONG99\n")
     cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat BAD\n")
@@ -569,7 +569,7 @@ try:
     cursor, _ = wait_for(b"xy\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat WORK/ARCHIVE/DEEP/END/TOO.TXT\n")
-    cursor, _ = wait_for(b"usage: stat PATH (FAT16 8.3 file or directory path)", cursor)
+    cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("list WORK\n")
     cursor, _ = wait_for(b"ARCHIVE/\r\n", cursor)
@@ -713,8 +713,9 @@ try:
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("run ../CHILD.ELF\n")
-    cursor, _ = wait_for(b"error: launch rejected", cursor)
-    cursor, _ = wait_for(b"northstar# ", cursor)
+    cursor, _ = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
+    cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
+    cursor, _ = wait_for(b"northstar# ", cursor, 30)
 
     type_text("run\n")
     cursor, _ = wait_for(b"usage: run NAME.ELF [ARGS] (ARGS is a flat string up to 128 bytes)", cursor)
@@ -747,6 +748,93 @@ try:
     cursor, _ = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
     cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
     cursor, final_output = wait_for(b"northstar# ", cursor, 30)
+
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd work/archive/deep\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/WORK/ARCHIVE/DEEP\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat END.TXT\n")
+    cursor, _ = wait_for(b"file size: 2\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat /WORK/ARCHIVE/DEEP/END.TXT\n")
+    cursor, _ = wait_for(b"file size: 2\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    listing_start = cursor
+    type_text("list\n")
+    cursor, listing_output = wait_for(b"northstar# ", cursor)
+    current_listing = listing_output[listing_start:cursor]
+    if b"END.TXT" not in current_listing or b"EMPTY.TXT" not in current_listing or b"README.TXT" in current_listing:
+        raise RuntimeError(f"bare list did not use the current directory: {current_listing!r}")
+    type_text("cat END.TXT\n")
+    cursor, _ = wait_for(b"xy\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd MISSING\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/WORK/ARCHIVE/DEEP\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd END.TXT\n")
+    cursor, _ = wait_for(b"error: path is not a directory", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/WORK/ARCHIVE/DEEP\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd /WORK/ARCHIVE\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/WORK/ARCHIVE\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd DEEP\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd ..\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/WORK/ARCHIVE\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd DEEP\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("run ../../../CHILD.ELF check-cwd\n")
+    cursor, _ = wait_for(b"CHILD: inherited cwd and relative stat passed.", cursor, 30)
+    cursor, _ = wait_for(b"child exit code: 0", cursor, 30)
+    cursor, _ = wait_for(b"northstar# ", cursor, 30)
+    type_text("cd ../../../../..\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    canonical_max_path = "/" + "/".join(["ABCDEFGH.XYZ"] * 4)
+    type_text("mkdir -p " + canonical_max_path[1:] + "\n")
+    cursor, _ = wait_for(b"directories ready", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd " + canonical_max_path + "\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(canonical_max_path.encode() + b"\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd ABCDEFGH.XYZ\n")
+    cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(canonical_max_path.encode() + b"\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd ../../../../..\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd /WORK/ARCHIVE\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("run CHILD.ELF\n")
+    cursor, _ = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
+    cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
+    cursor, _ = wait_for(b"northstar# ", cursor, 30)
     cursor, pre_reboot_df = run_df(cursor)
     transcript = read_serial()
 
@@ -761,7 +849,7 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
+        b"Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
         b"FAT16 data: ",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
@@ -776,7 +864,7 @@ try:
         b"error: directory is not empty",
         b"error: path is not a directory",
         b"error: invalid FAT16 8.3 filename", b"error: file not found",
-        b"error: input line too long", b"error: launch rejected",
+        b"error: input line too long",
         b"child exit code: 23",
     ]
     missing = [marker for marker in required if marker not in transcript]
@@ -1116,7 +1204,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, df, list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
+    cursor = wait_for(b"Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

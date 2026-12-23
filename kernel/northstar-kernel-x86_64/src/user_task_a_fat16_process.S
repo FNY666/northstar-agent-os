@@ -188,7 +188,7 @@ missing_path:
 broken_path:
     .asciz "BROKEN.ELF"
 invalid_path:
-    .asciz "../CHILD.ELF"
+    .asciz "TOOLONGNAME.ELF"
 oversized_path:
     .asciz "TOOBIG.ELF"
 probe_path:

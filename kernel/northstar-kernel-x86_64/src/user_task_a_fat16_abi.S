@@ -136,7 +136,7 @@ user_entry:
     jne user_a_unexpected_return
 user_a_assets_note_size_ok:
 
-    /* Invalid traversal, output addresses and unbounded requests fail closed. */
+    /* Invalid path components, output addresses and unbounded requests fail closed. */
     movq $44, %rax
     leaq bad_directory_path(%rip), %rdi
     leaq directory_buffer(%rip), %rsi
@@ -2474,7 +2474,7 @@ missing_unlink_path:
 missing_rmdir_path:
     .asciz "MISSING"
 invalid_path:
-    .asciz "../PROBE.TXT"
+    .asciz "BAD?.TXT"
 missing_path:
     .asciz "MISSING.TXT"
 write_path:
@@ -2504,7 +2504,7 @@ remove_tree_nested_path:
 remove_tree_file_path:
     .asciz "RMROOT/RMNEST/LEAF/GONE.TXT"
 mkdir_bad_path:
-    .asciz "WEB/../CREATED"
+    .asciz "WEB/INVALID?"
 mkdir_no_space_path:
     .asciz "WEB/ASSETS/NOSPACE"
 rmdir_temp_path:
@@ -2530,7 +2530,7 @@ web_path:
 assets_path:
     .asciz "WEB/ASSETS"
 bad_directory_path:
-    .asciz "WEB/../ASSETS"
+    .asciz "WEB/INVALID?.TXT"
 web_name:
     .ascii "WEB        "
 page_two_first_name:

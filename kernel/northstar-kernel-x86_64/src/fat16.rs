@@ -11,6 +11,7 @@ pub const MAX_FILE_BYTES: usize = 120 * SECTOR_SIZE;
 pub const MAX_WRITE_BYTES: usize = 4 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 4;
 pub const MAX_PATH_BYTES: usize = MAX_PATH_COMPONENTS * 12 + MAX_PATH_COMPONENTS - 1;
+pub const MAX_PATH_INPUT_BYTES: usize = MAX_PATH_BYTES + 1;
 const FAT16_MIN_CLUSTERS: u32 = 4_085;
 const FAT16_MAX_CLUSTERS: u32 = 65_524;
 const MAX_ROOT_ENTRIES: u16 = 4_096;
@@ -1450,7 +1451,8 @@ impl Volume {
         source: File,
         destination: &mut File,
     ) -> Result<(), Error<D::Error>> {
-        let mut buffer = [0u8; MAX_WRITE_BYTES];
+        // Recursive copies run on a bounded per-process kernel stack.
+        let mut buffer = [0u8; SECTOR_SIZE];
         let mut offset = 0usize;
         while offset < source.len() {
             let amount = self.read_file_at(device, source, offset, &mut buffer)?;
@@ -4108,6 +4110,55 @@ fn short_name<E>(path: &str) -> Result<[u8; 11], Error<E>> {
         return Err(Error::InvalidPath);
     }
     Ok(result)
+}
+
+/// Resolve a FAT16 path against a canonical cwd and return its root-relative form.
+/// A leading slash starts at the volume root; `.` and `..` are resolved before
+/// validating ordinary components as 8.3 names. Repeated and trailing slashes
+/// are ignored, and attempts to move above the root remain at the root.
+pub fn normalize_path(
+    path: &str,
+    cwd: &str,
+) -> Result<([u8; MAX_PATH_BYTES], usize), Error<core::convert::Infallible>> {
+    if path.len() > MAX_PATH_INPUT_BYTES
+        || cwd.len() > MAX_PATH_BYTES
+        || !path.is_ascii()
+        || !cwd.is_ascii()
+    {
+        return Err(Error::InvalidPath);
+    }
+
+    let mut components = [[b' '; 11]; MAX_PATH_COMPONENTS];
+    let mut count = 0usize;
+    if !path.starts_with('/') && !cwd.is_empty() {
+        let (current, current_count) = short_path::<core::convert::Infallible>(cwd)?;
+        components[..current_count].copy_from_slice(&current[..current_count]);
+        count = current_count;
+    }
+
+    for component in path.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            count = count.saturating_sub(1);
+            continue;
+        }
+        if count == MAX_PATH_COMPONENTS {
+            return Err(Error::InvalidPath);
+        }
+        components[count] = short_name::<core::convert::Infallible>(component)?;
+        count += 1;
+    }
+
+    let mut output = [0u8; MAX_PATH_BYTES];
+    if count == 0 {
+        return Ok((output, 0));
+    }
+    let canonical =
+        format_short_path::<core::convert::Infallible>(&components[..count], &mut output)?;
+    let canonical_len = canonical.len();
+    Ok((output, canonical_len))
 }
 
 fn short_path<E>(path: &str) -> Result<([[u8; 11]; MAX_PATH_COMPONENTS], usize), Error<E>> {

@@ -629,6 +629,51 @@ fn rejects_traversal_empty_components_and_paths_deeper_than_the_bound_before_io(
 }
 
 #[test]
+fn normalizes_absolute_relative_dot_and_parent_paths_within_the_four_component_limit() {
+    let (absolute, absolute_len) = fat16::normalize_path("/web/assets/../note.txt", "OTHER")
+        .expect("absolute paths start at the FAT16 root");
+    assert_eq!(&absolute[..absolute_len], b"WEB/NOTE.TXT");
+
+    let (relative, relative_len) = fat16::normalize_path("../note.txt", "WEB/ASSETS")
+        .expect("parent components resolve against the cwd");
+    assert_eq!(&relative[..relative_len], b"WEB/NOTE.TXT");
+
+    let (current, current_len) =
+        fat16::normalize_path("./note.txt", "web/assets").expect("dot components preserve the cwd");
+    assert_eq!(&current[..current_len], b"WEB/ASSETS/NOTE.TXT");
+
+    let (root, root_len) = fat16::normalize_path("../../../../", "WEB/ASSETS")
+        .expect("parent traversal remains bounded at the root");
+    assert_eq!(root_len, 0);
+    assert!(root.iter().all(|byte| *byte == 0));
+
+    let (absolute_root, absolute_root_len) =
+        fat16::normalize_path("/", "WEB/ASSETS").expect("slash names the volume root");
+    assert_eq!(absolute_root_len, 0);
+    assert!(absolute_root.iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn accepts_the_maximum_canonical_path_and_rejects_more_than_four_components() {
+    let canonical = "ABCDEFGH.XYZ/ABCDEFGH.XYZ/ABCDEFGH.XYZ/ABCDEFGH.XYZ";
+    assert_eq!(canonical.len(), fat16::MAX_PATH_BYTES);
+    let absolute = format!("/{canonical}");
+    assert_eq!(absolute.len(), fat16::MAX_PATH_INPUT_BYTES);
+    let (resolved, length) = fat16::normalize_path(&absolute, "IGNORED")
+        .expect("absolute max-length path fits the canonical FAT16 limit");
+    assert_eq!(&resolved[..length], canonical.as_bytes());
+
+    assert_eq!(
+        fat16::normalize_path("A/B/C/D/E.TXT", ""),
+        Err(Error::InvalidPath)
+    );
+    assert_eq!(
+        fat16::normalize_path(&format!("{absolute}/A"), ""),
+        Err(Error::InvalidPath)
+    );
+}
+
+#[test]
 fn distinguishes_missing_files_directories_and_non_directory_intermediate_components() {
     let mut disk = MemoryDisk::new();
     install_nested_fixture(&mut disk);
