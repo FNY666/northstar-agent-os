@@ -2861,6 +2861,7 @@ fn tcp_wait_for_peer_fin() -> Result<(), TcpFailure> {
     Err(TcpFailure::Timeout)
 }
 
+#[unsafe(link_section = ".northstar.hot.tcp_wait")]
 fn tcp_wait_for_receive_bytes(minimum: usize) -> Result<(), TcpFailure> {
     if minimum == 0 {
         return Ok(());
@@ -2920,6 +2921,7 @@ fn tcp_wait_for_receive_bytes(minimum: usize) -> Result<(), TcpFailure> {
     Err(TcpFailure::Timeout)
 }
 
+#[unsafe(link_section = ".northstar.hot.tcp_step")]
 fn tcp_poll_step() -> Result<(), TcpFailure> {
     let retry = unsafe {
         let connection = &mut *addr_of_mut!(TCP_CONNECTION);
@@ -4274,6 +4276,7 @@ pub(super) fn send_frame_fragmented(frame: &[u8]) -> Result<(), e1000::Error> {
     }
 }
 
+#[unsafe(link_section = ".northstar.hot.net_poll")]
 fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
     service_dhcp_lifecycle();
     if !unsafe { addr_of!(NETWORK_READY).read() } {

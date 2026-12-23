@@ -68,7 +68,7 @@ run_case() {
   status=$?
   set -e
 
-  printf 'QEMU ATA PIO phase %s serial output:\n' "$phase"
+  printf 'QEMU ATA IRQ-driven phase %s serial output:\n' "$phase"
   cat "$serial"
   if [ "$status" -ne 33 ]; then
     echo "QEMU ATA phase $phase exited with status $status (expected 33 from successful kernel assertions)" >&2
@@ -77,24 +77,32 @@ run_case() {
 
   case "$phase" in
     write)
-      required='NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio addressing=lba28 sectors=32768 sector_bytes=512
+      required='NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259
+NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio_irq irq=14 vector=46 addressing=lba28 sectors=32768 sector_bytes=512
 NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0
-NORTHSTAR_ATA_WRITE_READ_OK lba=42 sectors=32768 pio_words=256 flush_cache=1 verified=1
+NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=
+NORTHSTAR_ATA_WRITE_READ_OK lba=42 sectors=32768 protocol=pio_irq irq=14 words=256 flush_cache_irq=1 verified=1
 NORTHSTAR_ATA_PIO_TEST_OK phase=write'
       ;;
     verify)
-      required='NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio addressing=lba28 sectors=32768 sector_bytes=512
+      required='NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259
+NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio_irq irq=14 vector=46 addressing=lba28 sectors=32768 sector_bytes=512
 NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0
+NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=
 NORTHSTAR_ATA_PERSISTENCE_OK phase=cold_restart lba=42 read_only=1 data_match=1
 NORTHSTAR_ATA_PIO_TEST_OK phase=verify'
       ;;
     no_device)
-      required='NORTHSTAR_ATA_DEVICE_ABSENT bus=primary_master
+      required='NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259
+NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=0 waits=0 success=0 errors=0 timeouts=0
+NORTHSTAR_ATA_DEVICE_ABSENT bus=primary_master
 NORTHSTAR_ATA_NO_DEVICE_OK probe=bounded_absent_status
 NORTHSTAR_ATA_PIO_TEST_OK phase=no_device'
       ;;
     device_error)
-      required='NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio addressing=lba28 sectors=32768 sector_bytes=512
+      required='NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259
+NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio_irq irq=14 vector=46 addressing=lba28 sectors=32768 sector_bytes=512
+NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=
 NORTHSTAR_ATA_DEVICE_ERROR_OK reason=invalid_command
 NORTHSTAR_ATA_PIO_TEST_OK phase=device_error'
       ;;
@@ -105,11 +113,21 @@ NORTHSTAR_ATA_PIO_TEST_OK phase=device_error'
       exit 1
     fi
   done
+  case "$phase" in
+    write) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=([4-9]|[1-9][0-9]+) waits=4 success=4 errors=0 timeouts=0$' ;;
+    verify) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=([2-9]|[1-9][0-9]+) waits=2 success=2 errors=0 timeouts=0$' ;;
+    no_device) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=0 waits=0 success=0 errors=0 timeouts=0$' ;;
+    device_error) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=([2-9]|[1-9][0-9]+) waits=2 success=1 errors=1 timeouts=0$' ;;
+  esac
+  if ! tr -d '\r' < "$serial" | grep -Eq "$irq_pattern"; then
+    echo "IRQ14 completion/error counters do not match phase $phase: $irq_pattern" >&2
+    exit 1
+  fi
   if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)|NORTHSTAR_ATA_TEST_FAIL' "$serial"; then
     echo "kernel reported an ATA test invariant failure in phase $phase" >&2
     exit 1
   fi
-  echo "QEMU ATA PIO phase $phase passed"
+  echo "QEMU ATA IRQ-driven phase $phase passed"
 }
 
 run_case write rw
@@ -118,4 +136,4 @@ run_case verify rw
 run_case no_device none
 run_case device_error rw
 
-echo "Real QEMU primary-master ATA PIO LBA28 write/read, cold-restart persistence, range, absent-device and device-error tests passed"
+echo "Real BIOS/QEMU primary-master ATA IRQ14 IDENTIFY/read/write/flush completion, cold-restart persistence, range, absent-device and device-error tests passed"

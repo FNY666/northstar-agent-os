@@ -366,6 +366,7 @@ isr_common:
 .Lfpu_saved:
 
     movq %rsp, %rdi
+    andq $-16, %rsp             /* Same-CPL IRQs can interrupt at either stack alignment. */
     call trap_dispatch
     testq %rax, %rax
     jz .Lno_runnable_task

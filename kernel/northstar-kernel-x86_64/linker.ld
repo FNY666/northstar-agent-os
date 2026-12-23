@@ -11,6 +11,9 @@ SECTIONS
         KEEP(*(.text.boot))
         *(.text .text.*)
         KEEP(*(.user_images))
+        . = ALIGN(64); KEEP(*(.northstar.hot.tcp_wait))
+        . = ALIGN(64); KEEP(*(.northstar.hot.tcp_step))
+        . = ALIGN(64); KEEP(*(.northstar.hot.net_poll))
     }
     .rodata : ALIGN(16) { *(.rodata .rodata.*) }
     .data : ALIGN(16) { *(.data .data.*) }

@@ -1,6 +1,6 @@
 use core::arch::asm;
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 const DATA_PORT: u16 = 0x1f0;
 const ERROR_PORT: u16 = 0x1f1;
@@ -11,6 +11,8 @@ const LBA_HIGH_PORT: u16 = 0x1f5;
 const DRIVE_HEAD_PORT: u16 = 0x1f6;
 const STATUS_COMMAND_PORT: u16 = 0x1f7;
 const ALT_STATUS_CONTROL_PORT: u16 = 0x3f6;
+const PIC_MASTER_MASK_PORT: u16 = 0x21;
+const CONTROL_NIEN: u8 = 1 << 1;
 
 const STATUS_BSY: u8 = 1 << 7;
 const STATUS_DRDY: u8 = 1 << 6;
@@ -26,9 +28,24 @@ const WORDS_PER_SECTOR: usize = 256;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const LBA28_MAX: u32 = LBA28_SECTOR_LIMIT - 1;
 const MAX_STATUS_POLLS: usize = 1_000_000;
+const MAX_IRQ_POLLS: usize = 1_000_000;
 const INTERRUPT_FLAG: usize = 1 << 9;
+const PIC_SLAVE_MASK_PORT: u16 = 0xa1;
+const PIC_CASCADE_IRQ2_MASK: u8 = 1 << 2;
+const PIC_IRQ0_MASK: u8 = 1;
+const PIC_ATA_IRQ14_MASK: u8 = 1 << 6;
 
 static ATA_COMMAND_LOCK: AtomicBool = AtomicBool::new(false);
+static ATA_TRANSACTION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ATA_INTERRUPTS_ENABLED: AtomicBool = AtomicBool::new(false);
+static ATA_IRQ_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+static ATA_IRQ_STATUS: AtomicU8 = AtomicU8::new(0);
+static ATA_IRQ_ERROR: AtomicU8 = AtomicU8::new(0);
+static ATA_IRQ_ENTRIES: AtomicU32 = AtomicU32::new(0);
+static ATA_IRQ_WAITS: AtomicU32 = AtomicU32::new(0);
+static ATA_IRQ_WAIT_SUCCESSES: AtomicU32 = AtomicU32::new(0);
+static ATA_IRQ_ERROR_RETURNS: AtomicU32 = AtomicU32::new(0);
+static ATA_IRQ_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 static mut PRIMARY_MASTER_SECTORS: u32 = 0;
 static mut PRIMARY_MASTER_FLUSH_SUPPORTED: bool = false;
 
@@ -75,6 +92,7 @@ pub(crate) enum AtaError {
     Timeout(WaitPhase),
     DeviceError { status: u8, error: u8 },
     DeviceFault { status: u8 },
+    InterruptsNotEnabled,
     Lba28Range,
     OutOfRange { lba: u32, sector_count: u32 },
     LbaNotSupported,
@@ -90,6 +108,7 @@ impl AtaError {
             Self::Timeout(_) => "timeout",
             Self::DeviceError { .. } => "device_error",
             Self::DeviceFault { .. } => "device_fault",
+            Self::InterruptsNotEnabled => "interrupts_not_enabled",
             Self::Lba28Range => "lba28_range",
             Self::OutOfRange { .. } => "out_of_range",
             Self::LbaNotSupported => "lba_not_supported",
@@ -104,8 +123,19 @@ pub(crate) struct DeviceInfo {
     pub(crate) sector_count: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct IrqStats {
+    pub(crate) entries: u32,
+    pub(crate) waits: u32,
+    pub(crate) wait_successes: u32,
+    pub(crate) error_returns: u32,
+    pub(crate) timeouts: u32,
+}
+
 struct InterruptSpinGuard {
     restore_interrupts: bool,
+    restore_pic_master_mask: u8,
+    restore_pic_slave_mask: u8,
 }
 
 impl InterruptSpinGuard {
@@ -121,14 +151,30 @@ impl InterruptSpinGuard {
         {
             spin_loop();
         }
+        let restore_pic_master_mask = port_read_u8(PIC_MASTER_MASK_PORT);
+        let restore_pic_slave_mask = port_read_u8(PIC_SLAVE_MASK_PORT);
+        port_write_u8(
+            PIC_SLAVE_MASK_PORT,
+            restore_pic_slave_mask & !PIC_ATA_IRQ14_MASK,
+        );
+        port_write_u8(
+            PIC_MASTER_MASK_PORT,
+            (restore_pic_master_mask | PIC_IRQ0_MASK) & !PIC_CASCADE_IRQ2_MASK,
+        );
+        ATA_TRANSACTION_ACTIVE.store(true, Ordering::Release);
         Self {
             restore_interrupts: flags & INTERRUPT_FLAG != 0,
+            restore_pic_master_mask,
+            restore_pic_slave_mask,
         }
     }
 }
 
 impl Drop for InterruptSpinGuard {
     fn drop(&mut self) {
+        ATA_TRANSACTION_ACTIVE.store(false, Ordering::Release);
+        port_write_u8(PIC_SLAVE_MASK_PORT, self.restore_pic_slave_mask);
+        port_write_u8(PIC_MASTER_MASK_PORT, self.restore_pic_master_mask);
         ATA_COMMAND_LOCK.store(false, Ordering::Release);
         if self.restore_interrupts {
             unsafe { asm!("sti", options(nomem, nostack)) };
@@ -194,6 +240,47 @@ fn io_delay_400ns() {
     }
 }
 
+fn irq_status_result(
+    status: u8,
+    error: u8,
+    condition: StatusCondition,
+) -> Result<Option<u8>, AtaError> {
+    if status == 0 || status == u8::MAX {
+        return Err(AtaError::NoDevice);
+    }
+    if status & STATUS_BSY != 0 {
+        return Ok(None);
+    }
+    if status & STATUS_ERR != 0 {
+        return Err(AtaError::DeviceError { status, error });
+    }
+    if status & STATUS_DF != 0 {
+        return Err(AtaError::DeviceFault { status });
+    }
+    let condition_met = match condition {
+        StatusCondition::Ready => status & STATUS_DRDY != 0 && status & STATUS_DRQ == 0,
+        StatusCondition::DataRequest => status & STATUS_DRQ != 0,
+        StatusCondition::CommandComplete => status & STATUS_DRQ == 0,
+    };
+    Ok(condition_met.then_some(status))
+}
+
+fn wait_irq_with(
+    mut read_irq: impl FnMut() -> Option<(u8, u8)>,
+    phase: WaitPhase,
+    condition: StatusCondition,
+) -> Result<u8, AtaError> {
+    for _ in 0..MAX_IRQ_POLLS {
+        if let Some((status, error)) = read_irq() {
+            if let Some(status) = irq_status_result(status, error, condition)? {
+                return Ok(status);
+            }
+        }
+        spin_loop();
+    }
+    Err(AtaError::Timeout(phase))
+}
+
 fn wait_status_with(
     mut read_status: impl FnMut() -> u8,
     mut read_error: impl FnMut() -> u8,
@@ -240,6 +327,85 @@ fn wait_status(phase: WaitPhase, condition: StatusCondition) -> Result<u8, AtaEr
     )
 }
 
+fn wait_irq_after(
+    sequence_before_command: u32,
+    phase: WaitPhase,
+    condition: StatusCondition,
+) -> Result<u8, AtaError> {
+    ATA_IRQ_WAITS.fetch_add(1, Ordering::Relaxed);
+    let mut seen_sequence = sequence_before_command;
+    unsafe { asm!("sti", options(nomem, nostack)) };
+    let result = wait_irq_with(
+        || {
+            let sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
+            if sequence != seen_sequence {
+                seen_sequence = sequence;
+                Some((
+                    ATA_IRQ_STATUS.load(Ordering::Relaxed),
+                    ATA_IRQ_ERROR.load(Ordering::Relaxed),
+                ))
+            } else {
+                None
+            }
+        },
+        phase,
+        condition,
+    );
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    match result {
+        Ok(status) => {
+            ATA_IRQ_WAIT_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+            Ok(status)
+        }
+        Err(error @ (AtaError::DeviceError { .. } | AtaError::DeviceFault { .. })) => {
+            ATA_IRQ_ERROR_RETURNS.fetch_add(1, Ordering::Relaxed);
+            Err(error)
+        }
+        Err(error @ AtaError::Timeout(_)) => {
+            ATA_IRQ_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Enable primary-master IRQ delivery after IDT vector 46 and PIC IRQ14 are installed.
+pub(crate) fn enable_interrupts() {
+    let _guard = InterruptSpinGuard::acquire();
+    port_write_u8(ALT_STATUS_CONTROL_PORT, CONTROL_NIEN);
+    io_delay_400ns();
+    let _ = port_read_u8(STATUS_COMMAND_PORT);
+    port_write_u8(ALT_STATUS_CONTROL_PORT, 0);
+    io_delay_400ns();
+    ATA_INTERRUPTS_ENABLED.store(true, Ordering::Release);
+}
+
+/// Minimal ATA IRQ top half: acknowledge Status/Error and publish one bounded event.
+pub(crate) fn handle_interrupt() {
+    let status = port_read_u8(STATUS_COMMAND_PORT);
+    ATA_IRQ_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    if ATA_TRANSACTION_ACTIVE.load(Ordering::Acquire) {
+        let error = if status & STATUS_ERR != 0 {
+            port_read_u8(ERROR_PORT)
+        } else {
+            0
+        };
+        ATA_IRQ_STATUS.store(status, Ordering::Relaxed);
+        ATA_IRQ_ERROR.store(error, Ordering::Relaxed);
+        ATA_IRQ_SEQUENCE.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn irq_stats() -> IrqStats {
+    IrqStats {
+        entries: ATA_IRQ_ENTRIES.load(Ordering::Relaxed),
+        waits: ATA_IRQ_WAITS.load(Ordering::Relaxed),
+        wait_successes: ATA_IRQ_WAIT_SUCCESSES.load(Ordering::Relaxed),
+        error_returns: ATA_IRQ_ERROR_RETURNS.load(Ordering::Relaxed),
+        timeouts: ATA_IRQ_TIMEOUTS.load(Ordering::Relaxed),
+    }
+}
+
 fn validate_lba(lba: u32, sector_count: u32) -> Result<(), AtaError> {
     if lba > LBA28_MAX {
         return Err(AtaError::Lba28Range);
@@ -273,9 +439,14 @@ fn select_primary_master() -> Result<(), AtaError> {
 
 fn identify_locked() -> Result<(u32, bool), AtaError> {
     select_primary_master()?;
+    let irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_IDENTIFY);
     io_delay_400ns();
-    wait_status(WaitPhase::IdentifyData, StatusCondition::DataRequest)?;
+    wait_irq_after(
+        irq_sequence,
+        WaitPhase::IdentifyData,
+        StatusCondition::DataRequest,
+    )?;
     let mut words = [0u16; 256];
     for word in &mut words {
         *word = port_read_u16(DATA_PORT);
@@ -300,9 +471,14 @@ fn prepare_lba28(lba: u32, phase: WaitPhase) -> Result<(), AtaError> {
 
 fn read_sector_locked(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
     prepare_lba28(lba, WaitPhase::CommandReady)?;
+    let irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_READ_SECTORS);
     io_delay_400ns();
-    wait_status(WaitPhase::ReadData, StatusCondition::DataRequest)?;
+    wait_irq_after(
+        irq_sequence,
+        WaitPhase::ReadData,
+        StatusCondition::DataRequest,
+    )?;
     for index in 0..WORDS_PER_SECTOR {
         let bytes = port_read_u16(DATA_PORT).to_le_bytes();
         buffer[index * 2] = bytes[0];
@@ -313,9 +489,14 @@ fn read_sector_locked(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> 
 }
 
 fn flush_cache_locked() -> Result<(), AtaError> {
+    let irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_FLUSH_CACHE);
     io_delay_400ns();
-    wait_status(WaitPhase::FlushComplete, StatusCondition::CommandComplete)?;
+    wait_irq_after(
+        irq_sequence,
+        WaitPhase::FlushComplete,
+        StatusCondition::CommandComplete,
+    )?;
     Ok(())
 }
 
@@ -324,16 +505,24 @@ fn write_sector_locked(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_WRITE_SECTORS);
     io_delay_400ns();
     wait_status(WaitPhase::WriteData, StatusCondition::DataRequest)?;
+    let completion_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
     for index in 0..WORDS_PER_SECTOR {
         let word = u16::from_le_bytes([buffer[index * 2], buffer[index * 2 + 1]]);
         port_write_u16(DATA_PORT, word);
     }
-    wait_status(WaitPhase::WriteComplete, StatusCondition::CommandComplete)?;
+    wait_irq_after(
+        completion_sequence,
+        WaitPhase::WriteComplete,
+        StatusCondition::CommandComplete,
+    )?;
     flush_cache_locked()
 }
 
 /// Probe the primary-master ATA device and initialize its bounded LBA28 range.
 pub(crate) fn probe_primary_master() -> Result<DeviceInfo, AtaError> {
+    if !ATA_INTERRUPTS_ENABLED.load(Ordering::Acquire) {
+        return Err(AtaError::InterruptsNotEnabled);
+    }
     let _guard = InterruptSpinGuard::acquire();
     unsafe {
         core::ptr::addr_of_mut!(PRIMARY_MASTER_SECTORS).write(0);
@@ -349,6 +538,9 @@ pub(crate) fn probe_primary_master() -> Result<DeviceInfo, AtaError> {
 
 /// Read exactly one 512-byte sector from the initialized primary-master disk.
 pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
+    if !ATA_INTERRUPTS_ENABLED.load(Ordering::Acquire) {
+        return Err(AtaError::InterruptsNotEnabled);
+    }
     let _guard = InterruptSpinGuard::acquire();
     let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
     if sector_count == 0 {
@@ -360,6 +552,9 @@ pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaErr
 
 /// Write one sector and issue ATA FLUSH CACHE before reporting durable success.
 pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
+    if !ATA_INTERRUPTS_ENABLED.load(Ordering::Acquire) {
+        return Err(AtaError::InterruptsNotEnabled);
+    }
     let _guard = InterruptSpinGuard::acquire();
     let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
     if sector_count == 0 {
@@ -375,6 +570,9 @@ pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError>
 
 #[cfg(northstar_ata_pio_test)]
 pub(crate) fn issue_invalid_command_for_test() -> Result<(), AtaError> {
+    if !ATA_INTERRUPTS_ENABLED.load(Ordering::Acquire) {
+        return Err(AtaError::InterruptsNotEnabled);
+    }
     let _guard = InterruptSpinGuard::acquire();
     if unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() } == 0 {
         return Err(AtaError::NotInitialized);
@@ -382,17 +580,22 @@ pub(crate) fn issue_invalid_command_for_test() -> Result<(), AtaError> {
     port_write_u8(DRIVE_HEAD_PORT, 0xa0);
     io_delay_400ns();
     wait_status(WaitPhase::CommandReady, StatusCondition::Ready)?;
+    let irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
     port_write_u8(STATUS_COMMAND_PORT, 0xff);
     io_delay_400ns();
-    wait_status(WaitPhase::ReadComplete, StatusCondition::CommandComplete)?;
+    wait_irq_after(
+        irq_sequence,
+        WaitPhase::ReadComplete,
+        StatusCondition::CommandComplete,
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_identify, validate_lba, wait_status_with, AtaError, StatusCondition, WaitPhase,
-        LBA28_MAX, LBA28_SECTOR_LIMIT, MAX_STATUS_POLLS,
+        decode_identify, validate_lba, wait_irq_with, wait_status_with, AtaError, StatusCondition,
+        WaitPhase, LBA28_MAX, LBA28_SECTOR_LIMIT, MAX_IRQ_POLLS, MAX_STATUS_POLLS,
     };
 
     #[test]
@@ -492,5 +695,62 @@ mod tests {
             Err(AtaError::Timeout(WaitPhase::FlushComplete))
         );
         assert_eq!(polls, MAX_STATUS_POLLS);
+    }
+
+    #[test]
+    fn irq_wait_handles_busy_data_and_device_errors() {
+        let mut events = [Some((0x80, 0)), Some((0x40, 0)), Some((0x48, 0))].into_iter();
+        assert_eq!(
+            wait_irq_with(
+                || events.next().unwrap(),
+                WaitPhase::ReadData,
+                StatusCondition::DataRequest,
+            ),
+            Ok(0x48)
+        );
+        assert_eq!(
+            wait_irq_with(
+                || Some((0x41, 0x04)),
+                WaitPhase::WriteComplete,
+                StatusCondition::CommandComplete,
+            ),
+            Err(AtaError::DeviceError {
+                status: 0x41,
+                error: 0x04
+            })
+        );
+        assert_eq!(
+            wait_irq_with(
+                || Some((0x60, 0)),
+                WaitPhase::FlushComplete,
+                StatusCondition::CommandComplete,
+            ),
+            Err(AtaError::DeviceFault { status: 0x60 })
+        );
+        assert_eq!(
+            wait_irq_with(
+                || Some((0xff, 0)),
+                WaitPhase::IdentifyData,
+                StatusCondition::DataRequest,
+            ),
+            Err(AtaError::NoDevice)
+        );
+    }
+
+    #[test]
+    fn irq_wait_timeout_is_bounded_without_an_event() {
+        let mut polls = 0usize;
+        assert_eq!(
+            wait_irq_with(
+                || {
+                    polls += 1;
+                    None
+                },
+                WaitPhase::ReadComplete,
+                StatusCondition::CommandComplete,
+            ),
+            Err(AtaError::Timeout(WaitPhase::ReadComplete))
+        );
+        assert_eq!(polls, MAX_IRQ_POLLS);
     }
 }

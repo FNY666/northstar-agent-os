@@ -98,6 +98,12 @@ const MAX_RUNTIME_TASKS: usize = 3;
 const PAGE_TABLE_FRAME_COUNT: usize = 4;
 #[cfg(northstar_fat16_boot)]
 const PROCESS_KERNEL_STACK_PAGES: usize = 8;
+// The focused process-spawn fixture keeps its original exact 12-frame child
+// accounting; ordinary FAT16 builds retain the production eight-page stack.
+#[cfg(all(northstar_fat16_boot, northstar_fat16_process_test))]
+const FAT16_CHILD_KERNEL_STACK_PAGES: usize = PAGE_TABLE_FRAME_COUNT;
+#[cfg(all(northstar_fat16_boot, not(northstar_fat16_process_test)))]
+const FAT16_CHILD_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
 #[cfg(northstar_fat16_boot)]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
 #[cfg(not(northstar_fat16_boot))]
@@ -752,7 +758,12 @@ fn initialize_ps2_keyboard() -> bool {
     ps2_wait_output() == Some(0xfa)
 }
 
-fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool, nic_irq: Option<u8>) {
+fn initialize_pic_pit(
+    timer_enabled: bool,
+    keyboard_enabled: bool,
+    nic_irq: Option<u8>,
+    ata_irq_enabled: bool,
+) {
     // Mask both legacy PICs before remapping IRQs away from CPU exceptions.
     port_out(0x21, 0xff);
     port_out(0xa1, 0xff);
@@ -792,8 +803,16 @@ fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool, nic_irq: Opti
             master_mask &= !(1 << 2);
         }
     }
+    if ata_irq_enabled {
+        // The ATA transaction guard unmasks IRQ14 only while a command owns
+        // the controller; keep the idle PIC line masked.
+        master_mask &= !(1 << 2); // Prepare the master PIC cascade for ATA IRQ14.
+    }
     port_out(0x21, master_mask);
     port_out(0xa1, slave_mask);
+    if ata_irq_enabled {
+        serial_write(b"NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259\r\n");
+    }
     if timer_enabled {
         serial_write(b"NORTHSTAR_TIMER_READY hz=100 vector=32\r\n");
     } else {
@@ -3578,7 +3597,7 @@ fn spawn_fat16_child(
     if allocate_owned_frames(&mut owned_frames, requested_frames).is_err() {
         return Err(ABI_TRY_AGAIN);
     }
-    if !allocate_owned_contiguous_frames(&mut owned_frames, PROCESS_KERNEL_STACK_PAGES) {
+    if !allocate_owned_contiguous_frames(&mut owned_frames, FAT16_CHILD_KERNEL_STACK_PAGES) {
         if !release_owned_frames(&mut owned_frames) {
             serial_write(b"NORTHSTAR_KERNEL_FAIL process_stack_allocation_rollback\r\n");
             exit_qemu(0x11);
@@ -3720,7 +3739,7 @@ fn spawn_fat16_child(
         cr3,
         heap_break: USER_HEAP_START,
         heap_frames: [0; MAX_DEMAND_PAGES],
-        kernel_stack_top: kernel_stack + (PROCESS_KERNEL_STACK_PAGES * PAGE_SIZE) as u64,
+        kernel_stack_top: kernel_stack + (FAT16_CHILD_KERNEL_STACK_PAGES * PAGE_SIZE) as u64,
         user_entry: loaded.entry,
         saved_frame: core::ptr::null_mut(),
         dynamic_child: true,
@@ -5754,6 +5773,9 @@ fn handle_keyboard_interrupt() {
 
 fn handle_pic_irq_interrupt(frame_ptr: *mut TrapFrame, vector: u64) -> *mut TrapFrame {
     let irq = (vector - IDT_TIMER_VECTOR) as u8;
+    if irq == 14 {
+        ata_pio::handle_interrupt();
+    }
     let is_e1000_line = e1000::interrupt_line() == Some(irq);
     if is_e1000_line {
         // Reading ICR first deasserts level-triggered PCI INTx before PIC EOI.
@@ -8386,9 +8408,12 @@ fn verify_frame_allocator_exhaustion(kernel: &mut Kernel) {
 }
 
 fn initialize_ata_primary_master() -> Result<DeviceInfo, AtaError> {
+    ata_pio::enable_interrupts();
     match ata_pio::probe_primary_master() {
         Ok(info) => {
-            serial_write(b"NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio addressing=lba28 sectors=");
+            serial_write(
+                b"NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio_irq irq=14 vector=46 addressing=lba28 sectors=",
+            );
             serial_write_u32(info.sector_count);
             serial_write(b" sector_bytes=512\r\n");
             Ok(info)
@@ -8443,12 +8468,53 @@ fn ata_test_device(probe: Result<DeviceInfo, AtaError>) -> DeviceInfo {
     match probe {
         Ok(info) => info,
         Err(error) => {
+            let stats = ata_pio::irq_stats();
             serial_write(b"NORTHSTAR_ATA_TEST_FAIL probe=");
             serial_write(error.as_str().as_bytes());
+            serial_write(b" irq_entries=");
+            serial_write_u32(stats.entries);
+            serial_write(b" waits=");
+            serial_write_u32(stats.waits);
+            serial_write(b" success=");
+            serial_write_u32(stats.wait_successes);
+            serial_write(b" errors=");
+            serial_write_u32(stats.error_returns);
+            serial_write(b" timeouts=");
+            serial_write_u32(stats.timeouts);
             serial_write(b"\r\n");
             exit_qemu(0x11);
         }
     }
+}
+
+#[cfg(northstar_ata_pio_test)]
+fn ata_test_irq_evidence(
+    expected_waits: u32,
+    expected_successes: u32,
+    expected_errors: u32,
+    minimum_entries: u32,
+) {
+    let stats = ata_pio::irq_stats();
+    if stats.waits != expected_waits
+        || stats.wait_successes != expected_successes
+        || stats.error_returns != expected_errors
+        || stats.timeouts != 0
+        || stats.entries < minimum_entries
+        || (expected_waits == 0 && stats.entries != 0)
+    {
+        ata_test_fail(b"irq_completion_counters");
+    }
+    serial_write(b"NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=");
+    serial_write_u32(stats.entries);
+    serial_write(b" waits=");
+    serial_write_u32(stats.waits);
+    serial_write(b" success=");
+    serial_write_u32(stats.wait_successes);
+    serial_write(b" errors=");
+    serial_write_u32(stats.error_returns);
+    serial_write(b" timeouts=");
+    serial_write_u32(stats.timeouts);
+    serial_write(b"\r\n");
 }
 
 #[cfg(northstar_ata_pio_test)]
@@ -8479,8 +8545,23 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
             ata_test_range_rejection(info);
             let expected = ata_test_pattern();
             if let Err(error) = ata_pio::write_sector(ATA_TEST_LBA, &expected) {
+                let stats = ata_pio::irq_stats();
                 serial_write(b"NORTHSTAR_ATA_TEST_FAIL write=");
                 serial_write(error.as_str().as_bytes());
+                if let AtaError::Timeout(phase) = error {
+                    serial_write(b" phase=");
+                    serial_write(phase.as_str().as_bytes());
+                }
+                serial_write(b" irq_entries=");
+                serial_write_u32(stats.entries);
+                serial_write(b" waits=");
+                serial_write_u32(stats.waits);
+                serial_write(b" success=");
+                serial_write_u32(stats.wait_successes);
+                serial_write(b" errors=");
+                serial_write_u32(stats.error_returns);
+                serial_write(b" timeouts=");
+                serial_write_u32(stats.timeouts);
                 serial_write(b"\r\n");
                 exit_qemu(0x11);
             }
@@ -8494,9 +8575,10 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
             if actual != expected {
                 ata_test_fail(b"read_after_write_mismatch");
             }
+            ata_test_irq_evidence(4, 4, 0, 4);
             serial_write(b"NORTHSTAR_ATA_WRITE_READ_OK lba=42 sectors=");
             serial_write_u32(info.sector_count);
-            serial_write(b" pio_words=256 flush_cache=1 verified=1\r\n");
+            serial_write(b" protocol=pio_irq irq=14 words=256 flush_cache_irq=1 verified=1\r\n");
             serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=write\r\n");
             exit_qemu(0x10)
         }
@@ -8513,12 +8595,14 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
             if actual != ata_test_pattern() {
                 ata_test_fail(b"cold_restart_data_mismatch");
             }
+            ata_test_irq_evidence(2, 2, 0, 2);
             serial_write(b"NORTHSTAR_ATA_PERSISTENCE_OK phase=cold_restart lba=42 read_only=1 data_match=1\r\n");
             serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=verify\r\n");
             exit_qemu(0x10)
         }
         "no_device" => match probe {
             Err(AtaError::NoDevice) => {
+                ata_test_irq_evidence(0, 0, 0, 0);
                 serial_write(b"NORTHSTAR_ATA_NO_DEVICE_OK probe=bounded_absent_status\r\n");
                 serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=no_device\r\n");
                 exit_qemu(0x10)
@@ -8532,6 +8616,7 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
             }
             match ata_pio::issue_invalid_command_for_test() {
                 Err(AtaError::DeviceError { status, error }) => {
+                    ata_test_irq_evidence(2, 1, 1, 2);
                     serial_write(b"NORTHSTAR_ATA_DEVICE_ERROR_OK reason=invalid_command status=");
                     serial_write_hex(status as u64);
                     serial_write(b" error=");
@@ -8541,6 +8626,7 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
                     exit_qemu(0x10)
                 }
                 Err(AtaError::DeviceFault { status }) => {
+                    ata_test_irq_evidence(2, 1, 1, 2);
                     serial_write(
                         b"NORTHSTAR_ATA_DEVICE_ERROR_OK reason=invalid_command device_fault=",
                     );
@@ -8635,12 +8721,20 @@ extern "C" fn kernel_main() -> ! {
         cfg!(northstar_fat16_boot) && matches!(e1000_result.as_ref(), Ok(Some(_)));
     #[cfg(northstar_fat16_boot)]
     os_network::initialize(&e1000_result);
+    #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+    {
+        // FAT16's first sector read precedes task/TSS setup; vector 46 and IRQ14
+        // must already be live before ATA IDENTIFY is issued.
+        unsafe { asm!("cli", options(nomem, nostack)) };
+        install_idt();
+        initialize_pic_pit(false, false, None, true);
+    }
     #[cfg(northstar_e1000_test)]
     {
         if let Some(irq_line) = e1000::interrupt_line() {
             install_e1000_test_idt(irq_line);
         }
-        initialize_pic_pit(false, false, e1000::interrupt_line());
+        initialize_pic_pit(false, false, e1000::interrupt_line(), false);
         if let Ok(Some(info)) = e1000_result {
             if let Err(error) = e1000::enable_interrupts() {
                 serial_write(b"NORTHSTAR_E1000_IRQ_ENABLE_FAIL reason=");
@@ -8847,6 +8941,7 @@ extern "C" fn kernel_main() -> ! {
             || network_timer_enabled,
         cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
         e1000::interrupt_line(),
+        true,
     );
     if let Ok(Some(info)) = e1000_result {
         if let Err(error) = e1000::enable_interrupts() {
