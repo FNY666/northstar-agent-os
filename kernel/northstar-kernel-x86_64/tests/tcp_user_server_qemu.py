@@ -52,6 +52,61 @@ def assert_chunked_stream(output: bytes, side: str) -> None:
         )
 
 
+def assert_congestion_growth(output: bytes, side: str) -> None:
+    records = [
+        record for record in tcp_pair.parse_congestion_records(output)
+        if (record["remote_port"] == 8088 if side == "client"
+            else record["local_port"] == 8088)
+    ]
+    flows: dict[tuple[int, int], list[dict]] = {}
+    for record in records:
+        flows.setdefault((record["local_port"], record["remote_port"]), []).append(record)
+    if len(flows) != 2:
+        raise RuntimeError(
+            f"{side} did not expose exactly two 8192-byte TCP flows in cwnd audit: "
+            f"{list(flows)!r}"
+        )
+    long_streams = 0
+    for flow, flow_records in flows.items():
+        new_data = [record for record in flow_records if record["event"] == "new_data"]
+        data_bytes = sum(record["bytes"] for record in new_data)
+        if not new_data or data_bytes > 8192:
+            raise RuntimeError(
+                f"{side} flow={flow} cwnd audit found an empty or oversized stream: "
+                f"new_data={new_data!r}"
+            )
+        initial = [record for record in flow_records if record["event"] == "init"]
+        if len(initial) != 1 or initial[0]["cwnd"] != 640:
+            raise RuntimeError(
+                f"{side} flow={flow} did not begin with RFC 6928 IW10: {initial!r}"
+            )
+        if flow_records.index(initial[0]) > flow_records.index(new_data[0]):
+            raise RuntimeError(f"{side} flow={flow} sent data before recording initial IW10")
+        if new_data[0]["cwnd"] < 640:
+            raise RuntimeError(f"{side} flow={flow} reduced cwnd before its first send: {new_data[0]!r}")
+        for record in new_data:
+            if (not 0 < record["bytes"] <= 64
+                    or record["flight"] > record["cwnd"]
+                    or record["flight"] > 16 * 64):
+                raise RuntimeError(
+                    f"{side} flow={flow} violated MSS, cwnd, or fixed SendWindow bounds: {record!r}"
+                )
+        if data_bytes == 8192:
+            long_streams += 1
+            if len(new_data) != 128:
+                raise RuntimeError(
+                    f"{side} flow={flow} split its 8 KiB stream outside 128 MSS64 segments: "
+                    f"{len(new_data)}"
+                )
+            if max(record["cwnd"] for record in flow_records) <= 640:
+                raise RuntimeError(
+                    f"{side} flow={flow} did not grow cwnd beyond IW10 over its 8 KiB stream: "
+                    f"{flow_records[-8:]!r}"
+                )
+    if long_streams != 1:
+        raise RuntimeError(f"{side} expected exactly one audited 8 KiB stream, got {long_streams}")
+
+
 def wait_time_wait_ack(relay, duplicate_index: int, duplicate: dict, timeout: float = 3):
     expected_sequence = duplicate["acknowledgement"]
     expected_acknowledgement = (
@@ -309,6 +364,8 @@ def main() -> None:
         )
         assert_chunked_stream(server_output, "server")
         assert_chunked_stream(peer_output, "peer")
+        assert_congestion_growth(server_output, "server")
+        assert_congestion_growth(peer_output, "client")
         contains(peer_output, b"NORTHSTAR_NET_TCP_FAILURE phase=user_handshake reason=refused", "client refusal from unbound port")
         if b"NORTHSTAR_CPL3_TCP_SERVER_FAIL" in server_output or b"NORTHSTAR_CPL3_TCP_PEER_FAIL" in peer_output:
             raise RuntimeError("CPL3 TCP QEMU guest reported a user ELF failure")
@@ -317,6 +374,7 @@ def main() -> None:
         print("PASS: BIOS/FAT16 loaded the OS_ROOT server INIT.ELF and independent peer INIT.ELF under the default QMP/PS2 path")
         print("PASS: CPL3 OS_ROOT server bound/listened/accepted; local-address/port/backlog/forged-handle/overflow and task-exit cleanup checks passed")
         print("PASS: independent Northstar QEMU client observed refusal on port 8089, recovered the slot, held two concurrent sockets, and verified an exact 8192-byte echo with 512-byte receive copies and 128 MSS64 segments")
+        print("PASS: both CPL3 endpoints began each flow at IW10, grew cwnd across 8 KiB, and never emitted new data beyond cwnd or the fixed 16-segment send window")
         print(
             "PASS: TIME_WAIT emitted exact checksum-valid cumulative ACKs for duplicate data-plus-FIN; "
             "the second replay remained acknowledged after the original short expiry, proving timer extension"

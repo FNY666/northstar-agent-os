@@ -47,8 +47,30 @@ pub struct Segment<'a> {
 
 pub const SEND_WINDOW_SEGMENTS: usize = 16;
 pub const SEND_WINDOW_BYTES: usize = SEND_WINDOW_SEGMENTS * MSS_BYTES;
-const SERIAL_HALF_RANGE: u32 = 1 << 31;
 
+const fn min_usize(left: usize, right: usize) -> usize {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+const fn max_usize(left: usize, right: usize) -> usize {
+    if left > right {
+        left
+    } else {
+        right
+    }
+}
+
+/// RFC 6928's IW10 proposal, bounded by the standard formula and this MSS.
+pub const INITIAL_CONGESTION_WINDOW_BYTES: usize =
+    min_usize(10 * MSS_BYTES, max_usize(2 * MSS_BYTES, 14_600));
+/// No scaling option is negotiated, so congestion state is bounded by the
+/// largest peer window representable by the TCP header.
+pub const MAX_CONGESTION_WINDOW_BYTES: usize = u16::MAX as usize;
+const SERIAL_HALF_RANGE: u32 = 1 << 31;
 /// RFC 9293 recommends starting persist after one RTO and exponentially
 /// backing off; cap at eight RTOs to retain bounded probe cadence.
 pub const PERSIST_INITIAL_POLL_LIMIT: u32 = RETRY_POLL_LIMIT;
@@ -224,6 +246,39 @@ impl SendWindow {
         self.peak_bytes
     }
 
+    pub fn data_bytes_in_flight(&self) -> usize {
+        self.segments[..self.length]
+            .iter()
+            .flatten()
+            .map(|segment| segment.length)
+            .sum()
+    }
+
+    /// Count acknowledged payload bytes, excluding SYN/FIN sequence space.
+    pub fn acknowledged_data_bytes(
+        &self,
+        acknowledgement: u32,
+        send_unacknowledged: u32,
+        send_next: u32,
+    ) -> Option<u32> {
+        let mut remaining =
+            Self::acknowledgement_advance(acknowledgement, send_unacknowledged, send_next)?
+                as usize;
+        let mut data_bytes = 0usize;
+        for segment in self.segments[..self.length].iter().flatten() {
+            if remaining == 0 {
+                break;
+            }
+            let consumed = remaining.min(segment.sequence_length());
+            let data_consumed = consumed
+                .saturating_sub(usize::from(segment.flags & SYN != 0))
+                .min(segment.length);
+            data_bytes += data_consumed;
+            remaining -= consumed;
+        }
+        (remaining == 0).then_some(data_bytes as u32)
+    }
+
     pub fn segment(&self, index: usize) -> Option<OutboundSegment> {
         if index >= self.length {
             return None;
@@ -349,6 +404,124 @@ impl SendWindow {
     }
 }
 
+/// Reno/NewReno congestion state. The congestion window follows the peer's
+/// advertised window, while the fixed SendWindow remains an independent memory
+/// bound. Congestion-avoidance increments use Q32 fractional credit so growth
+/// does not stall when SMSS*SMSS/cwnd is below one byte.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CongestionControl {
+    congestion_window: usize,
+    slow_start_threshold: usize,
+    congestion_avoidance_credit: u64,
+}
+
+impl CongestionControl {
+    pub const fn new() -> Self {
+        Self {
+            congestion_window: INITIAL_CONGESTION_WINDOW_BYTES,
+            slow_start_threshold: MAX_CONGESTION_WINDOW_BYTES,
+            congestion_avoidance_credit: 0,
+        }
+    }
+
+    pub const fn congestion_window(&self) -> usize {
+        self.congestion_window
+    }
+
+    pub const fn slow_start_threshold(&self) -> usize {
+        self.slow_start_threshold
+    }
+
+    pub const fn in_slow_start(&self) -> bool {
+        self.congestion_window < self.slow_start_threshold
+    }
+
+    pub const fn available_bytes(&self, flight_size: usize) -> usize {
+        self.congestion_window.saturating_sub(flight_size)
+    }
+
+    /// Apply RFC 5681 growth for an ACK that advances over payload data.
+    pub fn acknowledge_new_data(&mut self, acknowledged_data_bytes: u32) -> bool {
+        if acknowledged_data_bytes == 0 || self.congestion_window >= MAX_CONGESTION_WINDOW_BYTES {
+            self.congestion_avoidance_credit = 0;
+            return false;
+        }
+        let previous = self.congestion_window;
+        if self.in_slow_start() {
+            self.congestion_window = self
+                .congestion_window
+                .saturating_add((acknowledged_data_bytes as usize).min(MSS_BYTES))
+                .min(MAX_CONGESTION_WINDOW_BYTES);
+            self.congestion_avoidance_credit = 0;
+        } else {
+            let numerator = ((MSS_BYTES * MSS_BYTES) as u64) << 32;
+            let increment = numerator / self.congestion_window as u64;
+            let credit = self.congestion_avoidance_credit.saturating_add(increment);
+            let whole_bytes = (credit >> 32) as usize;
+            self.congestion_avoidance_credit = credit & 0xffff_ffff;
+            self.congestion_window = self
+                .congestion_window
+                .saturating_add(whole_bytes)
+                .min(MAX_CONGESTION_WINDOW_BYTES);
+        }
+        self.congestion_window != previous
+    }
+
+    /// Enter RFC 5681 fast recovery after the third duplicate ACK.
+    pub fn enter_fast_recovery(&mut self, flight_size: usize) {
+        self.slow_start_threshold = (flight_size / 2)
+            .max(2 * MSS_BYTES)
+            .min(MAX_CONGESTION_WINDOW_BYTES);
+        self.congestion_window = self
+            .slow_start_threshold
+            .saturating_add(3 * MSS_BYTES)
+            .min(MAX_CONGESTION_WINDOW_BYTES);
+        self.congestion_avoidance_credit = 0;
+    }
+
+    /// Inflate cwnd by one SMSS for each additional duplicate ACK.
+    pub fn acknowledge_duplicate_in_recovery(&mut self) {
+        self.congestion_window = self
+            .congestion_window
+            .saturating_add(MSS_BYTES)
+            .min(MAX_CONGESTION_WINDOW_BYTES);
+    }
+
+    /// NewReno partial-ACK deflation, including one SMSS after at least one
+    /// complete SMSS has left the network.
+    pub fn acknowledge_partial_recovery(&mut self, acknowledged_data_bytes: u32) {
+        let acknowledged = acknowledged_data_bytes as usize;
+        self.congestion_window = self
+            .congestion_window
+            .saturating_sub(acknowledged)
+            .saturating_add(if acknowledged >= MSS_BYTES {
+                MSS_BYTES
+            } else {
+                0
+            })
+            .min(MAX_CONGESTION_WINDOW_BYTES);
+        self.congestion_avoidance_credit = 0;
+    }
+
+    /// NewReno's flight-aware full-recovery deflation avoids a post-recovery burst.
+    pub fn complete_recovery(&mut self, flight_size: usize) {
+        self.congestion_window = self
+            .slow_start_threshold
+            .min(flight_size.max(MSS_BYTES).saturating_add(MSS_BYTES));
+        self.congestion_avoidance_credit = 0;
+    }
+
+    /// RFC 5681 timeout response: compute ssthresh from FlightSize and restart
+    /// with a one-SMSS loss window. Retransmission itself remains a separate path.
+    pub fn retransmission_timeout(&mut self, flight_size: usize) {
+        self.slow_start_threshold = (flight_size / 2)
+            .max(2 * MSS_BYTES)
+            .min(MAX_CONGESTION_WINDOW_BYTES);
+        self.congestion_window = MSS_BYTES;
+        self.congestion_avoidance_credit = 0;
+    }
+}
+
 pub const FAST_RETRANSMIT_DUP_ACK_THRESHOLD: u8 = 3;
 
 /// Per-connection bookkeeping for bounded fast recovery through one saved send edge.
@@ -359,6 +532,7 @@ pub struct FastRetransmit {
     duplicate_ack_count: u8,
     triggered: bool,
     recovery_point: Option<u32>,
+    timeout_recovery_point: Option<u32>,
 }
 
 impl FastRetransmit {
@@ -369,6 +543,7 @@ impl FastRetransmit {
             duplicate_ack_count: 0,
             triggered: false,
             recovery_point: None,
+            timeout_recovery_point: None,
         }
     }
 
@@ -379,6 +554,44 @@ impl FastRetransmit {
         self.duplicate_ack_count = 0;
         self.triggered = false;
         self.recovery_point = None;
+        self.timeout_recovery_point = None;
+    }
+
+    /// Leave fast recovery after RTO while suppressing duplicate-ACK recovery
+    /// until an ACK covers data sent beyond the saved timeout edge.
+    pub fn record_timeout(
+        &mut self,
+        acknowledgement: u32,
+        advertised_window: u16,
+        recovery_point: u32,
+    ) {
+        self.previous_acknowledgement = Some(acknowledgement);
+        self.previous_window = advertised_window;
+        self.duplicate_ack_count = 0;
+        self.triggered = false;
+        self.recovery_point = None;
+        self.timeout_recovery_point = Some(recovery_point);
+    }
+
+    pub fn is_duplicate_ack_in_recovery(
+        &self,
+        acknowledgement: u32,
+        send_unacknowledged: u32,
+        send_next: u32,
+        flags: u8,
+        payload_length: usize,
+        advertised_window: u16,
+        oldest_segment_has_data: bool,
+    ) -> bool {
+        self.in_recovery()
+            && acknowledgement == send_unacknowledged
+            && send_next != send_unacknowledged
+            && flags == ACK
+            && payload_length == 0
+            && advertised_window != 0
+            && oldest_segment_has_data
+            && self.previous_acknowledgement == Some(acknowledgement)
+            && self.previous_window == advertised_window
     }
 
     pub const fn duplicate_ack_count(&self) -> u8 {
@@ -415,6 +628,20 @@ impl FastRetransmit {
         else {
             return false;
         };
+
+        if let Some(timeout_recovery_point) = self.timeout_recovery_point {
+            let covers_new_data = acknowledgement != timeout_recovery_point
+                && acknowledgement.wrapping_sub(timeout_recovery_point) < SERIAL_HALF_RANGE;
+            if covers_new_data {
+                self.reset_baseline(acknowledgement, advertised_window);
+            } else {
+                self.previous_acknowledgement = Some(acknowledgement);
+                self.previous_window = advertised_window;
+                self.duplicate_ack_count = 0;
+                self.triggered = false;
+                return false;
+            }
+        }
 
         if let Some(recovery_point) = self.recovery_point {
             if advance == 0 {
@@ -829,6 +1056,67 @@ mod tests {
     const SERVER: [u8; 4] = [192, 0, 2, 2];
 
     #[test]
+    fn congestion_control_uses_iw10_slow_start_and_fractional_avoidance() {
+        let mut congestion = CongestionControl::new();
+        assert_eq!(congestion.congestion_window(), 640);
+        assert_eq!(
+            congestion.slow_start_threshold(),
+            MAX_CONGESTION_WINDOW_BYTES
+        );
+        assert_eq!(congestion.available_bytes(600), 40);
+        assert_eq!(congestion.available_bytes(641), 0);
+        assert!(congestion.in_slow_start());
+        assert!(congestion.acknowledge_new_data(32));
+        assert_eq!(congestion.congestion_window(), 672);
+        assert!(!congestion.acknowledge_new_data(0));
+
+        congestion.congestion_window = 8192;
+        congestion.slow_start_threshold = 4096;
+        assert!(!congestion.in_slow_start());
+        assert!(!congestion.acknowledge_new_data(MSS_BYTES as u32));
+        assert!(congestion.acknowledge_new_data(MSS_BYTES as u32));
+        assert_eq!(congestion.congestion_window(), 8193);
+
+        congestion.congestion_window = MAX_CONGESTION_WINDOW_BYTES - 4;
+        congestion.slow_start_threshold = MAX_CONGESTION_WINDOW_BYTES;
+        assert!(congestion.acknowledge_new_data(MSS_BYTES as u32));
+        assert_eq!(congestion.congestion_window(), MAX_CONGESTION_WINDOW_BYTES);
+    }
+
+    #[test]
+    fn congestion_control_halves_on_fast_recovery_and_deflates_partial_acks() {
+        let mut congestion = CongestionControl::new();
+        congestion.enter_fast_recovery(512);
+        assert_eq!(congestion.slow_start_threshold(), 256);
+        assert_eq!(congestion.congestion_window(), 448);
+
+        congestion.acknowledge_duplicate_in_recovery();
+        assert_eq!(congestion.congestion_window(), 512);
+        congestion.acknowledge_partial_recovery(64);
+        assert_eq!(congestion.congestion_window(), 512);
+        congestion.acknowledge_partial_recovery(32);
+        assert_eq!(congestion.congestion_window(), 480);
+        congestion.acknowledge_partial_recovery(128);
+        assert_eq!(congestion.congestion_window(), 416);
+        congestion.complete_recovery(0);
+        assert_eq!(congestion.congestion_window(), 128);
+    }
+
+    #[test]
+    fn congestion_control_timeout_uses_flight_size_and_one_mss_loss_window() {
+        let mut congestion = CongestionControl::new();
+        congestion.retransmission_timeout(640);
+        assert_eq!(congestion.slow_start_threshold(), 320);
+        assert_eq!(congestion.congestion_window(), MSS_BYTES);
+        assert!(congestion.acknowledge_new_data(MSS_BYTES as u32));
+        assert_eq!(congestion.congestion_window(), 2 * MSS_BYTES);
+
+        congestion.retransmission_timeout(1);
+        assert_eq!(congestion.slow_start_threshold(), 2 * MSS_BYTES);
+        assert_eq!(congestion.congestion_window(), MSS_BYTES);
+    }
+
+    #[test]
     fn send_window_is_fixed_capacity_and_cumulative_ack_frees_slots() {
         let mut window = SendWindow::new();
         let payload = [0x5a; MSS_BYTES];
@@ -916,6 +1204,8 @@ mod tests {
         let mut window = SendWindow::new();
         window.queue(10, SYN, &[]).unwrap();
         assert_eq!(window.segment(0).unwrap().sequence_length(), 1);
+        assert_eq!(window.data_bytes_in_flight(), 0);
+        assert_eq!(window.acknowledged_data_bytes(11, 10, 11), Some(0));
         assert_eq!(
             window.acknowledge(11, 10, 11).unwrap().acknowledged_flags,
             SYN
@@ -923,11 +1213,14 @@ mod tests {
         window.queue(11, ACK | PSH, b"hello").unwrap();
         window.queue(16, FIN | ACK, &[]).unwrap();
         assert_eq!(window.segment(1).unwrap().sequence_length(), 1);
+        assert_eq!(window.data_bytes_in_flight(), 5);
+        assert_eq!(window.acknowledged_data_bytes(16, 11, 17), Some(5));
 
         let data_ack = window.acknowledge(16, 11, 17).unwrap();
         assert_eq!(data_ack.advanced, 5);
         assert_eq!(data_ack.acknowledged_flags, ACK | PSH);
         assert_eq!(window.len(), 1);
+        assert_eq!(window.acknowledged_data_bytes(17, 16, 17), Some(0));
         let fin_ack = window.acknowledge(17, 16, 17).unwrap();
         assert_eq!(fin_ack.acknowledged_flags, FIN | ACK);
         assert!(window.is_empty());
@@ -947,6 +1240,26 @@ mod tests {
             FAST_RETRANSMIT_DUP_ACK_THRESHOLD
         );
         assert!(recovery.triggered());
+        assert!(recovery.is_duplicate_ack_in_recovery(100, 100, 356, ACK, 0, 64, true));
+        assert!(!recovery.is_duplicate_ack_in_recovery(100, 100, 356, ACK, 0, 32, true));
+    }
+
+    #[test]
+    fn fast_retransmit_suppresses_duplicate_acks_until_data_passes_rto_edge() {
+        let mut recovery = FastRetransmit::new();
+        recovery.record_timeout(100, 64, 356);
+        for _ in 0..6 {
+            assert!(!recovery.observe_ack(100, 100, 420, ACK, 0, 64, true));
+        }
+        assert_eq!(recovery.duplicate_ack_count(), 0);
+        assert!(!recovery.in_recovery());
+
+        // ACK 356 covers the old flight but not bytes sent after its saved edge.
+        assert!(!recovery.observe_ack(356, 100, 420, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(357, 356, 420, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(357, 357, 613, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(357, 357, 613, ACK, 0, 64, true));
+        assert!(recovery.observe_ack(357, 357, 613, ACK, 0, 64, true));
     }
 
     #[test]

@@ -1379,6 +1379,96 @@ def assert_partial_ack_progress(relay: EthernetRelay, sending_side: int, port: i
         raise RuntimeError("injected partial ACK did not trim the original ACK boundary")
 
 
+CONGESTION_AUDIT = re.compile(
+    rb"NORTHSTAR_NET_TCP_CWND side=(?P<side>client|server)"
+    rb"(?: slot=(?P<slot>\d+))? local_port=(?P<local_port>\d+)"
+    rb" remote_port=(?P<remote_port>\d+) event=(?P<event>[a-z_]+)"
+    rb" cwnd=(?P<cwnd>\d+) ssthresh=(?P<ssthresh>\d+)"
+    rb" flight=(?P<flight>\d+) bytes=(?P<bytes>\d+)"
+)
+INITIAL_CWND_BYTES = 640
+MAX_FLIGHT_BYTES = 16 * 64
+
+
+def parse_congestion_records(output: bytes):
+    return [
+        {
+            key: (value.decode() if key in ("side", "event") and value is not None
+                  else int(value) if value is not None else None)
+            for key, value in match.groupdict().items()
+        }
+        for match in CONGESTION_AUDIT.finditer(output)
+    ]
+
+
+def assert_congestion_audit(output: bytes, side: str, port: int, *,
+                            require_fast_recovery: bool = False,
+                            partial_ack_count: int | None = None,
+                            require_timeout: bool = False):
+    records = [
+        record for record in parse_congestion_records(output)
+        if record["side"] == side
+        and (record["remote_port"] == port if side == "client"
+             else record["local_port"] == port)
+    ]
+    new_data = [record for record in records if record["event"] == "new_data"]
+    if not new_data:
+        raise RuntimeError(f"{side} port={port} emitted no auditable new-data cwnd records")
+    initial = [record for record in records if record["event"] == "init"]
+    if len(initial) != 1 or initial[0]["cwnd"] != INITIAL_CWND_BYTES:
+        raise RuntimeError(
+            f"{side} port={port} handshake did not retain RFC 6928 IW10: {initial!r}"
+        )
+    if records.index(initial[0]) > records.index(new_data[0]):
+        raise RuntimeError(f"{side} port={port} sent data before its IW10 handshake audit")
+    if new_data[0]["cwnd"] < INITIAL_CWND_BYTES:
+        raise RuntimeError(
+            f"{side} port={port} reduced cwnd below IW10 before its first data send: {new_data[0]!r}"
+        )
+    for record in new_data:
+        if not 0 < record["bytes"] <= 64:
+            raise RuntimeError(f"{side} emitted a new-data segment outside MSS64: {record!r}")
+        if record["flight"] > record["cwnd"]:
+            raise RuntimeError(
+                f"{side} sent new data while FlightSize exceeded cwnd: {record!r}"
+            )
+        if record["flight"] > MAX_FLIGHT_BYTES:
+            raise RuntimeError(f"{side} exceeded fixed 16-segment SendWindow: {record!r}")
+
+    fast_recovery = [record for record in records if record["event"] == "fast_retransmit"]
+    if require_fast_recovery:
+        if len(fast_recovery) != 1:
+            raise RuntimeError(
+                f"{side} expected exactly one fast-recovery cwnd transition, got {fast_recovery!r}"
+            )
+        record = fast_recovery[0]
+        expected_threshold = max(record["flight"] // 2, 2 * 64)
+        if (record["ssthresh"] != expected_threshold
+                or record["cwnd"] != expected_threshold + 3 * 64):
+            raise RuntimeError(
+                f"{side} fast recovery did not use FlightSize/2 and NewReno inflation: {record!r}"
+            )
+        if sum(item["event"] == "recovery_complete" for item in records) != 1:
+            raise RuntimeError(f"{side} did not log exactly one full recovery ACK: {records!r}")
+    if partial_ack_count is not None:
+        partial = [record for record in records if record["event"] == "partial_ack"]
+        if len(partial) != partial_ack_count:
+            raise RuntimeError(
+                f"{side} partial-ACK cwnd transitions={partial!r}, expected {partial_ack_count}"
+            )
+    if require_timeout:
+        timeouts = [record for record in records if record["event"] == "rto"]
+        if len(timeouts) != 1:
+            raise RuntimeError(f"{side} expected one RTO congestion response, got {timeouts!r}")
+        record = timeouts[0]
+        if (record["cwnd"] != 64
+                or record["ssthresh"] != max(record["flight"] // 2, 2 * 64)):
+            raise RuntimeError(f"{side} RTO did not collapse cwnd to one MSS: {record!r}")
+        if fast_recovery:
+            raise RuntimeError(f"{side} entered fast recovery after its RTO event: {fast_recovery!r}")
+    return records
+
+
 def assert_sequence_wrap(relay: EthernetRelay, sending_side: int, port: int,
                          expected_length: int, *, as_client: bool):
     with relay.lock:
@@ -1822,6 +1912,29 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
     )
     client_output = client_output[client_output_start:]
     server_output = server_output[server_output_start:]
+    client_is_recovery_sender = drop_side == client_side and (
+        fast_retransmit_data or bool(recovery_offsets)
+    )
+    server_is_recovery_sender = drop_side == server_side and (
+        fast_retransmit_data or bool(recovery_offsets)
+    )
+    assert_congestion_audit(
+        client_output,
+        "client",
+        port,
+        require_fast_recovery=client_is_recovery_sender,
+        partial_ack_count=(len(recovery_offsets) - 1
+                           if recovery_offsets and drop_side == client_side else None),
+        require_timeout=drop_data and drop_side == client_side,
+    )
+    assert_congestion_audit(
+        server_output,
+        "server",
+        port,
+        require_fast_recovery=server_is_recovery_sender,
+        partial_ack_count=(len(recovery_offsets) - 1
+                           if recovery_offsets and drop_side == server_side else None),
+    )
     expected = str(len(payload)).encode()
     assert_contains(client_output, b"NORTHSTAR_NET_TCP_CONNECTED state=established", "Northstar TCP client handshake")
     client_chunk = min(64, advertised_window or 64)

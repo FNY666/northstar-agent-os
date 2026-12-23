@@ -197,7 +197,7 @@ enum TcpFailure {
 /// One kernel-owned client connection. It is used only by the authorized OS_ROOT
 /// shell syscall; user memory is copied into these fixed buffers and never retained.
 #[derive(Clone, Copy)]
-struct TcpControlBlock {
+pub(super) struct TcpControlBlock {
     state: TcpState,
     server_side: bool,
     initial_sequence: u32,
@@ -216,6 +216,7 @@ struct TcpControlBlock {
     persist_probe_sequence: Option<u32>,
     send_window: tcp::SendWindow,
     fast_retransmit: tcp::FastRetransmit,
+    congestion: tcp::CongestionControl,
     pending: bool,
     pending_since: u32,
     retries: u8,
@@ -256,6 +257,7 @@ impl TcpControlBlock {
             persist_probe_sequence: None,
             send_window: tcp::SendWindow::new(),
             fast_retransmit: tcp::FastRetransmit::new(),
+            congestion: tcp::CongestionControl::new(),
             pending: false,
             pending_since: 0,
             retries: 0,
@@ -2502,6 +2504,61 @@ fn tcp_send_window_available(connection: &TcpControlBlock) -> usize {
     tcp::SEND_WINDOW_BYTES
         .saturating_sub(outstanding)
         .min((connection.peer_window as usize).saturating_sub(outstanding))
+        .min(connection.congestion.available_bytes(outstanding))
+}
+
+pub(super) fn tcp_send_segment_length(
+    connection: &TcpControlBlock,
+    available_bytes: usize,
+    remaining_bytes: usize,
+) -> usize {
+    let desired = tcp::MSS_BYTES.min(remaining_bytes);
+    if desired == 0 || available_bytes == 0 {
+        return 0;
+    }
+    if available_bytes >= desired {
+        return desired;
+    }
+    let outstanding = connection
+        .send_next
+        .wrapping_sub(connection.send_unacknowledged) as usize;
+    let fixed_available = tcp::SEND_WINDOW_BYTES.saturating_sub(outstanding);
+    let peer_available = (connection.peer_window as usize).saturating_sub(outstanding);
+    if fixed_available < desired || peer_available < desired {
+        available_bytes.min(desired)
+    } else {
+        0
+    }
+}
+
+pub(super) fn tcp_report_congestion(
+    side: &[u8],
+    slot: Option<usize>,
+    event: &[u8],
+    connection: &TcpControlBlock,
+    bytes: usize,
+) {
+    crate::serial_write(b"NORTHSTAR_NET_TCP_CWND side=");
+    crate::serial_write(side);
+    if let Some(slot) = slot {
+        crate::serial_write(b" slot=");
+        crate::serial_write_u32(slot as u32);
+    }
+    crate::serial_write(b" local_port=");
+    crate::serial_write_u32(connection.local_port as u32);
+    crate::serial_write(b" remote_port=");
+    crate::serial_write_u32(connection.remote_port as u32);
+    crate::serial_write(b" event=");
+    crate::serial_write(event);
+    crate::serial_write(b" cwnd=");
+    crate::serial_write_u32(connection.congestion.congestion_window() as u32);
+    crate::serial_write(b" ssthresh=");
+    crate::serial_write_u32(connection.congestion.slow_start_threshold() as u32);
+    crate::serial_write(b" flight=");
+    crate::serial_write_u32(connection.send_window.data_bytes_in_flight() as u32);
+    crate::serial_write(b" bytes=");
+    crate::serial_write_u32(bytes as u32);
+    crate::serial_write(b"\r\n");
 }
 
 fn tcp_send_stream(payload: &[u8]) -> Result<usize, TcpFailure> {
@@ -2592,9 +2649,15 @@ fn tcp_send_stream_inner(payload: &[u8], close_after_send: bool) -> Result<usize
             }
         }
         while offset < payload.len() && window_bytes != 0 && available_slots != 0 {
-            let length = tcp::MSS_BYTES
-                .min(window_bytes)
-                .min(payload.len().saturating_sub(offset));
+            let connection = unsafe { &*addr_of!(TCP_CONNECTION) };
+            let length = tcp_send_segment_length(
+                connection,
+                window_bytes,
+                payload.len().saturating_sub(offset),
+            );
+            if length == 0 {
+                break;
+            }
             let end = offset + length;
             let mut flags = tcp::ACK | if end == payload.len() { tcp::PSH } else { 0 };
             if close_after_send && end == payload.len() {
@@ -2612,6 +2675,8 @@ fn tcp_send_stream_inner(payload: &[u8], close_after_send: bool) -> Result<usize
             tcp_queue_pending(flags, &payload[offset..end])?;
             let index = unsafe { (*addr_of!(TCP_CONNECTION)).send_window.len() - 1 };
             tcp_send_window_segment(index)?;
+            let connection = unsafe { &*addr_of!(TCP_CONNECTION) };
+            tcp_report_congestion(b"client", None, b"new_data", connection, length);
             offset = end;
             segments += 1;
             available_slots -= 1;
@@ -2728,7 +2793,7 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
             connection.persist_timer.record_probe(connection.polls);
             connection.pending_since = connection.polls;
             let segment = connection.send_window.segment(0).unwrap();
-            Some((true, 0, segment.flags, segment.sequence, interval))
+            Some((true, 0, segment.flags, segment.sequence, interval, 0))
         } else if connection.pending
             && !persist_probe_outstanding
             && connection.polls.wrapping_sub(connection.pending_since) >= tcp::RETRY_POLL_LIMIT
@@ -2747,12 +2812,21 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
                 .send_window
                 .segment(0)
                 .map_or(connection.send_unacknowledged, |segment| segment.sequence);
-            Some((false, connection.retries, flags, sequence, 0))
+            let flight_size = connection.send_window.data_bytes_in_flight();
+            if flight_size != 0 {
+                connection.congestion.retransmission_timeout(flight_size);
+                connection.fast_retransmit.record_timeout(
+                    connection.send_unacknowledged,
+                    connection.peer_window,
+                    connection.send_next,
+                );
+            }
+            Some((false, connection.retries, flags, sequence, 0, flight_size))
         } else {
             None
         }
     };
-    if let Some((persist, retries, flags, sequence, interval)) = retry {
+    if let Some((persist, retries, flags, sequence, interval, flight_size)) = retry {
         if persist {
             crate::serial_write(b"NORTHSTAR_NET_TCP_PERSIST_PROBE side=client seq=");
             crate::serial_write_u32(sequence);
@@ -2766,6 +2840,10 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
             crate::serial_write(b" flags=");
             crate::serial_write_u32(flags as u32);
             crate::serial_write(b"\r\n");
+            if flight_size != 0 {
+                let connection = unsafe { &*addr_of!(TCP_CONNECTION) };
+                tcp_report_congestion(b"client", None, b"rto", connection, flight_size);
+            }
             tcp_send_pending()?;
         }
     }
@@ -3030,6 +3108,7 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
     let mut send_ack = false;
     let mut retransmit_fast = false;
     let mut retransmit_partial_ack = false;
+    let mut congestion_event: Option<(&'static [u8], usize)> = None;
     let mut drop_reason: Option<&'static [u8]> = None;
     unsafe {
         let connection = &mut *addr_of_mut!(TCP_CONNECTION);
@@ -3061,6 +3140,7 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                     .fast_retransmit
                     .reset_baseline(segment.acknowledgement, segment.window);
                 connection.state = TcpState::Established;
+                congestion_event = Some((b"init", 0));
                 send_ack = true;
             } else {
                 drop_reason = Some(b"handshake");
@@ -3120,6 +3200,30 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 .segment(0)
                 .map_or(false, |window_segment| window_segment.length != 0);
             let in_recovery = connection.fast_retransmit.in_recovery();
+            let duplicate_ack_in_recovery =
+                connection.fast_retransmit.is_duplicate_ack_in_recovery(
+                    segment.acknowledgement,
+                    connection.send_unacknowledged,
+                    connection.send_next,
+                    segment.flags,
+                    segment.payload.len(),
+                    connection.peer_window,
+                    oldest_segment_has_data,
+                );
+            let acknowledged_data_bytes = connection
+                .send_window
+                .acknowledged_data_bytes(
+                    segment.acknowledgement,
+                    connection.send_unacknowledged,
+                    connection.send_next,
+                )
+                .unwrap_or(0);
+            let acknowledgement_advanced =
+                segment.acknowledgement != connection.send_unacknowledged;
+            if duplicate_ack_in_recovery {
+                connection.congestion.acknowledge_duplicate_in_recovery();
+                congestion_event = Some((b"duplicate_ack", 0));
+            }
             if connection.fast_retransmit.observe_ack(
                 segment.acknowledgement,
                 connection.send_unacknowledged,
@@ -3134,10 +3238,13 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                     retransmit_partial_ack = true;
                 } else {
                     retransmit_fast = true;
+                    let flight_size = connection.send_window.data_bytes_in_flight();
+                    connection.congestion.enter_fast_recovery(flight_size);
+                    congestion_event = Some((b"fast_retransmit", flight_size));
                 }
             }
-            let acknowledged_flags = match tcp_apply_ack(connection, segment.acknowledgement) {
-                Ok(acknowledged) => Some(acknowledged.acknowledged_flags),
+            let acknowledged = match tcp_apply_ack(connection, segment.acknowledgement) {
+                Ok(acknowledged) => Some(acknowledged),
                 Err(_) => {
                     connection.failure = Some(TcpFailure::Protocol);
                     drop_reason = Some(b"acknowledgement_state");
@@ -3145,7 +3252,28 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                     None
                 }
             };
-            if let Some(acknowledged_flags) = acknowledged_flags {
+            if let Some(acknowledged) = acknowledged {
+                if acknowledgement_advanced {
+                    if in_recovery {
+                        if connection.fast_retransmit.in_recovery() {
+                            connection
+                                .congestion
+                                .acknowledge_partial_recovery(acknowledged_data_bytes);
+                            congestion_event =
+                                Some((b"partial_ack", acknowledged_data_bytes as usize));
+                        } else {
+                            let flight_size = connection.send_window.data_bytes_in_flight();
+                            connection.congestion.complete_recovery(flight_size);
+                            congestion_event = Some((b"recovery_complete", flight_size));
+                        }
+                    } else if connection
+                        .congestion
+                        .acknowledge_new_data(acknowledged_data_bytes)
+                    {
+                        congestion_event = Some((b"ack_growth", acknowledged_data_bytes as usize));
+                    }
+                }
+                let acknowledged_flags = acknowledged.acknowledged_flags;
                 if acknowledged_flags & tcp::FIN != 0 {
                     connection.state = match connection.state {
                         TcpState::FinWait1 if connection.peer_fin => TcpState::TimeWait,
@@ -3196,6 +3324,10 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
         crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=");
         crate::serial_write(reason);
         crate::serial_write(b"\r\n");
+    }
+    if let Some((event, bytes)) = congestion_event {
+        let connection = unsafe { &*addr_of!(TCP_CONNECTION) };
+        tcp_report_congestion(b"client", None, event, connection, bytes);
     }
     if retransmit_fast {
         crate::serial_write(b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT segment=oldest_unacknowledged\r\n");
