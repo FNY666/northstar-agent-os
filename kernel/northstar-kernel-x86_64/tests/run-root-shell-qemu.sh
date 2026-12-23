@@ -315,7 +315,7 @@ try:
     type_text("list\n")
     cursor, listing_output = wait_for(b"README.TXT", cursor)
     listing = listing_output[:cursor]
-    for name in (b"INIT.ELF", b"CHILD.ELF", b"HTTPGET.ELF", b"README.TXT", b"EMPTY.TXT"):
+    for name in (b"INIT.ELF", b"CHILD.ELF", b"HTTPGET.ELF", b"HTTPD.ELF", b"README.TXT", b"EMPTY.TXT"):
         if name not in listing:
             raise RuntimeError(f"default FAT16 root listing omitted {name!r}: {listing[-3000:]!r}")
     cursor, _ = wait_for(b"northstar# ", cursor)

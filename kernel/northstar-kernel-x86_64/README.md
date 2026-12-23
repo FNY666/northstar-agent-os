@@ -12,6 +12,8 @@
 
 `http-get URL` 启动 FAT16 根目录中的 `HTTPGET.ELF`，URL 参数最多 128 字节；客户端使用 HTTP/1.0 GET，响应头最多 256 字节、响应体最多 256 字节、完整响应最多 512 字节，并打印状态码和响应体。域名通过 DHCP 租约提供的 DNS 配置解析，IPv4 字面地址可直接连接。`tests/http_user_hostname_qemu.py` 的默认 shell QEMU 场景验证键盘命令、DHCP、DNS、TCP 请求和 FAT16 响应内容。
 
+默认 FAT16 根目录也包含 `HTTPD.ELF`；OS_ROOT shell 的 `http-serve`（不带参数）启动这个单请求只读 HTTP responder，完成一次 TCP 8088 请求后等待子任务退出并恢复 shell 提示符。内核只在 shell 启动该指定 ELF 时授予所需的服务端 TCP 能力；它不能调用 connect、DHCP 或 UDP，普通 shell 子任务也不会继承网络权限。服务端路径、协议与大小边界见 [`README.http-user-client.md`](README.http-user-client.md)。`tests/http_user_hostname_qemu.py` 的真实 QEMU 场景验证 shell 命令、精确 FAT16 文件响应、子进程回收和权限隔离。
+
 `NORTHSTAR_SERIAL_SHELL=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 可启用串口交互后端作兼容/诊断用途。VGA/PS/2 默认路径使用 set-1 扫描码、有界 64-byte 键盘队列及 640-byte 行编辑器；队列饱和会丢弃新字节并让当前行丢弃到 Enter 后恢复。
 
 旧的软盘 ELF 与双不可信任务 smoke 路径保留为显式兼容模式：`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/build.sh` 构建它，`NORTHSTAR_COMPAT_BUILD=1 ./kernel/northstar-kernel-x86_64/run-qemu.sh` 运行原 smoke 验收。兼容模式不包含 OS_ROOT shell 或 FAT16 启动逻辑。
@@ -49,6 +51,7 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-e1000-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-udp-user-api-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-user-dns-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-http-user-api-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-root-shell-network-qemu.sh
 ```
 

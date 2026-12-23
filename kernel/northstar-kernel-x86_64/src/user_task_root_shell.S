@@ -1011,12 +1011,12 @@ check_write_prefix:
 
 check_http_get_prefix:
     cmpq $8, %r12
-    jb check_run_prefix
+    jb check_http_serve_prefix
     leaq input_buffer(%rip), %rdi
     leaq http_get_literal(%rip), %rsi
     movq $8, %rcx
     repe cmpsb
-    jne check_run_prefix
+    jne check_http_serve_prefix
     cmpq $8, %r12
     je http_get_usage
     cmpb $' ', input_buffer+8(%rip)
@@ -1067,6 +1067,55 @@ http_get_launch_failed:
 http_get_wait_failed:
     leaq http_get_wait_error_text(%rip), %rdi
     movq $http_get_wait_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+
+check_http_serve_prefix:
+    cmpq $10, %r12
+    jb check_run_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq http_serve_literal(%rip), %rsi
+    movq $10, %rcx
+    repe cmpsb
+    jne check_run_prefix
+    cmpq $10, %r12
+    jne http_serve_usage
+    movq $13, %rax
+    leaq httpd_elf_path(%rip), %rdi
+    xorq %rsi, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    testq %rax, %rax
+    js http_serve_launch_failed
+    movq %rax, %r13
+    movq $14, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    js http_serve_wait_failed
+    movq %rax, %r14
+    leaq child_status_prefix(%rip), %rdi
+    movq $child_status_prefix_len, %rsi
+    call tty_write
+    movq %r14, %rax
+    call df_write_u64
+    leaq line_break(%rip), %rdi
+    movq $2, %rsi
+    call tty_write
+    jmp shell_prompt
+http_serve_usage:
+    leaq http_serve_usage_text(%rip), %rdi
+    movq $http_serve_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+http_serve_launch_failed:
+    leaq http_serve_launch_error_text(%rip), %rdi
+    movq $http_serve_launch_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+http_serve_wait_failed:
+    leaq http_serve_wait_error_text(%rip), %rdi
+    movq $http_serve_wait_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
 
@@ -2265,6 +2314,10 @@ http_get_literal:
     .ascii "http-get"
 httpget_elf_path:
     .asciz "/HTTPGET.ELF"
+http_serve_literal:
+    .ascii "http-serve"
+httpd_elf_path:
+    .asciz "/HTTPD.ELF"
 cp_literal:
     .ascii "cp"
 mkdir_literal:
@@ -2282,7 +2335,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], http-serve, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
 .set help_text_command_len, .-help_text
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
@@ -2291,6 +2344,7 @@ help_text_rest_1:
     .ascii "TCP echo is one OS_ROOT-only IPv4 byte-stream transaction (up to 512 bytes, MSS 64); no general sockets, congestion control, or IPv6.\r\n"
     .ascii "TCP serve accepts and echoes one OS_ROOT-only IPv4 connection (up to 512 bytes), then closes; no general sockets, congestion control, or IPv6.\r\n"
     .ascii "http-get fetches one bounded HTTP/1.0 response; bodies up to 256 bytes may be saved to a new FAT16 root file (never overwrite).\r\n"
+    .ascii "http-serve handles one read-only HTTP/1.0 request on TCP port 8088 from the FAT16 root, then exits; see README for request and response limits.\r\n"
 .set help_text_rest_1_len, .-help_text_rest_1
 help_text_rest_2:
     .ascii "touch creates a new empty FAT16 8.3 file in the root or an existing subdirectory; it never overwrites an existing file.\r\n"
@@ -2350,6 +2404,15 @@ http_get_launch_error_text:
 http_get_wait_error_text:
     .ascii "error: HTTPGET.ELF process wait failed\r\n"
 .set http_get_wait_error_text_len, .-http_get_wait_error_text
+http_serve_usage_text:
+    .ascii "usage: http-serve (starts one read-only HTTP/1.0 request responder on TCP port 8088)\r\n"
+.set http_serve_usage_text_len, .-http_serve_usage_text
+http_serve_launch_error_text:
+    .ascii "error: HTTPD.ELF could not be started\r\n"
+.set http_serve_launch_error_text_len, .-http_serve_launch_error_text
+http_serve_wait_error_text:
+    .ascii "error: HTTPD.ELF process wait failed\r\n"
+.set http_serve_wait_error_text_len, .-http_serve_wait_error_text
 append_too_large_text:
     .ascii "error: append exceeds FAT16 file limit; file unchanged\r\n"
 .set append_too_large_text_len, .-append_too_large_text

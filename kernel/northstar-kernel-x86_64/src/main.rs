@@ -352,6 +352,8 @@ struct RuntimeTask {
     cwd_len: u8,
     #[cfg(northstar_fat16_boot)]
     http_get_network_capability: bool,
+    #[cfg(northstar_fat16_boot)]
+    http_serve_network_capability: bool,
     fault_record: Option<UserFaultRecord>,
     owned_frames: OwnedFrames,
     mmap_state: MmapState,
@@ -388,6 +390,8 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     cwd_len: 0,
     #[cfg(northstar_fat16_boot)]
     http_get_network_capability: false,
+    #[cfg(northstar_fat16_boot)]
+    http_serve_network_capability: false,
     fault_record: None,
     owned_frames: EMPTY_OWNED_FRAMES,
     mmap_state: MmapState::empty(),
@@ -3669,6 +3673,8 @@ fn spawn_fat16_child(
         cwd_len: runtimes[parent_index].cwd_len,
         #[cfg(northstar_fat16_boot)]
         http_get_network_capability: parent_index == 0 && path.eq_ignore_ascii_case("HTTPGET.ELF"),
+        #[cfg(northstar_fat16_boot)]
+        http_serve_network_capability: parent_index == 0 && path.eq_ignore_ascii_case("HTTPD.ELF"),
         fault_record: None,
         owned_frames,
         mmap_state: MmapState::empty(),
@@ -4023,6 +4029,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                     northstar_brk_test
                 ))]
                 free_count_before_allocation: a_free_before,
+                #[cfg(northstar_fat16_boot)]
+                http_serve_network_capability: false,
             },
             RuntimeTask {
                 task_id: task_b,
@@ -4050,6 +4058,8 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                     northstar_brk_test
                 ))]
                 free_count_before_allocation: b_free_before,
+                #[cfg(northstar_fat16_boot)]
+                http_serve_network_capability: false,
             },
             EMPTY_RUNTIME_TASK,
         ]);
@@ -4281,6 +4291,8 @@ fn create_process_child(
         cwd_len: 0,
         #[cfg(northstar_fat16_boot)]
         http_get_network_capability: false,
+        #[cfg(northstar_fat16_boot)]
+        http_serve_network_capability: false,
         fault_record: None,
         owned_frames,
         mmap_state: MmapState::empty(),
@@ -6271,10 +6283,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_NET_TCP_SOCKET_CONNECT => {
-            if !os_root_principal_network_authorized(index, task_id) {
+            if !os_root_tcp_client_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
                 serial_write_u32(task_id);
-                serial_write(b" operation=connect reason=principal_not_os_root\r\n");
+                serial_write(b" operation=connect reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else if frame.rsi >> 16 != 0 {
                 frame.rax = ABI_INVALID_ARGUMENT as u64;
@@ -6289,10 +6303,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_NET_TCP_SOCKET_SEND => {
-            if !os_root_principal_network_authorized(index, task_id) {
+            if !os_root_tcp_stream_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
                 serial_write_u32(task_id);
-                serial_write(b" operation=send reason=principal_not_os_root\r\n");
+                serial_write(b" operation=send reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else if frame.rdx == 0 {
                 frame.rax = ABI_INVALID_ARGUMENT as u64;
@@ -6310,10 +6326,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_NET_TCP_SOCKET_RECV => {
-            if !os_root_principal_network_authorized(index, task_id) {
+            if !os_root_tcp_stream_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
                 serial_write_u32(task_id);
-                serial_write(b" operation=recv reason=principal_not_os_root\r\n");
+                serial_write(b" operation=recv reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else if frame.rdx as usize > tcp::MAX_STREAM_BYTES {
                 frame.rax = ABI_MESSAGE_TOO_LARGE as u64;
@@ -6372,10 +6390,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_NET_TCP_SOCKET_CLOSE => {
-            if !os_root_principal_network_authorized(index, task_id) {
+            if !os_root_tcp_stream_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
                 serial_write_u32(task_id);
-                serial_write(b" operation=close reason=principal_not_os_root\r\n");
+                serial_write(b" operation=close reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else {
                 frame.rax = os_network::tcp_socket_close(task_id, frame.rdi) as u64;
@@ -6384,10 +6404,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_NET_TCP_SOCKET_BIND => {
-            if !os_root_principal_network_authorized(index, task_id) {
+            if !os_root_tcp_server_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
                 serial_write_u32(task_id);
-                serial_write(b" operation=bind reason=principal_not_os_root\r\n");
+                serial_write(b" operation=bind reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else if frame.rdi >> 32 != 0 || frame.rsi >> 16 != 0 {
                 frame.rax = ABI_INVALID_ARGUMENT as u64;
@@ -6402,10 +6424,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_NET_TCP_SOCKET_LISTEN => {
-            if !os_root_principal_network_authorized(index, task_id) {
+            if !os_root_tcp_server_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
                 serial_write_u32(task_id);
-                serial_write(b" operation=listen reason=principal_not_os_root\r\n");
+                serial_write(b" operation=listen reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else {
                 frame.rax = os_network::tcp_socket_listen(task_id, frame.rdi, frame.rsi) as u64;
@@ -6414,10 +6438,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_NET_TCP_SOCKET_ACCEPT => {
-            if !os_root_principal_network_authorized(index, task_id) {
+            if !os_root_tcp_server_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
                 serial_write_u32(task_id);
-                serial_write(b" operation=accept reason=principal_not_os_root\r\n");
+                serial_write(b" operation=accept reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else {
                 frame.rax = os_network::tcp_socket_accept(task_id, frame.rdi) as u64;
@@ -6426,10 +6452,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_NET_TCP_SOCKET_CLOSE_LISTENER => {
-            if !os_root_principal_network_authorized(index, task_id) {
+            if !os_root_tcp_server_authorized(index, task_id) {
                 serial_write(b"NORTHSTAR_NET_TCP_USER_DENIED task=");
                 serial_write_u32(task_id);
-                serial_write(b" operation=close_listener reason=principal_not_os_root\r\n");
+                serial_write(b" operation=close_listener reason=");
+                serial_write(os_root_tcp_denial_reason(index, task_id));
+                serial_write(b"\r\n");
                 frame.rax = ABI_PERMISSION_DENIED as u64;
             } else {
                 frame.rax = os_network::tcp_socket_close_listener(task_id, frame.rdi) as u64;
@@ -6948,6 +6976,109 @@ fn os_root_http_get_network_authorized(index: usize, task_id: u32) -> bool {
 fn os_root_udp_api_authorized(index: usize, task_id: u32) -> bool {
     os_root_shell_network_authorized(index, task_id)
         || os_root_http_get_network_authorized(index, task_id)
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_http_serve_network_authorized(index: usize, task_id: u32) -> bool {
+    if index >= MAX_RUNTIME_TASKS {
+        return false;
+    }
+    let runtime = runtime_task(index);
+    let root_shell = runtime_task(0);
+    if runtime.task_id.get() != task_id
+        || runtime.cr3 == 0
+        || !runtime.dynamic_child
+        || !runtime.http_serve_network_capability
+        || root_shell.cr3 == 0
+    {
+        return false;
+    }
+    unsafe { kernel_mut() }
+        .task_record(runtime.task_id)
+        .is_some_and(|record| {
+            record.id.get() == task_id
+                && record.state == TaskState::Running
+                && record.principal_id == ROOT_PRINCIPAL_ID
+                && record.parent_task == Some(root_shell.task_id)
+        })
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_direct_network_authorized(index: usize, task_id: u32) -> bool {
+    os_root_principal_network_authorized(index, task_id) && !runtime_task(index).dynamic_child
+}
+
+#[cfg(all(northstar_fat16_boot, northstar_tcp_user_api_test))]
+fn os_root_tcp_user_api_test_child_authorized(index: usize, task_id: u32) -> bool {
+    if task_id != 4 || index >= MAX_RUNTIME_TASKS {
+        return false;
+    }
+    let runtime = runtime_task(index);
+    let root_shell = runtime_task(0);
+    if runtime.task_id.get() != task_id
+        || runtime.cr3 == 0
+        || !runtime.dynamic_child
+        || root_shell.cr3 == 0
+        || !os_root_shell_network_authorized(0, root_shell.task_id.get())
+    {
+        return false;
+    }
+    unsafe { kernel_mut() }
+        .task_record(runtime.task_id)
+        .is_some_and(|record| {
+            record.id.get() == task_id
+                && record.state == TaskState::Running
+                && record.principal_id == ROOT_PRINCIPAL_ID
+                && record.parent_task == Some(root_shell.task_id)
+        })
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_tcp_denial_reason(index: usize, task_id: u32) -> &'static [u8] {
+    if os_root_principal_network_authorized(index, task_id) {
+        b"capability_not_granted"
+    } else {
+        b"principal_not_os_root"
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_tcp_client_authorized(index: usize, task_id: u32) -> bool {
+    os_root_direct_network_authorized(index, task_id)
+        || os_root_http_get_network_authorized(index, task_id)
+        || {
+            #[cfg(northstar_tcp_user_api_test)]
+            {
+                os_root_tcp_user_api_test_child_authorized(index, task_id)
+            }
+            #[cfg(not(northstar_tcp_user_api_test))]
+            {
+                false
+            }
+        }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_tcp_server_authorized(index: usize, task_id: u32) -> bool {
+    os_root_direct_network_authorized(index, task_id)
+        || os_root_http_serve_network_authorized(index, task_id)
+}
+
+#[cfg(northstar_fat16_boot)]
+fn os_root_tcp_stream_authorized(index: usize, task_id: u32) -> bool {
+    os_root_direct_network_authorized(index, task_id)
+        || os_root_http_get_network_authorized(index, task_id)
+        || os_root_http_serve_network_authorized(index, task_id)
+        || {
+            #[cfg(northstar_tcp_user_api_test)]
+            {
+                os_root_tcp_user_api_test_child_authorized(index, task_id)
+            }
+            #[cfg(not(northstar_tcp_user_api_test))]
+            {
+                false
+            }
+        }
 }
 
 fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {

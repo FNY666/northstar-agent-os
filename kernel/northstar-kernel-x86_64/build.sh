@@ -214,6 +214,22 @@ if [ "$ROOT_SHELL_BUILD" = 1 ] && [ "${NORTHSTAR_USER_ELF+x}" != x ]; then
     "$HTTPGET_OBJ_DIR/user_dns_wire.o"
 fi
 
+HTTPD_ELF=
+if [ "$ROOT_SHELL_BUILD" = 1 ] && [ "${NORTHSTAR_USER_ELF+x}" != x ]; then
+  HTTPD_OBJ_DIR="$BUILD_DIR/httpd-objects"
+  HTTPD_ELF="$BUILD_DIR/northstar-httpd.elf"
+  if [ -n "${NORTHSTAR_HTTPD_ELF_OVERRIDE:-}" ]; then
+    cp "$NORTHSTAR_HTTPD_ELF_OVERRIDE" "$HTTPD_ELF"
+  else
+    mkdir -p "$HTTPD_OBJ_DIR"
+    HTTPD_FLAGS="-m64 -std=c11 -Wall -Wextra -Werror -Os -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -I$ROOT/src"
+    gcc $HTTPD_FLAGS -c "$ROOT/src/user_http_responder.c" -o "$HTTPD_OBJ_DIR/user_http_responder.o"
+    ld -m elf_x86_64 -s -z max-page-size=0x200 \
+      -T "$ROOT/user_elf.ld" --build-id=none -o "$HTTPD_ELF" \
+      "$HTTPD_OBJ_DIR/user_http_responder.o"
+  fi
+fi
+
 as --32 "$ROOT/src/boot_sector.S" -o "$BOOT_OBJ"
 ld -m elf_i386 -Ttext 0x7c00 -e boot_sector_entry --build-id=none \
   --oformat binary -o "$BOOT_BIN" "$BOOT_OBJ"
@@ -327,6 +343,9 @@ if [ "$ROOT_SHELL_BUILD" = 1 ]; then
   if [ -n "$HTTPGET_ELF" ]; then
     set -- "$@" "$HTTPGET_ELF"
   fi
+  if [ -n "$HTTPD_ELF" ]; then
+    set -- "$@" "$HTTPD_ELF"
+  fi
   if [ -n "$TCP_CHILD_ELF" ]; then
     set -- "$@" "$TCP_CHILD_ELF"
   fi
@@ -349,6 +368,8 @@ for child_elf in arguments[3:]:
     lowered_name = child_elf.name.lower()
     if "httpget" in lowered_name:
         child_name = b"HTTPGET ELF"
+    elif "httpd" in lowered_name:
+        child_name = b"HTTPD   ELF"
     elif "udp" in lowered_name:
         child_name = b"UDPCHILDELF"
     else:
