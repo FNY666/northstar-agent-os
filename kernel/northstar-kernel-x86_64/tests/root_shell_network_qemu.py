@@ -10,7 +10,10 @@ import sys
 import time
 from pathlib import Path
 
-from dhcp_qemu_support import BROADCAST_IP, CLIENT_IP, DhcpSocketPeer
+from dhcp_qemu_support import (
+    BROADCAST_IP, BROADCAST_MAC, CLIENT_IP, SERVER_IP, SERVER_MAC,
+    DhcpSocketPeer, checksum,
+)
 
 QEMU, BUILD_DIR_S = sys.argv[1:]
 BUILD_DIR = Path(BUILD_DIR_S)
@@ -217,6 +220,35 @@ def stop(items):
 def assert_contains(output: bytes, marker: bytes, description: str):
     if marker not in output:
         raise RuntimeError(f"missing {description}: {marker!r}; serial tail={output[-2500:]!r}")
+
+
+def assert_protocol_unreachable(frame: bytes, original_frame: bytes, client_mac: bytes):
+    if len(frame) < 14 + 20 + 8:
+        raise RuntimeError(f"ICMP error frame is too short: {frame.hex()}")
+    if frame[:6] != SERVER_MAC or frame[6:12] != client_mac or frame[12:14] != b"\x08\x00":
+        raise RuntimeError(f"ICMP error Ethernet addresses/type are wrong: {frame[:14].hex()}")
+    ip = frame[14:]
+    ihl = (ip[0] & 0x0f) * 4
+    total_length = int.from_bytes(ip[2:4], "big")
+    if ip[0] >> 4 != 4 or ihl < 20 or total_length < ihl + 8 or len(ip) < total_length:
+        raise RuntimeError(f"invalid outer IPv4 lengths in ICMP error: {ip[:20].hex()}")
+    if checksum(ip[:ihl]) != 0:
+        raise RuntimeError("ICMP error IPv4 header checksum is invalid")
+    if ip[9] != 1 or ip[12:16] != CLIENT_IP or ip[16:20] != SERVER_IP:
+        raise RuntimeError(f"ICMP error outer IPv4 tuple is wrong: {ip[9]}, {ip[12:20].hex()}")
+    icmp = ip[ihl:total_length]
+    if len(icmp) < 8 or icmp[:2] != b"\x03\x02" or icmp[4:8] != bytes(4):
+        raise RuntimeError(f"ICMP error type/code/unused field is wrong: {icmp[:8].hex()}")
+    if checksum(icmp) != 0:
+        raise RuntimeError("ICMP error checksum is invalid")
+    original_ip = original_frame[14:]
+    original_ihl = (original_ip[0] & 0x0f) * 4
+    expected_quote = original_ip[:original_ihl + 8]
+    if icmp[8:] != expected_quote:
+        raise RuntimeError(
+            f"ICMP quote differs from original IPv4 header + 8 bytes: "
+            f"got={icmp[8:].hex()} expected={expected_quote.hex()}"
+        )
 
 
 def run_pair():
@@ -505,6 +537,42 @@ def run_dhcp_protocol():
         if not any(item[0] == bytes((255, 255, 255, 255)) and item[3] == b"broadcast-from-lease" for item in peer.received_udp):
             raise RuntimeError(f"peer did not receive limited-broadcast UDP: {peer.received_udp!r}")
         print("PASS: UDP broadcast worked in both directions on the dynamically configured subnet")
+
+        original = peer.send_unsupported_ipv4(CLIENT_IP, 99, b"unsupported-protocol-payload")
+        cursor, output = wait_for(
+            node[0], node[2], b"NORTHSTAR_NET_ICMP_UNREACHABLE_TX type=3 code=2", cursor,
+        )
+        assert_contains(output, b"NORTHSTAR_NET_OS_RX kind=unsupported_ipv4_protocol", "unknown IPv4 protocol classification")
+        peer.wait_event("icmp_protocol_unreachable")
+        if len(peer.received_icmp_errors) != 1:
+            raise RuntimeError(f"expected exactly one protocol-unreachable reply, got {len(peer.received_icmp_errors)}")
+        assert_protocol_unreachable(peer.received_icmp_errors[0], original, peer.client_mac)
+
+        peer.send_unsupported_ipv4(
+            CLIENT_IP, 99, b"link-broadcast-suppression", destination_mac=BROADCAST_MAC,
+        )
+        suppression_start = cursor
+        cursor, output = wait_for(
+            node[0], node[2], b"NORTHSTAR_NET_OS_RX kind=unsupported_ipv4_protocol", cursor,
+        )
+        if b"NORTHSTAR_NET_ICMP_UNREACHABLE_TX" in output[suppression_start:]:
+            raise RuntimeError("link-layer broadcast elicited an ICMP error")
+        peer.send_unsupported_ipv4(CLIENT_IP, 99, b"invalid-source-suppression", source_ip=bytes(4))
+        suppression_start = cursor
+        cursor, output = wait_for(
+            node[0], node[2], b"NORTHSTAR_NET_OS_RX kind=unsupported_ipv4_protocol", cursor,
+        )
+        if b"NORTHSTAR_NET_ICMP_UNREACHABLE_TX" in output[suppression_start:]:
+            raise RuntimeError("invalid source address elicited an ICMP error")
+        peer.send_unsupported_ipv4(BROADCAST_IP, 99, b"ip-broadcast-suppression")
+        time.sleep(0.25)
+        if b"NORTHSTAR_NET_ICMP_UNREACHABLE_TX" in serial_bytes(node[2])[cursor:]:
+            raise RuntimeError("IP broadcast elicited an ICMP error")
+        if len(peer.received_icmp_errors) != 1:
+            raise RuntimeError(
+                f"suppressed input produced an extra ICMP error: {len(peer.received_icmp_errors)}"
+            )
+        print("PASS: unsupported IPv4 protocol generated one valid Type 3 Code 2 reply; link/IP broadcast and invalid-source errors were suppressed")
         print(f"DHCP_SERIAL_TAIL:\n{serial_bytes(node[2])[-2200:].decode(errors='replace')}")
     finally:
         if peer:

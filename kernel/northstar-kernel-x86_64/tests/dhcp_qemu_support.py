@@ -144,6 +144,7 @@ class DhcpSocketPeer:
         self.lifecycle_ack_count = 0
         self.client_mac: bytes | None = None
         self.received_udp: list[tuple[bytes, int, int, bytes]] = []
+        self.received_icmp_errors: list[bytes] = []
         self.dns_queries: list[bytes] = []
         self.error: Exception | None = None
         self._thread = threading.Thread(target=self._run, name="northstar-dhcp-peer", daemon=True)
@@ -257,6 +258,9 @@ class DhcpSocketPeer:
                 self._event("icmp_ping_request").set()
             elif payload[0] == 0 and payload[1] == 0:
                 self._event("icmp_echo_reply").set()
+            elif payload[0] == 3 and payload[1] == 2:
+                self.received_icmp_errors.append(frame)
+                self._event("icmp_protocol_unreachable").set()
 
     def _handle_dhcp(self, request: bytes, source_ip: bytes,
                      destination_ip: bytes, source_mac: bytes,
@@ -444,6 +448,19 @@ class DhcpSocketPeer:
         icmp = bytearray(struct.pack("!BBHHH", 8, 0, 0, 0x4e53, 1) + b"peer-echo-request")
         struct.pack_into("!H", icmp, 2, checksum(icmp))
         self.send_frame(ethernet_ipv4(SERVER_MAC, self.client_mac, SERVER_IP, CLIENT_IP, 1, icmp))
+
+    def send_unsupported_ipv4(self, destination_ip: bytes, protocol: int, payload: bytes,
+                              *, source_ip: bytes = SERVER_IP,
+                              destination_mac: bytes | None = None) -> bytes:
+        if self.client_mac is None:
+            raise RuntimeError("client MAC has not been learned from DHCP or ARP")
+        mac = destination_mac or (
+            BROADCAST_MAC if destination_ip in (BROADCAST_IP, bytes((255, 255, 255, 255)))
+            else self.client_mac
+        )
+        frame = ethernet_ipv4(SERVER_MAC, mac, source_ip, destination_ip, protocol, payload)
+        self.send_frame(frame)
+        return frame
 
     def close(self):
         self._stop.set()

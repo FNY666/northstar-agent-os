@@ -238,9 +238,21 @@ fn valid_udp(
 }
 
 fn valid_ipv4(source: [u8; 4], destination: [u8; 4], protocol: u8, payload: &[u8]) -> Vec<u8> {
-    let total = network::IPV4_HEADER_BYTES + payload.len();
+    valid_ipv4_with_options(source, destination, protocol, &[], payload)
+}
+
+fn valid_ipv4_with_options(
+    source: [u8; 4],
+    destination: [u8; 4],
+    protocol: u8,
+    options: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    assert!(options.len() <= 40 && options.len() % 4 == 0);
+    let header_length = network::IPV4_HEADER_BYTES + options.len();
+    let total = header_length + payload.len();
     let mut packet = vec![0u8; total];
-    packet[0] = 0x45;
+    packet[0] = 0x40 | (header_length / 4) as u8;
     packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
     packet[4..6].copy_from_slice(&7u16.to_be_bytes());
     packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
@@ -248,9 +260,10 @@ fn valid_ipv4(source: [u8; 4], destination: [u8; 4], protocol: u8, payload: &[u8
     packet[9] = protocol;
     packet[12..16].copy_from_slice(&source);
     packet[16..20].copy_from_slice(&destination);
-    let checksum = network::internet_checksum(&packet[..network::IPV4_HEADER_BYTES]);
+    packet[network::IPV4_HEADER_BYTES..header_length].copy_from_slice(options);
+    let checksum = network::internet_checksum(&packet[..header_length]);
     packet[10..12].copy_from_slice(&checksum.to_be_bytes());
-    packet[network::IPV4_HEADER_BYTES..].copy_from_slice(payload);
+    packet[header_length..].copy_from_slice(payload);
     packet
 }
 
@@ -463,6 +476,257 @@ fn udp_datagram_round_trip_validates_ip_udp_checksums_and_ingress_classification
         peer.process_frame(&malformed, &mut output),
         Err(network::ProtocolError::UdpInvalidLength)
     );
+}
+
+#[test]
+fn unsupported_local_ipv4_protocol_returns_rfc792_protocol_unreachable() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let original_payload = b"first-eight-and-more";
+    let original_ip =
+        valid_ipv4_with_options(peer_ip, local_ip, 99, &[1, 1, 1, 1], original_payload);
+    let incoming = ethernet_frame(
+        local_mac,
+        peer_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &original_ip,
+    );
+    let mut stack = network::NetworkStack::new(local_mac, local_ip);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+
+    let outcome = stack.process_frame(&incoming, &mut output).unwrap();
+    assert_eq!(outcome.kind, network::FrameKind::UnsupportedIpv4Protocol);
+    let response_length = outcome
+        .response_len
+        .expect("eligible packet gets one ICMP reply");
+    let response = output[..response_length].to_vec();
+    let ethernet = network::parse_ethernet_header(&response).unwrap();
+    assert_eq!(
+        (ethernet.destination, ethernet.source, ethernet.ether_type),
+        (peer_mac, local_mac, network::ETHERNET_TYPE_IPV4)
+    );
+    let outer_ip = network::parse_ipv4_packet(&response[network::ETHERNET_HEADER_BYTES..]).unwrap();
+    assert_eq!(
+        (
+            outer_ip.source,
+            outer_ip.destination,
+            outer_ip.protocol,
+            outer_ip.ttl
+        ),
+        (local_ip, peer_ip, 1, 64)
+    );
+    assert_eq!(
+        network::internet_checksum(&response[network::ETHERNET_HEADER_BYTES..][..20]),
+        0
+    );
+    let icmp = network::parse_icmp_packet(outer_ip.payload).unwrap();
+    assert_eq!((icmp.kind, icmp.code), (3, 2));
+    assert_eq!(network::internet_checksum(outer_ip.payload), 0);
+    assert_eq!(&outer_ip.payload[4..8], &[0; 4]);
+    assert_eq!(
+        icmp.payload,
+        &original_ip[..network::IPV4_HEADER_BYTES + 4 + 8]
+    );
+    assert_eq!(
+        &icmp.payload[20..24],
+        &[1, 1, 1, 1],
+        "the quoted IPv4 options remain byte-for-byte unchanged"
+    );
+}
+
+#[test]
+fn protocol_unreachable_suppresses_for_invalid_broadcast_or_supported_traffic() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let mut stack = network::NetworkStack::new(local_mac, local_ip);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+
+    let valid_unknown = valid_ipv4(peer_ip, local_ip, 99, b"unknown");
+    let link_broadcast = ethernet_frame(
+        network::BROADCAST_MAC,
+        peer_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &valid_unknown,
+    );
+    assert_eq!(
+        stack
+            .process_frame(&link_broadcast, &mut output)
+            .unwrap()
+            .response_len,
+        None,
+        "RFC 1122 forbids ICMP errors for link-layer broadcasts"
+    );
+
+    for invalid_source in [
+        [0, 0, 0, 0],
+        [127, 0, 0, 1],
+        [192, 0, 2, 0],
+        [192, 0, 2, 255],
+        [224, 0, 0, 1],
+        [240, 0, 0, 1],
+    ] {
+        let packet = valid_ipv4(invalid_source, local_ip, 99, b"unknown");
+        let frame = ethernet_frame(local_mac, peer_mac, network::ETHERNET_TYPE_IPV4, &packet);
+        let outcome = stack.process_frame(&frame, &mut output).unwrap();
+        assert_eq!(outcome.kind, network::FrameKind::UnsupportedIpv4Protocol);
+        assert_eq!(
+            outcome.response_len, None,
+            "invalid source {invalid_source:?}"
+        );
+    }
+
+    let broadcast_ip = valid_ipv4(peer_ip, [255; 4], 99, b"unknown");
+    let frame = ethernet_frame(
+        network::BROADCAST_MAC,
+        peer_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &broadcast_ip,
+    );
+    assert_eq!(
+        stack.process_frame(&frame, &mut output).unwrap().kind,
+        network::FrameKind::Ignored
+    );
+
+    let multicast_ip = valid_ipv4(peer_ip, [224, 0, 0, 1], 99, b"unknown");
+    let frame = ethernet_frame(
+        local_mac,
+        peer_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &multicast_ip,
+    );
+    assert_eq!(
+        stack.process_frame(&frame, &mut output).unwrap().kind,
+        network::FrameKind::Ignored
+    );
+
+    let tcp = valid_ipv4(peer_ip, local_ip, 6, &[0; 20]);
+    let frame = ethernet_frame(local_mac, peer_mac, network::ETHERNET_TYPE_IPV4, &tcp);
+    let outcome = stack.process_frame(&frame, &mut output).unwrap();
+    assert_eq!(outcome.kind, network::FrameKind::TcpSegment);
+    assert_eq!(
+        outcome.response_len, None,
+        "TCP remains on its RST/service path"
+    );
+
+    let udp = valid_udp(peer_ip, local_ip, 12000, 9000, b"udp");
+    let udp_ip = valid_ipv4(peer_ip, local_ip, 17, &udp);
+    let frame = ethernet_frame(local_mac, peer_mac, network::ETHERNET_TYPE_IPV4, &udp_ip);
+    let outcome = stack.process_frame(&frame, &mut output).unwrap();
+    assert_eq!(outcome.kind, network::FrameKind::UdpDatagram);
+    assert_eq!(outcome.response_len, None);
+
+    let icmp_error = valid_ipv4(peer_ip, local_ip, 1, &valid_icmp(3, 0, 0, b"quote"));
+    let frame = ethernet_frame(
+        local_mac,
+        peer_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &icmp_error,
+    );
+    assert_eq!(
+        stack.process_frame(&frame, &mut output).unwrap().kind,
+        network::FrameKind::Ignored,
+        "an incoming ICMP error is never answered with another error"
+    );
+
+    let mut fragmented = valid_unknown;
+    fragmented[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+    fragmented[10..12].fill(0);
+    let checksum = network::internet_checksum(&fragmented[..network::IPV4_HEADER_BYTES]);
+    fragmented[10..12].copy_from_slice(&checksum.to_be_bytes());
+    let frame = ethernet_frame(
+        local_mac,
+        peer_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &fragmented,
+    );
+    assert_eq!(
+        stack.process_frame(&frame, &mut output),
+        Err(network::ProtocolError::Ipv4FragmentsUnsupported)
+    );
+}
+
+#[test]
+fn protocol_unreachable_routes_to_validated_gateway_and_respects_output_bounds() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let gateway_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let spoof_mac = [0x52, 0x54, 0, 0x12, 0x34, 3];
+    let local_ip = [10, 55, 0, 100];
+    let gateway_ip = [10, 55, 0, 1];
+    let remote_ip = [198, 51, 100, 42];
+    let mut stack = network::NetworkStack::new(local_mac, [192, 0, 2, 1]);
+    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    stack.configure_ipv4(local_ip, [255, 255, 255, 0], None);
+    let remote_packet = valid_ipv4(remote_ip, local_ip, 99, b"unknown");
+    let remote_frame = ethernet_frame(
+        local_mac,
+        gateway_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &remote_packet,
+    );
+    assert_eq!(
+        stack
+            .process_frame(&remote_frame, &mut output)
+            .unwrap()
+            .response_len,
+        None,
+        "no default route means no error packet can be returned"
+    );
+
+    stack.configure_ipv4(local_ip, [255, 255, 255, 0], Some(gateway_ip));
+    assert_eq!(
+        stack
+            .process_frame(
+                &valid_arp(1, gateway_mac, gateway_ip, [0; 6], local_ip),
+                &mut output,
+            )
+            .unwrap()
+            .kind,
+        network::FrameKind::ArpRequest
+    );
+    let spoofed_frame = ethernet_frame(
+        local_mac,
+        spoof_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &remote_packet,
+    );
+    assert_eq!(
+        stack
+            .process_frame(&spoofed_frame, &mut output)
+            .unwrap()
+            .response_len,
+        None,
+        "remote-source replies require the cached next-hop MAC"
+    );
+
+    let outcome = stack.process_frame(&remote_frame, &mut output).unwrap();
+    let response = &output[..outcome.response_len.unwrap()];
+    let ethernet = network::parse_ethernet_header(response).unwrap();
+    assert_eq!(ethernet.destination, gateway_mac);
+    let outer_ip = network::parse_ipv4_packet(&response[network::ETHERNET_HEADER_BYTES..]).unwrap();
+    assert_eq!(
+        (outer_ip.source, outer_ip.destination),
+        (local_ip, remote_ip)
+    );
+
+    let local_peer = [10, 55, 0, 2];
+    let local_peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 4];
+    let local_packet = valid_ipv4(local_peer, local_ip, 99, b"unknown");
+    let local_frame = ethernet_frame(
+        local_mac,
+        local_peer_mac,
+        network::ETHERNET_TYPE_IPV4,
+        &local_packet,
+    );
+    let mut short_output = [0xa5; network::MIN_ETHERNET_FRAME_BYTES - 1];
+    assert_eq!(
+        stack.process_frame(&local_frame, &mut short_output),
+        Err(network::ProtocolError::OutputBufferTooSmall)
+    );
+    assert!(short_output.iter().all(|byte| *byte == 0xa5));
 }
 
 #[test]

@@ -3665,13 +3665,18 @@ fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
             crate::serial_write(b"NORTHSTAR_NET_OS_RX kind=dhcp_datagram\r\n");
             handle_dhcp_lifecycle_reply(length);
         }
-        FrameKind::OtherIpv4 => tcp_service_frame(length),
+        FrameKind::TcpSegment => tcp_service_frame(length),
+        FrameKind::UnsupportedIpv4Protocol => {
+            crate::serial_write(b"NORTHSTAR_NET_OS_RX kind=unsupported_ipv4_protocol\r\n")
+        }
         FrameKind::Ignored => {}
     }
     if let Some(response_length) = outcome.response_len {
         e1000::send_frame(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..response_length] })?;
         if outcome.kind == FrameKind::IcmpEchoRequest {
             crate::serial_write(b"NORTHSTAR_NET_ECHO_SERVED\r\n");
+        } else if outcome.kind == FrameKind::UnsupportedIpv4Protocol {
+            crate::serial_write(b"NORTHSTAR_NET_ICMP_UNREACHABLE_TX type=3 code=2\r\n");
         }
     }
     Ok(Some((length, outcome.kind)))

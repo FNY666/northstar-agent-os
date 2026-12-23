@@ -291,7 +291,8 @@ pub enum FrameKind {
     IcmpEchoReply,
     UdpDatagram,
     DhcpDatagram,
-    OtherIpv4,
+    TcpSegment,
+    UnsupportedIpv4Protocol,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -696,11 +697,14 @@ impl NetworkStack {
                 if ipv4.destination != self.local_ip {
                     return Ok(ProcessOutcome::ignored());
                 }
-                if ipv4.protocol != 1 {
+                if ipv4.protocol == 6 {
                     return Ok(ProcessOutcome {
-                        kind: FrameKind::OtherIpv4,
+                        kind: FrameKind::TcpSegment,
                         response_len: None,
                     });
+                }
+                if ipv4.protocol != 1 {
+                    return self.build_protocol_unreachable(ethernet, body, ipv4, output);
                 }
                 let icmp = parse_icmp_packet(ipv4.payload)?;
                 if icmp.kind == 8 && icmp.code == 0 {
@@ -736,6 +740,90 @@ impl NetworkStack {
             }
             _ => Ok(ProcessOutcome::ignored()),
         }
+    }
+
+    /// Reply only to a valid unicast packet delivered to this host. The caller
+    /// has already validated the IPv4 packet; the quote preserves its raw header
+    /// (including options) and up to eight original payload bytes.
+    fn build_protocol_unreachable(
+        &self,
+        ethernet: EthernetHeader,
+        original_ip: &[u8],
+        ipv4: Ipv4Packet<'_>,
+        output: &mut [u8],
+    ) -> Result<ProcessOutcome, ProtocolError> {
+        let no_response = || ProcessOutcome {
+            kind: FrameKind::UnsupportedIpv4Protocol,
+            response_len: None,
+        };
+        if ethernet.destination != self.local_mac
+            || !is_unicast_mac(ethernet.source)
+            || ipv4.destination != self.local_ip
+            || ipv4.source == self.local_ip
+            || !is_unicast_ipv4(ipv4.source)
+        {
+            return Ok(no_response());
+        }
+        let Ok(next_hop) = self.route_next_hop(ipv4.source) else {
+            return Ok(no_response());
+        };
+        let destination_mac = if next_hop == ipv4.source {
+            ethernet.source
+        } else if let Some(mac) = self.arp.lookup(next_hop) {
+            if ethernet.source != mac {
+                return Ok(no_response());
+            }
+            mac
+        } else {
+            return Ok(no_response());
+        };
+
+        let header_length = ((original_ip[0] & 0x0f) as usize) * 4;
+        let total_length = u16::from_be_bytes([original_ip[2], original_ip[3]]) as usize;
+        let quote_length = total_length.min(header_length.saturating_add(8));
+        let quote = original_ip
+            .get(..quote_length)
+            .ok_or(ProtocolError::Ipv4Truncated)?;
+        let icmp_length = ICMP_HEADER_BYTES
+            .checked_add(quote.len())
+            .ok_or(ProtocolError::PayloadTooLarge)?;
+        let ip_length = IPV4_HEADER_BYTES
+            .checked_add(icmp_length)
+            .ok_or(ProtocolError::PayloadTooLarge)?;
+        if ip_length > ETHERNET_MTU || ip_length > u16::MAX as usize {
+            return Err(ProtocolError::PayloadTooLarge);
+        }
+        let frame_length = padded_frame_length(ETHERNET_HEADER_BYTES + ip_length);
+        if frame_length > MAX_ETHERNET_FRAME_BYTES {
+            return Err(ProtocolError::PayloadTooLarge);
+        }
+        if output.len() < frame_length {
+            return Err(ProtocolError::OutputBufferTooSmall);
+        }
+
+        output[..frame_length].fill(0);
+        write_ethernet_header(output, destination_mac, self.local_mac, ETHERNET_TYPE_IPV4);
+        let ip = &mut output[ETHERNET_HEADER_BYTES..ETHERNET_HEADER_BYTES + ip_length];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(ip_length as u16).to_be_bytes());
+        ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 1;
+        ip[12..16].copy_from_slice(&self.local_ip);
+        ip[16..20].copy_from_slice(&ipv4.source);
+        let ip_checksum = internet_checksum(&ip[..IPV4_HEADER_BYTES]);
+        ip[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+        let icmp = &mut ip[IPV4_HEADER_BYTES..];
+        icmp[0] = 3;
+        icmp[1] = 2;
+        icmp[ICMP_HEADER_BYTES..].copy_from_slice(quote);
+        let icmp_checksum = internet_checksum(icmp);
+        icmp[2..4].copy_from_slice(&icmp_checksum.to_be_bytes());
+        Ok(ProcessOutcome {
+            kind: FrameKind::UnsupportedIpv4Protocol,
+            response_len: Some(frame_length),
+        })
     }
 }
 
