@@ -72,12 +72,18 @@ const USER_CODE: u64 = USER_BASE;
 const USER_WINDOW_SIZE: u64 = 0x20_0000;
 const USER_MMAP_BASE: u64 = MMAP_BASE;
 const USER_MMAP_END: u64 = MMAP_END;
-const USER_PRIVATE_PAGE: u64 = USER_BASE + USER_WINDOW_SIZE - 2 * PAGE_SIZE as u64;
 const USER_STACK_PAGE: u64 = USER_BASE + USER_WINDOW_SIZE - PAGE_SIZE as u64;
+const USER_STACK_GUARD_PAGE: u64 = USER_STACK_PAGE - PAGE_SIZE as u64;
+const USER_PRIVATE_PAGE: u64 = USER_STACK_GUARD_PAGE - PAGE_SIZE as u64;
 const USER_STACK_TOP: u64 = USER_BASE + USER_WINDOW_SIZE;
 const USER_HEAP_START: u64 = USER_PRIVATE_PAGE - (MAX_DEMAND_PAGES as u64 * PAGE_SIZE as u64);
 const USER_HEAP_END: u64 = USER_PRIVATE_PAGE;
 const USER_ELF_WINDOW_END: u64 = USER_HEAP_START;
+const _: () = assert!(USER_STACK_TOP - USER_STACK_PAGE == PAGE_SIZE as u64);
+const _: () = assert!(USER_STACK_PAGE - USER_STACK_GUARD_PAGE == PAGE_SIZE as u64);
+const _: () = assert!(USER_STACK_GUARD_PAGE - USER_PRIVATE_PAGE == PAGE_SIZE as u64);
+const _: () = assert!(USER_HEAP_END == USER_PRIVATE_PAGE);
+const _: () = assert!(USER_ELF_WINDOW_END == USER_HEAP_START);
 #[cfg(northstar_fat16_boot)]
 const USER_ELF_PHYS_BASE: u64 = 0x0010_0000;
 #[cfg(not(northstar_fat16_boot))]
@@ -1282,6 +1288,16 @@ fn map_pci_mmio(base: u64, size: u32) -> bool {
     true
 }
 
+fn user_page_table_entry(pt: *const u64, virtual_address: u64) -> u64 {
+    let index = ((virtual_address - USER_BASE) / PAGE_SIZE as u64) as usize;
+    unsafe { pt.add(index).read() }
+}
+
+fn user_stack_guard_layout_valid(pt: *const u64) -> bool {
+    user_page_table_entry(pt, USER_STACK_PAGE) & 0x7 == 0x7
+        && user_page_table_entry(pt, USER_STACK_GUARD_PAGE) == 0
+}
+
 unsafe fn map_user_page(
     pt: *mut u64,
     virtual_address: u64,
@@ -1292,6 +1308,7 @@ unsafe fn map_user_page(
     if virtual_address < USER_BASE
         || virtual_address >= USER_BASE + USER_WINDOW_SIZE
         || virtual_address & (PAGE_SIZE as u64 - 1) != 0
+        || virtual_address == USER_STACK_GUARD_PAGE
         || physical_page as u64 & (PAGE_SIZE as u64 - 1) != 0
     {
         return false;
@@ -3976,6 +3993,11 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
         release_owned_frames(&mut a_frames);
         return false;
     }
+    if !user_stack_guard_layout_valid(a_pt) || !user_stack_guard_layout_valid(b_pt) {
+        release_owned_frames(&mut b_frames);
+        release_owned_frames(&mut a_frames);
+        return false;
+    }
     #[cfg(northstar_fat16_boot)]
     let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3]
         + (PROCESS_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
@@ -4251,6 +4273,12 @@ fn create_process_child(
             nx_enabled,
         )
     } {
+        let _ = release_owned_frames(&mut owned_frames);
+        return None;
+    }
+    if !user_stack_guard_layout_valid(pt)
+        || user_page_table_entry(pt, USER_PRIVATE_PAGE) & 0x7 != 0x7
+    {
         let _ = release_owned_frames(&mut owned_frames);
         return None;
     }
@@ -4600,6 +4628,20 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
                         .saturating_add(1),
                 );
             }
+            if retired_id.get() == 7 {
+                if fault.vector != IDT_PAGE_FAULT_VECTOR
+                    || fault.error_code != 0x6
+                    || fault.fault_address != USER_STACK_GUARD_PAGE
+                    || !unsafe { addr_of!(OBSERVED_STACK_GUARD_LAYOUT_VALIDATED).read() }
+                {
+                    serial_write(b"NORTHSTAR_KERNEL_FAIL stack_guard_fault_record_mismatch\r\n");
+                    exit_qemu(0x11);
+                }
+                unsafe { addr_of_mut!(OBSERVED_STACK_GUARD_FAULT_REAPED).write(true) };
+                serial_write(b"NORTHSTAR_STACK_GUARD_FAULT_VERIFIED task=7 vector=14 error=0x0000000000000006 cr2=");
+                serial_write_hex(fault.fault_address);
+                serial_write(b" layout=present_absent_present resources_reaped=1\r\n");
+            }
             serial_write(b"NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=");
             serial_write_u32(retired_id.get());
             serial_write(b" frames=");
@@ -4656,7 +4698,7 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
             serial_write(b" identity=monotonic\r\n");
         }
         #[cfg(northstar_user_fault_test)]
-        if matches!(retired_id.get(), 4 | 5) {
+        if matches!(retired_id.get(), 4 | 5 | 6) {
             let replacement =
                 match create_process_child(kernel, Some((&runtime.owned_frames, retired_id.get())))
                 {
@@ -5334,6 +5376,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 4 => IDT_INVALID_OPCODE_VECTOR as u32,
                 5 => IDT_PAGE_FAULT_VECTOR as u32,
                 6 => IDT_GENERAL_PROTECTION_VECTOR as u32,
+                7 => IDT_PAGE_FAULT_VECTOR as u32,
                 _ => 0,
             };
             let pending = {
@@ -5349,6 +5392,31 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             if task_id == 4 {
                 unsafe { addr_of_mut!(OBSERVED_FAULT_CHILD_MAILBOX_PENDING).write(true) };
                 serial_write(b"NORTHSTAR_FAULT_CHILD_MAILBOX_PENDING task=4 count=1\r\n");
+            }
+            if task_id == 7 {
+                let runtime = runtime_task(2);
+                let page_table = runtime.owned_frames.addresses[3] as *const u64;
+                let guard_entry = user_page_table_entry(page_table, USER_STACK_GUARD_PAGE);
+                let stack_entry = user_page_table_entry(page_table, USER_STACK_PAGE);
+                let private_entry = user_page_table_entry(page_table, USER_PRIVATE_PAGE);
+                if runtime.task_id.get() != 7
+                    || guard_entry != 0
+                    || stack_entry & 0x7 != 0x7
+                    || stack_entry & (1 << 63) == 0
+                    || private_entry & 0x7 != 0x7
+                    || private_entry & (1 << 63) == 0
+                {
+                    serial_write(b"NORTHSTAR_KERNEL_FAIL stack_guard_pte_layout\r\n");
+                    return -1;
+                }
+                unsafe { addr_of_mut!(OBSERVED_STACK_GUARD_LAYOUT_VALIDATED).write(true) };
+                serial_write(b"NORTHSTAR_STACK_GUARD_LAYOUT task=7 stack=");
+                serial_write_hex(USER_STACK_PAGE);
+                serial_write(b" guard=");
+                serial_write_hex(USER_STACK_GUARD_PAGE);
+                serial_write(b" private=");
+                serial_write_hex(USER_PRIVATE_PAGE);
+                serial_write(b" guard_pte=0x0000000000000000 stack_present_user_rw_nx=1 private_present_user_rw_nx=1\r\n");
             }
             serial_write(b"NORTHSTAR_FAULT_CHILD_ARMED task=");
             serial_write_u32(task_id);
@@ -5367,6 +5435,41 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (1, 37) => record_fault_sibling_progress(3, 5, 8, b"after_pf"),
         #[cfg(northstar_user_fault_test)]
         (1, 38) => record_fault_sibling_progress(3, 7, 16, b"after_gp"),
+        #[cfg(northstar_user_fault_test)]
+        (0, 40) => {
+            let ready = unsafe {
+                addr_of!(OBSERVED_USER_FAULT_REAPS).read() == 4
+                    && addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() == 4
+                    && addr_of!(OBSERVED_FAULT_RESOURCES_CLEARED).read() == 4
+                    && addr_of!(OBSERVED_FAULT_SIBLING_MASK).read() & 31 == 31
+                    && addr_of!(OBSERVED_STACK_GUARD_LAYOUT_VALIDATED).read()
+                    && addr_of!(OBSERVED_STACK_GUARD_FAULT_REAPED).read()
+            };
+            if !ready {
+                serial_write(b"NORTHSTAR_STACK_GUARD_WAIT task=2 reaps=");
+                serial_write_u32(unsafe { addr_of!(OBSERVED_USER_FAULT_REAPS).read() });
+                serial_write(b" spawns=");
+                serial_write_u32(unsafe { addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() });
+                serial_write(b" resources=");
+                serial_write_u32(unsafe { addr_of!(OBSERVED_FAULT_RESOURCES_CLEARED).read() });
+                serial_write(b" sibling_mask=");
+                serial_write_u32(unsafe { addr_of!(OBSERVED_FAULT_SIBLING_MASK).read() as u32 });
+                serial_write(b" layout=");
+                serial_write_u32(unsafe {
+                    addr_of!(OBSERVED_STACK_GUARD_LAYOUT_VALIDATED).read() as u32
+                });
+                serial_write(b" guard_reaped=");
+                serial_write_u32(unsafe {
+                    addr_of!(OBSERVED_STACK_GUARD_FAULT_REAPED).read() as u32
+                });
+                serial_write(b"\r\n");
+                0
+            } else if record_fault_sibling_progress(2, 7, 32, b"after_guard") == 0 {
+                1
+            } else {
+                -1
+            }
+        }
         #[cfg(northstar_process_lifecycle_test)]
         (2, 20) => {
             let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
@@ -5535,6 +5638,15 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
         if state == Some(TaskState::Ready) {
             return start_ready_task(kernel, candidate).unwrap_or(core::ptr::null_mut());
         }
+    }
+    let current = runtime_task(previous);
+    if current.task_id != ROOT_TASK_ID
+        && current.cr3 != 0
+        && kernel
+            .task_record(current.task_id)
+            .is_some_and(|record| record.state == TaskState::Ready)
+    {
+        return start_ready_task(kernel, previous).unwrap_or(core::ptr::null_mut());
     }
     if kernel.has_blocked_user_tasks() {
         #[cfg(northstar_udp_user_api_test)]
@@ -7410,7 +7522,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let task_a = kernel.task_record(tasks[0].task_id);
     let task_b = kernel.task_record(tasks[1].task_id);
     let root = kernel.task_record(ROOT_TASK_ID);
-    let all_children_reaped = [4, 5, 6]
+    let all_children_reaped = [4, 5, 6, 7]
         .into_iter()
         .all(|task_id| kernel.lookup_task_id(task_id).is_none());
     let fault_audit_count = (0..kernel.audit_count())
@@ -7419,7 +7531,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
             record.operation == Operation::FaultSelf
                 && record
                     .actor_task
-                    .is_some_and(|task| matches!(task.get(), 4..=6))
+                    .is_some_and(|task| matches!(task.get(), 4..=7))
                 && record.outcome == Outcome::Success
         })
         .count();
@@ -7430,7 +7542,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
                 && record.actor_task == Some(ROOT_TASK_ID)
                 && record
                     .target_task
-                    .is_some_and(|task| matches!(task.get(), 4..=6))
+                    .is_some_and(|task| matches!(task.get(), 4..=7))
                 && record.outcome == Outcome::Success
         })
         .count();
@@ -7438,20 +7550,22 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && task_b.is_some_and(|task| task.state == TaskState::Exited)
         && root.is_some_and(|task| task.state == TaskState::Running)
         && all_children_reaped
-        && fault_audit_count == 3
-        && reap_audit_count == 3
+        && fault_audit_count == 4
+        && reap_audit_count == 4
         && unsafe { addr_of!(OBSERVED_USER_FAULT_VECTOR_MASK).read() == 7 }
-        && unsafe { addr_of!(OBSERVED_USER_FAULT_REAPS).read() == 3 }
-        && unsafe { addr_of!(OBSERVED_FAULT_RESOURCES_CLEARED).read() == 3 }
-        && unsafe { addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() == 3 }
-        && unsafe { addr_of!(OBSERVED_FAULT_SIBLING_MASK).read() == 31 }
+        && unsafe { addr_of!(OBSERVED_USER_FAULT_REAPS).read() == 4 }
+        && unsafe { addr_of!(OBSERVED_FAULT_RESOURCES_CLEARED).read() == 4 }
+        && unsafe { addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() == 4 }
+        && unsafe { addr_of!(OBSERVED_FAULT_SIBLING_MASK).read() == 63 }
         && unsafe { addr_of!(OBSERVED_FAULT_CHILD_MAILBOX_PENDING).read() }
         && unsafe { addr_of!(OBSERVED_FAULT_MAILBOX_CLEARED).read() }
+        && unsafe { addr_of!(OBSERVED_STACK_GUARD_LAYOUT_VALIDATED).read() }
+        && unsafe { addr_of!(OBSERVED_STACK_GUARD_FAULT_REAPED).read() }
         && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
         && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 8 };
     if all_observed {
-        serial_write(b"NORTHSTAR_USER_FAULT_ISOLATION_EVIDENCE vectors=6,14,13 faulted=3 reaped=3 siblings=2 continued_cpl3=1 root=running mailbox_pending_then_cleared=1 slot_reused=2\r\n");
-        serial_write(b"NORTHSTAR_USER_FAULT_ISOLATION_OK idt=real normalized_frames=1 cpl3_containment=1 sibling_survival=1 mailbox_cleanup=1 resource_reap=1\r\n");
+        serial_write(b"NORTHSTAR_USER_FAULT_ISOLATION_EVIDENCE vectors=6,14,13,14 faulted=4 reaped=4 siblings=2 continued_cpl3=1 root=running mailbox_pending_then_cleared=1 slot_reused=3 stack_guard=present_absent_present\r\n");
+        serial_write(b"NORTHSTAR_USER_FAULT_ISOLATION_OK idt=real normalized_frames=1 cpl3_containment=1 sibling_survival=1 mailbox_cleanup=1 resource_reap=1 stack_guard=present_absent_present\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL user_fault_final_invariant_check\r\n");
@@ -8650,6 +8764,10 @@ static mut OBSERVED_FAULT_RESOURCES_CLEARED: u32 = 0;
 static mut OBSERVED_FAULT_CHILD_MAILBOX_PENDING: bool = false;
 #[cfg(northstar_user_fault_test)]
 static mut OBSERVED_FAULT_MAILBOX_CLEARED: bool = false;
+#[cfg(northstar_user_fault_test)]
+static mut OBSERVED_STACK_GUARD_LAYOUT_VALIDATED: bool = false;
+#[cfg(northstar_user_fault_test)]
+static mut OBSERVED_STACK_GUARD_FAULT_REAPED: bool = false;
 
 #[cfg(northstar_user_fault_test)]
 fn record_fault_sibling_progress(

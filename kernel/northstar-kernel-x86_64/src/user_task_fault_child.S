@@ -14,6 +14,8 @@ user_entry:
     je .Ltrigger_pf
     cmpq $6, %r12
     je .Ltrigger_gp
+    cmpq $7, %r12
+    je .Ltrigger_stack_guard
 .Lunexpected_task:
     movq $3, %rax
     movq $99, %rdi
@@ -34,6 +36,28 @@ user_entry:
 .Ltrigger_gp:
     /* Vector 129 is a present DPL0 gate: CPL3 INT must raise #GP. */
     int $0x81
+    jmp .Lunexpected_task
+
+.Ltrigger_stack_guard:
+    /* Ordinary stack writes still work; the next page below it is the guard. */
+    movabsq $0x535441434b4f4b31, %rax
+    movq %rax, -8(%rsp)
+    cmpq -8(%rsp), %rax
+    jne .Lunexpected_task
+    movq %rsp, %r10
+    andq $-4096, %r10
+
+    /* The private page below the guard remains writable and distinct. */
+    leaq -8192(%r10), %r11
+    movabsq $0x5052495641544531, %rax
+    movq %rax, (%r11)
+    cmpq (%r11), %rax
+    jne .Lunexpected_task
+
+    /* A CPL3 write to stack_base - PAGE_SIZE must fault as non-present. */
+    leaq -4096(%r10), %r11
+    movabsq $0x4755415244504147, %rax
+    movq %rax, (%r11)
     jmp .Lunexpected_task
 .size user_entry, .-user_entry
 .section .data.fault_probe,"aw",@progbits

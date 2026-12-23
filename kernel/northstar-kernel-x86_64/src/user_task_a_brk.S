@@ -6,13 +6,13 @@ user_entry:
     movq $9, %rax
     xorq %rdi, %rdi
     int $0x80
-    movabsq $0x401ee000, %rbx
+    movabsq $0x401ed000, %rbx
     cmpq %rbx, %rax
     jne user_a_brk_fail
 
     /* Both ends are rejected atomically; each failed call returns old break. */
     movq $9, %rax
-    movabsq $0x401fe001, %rdi
+    movabsq $0x401fd001, %rdi
     int $0x80
     cmpq %rbx, %rax
     jne user_a_brk_fail
@@ -23,7 +23,7 @@ user_entry:
     jne user_a_brk_fail
 
     movq $9, %rax
-    movabsq $0x401edfff, %rdi
+    movabsq $0x401ecfff, %rdi
     int $0x80
     cmpq %rbx, %rax
     jne user_a_brk_fail
@@ -34,18 +34,18 @@ user_entry:
     jne user_a_brk_fail
 
     /* Grow to a byte-granular break spanning two pages. */
-    movabsq $0x401ef020, %r14
+    movabsq $0x401ee020, %r14
     movq $9, %rax
     movq %r14, %rdi
     int $0x80
     cmpq %r14, %rax
     jne user_a_brk_fail
 
-    movabsq $0x401ee000, %r12
+    movabsq $0x401ed000, %r12
     movq (%r12), %rax
     testq %rax, %rax
     jne user_a_brk_fail
-    movabsq $0x401ef000, %r13
+    movabsq $0x401ee000, %r13
     movq (%r13), %rax
     testq %rax, %rax
     jne user_a_brk_fail
@@ -58,19 +58,19 @@ user_entry:
 
     /* Shrink to a page boundary, then grow and demand-zero the released page. */
     movq $9, %rax
-    movabsq $0x401ef000, %rdi
+    movabsq $0x401ee000, %rdi
     int $0x80
-    movabsq $0x401ef000, %rbx
+    movabsq $0x401ee000, %rbx
     cmpq %rbx, %rax
     jne user_a_brk_fail
 
     movq $9, %rax
-    movabsq $0x401ef020, %rdi
+    movabsq $0x401ee020, %rdi
     int $0x80
-    movabsq $0x401ef020, %rbx
+    movabsq $0x401ee020, %rbx
     cmpq %rbx, %rax
     jne user_a_brk_fail
-    movabsq $0x401ef000, %r13
+    movabsq $0x401ee000, %r13
     movq (%r13), %rax
     testq %rax, %rax
     jne user_a_brk_fail
@@ -81,9 +81,9 @@ user_entry:
 
     /* Drop the second page again so the final access is outside current brk. */
     movq $9, %rax
-    movabsq $0x401ef000, %rdi
+    movabsq $0x401ee000, %rdi
     int $0x80
-    movabsq $0x401ef000, %rbx
+    movabsq $0x401ee000, %rbx
     cmpq %rbx, %rax
     jne user_a_brk_fail
 
@@ -227,7 +227,7 @@ user_entry:
     jne user_a_brk_fail
 
     /* Page 1 was unmapped by brk shrink; this is contained as a task fault. */
-    movabsq $0x401ef000, %rbx
+    movabsq $0x401ee000, %rbx
     movb $0x42, (%rbx)
 
 user_a_brk_fail:

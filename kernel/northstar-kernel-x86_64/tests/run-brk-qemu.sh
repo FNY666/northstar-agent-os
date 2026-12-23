@@ -71,16 +71,16 @@ if not calls:
     raise SystemExit("no syscall 9 brk audit lines found")
 invalid_parent = [
     row for row in calls
-    if row[0] == "2" and row[4] == "invalid" and row[2] == "0x00000000401ee000"
-    and row[3] == "0x00000000401ee000" and row[5] == "0"
+    if row[0] == "2" and row[4] == "invalid" and row[2] == "0x00000000401ed000"
+    and row[3] == "0x00000000401ed000" and row[5] == "0"
 ]
 if len(invalid_parent) != 2:
     raise SystemExit(f"expected two rejected out-of-range requests preserving the old break, got {invalid_parent!r}")
-if not any(row[0] == "2" and row[1] == "0x00000000401ef020" and row[4] == "grow" for row in calls):
-    raise SystemExit("task 2 did not grow its byte-granular break to 0x401ef020")
+if not any(row[0] == "2" and row[1] == "0x00000000401ee020" and row[4] == "grow" for row in calls):
+    raise SystemExit("task 2 did not grow its byte-granular break to 0x401ee020")
 if sum(row[0] == "2" and row[4] == "shrink" and row[5] == "1" for row in calls) != 2:
     raise SystemExit("task 2 did not release the second page on both shrink operations")
-if not any(row[0] == "4" and row[1] == "0x00000000401ef020" and row[4] == "grow" for row in calls):
+if not any(row[0] == "4" and row[1] == "0x00000000401ee020" and row[4] == "grow" for row in calls):
     raise SystemExit("child task 4 did not establish its independent heap break")
 
 map_pattern = re.compile(
@@ -93,8 +93,8 @@ mappings = [
     (int(task), int(address, 16), int(frame, 16), int(pte, 16))
     for task, address, frame, pte in map_pattern.findall(text)
 ]
-base = 0x401EE000
-page2 = 0x401EF000
+base = 0x401ED000
+page2 = 0x401EE000
 for task, address, expected_count in ((2, base, 1), (2, page2, 2), (4, base, 1), (4, page2, 1)):
     selected = [entry for entry in mappings if entry[0] == task and entry[1] == address]
     if len(selected) != expected_count:
@@ -198,12 +198,12 @@ if not {row[2] for row in parent_first}.issubset(parent_released):
 
 fault = re.search(
     r"^NORTHSTAR_USER_FAULT task=2 cpl=3 vector=14 error=0x[0-9a-f]{16} "
-    r"cr2=0x00000000401ef000 disposition=contained$",
+    r"cr2=0x00000000401ee000 disposition=contained$",
     text,
     re.MULTILINE,
 )
 if not fault:
-    raise SystemExit("the post-shrink access was not contained as a #PF at 0x401ef000")
+    raise SystemExit("the post-shrink access was not contained as a #PF at 0x401ee000")
 child_fault = re.search(
     r"^NORTHSTAR_USER_FAULT task=4 cpl=3 vector=14 error=0x[0-9a-f]{16} "
     r"cr2=0x0000000040200000 disposition=contained$",

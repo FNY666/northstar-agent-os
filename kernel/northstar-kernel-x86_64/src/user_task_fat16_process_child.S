@@ -76,7 +76,7 @@ child_probe:
     jne child_fail
 
     /* Same virtual address, different CR3-owned physical page. */
-    movabsq $0x401fe000, %r11
+    movabsq $0x401fd000, %r11
     movb $0x42, (%r11)
     movq $3, %rax
     xorq %rdi, %rdi

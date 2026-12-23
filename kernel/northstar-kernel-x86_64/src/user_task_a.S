@@ -46,7 +46,7 @@ user_entry:
     int $0x80
 
     /* A has no mapping for B's private virtual page and must fault here. */
-    movabsq $0x401fe000, %rbx
+    movabsq $0x401fd000, %rbx
     movb $0x42, (%rbx)
 
 user_a_unexpected_return:

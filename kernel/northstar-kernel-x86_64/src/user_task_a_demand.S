@@ -4,14 +4,14 @@
 user_entry:
     /* The heap starts empty; explicitly extend it before the first page fault. */
     movq $9, %rax
-    movabsq $0x401f0000, %rbx
+    movabsq $0x401ef000, %rbx
     movq %rbx, %rdi
     int $0x80
     cmpq %rbx, %rax
     jne user_a_unexpected_return
 
     /* First accesses must fault in two fresh zeroed pages in task A's CR3. */
-    movabsq $0x401ee000, %r12
+    movabsq $0x401ed000, %r12
     movq (%r12), %rax
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -20,7 +20,7 @@ user_entry:
     cmpq %rax, (%r12)
     jne user_a_unexpected_return
 
-    movabsq $0x401ef000, %r13
+    movabsq $0x401ee000, %r13
     movq (%r13), %rax
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -79,7 +79,7 @@ user_entry:
     int $0x80
 
     /* A has no mapping for B's private virtual page and must fault here. */
-    movabsq $0x401fe000, %rbx
+    movabsq $0x401fd000, %rbx
     movb $0x42, (%rbx)
 
 user_a_unexpected_return:

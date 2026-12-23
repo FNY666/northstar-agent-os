@@ -60,12 +60,21 @@ NORTHSTAR_FAULT_CHILD_SLOT_REUSED old=5 new=6 slot=2
 NORTHSTAR_FAULT_SIBLING_CONTINUED task=3 stage=after_pf cpl=3
 NORTHSTAR_FAULT_CHILD_ARMED task=6 expected_vector=13 cpl=3
 NORTHSTAR_USER_FAULT task=6 cpl=3 vector=13 error=0x000000000000040a cr2=0x0000000000000000 disposition=contained
-NORTHSTAR_FAULT_SIBLING_CONTINUED task=3 stage=after_gp cpl=3
 NORTHSTAR_FRAME_RECLAIM_OK task=6 frames=9 restored=1 zeroed=1
 NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=6 frames=9 zero=1 fpu_state=zero
 NORTHSTAR_USER_FAULT_REAPED task=6 vector=13 error=0x000000000000040a cr2=0x0000000000000000 mailbox=empty resources=cleared
-NORTHSTAR_USER_FAULT_ISOLATION_EVIDENCE vectors=6,14,13 faulted=3 reaped=3 siblings=2 continued_cpl3=1 root=running mailbox_pending_then_cleared=1 slot_reused=2
-NORTHSTAR_USER_FAULT_ISOLATION_OK idt=real normalized_frames=1 cpl3_containment=1 sibling_survival=1 mailbox_cleanup=1 resource_reap=1'
+NORTHSTAR_FAULT_CHILD_SLOT_REUSED old=6 new=7 slot=2
+NORTHSTAR_FAULT_SIBLING_CONTINUED task=3 stage=after_gp cpl=3
+NORTHSTAR_STACK_GUARD_LAYOUT task=7 stack=0x00000000401ff000 guard=0x00000000401fe000 private=0x00000000401fd000 guard_pte=0x0000000000000000 stack_present_user_rw_nx=1 private_present_user_rw_nx=1
+NORTHSTAR_FAULT_CHILD_ARMED task=7 expected_vector=14 cpl=3
+NORTHSTAR_USER_FAULT task=7 cpl=3 vector=14 error=0x0000000000000006 cr2=0x00000000401fe000 disposition=contained
+NORTHSTAR_FRAME_RECLAIM_OK task=7 frames=9 restored=1 zeroed=1
+NORTHSTAR_STACK_GUARD_FAULT_VERIFIED task=7 vector=14 error=0x0000000000000006 cr2=0x00000000401fe000 layout=present_absent_present resources_reaped=1
+NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=7 frames=9 zero=1 fpu_state=zero
+NORTHSTAR_USER_FAULT_REAPED task=7 vector=14 error=0x0000000000000006 cr2=0x00000000401fe000 mailbox=empty resources=cleared
+NORTHSTAR_FAULT_SIBLING_CONTINUED task=2 stage=after_guard cpl=3
+NORTHSTAR_USER_FAULT_ISOLATION_EVIDENCE vectors=6,14,13,14 faulted=4 reaped=4 siblings=2 continued_cpl3=1 root=running mailbox_pending_then_cleared=1 slot_reused=3
+NORTHSTAR_USER_FAULT_ISOLATION_OK idt=real normalized_frames=1 cpl3_containment=1 sibling_survival=1 mailbox_cleanup=1 resource_reap=1 stack_guard=present_absent_present'
 last_line=0
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$SERIAL"; then
@@ -83,4 +92,4 @@ if grep -Fq 'NORTHSTAR_KERNEL_FAIL' "$SERIAL" || grep -Fq 'NORTHSTAR_KERNEL_PANI
   echo "kernel reported a fault-isolation invariant failure" >&2
   exit 1
 fi
-echo "QEMU CPL3 #UD/#PF/#GP containment, sibling survival, and fault-task reap test passed"
+echo "QEMU CPL3 #UD/#PF/#GP/stack-guard containment, exact guard PTE/CR2, sibling survival, and four fault-task reaps passed"

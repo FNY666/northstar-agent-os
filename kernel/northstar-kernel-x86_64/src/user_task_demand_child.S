@@ -4,14 +4,14 @@
 user_entry:
     /* Each task owns its own break, initially at the empty heap base. */
     movq $9, %rax
-    movabsq $0x401f0000, %rbx
+    movabsq $0x401ef000, %rbx
     movq %rbx, %rdi
     int $0x80
     cmpq %rbx, %rax
     jne demand_child_unexpected_return
 
     /* The same heap virtual addresses used by task 2 must be zero and private. */
-    movabsq $0x401ee000, %r12
+    movabsq $0x401ed000, %r12
     movq (%r12), %rax
     testq %rax, %rax
     jne demand_child_unexpected_return
@@ -20,7 +20,7 @@ user_entry:
     cmpq %rax, (%r12)
     jne demand_child_unexpected_return
 
-    movabsq $0x401ef000, %r13
+    movabsq $0x401ee000, %r13
     movq (%r13), %rax
     testq %rax, %rax
     jne demand_child_unexpected_return

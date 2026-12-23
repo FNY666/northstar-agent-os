@@ -35,10 +35,25 @@ user_entry:
     movq $2, %rax
     int $0x80
 
-    /* Resumes after child 5's #PF; exits while child 6 remains ready. */
+    /* Resumes after child 5's #PF; this yield lets child 6 raise #GP. */
     movq $1, %rax
     movq $35, %rdi
     int $0x80
+
+    /* Keep a healthy CPL3 sibling alive through child 7's real guard write. */
+    movq $2, %rax
+    int $0x80
+.Lwait_for_guard_reap:
+    movq $1, %rax
+    movq $40, %rdi
+    int $0x80
+    cmpq $1, %rax
+    je .Lguard_reaped
+    movq $2, %rax
+    int $0x80
+    jmp .Lwait_for_guard_reap
+
+.Lguard_reaped:
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80

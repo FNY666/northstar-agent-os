@@ -102,7 +102,7 @@ user_entry:
     testq %rax, %rax
     jle process_test_fail
     movq %rax, %r15
-    movabsq $0x401fe000, %r11
+    movabsq $0x401fd000, %r11
     movb $0x41, (%r11)
 
     movq $13, %rax
@@ -119,7 +119,7 @@ user_entry:
     jne process_test_fail
 
     /* The child used its own private page and fd 0; neither changed ours. */
-    movabsq $0x401fe000, %r11
+    movabsq $0x401fd000, %r11
     cmpb $0x41, (%r11)
     jne process_test_fail
     movq $11, %rax

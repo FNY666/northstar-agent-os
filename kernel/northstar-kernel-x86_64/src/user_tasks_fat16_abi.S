@@ -54,7 +54,7 @@ user_b_image_start:
     jne user_b_unexpected_return
     movq $11, %rax
     movq %r12, %rdi
-    movabsq $0x401fe000, %rsi
+    movabsq $0x401fd000, %rsi
     movq $1, %rdx
     int $0x80
     cmpq $-13, %rax
@@ -88,7 +88,7 @@ user_b_image_start:
     cmpq $-13, %rax
     jne user_b_unexpected_return
     movq $76, %rax
-    movabsq $0x401fe000, %rdi
+    movabsq $0x401fd000, %rdi
     movq $64, %rsi
     int $0x80
     cmpq $-13, %rax
@@ -153,7 +153,7 @@ user_b_image_start:
     jne user_b_unexpected_return
     movq $18, %rax
     movq %r12, %rdi
-    movabsq $0x401fe000, %rsi
+    movabsq $0x401fd000, %rsi
     movq $1, %rdx
     int $0x80
     cmpq $-13, %rax
@@ -178,7 +178,7 @@ user_b_image_start:
     int $0x80
 
     /* B owns this user page; A's address space deliberately has no such PTE. */
-    movabsq $0x401fe000, %rbx
+    movabsq $0x401fd000, %rbx
     movb $0x42, (%rbx)
     movq $1, %rax
     movq $4, %rdi

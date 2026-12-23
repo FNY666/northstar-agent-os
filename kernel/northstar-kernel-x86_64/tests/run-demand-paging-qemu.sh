@@ -54,7 +54,7 @@ mappings = [
     (int(task), int(address, 16), int(frame, 16), int(pte, 16))
     for task, address, frame, pte in pattern.findall(text)
 ]
-expected_addresses = {0x401EE000, 0x401EF000}
+expected_addresses = {0x401ED000, 0x401EE000}
 for task in (2, 4):
     actual = {address for owner, address, _, _ in mappings if owner == task}
     if actual != expected_addresses:

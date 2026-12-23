@@ -2429,7 +2429,7 @@ user_a_persistence_setup_done:
     int $0x80
 
     /* Task A cannot access task B's private page; fault cleanup must close fds. */
-    movabsq $0x401fe000, %rbx
+    movabsq $0x401fd000, %rbx
     movb $0x42, (%rbx)
 
 user_a_unexpected_return:

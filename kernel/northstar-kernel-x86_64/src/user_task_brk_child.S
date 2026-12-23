@@ -6,22 +6,22 @@ user_entry:
     movq $9, %rax
     xorq %rdi, %rdi
     int $0x80
-    movabsq $0x401ee000, %rbx
+    movabsq $0x401ed000, %rbx
     cmpq %rbx, %rax
     jne brk_child_fail
 
     movq $9, %rax
-    movabsq $0x401ef020, %rdi
+    movabsq $0x401ee020, %rdi
     int $0x80
-    movabsq $0x401ef020, %rbx
+    movabsq $0x401ee020, %rbx
     cmpq %rbx, %rax
     jne brk_child_fail
 
-    movabsq $0x401ee000, %r12
+    movabsq $0x401ed000, %r12
     movq (%r12), %rax
     testq %rax, %rax
     jne brk_child_fail
-    movabsq $0x401ef000, %r13
+    movabsq $0x401ee000, %r13
     movq (%r13), %rax
     testq %rax, %rax
     jne brk_child_fail

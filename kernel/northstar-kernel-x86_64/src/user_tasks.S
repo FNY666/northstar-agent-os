@@ -32,7 +32,7 @@ user_b_image_start:
     int $0x80
 
     /* B owns this user page; A's address space deliberately has no such PTE. */
-    movabsq $0x401fe000, %rbx
+    movabsq $0x401fd000, %rbx
     movb $0x42, (%rbx)
 
     /* report marker 4: B's private page was writable in B's address space */
