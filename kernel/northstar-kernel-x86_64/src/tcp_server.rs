@@ -540,6 +540,7 @@ fn accept_syn(
         peer.send_unacknowledged = initial_sequence;
         peer.send_next = initial_sequence;
         peer.receive_next = segment.sequence.wrapping_add(1);
+        peer.receive_reassembly.begin(peer.receive_next);
         peer.peer_window = segment.window;
     }
     unsafe {
@@ -572,17 +573,11 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
         let peer = connection_mut(slot);
         match peer.state {
             TcpState::SynReceived => {
-                let carries_sequence_space =
-                    !segment.payload.is_empty() || segment.flags & tcp::FIN != 0;
-                let final_ack_sequence_valid = if carries_sequence_space {
-                    segment.sequence == peer.receive_next
-                } else {
-                    sequence_in_receive_window(
-                        segment.sequence,
-                        peer.receive_next,
-                        receive_window(peer),
-                    )
-                };
+                let final_ack_sequence_valid = sequence_segment_in_receive_window(
+                    segment,
+                    peer.receive_next,
+                    receive_window(peer),
+                );
                 if segment.flags & tcp::RST != 0 {
                     if segment.sequence == peer.receive_next {
                         peer.failure = Some(TcpFailure::Reset);
@@ -609,31 +604,21 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     peer.last_activity_poll = peer.polls;
                     note_server_activity();
                     connected = true;
-                    if !segment.payload.is_empty() {
-                        let remaining =
-                            tcp::MAX_SHELL_STREAM_BYTES.saturating_sub(peer.received_length);
-                        if segment.payload.len() > remaining {
-                            send_ack = true;
-                            drop_reason = Some(b"receive_window");
-                        } else {
-                            let start = peer.received_length;
-                            let end = start + segment.payload.len();
-                            peer.received_payload[start..end].copy_from_slice(segment.payload);
-                            peer.received_length = end;
-                            peer.receive_next =
-                                peer.receive_next.wrapping_add(segment.payload.len() as u32);
-                            if segment.flags & tcp::PSH != 0 {
-                                peer.message_ready = true;
+                    if !segment.payload.is_empty() || segment.flags & tcp::FIN != 0 {
+                        match reassemble_segment(peer, segment) {
+                            Ok(outcome) => {
+                                super::tcp_report_reassembly(outcome);
+                                if outcome.fin_consumed {
+                                    peer.state = TcpState::CloseWait;
+                                }
+                                send_ack = true;
                             }
-                            send_ack = true;
+                            Err(_) => {
+                                send_ack = true;
+                                drop_reason = Some(b"reassembly_state");
+                                peer.failure = Some(TcpFailure::Protocol);
+                            }
                         }
-                    }
-                    if drop_reason.is_none() && segment.flags & tcp::FIN != 0 {
-                        peer.receive_next = peer.receive_next.wrapping_add(1);
-                        peer.peer_fin = true;
-                        peer.message_ready = true;
-                        peer.state = TcpState::CloseWait;
-                        send_ack = true;
                     }
                 } else {
                     send_ack = true;
@@ -657,7 +642,13 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                 } else if segment.flags & (tcp::URG | 0xc0) != 0 {
                     send_ack = true;
                     drop_reason = Some(b"unsupported_flags");
-                } else if segment.flags & tcp::ACK == 0 || segment.sequence != peer.receive_next {
+                } else if segment.flags & tcp::ACK == 0
+                    || !sequence_segment_in_receive_window(
+                        segment,
+                        peer.receive_next,
+                        receive_window(peer),
+                    )
+                {
                     send_ack = true;
                     drop_reason = Some(if segment.flags & tcp::ACK == 0 {
                         &b"ack_flag"[..]
@@ -685,33 +676,19 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     {
                         send_ack = true;
                         drop_reason = Some(b"after_fin");
-                    } else {
-                        let remaining =
-                            tcp::MAX_SHELL_STREAM_BYTES.saturating_sub(peer.received_length);
-                        if segment.payload.len() > remaining {
-                            send_ack = true;
-                            drop_reason = Some(b"receive_window");
-                        } else {
-                            if !segment.payload.is_empty() {
-                                let start = peer.received_length;
-                                let end = start + segment.payload.len();
-                                peer.received_payload[start..end].copy_from_slice(segment.payload);
-                                peer.received_length = end;
-                                peer.receive_next =
-                                    peer.receive_next.wrapping_add(segment.payload.len() as u32);
-                                send_ack = true;
-                                if segment.flags & tcp::PSH != 0 {
-                                    peer.message_ready = true;
-                                }
-                            }
-                            if segment.flags & tcp::FIN != 0 {
-                                peer.receive_next = peer.receive_next.wrapping_add(1);
-                                peer.peer_fin = true;
-                                peer.message_ready = true;
-                                if peer.state == TcpState::Established {
+                    } else if !segment.payload.is_empty() || segment.flags & tcp::FIN != 0 {
+                        match reassemble_segment(peer, segment) {
+                            Ok(outcome) => {
+                                super::tcp_report_reassembly(outcome);
+                                if outcome.fin_consumed && peer.state == TcpState::Established {
                                     peer.state = TcpState::CloseWait;
                                 }
                                 send_ack = true;
+                            }
+                            Err(_) => {
+                                send_ack = true;
+                                drop_reason = Some(b"reassembly_state");
+                                peer.failure = Some(TcpFailure::Protocol);
                             }
                         }
                     }
@@ -1051,13 +1028,36 @@ fn send_ack_for(slot: usize) -> Result<(), TcpFailure> {
 }
 
 fn receive_window(peer: &TcpControlBlock) -> u16 {
-    tcp::MAX_SHELL_STREAM_BYTES
-        .saturating_sub(peer.received_length)
-        .min(u16::MAX as usize) as u16
+    tcp::advertised_receive_window(tcp::MAX_SHELL_STREAM_BYTES, peer.received_length)
 }
 
-fn sequence_in_receive_window(sequence: u32, receive_next: u32, window: u16) -> bool {
-    sequence.wrapping_sub(receive_next) < window as u32
+fn sequence_segment_in_receive_window(
+    segment: tcp::Segment<'_>,
+    receive_next: u32,
+    window: u16,
+) -> bool {
+    let sequence_length = segment.payload.len() + usize::from(segment.flags & tcp::FIN != 0);
+    tcp::sequence_segment_in_receive_window(segment.sequence, sequence_length, receive_next, window)
+        || (segment.payload.is_empty()
+            && segment.flags & tcp::FIN != 0
+            && segment.sequence == receive_next)
+}
+
+fn reassemble_segment(
+    peer: &mut TcpControlBlock,
+    segment: tcp::Segment<'_>,
+) -> Result<tcp::ReassemblyOutcome, tcp::ReassemblyError> {
+    peer.receive_reassembly.process(
+        segment.sequence,
+        segment.payload,
+        segment.flags,
+        &mut peer.received_payload,
+        tcp::MAX_SHELL_STREAM_BYTES,
+        &mut peer.receive_next,
+        &mut peer.received_length,
+        &mut peer.peer_fin,
+        &mut peer.message_ready,
+    )
 }
 
 fn send_packet(

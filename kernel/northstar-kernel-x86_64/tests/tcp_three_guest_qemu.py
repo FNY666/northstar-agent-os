@@ -111,6 +111,37 @@ def rewrite(frame: bytes, *, source_port: int | None = None,
     return bytes(changed)
 
 
+def advance_data_sequence_one_byte(frame: bytes) -> bytes:
+    changed = bytearray(frame)
+    view = tcp_view(changed)
+    if view is None:
+        raise ValueError("cannot create an out-of-order segment from non-TCP data")
+    ip, ihl, tcp, tcp_len, hdr_len = view
+    payload_start = tcp + hdr_len
+    payload_end = tcp + tcp_len
+    payload = bytes(changed[payload_start:payload_end])
+    if len(payload) < 2:
+        raise ValueError("out-of-order overlap probe requires at least two payload bytes")
+    sequence = int.from_bytes(changed[tcp + 4:tcp + 8], "big")
+    changed[tcp + 4:tcp + 8] = ((sequence + 1) & 0xFFFFFFFF).to_bytes(4, "big")
+    changed[payload_start:payload_end - 1] = payload[1:]
+    ip_length = int.from_bytes(changed[ip + 2:ip + 4], "big")
+    changed[ip + 2:ip + 4] = (ip_length - 1).to_bytes(2, "big")
+    changed[ip + 10:ip + 12] = b"\x00\x00"
+    changed[ip + 10:ip + 12] = checksum(bytes(changed[ip:ip + ihl])).to_bytes(2, "big")
+    tcp_length = tcp_len - 1
+    changed[tcp + 16:tcp + 18] = b"\x00\x00"
+    pseudo = (bytes(changed[ip + 12:ip + 20])
+              + b"\x00\x06" + tcp_length.to_bytes(2, "big"))
+    changed[tcp + 16:tcp + 18] = checksum(
+        pseudo + bytes(changed[tcp:tcp + tcp_length])
+    ).to_bytes(2, "big")
+    result = bytes(changed)
+    if not tcp_checksum_valid(result) or checksum(result[ip:ip + ihl]) != 0:
+        raise ValueError("generated out-of-order overlap segment failed checksum validation")
+    return result
+
+
 def make_tcp_frame(source_ip: str, destination_ip: str, source_mac: bytes,
                    destination_mac: bytes, source_port: int, destination_port: int,
                    sequence: int, acknowledgement: int, flags: int) -> bytes:
@@ -271,11 +302,9 @@ class EthernetSwitch:
                 self.attack_clones_sent = True
                 self.drop_sequence = (meta["sequence"] + 128) & 0xFFFFFFFF
                 wrong_tuple = rewrite(frame, source_port=(meta["source_port"] + 1000) & 0xFFFF)
-                wrong_sequence = rewrite(
-                    frame, sequence=meta["sequence"] + len(meta["payload"]) + 1,
-                )
+                gap_tail = advance_data_sequence_one_byte(frame)
                 self._forward(source, wrong_tuple, injected=True)
-                self._forward(source, wrong_sequence, injected=True)
+                self._forward(source, gap_tail, injected=True)
 
             if (source == 1 and meta["payload"] and self.drop_sequence is not None
                     and meta["sequence"] == self.drop_sequence and self.dropped_data == 0):
@@ -559,7 +588,14 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
         raise RuntimeError(f"expected exactly one client-A dropped segment, got {relay.dropped_data}")
     shell.assert_contains(output_a, b"NORTHSTAR_NET_TCP_RETRANSMIT retry=1 flags=16",
                           "client A retransmitted its deliberately lost segment")
-    shell.assert_contains(output_server, b"reason=out_of_order", "server rejected wrong-sequence probe")
+    shell.assert_contains(
+        output_server, b"NORTHSTAR_NET_TCP_REASSEMBLY action=buffered",
+        "server buffered the valid out-of-order tail",
+    )
+    shell.assert_contains(
+        output_server, b"NORTHSTAR_NET_TCP_REASSEMBLY action=overlap duplicate=63 conflicting=0",
+        "server filled the gap with the original matching bytes",
+    )
     shell.assert_contains(output_server, b"reason=acknowledgement", "server rejected wrong-ACK probe")
     shell.assert_contains(output_server, b"reason=connection_tuple", "server rejected wrong-tuple probe")
     shell.assert_contains(full_output, b"reason=backlog_full", "third connection was rejected at capacity")
@@ -569,7 +605,7 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
     print(
         "PASS: three Northstar QEMU guests; two simultaneous distinct 512-byte streams "
         f"client_segments={client_a_segments}/{client_b_segments} "
-        f"echo_segments={echo_a_segments}/{echo_b_segments}; loss/retransmit, wrong tuple/sequence/ACK, "
+        f"echo_segments={echo_a_segments}/{echo_b_segments}; loss/retransmit, valid out-of-order reassembly, wrong tuple/ACK, "
         "backlog-full third SYN and independent FIN close verified"
     )
     print("PASS: L2-only test switch transparently forwarded/injected controlled frames; it did not route or terminate TCP")
@@ -715,7 +751,7 @@ def main():
         cursors = primary_two_peer_case(nodes, cursors, relay)
         cursors = rst_and_reuse_case(nodes, cursors, relay)
         cursors = idle_timeout_and_reuse_case(nodes, cursors, relay)
-        print("NORTHSTAR_TCP_THREE_GUEST_QEMU_OK northstar_guests=3 simultaneous_peers=2 distinct_512_byte_streams=1 interleaved_polling=1 loss_retransmit=1 wrong_tuple=1 wrong_sequence=1 wrong_ack=1 third_rejected=1 rst_isolation=1 fin_independence=1 slot_reuse=1 idle_timeout=1 l2_router=0 python_tcp_endpoint=0")
+        print("NORTHSTAR_TCP_THREE_GUEST_QEMU_OK northstar_guests=3 simultaneous_peers=2 distinct_512_byte_streams=1 interleaved_polling=1 loss_retransmit=1 wrong_tuple=1 out_of_order_reassembly=1 wrong_ack=1 third_rejected=1 rst_isolation=1 fin_independence=1 slot_reuse=1 idle_timeout=1 l2_router=0 python_tcp_endpoint=0")
     finally:
         shell.stop(nodes)
         relay.close()

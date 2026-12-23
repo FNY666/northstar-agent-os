@@ -208,6 +208,7 @@ struct TcpControlBlock {
     send_unacknowledged: u32,
     send_next: u32,
     receive_next: u32,
+    receive_reassembly: tcp::ReceiveReassembly,
     peer_window: u16,
     pending: bool,
     pending_sequence: u32,
@@ -245,6 +246,7 @@ impl TcpControlBlock {
             send_unacknowledged: 0,
             send_next: 0,
             receive_next: 0,
+            receive_reassembly: tcp::ReceiveReassembly::new(),
             peer_window: 0,
             pending: false,
             pending_sequence: 0,
@@ -2393,9 +2395,7 @@ fn tcp_receive_window(connection: &TcpControlBlock) -> u16 {
     } else {
         tcp::MAX_SHELL_STREAM_BYTES
     };
-    capacity
-        .saturating_sub(connection.received_length)
-        .min(u16::MAX as usize) as u16
+    tcp::advertised_receive_window(capacity, connection.received_length)
 }
 
 fn tcp_send_packet(
@@ -2742,6 +2742,73 @@ fn tcp_ack_is_valid(connection: &TcpControlBlock, acknowledgement: u32) -> bool 
     }
 }
 
+fn tcp_segment_sequence_acceptable(connection: &TcpControlBlock, segment: TcpSegment<'_>) -> bool {
+    let sequence_length = segment.payload.len() + usize::from(segment.flags & tcp::FIN != 0);
+    tcp::sequence_segment_in_receive_window(
+        segment.sequence,
+        sequence_length,
+        connection.receive_next,
+        tcp_receive_window(connection),
+    ) || (segment.payload.is_empty()
+        && segment.flags & tcp::FIN != 0
+        && segment.sequence == connection.receive_next)
+}
+
+fn tcp_reassemble_connection(
+    connection: &mut TcpControlBlock,
+    active_user_slot: Option<usize>,
+    segment: TcpSegment<'_>,
+    capacity: usize,
+) -> Result<tcp::ReassemblyOutcome, tcp::ReassemblyError> {
+    if let Some(index) = active_user_slot {
+        let socket = user_tcp_socket_mut(index);
+        connection.receive_reassembly.process(
+            segment.sequence,
+            segment.payload,
+            segment.flags,
+            &mut socket.received_payload,
+            capacity,
+            &mut connection.receive_next,
+            &mut connection.received_length,
+            &mut connection.peer_fin,
+            &mut connection.message_ready,
+        )
+    } else {
+        connection.receive_reassembly.process(
+            segment.sequence,
+            segment.payload,
+            segment.flags,
+            &mut connection.received_payload,
+            capacity,
+            &mut connection.receive_next,
+            &mut connection.received_length,
+            &mut connection.peer_fin,
+            &mut connection.message_ready,
+        )
+    }
+}
+
+pub(super) fn tcp_report_reassembly(outcome: tcp::ReassemblyOutcome) {
+    if outcome.buffered_out_of_order {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_REASSEMBLY action=buffered bytes=");
+        crate::serial_write_u32(outcome.inserted_bytes as u32);
+        crate::serial_write(b"\r\n");
+    }
+    if outcome.duplicate_bytes != 0 || outcome.conflicting_bytes != 0 {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_REASSEMBLY action=overlap duplicate=");
+        crate::serial_write_u32(outcome.duplicate_bytes as u32);
+        crate::serial_write(b" conflicting=");
+        crate::serial_write_u32(outcome.conflicting_bytes as u32);
+        crate::serial_write(b"\r\n");
+    }
+    if outcome.fin_queued && !outcome.fin_consumed {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_REASSEMBLY action=fin_deferred\r\n");
+    }
+    if outcome.fin_consumed {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_REASSEMBLY action=fin_consumed\r\n");
+    }
+}
+
 fn tcp_handle_segment(segment: TcpSegment<'_>) {
     let mut send_ack = false;
     let mut drop_reason: Option<&'static [u8]> = None;
@@ -2763,6 +2830,7 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 connection.pending = false;
                 connection.retries = 0;
                 connection.receive_next = segment.sequence.wrapping_add(1);
+                connection.receive_reassembly.begin(connection.receive_next);
                 connection.peer_window = segment.window;
                 connection.state = TcpState::Established;
                 send_ack = true;
@@ -2789,7 +2857,9 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
             } else {
                 drop_reason = Some(b"sequence");
             }
-        } else if segment.flags & tcp::ACK == 0 || segment.sequence != connection.receive_next {
+        } else if segment.flags & tcp::ACK == 0
+            || !tcp_segment_sequence_acceptable(connection, segment)
+        {
             send_ack = true;
             drop_reason = Some(if segment.flags & tcp::ACK == 0 {
                 b"ack_flag"
@@ -2820,46 +2890,32 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
             {
                 drop_reason = Some(b"after_fin");
                 send_ack = true;
-            } else {
-                if !segment.payload.is_empty() {
-                    let active_user_slot = addr_of!(TCP_ACTIVE_USER_SLOT).read();
-                    let capacity = if active_user_slot.is_some() {
-                        tcp::MAX_STREAM_BYTES
-                    } else {
-                        tcp::MAX_SHELL_STREAM_BYTES
-                    };
-                    let remaining = capacity.saturating_sub(connection.received_length);
-                    if segment.payload.len() > remaining {
-                        drop_reason = Some(b"receive_window");
-                        send_ack = true;
-                    } else {
-                        let start = connection.received_length;
-                        let end = start + segment.payload.len();
-                        if let Some(index) = active_user_slot {
-                            user_tcp_socket_mut(index).received_payload[start..end]
-                                .copy_from_slice(segment.payload);
-                        } else {
-                            connection.received_payload[start..end]
-                                .copy_from_slice(segment.payload);
+            } else if !segment.payload.is_empty() || segment.flags & tcp::FIN != 0 {
+                let active_user_slot = addr_of!(TCP_ACTIVE_USER_SLOT).read();
+                let capacity = if active_user_slot.is_some() {
+                    tcp::MAX_STREAM_BYTES
+                } else {
+                    tcp::MAX_SHELL_STREAM_BYTES
+                };
+                match tcp_reassemble_connection(connection, active_user_slot, segment, capacity) {
+                    Ok(outcome) => {
+                        tcp_report_reassembly(outcome);
+                        if outcome.fin_consumed {
+                            connection.state = match connection.state {
+                                TcpState::Established => TcpState::CloseWait,
+                                TcpState::FinWait1 => TcpState::Closing,
+                                TcpState::FinWait2 | TcpState::Closing => TcpState::TimeWait,
+                                TcpState::LastAck | TcpState::CloseWait => connection.state,
+                                state => state,
+                            };
                         }
-                        connection.received_length = end;
-                        connection.receive_next = connection
-                            .receive_next
-                            .wrapping_add(segment.payload.len() as u32);
                         send_ack = true;
                     }
-                }
-                if drop_reason.is_none() && segment.flags & tcp::FIN != 0 {
-                    connection.receive_next = connection.receive_next.wrapping_add(1);
-                    connection.peer_fin = true;
-                    connection.state = match connection.state {
-                        TcpState::Established => TcpState::CloseWait,
-                        TcpState::FinWait1 => TcpState::Closing,
-                        TcpState::FinWait2 | TcpState::Closing => TcpState::TimeWait,
-                        TcpState::LastAck | TcpState::CloseWait => connection.state,
-                        state => state,
-                    };
-                    send_ack = true;
+                    Err(_) => {
+                        drop_reason = Some(b"reassembly_state");
+                        connection.failure = Some(TcpFailure::Protocol);
+                        send_ack = true;
+                    }
                 }
             }
         }

@@ -90,6 +90,11 @@ class TcpPeer:
         self._server_next = 0
         self._isn_counter = 0
         self._data_answered = False
+        self._pending_reassembly = None
+        self._expected_reassembly_ack = None
+        self.reassembly_start_sequence = None
+        self.reassembly_gap_ack = None
+        self.reassembly_fill_ack = None
         self._pending_fin: tuple[int, bytes] | None = None
         self._fin_timer: threading.Timer | None = None
         self.thread = threading.Thread(target=self._run, name="northstar-tcp-peer", daemon=True)
@@ -195,6 +200,37 @@ class TcpPeer:
             self._on_data(client_mac, client_ip, source_port, destination_port,
                           sequence, acknowledgement, payload)
         elif flags & TCP_ACK:
+            if self._pending_reassembly is not None:
+                pending = self._pending_reassembly
+                expected_gap_ack = pending[4]
+                if acknowledgement == expected_gap_ack:
+                    self.reassembly_gap_ack = acknowledgement
+                    self._pending_reassembly = None
+                    (client_mac, client_ip, client_port, server_port,
+                     server_sequence, payload, client_next) = pending
+                    # Preserve bad-ACK and checksum rejection coverage after the
+                    # gap ACK is observed, then fill it with the original bytes.
+                    self._send(build_tcp_frame(
+                        client_mac, client_ip, client_port, server_port,
+                        server_sequence, (client_next + 3) & 0xFFFFFFFF,
+                        TCP_ACK | TCP_PSH, b"bad-ack",
+                    ))
+                    self._send(build_tcp_frame(
+                        client_mac, client_ip, client_port, server_port,
+                        server_sequence, client_next, TCP_ACK | TCP_PSH,
+                        b"bad-checksum", corrupt_checksum=True,
+                    ))
+                    self._expected_reassembly_ack = (
+                        server_sequence + len(payload)
+                    ) & 0xFFFFFFFF
+                    self._send(build_tcp_frame(
+                        client_mac, client_ip, client_port, server_port,
+                        server_sequence, client_next, TCP_ACK | TCP_PSH, payload,
+                    ))
+                    self._server_next = self._expected_reassembly_ack
+            elif (self._expected_reassembly_ack is not None
+                  and acknowledgement == self._expected_reassembly_ack):
+                self.reassembly_fill_ack = acknowledgement
             with self.lock:
                 pending_fin = self._pending_fin
                 if pending_fin is not None and acknowledgement == pending_fin[0]:
@@ -223,6 +259,11 @@ class TcpPeer:
             self._isn_counter += 1
             self._server_next = (0x70000000 + self._isn_counter * 0x1000) & 0xFFFFFFFF
             self._data_answered = False
+            self._pending_reassembly = None
+            self._expected_reassembly_ack = None
+            self.reassembly_start_sequence = None
+            self.reassembly_gap_ack = None
+            self.reassembly_fill_ack = None
             self.syn_counts[client_port] = 0
         self.syn_counts[client_port] = self.syn_counts.get(client_port, 0) + 1
         count = self.syn_counts[client_port]
@@ -253,21 +294,18 @@ class TcpPeer:
             return
         self._data_answered = True
         server_sequence = self._server_next
-        # Valid checksum but impossible ACK: this must not consume payload or advance state.
-        self._send(build_tcp_frame(client_mac, client_ip, client_port, server_port,
-                                   server_sequence, (self._client_next + 3) & 0xFFFFFFFF,
-                                   TCP_ACK | TCP_PSH, b"bad-ack"))
-        # Valid ACK but out-of-order sequence: the kernel must reject it and ACK its current edge.
+        self.reassembly_start_sequence = server_sequence
+        # A valid one-byte gap carries only the identical suffix of the eventual
+        # echo. Wait for the guest's cumulative ACK at the gap before filling it.
+        if len(payload) < 2:
+            raise ValueError("QEMU reassembly probe needs at least two payload bytes")
+        self._pending_reassembly = (
+            client_mac, client_ip, client_port, server_port,
+            server_sequence, payload, self._client_next,
+        )
         self._send(build_tcp_frame(client_mac, client_ip, client_port, server_port,
                                    (server_sequence + 1) & 0xFFFFFFFF, self._client_next,
-                                   TCP_ACK | TCP_PSH, b"bad-sequence"))
-        # Correct tuple and sequence, deliberately corrupt only the TCP pseudo-header checksum.
-        self._send(build_tcp_frame(client_mac, client_ip, client_port, server_port,
-                                   server_sequence, self._client_next, TCP_ACK | TCP_PSH,
-                                   b"bad-checksum", corrupt_checksum=True))
-        self._send(build_tcp_frame(client_mac, client_ip, client_port, server_port,
-                                   server_sequence, self._client_next, TCP_ACK | TCP_PSH, payload))
-        self._server_next = (self._server_next + len(payload)) & 0xFFFFFFFF
+                                   TCP_ACK | TCP_PSH, payload[1:]))
 
     def _on_fin(self, client_mac: bytes, client_ip: bytes, client_port: int,
                 server_port: int, sequence: int):
@@ -361,14 +399,32 @@ def run_matrix():
         shell.assert_contains(output, b"NORTHSTAR_NET_TCP_RX bytes=21 checksum=valid sequence=contiguous", "validated contiguous echo byte stream")
         shell.assert_contains(output, b"NORTHSTAR_NET_TCP_SUCCESS bytes=21 close=fin_ack_fin_ack", "four-way FIN close")
         shell.assert_contains(output, b"NORTHSTAR_NET_TCP_RETRANSMIT retry=1 flags=2", "SYN retransmission after deliberate packet loss")
-        for reason in (b"checksum", b"out_of_order", b"acknowledgement"):
+        for reason in (b"checksum", b"acknowledgement"):
             shell.assert_contains(output, b"NORTHSTAR_NET_TCP_DROP reason=" + reason, f"rejected TCP {reason.decode()} violation")
+        shell.assert_contains(
+            output, b"NORTHSTAR_NET_TCP_REASSEMBLY action=buffered",
+            "client buffered out-of-order echo bytes",
+        )
+        shell.assert_contains(
+            output, b"NORTHSTAR_NET_TCP_REASSEMBLY action=overlap duplicate=20 conflicting=0",
+            "client filled the gap with identical overlapping echo bytes",
+        )
+        expected_echo_ack = (peer.reassembly_start_sequence + len(command_text)) & 0xFFFFFFFF
+        if peer.reassembly_gap_ack != peer.reassembly_start_sequence:
+            raise RuntimeError(
+                f"client cumulative ACK advanced during the gap: {peer.reassembly_gap_ack!r}"
+            )
+        if peer.reassembly_fill_ack != expected_echo_ack:
+            raise RuntimeError(
+                f"client did not advance cumulative ACK after filling the gap: "
+                f"{peer.reassembly_fill_ack!r} != {expected_echo_ack:#x}"
+            )
         if not any(item == command_text.encode() for item in peer.received_payloads):
             raise RuntimeError(f"Python peer did not receive the exact application byte stream: {peer.received_payloads!r}")
         if peer.syn_counts.get(49153, 0) < 2 and not any(count >= 2 for count in peer.syn_counts.values()):
             raise RuntimeError(f"the peer did not observe retransmitted SYN: {peer.syn_counts!r}")
         print("PASS: QEMU e1000 raw frames completed SYN/SYN-ACK/ACK, byte-stream echo, ACK validation, and FIN close")
-        print("PASS: host Python peer dropped SYN, then observed kernel retransmission; kernel rejected bad checksum, ACK, and sequence")
+        print("PASS: host Python peer dropped SYN, then observed kernel retransmission; kernel rejected bad checksum/ACK and reassembled the valid overlapping sequence")
 
         peer.set_mode("refuse")
         cursor, output = tcp_command(

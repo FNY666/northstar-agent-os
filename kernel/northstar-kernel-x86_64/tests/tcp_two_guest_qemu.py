@@ -254,6 +254,25 @@ class EthernetRelay:
         return bytes(changed)
 
     @classmethod
+    def _advance_data_sequence_one_byte(cls, frame: bytes, sequence: int) -> bytes:
+        changed = bytearray(frame)
+        ip_start, ihl, tcp_start, tcp_length, tcp_header_length = cls._tcp_view(changed)
+        payload_start = tcp_start + tcp_header_length
+        payload_end = tcp_start + tcp_length
+        payload = bytes(changed[payload_start:payload_end])
+        if len(payload) < 2:
+            raise RuntimeError("cannot inject a one-byte-gap segment without at least two bytes")
+        changed[tcp_start + 4:tcp_start + 8] = (sequence & 0xFFFFFFFF).to_bytes(4, "big")
+        changed[payload_start:payload_end - 1] = payload[1:]
+        ip_length = int.from_bytes(changed[ip_start + 2:ip_start + 4], "big")
+        changed[ip_start + 2:ip_start + 4] = (ip_length - 1).to_bytes(2, "big")
+        changed[ip_start + 10:ip_start + 12] = b"\x00\x00"
+        ip_checksum = cls._checksum(bytes(changed[ip_start:ip_start + ihl]))
+        changed[ip_start + 10:ip_start + 12] = ip_checksum.to_bytes(2, "big")
+        cls._refresh_tcp_checksum(changed)
+        return bytes(changed)
+
+    @classmethod
     def _set_flags_and_ack(cls, frame: bytes, flags: int, acknowledgement: int) -> bytes:
         changed = bytearray(frame)
         view = cls._tcp_view(changed)
@@ -495,9 +514,10 @@ class EthernetRelay:
                         self._record_tcp(source_side, frame, forwarded=False)
                         continue
                     if inject_ooo and metadata is not None:
-                        # Keep the injected sequence inside the peer's advertised
-                        # window while leaving a one-byte gap before the original.
-                        out_of_order = self._set_sequence(
+                        # Shift the first byte out so the injected tail is valid at
+                        # its new sequence; the original later fills the one-byte gap
+                        # and overlaps these same bytes without changing stream data.
+                        out_of_order = self._advance_data_sequence_one_byte(
                             frame, metadata["sequence"] + 1,
                         )
                         with self.lock:
@@ -628,6 +648,60 @@ def audit_data_stream(relay: EthernetRelay, sending_side: int, port: int,
     return [len(event["payload"]) for event in unique_segments]
 
 
+def assert_out_of_order_ack_progress(relay: EthernetRelay, sending_side: int, port: int):
+    with relay.lock:
+        events = list(relay.tcp_events)
+    injected_segments = [
+        event for event in events
+        if event["source_side"] == sending_side
+        and event["injected"] and event["forwarded"] and event["payload"]
+        and port in (event["source_port"], event["destination_port"])
+    ]
+    pair = None
+    for injected in injected_segments:
+        original_sequence = (injected["sequence"] - 1) & 0xFFFFFFFF
+        original = next((
+            event for event in events
+            if event["source_side"] == sending_side
+            and event["forwarded"] and not event["injected"]
+            and event["source_port"] == injected["source_port"]
+            and event["destination_port"] == injected["destination_port"]
+            and event["sequence"] == original_sequence
+            and len(event["payload"]) == len(injected["payload"]) + 1
+            and event["payload"][1:] == injected["payload"]
+            and event["timestamp"] > injected["timestamp"]
+        ), None)
+        if original is not None:
+            pair = injected, original
+            break
+    if pair is None:
+        raise RuntimeError("relay trace lacks a sequence-correct one-byte-gap overlap pair")
+
+    injected, original = pair
+    if not injected["ip_checksum_valid"] or not injected["tcp_checksum_valid"]:
+        raise RuntimeError("relay generated an invalid-checksum out-of-order segment")
+    receiver_side = 1 - sending_side
+    acknowledgements = [
+        event for event in events
+        if event["source_side"] == receiver_side
+        and event["source_port"] == injected["destination_port"]
+        and event["destination_port"] == injected["source_port"]
+        and event["flags"] & 0x13 == 0x10
+        and not event["payload"]
+    ]
+    before_fill = [event for event in acknowledgements
+                   if injected["timestamp"] < event["timestamp"] < original["timestamp"]]
+    if not before_fill:
+        raise RuntimeError("receiver did not ACK while the injected sequence gap was open")
+    if any(event["acknowledgement"] != original["sequence"] for event in before_fill):
+        raise RuntimeError("cumulative ACK advanced beyond the first missing byte")
+    expected_next = (original["sequence"] + len(original["payload"])) & 0xFFFFFFFF
+    if not any(event["timestamp"] > original["timestamp"]
+               and event["acknowledgement"] == expected_next
+               for event in acknowledgements):
+        raise RuntimeError("receiver did not advance cumulative ACK after the gap was repaired")
+
+
 def stream_payload() -> str:
     pattern = b"northstar stream 0123456789 "
     return (pattern * ((512 + len(pattern) - 1) // len(pattern)))[:512].decode("ascii")
@@ -667,12 +741,20 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
                  relay: EthernetRelay, drop_synacks: int = 0,
                  corrupt_syn: bool = False, second_syn: bool = False,
                  drop_data: bool = False, duplicate_data: bool = False,
-                 out_of_order_data: bool = False, advertised_window=None,
+                 out_of_order_data: bool = False,
+                 out_of_order_echo_data: bool = False, advertised_window=None,
                  drop_final_ack: bool = False):
     payload = text.encode("ascii")
     side_for_ip = {"192.0.2.1": 1, "192.0.2.2": 0}
     client_side = side_for_ip[client_ip]
     server_side = side_for_ip[server_ip]
+    if out_of_order_data and out_of_order_echo_data:
+        raise RuntimeError("one exchange cannot inject in both directions with a single relay fault slot")
+    out_of_order_side = (
+        client_side if out_of_order_data
+        else server_side if out_of_order_echo_data
+        else None
+    )
     relay.set_faults(
         drop_synacks=drop_synacks,
         corrupt_syn=corrupt_syn,
@@ -681,7 +763,7 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         drop_data_side=client_side if drop_data else None,
         drop_final_ack_side=client_side if drop_final_ack else None,
         duplicate_data_side=client_side if duplicate_data else None,
-        out_of_order_data_side=client_side if out_of_order_data else None,
+        out_of_order_data_side=out_of_order_side,
         window_clamp_side=server_side if advertised_window is not None else None,
         window_clamp=advertised_window,
     )
@@ -794,19 +876,28 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         if relay.duplicated_data != 1:
             raise RuntimeError(f"relay duplicated {relay.duplicated_data} data segments; expected one")
         assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_DROP reason=duplicate_data", "server rejected duplicate data")
-    if out_of_order_data:
+    if out_of_order_side is not None:
         if relay.injected_out_of_order != 1:
             raise RuntimeError(f"relay injected {relay.injected_out_of_order} out-of-order segments; expected one")
         if relay.out_of_order_acknowledged != 1:
-            raise RuntimeError("server did not ACK the original sequence after injected out-of-order data")
-        assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_DROP reason=out_of_order", "server rejected out-of-order data")
+            raise RuntimeError("receiver did not ACK the original sequence after injected out-of-order data")
+        assert_out_of_order_ack_progress(relay, out_of_order_side, port)
+        receiver_output = server_output if out_of_order_side == client_side else client_output
+        assert_contains(
+            receiver_output, b"NORTHSTAR_NET_TCP_REASSEMBLY action=buffered",
+            "receiver buffered out-of-order data",
+        )
+        assert_contains(
+            receiver_output, b"NORTHSTAR_NET_TCP_REASSEMBLY action=overlap duplicate=",
+            "receiver retained first-arrival bytes across a filling overlap",
+        )
 
     print(
         f"PASS: Northstar {client_ip} <-> {server_ip} exchanged {len(payload)} bytes; "
         f"client segments={client_segments}, server segments={server_segments}, "
         f"cumulative ACKs and FIN close verified"
     )
-    if drop_data or duplicate_data or out_of_order_data or advertised_window is not None:
+    if drop_data or duplicate_data or out_of_order_side is not None or advertised_window is not None:
         print(
             f"PASS: transparent L2 relay fault injection loss={relay.dropped_data}, "
             f"duplicate={relay.duplicated_data}, out_of_order={relay.injected_out_of_order}, "
@@ -827,7 +918,7 @@ def main():
         nodes, cursors, relay = launch_pair(cases)
         # Guest .1 is the client; this 512-byte exchange also injects checksum,
         # SYN-ACK loss, a busy second connection, one data loss, a duplicate,
-        # an out-of-order segment, and a small advertised receive window.
+        # client-to-listener out-of-order data, and a small advertised window.
         cursors[0], cursors[1] = run_exchange(
             nodes[0], nodes[1], cursors[0], cursors[1],
             "192.0.2.2", "192.0.2.1", 8080, stream_payload(),
@@ -835,11 +926,12 @@ def main():
             drop_data=True, duplicate_data=True, out_of_order_data=True,
             advertised_window=32,
         )
-        # Reverse roles; both Northstar guests send and receive a >MSS stream.
+        # Reverse roles and inject server-to-client out-of-order echo data, so
+        # both the listener and the client receive path are exercised in QEMU.
         cursors[1], cursors[0] = run_exchange(
             nodes[1], nodes[0], cursors[1], cursors[0],
             "192.0.2.1", "192.0.2.2", 8081, stream_payload(),
-            relay, drop_final_ack=True,
+            relay, drop_final_ack=True, out_of_order_echo_data=True,
         )
 
         # A zero peer window must apply backpressure, then terminate within the
