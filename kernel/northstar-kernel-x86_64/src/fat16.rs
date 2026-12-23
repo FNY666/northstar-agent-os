@@ -1,8 +1,8 @@
-//! A bounded FAT16 superfloppy reader and file writer.
+//! A bounded FAT16 reader and file writer for superfloppies and one MBR primary partition.
 //!
 //! This intentionally supports only 512-byte sectors, ASCII 8.3 names, bounded
 //! subdirectory traversal, and writes to regular files in existing directories.
-//! It does not parse MBR partitions or LFN.
+//! MBR support is limited to one non-overlapping FAT16 primary partition; LFN is unsupported.
 //! All calculations are checked against both the BPB-declared volume and the
 //! block device's reported capacity.
 
@@ -26,6 +26,8 @@ const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR_SIZE;
 const MAX_POSITIONED_WRITE_SECTORS: usize = (MAX_WRITE_BYTES + SECTOR_SIZE - 1) / SECTOR_SIZE + 1;
 const MAX_UNLINK_CHAIN_CLUSTERS: usize = MAX_DIRECTORY_CLUSTERS_PER_SCAN;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
+const MBR_PARTITION_TABLE_OFFSET: usize = 446;
+const MBR_PARTITION_ENTRY_SIZE: usize = 16;
 const FAT16_EOC_MIN: u16 = 0xfff8;
 const FAT16_BAD_CLUSTER: u16 = 0xfff7;
 const FAT16_RESERVED_MIN: u16 = 0xfff0;
@@ -131,6 +133,8 @@ impl<E> Error<E> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Volume {
     device_sectors: u32,
+    volume_start: u32,
+    partition_sectors: u32,
     total_sectors: u32,
     sectors_per_cluster: u32,
     sectors_per_fat: u32,
@@ -141,6 +145,12 @@ pub struct Volume {
     root_dir_sectors: u32,
     data_start: u32,
     cluster_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PrimaryPartition {
+    start_lba: u32,
+    sector_count: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,13 +253,46 @@ impl Volume {
         if device_sectors == 0 {
             return Err(Error::DeviceTooSmall);
         }
-        let mut boot = [0u8; SECTOR_SIZE];
-        device.read_sector(0, &mut boot).map_err(Error::Device)?;
+        let mut sector_zero = [0u8; SECTOR_SIZE];
+        device
+            .read_sector(0, &mut sector_zero)
+            .map_err(Error::Device)?;
+        let direct_error =
+            match Self::mount_from_boot(device_sectors, 0, device_sectors, &sector_zero) {
+                Ok(volume) => return Ok(volume),
+                Err(error) => error,
+            };
+        if sector_zero[510] != 0x55 || sector_zero[511] != 0xaa {
+            return Err(direct_error);
+        }
+
+        let partition = match select_fat16_primary_partition(&sector_zero, device_sectors)? {
+            Some(partition) => partition,
+            None => return Err(direct_error),
+        };
+        let mut partition_boot = [0u8; SECTOR_SIZE];
+        device
+            .read_sector(partition.start_lba, &mut partition_boot)
+            .map_err(Error::Device)?;
+        Self::mount_from_boot(
+            device_sectors,
+            partition.start_lba,
+            partition.sector_count,
+            &partition_boot,
+        )
+    }
+
+    fn mount_from_boot<E>(
+        device_sectors: u32,
+        volume_start: u32,
+        partition_sectors: u32,
+        boot: &[u8; SECTOR_SIZE],
+    ) -> Result<Self, Error<E>> {
         if boot[510] != 0x55 || boot[511] != 0xaa {
             return Err(Error::BadBootSector);
         }
 
-        let bytes_per_sector = read_u16(&boot, 11);
+        let bytes_per_sector = read_u16(boot, 11);
         if bytes_per_sector as usize != SECTOR_SIZE {
             return Err(Error::UnsupportedSectorSize);
         }
@@ -261,15 +304,15 @@ impl Volume {
             return Err(Error::InvalidGeometry);
         }
 
-        let reserved_sectors = u32::from(read_u16(&boot, 14));
+        let reserved_sectors = u32::from(read_u16(boot, 14));
         let fat_count = u32::from(boot[16]);
-        let root_entries = read_u16(&boot, 17);
-        let total16 = u32::from(read_u16(&boot, 19));
-        let sectors_per_fat = u32::from(read_u16(&boot, 22));
-        let hidden_sectors = read_u32(&boot, 28);
-        let total32 = read_u32(&boot, 32);
+        let root_entries = read_u16(boot, 17);
+        let total16 = u32::from(read_u16(boot, 19));
+        let sectors_per_fat = u32::from(read_u16(boot, 22));
+        let hidden_sectors = read_u32(boot, 28);
+        let total32 = read_u32(boot, 32);
 
-        if hidden_sectors != 0 {
+        if hidden_sectors != volume_start {
             return Err(Error::UnsupportedPartitionedVolume);
         }
         if reserved_sectors == 0
@@ -285,7 +328,18 @@ impl Volume {
         if total_sectors == 0 || total_sectors > LBA28_SECTOR_LIMIT {
             return Err(Error::InvalidGeometry);
         }
-        if total_sectors > device_sectors {
+        let partition_end = volume_start
+            .checked_add(partition_sectors)
+            .ok_or(Error::VolumeOutOfRange)?;
+        let volume_end = volume_start
+            .checked_add(total_sectors)
+            .ok_or(Error::VolumeOutOfRange)?;
+        if partition_sectors == 0
+            || partition_end > device_sectors
+            || total_sectors > partition_sectors
+            || volume_end > partition_end
+            || volume_end > LBA28_SECTOR_LIMIT
+        {
             return Err(Error::VolumeOutOfRange);
         }
 
@@ -322,6 +376,8 @@ impl Volume {
         }
         let volume = Self {
             device_sectors,
+            volume_start,
+            partition_sectors,
             total_sectors,
             sectors_per_cluster,
             sectors_per_fat,
@@ -4047,8 +4103,10 @@ impl Volume {
         lba: u32,
         sector: &mut [u8; SECTOR_SIZE],
     ) -> Result<(), Error<D::Error>> {
-        self.check_lba(device.sector_count(), lba)?;
-        device.read_sector(lba, sector).map_err(Error::Device)
+        let device_lba = self.check_lba(device.sector_count(), lba)?;
+        device
+            .read_sector(device_lba, sector)
+            .map_err(Error::Device)
     }
 
     fn write_checked<D: SectorDevice>(
@@ -4057,18 +4115,124 @@ impl Volume {
         lba: u32,
         sector: &[u8; SECTOR_SIZE],
     ) -> Result<(), Error<D::Error>> {
-        self.check_lba(device.sector_count(), lba)?;
-        device.write_sector(lba, sector).map_err(Error::DeviceWrite)
+        let device_lba = self.check_lba(device.sector_count(), lba)?;
+        device
+            .write_sector(device_lba, sector)
+            .map_err(Error::DeviceWrite)
     }
 
-    fn check_lba<E>(&self, device_sectors: u32, lba: u32) -> Result<(), Error<E>> {
-        if lba >= self.total_sectors || lba >= self.device_sectors || lba >= device_sectors {
+    fn check_lba<E>(&self, device_sectors: u32, lba: u32) -> Result<u32, Error<E>> {
+        if self.volume_start == 0 {
+            if lba >= self.total_sectors
+                || lba >= self.partition_sectors
+                || lba >= self.device_sectors
+                || lba >= device_sectors
+                || lba >= LBA28_SECTOR_LIMIT
+            {
+                return Err(Error::VolumeOutOfRange);
+            }
+            return Ok(lba);
+        }
+        if lba >= self.total_sectors || lba >= self.partition_sectors {
             return Err(Error::VolumeOutOfRange);
         }
-        if lba >= LBA28_SECTOR_LIMIT {
+        let device_lba = self
+            .volume_start
+            .checked_add(lba)
+            .ok_or(Error::VolumeOutOfRange)?;
+        let partition_end = self
+            .volume_start
+            .checked_add(self.partition_sectors)
+            .ok_or(Error::VolumeOutOfRange)?;
+        if device_lba >= partition_end
+            || device_lba >= self.device_sectors
+            || device_lba >= device_sectors
+            || device_lba >= LBA28_SECTOR_LIMIT
+        {
             return Err(Error::VolumeOutOfRange);
         }
-        Ok(())
+        Ok(device_lba)
+    }
+}
+
+fn select_fat16_primary_partition<E>(
+    mbr: &[u8; SECTOR_SIZE],
+    device_sectors: u32,
+) -> Result<Option<PrimaryPartition>, Error<E>> {
+    if mbr[510] != 0x55 || mbr[511] != 0xaa {
+        return Ok(None);
+    }
+
+    let mut extents = [(0u32, 0u32); 4];
+    let mut extent_count = 0usize;
+    let mut active_count = 0usize;
+    let mut saw_partition = false;
+    let mut candidate = None;
+
+    for slot in 0..4 {
+        let offset = MBR_PARTITION_TABLE_OFFSET + slot * MBR_PARTITION_ENTRY_SIZE;
+        let entry = &mbr[offset..offset + MBR_PARTITION_ENTRY_SIZE];
+        let status = entry[0];
+        let partition_type = entry[4];
+        let start_lba = read_u32(entry, 8);
+        let sector_count = read_u32(entry, 12);
+
+        if partition_type == 0 {
+            if status != 0 || start_lba != 0 || sector_count != 0 {
+                return Err(Error::InvalidGeometry);
+            }
+            continue;
+        }
+
+        saw_partition = true;
+        if status != 0 && status != 0x80 {
+            return Err(Error::InvalidGeometry);
+        }
+        if status == 0x80 {
+            active_count += 1;
+        }
+        if matches!(partition_type, 0x05 | 0x0f | 0x85 | 0xee) {
+            return Err(Error::UnsupportedPartitionedVolume);
+        }
+        if start_lba == 0 || sector_count == 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let end_lba = start_lba
+            .checked_add(sector_count)
+            .ok_or(Error::VolumeOutOfRange)?;
+        if end_lba > device_sectors || end_lba > LBA28_SECTOR_LIMIT {
+            return Err(Error::VolumeOutOfRange);
+        }
+
+        for &(previous_start, previous_end) in &extents[..extent_count] {
+            if start_lba < previous_end && previous_start < end_lba {
+                return Err(Error::InvalidGeometry);
+            }
+        }
+        extents[extent_count] = (start_lba, end_lba);
+        extent_count += 1;
+
+        if matches!(partition_type, 0x04 | 0x06 | 0x0e) {
+            if candidate.is_some() {
+                return Err(Error::UnsupportedPartitionedVolume);
+            }
+            candidate = Some(PrimaryPartition {
+                start_lba,
+                sector_count,
+            });
+        }
+    }
+
+    if active_count > 1 {
+        return Err(Error::UnsupportedPartitionedVolume);
+    }
+    if let Some(partition) = candidate {
+        return Ok(Some(partition));
+    }
+    if saw_partition {
+        Err(Error::UnsupportedPartitionedVolume)
+    } else {
+        Ok(None)
     }
 }
 

@@ -215,6 +215,57 @@ impl SectorDevice for MemoryDisk {
     }
 }
 
+const TEST_PARTITION_START: u32 = 2_048;
+const TEST_PARTITION_SECTORS: u32 = DEVICE_SECTORS;
+
+fn partitioned_disk(partition_type: u8) -> MemoryDisk {
+    let mut disk = MemoryDisk::new();
+    let original = std::mem::take(&mut disk.sectors);
+    for (relative_lba, mut sector) in original {
+        if relative_lba == 0 {
+            put_u32(&mut sector, 28, TEST_PARTITION_START);
+        }
+        disk.sectors
+            .insert(TEST_PARTITION_START + relative_lba, sector);
+    }
+    disk.count = TEST_PARTITION_START + TEST_PARTITION_SECTORS + 1;
+    disk.sectors
+        .insert(TEST_PARTITION_START - 1, [0xa5; SECTOR_SIZE]);
+    disk.sectors.insert(
+        TEST_PARTITION_START + TEST_PARTITION_SECTORS,
+        [0x5a; SECTOR_SIZE],
+    );
+
+    let mut mbr = [0u8; SECTOR_SIZE];
+    write_mbr_entry(
+        &mut mbr,
+        0,
+        0x80,
+        partition_type,
+        TEST_PARTITION_START,
+        TEST_PARTITION_SECTORS,
+    );
+    mbr[510] = 0x55;
+    mbr[511] = 0xaa;
+    disk.sectors.insert(0, mbr);
+    disk
+}
+
+fn write_mbr_entry(
+    mbr: &mut [u8; SECTOR_SIZE],
+    slot: usize,
+    status: u8,
+    partition_type: u8,
+    start_lba: u32,
+    sector_count: u32,
+) {
+    let offset = 446 + slot * 16;
+    mbr[offset] = status;
+    mbr[offset + 4] = partition_type;
+    put_u32(mbr, offset + 8, start_lba);
+    put_u32(mbr, offset + 12, sector_count);
+}
+
 fn put_u16(bytes: &mut [u8], at: usize, value: u16) {
     bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
 }
@@ -758,7 +809,7 @@ fn rejects_invalid_cluster_geometry_and_fat12_cluster_counts() {
 }
 
 #[test]
-fn rejects_partitioned_sector_offset_ambiguous_and_out_of_range_volumes() {
+fn rejects_hidden_sector_mismatch_and_ambiguous_superfloppy_geometry() {
     let mut disk = MemoryDisk::new();
     put_u32(disk.boot_mut(), 28, 1);
     assert_eq!(
@@ -774,6 +825,209 @@ fn rejects_partitioned_sector_offset_ambiguous_and_out_of_range_volumes() {
     put_u16(disk.boot_mut(), 19, 5_001);
     assert_eq!(Volume::mount(&mut disk), Err(Error::VolumeOutOfRange));
     assert_eq!(disk.requests, [0]);
+}
+
+#[test]
+fn mounts_supported_mbr_fat16_types_at_absolute_lbas_and_confines_writes() {
+    for partition_type in [0x04, 0x06, 0x0e] {
+        let mut disk = partitioned_disk(partition_type);
+        let volume = mounted(&mut disk);
+        assert_eq!(disk.requests, [0, TEST_PARTITION_START]);
+
+        disk.clear_requests();
+        let mut original = [0u8; 700];
+        assert_eq!(
+            volume.read_file(&mut disk, "INIT.ELF", &mut original),
+            Ok(600)
+        );
+        assert_eq!(original[0], 0);
+        assert_eq!(original[1], 17);
+        assert_eq!(original[512], 0);
+        assert!(disk.requests.contains(&(TEST_PARTITION_START + ROOT_START)));
+        assert!(disk.requests.contains(&(TEST_PARTITION_START + DATA_START)));
+        assert!(disk
+            .requests
+            .contains(&(TEST_PARTITION_START + DATA_START + 1)));
+        assert!(disk.requests.iter().all(|lba| {
+            *lba >= TEST_PARTITION_START && *lba < TEST_PARTITION_START + TEST_PARTITION_SECTORS
+        }));
+
+        let mut created = volume.create_file(&mut disk, "MBR.TXT").unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, &mut created, 0, b"partition-relative write"),
+            Ok(24)
+        );
+        assert!(disk.writes.iter().all(|lba| {
+            *lba >= TEST_PARTITION_START && *lba < TEST_PARTITION_START + TEST_PARTITION_SECTORS
+        }));
+        let mut readback = [0u8; 24];
+        assert_eq!(
+            volume.read_file(&mut disk, "MBR.TXT", &mut readback),
+            Ok(readback.len())
+        );
+        assert_eq!(&readback, b"partition-relative write");
+        assert_eq!(
+            disk.sectors[&(TEST_PARTITION_START - 1)],
+            [0xa5; SECTOR_SIZE]
+        );
+        assert_eq!(
+            disk.sectors[&(TEST_PARTITION_START + TEST_PARTITION_SECTORS)],
+            [0x5a; SECTOR_SIZE]
+        );
+    }
+}
+
+#[test]
+fn partitioned_write_rollback_never_writes_outside_the_partition() {
+    let mut disk = partitioned_disk(0x06);
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "ROLLBACK.TXT").unwrap();
+    let payload = (0..700).map(|index| (index * 11) as u8).collect::<Vec<_>>();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &payload),
+        Ok(payload.len())
+    );
+
+    disk.clear_requests();
+    disk.fail_write_once_lba = Some(TEST_PARTITION_START + FAT_START + u32::from(FAT_SECTORS));
+    assert_eq!(
+        volume.truncate_file(&mut disk, "ROLLBACK.TXT"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    assert!(
+        disk.writes.len() > 2,
+        "failure and rollback writes were exercised"
+    );
+    assert!(disk.writes.iter().all(|lba| {
+        *lba >= TEST_PARTITION_START && *lba < TEST_PARTITION_START + TEST_PARTITION_SECTORS
+    }));
+    assert_eq!(
+        disk.sectors[&(TEST_PARTITION_START - 1)],
+        [0xa5; SECTOR_SIZE]
+    );
+    assert_eq!(
+        disk.sectors[&(TEST_PARTITION_START + TEST_PARTITION_SECTORS)],
+        [0x5a; SECTOR_SIZE]
+    );
+    let mut restored = vec![0u8; payload.len()];
+    assert_eq!(
+        volume.read_file(&mut disk, "ROLLBACK.TXT", &mut restored),
+        Ok(payload.len())
+    );
+    assert_eq!(restored, payload);
+}
+
+#[test]
+fn rejects_mbr_partitions_that_exceed_device_or_bpb_length() {
+    let mut disk = partitioned_disk(0x06);
+    put_u32(
+        disk.sectors.get_mut(&0).unwrap(),
+        446 + 12,
+        TEST_PARTITION_SECTORS + 2,
+    );
+    assert_eq!(Volume::mount(&mut disk), Err(Error::VolumeOutOfRange));
+    assert_eq!(disk.requests, [0]);
+
+    let mut disk = partitioned_disk(0x06);
+    put_u32(
+        disk.sectors.get_mut(&0).unwrap(),
+        446 + 12,
+        TEST_PARTITION_SECTORS - 1,
+    );
+    assert_eq!(Volume::mount(&mut disk), Err(Error::VolumeOutOfRange));
+    assert_eq!(disk.requests, [0, TEST_PARTITION_START]);
+}
+
+#[test]
+fn rejects_ambiguous_overlapping_and_unsupported_mbr_partition_tables() {
+    let mut disk = partitioned_disk(0x06);
+    write_mbr_entry(disk.sectors.get_mut(&0).unwrap(), 1, 0, 0x06, 8_000, 500);
+    disk.count = 9_000;
+    assert_eq!(
+        Volume::mount(&mut disk),
+        Err(Error::UnsupportedPartitionedVolume)
+    );
+    assert_eq!(disk.requests, [0]);
+
+    let mut disk = partitioned_disk(0x06);
+    write_mbr_entry(disk.sectors.get_mut(&0).unwrap(), 1, 0, 0x07, 3_000, 100);
+    assert_eq!(Volume::mount(&mut disk), Err(Error::InvalidGeometry));
+    assert_eq!(disk.requests, [0]);
+
+    for partition_type in [0x05, 0x0f, 0x85, 0xee, 0x07] {
+        let mut disk = partitioned_disk(partition_type);
+        assert_eq!(
+            Volume::mount(&mut disk),
+            Err(Error::UnsupportedPartitionedVolume)
+        );
+        assert_eq!(disk.requests, [0]);
+    }
+}
+
+#[test]
+fn rejects_mbr_ranges_crossing_lba28_or_u32_boundary() {
+    for (start_lba, sector_count) in [((1 << 28) - 2, 4), (u32::MAX - 1, 4)] {
+        let mut disk = partitioned_disk(0x06);
+        write_mbr_entry(
+            disk.sectors.get_mut(&0).unwrap(),
+            0,
+            0x80,
+            0x06,
+            start_lba,
+            sector_count,
+        );
+        disk.count = u32::MAX;
+        assert_eq!(Volume::mount(&mut disk), Err(Error::VolumeOutOfRange));
+        assert_eq!(disk.requests, [0]);
+    }
+}
+
+#[test]
+fn requires_at_most_one_active_primary_and_allows_other_nonoverlapping_types() {
+    let mut disk = partitioned_disk(0x06);
+    write_mbr_entry(disk.sectors.get_mut(&0).unwrap(), 1, 0, 0x07, 8_000, 500);
+    disk.count = 9_000;
+    let _volume = mounted(&mut disk);
+    assert_eq!(disk.requests, [0, TEST_PARTITION_START]);
+
+    let mut disk = partitioned_disk(0x06);
+    write_mbr_entry(disk.sectors.get_mut(&0).unwrap(), 1, 0x80, 0x07, 8_000, 500);
+    disk.count = 9_000;
+    assert_eq!(
+        Volume::mount(&mut disk),
+        Err(Error::UnsupportedPartitionedVolume)
+    );
+    assert_eq!(disk.requests, [0]);
+}
+
+#[test]
+fn rejects_bad_mbr_signature_flags_empty_entries_and_hidden_sector_mismatch() {
+    let mut disk = partitioned_disk(0x06);
+    disk.sectors.get_mut(&0).unwrap()[511] = 0;
+    assert_eq!(Volume::mount(&mut disk), Err(Error::BadBootSector));
+    assert_eq!(disk.requests, [0]);
+
+    let mut disk = partitioned_disk(0x06);
+    disk.sectors.get_mut(&0).unwrap()[446] = 0x7f;
+    assert_eq!(Volume::mount(&mut disk), Err(Error::InvalidGeometry));
+    assert_eq!(disk.requests, [0]);
+
+    let mut disk = partitioned_disk(0x06);
+    disk.sectors.get_mut(&0).unwrap()[446 + 16 + 8] = 1;
+    assert_eq!(Volume::mount(&mut disk), Err(Error::InvalidGeometry));
+    assert_eq!(disk.requests, [0]);
+
+    let mut disk = partitioned_disk(0x06);
+    put_u32(
+        disk.sectors.get_mut(&TEST_PARTITION_START).unwrap(),
+        28,
+        TEST_PARTITION_START + 1,
+    );
+    assert_eq!(
+        Volume::mount(&mut disk),
+        Err(Error::UnsupportedPartitionedVolume)
+    );
+    assert_eq!(disk.requests, [0, TEST_PARTITION_START]);
 }
 
 #[test]
