@@ -96,6 +96,7 @@ class TcpPeer:
         self.reassembly_gap_ack = None
         self.reassembly_fill_ack = None
         self._pending_fin: tuple[int, bytes] | None = None
+        self._deferred_fin: tuple[bytes, bytes, int, int] | None = None
         self._fin_timer: threading.Timer | None = None
         self.thread = threading.Thread(target=self._run, name="northstar-tcp-peer", daemon=True)
         self.thread.start()
@@ -194,11 +195,16 @@ class TcpPeer:
             self._on_syn(client_mac, client_ip, source_port, destination_port, sequence)
         elif flags & TCP_RST:
             return
-        elif flags & TCP_FIN:
-            self._on_fin(client_mac, client_ip, source_port, destination_port, sequence)
         elif payload:
             self._on_data(client_mac, client_ip, source_port, destination_port,
                           sequence, acknowledgement, payload)
+            if flags & TCP_FIN:
+                self._on_fin(
+                    client_mac, client_ip, source_port, destination_port,
+                    (sequence + len(payload)) & 0xFFFFFFFF,
+                )
+        elif flags & TCP_FIN:
+            self._on_fin(client_mac, client_ip, source_port, destination_port, sequence)
         elif flags & TCP_ACK:
             if self._pending_reassembly is not None:
                 pending = self._pending_reassembly
@@ -231,6 +237,10 @@ class TcpPeer:
             elif (self._expected_reassembly_ack is not None
                   and acknowledgement == self._expected_reassembly_ack):
                 self.reassembly_fill_ack = acknowledgement
+                if self._deferred_fin is not None:
+                    deferred_fin = self._deferred_fin
+                    self._deferred_fin = None
+                    self._send_server_fin(*deferred_fin)
             with self.lock:
                 pending_fin = self._pending_fin
                 if pending_fin is not None and acknowledgement == pending_fin[0]:
@@ -251,6 +261,7 @@ class TcpPeer:
                 if self._fin_timer is not None:
                     self._fin_timer.cancel()
                     self._fin_timer = None
+            self._deferred_fin = None
             self._active_port = client_port
             self._active_peer_port = server_port
             self._client_ip = client_ip
@@ -315,6 +326,16 @@ class TcpPeer:
         server_sequence = self._server_next
         self._send(build_tcp_frame(client_mac, client_ip, client_port, server_port,
                                    server_sequence, self._client_next, TCP_ACK))
+        if self._pending_reassembly is not None:
+            pending = self._pending_reassembly
+            self._pending_reassembly = (*pending[:6], self._client_next)
+            self._deferred_fin = (client_mac, client_ip, client_port, server_port)
+            return
+        self._send_server_fin(client_mac, client_ip, client_port, server_port)
+
+    def _send_server_fin(self, client_mac: bytes, client_ip: bytes,
+                         client_port: int, server_port: int):
+        server_sequence = self._server_next
         fin_frame = build_tcp_frame(client_mac, client_ip, client_port, server_port,
                                     server_sequence, self._client_next, TCP_FIN | TCP_ACK)
         with self.lock:

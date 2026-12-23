@@ -49,6 +49,102 @@ pub const SEND_WINDOW_SEGMENTS: usize = 16;
 pub const SEND_WINDOW_BYTES: usize = SEND_WINDOW_SEGMENTS * MSS_BYTES;
 const SERIAL_HALF_RANGE: u32 = 1 << 31;
 
+/// RFC 9293 recommends starting persist after one RTO and exponentially
+/// backing off; cap at eight RTOs to retain bounded probe cadence.
+pub const PERSIST_INITIAL_POLL_LIMIT: u32 = RETRY_POLL_LIMIT;
+pub const PERSIST_MAX_POLL_LIMIT: u32 = RETRY_POLL_LIMIT * 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PersistTimer {
+    armed: bool,
+    last_probe_poll: u32,
+    interval_poll_limit: u32,
+}
+
+impl PersistTimer {
+    pub const fn new() -> Self {
+        Self {
+            armed: false,
+            last_probe_poll: 0,
+            interval_poll_limit: PERSIST_INITIAL_POLL_LIMIT,
+        }
+    }
+
+    pub const fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    pub const fn interval_poll_limit(&self) -> u32 {
+        self.interval_poll_limit
+    }
+
+    pub fn arm(&mut self, now: u32) {
+        if !self.armed {
+            self.armed = true;
+            self.last_probe_poll = now;
+            self.interval_poll_limit = PERSIST_INITIAL_POLL_LIMIT;
+        }
+    }
+
+    pub fn probe_due(&self, now: u32) -> bool {
+        self.armed && now.wrapping_sub(self.last_probe_poll) >= self.interval_poll_limit
+    }
+
+    /// Record a probe and grow only the following interval.
+    pub fn record_probe(&mut self, now: u32) {
+        self.arm(now);
+        self.last_probe_poll = now;
+        self.interval_poll_limit = self
+            .interval_poll_limit
+            .saturating_mul(2)
+            .min(PERSIST_MAX_POLL_LIMIT);
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
+/// Last accepted peer window update, tracked independently from ACK progress.
+/// TCP sequence ordering uses the RFC serial-number half-range rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowUpdate {
+    initialized: bool,
+    sequence: u32,
+    acknowledgement: u32,
+}
+
+impl WindowUpdate {
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            sequence: 0,
+            acknowledgement: 0,
+        }
+    }
+
+    pub fn accept(&mut self, sequence: u32, acknowledgement: u32) -> bool {
+        let is_new = !self.initialized
+            || serial_number_greater(sequence, self.sequence)
+            || (sequence == self.sequence
+                && serial_number_greater_or_equal(acknowledgement, self.acknowledgement));
+        if is_new {
+            self.initialized = true;
+            self.sequence = sequence;
+            self.acknowledgement = acknowledgement;
+        }
+        is_new
+    }
+}
+
+fn serial_number_greater(left: u32, right: u32) -> bool {
+    left != right && left.wrapping_sub(right) < SERIAL_HALF_RANGE
+}
+
+fn serial_number_greater_or_equal(left: u32, right: u32) -> bool {
+    left == right || serial_number_greater(left, right)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutboundSegment {
     pub sequence: u32,
@@ -339,6 +435,7 @@ impl FastRetransmit {
             && send_next != send_unacknowledged
             && flags == ACK
             && payload_length == 0
+            && advertised_window != 0
             && oldest_segment_has_data;
         if !eligible_duplicate {
             self.reset_baseline(acknowledgement, advertised_window);
@@ -900,6 +997,26 @@ mod tests {
         assert!(!changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
         assert!(!changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
         assert!(changed_window.observe_ack(200, 200, 456, ACK, 0, 64, true));
+    }
+
+    #[test]
+    fn zero_window_duplicate_acks_do_not_trigger_fast_retransmit() {
+        let mut recovery = FastRetransmit::new();
+        recovery.reset_baseline(100, 0);
+
+        for _ in 0..6 {
+            assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 0, true));
+        }
+        assert_eq!(recovery.duplicate_ack_count(), 0);
+        assert!(!recovery.triggered());
+
+        // Once a non-zero window is advertised, ordinary duplicate ACKs must
+        // still enter fast retransmit after the normal three-ACK threshold.
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(!recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(recovery.observe_ack(100, 100, 356, ACK, 0, 64, true));
+        assert!(recovery.triggered());
     }
 
     #[test]
@@ -1557,5 +1674,41 @@ mod tests {
             payload: b"",
         };
         assert_eq!(reset_response_fields(received), None);
+    }
+
+    #[test]
+    fn persist_timer_waits_one_rto_then_exponentially_backs_off_and_caps() {
+        let mut timer = PersistTimer::new();
+        let start = u32::MAX - 5;
+        timer.arm(start);
+        assert!(!timer.probe_due(start.wrapping_add(PERSIST_INITIAL_POLL_LIMIT - 1)));
+        let first = start.wrapping_add(PERSIST_INITIAL_POLL_LIMIT);
+        assert!(timer.probe_due(first));
+        timer.record_probe(first);
+        assert_eq!(timer.interval_poll_limit(), PERSIST_INITIAL_POLL_LIMIT * 2);
+        assert!(!timer.probe_due(first.wrapping_add(PERSIST_INITIAL_POLL_LIMIT * 2 - 1)));
+        let second = first.wrapping_add(PERSIST_INITIAL_POLL_LIMIT * 2);
+        assert!(timer.probe_due(second));
+        timer.record_probe(second);
+        assert_eq!(timer.interval_poll_limit(), PERSIST_INITIAL_POLL_LIMIT * 4);
+        for attempt in 0..8 {
+            timer.record_probe(second.wrapping_add(attempt));
+        }
+        assert_eq!(timer.interval_poll_limit(), PERSIST_MAX_POLL_LIMIT);
+        timer.reset();
+        assert!(!timer.is_armed());
+        assert_eq!(timer.interval_poll_limit(), PERSIST_INITIAL_POLL_LIMIT);
+    }
+
+    #[test]
+    fn window_update_rejects_stale_sequence_or_ack_and_accepts_wraparound() {
+        let mut update = WindowUpdate::new();
+        assert!(update.accept(0xffff_fffe, 0xffff_ffff));
+        assert!(!update.accept(0xffff_fffd, 0));
+        assert!(!update.accept(0xffff_fffe, 0xffff_fffe));
+        assert!(update.accept(0xffff_fffe, 0));
+        assert!(update.accept(1, 0xffff_ffff));
+        assert!(!update.accept(0, 0));
+        assert!(update.accept(1, 0));
     }
 }

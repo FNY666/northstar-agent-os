@@ -192,6 +192,10 @@ class EthernetSwitch:
         self.held_client_frames: list[tuple[int, bytes]] = []
         self.hold_server_ips: set[str] = set()
         self.held_server_frames: list[tuple[str, bytes]] = []
+        self.held_server_fin_ack_frames: list[tuple[str, bytes]] = []
+        self.hold_fin_ack_until_window_ips: set[str] = set()
+        self.hold_server_fin_ips: set[str] = set()
+        self.held_server_fin_frames: list[tuple[str, bytes]] = []
         self.attack_stream = False
         self.attack_clones_sent = False
         self.drop_sequence: int | None = None
@@ -201,6 +205,8 @@ class EthernetSwitch:
         self.server_data_end: dict[tuple[str, int], int] = {}
         self.syn_isn: dict[tuple[str, int], int] = {}
         self.client_isn: dict[tuple[str, int], int] = {}
+        self.client_data_end: dict[tuple[str, int], int] = {}
+        self.client_receive_state: dict[tuple[str, int], tuple[int, int]] = {}
         for thread in self.threads:
             thread.start()
 
@@ -249,18 +255,112 @@ class EthernetSwitch:
                 if frame is None:
                     return
                 meta = metadata(frame)
-                if meta is not None and meta["payload"]:
+                release_fins = []
+                hold_frame = False
+                client_ack = (
+                    source in (1, 2) and meta is not None
+                    and not meta["payload"] and meta["flags"] & 0x10 != 0
+                )
+                if meta is not None:
                     with self.lock:
-                        if source in self.hold_client_sides:
+                        if meta["payload"] and source in self.hold_client_sides:
                             self.held_client_frames.append((source, frame))
-                            continue
+                            hold_frame = True
                         if source == 0 and meta["destination_ip"] in self.hold_server_ips:
-                            self.held_server_frames.append((meta["destination_ip"], frame))
-                            continue
+                            if meta["payload"]:
+                                self.held_server_frames.append((meta["destination_ip"], frame))
+                                hold_frame = True
+                                if meta["destination_ip"] == CLIENT_B_IP:
+                                    release_fins = self._release_held_server_fin_locked(CLIENT_A_IP)
+                            elif self._is_client_fin_ack(meta):
+                                self.held_server_fin_ack_frames.append(
+                                    (meta["destination_ip"], frame)
+                                )
+                                hold_frame = True
+                        elif (source == 0 and self._is_client_fin_ack(meta)
+                              and meta["destination_ip"] in self.hold_fin_ack_until_window_ips):
+                            if self._client_accepts_server_sequence_locked(meta):
+                                self.hold_fin_ack_until_window_ips.discard(meta["destination_ip"])
+                            else:
+                                self.held_server_fin_ack_frames.append(
+                                    (meta["destination_ip"], frame)
+                                )
+                                hold_frame = True
+                        elif (source == 0 and meta["flags"] & 0x01
+                              and meta["destination_ip"] in self.hold_server_fin_ips):
+                            if any(ip == CLIENT_B_IP for ip, _ in self.held_server_frames):
+                                self.hold_server_fin_ips.discard(meta["destination_ip"])
+                            else:
+                                self.held_server_fin_frames.append(
+                                    (meta["destination_ip"], frame)
+                                )
+                                hold_frame = True
+                for _, fin in release_fins:
+                    self._route(0, fin)
+                if hold_frame:
+                    continue
                 self._route(source, frame)
+                if client_ack:
+                    self._release_window_eligible_fin_acks(
+                        meta["source_ip"], meta["destination_port"]
+                    )
         except (OSError, RuntimeError):
             if not self.stop_event.is_set():
                 raise
+
+    def _is_client_fin_ack(self, meta) -> bool:
+        client_end = self.client_data_end.get(
+            (meta["destination_ip"], meta["destination_port"])
+        )
+        return (
+            client_end is not None
+            and not meta["payload"]
+            and meta["flags"] & 0x10 != 0
+            and meta["acknowledgement"] == ((client_end + 1) & 0xFFFFFFFF)
+        )
+
+    def _client_accepts_server_sequence_locked(self, meta) -> bool:
+        receive_state = self.client_receive_state.get(
+            (meta["destination_ip"], meta["source_port"])
+        )
+        if receive_state is None:
+            return False
+        acknowledgement, window = receive_state
+        distance = (meta["sequence"] - acknowledgement) & 0xFFFFFFFF
+        if window == 0:
+            return distance == 0
+        return distance < window
+
+    def _release_window_eligible_fin_acks(self, client_ip: str, server_port: int):
+        with self.lock:
+            ready = []
+            retained = []
+            for ip, frame in self.held_server_fin_ack_frames:
+                meta = metadata(frame)
+                if (ip == client_ip and meta is not None
+                        and meta["source_port"] == server_port
+                        and self._client_accepts_server_sequence_locked(meta)):
+                    ready.append((ip, frame))
+                else:
+                    retained.append((ip, frame))
+            self.held_server_fin_ack_frames = retained
+            if ready:
+                self.hold_fin_ack_until_window_ips.discard(client_ip)
+        for _, frame in ready:
+            self._route(0, frame)
+
+    def _release_held_server_fin_locked(self, destination_ip: str):
+        if not any(ip == CLIENT_B_IP for ip, _ in self.held_server_frames):
+            return []
+        self.hold_server_fin_ips.discard(destination_ip)
+        ready = [
+            (ip, frame) for ip, frame in self.held_server_fin_frames
+            if ip == destination_ip
+        ]
+        self.held_server_fin_frames = [
+            item for item in self.held_server_fin_frames if item[0] != destination_ip
+        ]
+        return ready
 
     def _record(self, source: int, frame: bytes, *, forwarded: bool, injected: bool = False):
         meta = metadata(frame)
@@ -273,10 +373,21 @@ class EthernetSwitch:
 
     def _forward(self, source: int, frame: bytes, *, injected: bool = False):
         self._record(source, frame, forwarded=True, injected=injected)
+        meta = metadata(frame)
         packet = struct.pack("!I", len(frame)) + frame
-        for destination in range(3):
-            if destination == source:
-                continue
+        known_mac_sides = {
+            SERVER_MAC: 0,
+            CLIENT_A_MAC: 1,
+            CLIENT_B_MAC: 2,
+        }
+        destination_side = known_mac_sides.get(frame[:6])
+        if frame[0] & 1 or destination_side is None:
+            destinations = [side for side in range(3) if side != source]
+        elif destination_side == source:
+            destinations = []
+        else:
+            destinations = [destination_side]
+        for destination in destinations:
             target = self.peers[destination]
             if target is None:
                 continue
@@ -289,6 +400,17 @@ class EthernetSwitch:
             self._forward(source, frame, injected=injected)
             return
         with self.lock:
+            if source in (1, 2) and meta["payload"] and not injected:
+                key = (meta["source_ip"], meta["source_port"])
+                end = (meta["sequence"] + len(meta["payload"])) & 0xFFFFFFFF
+                previous = self.client_data_end.get(key)
+                advance = 0 if previous is None else (end - previous) & 0xFFFFFFFF
+                if previous is None or (0 < advance < (1 << 31)):
+                    self.client_data_end[key] = end
+            if source in (1, 2) and not injected and meta["flags"] & 0x10:
+                self.client_receive_state[(meta["source_ip"], meta["destination_port"])] = (
+                    meta["acknowledgement"], meta["window"],
+                )
             if source in (1, 2) and meta["flags"] & 0x02 and not meta["flags"] & 0x10:
                 self.client_isn[(meta["source_ip"], meta["source_port"])] = meta["sequence"]
             if source == 0 and meta["flags"] & 0x12 == 0x12:
@@ -345,9 +467,19 @@ class EthernetSwitch:
     def release_server_ip(self, destination_ip: str):
         with self.lock:
             self.hold_server_ips.discard(destination_ip)
+            self.hold_server_fin_ips.discard(destination_ip)
             ready = [(ip, frame) for ip, frame in self.held_server_frames if ip == destination_ip]
             self.held_server_frames = [item for item in self.held_server_frames if item[0] != destination_ip]
+            fins = [
+                (ip, frame) for ip, frame in self.held_server_fin_frames
+                if ip == destination_ip
+            ]
+            self.held_server_fin_frames = [
+                item for item in self.held_server_fin_frames if item[0] != destination_ip
+            ]
         for _, frame in ready:
+            self._route(0, frame)
+        for _, frame in fins:
             self._route(0, frame)
 
     def inject_third_syn(self, server_port: int):
@@ -376,7 +508,8 @@ class EthernetSwitch:
         raise TimeoutError("server did not emit the expected RST/ACK for a full listener")
 
     def wait_held(self, *, client_count: int = 0, client_sides: set[int] | None = None,
-                  server_ips: set[str] | None = None, timeout: float = 20):
+                  server_ips: set[str] | None = None, fin_ack_ips: set[str] | None = None,
+                  timeout: float = 20):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.lock:
@@ -384,14 +517,19 @@ class EthernetSwitch:
                 clients_ready = (len(self.held_client_frames) >= client_count
                                  and (not client_sides or client_sides.issubset(held_sides)))
                 destinations = {ip for ip, _ in self.held_server_frames}
-                servers_ready = not server_ips or server_ips.issubset(destinations)
+                fin_ack_destinations = {ip for ip, _ in self.held_server_fin_ack_frames}
+                servers_ready = (
+                    (not server_ips or server_ips.issubset(destinations))
+                    and (not fin_ack_ips or fin_ack_ips.issubset(fin_ack_destinations))
+                )
             if clients_ready and servers_ready:
                 return
             time.sleep(0.02)
         with self.lock:
             raise TimeoutError(
                 f"relay hold timeout: client_frames={len(self.held_client_frames)} "
-                f"server_ips={[ip for ip, _ in self.held_server_frames]}"
+                f"server_ips={[ip for ip, _ in self.held_server_frames]} "
+                f"server_fin_ack_ips={[ip for ip, _ in self.held_server_fin_ack_frames]}"
             )
 
     def release_rst_from_client_a(self):
@@ -533,8 +671,12 @@ def audit_stream(relay: EthernetSwitch, source_ip: str, destination_ip: str,
     ack_offsets = [((event["acknowledgement"] - stream_start) & 0xFFFFFFFF)
                    for event in receiver_acks]
     ack_offsets = [offset for offset in ack_offsets if offset <= len(expected) + 1]
-    if len(expected) not in ack_offsets:
-        raise RuntimeError("receiver did not cumulatively ACK the complete data stream")
+    final_fin_consumed = bool(unique[-1]["flags"] & 0x01)
+    required_ack = len(expected) + int(final_fin_consumed)
+    if required_ack not in ack_offsets:
+        raise RuntimeError(
+            f"receiver did not cumulatively ACK the complete stream through offset {required_ack}"
+        )
     highest_acknowledged = max(ack_offsets, default=0)
     uncovered = [boundary for boundary in boundaries if boundary > highest_acknowledged]
     if uncovered:
@@ -618,7 +760,9 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
     payload_a = patterned(ord("a")).encode()
     payload_b = patterned(ord("b")).encode()
     relay.hold_client_sides = {1, 2}
-    relay.hold_server_ips = {CLIENT_A_IP, CLIENT_B_IP}
+    relay.hold_server_ips = {CLIENT_B_IP}
+    relay.hold_fin_ack_until_window_ips = {CLIENT_A_IP, CLIENT_B_IP}
+    relay.hold_server_fin_ips = {CLIENT_A_IP}
     relay.attack_stream = True
     relay.bad_ack_enabled = True
 
@@ -651,10 +795,14 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
     c_server, _ = wait_two_markers(
         server, b"NORTHSTAR_NET_TCP_SERVER_RX bytes=512", c_server, 60,
     )
-    relay.wait_held(server_ips={CLIENT_A_IP, CLIENT_B_IP}, timeout=20)
+    relay.wait_held(
+        server_ips={CLIENT_B_IP},
+        fin_ack_ips={CLIENT_B_IP},
+        timeout=20,
+    )
 
-    # Let peer A complete its FIN close while peer B's echo response is held.
-    relay.release_server_ip(CLIENT_A_IP)
+    # Peer A's echo and FIN ACK flow normally. Its final server FIN is released
+    # as soon as B's first echo payload is held, so A closes while B remains blocked.
     c_a, output_a = wait_marker(
         client_a, b"TCP echo verified and connection closed", c_a, 150,
     )
@@ -664,6 +812,11 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
     )
     if b"TCP echo verified and connection closed" in shell.serial_bytes(client_b[2])[c_b:]:
         raise RuntimeError("peer B closed before its held response was released")
+    with relay.lock:
+        if not any(ip == CLIENT_B_IP for ip, _ in relay.held_server_frames):
+            raise RuntimeError("peer B response was not still held after peer A closed")
+        if any(ip == CLIENT_A_IP for ip, _ in relay.held_server_fin_frames):
+            raise RuntimeError("peer A final FIN remained held after peer A closed")
     relay.release_server_ip(CLIENT_B_IP)
     c_b, output_b = wait_marker(
         client_b, b"TCP echo verified and connection closed", c_b, 150,

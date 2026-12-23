@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import re
 import socket
 import struct
 import sys
@@ -61,6 +62,16 @@ class EthernetRelay:
         self.data_forward_delay = 0.0
         self.window_clamp_side = None
         self.window_clamp = None
+        self.window_clamp_both = False
+        self.persist_open_after_probes = None
+        self.persist_drop_acks_before_open = False
+        self.persist_probe_side = None
+        self.persist_reset_after_probes = None
+        self.persist_reset_injections = 0
+        self.persist_probe_count = 0
+        self.persist_probe_observations = []
+        self.persist_ack_drops = 0
+        self.persist_opened_at = None
         self.tcp_events = []
         self.arp_events = []
         self.send_locks = [threading.Lock(), threading.Lock()]
@@ -82,6 +93,9 @@ class EthernetRelay:
         self.drop_ack_source_side = None
         self.drop_ack_port = None
         self.dropped_acks = 0
+        self.drop_rst_source_side = None
+        self.drop_rst_port = None
+        self.dropped_rsts = 0
         self.sequence_wrap_port = None
         self.sequence_wrap_client_side = None
         self.sequence_wrap_client_offset = None
@@ -125,8 +139,30 @@ class EthernetRelay:
                    duplicate_server_fin_after_ack=False,
                    ack_release_after_data_segments=None, partial_ack=False,
                    drop_ack_source_side=None, drop_ack_port=None,
+                   drop_rst_source_side=None, drop_rst_port=None,
                    sequence_wrap_port=None, sequence_wrap_client_side=None,
-                   paced_data_side=None, data_forward_delay: float = 0.0):
+                   paced_data_side=None, data_forward_delay: float = 0.0,
+                   persist_open_after_probes: int | None = None,
+                   persist_drop_acks_before_open: bool = False,
+                   persist_probe_side: int | None = None,
+                   persist_reset_after_probes: int | None = None,
+                   window_clamp_both: bool = False):
+        if persist_open_after_probes is not None and (
+            persist_open_after_probes < 2
+            or window_clamp_side not in (0, 1)
+            or window_clamp != 0
+        ):
+            raise ValueError("persist validation requires a zero clamp and at least two probes")
+        if persist_drop_acks_before_open and persist_open_after_probes is None:
+            raise ValueError("persist ACK dropping requires an automatic window-open threshold")
+        if persist_probe_side is not None and persist_probe_side not in (0, 1):
+            raise ValueError("persist probe side must identify one of the two guests")
+        if persist_reset_after_probes is not None and (
+            persist_reset_after_probes < 1 or persist_probe_side not in (0, 1)
+        ):
+            raise ValueError("persist reset requires a probe side and positive threshold")
+        if persist_reset_after_probes is not None and persist_open_after_probes is not None:
+            raise ValueError("one persist exchange cannot both reset and reopen automatically")
         with self.lock:
             self.drop_synack_limit = drop_synacks
             self.dropped_synacks = 0
@@ -155,6 +191,22 @@ class EthernetRelay:
             self.data_forward_delay = data_forward_delay
             self.window_clamp_side = window_clamp_side
             self.window_clamp = window_clamp
+            self.window_clamp_both = window_clamp_both
+            self.persist_open_after_probes = persist_open_after_probes
+            self.persist_drop_acks_before_open = persist_drop_acks_before_open
+            self.persist_probe_side = (
+                persist_probe_side
+                if persist_probe_side is not None
+                else 1 - window_clamp_side
+                if persist_open_after_probes is not None
+                else None
+            )
+            self.persist_reset_after_probes = persist_reset_after_probes
+            self.persist_reset_injections = 0
+            self.persist_probe_count = 0
+            self.persist_probe_observations = []
+            self.persist_ack_drops = 0
+            self.persist_opened_at = None
             self.duplicate_server_fin_after_ack = duplicate_server_fin_after_ack
             self.server_fins = {}
             self.server_data = {}
@@ -173,6 +225,9 @@ class EthernetRelay:
             self.drop_ack_source_side = drop_ack_source_side
             self.drop_ack_port = drop_ack_port
             self.dropped_acks = 0
+            self.drop_rst_source_side = drop_rst_source_side
+            self.drop_rst_port = drop_rst_port
+            self.dropped_rsts = 0
             self.sequence_wrap_port = sequence_wrap_port
             self.sequence_wrap_client_side = sequence_wrap_client_side
             self.sequence_wrap_client_offset = None
@@ -417,11 +472,25 @@ class EthernetRelay:
 
     def _process_ack_fault(self, source_side: int, frame: bytes, metadata):
         flags = metadata["flags"]
-        if not flags & 0x10 or flags & 0x07:
+        if not flags & 0x10 or flags & 0x06:
             return frame, False
         if self.server_port not in (metadata["source_port"], metadata["destination_port"]):
             return frame, False
         with self.lock:
+            if (self.persist_drop_acks_before_open
+                    and self.persist_open_after_probes is not None
+                    and self.persist_probe_count > 0
+                    and self.persist_probe_count < self.persist_open_after_probes
+                    and self.persist_probe_observations):
+                probe = self.persist_probe_observations[0]
+                if (source_side != self.persist_probe_side
+                        and metadata["source_port"] == probe["destination_port"]
+                        and metadata["destination_port"] == probe["source_port"]
+                        and metadata["acknowledgement"]
+                        == (probe["sequence"] + 1) & 0xFFFFFFFF):
+                    self.persist_ack_drops += 1
+                    return frame, True
+
             data_sender_side = 1 - source_side
             sender_events = [
                 event for event in self.tcp_events
@@ -600,6 +669,7 @@ class EthernetRelay:
                     return
 
                 frame = self._translate_sequence(source_side, frame)
+                inject_persist_reset = False
                 metadata = self._tcp_metadata(frame)
                 if metadata is not None:
                     frame, drop_ack = self._process_ack_fault(
@@ -609,6 +679,52 @@ class EthernetRelay:
                         self._record_tcp(source_side, frame, forwarded=False)
                         continue
                     metadata = self._tcp_metadata(frame)
+                if metadata is not None and metadata["flags"] & 0x10:
+                    with self.lock:
+                        reset_after = self.persist_reset_after_probes
+                        probe = (
+                            self.persist_probe_observations[-1]
+                            if self.persist_probe_observations else None
+                        )
+                        should_reset = (
+                            reset_after is not None
+                            and self.persist_probe_count >= reset_after
+                            and self.persist_reset_injections == 0
+                            and probe is not None
+                            and source_side != self.persist_probe_side
+                            and metadata["source_port"] == probe["destination_port"]
+                            and metadata["destination_port"] == probe["source_port"]
+                            and metadata["acknowledgement"] == probe["sequence"]
+                            and metadata["window"] == 0
+                            and not metadata["payload"]
+                            and metadata["flags"] == 0x10
+                        )
+                        if should_reset:
+                            self.persist_reset_injections += 1
+                    if should_reset:
+                        frame = self._set_flags_and_ack(
+                            frame, 0x14, metadata["acknowledgement"],
+                        )
+                        metadata = self._tcp_metadata(frame)
+                        inject_persist_reset = True
+                if metadata is not None:
+                    with self.lock:
+                        drop_rst = (
+                            metadata["flags"] & 0x04
+                            and source_side == self.drop_rst_source_side
+                            and self.drop_rst_port in (
+                                None, self.server_port,
+                            )
+                            and self.server_port in (
+                                metadata["source_port"],
+                                metadata["destination_port"],
+                            )
+                        )
+                        if drop_rst:
+                            self.dropped_rsts += 1
+                    if drop_rst:
+                        self._record_tcp(source_side, frame, forwarded=False)
+                        continue
                 if metadata is not None:
                     with self.lock:
                         awaiting_final_ack_data = (
@@ -688,9 +804,50 @@ class EthernetRelay:
                 # outbound frames; the relay does not terminate TCP.
                 with self.lock:
                     clamp = (self.window_clamp
-                             if self.window_clamp_side == source_side else None)
+                             if (self.window_clamp_both
+                                 or self.window_clamp_side == source_side) else None)
                 if clamp is not None and self._tcp_view(frame) is not None:
                     frame = self._set_window(frame, clamp)
+
+                metadata = self._tcp_metadata(frame)
+                with self.lock:
+                    observe_persist_probe = (
+                        self.persist_probe_side is not None
+                        and (
+                            (self.persist_open_after_probes is not None
+                             and self.persist_opened_at is None)
+                            or (self.persist_reset_after_probes is not None
+                                and self.persist_probe_count
+                                < self.persist_reset_after_probes)
+                        )
+                    )
+                if (metadata is not None and metadata["payload"]
+                        and observe_persist_probe
+                        and source_side == self.persist_probe_side
+                        and len(metadata["payload"]) == 1
+                        and (metadata["destination_port"] == self.server_port
+                             if source_side == 1
+                             else metadata["source_port"] == self.server_port)):
+                    timestamp = time.monotonic()
+                    with self.lock:
+                        self.persist_probe_count += 1
+                        observation = {
+                            "source_side": source_side,
+                            "source_port": metadata["source_port"],
+                            "destination_port": metadata["destination_port"],
+                            "sequence": metadata["sequence"],
+                            "payload": metadata["payload"],
+                            "timestamp": timestamp,
+                            "forwarded": True,
+                            "ip_checksum_valid": metadata["ip_checksum_valid"],
+                            "tcp_checksum_valid": metadata["tcp_checksum_valid"],
+                        }
+                        self.persist_probe_observations.append(observation)
+                        if (self.persist_open_after_probes is not None
+                                and self.persist_probe_count >= self.persist_open_after_probes):
+                            self.persist_opened_at = timestamp
+                            self.window_clamp = None
+                            self.window_clamp_both = False
 
                 if source_side == 0 and self._is_syn_ack(frame):
                     with self.lock:
@@ -770,7 +927,7 @@ class EthernetRelay:
                         forward(frame, injected=True)
                     continue
 
-                forward(frame)
+                forward(frame, injected=inject_persist_reset)
                 if duplicate_fin is not None:
                     # Let the peer finish close and install its tombstone first.
                     time.sleep(2.0)
@@ -866,6 +1023,10 @@ def audit_data_stream(relay: EthernetRelay, sending_side: int, port: int,
 
     sequence = unique_segments[0]["sequence"]
     boundaries = set()
+    final_segment = unique_segments[-1]
+    final_data_end = (final_segment["sequence"] + len(final_segment["payload"])) & 0xFFFFFFFF
+    final_fin_attached = bool(final_segment["flags"] & 0x01)
+    final_fin_end = (final_data_end + int(final_fin_attached)) & 0xFFFFFFFF
     acknowledged = {
         event.get("wire_acknowledgement", event["acknowledgement"])
         for event in receiver_acks
@@ -879,10 +1040,23 @@ def audit_data_stream(relay: EthernetRelay, sending_side: int, port: int,
         boundaries.add(sequence)
     if require_every_boundary_ack:
         missing = boundaries - acknowledged
+        if final_fin_attached:
+            if final_fin_end not in acknowledged:
+                raise RuntimeError(
+                    f"receiver did not cumulatively ACK final data plus FIN at {final_fin_end}"
+                )
+            missing.discard(final_data_end)
         if missing:
             raise RuntimeError(f"receiver omitted cumulative ACK boundaries: {sorted(missing)}")
     else:
         first_sequence = unique_segments[0]["sequence"]
+        max_cumulative_advance = total
+        if final_fin_attached:
+            if final_fin_end not in acknowledged:
+                raise RuntimeError(
+                    f"receiver did not cumulatively ACK final data plus FIN at {final_fin_end}"
+                )
+            max_cumulative_advance += 1
         valid_advances = [
             (ack - first_sequence) & 0xFFFFFFFF
             for ack in acknowledged
@@ -890,9 +1064,13 @@ def audit_data_stream(relay: EthernetRelay, sending_side: int, port: int,
         ]
         for boundary in boundaries:
             required_advance = (boundary - first_sequence) & 0xFFFFFFFF
-            if not any(required_advance <= advance <= total for advance in valid_advances):
+            if not any(required_advance <= advance <= max_cumulative_advance
+                       for advance in valid_advances):
                 raise RuntimeError(
-                    f"no forwarded cumulative ACK covered stream boundary {boundary}"
+                    f"no forwarded cumulative ACK covered stream boundary {boundary}; "
+                    f"first={first_sequence} advance={required_advance} total={total} "
+                    f"final_fin={final_fin_attached} fin_end={final_fin_end} "
+                    f"ack_advances={sorted(set(valid_advances))}"
                 )
     return [len(event["payload"]) for event in unique_segments]
 
@@ -1095,7 +1273,13 @@ def assert_partial_ack_recovery(relay: EthernetRelay, sending_side: int, port: i
                     < second_retransmission["timestamp"]]
     if not partial_acks:
         raise RuntimeError("second hole retransmission was not preceded by its partial ACK")
-    recovery_edge = (first_sequence + len(expected)) & 0xFFFFFFFF
+    data_end = (first_sequence + len(expected)) & 0xFFFFFFFF
+    final_segment = next((event for event in data
+                          if ((event["sequence"] + len(event["payload"])) & 0xFFFFFFFF)
+                          == data_end), None)
+    if final_segment is None:
+        raise RuntimeError("partial-ACK recovery could not identify the final data segment")
+    recovery_edge = (data_end + int(bool(final_segment["flags"] & 0x01))) & 0xFFFFFFFF
     if not any(
         event.get("wire_acknowledgement", event["acknowledgement"]) == recovery_edge
         and event["timestamp"] > second_retransmission["timestamp"]
@@ -1162,7 +1346,13 @@ def assert_partial_ack_progress(relay: EthernetRelay, sending_side: int, port: i
         raise RuntimeError("relay did not inject the requested partial ACK")
     data = _unique_direction_data(events, sending_side, port, as_client=as_client)
     first_sequence = data[0]["sequence"]
-    final_sequence = (first_sequence + expected_length) & 0xFFFFFFFF
+    data_end = (first_sequence + expected_length) & 0xFFFFFFFF
+    final_segment = next((event for event in data
+                          if ((event["sequence"] + len(event["payload"])) & 0xFFFFFFFF)
+                          == data_end), None)
+    if final_segment is None:
+        raise RuntimeError("partial-ACK progress could not identify the final data segment")
+    final_sequence = (data_end + int(bool(final_segment["flags"] & 0x01))) & 0xFFFFFFFF
     receiver_side = 1 - sending_side
     receiver_acks = [
         event for event in events
@@ -1203,8 +1393,8 @@ def assert_sequence_wrap(relay: EthernetRelay, sending_side: int, port: int,
         )
 
 
-def assert_fin_after_data_ack(relay: EthernetRelay, sending_side: int, port: int,
-                              expected_length: int, *, as_client: bool):
+def assert_fin_sequence_and_ack(relay: EthernetRelay, sending_side: int, port: int,
+                                expected_length: int, *, as_client: bool):
     with relay.lock:
         events = list(relay.tcp_events)
     data = _unique_direction_data(events, sending_side, port, as_client=as_client)
@@ -1216,21 +1406,32 @@ def assert_fin_after_data_ack(relay: EthernetRelay, sending_side: int, port: int
             if event["source_side"] == sending_side and event["forwarded"]
             and event["source_port"] == source_port
             and event["destination_port"] == destination_port
-            and event["flags"] & 0x01 and not event["payload"]]
+            and event["flags"] & 0x01]
     if not fins:
         raise RuntimeError(f"sender side={sending_side} did not send FIN")
     fin = min(fins, key=lambda event: event["timestamp"])
-    if fin["sequence"] != data_end:
+    if ((fin["sequence"] + len(fin["payload"])) & 0xFFFFFFFF) != data_end:
         raise RuntimeError("FIN sequence did not follow the complete transmitted stream")
+    fin_end = (data_end + 1) & 0xFFFFFFFF
     reverse_acks = [event for event in events
                     if event["source_side"] == 1 - sending_side and event["forwarded"]
                     and event["source_port"] == destination_port
                     and event["destination_port"] == source_port
                     and event["flags"] & 0x10]
+    if fin["payload"]:
+        if not any(event["sequence"] == fin["sequence"]
+                   and event["payload"] == fin["payload"]
+                   and event["flags"] & 0x01 for event in data):
+            raise RuntimeError("payload-bearing FIN was not the final unique stream segment")
+        if not any(event.get("wire_acknowledgement", event["acknowledgement"]) == fin_end
+                   and event["timestamp"] > fin["timestamp"] for event in reverse_acks):
+            raise RuntimeError("peer did not cumulatively ACK final data and FIN")
+        return
+    if fin["sequence"] != data_end:
+        raise RuntimeError("standalone FIN sequence did not follow the complete transmitted stream")
     if not any(event.get("wire_acknowledgement", event["acknowledgement"]) == data_end
                and event["timestamp"] < fin["timestamp"] for event in reverse_acks):
         raise RuntimeError("sender emitted FIN before the complete data stream was acknowledged")
-    fin_end = (data_end + 1) & 0xFFFFFFFF
     if not any(event.get("wire_acknowledgement", event["acknowledgement"]) == fin_end
                and event["timestamp"] > fin["timestamp"] for event in reverse_acks):
         raise RuntimeError("peer did not cumulatively ACK the sender FIN")
@@ -1324,6 +1525,148 @@ def launch_pair(cases: Path):
         raise
 
 
+def assert_zero_window_persist(relay: EthernetRelay, sender_side: int,
+                               receiver_side: int, server_port: int,
+                               sender_output: bytes):
+    with relay.lock:
+        observations = list(relay.persist_probe_observations)
+        ack_drops = relay.persist_ack_drops
+        events = list(relay.tcp_events)
+        opened_at = relay.persist_opened_at
+    if len(observations) != 3 or opened_at is None:
+        raise RuntimeError(
+            f"persist relay observed {len(observations)} probes and opened at {opened_at}"
+        )
+    if [event["forwarded"] for event in observations] != [True, True, True]:
+        raise RuntimeError("relay did not forward all three persist probe transmissions")
+    if ack_drops != 2:
+        raise RuntimeError(f"relay dropped {ack_drops} probe ACKs; expected exactly two")
+    probe_sequence = observations[0]["sequence"]
+    probe_payload = observations[0]["payload"]
+    if len(probe_payload) != 1 or any(
+        event["sequence"] != probe_sequence or event["payload"] != probe_payload
+        for event in observations
+    ):
+        raise RuntimeError("persist retransmissions changed their one-byte sequence or payload")
+    if any(not event["ip_checksum_valid"] or not event["tcp_checksum_valid"]
+           for event in observations):
+        raise RuntimeError("persist probe or retransmission had an invalid checksum")
+    first_interval = observations[1]["timestamp"] - observations[0]["timestamp"]
+    second_interval = observations[2]["timestamp"] - observations[1]["timestamp"]
+    if first_interval <= 0 or not 1.5 <= second_interval / first_interval <= 3.0:
+        raise RuntimeError(
+            f"persist intervals did not exponentially back off: "
+            f"{first_interval:.6f}s then {second_interval:.6f}s"
+        )
+
+    window_zero_syn = [
+        event for event in events
+        if event["source_side"] == receiver_side
+        and event["flags"] & 0x02
+        and event["window"] == 0
+        and server_port in (event["source_port"], event["destination_port"])
+    ]
+    if not window_zero_syn:
+        raise RuntimeError("peer did not advertise a zero window during connection setup")
+
+    def is_sender_data(event):
+        return (
+            event["source_side"] == sender_side
+            and event["payload"]
+            and (event["destination_port"] == server_port
+                 if sender_side == 1 else event["source_port"] == server_port)
+        )
+
+    sender_data = [event for event in events if is_sender_data(event)]
+    before_open = [event for event in sender_data if event["timestamp"] < opened_at]
+    if len(before_open) != 2 or any(
+        len(event["payload"]) != 1 or event["sequence"] != probe_sequence
+        for event in before_open
+    ):
+        raise RuntimeError("sender emitted ordinary or advancing data before the window opened")
+    counts = {}
+    payload_by_sequence = {}
+    for event in sender_data:
+        sequence = event["sequence"]
+        counts[sequence] = counts.get(sequence, 0) + 1
+        previous = payload_by_sequence.setdefault(sequence, event["payload"])
+        if previous != event["payload"]:
+            raise RuntimeError("a retransmitted sender sequence changed its payload")
+    if counts.get(probe_sequence) != 3 or any(
+        count != 1 for sequence, count in counts.items() if sequence != probe_sequence
+    ):
+        raise RuntimeError(f"persist caused unexpected duplicate or missing data: {counts}")
+
+    probe = next(event for event in sender_data if event["sequence"] == probe_sequence)
+    window_open_ack = [
+        event for event in events
+        if event["source_side"] == receiver_side
+        and event["source_port"] == probe["destination_port"]
+        and event["destination_port"] == probe["source_port"]
+        and event["flags"] & 0x10
+        and event["acknowledgement"] == (probe_sequence + 1) & 0xFFFFFFFF
+        and event["window"] > 0
+        and event["forwarded"]
+        and event["timestamp"] >= opened_at
+    ]
+    if not window_open_ack:
+        raise RuntimeError("receiver did not ACK the probe and reopen its advertised window")
+
+    persist_lines = re.findall(
+        rb"NORTHSTAR_NET_TCP(?:_SERVER)?_PERSIST_PROBE[^\r\n]*interval_polls=(\d+)",
+        sender_output,
+    )
+    if [int(value) for value in persist_lines] != [10_000_000, 20_000_000, 40_000_000]:
+        raise RuntimeError(f"sender persist backoff logs are incomplete or wrong: {persist_lines!r}")
+    ordinary_data_rto = [
+        line for line in sender_output.splitlines()
+        if b"TCP_RETRANSMIT retry=" in line and b"flags=16" in line
+    ]
+    if ordinary_data_rto:
+        raise RuntimeError(f"persist probe exhausted or used ordinary data RTO: {ordinary_data_rto!r}")
+
+
+def assert_real_zero_window_ack(relay: EthernetRelay, sender_side: int,
+                                server_port: int, stream_length: int):
+    with relay.lock:
+        events = list(relay.tcp_events)
+    sender_data = [
+        event for event in events
+        if event["source_side"] == sender_side
+        and event["payload"]
+        and (event["destination_port"] == server_port
+             if sender_side == 1 else event["source_port"] == server_port)
+    ]
+    if not sender_data:
+        raise RuntimeError("real-window audit found no sender payload")
+    first = sender_data[0]
+    data_end = (first["sequence"] + stream_length) & 0xFFFFFFFF
+    final_segment = next((event for event in sender_data
+                          if ((event["sequence"] + len(event["payload"])) & 0xFFFFFFFF)
+                          == data_end), None)
+    if final_segment is None:
+        raise RuntimeError("real-window audit could not identify the final data segment")
+    expected_ack = (data_end + int(bool(final_segment["flags"] & 0x01))) & 0xFFFFFFFF
+    receiver_acks = [
+        event for event in events
+        if event["source_side"] == 1 - sender_side
+        and event["source_port"] == first["destination_port"]
+        and event["destination_port"] == first["source_port"]
+        and event["flags"] & 0x10
+        and not event["flags"] & 0x07
+        and not event["payload"]
+        and event["acknowledgement"] == expected_ack
+        and event["window"] == 0
+        and event["forwarded"]
+    ]
+    if not receiver_acks:
+        direction = "client-to-server" if sender_side == 1 else "server-to-client"
+        raise RuntimeError(
+            f"{direction} receiver did not advertise its actual zero buffer window "
+            f"at acknowledgement {expected_ack}"
+        )
+
+
 def run_exchange(server, client, server_cursor: int, client_cursor: int,
                  server_ip: str, client_ip: str, port: int, text: str,
                  relay: EthernetRelay, drop_synacks: int = 0,
@@ -1337,11 +1680,29 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
                  drop_data_direction: str | None = None,
                  drop_data_offset: int = 0,
                  fast_retransmit_data: bool = False,
-                 fast_recovery_offsets: tuple[int, ...] = ()):
+                 fast_recovery_offsets: tuple[int, ...] = (),
+                 persist_sender: str | None = None,
+                 assert_actual_zero_window: bool = False):
     payload = text.encode("ascii")
     side_for_ip = {"192.0.2.1": 1, "192.0.2.2": 0}
     client_side = side_for_ip[client_ip]
     server_side = side_for_ip[server_ip]
+    if persist_sender not in (None, "client", "server"):
+        raise RuntimeError(f"unsupported persist sender {persist_sender!r}")
+    if assert_actual_zero_window and (persist_sender is not None or advertised_window is not None):
+        raise RuntimeError("actual receive-window audit cannot use a relay-clamped window")
+    if assert_actual_zero_window and len(payload) != 512:
+        raise RuntimeError("actual receive-window audit requires exactly 512 payload bytes")
+    persist_sending_side = (
+        client_side if persist_sender == "client"
+        else server_side if persist_sender == "server"
+        else None
+    )
+    persist_window_side = (
+        1 - persist_sending_side if persist_sending_side is not None
+        else server_side if advertised_window is not None
+        else None
+    )
     drop_side = client_side if drop_data else None
     if drop_data_direction == "client_to_server":
         drop_side = client_side
@@ -1387,16 +1748,25 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         drop_final_ack_side=client_side if drop_final_ack else None,
         duplicate_data_side=client_side if duplicate_data else None,
         out_of_order_data_side=out_of_order_side,
-        window_clamp_side=server_side if advertised_window is not None else None,
-        window_clamp=advertised_window,
+        window_clamp_side=persist_window_side,
+        window_clamp=0 if persist_sender is not None else advertised_window,
+        window_clamp_both=persist_sender == "client",
+        persist_open_after_probes=3 if persist_sender is not None else None,
+        persist_drop_acks_before_open=persist_sender is not None,
         ack_release_after_data_segments=hold_acks_until_data_segments,
         partial_ack=partial_ack,
         sequence_wrap_port=port if sequence_wrap else None,
         sequence_wrap_client_side=client_side if sequence_wrap else None,
         # Give the real guest polling loop time to consume each forwarded data
         # frame; this changes timing only, not packet contents, order, or loss.
-        paced_data_side=drop_side if fast_retransmit_data or recovery_offsets else None,
-        data_forward_delay=0.050 if fast_retransmit_data or recovery_offsets else 0.0,
+        paced_data_side=(
+            drop_side if fast_retransmit_data or recovery_offsets
+            else server_side if persist_sender == "server" else None
+        ),
+        data_forward_delay=(
+            0.050 if fast_retransmit_data or recovery_offsets or persist_sender == "server"
+            else 0.0
+        ),
     )
     client_output_start = client_cursor
     server_output_start = server_cursor
@@ -1409,6 +1779,12 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
         server[0], server[2], b"NORTHSTAR_NET_TCP_LISTEN", server_cursor, 15,
     )
     assert_contains(server_listening, f"local={server_ip}".encode(), "server local IPv4")
+    if persist_sender == "server":
+        assert_contains(
+            server_listening,
+            b"persist_poll_limit=160000000",
+            "bounded server persist wait limit",
+        )
     shell.type_text(client[1], "\n")
     try:
         client_cursor, client_output = shell.wait_for(
@@ -1421,6 +1797,15 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
     except Exception:
         with relay.lock:
             diagnostics = list(relay.tcp_events)
+            persist_state = (
+                relay.persist_probe_count,
+                relay.persist_ack_drops,
+                relay.persist_opened_at,
+                relay.window_clamp,
+                relay.dropped_acks,
+            )
+        if persist_sender is not None:
+            print("TCP persist relay state:", persist_state)
         print("TCP relay trace:", [
             (event["source_side"], event["source_port"], event["destination_port"],
              hex(event["flags"]), event["sequence"], event["acknowledgement"],
@@ -1442,6 +1827,10 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
     client_chunk = min(64, advertised_window or 64)
     client_count = (len(payload) + client_chunk - 1) // client_chunk
     server_count = (len(payload) + 63) // 64
+    if persist_sender == "client":
+        client_count += 1
+    elif persist_sender == "server":
+        server_count += 1
     assert_contains(
         client_output,
         b"NORTHSTAR_NET_TCP_TX bytes=" + expected
@@ -1479,8 +1868,11 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
             and not fast_retransmit_data and not recovery_offsets
         ),
     )
-    assert_fin_after_data_ack(relay, client_side, port, len(payload), as_client=True)
-    assert_fin_after_data_ack(relay, server_side, port, len(payload), as_client=False)
+    if assert_actual_zero_window:
+        assert_real_zero_window_ack(relay, client_side, port, len(payload))
+        assert_real_zero_window_ack(relay, server_side, port, len(payload))
+    assert_fin_sequence_and_ack(relay, client_side, port, len(payload), as_client=True)
+    assert_fin_sequence_and_ack(relay, server_side, port, len(payload), as_client=False)
     if hold_acks_until_data_segments is not None:
         assert_ack_release_after_full_flight(
             relay, port, client_side, hold_acks_until_data_segments,
@@ -1502,6 +1894,18 @@ def run_exchange(server, client, server_cursor: int, client_cursor: int,
             raise RuntimeError("peer did not advertise the configured bounded receive window")
         if max(client_segments) != advertised_window:
             raise RuntimeError("sender did not segment to the advertised peer window")
+    if persist_sender is not None:
+        assert_zero_window_persist(
+            relay,
+            persist_sending_side,
+            1 - persist_sending_side,
+            port,
+            client_output if persist_sender == "client" else server_output,
+        )
+        print(
+            f"PASS: {persist_sender} TCP sender backed off zero-window probes, "
+            "reopened the window and completed the exact stream"
+        )
 
     if corrupt_syn:
         assert_contains(server_output, b"NORTHSTAR_NET_TCP_SERVER_DROP reason=checksum", "server rejected a corrupt SYN checksum")
@@ -1761,9 +2165,37 @@ def main():
             hold_acks_until_data_segments=8, partial_ack=True, sequence_wrap=True,
         )
 
-        # A zero peer window must apply backpressure, then terminate within the
-        # kernel's bounded wait and clear the client/server control blocks.
-        relay.set_faults(window_clamp_side=0, window_clamp=0, server_port=8083)
+        # Fill each guest's real 512-byte shell receive buffer without any
+        # relay window rewrite; verify the actual zero-window ACK in both ways.
+        cursors[0], cursors[1] = run_exchange(
+            nodes[0], nodes[1], cursors[0], cursors[1],
+            "192.0.2.2", "192.0.2.1", 8092, stream_payload(), relay,
+            assert_actual_zero_window=True,
+        )
+        print("PASS: both QEMU guests advertised actual zero receive windows at the full 512-byte buffer edge")
+
+        # Hold both advertised windows at zero, lose two probe ACKs, then
+        # reopen before the third same-sequence probe is acknowledged.
+        # Run both the shell client's transmit path and the listener echo path.
+        cursors[0], cursors[1] = run_exchange(
+            nodes[0], nodes[1], cursors[0], cursors[1],
+            "192.0.2.2", "192.0.2.1", 8090, stream_payload(), relay,
+            persist_sender="client",
+        )
+        cursors[0], cursors[1] = run_exchange(
+            nodes[0], nodes[1], cursors[0], cursors[1],
+            "192.0.2.2", "192.0.2.1", 8091, stream_payload(), relay,
+            persist_sender="server",
+        )
+
+        # Keep the peer's advertised window closed and drop every ACK to the
+        # client's one-byte probes. The sender must back off without advancing
+        # its stream, then time out within its bound; the listener must also exit.
+        relay.set_faults(
+            window_clamp_side=0, window_clamp=0, server_port=8083,
+            drop_ack_source_side=0, drop_ack_port=8083,
+            drop_rst_source_side=0, drop_rst_port=8083,
+        )
         shell.type_text(nodes[0][1], "tcp-serve 8083\n")
         cursors[0], zero_listen_output = shell.wait_for(
             nodes[0][0], nodes[0][2], b"NORTHSTAR_NET_TCP_LISTEN", cursors[0], 15,
@@ -1792,11 +2224,34 @@ def main():
                                 if event["source_side"] == 1
                                 and event["destination_port"] == 8083
                                 and event["payload"]]
+            zero_window_ack_drops = relay.dropped_acks
+            zero_window_rst_drops = relay.dropped_rsts
         if not zero_window_synacks or any(event["window"] != 0 for event in zero_window_synacks):
             raise RuntimeError("server failed to advertise the zero receive window")
-        if zero_window_data:
-            raise RuntimeError("client transmitted data despite the zero advertised window")
-        print("PASS: zero-window backpressure sent no payload; bounded client/server timeouts cleaned up the connection")
+        if len(zero_window_data) < 3:
+            raise RuntimeError(
+                f"client sent only {len(zero_window_data)} persist probes before timeout"
+            )
+        probe_sequence = zero_window_data[0]["sequence"]
+        if (any(len(event["payload"]) != 1 or event["payload"] != b"x"
+                or event["sequence"] != probe_sequence for event in zero_window_data)
+                or zero_window_ack_drops < len(zero_window_data)
+                or zero_window_rst_drops < 1):
+            raise RuntimeError(
+                "zero-window sender advanced beyond one-byte probes, an ACK was not dropped, "
+                "or the server timeout RST was not isolated"
+            )
+        probe_intervals = [
+            int(interval) for _, interval in re.findall(
+                rb"NORTHSTAR_NET_TCP_PERSIST_PROBE side=client seq=(\d+) interval_polls=(\d+)",
+                zero_client_output,
+            )
+        ]
+        if probe_intervals[:3] != [10_000_000, 20_000_000, 40_000_000]:
+            raise RuntimeError(
+                f"zero-window probe intervals did not back off exponentially: {probe_intervals}"
+            )
+        print("PASS: zero-window sender retransmitted one byte with exponential backoff; bounded client/server timeouts cleaned up the connection")
 
         relay.set_faults(server_port=8085, drop_ack_source_side=0, drop_ack_port=8085)
         shell.type_text(nodes[0][1], "tcp-serve 8085\n")
