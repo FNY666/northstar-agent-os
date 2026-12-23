@@ -6,6 +6,7 @@
 .extern USER_FPU_STATES
 .extern IDLE_CONTEXT_ACTIVE
 .extern IDLE_FPU_STATE
+.extern __kernel_boot_stack_top
 _start:
     cli
     cld
@@ -103,7 +104,8 @@ protected_mode_entry:
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %ss
-    movl $0xA0000, %esp
+    /* Keep the protected-mode stack outside the enlarged kernel BSS. */
+    movl $__kernel_boot_stack_top, %esp
 
     /* Preserve the sector-appended external ELF before clearing kernel BSS.
        The boot sector stores its physical load address at 0x604 and byte count at 0x600. */
@@ -117,10 +119,9 @@ protected_mode_entry:
     movl $__bss_start, %edi
     movl $__bss_end, %ecx
     subl %edi, %ecx
-    shrl $2, %ecx
     xorl %eax, %eax
     cld
-    rep stosl
+    rep stosb
 
     /* Identity-map the first GiB with supervisor-only 2 MiB pages. */
     movl $__pdpt, %eax
@@ -164,7 +165,7 @@ long_mode_entry:
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %ss
-    movq $0xA0000, %rsp
+    movq $__kernel_boot_stack_top, %rsp
     andq $-16, %rsp
     /* Enable x87/SSE state management before entering compiled Rust code. */
     movq %cr0, %rax

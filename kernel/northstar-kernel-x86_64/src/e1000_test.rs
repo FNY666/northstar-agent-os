@@ -203,7 +203,7 @@ fn run_pair(info: DeviceInfo) -> ! {
     run_network_pair(info.mac, peer);
     crate::serial_write(b"NORTHSTAR_E1000_TWO_NODE_OK protocol=raw_ethernet ethertype=0x88b5 nodes=2 tx_rx=bidirectional payload_match=exact\r\n");
     crate::serial_write(
-        b"NORTHSTAR_NET_STACK_OK protocols=arp,ipv4,icmpv4 static_ipv4=1 udp=0 tcp=0\r\n",
+        b"NORTHSTAR_NET_STACK_OK protocols=arp,ipv4,icmpv4,udp static_ipv4=1 udp=1 tcp=0\r\n",
     );
     crate::serial_write(b"NORTHSTAR_E1000_TEST_OK scenario=pair\r\n");
     crate::exit_qemu(0x10)
@@ -406,6 +406,20 @@ const NETWORK_ABSENT_POLL_LIMIT: usize = 40_000;
 const NETWORK_ABSENT_RETRY_POLLS: usize = 10_000;
 const NETWORK_ICMP_SEQUENCE: u16 = 7;
 const NETWORK_TEST_PAYLOAD_MAGIC: &[u8; 16] = b"NSTAR-ICMP-ECHO!";
+const NETWORK_FRAGMENTED_UDP_PAYLOAD_BYTES: usize = 4_097;
+const NETWORK_FRAGMENTED_UDP_FRAME_BYTES: usize = crate::network::ETHERNET_HEADER_BYTES
+    + crate::network::IPV4_HEADER_BYTES
+    + crate::network::UDP_HEADER_BYTES
+    + NETWORK_FRAGMENTED_UDP_PAYLOAD_BYTES;
+const NETWORK_FRAGMENTED_UDP_POLL_LIMIT: usize = 500_000;
+static mut NETWORK_FRAGMENTED_UDP_PAYLOAD: [u8; NETWORK_FRAGMENTED_UDP_PAYLOAD_BYTES] =
+    [0; NETWORK_FRAGMENTED_UDP_PAYLOAD_BYTES];
+static mut NETWORK_FRAGMENTED_UDP_TX: [u8; NETWORK_FRAGMENTED_UDP_FRAME_BYTES] =
+    [0; NETWORK_FRAGMENTED_UDP_FRAME_BYTES];
+static mut NETWORK_FRAGMENTED_UDP_REASSEMBLED: [u8; NETWORK_FRAGMENTED_UDP_FRAME_BYTES] =
+    [0; NETWORK_FRAGMENTED_UDP_FRAME_BYTES];
+static mut NETWORK_FRAGMENTED_UDP_REASSEMBLER: crate::network::Ipv4Reassembler =
+    crate::network::Ipv4Reassembler::new();
 
 enum NetworkTestError {
     Device(Error),
@@ -445,6 +459,9 @@ fn network_test_error(error: NetworkTestError) -> ! {
             crate::network::ProtocolError::Ipv4InvalidTotalLength => b"ipv4_total_length",
             crate::network::ProtocolError::Ipv4HeaderChecksum => b"ipv4_checksum",
             crate::network::ProtocolError::Ipv4FragmentsUnsupported => b"ipv4_fragment",
+            crate::network::ProtocolError::Ipv4FragmentInvalid => b"ipv4_fragment_invalid",
+            crate::network::ProtocolError::Ipv4FragmentationNeeded => b"ipv4_fragmentation_needed",
+            crate::network::ProtocolError::Ipv4InvalidOptions => b"ipv4_options",
             crate::network::ProtocolError::IcmpTruncated => b"icmp_truncated",
             crate::network::ProtocolError::IcmpChecksum => b"icmp_checksum",
             crate::network::ProtocolError::UdpTruncated => b"udp_truncated",
@@ -597,7 +614,16 @@ fn run_network_pair(local_mac: [u8; 6], peer_mac: [u8; 6]) {
         crate::serial_write(b"\r\n");
         crate::exit_qemu(0x11);
     }
-    crate::serial_write(b"NORTHSTAR_NET_IPV4_ICMP_OK source=static payload=verified ip_checksum=valid icmp_checksum=valid udp=0 tcp=0\r\n");
+    crate::serial_write(b"NORTHSTAR_NET_IPV4_ICMP_OK source=static payload=verified ip_checksum=valid icmp_checksum=valid udp=1 tcp=0\r\n");
+
+    run_fragmented_udp_pair(
+        &mut stack,
+        local_mac,
+        peer_mac,
+        local_ip,
+        peer_ip,
+        &mut transmit,
+    );
 
     send_malformed_network_frames(&mut stack, peer_ip, &mut transmit);
     let mut malformed_mask = 0u8;
@@ -657,6 +683,176 @@ fn run_network_pair(local_mac: [u8; 6], peer_mac: [u8; 6]) {
     crate::serial_write(b" retries=");
     crate::serial_write_u32((NETWORK_ABSENT_POLL_LIMIT / NETWORK_ABSENT_RETRY_POLLS) as u32);
     crate::serial_write(b" result=bounded_no_cache\r\n");
+}
+
+fn run_fragmented_udp_pair(
+    stack: &mut crate::network::NetworkStack,
+    local_mac: [u8; 6],
+    peer_mac: [u8; 6],
+    local_ip: [u8; 4],
+    peer_ip: [u8; 4],
+    transmit: &mut [u8; MAX_ETHERNET_FRAME_BYTES],
+) {
+    let source_port = 41_000 + local_mac[5] as u16;
+    let destination_port = 42_000 + peer_mac[5] as u16;
+    let payload = unsafe { &mut *core::ptr::addr_of_mut!(NETWORK_FRAGMENTED_UDP_PAYLOAD) };
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte = fragmented_udp_payload_byte(index, local_ip);
+    }
+    let tx = unsafe { &mut *core::ptr::addr_of_mut!(NETWORK_FRAGMENTED_UDP_TX) };
+    let frame_length = stack
+        .build_udp_datagram(peer_ip, source_port, destination_port, payload, tx)
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+    match crate::network::send_fragmented_ethernet_frame(&tx[..frame_length], e1000::send_frame) {
+        Ok(()) => {}
+        Err(crate::network::Ipv4TransmitError::Device(error)) => {
+            network_test_error(NetworkTestError::Device(error));
+        }
+        Err(crate::network::Ipv4TransmitError::Protocol(error)) => {
+            network_test_error(NetworkTestError::Protocol(error));
+        }
+    }
+    if let Err(error) = e1000::drain_tx() {
+        network_test_error(NetworkTestError::Device(error));
+    }
+    unsafe {
+        (&mut *core::ptr::addr_of_mut!(NETWORK_FRAGMENTED_UDP_REASSEMBLER)).reset();
+    }
+
+    let mut receive = [0u8; MAX_ETHERNET_FRAME_BYTES];
+    let mut fragments_seen = 0u32;
+    let mut received = false;
+    for _ in 0..NETWORK_FRAGMENTED_UDP_POLL_LIMIT {
+        let length = match e1000::receive_frame(&mut receive) {
+            Ok(Some(length)) => length,
+            Ok(None) => {
+                core::hint::spin_loop();
+                continue;
+            }
+            Err(error) => network_test_error(NetworkTestError::Device(error)),
+        };
+        let reassembly = unsafe {
+            (&mut *core::ptr::addr_of_mut!(NETWORK_FRAGMENTED_UDP_REASSEMBLER)).ingest(
+                &receive[..length],
+                1,
+                local_mac,
+                local_ip,
+                stack.broadcast_ip(),
+            )
+        };
+        match reassembly {
+            crate::network::Ipv4ReassemblyOutcome::NotFragment => {}
+            crate::network::Ipv4ReassemblyOutcome::Pending => {
+                fragments_seen += 1;
+            }
+            crate::network::Ipv4ReassemblyOutcome::Dropped(_) => {
+                fail_message(b"valid_udp_fragment_dropped");
+            }
+            crate::network::Ipv4ReassemblyOutcome::Complete(index) => {
+                fragments_seen += 1;
+                let reassembled =
+                    unsafe { &mut *core::ptr::addr_of_mut!(NETWORK_FRAGMENTED_UDP_REASSEMBLED) };
+                let frame_length = unsafe {
+                    (&mut *core::ptr::addr_of_mut!(NETWORK_FRAGMENTED_UDP_REASSEMBLER))
+                        .finish_into(index, reassembled)
+                }
+                .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+                let completed_frame = &reassembled[..frame_length];
+                let outcome = stack
+                    .process_frame(completed_frame, transmit)
+                    .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+                if outcome.kind != crate::network::FrameKind::UdpDatagram {
+                    fail_message(b"reassembled_datagram_not_udp");
+                }
+                validate_fragmented_udp_datagram(
+                    completed_frame,
+                    local_mac,
+                    peer_mac,
+                    local_ip,
+                    peer_ip,
+                    42_000 + local_mac[5] as u16,
+                    41_000 + peer_mac[5] as u16,
+                );
+                if unsafe {
+                    (&*core::ptr::addr_of!(NETWORK_FRAGMENTED_UDP_REASSEMBLER)).active_contexts()
+                } != 0
+                {
+                    fail_message(b"reassembly_context_not_released");
+                }
+                received = true;
+                break;
+            }
+        }
+    }
+    if !received {
+        crate::serial_write(b"NORTHSTAR_NET_FRAGMENTED_UDP_TIMEOUT fragments=");
+        crate::serial_write_u32(fragments_seen);
+        crate::serial_write(b" contexts=");
+        crate::serial_write_u32(unsafe {
+            (&*core::ptr::addr_of!(NETWORK_FRAGMENTED_UDP_REASSEMBLER)).active_contexts() as u32
+        });
+        crate::serial_write(b"\r\n");
+        crate::exit_qemu(0x11);
+    }
+    if fragments_seen != 3 {
+        crate::serial_write(b"NORTHSTAR_NET_FRAGMENTED_UDP_FRAGMENT_COUNT_FAIL actual=");
+        crate::serial_write_u32(fragments_seen);
+        crate::serial_write(b" expected=3\r\n");
+        crate::exit_qemu(0x11);
+    }
+    crate::serial_write(b"NORTHSTAR_NET_IPV4_FRAGMENT_UDP_OK fragments=");
+    crate::serial_write_u32(fragments_seen);
+    crate::serial_write(b" payload_bytes=");
+    crate::serial_write_u32(NETWORK_FRAGMENTED_UDP_PAYLOAD_BYTES as u32);
+    crate::serial_write(
+        b" checksum=valid exact=1 tx_path=shared_ipv4_fragmenter reassembled_before_udp=1\r\n",
+    );
+}
+
+fn validate_fragmented_udp_datagram(
+    frame: &[u8],
+    local_mac: [u8; 6],
+    peer_mac: [u8; 6],
+    local_ip: [u8; 4],
+    peer_ip: [u8; 4],
+    expected_destination_port: u16,
+    expected_source_port: u16,
+) {
+    let ethernet = crate::network::parse_ethernet_header_reassembled(frame)
+        .unwrap_or_else(|_| fail_message(b"fragmented_udp_ethernet_invalid"));
+    if ethernet.destination != local_mac
+        || ethernet.source != peer_mac
+        || ethernet.ether_type != crate::network::ETHERNET_TYPE_IPV4
+    {
+        fail_message(b"fragmented_udp_ethernet_mismatch");
+    }
+    let ipv4 = crate::network::parse_ipv4_packet(&frame[crate::network::ETHERNET_HEADER_BYTES..])
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+    if ipv4.source != peer_ip || ipv4.destination != local_ip || ipv4.protocol != 17 {
+        fail_message(b"fragmented_udp_ipv4_mismatch");
+    }
+    let udp = crate::network::parse_udp_packet(ipv4.source, ipv4.destination, ipv4.payload)
+        .unwrap_or_else(|error| network_test_error(NetworkTestError::Protocol(error)));
+    if udp.source_port != expected_source_port
+        || udp.destination_port != expected_destination_port
+        || udp.payload.len() != NETWORK_FRAGMENTED_UDP_PAYLOAD_BYTES
+    {
+        fail_message(b"fragmented_udp_transport_mismatch");
+    }
+    for (index, actual) in udp.payload.iter().enumerate() {
+        if *actual != fragmented_udp_payload_byte(index, peer_ip) {
+            fail_message(b"fragmented_udp_payload_mismatch");
+        }
+    }
+}
+
+fn fragmented_udp_payload_byte(index: usize, source_ip: [u8; 4]) -> u8 {
+    const MAGIC: &[u8; 16] = b"NSTAR-UDP-FRAG!!";
+    match index {
+        0..=15 => MAGIC[index],
+        16..=19 => source_ip[index - 16],
+        _ => (index as u8).wrapping_mul(37).wrapping_add(source_ip[3]),
+    }
 }
 
 fn network_test_payload(source_ip: [u8; 4]) -> [u8; 32] {

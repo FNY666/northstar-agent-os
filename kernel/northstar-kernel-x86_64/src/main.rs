@@ -50,6 +50,7 @@ mod dns;
 mod e1000;
 #[cfg(northstar_e1000_test)]
 mod e1000_test;
+mod ipv4_fragment;
 mod network;
 #[cfg(northstar_fat16_boot)]
 mod os_network;
@@ -85,7 +86,7 @@ const _: () = assert!(USER_STACK_GUARD_PAGE - USER_PRIVATE_PAGE == PAGE_SIZE as 
 const _: () = assert!(USER_HEAP_END == USER_PRIVATE_PAGE);
 const _: () = assert!(USER_ELF_WINDOW_END == USER_HEAP_START);
 #[cfg(northstar_fat16_boot)]
-const USER_ELF_PHYS_BASE: u64 = 0x0010_0000;
+const USER_ELF_PHYS_BASE: u64 = 0x0040_0000;
 #[cfg(not(northstar_fat16_boot))]
 const USER_ELF_PHYS_BASE: u64 = 0x0008_0000;
 const USER_ELF_MAX_BYTES: usize = 120 * 512;
@@ -96,8 +97,20 @@ const MAX_PROCESS_ARGUMENT_BYTES: usize = 128;
 const MAX_RUNTIME_TASKS: usize = 3;
 const PAGE_TABLE_FRAME_COUNT: usize = 4;
 #[cfg(northstar_fat16_boot)]
-const PROCESS_KERNEL_STACK_PAGES: usize = 4;
-const MAX_TASK_OWNED_FRAMES: usize = MAX_ELF_PAGES + 8 + MAX_DEMAND_PAGES + MAX_MMAP_PAGES;
+const PROCESS_KERNEL_STACK_PAGES: usize = 8;
+#[cfg(northstar_fat16_boot)]
+const MAX_OWNED_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
+#[cfg(not(northstar_fat16_boot))]
+const MAX_OWNED_KERNEL_STACK_PAGES: usize = 1;
+// Keep full fixed capacity for page tables, user pages, kernel stacks, and
+// the separate anonymous-mmap page table at each supported task limit.
+const MAX_TASK_OWNED_FRAMES: usize = MAX_ELF_PAGES
+    + PAGE_TABLE_FRAME_COUNT
+    + 2
+    + MAX_OWNED_KERNEL_STACK_PAGES
+    + MAX_DEMAND_PAGES
+    + MAX_MMAP_PAGES
+    + 1;
 const FRAME_TEST_POOL_FRAMES: usize = 24;
 #[cfg(northstar_high_frame_test)]
 const HIGH_FRAME_TEST_LOW_END: u64 = 0x0400_0000;
@@ -632,6 +645,8 @@ unsafe extern "C" {
     static mut gdt_tss_high: u64;
     static __kernel_start: u8;
     static __kernel_end: u8;
+    static __kernel_boot_stack_bottom: u8;
+    static __kernel_boot_stack_top: u8;
     static mut __pd: [u64; 512];
     static mut __pdpt: [u64; 512];
     static user_b_image_start: u8;
@@ -1849,10 +1864,12 @@ fn initialize_frame_allocator() {
     };
     let kernel_start = addr_of!(__kernel_start) as u64;
     let kernel_end = addr_of!(__kernel_end) as u64;
+    let boot_stack_start = addr_of!(__kernel_boot_stack_bottom) as u64;
+    let boot_stack_end = addr_of!(__kernel_boot_stack_top) as u64;
     // The low-MiB reservation covers IVT/BDA, BIOS/video/device space, the
-    // boot sector, E820 staging/header, the mode-specific user ELF buffer, the
-    // 0x90000..0xA0000 transition stack, and kernel/BSS static paging/stack
-    // objects. Staged builds use 0x80000; FAT16-loaded builds use 1 MiB.
+    // boot sector, E820 staging/header, and real-mode stack. The protected-
+    // mode stack is reserved by linker-defined bounds outside kernel/BSS.
+    // Staged builds use 0x80000; FAT16-loaded builds use 4 MiB for user ELF.
     let user_elf_buffer_start = USER_ELF_PHYS_BASE;
     let user_elf_buffer_end = user_elf_buffer_start + USER_ELF_MAX_BYTES as u64;
     let reserved = [
@@ -1865,7 +1882,7 @@ fn initialize_frame_allocator() {
         PhysicalRange::new(0x0000_0700, 0x0000_0718),
         PhysicalRange::new(0x0000_7c00, 0x0000_7e00),
         PhysicalRange::new(user_elf_buffer_start, user_elf_buffer_end),
-        PhysicalRange::new(0x0009_0000, 0x000a_0000),
+        PhysicalRange::new(boot_stack_start, boot_stack_end),
     ];
     let test_limit = if cfg!(northstar_frame_allocator_test) {
         Some(FRAME_TEST_POOL_FRAMES)

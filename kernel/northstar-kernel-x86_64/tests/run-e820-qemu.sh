@@ -24,8 +24,8 @@ IMAGE="$BUILD_DIR/northstar-kernel.img"
 
 for ram in 32M 64M 128M; do
   case "$ram" in
-    32M) expected_frames=7904 ;;
-    64M) expected_frames=16096 ;;
+    32M) expected_frames=7888 ;;
+    64M) expected_frames=16080 ;;
     128M) expected_frames=dynamic ;;
   esac
   SERIAL="$BUILD_DIR/kernel-$ram.serial"

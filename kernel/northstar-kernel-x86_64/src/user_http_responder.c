@@ -293,10 +293,12 @@ static __attribute__((noreturn)) void fail(const char *reason) {
 __attribute__((section(".text.entry"), noreturn))
 void user_entry(void) {
     uint8_t request[REQUEST_CAPACITY];
+    uint8_t request_chunk[128];
     uint8_t probe_byte;
     char file_name[FAT16_MAX_PATH_BYTES + 1u] = {0};
     size_t response_length = 0;
     size_t body_length = 0;
+    size_t request_length = 0;
     unsigned status = 200u;
     unsigned request_count = 0u;
     long file_handle = -1;
@@ -319,6 +321,7 @@ void user_entry(void) {
     while (request_count < NORTHSTAR_HTTP_MAX_REQUESTS) {
         response_length = 0u;
         body_length = 0u;
+        request_length = 0u;
         status = 200u;
         file_handle = -1;
         file_name[0] = '\0';
@@ -331,11 +334,29 @@ void user_entry(void) {
         }
         socket_handle = result;
         ++request_count;
-        result = ns_tcp_receive(socket_handle, request, sizeof(request));
-        if (result <= 0 || (size_t)result > sizeof(request)) {
-            fail("request_read");
+        while (request_length < sizeof(request)
+               && (request_length < 4u
+                   || request[request_length - 4u] != '\r'
+                   || request[request_length - 3u] != '\n'
+                   || request[request_length - 2u] != '\r'
+                   || request[request_length - 1u] != '\n')) {
+            size_t remaining = sizeof(request) - request_length;
+            size_t chunk_capacity = remaining < sizeof(request_chunk)
+                ? remaining : sizeof(request_chunk);
+            size_t chunk_index;
+            result = ns_tcp_receive(socket_handle, request_chunk, chunk_capacity);
+            if (result < 0 || (size_t)result > chunk_capacity) {
+                fail("request_read");
+            }
+            if (result == 0) {
+                break;
+            }
+            for (chunk_index = 0; chunk_index < (size_t)result; ++chunk_index) {
+                request[request_length + chunk_index] = request_chunk[chunk_index];
+            }
+            request_length += (size_t)result;
         }
-        if (!parse_request_path(request, (size_t)result, file_name)) {
+        if (!parse_request_path(request, request_length, file_name)) {
             status = 400u;
             file_bytes[0] = 'B'; file_bytes[1] = 'a'; file_bytes[2] = 'd';
             file_bytes[3] = ' '; file_bytes[4] = 'R'; file_bytes[5] = 'e';

@@ -2,6 +2,8 @@
 mod dhcp;
 #[path = "../src/dns.rs"]
 mod dns;
+#[path = "../src/ipv4_fragment.rs"]
+mod ipv4_fragment;
 #[path = "../src/network.rs"]
 mod network;
 #[path = "../src/pci.rs"]
@@ -278,6 +280,33 @@ fn ethernet_frame(destination: [u8; 6], source: [u8; 6], ether_type: u16, body: 
     frame
 }
 
+fn clear_ipv4_df(packet: &mut [u8]) {
+    packet[6..8].fill(0);
+    packet[10..12].fill(0);
+    let header_length = ((packet[0] & 0x0f) as usize) * 4;
+    let checksum = network::internet_checksum(&packet[..header_length]);
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+}
+
+fn fragment_ipv4_datagram(
+    packet: &[u8],
+    destination_mac: [u8; 6],
+    source_mac: [u8; 6],
+) -> Vec<Vec<u8>> {
+    let mut fragmenter = network::Ipv4Fragmenter::new(packet).unwrap();
+    let mut fragment = [0u8; network::ETHERNET_MTU];
+    let mut frames = Vec::new();
+    while let Some(length) = fragmenter.next_fragment(&mut fragment).unwrap() {
+        frames.push(ethernet_frame(
+            destination_mac,
+            source_mac,
+            network::ETHERNET_TYPE_IPV4,
+            &fragment[..length],
+        ));
+    }
+    frames
+}
+
 fn valid_arp(
     operation: u16,
     sender_mac: [u8; 6],
@@ -357,6 +386,286 @@ fn ipv4_parser_checks_version_ihl_total_length_checksum_and_fragments() {
     assert_eq!(
         network::parse_ipv4_packet(&bad),
         Err(network::ProtocolError::Ipv4FragmentsUnsupported)
+    );
+}
+
+#[test]
+fn ipv4_fragmenter_emits_mtu_bounded_fragments_with_valid_offsets_and_checksums() {
+    let payload: Vec<u8> = (0..4_097)
+        .map(|index| (index as u8).wrapping_mul(17))
+        .collect();
+    let mut datagram = valid_ipv4([192, 0, 2, 1], [192, 0, 2, 2], 99, &payload);
+    clear_ipv4_df(&mut datagram);
+    datagram[4..6].copy_from_slice(&0x4a31u16.to_be_bytes());
+    datagram[10..12].fill(0);
+    let checksum = network::internet_checksum(&datagram[..network::IPV4_HEADER_BYTES]);
+    datagram[10..12].copy_from_slice(&checksum.to_be_bytes());
+
+    let fragments = fragment_ipv4_datagram(
+        &datagram,
+        [0x52, 0x54, 0, 0x12, 0x34, 2],
+        [0x52, 0x54, 0, 0x12, 0x34, 1],
+    );
+    assert!(fragments.len() >= 3);
+    let mut reconstructed = vec![0u8; payload.len()];
+    let mut covered = vec![false; payload.len()];
+    for (index, frame) in fragments.iter().enumerate() {
+        assert!(frame.len() <= network::MAX_ETHERNET_FRAME_BYTES);
+        let ip = &frame[network::ETHERNET_HEADER_BYTES..];
+        let header_length = ((ip[0] & 0x0f) as usize) * 4;
+        let total_length = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        let flags_offset = u16::from_be_bytes([ip[6], ip[7]]);
+        assert_eq!(network::internet_checksum(&ip[..header_length]), 0);
+        assert_eq!(u16::from_be_bytes([ip[4], ip[5]]), 0x4a31);
+        assert_eq!(flags_offset & 0x8000, 0);
+        assert_eq!(flags_offset & 0x4000, 0);
+        assert_eq!(flags_offset & 0x2000 != 0, index + 1 != fragments.len());
+        let offset = (flags_offset as usize & 0x1fff) * 8;
+        let bytes = total_length - header_length;
+        if index + 1 != fragments.len() {
+            assert_eq!(bytes % 8, 0);
+        }
+        assert!(offset + bytes <= payload.len());
+        reconstructed[offset..offset + bytes].copy_from_slice(&ip[header_length..total_length]);
+        covered[offset..offset + bytes].fill(true);
+    }
+    assert!(covered.iter().all(|byte| *byte));
+    assert_eq!(reconstructed, payload);
+
+    let small = valid_ipv4([192, 0, 2, 1], [192, 0, 2, 2], 99, &[7; 100]);
+    let mut fragmenter = network::Ipv4Fragmenter::new(&small).unwrap();
+    let mut output = [0u8; network::ETHERNET_MTU];
+    assert_eq!(
+        fragmenter.next_fragment(&mut output).unwrap(),
+        Some(small.len())
+    );
+    assert_eq!(&output[..small.len()], small);
+    assert_eq!(fragmenter.next_fragment(&mut output).unwrap(), None);
+}
+
+#[test]
+fn ipv4_reassembler_waits_for_all_out_of_order_fragments_before_udp_delivery() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let payload: Vec<u8> = (0..4_096)
+        .map(|index| (index as u8).wrapping_mul(29))
+        .collect();
+    let udp = valid_udp(peer_ip, local_ip, 45_000, 9000, &payload);
+    let mut datagram = valid_ipv4(peer_ip, local_ip, 17, &udp);
+    clear_ipv4_df(&mut datagram);
+    let fragments = fragment_ipv4_datagram(&datagram, local_mac, peer_mac);
+    assert!(fragments.len() >= 3);
+
+    let mut reassembler = network::Ipv4Reassembler::new();
+    let mut complete = None;
+    for (arrival, index) in (0..fragments.len()).rev().enumerate() {
+        let outcome = reassembler.ingest(
+            &fragments[index],
+            100 + arrival as u64,
+            local_mac,
+            local_ip,
+            [192, 0, 2, 255],
+        );
+        if index == 0 {
+            assert!(matches!(
+                outcome,
+                network::Ipv4ReassemblyOutcome::Complete(_)
+            ));
+            complete = match outcome {
+                network::Ipv4ReassemblyOutcome::Complete(context) => Some(context),
+                _ => unreachable!(),
+            };
+        } else {
+            assert_eq!(outcome, network::Ipv4ReassemblyOutcome::Pending);
+            assert_eq!(
+                network::parse_ipv4_packet(&fragments[index][14..]),
+                Err(network::ProtocolError::Ipv4FragmentsUnsupported)
+            );
+        }
+    }
+    assert_eq!(reassembler.active_contexts(), 1);
+    let mut assembled_frame = vec![0u8; network::MAX_IPV4_ETHERNET_FRAME_BYTES];
+    let length = reassembler
+        .finish_into(complete.unwrap(), &mut assembled_frame)
+        .unwrap();
+    assert_eq!(reassembler.active_contexts(), 0);
+    let ethernet = network::parse_ethernet_header_reassembled(&assembled_frame[..length]).unwrap();
+    assert_eq!(
+        (ethernet.destination, ethernet.source),
+        (local_mac, peer_mac)
+    );
+    let ip = network::parse_ipv4_packet(&assembled_frame[14..length]).unwrap();
+    assert_eq!(
+        (ip.source, ip.destination, ip.protocol),
+        (peer_ip, local_ip, 17)
+    );
+    assert_eq!(network::internet_checksum(&assembled_frame[14..34]), 0);
+    let received = network::parse_udp_packet(ip.source, ip.destination, ip.payload).unwrap();
+    assert_eq!(
+        (received.source_port, received.destination_port),
+        (45_000, 9000)
+    );
+    assert_eq!(received.payload, payload);
+}
+
+#[test]
+fn ipv4_reassembler_rejects_overlaps_conflicts_nonlocal_fragments_and_expires_contexts() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let mut datagram = valid_ipv4(peer_ip, local_ip, 99, &[0x33; 3_000]);
+    clear_ipv4_df(&mut datagram);
+    let fragments = fragment_ipv4_datagram(&datagram, local_mac, peer_mac);
+    let mut reassembler = network::Ipv4Reassembler::new();
+
+    assert_eq!(
+        reassembler.ingest(
+            &fragments[0],
+            10,
+            local_mac,
+            [192, 0, 2, 99],
+            [192, 0, 2, 255]
+        ),
+        network::Ipv4ReassemblyOutcome::Dropped(
+            network::Ipv4ReassemblyDropReason::NonLocalDestination
+        )
+    );
+    assert_eq!(reassembler.active_contexts(), 0);
+    assert_eq!(
+        reassembler.ingest(&fragments[0], 11, local_mac, local_ip, [192, 0, 2, 255]),
+        network::Ipv4ReassemblyOutcome::Pending
+    );
+    assert_eq!(
+        reassembler.ingest(&fragments[0], 12, local_mac, local_ip, [192, 0, 2, 255]),
+        network::Ipv4ReassemblyOutcome::Dropped(network::Ipv4ReassemblyDropReason::Overlap)
+    );
+    assert_eq!(reassembler.active_contexts(), 0);
+
+    assert_eq!(
+        reassembler.ingest(&fragments[0], 100, local_mac, local_ip, [192, 0, 2, 255]),
+        network::Ipv4ReassemblyOutcome::Pending
+    );
+    reassembler.expire(100 + network::IPV4_REASSEMBLY_TIMEOUT_TICKS - 1);
+    assert_eq!(reassembler.active_contexts(), 1);
+    reassembler.expire(100 + network::IPV4_REASSEMBLY_TIMEOUT_TICKS);
+    assert_eq!(reassembler.active_contexts(), 0);
+
+    let final_fragment = fragments.last().unwrap();
+    assert_eq!(
+        reassembler.ingest(final_fragment, 500, local_mac, local_ip, [192, 0, 2, 255]),
+        network::Ipv4ReassemblyOutcome::Pending
+    );
+    let mut conflicting_final = final_fragment.clone();
+    let ip = &mut conflicting_final[14..];
+    let header_length = ((ip[0] & 0x0f) as usize) * 4;
+    let total_length = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    let shortened = total_length - 8;
+    ip[2..4].copy_from_slice(&(shortened as u16).to_be_bytes());
+    ip[10..12].fill(0);
+    let checksum = network::internet_checksum(&ip[..header_length]);
+    ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+    conflicting_final.truncate(14 + shortened);
+    assert_eq!(
+        reassembler.ingest(
+            &conflicting_final,
+            501,
+            local_mac,
+            local_ip,
+            [192, 0, 2, 255]
+        ),
+        network::Ipv4ReassemblyOutcome::Dropped(
+            network::Ipv4ReassemblyDropReason::ConflictingFragments
+        )
+    );
+    assert_eq!(reassembler.active_contexts(), 0);
+}
+
+#[test]
+fn ipv4_reassembler_enforces_context_capacity_and_copied_option_rules() {
+    let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
+    let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
+    let local_ip = [192, 0, 2, 1];
+    let peer_ip = [192, 0, 2, 2];
+    let mut reassembler = network::Ipv4Reassembler::new();
+    for identification in 1..=network::IPV4_REASSEMBLY_CONTEXT_CAPACITY {
+        let mut ip = valid_ipv4(peer_ip, local_ip, 99, &[identification as u8; 3_000]);
+        clear_ipv4_df(&mut ip);
+        ip[4..6].copy_from_slice(&(identification as u16).to_be_bytes());
+        ip[10..12].fill(0);
+        let checksum = network::internet_checksum(&ip[..20]);
+        ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+        let frame = fragment_ipv4_datagram(&ip, local_mac, peer_mac).remove(0);
+        assert_eq!(
+            reassembler.ingest(
+                &frame,
+                identification as u64,
+                local_mac,
+                local_ip,
+                [192, 0, 2, 255]
+            ),
+            network::Ipv4ReassemblyOutcome::Pending
+        );
+    }
+    assert_eq!(
+        reassembler.active_contexts(),
+        network::IPV4_REASSEMBLY_CONTEXT_CAPACITY
+    );
+    let mut ip = valid_ipv4(peer_ip, local_ip, 99, &[0x55; 3_000]);
+    clear_ipv4_df(&mut ip);
+    ip[4..6].copy_from_slice(&99u16.to_be_bytes());
+    ip[10..12].fill(0);
+    let checksum = network::internet_checksum(&ip[..20]);
+    ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+    let fifth = fragment_ipv4_datagram(&ip, local_mac, peer_mac).remove(0);
+    assert_eq!(
+        reassembler.ingest(&fifth, 99, local_mac, local_ip, [192, 0, 2, 255]),
+        network::Ipv4ReassemblyOutcome::Pending
+    );
+    assert_eq!(
+        reassembler.active_contexts(),
+        network::IPV4_REASSEMBLY_CONTEXT_CAPACITY
+    );
+
+    let options = [0x82, 4, 0x12, 0x34, 0, 0, 0, 0];
+    let mut option_packet =
+        valid_ipv4_with_options(peer_ip, local_ip, 99, &options, &[0x77; 3_000]);
+    clear_ipv4_df(&mut option_packet);
+    let option_fragments = fragment_ipv4_datagram(&option_packet, local_mac, peer_mac);
+    assert_eq!(((option_fragments[0][14] & 0x0f) as usize) * 4, 28);
+    for frame in option_fragments.iter().skip(1) {
+        let ip = &frame[14..];
+        assert_eq!(((ip[0] & 0x0f) as usize) * 4, 24);
+        assert_eq!(&ip[20..24], &[0x82, 4, 0x12, 0x34]);
+        assert_eq!(network::internet_checksum(&ip[..24]), 0);
+    }
+    let mut option_reassembler = network::Ipv4Reassembler::new();
+    assert_eq!(
+        option_reassembler.ingest(
+            &option_fragments[0],
+            1,
+            local_mac,
+            local_ip,
+            [192, 0, 2, 255]
+        ),
+        network::Ipv4ReassemblyOutcome::Pending
+    );
+    let mut invalid_later_option = option_fragments[1].clone();
+    invalid_later_option[14 + 20] = 0x02;
+    invalid_later_option[14 + 10..14 + 12].fill(0);
+    let checksum = network::internet_checksum(&invalid_later_option[14..14 + 24]);
+    invalid_later_option[14 + 10..14 + 12].copy_from_slice(&checksum.to_be_bytes());
+    assert_eq!(
+        option_reassembler.ingest(
+            &invalid_later_option,
+            2,
+            local_mac,
+            local_ip,
+            [192, 0, 2, 255]
+        ),
+        network::Ipv4ReassemblyOutcome::Dropped(network::Ipv4ReassemblyDropReason::Malformed)
     );
 }
 
@@ -730,21 +1039,38 @@ fn protocol_unreachable_routes_to_validated_gateway_and_respects_output_bounds()
 }
 
 #[test]
-fn udp_egress_enforces_mtu_and_output_buffer_bounds() {
+fn udp_egress_supports_ipv4_maximum_and_output_buffer_bounds() {
     let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
     let peer_mac = [0x52, 0x54, 0, 0x12, 0x34, 2];
     let local_ip = [192, 0, 2, 1];
     let peer_ip = [192, 0, 2, 2];
     let mut stack = network::NetworkStack::new(local_mac, local_ip);
-    let mut output = vec![0u8; network::MAX_ETHERNET_FRAME_BYTES];
+    let mut output = vec![0u8; network::MAX_IPV4_ETHERNET_FRAME_BYTES];
     let arp = valid_arp(1, peer_mac, peer_ip, [0; 6], local_ip);
     stack.process_frame(&arp, &mut output).unwrap();
     let max_payload = vec![0x5a; network::MAX_UDP_PAYLOAD_BYTES];
     let length = stack
         .build_udp_datagram(peer_ip, 1, 2, &max_payload, &mut output)
         .unwrap();
-    assert_eq!(length, network::MAX_ETHERNET_FRAME_BYTES);
-    assert!(network::parse_ipv4_packet(&output[14..]).is_ok());
+    assert_eq!(length, network::MAX_IPV4_ETHERNET_FRAME_BYTES);
+    let ip = network::parse_ipv4_packet(&output[network::ETHERNET_HEADER_BYTES..]).unwrap();
+    assert_eq!(
+        ip.payload.len(),
+        network::MAX_IPV4_DATAGRAM_BYTES - network::IPV4_HEADER_BYTES
+    );
+    let udp = network::parse_udp_packet(ip.source, ip.destination, ip.payload).unwrap();
+    assert_eq!((udp.source_port, udp.destination_port), (1, 2));
+    assert_eq!(udp.payload, max_payload);
+
+    let fragments = fragment_ipv4_datagram(
+        &output[network::ETHERNET_HEADER_BYTES..length],
+        peer_mac,
+        local_mac,
+    );
+    assert!(fragments.len() > 2);
+    assert!(fragments
+        .iter()
+        .all(|frame| frame.len() <= network::MAX_ETHERNET_FRAME_BYTES));
     assert_eq!(
         stack.build_udp_datagram(
             peer_ip,
@@ -931,9 +1257,10 @@ fn ipv4_and_ethernet_egress_reject_oversize_and_short_output_buffers() {
     oversized[9] = 1;
     let checksum = network::internet_checksum(&oversized[..network::IPV4_HEADER_BYTES]);
     oversized[10..12].copy_from_slice(&checksum.to_be_bytes());
+    let parsed = network::parse_ipv4_packet(&oversized).unwrap();
     assert_eq!(
-        network::parse_ipv4_packet(&oversized),
-        Err(network::ProtocolError::Ipv4InvalidTotalLength)
+        parsed.payload.len(),
+        network::ETHERNET_MTU + 1 - network::IPV4_HEADER_BYTES
     );
 
     let local_mac = [0x52, 0x54, 0, 0x12, 0x34, 1];
@@ -953,13 +1280,27 @@ fn ipv4_and_ethernet_egress_reject_oversize_and_short_output_buffers() {
         stack.build_echo_request(peer_ip, 1, 1, b"small", &mut short),
         Err(network::ProtocolError::OutputBufferTooSmall)
     );
-    let too_large_payload =
-        vec![
-            0u8;
-            network::ETHERNET_MTU - network::IPV4_HEADER_BYTES - network::ICMP_HEADER_BYTES + 1
-        ];
+    let maximum_echo_payload = vec![
+        0u8;
+        network::MAX_IPV4_DATAGRAM_BYTES
+            - network::IPV4_HEADER_BYTES
+            - network::ICMP_HEADER_BYTES
+    ];
+    let mut large_output = vec![0u8; network::MAX_IPV4_ETHERNET_FRAME_BYTES];
+    let maximum_length = stack
+        .build_echo_request(peer_ip, 1, 1, &maximum_echo_payload, &mut large_output)
+        .unwrap();
+    assert_eq!(maximum_length, network::MAX_IPV4_ETHERNET_FRAME_BYTES);
     assert_eq!(
-        stack.build_echo_request(peer_ip, 1, 1, &too_large_payload, &mut output),
+        network::parse_ipv4_packet(&large_output[network::ETHERNET_HEADER_BYTES..])
+            .unwrap()
+            .payload
+            .len(),
+        network::MAX_IPV4_DATAGRAM_BYTES - network::IPV4_HEADER_BYTES
+    );
+    let too_large_payload = vec![0u8; maximum_echo_payload.len() + 1];
+    assert_eq!(
+        stack.build_echo_request(peer_ip, 1, 1, &too_large_payload, &mut large_output),
         Err(network::ProtocolError::PayloadTooLarge)
     );
 }

@@ -1,16 +1,30 @@
 //! Allocation-free Ethernet, ARP, IPv4, ICMP echo, and UDP helpers with bounded state.
 
+#[allow(unused_imports)]
+pub use crate::ipv4_fragment::{
+    send_fragmented_ethernet_frame, Ipv4Fragmenter, Ipv4Reassembler, Ipv4ReassemblyDropReason,
+    Ipv4ReassemblyOutcome, Ipv4TransmitError, IPV4_REASSEMBLY_CONTEXT_CAPACITY,
+    IPV4_REASSEMBLY_TIMEOUT_TICKS,
+};
+
+use core::cell::Cell;
+
 pub const ETHERNET_HEADER_BYTES: usize = 14;
 pub const ETHERNET_MTU: usize = 1500;
 /// Header plus MTU, excluding the FCS inserted/stripped by the e1000 device.
 pub const MAX_ETHERNET_FRAME_BYTES: usize = ETHERNET_HEADER_BYTES + ETHERNET_MTU;
+/// Largest IPv4 datagram representable by the 16-bit Total Length field.
+pub const MAX_IPV4_DATAGRAM_BYTES: usize = u16::MAX as usize;
+/// Capacity for a synthetic Ethernet frame carrying a reassembled datagram.
+pub const MAX_IPV4_ETHERNET_FRAME_BYTES: usize = ETHERNET_HEADER_BYTES + MAX_IPV4_DATAGRAM_BYTES;
 pub const MIN_ETHERNET_FRAME_BYTES: usize = 60;
 pub const ETHERNET_TYPE_IPV4: u16 = 0x0800;
 pub const ETHERNET_TYPE_ARP: u16 = 0x0806;
 pub const IPV4_HEADER_BYTES: usize = 20;
 pub const ICMP_HEADER_BYTES: usize = 8;
 pub const UDP_HEADER_BYTES: usize = 8;
-pub const MAX_UDP_PAYLOAD_BYTES: usize = ETHERNET_MTU - IPV4_HEADER_BYTES - UDP_HEADER_BYTES;
+pub const MAX_UDP_PAYLOAD_BYTES: usize =
+    MAX_IPV4_DATAGRAM_BYTES - IPV4_HEADER_BYTES - UDP_HEADER_BYTES;
 pub const ARP_PACKET_BYTES: usize = 28;
 pub const ARP_CACHE_CAPACITY: usize = 8;
 pub const E1000_RING_DESCRIPTORS: usize = 8;
@@ -36,6 +50,26 @@ pub fn parse_ethernet_header(frame: &[u8]) -> Result<EthernetHeader, FrameError>
         return Err(FrameError::TruncatedHeader);
     }
     if frame.len() > MAX_ETHERNET_FRAME_BYTES {
+        return Err(FrameError::Oversize);
+    }
+    let mut destination = [0u8; 6];
+    let mut source = [0u8; 6];
+    destination.copy_from_slice(&frame[..6]);
+    source.copy_from_slice(&frame[6..12]);
+    Ok(EthernetHeader {
+        destination,
+        source,
+        ether_type: u16::from_be_bytes([frame[12], frame[13]]),
+    })
+}
+
+/// Parse a physical frame or a kernel-synthesized reassembled IPv4 frame.
+/// Hardware ingress must continue to use `parse_ethernet_header`.
+pub fn parse_ethernet_header_reassembled(frame: &[u8]) -> Result<EthernetHeader, FrameError> {
+    if frame.len() < ETHERNET_HEADER_BYTES {
+        return Err(FrameError::TruncatedHeader);
+    }
+    if frame.len() > MAX_IPV4_ETHERNET_FRAME_BYTES {
         return Err(FrameError::Oversize);
     }
     let mut destination = [0u8; 6];
@@ -76,6 +110,9 @@ pub enum ProtocolError {
     Ipv4InvalidTotalLength,
     Ipv4HeaderChecksum,
     Ipv4FragmentsUnsupported,
+    Ipv4FragmentInvalid,
+    Ipv4FragmentationNeeded,
+    Ipv4InvalidOptions,
     IcmpTruncated,
     IcmpChecksum,
     UdpTruncated,
@@ -157,14 +194,17 @@ pub fn parse_ipv4_packet(bytes: &[u8]) -> Result<Ipv4Packet<'_>, ProtocolError> 
         return Err(ProtocolError::Ipv4Truncated);
     }
     let total_length = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
-    if total_length < header_length || total_length > bytes.len() || total_length > ETHERNET_MTU {
+    if total_length < header_length
+        || total_length > bytes.len()
+        || total_length > MAX_IPV4_DATAGRAM_BYTES
+    {
         return Err(ProtocolError::Ipv4InvalidTotalLength);
     }
     if internet_checksum(&bytes[..header_length]) != 0 {
         return Err(ProtocolError::Ipv4HeaderChecksum);
     }
     let flags_and_offset = u16::from_be_bytes([bytes[6], bytes[7]]);
-    // The reserved flag, More Fragments, and any nonzero offset are unsupported.
+    // Reassembly runs before this parser; MF and nonzero offsets are invalid here.
     if flags_and_offset & 0x8000 != 0
         || flags_and_offset & 0x2000 != 0
         || flags_and_offset & 0x1fff != 0
@@ -230,7 +270,7 @@ pub fn parse_udp_packet(
     let length = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
     if length < UDP_HEADER_BYTES
         || length != bytes.len()
-        || length > ETHERNET_MTU - IPV4_HEADER_BYTES
+        || length > MAX_IPV4_DATAGRAM_BYTES - IPV4_HEADER_BYTES
     {
         return Err(ProtocolError::UdpInvalidLength);
     }
@@ -379,6 +419,7 @@ pub struct NetworkStack {
     broadcast_ip: [u8; 4],
     gateway: Option<[u8; 4]>,
     arp: ArpCache,
+    next_ipv4_identification: Cell<u16>,
 }
 
 impl NetworkStack {
@@ -390,7 +431,15 @@ impl NetworkStack {
             broadcast_ip: [local_ip[0], local_ip[1], local_ip[2], 255],
             gateway: None,
             arp: ArpCache::new(),
+            next_ipv4_identification: Cell::new(1),
         }
+    }
+
+    fn allocate_ipv4_identification(&self) -> u16 {
+        let identification = self.next_ipv4_identification.get();
+        self.next_ipv4_identification
+            .set(identification.wrapping_add(1));
+        identification
     }
 
     pub const fn local_mac(&self) -> [u8; 6] {
@@ -517,6 +566,7 @@ impl NetworkStack {
             destination_mac,
             self.local_ip,
             target_ip,
+            self.allocate_ipv4_identification(),
             identifier,
             sequence,
             payload,
@@ -547,6 +597,7 @@ impl NetworkStack {
             destination_mac,
             self.local_ip,
             target_ip,
+            self.allocate_ipv4_identification(),
             source_port,
             destination_port,
             payload,
@@ -565,6 +616,7 @@ impl NetworkStack {
             BROADCAST_MAC,
             [0; 4],
             [255; 4],
+            self.allocate_ipv4_identification(),
             68,
             67,
             payload,
@@ -590,6 +642,7 @@ impl NetworkStack {
             destination_mac,
             self.local_ip,
             server_ip,
+            self.allocate_ipv4_identification(),
             68,
             67,
             payload,
@@ -608,6 +661,7 @@ impl NetworkStack {
             BROADCAST_MAC,
             self.local_ip,
             [255; 4],
+            self.allocate_ipv4_identification(),
             68,
             67,
             payload,
@@ -621,7 +675,7 @@ impl NetworkStack {
         frame: &[u8],
         output: &mut [u8],
     ) -> Result<ProcessOutcome, ProtocolError> {
-        let ethernet = parse_ethernet_header(frame).map_err(ProtocolError::Ethernet)?;
+        let ethernet = parse_ethernet_header_reassembled(frame).map_err(ProtocolError::Ethernet)?;
         if ethernet.destination != self.local_mac && ethernet.destination != BROADCAST_MAC {
             return Ok(ProcessOutcome::ignored());
         }
@@ -719,6 +773,7 @@ impl NetworkStack {
                         ethernet.source,
                         self.local_ip,
                         ipv4.source,
+                        self.allocate_ipv4_identification(),
                         icmp.identifier,
                         icmp.sequence,
                         icmp.payload,
@@ -790,7 +845,7 @@ impl NetworkStack {
         let ip_length = IPV4_HEADER_BYTES
             .checked_add(icmp_length)
             .ok_or(ProtocolError::PayloadTooLarge)?;
-        if ip_length > ETHERNET_MTU || ip_length > u16::MAX as usize {
+        if ip_length > MAX_IPV4_DATAGRAM_BYTES {
             return Err(ProtocolError::PayloadTooLarge);
         }
         let frame_length = padded_frame_length(ETHERNET_HEADER_BYTES + ip_length);
@@ -920,6 +975,7 @@ fn build_echo_frame(
     destination_mac: [u8; 6],
     source_ip: [u8; 4],
     destination_ip: [u8; 4],
+    ipv4_identification: u16,
     identifier: u16,
     sequence: u16,
     payload: &[u8],
@@ -932,11 +988,11 @@ fn build_echo_frame(
     let ip_length = IPV4_HEADER_BYTES
         .checked_add(icmp_length)
         .ok_or(ProtocolError::PayloadTooLarge)?;
-    if ip_length > ETHERNET_MTU || icmp_length > u16::MAX as usize {
+    if ip_length > MAX_IPV4_DATAGRAM_BYTES || icmp_length > u16::MAX as usize {
         return Err(ProtocolError::PayloadTooLarge);
     }
     let frame_length = padded_frame_length(ETHERNET_HEADER_BYTES + ip_length);
-    if frame_length > MAX_ETHERNET_FRAME_BYTES {
+    if frame_length > MAX_IPV4_ETHERNET_FRAME_BYTES {
         return Err(ProtocolError::PayloadTooLarge);
     }
     if output.len() < frame_length {
@@ -948,8 +1004,8 @@ fn build_echo_frame(
     ip[0] = 0x45;
     ip[1] = 0;
     ip[2..4].copy_from_slice(&(ip_length as u16).to_be_bytes());
-    ip[4..6].copy_from_slice(&sequence.to_be_bytes());
-    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // Don't Fragment.
+    ip[4..6].copy_from_slice(&ipv4_identification.to_be_bytes());
+    ip[6..8].fill(0); // The IPv4 output path fragments when required.
     ip[8] = 64;
     ip[9] = 1;
     ip[10..12].fill(0);
@@ -975,6 +1031,7 @@ fn build_udp_frame(
     destination_mac: [u8; 6],
     source_ip: [u8; 4],
     destination_ip: [u8; 4],
+    ipv4_identification: u16,
     source_port: u16,
     destination_port: u16,
     payload: &[u8],
@@ -990,7 +1047,7 @@ fn build_udp_frame(
         .checked_add(udp_length)
         .ok_or(ProtocolError::PayloadTooLarge)?;
     let frame_length = padded_frame_length(ETHERNET_HEADER_BYTES + ip_length);
-    if frame_length > MAX_ETHERNET_FRAME_BYTES {
+    if frame_length > MAX_IPV4_ETHERNET_FRAME_BYTES {
         return Err(ProtocolError::PayloadTooLarge);
     }
     if output.len() < frame_length {
@@ -1001,7 +1058,8 @@ fn build_udp_frame(
     let ip = &mut output[ETHERNET_HEADER_BYTES..ETHERNET_HEADER_BYTES + ip_length];
     ip[0] = 0x45;
     ip[2..4].copy_from_slice(&(ip_length as u16).to_be_bytes());
-    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[4..6].copy_from_slice(&ipv4_identification.to_be_bytes());
+    ip[6..8].fill(0);
     ip[8] = 64;
     ip[9] = 17;
     ip[12..16].copy_from_slice(&source_ip);

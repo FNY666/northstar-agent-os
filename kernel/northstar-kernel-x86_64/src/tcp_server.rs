@@ -6,7 +6,6 @@
 
 use core::ptr::{addr_of, addr_of_mut};
 
-use crate::e1000;
 use crate::network::{self, MAX_ETHERNET_FRAME_BYTES};
 use crate::tcp;
 
@@ -346,7 +345,7 @@ pub(super) fn service_frame(frame_length: usize) {
     let Some(frame) = receive.get(..frame_length) else {
         return;
     };
-    let Ok(ethernet) = network::parse_ethernet_header(frame) else {
+    let Ok(ethernet) = network::parse_ethernet_header_reassembled(frame) else {
         return;
     };
     if ethernet.ether_type != network::ETHERNET_TYPE_IPV4 {
@@ -1386,7 +1385,7 @@ fn send_packet(
     ip[16..20].copy_from_slice(&remote_ip);
     let checksum = network::internet_checksum(&ip[..network::IPV4_HEADER_BYTES]);
     ip[10..12].copy_from_slice(&checksum.to_be_bytes());
-    e1000::send_frame(&output[..frame_length]).map_err(|error| {
+    super::send_frame_fragmented(&output[..frame_length]).map_err(|error| {
         super::report_tcp_io_error(error);
         TcpFailure::Io
     })
@@ -1442,7 +1441,7 @@ fn send_reset(
     ip[16..20].copy_from_slice(&remote_ip);
     let checksum = network::internet_checksum(&ip[..network::IPV4_HEADER_BYTES]);
     ip[10..12].copy_from_slice(&checksum.to_be_bytes());
-    e1000::send_frame(&output[..frame_length]).map_err(|error| {
+    super::send_frame_fragmented(&output[..frame_length]).map_err(|error| {
         super::report_tcp_io_error(error);
         TcpFailure::Io
     })

@@ -225,10 +225,11 @@ def run_pair():
                 "rx_ring_wraps=",
                 "NORTHSTAR_E1000_TWO_NODE_OK protocol=raw_ethernet",
                 "NORTHSTAR_NET_ARP_OK request_reply=1",
-                "NORTHSTAR_NET_IPV4_ICMP_OK source=static payload=verified ip_checksum=valid icmp_checksum=valid udp=0 tcp=0",
+                "NORTHSTAR_NET_IPV4_ICMP_OK source=static payload=verified ip_checksum=valid icmp_checksum=valid udp=1 tcp=0",
+                "NORTHSTAR_NET_IPV4_FRAGMENT_UDP_OK fragments=3 payload_bytes=4097 checksum=valid exact=1 tx_path=shared_ipv4_fragmenter reassembled_before_udp=1",
                 "NORTHSTAR_NET_MALFORMED_OK ipv4_checksum=drop icmp_checksum=drop fragment=drop",
                 "NORTHSTAR_NET_ABSENT_PEER_TIMEOUT",
-                "NORTHSTAR_NET_STACK_OK protocols=arp,ipv4,icmpv4 static_ipv4=1 udp=0 tcp=0",
+                "NORTHSTAR_NET_STACK_OK protocols=arp,ipv4,icmpv4,udp static_ipv4=1 udp=1 tcp=0",
             )
             if any(marker not in text for marker in required):
                 raise RuntimeError(f"node {index} lacks bidirectional/frame/ring evidence\n{text}")

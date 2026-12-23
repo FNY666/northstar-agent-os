@@ -11,7 +11,7 @@ use crate::dhcp::{self, MessageType};
 use crate::dhcp_lifecycle::{self, Action as DhcpLifecycleAction, LeaseClock};
 use crate::dns;
 use crate::e1000::{self, DeviceInfo};
-use crate::network::{self, FrameKind, NetworkStack, MAX_ETHERNET_FRAME_BYTES};
+use crate::network::{self, FrameKind, NetworkStack, MAX_IPV4_ETHERNET_FRAME_BYTES};
 use crate::tcp::{self, Segment as TcpSegment};
 
 #[path = "tcp_server.rs"]
@@ -74,8 +74,10 @@ pub const ERROR_ADDRESS_NOT_AVAILABLE: i64 = -99;
 
 static mut NETWORK_STACK: MaybeUninit<NetworkStack> = MaybeUninit::uninit();
 static mut NETWORK_READY: bool = false;
-static mut RECEIVE_BUFFER: [u8; MAX_ETHERNET_FRAME_BYTES] = [0; MAX_ETHERNET_FRAME_BYTES];
-static mut TRANSMIT_BUFFER: [u8; MAX_ETHERNET_FRAME_BYTES] = [0; MAX_ETHERNET_FRAME_BYTES];
+static mut RECEIVE_BUFFER: [u8; MAX_IPV4_ETHERNET_FRAME_BYTES] = [0; MAX_IPV4_ETHERNET_FRAME_BYTES];
+static mut TRANSMIT_BUFFER: [u8; MAX_IPV4_ETHERNET_FRAME_BYTES] =
+    [0; MAX_IPV4_ETHERNET_FRAME_BYTES];
+static mut IPV4_REASSEMBLER: network::Ipv4Reassembler = network::Ipv4Reassembler::new();
 static mut PING_SEQUENCE: u16 = 0;
 static mut DHCP_SEQUENCE: u32 = 0;
 static mut DNS_SEQUENCE: u32 = 0;
@@ -620,7 +622,7 @@ fn send_dhcp_lifecycle_request(rebinding: bool) {
                 Err(_) => return,
             };
             if let Err(error) =
-                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..arp_length]) }
+                unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..arp_length]) }
             {
                 report_udp_io_error(error);
             } else {
@@ -642,7 +644,7 @@ fn send_dhcp_lifecycle_request(rebinding: bool) {
         report_dhcp_ignore(b"lease_request_frame_build_failed");
         return;
     };
-    match e1000::send_frame(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..frame_length] }) {
+    match send_frame_fragmented(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..frame_length] }) {
         Ok(()) => {
             let state = unsafe { addr_of!(DHCP_LIFECYCLE).read() };
             if rebinding {
@@ -839,7 +841,7 @@ pub fn ping(index: usize, address: u64) -> i64 {
                 Err(_) => return ERROR_IO,
             };
             if let Err(error) =
-                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+                unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
             {
                 report_io_error(error);
                 return ERROR_IO;
@@ -886,7 +888,7 @@ pub fn ping(index: usize, address: u64) -> i64 {
                 Err(_) => return ERROR_IO,
             };
             if let Err(error) =
-                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+                unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
             {
                 report_io_error(error);
                 return ERROR_IO;
@@ -973,7 +975,7 @@ pub fn udp_send(index: usize, address: u64) -> i64 {
                 Err(_) => return ERROR_IO,
             };
             if let Err(error) =
-                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+                unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
             {
                 report_udp_io_error(error);
                 return ERROR_IO;
@@ -1002,7 +1004,7 @@ pub fn udp_send(index: usize, address: u64) -> i64 {
                 Err(_) => return ERROR_IO,
             };
             if let Err(error) =
-                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+                unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
             {
                 report_udp_io_error(error);
                 return ERROR_IO;
@@ -1391,7 +1393,7 @@ pub fn udp_socket_sendto(
                 Err(_) => return ERROR_IO,
             };
             if let Err(error) =
-                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+                unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
             {
                 report_udp_io_error(error);
                 return ERROR_IO;
@@ -1420,7 +1422,7 @@ pub fn udp_socket_sendto(
                 Err(_) => return ERROR_IO,
             };
             if let Err(error) =
-                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+                unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
             {
                 report_udp_io_error(error);
                 return ERROR_IO;
@@ -2367,7 +2369,7 @@ fn tcp_resolve_neighbor(next_hop: [u8; 4]) -> Result<(), i64> {
                 Err(_) => return Err(ERROR_IO),
             };
             if let Err(error) =
-                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+                unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
             {
                 report_tcp_io_error(error);
                 return Err(ERROR_IO);
@@ -2547,7 +2549,7 @@ fn tcp_send_packet(
     ip[16..20].copy_from_slice(&remote_ip);
     let checksum = network::internet_checksum(&ip[..network::IPV4_HEADER_BYTES]);
     ip[10..12].copy_from_slice(&checksum.to_be_bytes());
-    e1000::send_frame(&output[..frame_length]).map_err(|error| {
+    send_frame_fragmented(&output[..frame_length]).map_err(|error| {
         report_tcp_io_error(error);
         TcpFailure::Io
     })
@@ -3004,7 +3006,7 @@ fn tcp_service_frame(frame_length: usize) {
     let Some(frame) = receive.get(..frame_length) else {
         return;
     };
-    let Ok(ethernet) = network::parse_ethernet_header(frame) else {
+    let Ok(ethernet) = network::parse_ethernet_header_reassembled(frame) else {
         return;
     };
     if ethernet.ether_type != network::ETHERNET_TYPE_IPV4 {
@@ -4006,7 +4008,7 @@ fn resolve_dns_query(
                 Err(_) => return Err(ERROR_IO),
             };
             if let Err(error) =
-                unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
+                unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..length]) }
             {
                 report_udp_io_error(error);
                 return Err(ERROR_IO);
@@ -4060,7 +4062,7 @@ fn resolve_dns_query_after_arp(
             Err(_) => return Err(ERROR_IO),
         };
         if let Err(error) =
-            unsafe { e1000::send_frame(&(&*addr_of!(TRANSMIT_BUFFER))[..frame_length]) }
+            unsafe { send_frame_fragmented(&(&*addr_of!(TRANSMIT_BUFFER))[..frame_length]) }
         {
             report_udp_io_error(error);
             return Err(ERROR_IO);
@@ -4130,7 +4132,7 @@ fn parse_dns_response_frame(
 ) -> Option<Result<[u8; 4], dns::Error>> {
     let receive = unsafe { &*addr_of!(RECEIVE_BUFFER) };
     let frame = receive.get(..frame_length)?;
-    let ethernet = network::parse_ethernet_header(frame).ok()?;
+    let ethernet = network::parse_ethernet_header_reassembled(frame).ok()?;
     let next_hop = unsafe { network_stack_mut().route_next_hop(server).ok() }?;
     let expected_mac = unsafe { network_stack_mut().arp_lookup(next_hop) }?;
     let local_mac = unsafe { network_stack_mut().local_mac() };
@@ -4168,7 +4170,7 @@ fn send_dhcp_packet(payload: &[u8]) -> Result<(), e1000::Error> {
             ))
         }
     };
-    e1000::send_frame(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..frame_length] })
+    send_frame_fragmented(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..frame_length] })
 }
 
 fn read_dhcp_reply(
@@ -4245,14 +4247,67 @@ fn console_write_u32(mut value: u32) {
     }
 }
 
+/// Send a complete Ethernet/IPv4 frame as one or more MTU-sized physical frames.
+/// ARP and packets already within the MTU retain the driver's ordinary path.
+pub(super) fn send_frame_fragmented(frame: &[u8]) -> Result<(), e1000::Error> {
+    match network::send_fragmented_ethernet_frame(frame, e1000::send_frame) {
+        Ok(()) => Ok(()),
+        Err(network::Ipv4TransmitError::Device(error)) => Err(error),
+        Err(network::Ipv4TransmitError::Protocol(network::ProtocolError::Ethernet(error))) => {
+            Err(e1000::Error::Frame(error))
+        }
+        Err(network::Ipv4TransmitError::Protocol(_)) => {
+            Err(e1000::Error::Frame(network::FrameError::Oversize))
+        }
+    }
+}
+
 fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
     service_dhcp_lifecycle();
     if !unsafe { addr_of!(NETWORK_READY).read() } {
         return Ok(None);
     }
     let receive = unsafe { &mut *addr_of_mut!(RECEIVE_BUFFER) };
-    let Some(length) = e1000::receive_frame(receive)? else {
+    let Some(physical_length) = e1000::receive_frame(receive)? else {
         return Ok(None);
+    };
+    let now_ticks = monotonic_ticks().unwrap_or(0);
+    let reassembly = unsafe {
+        let stack = network_stack_mut();
+        let local_mac = stack.local_mac();
+        let local_ip = stack.local_ip();
+        let broadcast_ip = stack.broadcast_ip();
+        (&mut *addr_of_mut!(IPV4_REASSEMBLER)).ingest(
+            &receive[..physical_length],
+            now_ticks,
+            local_mac,
+            local_ip,
+            broadcast_ip,
+        )
+    };
+    let length = match reassembly {
+        network::Ipv4ReassemblyOutcome::NotFragment => physical_length,
+        network::Ipv4ReassemblyOutcome::Pending => return Ok(None),
+        network::Ipv4ReassemblyOutcome::Dropped(reason) => {
+            crate::serial_write(b"NORTHSTAR_NET_IPV4_FRAGMENT_DROP reason=");
+            crate::serial_write(match reason {
+                network::Ipv4ReassemblyDropReason::Malformed => b"malformed",
+                network::Ipv4ReassemblyDropReason::NonLocalDestination => b"nonlocal_destination",
+                network::Ipv4ReassemblyDropReason::Overlap => b"overlap",
+                network::Ipv4ReassemblyDropReason::ConflictingFragments => b"conflicting_fragments",
+            });
+            crate::serial_write(b"\r\n");
+            return Ok(Some((physical_length, FrameKind::Ignored)));
+        }
+        network::Ipv4ReassemblyOutcome::Complete(index) => {
+            match unsafe { (&mut *addr_of_mut!(IPV4_REASSEMBLER)).finish_into(index, receive) } {
+                Ok(length) => length,
+                Err(_) => {
+                    crate::serial_write(b"NORTHSTAR_NET_IPV4_FRAGMENT_DROP reason=materialize\r\n");
+                    return Ok(Some((physical_length, FrameKind::Ignored)));
+                }
+            }
+        }
     };
     let outcome = unsafe {
         network_stack_mut().process_frame(&receive[..length], &mut *addr_of_mut!(TRANSMIT_BUFFER))
@@ -4295,7 +4350,7 @@ fn poll_once() -> Result<Option<(usize, FrameKind)>, e1000::Error> {
         FrameKind::Ignored => {}
     }
     if let Some(response_length) = outcome.response_len {
-        e1000::send_frame(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..response_length] })?;
+        send_frame_fragmented(unsafe { &(&*addr_of!(TRANSMIT_BUFFER))[..response_length] })?;
         if outcome.kind == FrameKind::IcmpEchoRequest {
             crate::serial_write(b"NORTHSTAR_NET_ECHO_SERVED\r\n");
         } else if outcome.kind == FrameKind::UnsupportedIpv4Protocol {
@@ -4347,7 +4402,7 @@ fn is_active_dns_reply_candidate(frame_length: usize, server: [u8; 4]) -> bool {
     let Some(frame) = receive.get(..frame_length) else {
         return false;
     };
-    let Ok(ethernet) = network::parse_ethernet_header(frame) else {
+    let Ok(ethernet) = network::parse_ethernet_header_reassembled(frame) else {
         return false;
     };
     if ethernet.ether_type != network::ETHERNET_TYPE_IPV4 {
@@ -4446,7 +4501,7 @@ fn matches_expected_reply(
     let Some(frame) = receive.get(..length) else {
         return false;
     };
-    let Ok(ethernet) = network::parse_ethernet_header(frame) else {
+    let Ok(ethernet) = network::parse_ethernet_header_reassembled(frame) else {
         return false;
     };
     if ethernet.ether_type != network::ETHERNET_TYPE_IPV4

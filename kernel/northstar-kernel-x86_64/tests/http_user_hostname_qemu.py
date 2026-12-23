@@ -537,6 +537,33 @@ def reassemble_payload(events: list[dict[str, object]]) -> bytes:
     data = [event for event in events if event["payload"]]
     data.sort(key=lambda event: int(event["sequence"]))
     return b"".join(event["payload"] for event in data)
+def unique_tcp_payloads(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    by_sequence: dict[int, dict[str, object]] = {}
+    for event in events:
+        payload = bytes(event["payload"])
+        if not payload:
+            continue
+        if not event["ip_checksum_valid"] or not event["tcp_checksum_valid"]:
+            raise RuntimeError(f"TCP payload had an invalid checksum: {event!r}")
+        sequence = int(event["sequence"])
+        previous = by_sequence.get(sequence)
+        if previous is not None:
+            if bytes(previous["payload"]) != payload:
+                raise RuntimeError(
+                    f"TCP retransmission changed bytes at sequence {sequence}: "
+                    f"{previous['payload']!r} != {payload!r}"
+                )
+            continue
+        by_sequence[sequence] = event
+    unique = sorted(by_sequence.values(), key=lambda event: int(event["sequence"]))
+    for previous, following in zip(unique, unique[1:]):
+        expected_sequence = (int(previous["sequence"]) + len(bytes(previous["payload"]))) & 0xFFFFFFFF
+        if int(following["sequence"]) != expected_sequence:
+            raise RuntimeError(
+                f"TCP response sequence gap/overlap: expected {expected_sequence}, "
+                f"got {following['sequence']}"
+            )
+    return unique
 def run_three_guest_case(client_image: Path, client_disk: Path,
                          dns_image: Path, dns_disk: Path,
                          http_image: Path, http_disk: Path, *,
@@ -680,7 +707,7 @@ def run_three_guest_case(client_image: Path, client_disk: Path,
                                                destination_ip=CLIENT_IP, source_port=8088,
                                                destination_port=None)
             client_data = [event for event in client_user_tcp if event["payload"]]
-            server_data = [event for event in server_user_tcp if event["payload"]]
+            server_data = unique_tcp_payloads(server_user_tcp)
             if reassemble_payload(client_data) != expected_request:
                 raise RuntimeError(f"{scenario} sent an unexpected HTTP request: {client_user_tcp!r}")
             expected_request_segments = (len(expected_request) + 63) // 64
@@ -941,7 +968,7 @@ def run_shell_http_get_case(client_image: Path, client_disk: Path,
                                       destination_ip=CLIENT_IP, source_port=8088,
                                       destination_port=None)
         client_data = [event for event in client_tcp if event["payload"]]
-        server_data = [event for event in server_tcp if event["payload"]]
+        server_data = unique_tcp_payloads(server_tcp)
         shell_request = http_request(b"/BOUNDARY.BIN", b"northstar.test:8088")
         shell_response = http_response(200, BOUNDARY_BODY)
         if len(client_data) != (len(shell_request) + 63) // 64 \

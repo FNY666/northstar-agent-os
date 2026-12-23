@@ -101,6 +101,35 @@ static __attribute__((noreturn)) void fail(const char *reason, long handle) {
     write_text("\r\n");
     ns_process_exit(1);
 }
+static long receive_complete_response(long handle) {
+    size_t length = 0;
+    for (;;) {
+        uint8_t overflow_byte;
+        size_t remaining = sizeof(response_bytes) - length;
+        long result;
+        if (remaining == 0u) {
+            result = ns_tcp_receive(handle, &overflow_byte, 1u);
+            if (result < 0) {
+                return result;
+            }
+            return result == 0 ? (long)length : NS_HTTP_PARSE_RESPONSE_TOO_LARGE;
+        }
+        {
+            size_t capacity = remaining < 128u ? remaining : 128u;
+            result = ns_tcp_receive(handle, response_bytes + length, capacity);
+            if (result < 0 || (size_t)result > capacity) {
+                return result < 0 ? result : NS_HTTP_PARSE_RESPONSE_TOO_LARGE;
+            }
+        }
+        if (result < 0) {
+            return result;
+        }
+        if (result == 0) {
+            return (long)length;
+        }
+        length += (size_t)result;
+    }
+}
 #if defined(NORTHSTAR_HTTP_NO_DNS_TEST) \
     || defined(NORTHSTAR_HTTP_NXDOMAIN_TEST) \
     || defined(NORTHSTAR_HTTP_INVALID_TARGET_TEST)
@@ -204,7 +233,7 @@ void user_entry(void) {
     if (result != request_length) {
         fail("send", socket_handle);
     }
-    result = ns_tcp_receive(socket_handle, response_bytes, sizeof(response_bytes));
+    result = receive_complete_response(socket_handle);
     if (result <= 0) {
         fail("receive", socket_handle);
     }

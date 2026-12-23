@@ -55,6 +55,41 @@ static __attribute__((noreturn)) void fail(const char *reason, long handle) {
     ns_process_exit(1);
 }
 
+static long receive_complete_response(long handle) {
+    uint8_t chunk[128];
+    size_t length = 0;
+    for (;;) {
+        uint8_t overflow_byte;
+        size_t remaining = sizeof(response_bytes) - length;
+        size_t index;
+        long result;
+        if (remaining == 0u) {
+            result = ns_tcp_receive(handle, &overflow_byte, 1u);
+            if (result < 0) {
+                return result;
+            }
+            return result == 0 ? (long)length : NS_HTTP_PARSE_RESPONSE_TOO_LARGE;
+        }
+        {
+            size_t capacity = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+            result = ns_tcp_receive(handle, chunk, capacity);
+            if (result < 0 || (size_t)result > capacity) {
+                return result < 0 ? result : NS_HTTP_PARSE_RESPONSE_TOO_LARGE;
+            }
+        }
+        if (result < 0) {
+            return result;
+        }
+        if (result == 0) {
+            return (long)length;
+        }
+        for (index = 0; index < (size_t)result; ++index) {
+            response_bytes[length + index] = chunk[index];
+        }
+        length += (size_t)result;
+    }
+}
+
 static int short_name_character(unsigned char byte) {
     return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
         || (byte >= '0' && byte <= '9') || byte == '_' || byte == '-';
@@ -198,7 +233,7 @@ void user_entry(const char *arguments, size_t argument_length) {
     if (result != request_length) {
         fail("send", socket_handle);
     }
-    result = ns_tcp_receive(socket_handle, response_bytes, sizeof(response_bytes));
+    result = receive_complete_response(socket_handle);
     if (result <= 0) {
         fail("receive", socket_handle);
     }
