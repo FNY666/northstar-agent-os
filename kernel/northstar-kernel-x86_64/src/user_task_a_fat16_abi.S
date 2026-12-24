@@ -34,7 +34,26 @@ user_entry:
     cmpq $-2, %rax
     jne user_a_unexpected_return
 
-    /* Read-only enumeration exposes root and nested short-name metadata. */
+    /* The additive long-name ABI rejects inaccessible and oversized buffers. */
+    movq $79, %rax
+    leaq root_path(%rip), %rdi
+    movabsq $0x50002000, %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+
+    movq $79, %rax
+    leaq root_path(%rip), %rdi
+    leaq directory_buffer(%rip), %rsi
+    movq $33, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+
+    /* Legacy syscall 44 keeps its stable short-name record ABI. */
     movq $44, %rax
     leaq root_path(%rip), %rdi
     leaq directory_buffer(%rip), %rsi

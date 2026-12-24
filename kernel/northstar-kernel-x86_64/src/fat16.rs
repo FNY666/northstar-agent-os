@@ -1,8 +1,9 @@
 //! A bounded FAT16 reader and file writer for superfloppies and one MBR primary partition.
 //!
-//! This intentionally supports only 512-byte sectors, ASCII 8.3 names, bounded
-//! subdirectory traversal, and writes to regular files in existing directories.
-//! MBR support is limited to one non-overlapping FAT16 primary partition; LFN is unsupported.
+//! This intentionally supports only 512-byte sectors, bounded ASCII FAT long/short
+//! name lookup, bounded subdirectory traversal, and writes to regular files in
+//! existing directories. New names created by this driver remain 8.3 names.
+//! MBR support is limited to one non-overlapping FAT16 primary partition.
 //! All calculations are checked against both the BPB-declared volume and the
 //! block device's reported capacity.
 
@@ -12,7 +13,9 @@ pub const SECTOR_SIZE: usize = 512;
 pub const MAX_FILE_BYTES: usize = 120 * SECTOR_SIZE;
 pub const MAX_WRITE_BYTES: usize = 4 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 4;
-pub const MAX_PATH_BYTES: usize = MAX_PATH_COMPONENTS * 12 + MAX_PATH_COMPONENTS - 1;
+pub const MAX_LFN_NAME_BYTES: usize = 255;
+pub const MAX_PATH_BYTES: usize =
+    MAX_PATH_COMPONENTS * MAX_LFN_NAME_BYTES + MAX_PATH_COMPONENTS - 1;
 pub const MAX_PATH_INPUT_BYTES: usize = MAX_PATH_BYTES + 1;
 pub const MAX_METADATA_CACHE_SECTORS: usize = 4;
 const FAT16_MIN_CLUSTERS: u32 = 4_085;
@@ -287,6 +290,19 @@ pub struct DirectoryEntry {
     pub size: u32,
 }
 
+/// LFN-aware directory record for the additive syscall ABI. `name` is NUL-terminated
+/// UTF-8 for a validated ASCII LFN, or a printable 8.3 name when no valid LFN exists.
+/// `short_name` always preserves the on-disk alias used by the legacy file operations.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LongDirectoryEntry {
+    pub name: [u8; MAX_LFN_NAME_BYTES + 1],
+    pub short_name: [u8; 11],
+    pub attributes: u8,
+    pub size: u32,
+    pub has_long_name: u8,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirectoryPage {
     pub count: usize,
@@ -314,6 +330,116 @@ struct DirectorySlot {
     offset: u16,
     following: Option<(u32, u16)>,
 }
+
+#[derive(Clone, Copy)]
+struct LfnState {
+    active: bool,
+    valid: bool,
+    checksum: u8,
+    expected_ordinal: u8,
+    slot_count: u8,
+    units: [u16; 260],
+}
+
+impl LfnState {
+    const EMPTY: Self = Self {
+        active: false,
+        valid: false,
+        checksum: 0,
+        expected_ordinal: 0,
+        slot_count: 0,
+        units: [0xffff; 260],
+    };
+
+    fn reset(&mut self) {
+        *self = Self::EMPTY;
+    }
+
+    fn push(&mut self, entry: &[u8]) {
+        if entry.len() < 32 || entry[11] != 0x0f {
+            self.reset();
+            return;
+        }
+        let raw_order = entry[0];
+        let ordinal = raw_order & 0x1f;
+        if raw_order & 0x40 != 0 {
+            self.reset();
+            self.active = true;
+            self.valid = raw_order & 0xa0 == 0 && (1..=20).contains(&ordinal);
+            self.checksum = entry[13];
+            self.expected_ordinal = ordinal;
+            self.slot_count = ordinal;
+        }
+        if !self.active {
+            return;
+        }
+        if !self.valid
+            || raw_order & 0xa0 != 0
+            || ordinal == 0
+            || ordinal != self.expected_ordinal
+            || entry[12] != 0
+            || entry[13] != self.checksum
+            || read_u16(entry, 26) != 0
+        {
+            self.valid = false;
+            return;
+        }
+        let base = usize::from(ordinal - 1) * 13;
+        for (index, offset) in LFN_UNIT_OFFSETS.iter().copied().enumerate() {
+            self.units[base + index] = read_u16(entry, offset);
+        }
+        self.expected_ordinal -= 1;
+    }
+
+    fn decode(&self, short_name: &[u8]) -> Option<([u8; MAX_LFN_NAME_BYTES + 1], usize)> {
+        if !self.active
+            || !self.valid
+            || self.expected_ordinal != 0
+            || short_name.len() != 11
+            || short_name_checksum(short_name) != self.checksum
+        {
+            return None;
+        }
+        let mut unit_count = usize::from(self.slot_count) * 13;
+        if unit_count > self.units.len() {
+            return None;
+        }
+        if let Some(terminator) = self.units[..unit_count].iter().position(|unit| *unit == 0) {
+            if self.units[terminator + 1..unit_count]
+                .iter()
+                .any(|unit| *unit != 0xffff)
+            {
+                return None;
+            }
+            unit_count = terminator;
+        } else {
+            while unit_count != 0 && self.units[unit_count - 1] == 0xffff {
+                unit_count -= 1;
+            }
+        }
+        if unit_count == 0 || unit_count > MAX_LFN_NAME_BYTES {
+            return None;
+        }
+        let mut output = [0u8; MAX_LFN_NAME_BYTES + 1];
+        for (index, unit) in self.units[..unit_count].iter().copied().enumerate() {
+            if !(0x20..=0x7e).contains(&unit)
+                || matches!(
+                    unit as u8,
+                    b'"' | b'*' | b'/' | b':' | b'<' | b'>' | b'?' | b'\\' | b'|'
+                )
+            {
+                return None;
+            }
+            output[index] = unit as u8;
+        }
+        if output[unit_count - 1] == b' ' || output[unit_count - 1] == b'.' {
+            return None;
+        }
+        Some((output, unit_count))
+    }
+}
+
+const LFN_UNIT_OFFSETS: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
 
 impl File {
     pub const fn len(self) -> usize {
@@ -645,28 +771,34 @@ impl Volume {
         Ok(file_len)
     }
 
-    /// Open and validate a bounded 8.3 path, including its complete file FAT chain.
+    /// Open and validate a bounded ASCII LFN or short-alias path, including its complete file FAT chain.
     pub fn open_file<D: SectorDevice>(
         &self,
         device: &mut D,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
         self.reset_metadata_cache();
-        let (components, component_count) = short_path(path)?;
+        let (components, component_count) = long_path(path)?;
         let mut directory = DirectoryLocation::Root;
-        for (index, short_name) in components[..component_count].iter().enumerate() {
+        for (index, component) in components[..component_count].iter().enumerate() {
             let (start_cluster, size, attributes, directory_lba, directory_offset) =
-                self.find_entry_in_directory(device, directory, short_name)?;
+                self.find_entry_for_component(device, directory, component.as_slice())?;
             if index + 1 == component_count {
                 if attributes & 0x10 != 0 {
                     return Err(Error::IsDirectory);
                 }
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_checked(device, directory_lba, &mut sector)?;
+                let offset = usize::from(directory_offset);
+                let short_name: [u8; 11] = sector[offset..offset + 11]
+                    .try_into()
+                    .map_err(|_| Error::InvalidGeometry)?;
                 let file = File {
                     start_cluster,
                     size,
                     directory_lba,
                     directory_offset,
-                    short_name: *short_name,
+                    short_name,
                     parent_directory: directory,
                     write_authorized: false,
                 };
@@ -684,7 +816,7 @@ impl Volume {
         Err(Error::InvalidPath)
     }
 
-    /// Return metadata for one visible short-name path without reading file data.
+    /// Return metadata for one visible LFN or short-alias path without reading file data.
     /// An empty path reports the FAT16 root directory using a space-padded name.
     pub fn stat_path<D: SectorDevice>(
         &self,
@@ -699,19 +831,24 @@ impl Volume {
                 size: 0,
             });
         }
-        let (components, component_count) = short_path(path)?;
+        let (components, component_count) = long_path(path)?;
         let mut directory = DirectoryLocation::Root;
-        for (index, short_name) in components[..component_count].iter().enumerate() {
-            let (start_cluster, size, attributes, _, _) =
-                self.find_entry_in_directory(device, directory, short_name)?;
+        for (index, component) in components[..component_count].iter().enumerate() {
+            let (start_cluster, size, attributes, lba, offset) =
+                self.find_entry_for_component(device, directory, component.as_slice())?;
             if index + 1 == component_count {
                 if attributes & 0x10 != 0
                     && (start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1)
                 {
                     return Err(Error::InvalidStartCluster);
                 }
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_checked(device, lba, &mut sector)?;
+                let short_name: [u8; 11] = sector[usize::from(offset)..usize::from(offset) + 11]
+                    .try_into()
+                    .map_err(|_| Error::InvalidGeometry)?;
                 return Ok(DirectoryEntry {
-                    name: *short_name,
+                    name: short_name,
                     attributes,
                     size,
                 });
@@ -781,17 +918,151 @@ impl Volume {
         self.list_directory_entries_from(device, directory, cursor, output, true)
     }
 
+    /// Read an LFN-aware page without changing the stable legacy 16-byte record ABI.
+    pub fn list_directory_long_page<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+        cursor: usize,
+        output: &mut [LongDirectoryEntry],
+    ) -> Result<DirectoryPage, Error<D::Error>> {
+        self.reset_metadata_cache();
+        if cursor > MAX_DIRECTORY_ENTRIES {
+            return Err(Error::DirectoryTooLarge);
+        }
+        if output.is_empty() {
+            return Err(Error::DirectoryOutputTooSmall);
+        }
+        let directory = self.resolve_directory(device, path)?;
+        let mut lfn = LfnState::EMPTY;
+        let mut count = 0usize;
+        let mut visible_seen = 0usize;
+        match directory {
+            DirectoryLocation::Root => {
+                let mut sector = [0u8; SECTOR_SIZE];
+                let mut scanned = 0u16;
+                for sector_index in 0..self.root_dir_sectors {
+                    let lba = self
+                        .root_start
+                        .checked_add(sector_index)
+                        .ok_or(Error::InvalidGeometry)?;
+                    self.read_checked(device, lba, &mut sector)?;
+                    for entry in sector.chunks_exact(32) {
+                        if scanned == self.root_entries || entry[0] == 0 {
+                            return Ok(DirectoryPage {
+                                count,
+                                next_cursor: visible_seen,
+                            });
+                        }
+                        scanned += 1;
+                        if append_long_entry(
+                            entry,
+                            &mut lfn,
+                            cursor,
+                            output,
+                            &mut count,
+                            &mut visible_seen,
+                        ) {
+                            return Ok(DirectoryPage {
+                                count,
+                                next_cursor: cursor + count,
+                            });
+                        }
+                    }
+                }
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
+                let mut visited_count = 0usize;
+                let mut scanned = 0usize;
+                let mut current = start_cluster;
+                loop {
+                    if scanned >= MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    if current < 2 || u32::from(current) > self.cluster_count + 1 {
+                        return Err(Error::ClusterOutOfRange);
+                    }
+                    if visited[..visited_count].contains(&current) {
+                        return Err(Error::ClusterLoop);
+                    }
+                    if visited_count == visited.len() {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    visited[visited_count] = current;
+                    visited_count += 1;
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(current, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for entry in sector.chunks_exact(32) {
+                            if scanned == MAX_DIRECTORY_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            scanned += 1;
+                            if entry[0] == 0 {
+                                return Ok(DirectoryPage {
+                                    count,
+                                    next_cursor: visible_seen,
+                                });
+                            }
+                            if append_long_entry(
+                                entry,
+                                &mut lfn,
+                                cursor,
+                                output,
+                                &mut count,
+                                &mut visible_seen,
+                            ) {
+                                return Ok(DirectoryPage {
+                                    count,
+                                    next_cursor: cursor + count,
+                                });
+                            }
+                        }
+                    }
+                    let next = self.fat_entry(device, current)?;
+                    if next >= FAT16_EOC_MIN {
+                        break;
+                    }
+                    self.validate_next_cluster(
+                        next,
+                        self.cluster_count + 1,
+                        &visited[..visited_count],
+                    )?;
+                    current = next;
+                }
+            }
+        }
+        Ok(DirectoryPage {
+            count,
+            next_cursor: visible_seen,
+        })
+    }
+
     fn resolve_directory<D: SectorDevice>(
         &self,
         device: &mut D,
         path: &str,
     ) -> Result<DirectoryLocation, Error<D::Error>> {
         let (components, component_count) = if path.is_empty() {
-            ([[b' '; 11]; MAX_PATH_COMPONENTS], 0)
+            ([LongPathComponent::EMPTY; MAX_PATH_COMPONENTS], 0)
         } else {
-            short_path(path)?
+            long_path(path)?
         };
-        self.resolve_components(device, &components[..component_count])
+        let mut directory = DirectoryLocation::Root;
+        for component in &components[..component_count] {
+            let (cluster, _, attributes, _, _) =
+                self.find_entry_for_component(device, directory, component.as_slice())?;
+            if attributes & 0x10 == 0 {
+                return Err(Error::NotDirectory);
+            }
+            if cluster < 2 || u32::from(cluster) > self.cluster_count + 1 {
+                return Err(Error::InvalidStartCluster);
+            }
+            directory = DirectoryLocation::Cluster(cluster);
+        }
+        Ok(directory)
     }
 
     fn resolve_components<D: SectorDevice>(
@@ -4157,6 +4428,129 @@ impl Volume {
         Ok(chain)
     }
 
+    fn find_entry_for_component<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        wanted: &[u8],
+    ) -> Result<(u16, u32, u8, u32, u16), Error<D::Error>> {
+        if !valid_lfn_component(wanted) {
+            return Err(Error::InvalidPath);
+        }
+        self.find_long_entry_in_directory(device, directory, wanted)
+    }
+
+    fn find_long_entry_in_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        wanted: &[u8],
+    ) -> Result<(u16, u32, u8, u32, u16), Error<D::Error>> {
+        let mut found: Option<(u16, u32, u8, u32, u16)> = None;
+        let mut lfn = LfnState::EMPTY;
+        let wanted_alias = core::str::from_utf8(wanted)
+            .ok()
+            .and_then(|name| short_name::<D::Error>(name).ok());
+        let mut consider = |entry: &[u8], lba: u32, offset: u16| -> Result<(), Error<D::Error>> {
+            if entry[11] == 0x0f {
+                lfn.push(entry);
+                return Ok(());
+            }
+            if entry[0] == 0xe5 || entry[0] == 0 || entry[11] & 0x08 != 0 {
+                lfn.reset();
+                return Ok(());
+            }
+            let short_name: [u8; 11] =
+                entry[..11].try_into().map_err(|_| Error::InvalidGeometry)?;
+            let alias_matches = wanted_alias == Some(short_name);
+            let long_match = lfn.decode(&short_name).is_some_and(|(name, len)| {
+                name[..len]
+                    .iter()
+                    .map(u8::to_ascii_uppercase)
+                    .eq(wanted.iter().copied())
+            });
+            lfn.reset();
+            if alias_matches || long_match {
+                if let Some(previous) = found {
+                    if previous.3 != lba || previous.4 != offset {
+                        return Err(Error::InvalidPath);
+                    }
+                } else {
+                    found = matching_directory_entry(entry, &short_name, lba, offset);
+                }
+            }
+            Ok(())
+        };
+        match directory {
+            DirectoryLocation::Root => {
+                let mut sector = [0u8; SECTOR_SIZE];
+                let mut scanned = 0u16;
+                for sector_index in 0..self.root_dir_sectors {
+                    let lba = self
+                        .root_start
+                        .checked_add(sector_index)
+                        .ok_or(Error::InvalidGeometry)?;
+                    self.read_checked(device, lba, &mut sector)?;
+                    for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                        if scanned == self.root_entries || entry[0] == 0 {
+                            return found.ok_or(Error::FileNotFound);
+                        }
+                        scanned += 1;
+                        consider(entry, lba, (entry_index * 32) as u16)?;
+                    }
+                }
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
+                let mut visited_count = 0usize;
+                let mut scanned = 0usize;
+                let mut current = start_cluster;
+                loop {
+                    if scanned >= MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    if current < 2 || u32::from(current) > self.cluster_count + 1 {
+                        return Err(Error::ClusterOutOfRange);
+                    }
+                    if visited[..visited_count].contains(&current) {
+                        return Err(Error::ClusterLoop);
+                    }
+                    if visited_count == visited.len() {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    visited[visited_count] = current;
+                    visited_count += 1;
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(current, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                            if scanned == MAX_DIRECTORY_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            scanned += 1;
+                            if entry[0] == 0 {
+                                return found.ok_or(Error::FileNotFound);
+                            }
+                            consider(entry, lba, (entry_index * 32) as u16)?;
+                        }
+                    }
+                    let next = self.fat_entry(device, current)?;
+                    if next >= FAT16_EOC_MIN {
+                        break;
+                    }
+                    self.validate_next_cluster(
+                        next,
+                        self.cluster_count + 1,
+                        &visited[..visited_count],
+                    )?;
+                    current = next;
+                }
+            }
+        }
+        found.ok_or(Error::FileNotFound)
+    }
+
     fn find_entry_in_directory<D: SectorDevice>(
         &self,
         device: &mut D,
@@ -4628,10 +5022,10 @@ pub fn normalize_path(
         return Err(Error::InvalidPath);
     }
 
-    let mut components = [[b' '; 11]; MAX_PATH_COMPONENTS];
+    let mut components = [LongPathComponent::EMPTY; MAX_PATH_COMPONENTS];
     let mut count = 0usize;
     if !path.starts_with('/') && !cwd.is_empty() {
-        let (current, current_count) = short_path::<core::convert::Infallible>(cwd)?;
+        let (current, current_count) = long_path::<core::convert::Infallible>(cwd)?;
         components[..current_count].copy_from_slice(&current[..current_count]);
         count = current_count;
     }
@@ -4647,7 +5041,13 @@ pub fn normalize_path(
         if count == MAX_PATH_COMPONENTS {
             return Err(Error::InvalidPath);
         }
-        components[count] = short_name::<core::convert::Infallible>(component)?;
+        if !valid_lfn_component(component.as_bytes()) {
+            return Err(Error::InvalidPath);
+        }
+        components[count].len = component.len() as u16;
+        for (destination, source) in components[count].bytes.iter_mut().zip(component.bytes()) {
+            *destination = source.to_ascii_uppercase();
+        }
         count += 1;
     }
 
@@ -4655,9 +5055,23 @@ pub fn normalize_path(
     if count == 0 {
         return Ok((output, 0));
     }
-    let canonical =
-        format_short_path::<core::convert::Infallible>(&components[..count], &mut output)?;
-    let canonical_len = canonical.len();
+    let mut canonical_len = 0usize;
+    for (index, component) in components[..count].iter().enumerate() {
+        let bytes = component.as_slice();
+        let next_len = canonical_len
+            .checked_add(usize::from(index != 0))
+            .and_then(|length| length.checked_add(bytes.len()))
+            .ok_or(Error::InvalidPath)?;
+        if next_len > MAX_PATH_BYTES {
+            return Err(Error::InvalidPath);
+        }
+        if index != 0 {
+            output[canonical_len] = b'/';
+            canonical_len += 1;
+        }
+        output[canonical_len..canonical_len + bytes.len()].copy_from_slice(bytes);
+        canonical_len += bytes.len();
+    }
     Ok((output, canonical_len))
 }
 
@@ -4677,6 +5091,60 @@ fn short_path<E>(path: &str) -> Result<([[u8; 11]; MAX_PATH_COMPONENTS], usize),
     }
     if count == 0 {
         return Err(Error::InvalidPath);
+    }
+    Ok((components, count))
+}
+
+#[derive(Clone, Copy)]
+struct LongPathComponent {
+    bytes: [u8; MAX_LFN_NAME_BYTES],
+    len: u16,
+}
+
+impl LongPathComponent {
+    const EMPTY: Self = Self {
+        bytes: [0; MAX_LFN_NAME_BYTES],
+        len: 0,
+    };
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+fn valid_lfn_component(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= MAX_LFN_NAME_BYTES
+        && bytes.iter().all(|byte| {
+            (0x20..=0x7e).contains(byte)
+                && !matches!(
+                    *byte,
+                    b'"' | b'*' | b'/' | b':' | b'<' | b'>' | b'?' | b'\\' | b'|'
+                )
+        })
+        && !bytes
+            .last()
+            .is_some_and(|byte| matches!(*byte, b' ' | b'.'))
+}
+
+fn long_path<E>(path: &str) -> Result<([LongPathComponent; MAX_PATH_COMPONENTS], usize), Error<E>> {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES || !path.is_ascii() {
+        return Err(Error::InvalidPath);
+    }
+    let mut components = [LongPathComponent::EMPTY; MAX_PATH_COMPONENTS];
+    let mut count = 0usize;
+    for component in path.split('/') {
+        if component.is_empty()
+            || count == MAX_PATH_COMPONENTS
+            || !valid_lfn_component(component.as_bytes())
+        {
+            return Err(Error::InvalidPath);
+        }
+        components[count].len = component.len() as u16;
+        for (destination, source) in components[count].bytes.iter_mut().zip(component.bytes()) {
+            *destination = source.to_ascii_uppercase();
+        }
+        count += 1;
     }
     Ok((components, count))
 }
@@ -4789,8 +5257,81 @@ fn directory_entry(entry: &[u8]) -> DirectoryEntry {
     }
 }
 
+fn short_name_checksum(short_name: &[u8]) -> u8 {
+    short_name
+        .iter()
+        .fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte))
+}
+
+fn append_long_entry(
+    entry: &[u8],
+    lfn: &mut LfnState,
+    cursor: usize,
+    output: &mut [LongDirectoryEntry],
+    count: &mut usize,
+    visible_seen: &mut usize,
+) -> bool {
+    if entry[11] == 0x0f {
+        lfn.push(entry);
+        return false;
+    }
+    let alias: [u8; 11] = match entry[..11].try_into() {
+        Ok(alias) => alias,
+        Err(_) => {
+            lfn.reset();
+            return false;
+        }
+    };
+    let decoded = lfn.decode(&alias);
+    lfn.reset();
+    if !visible_directory_entry(entry) {
+        return false;
+    }
+    if *visible_seen < cursor {
+        *visible_seen += 1;
+        return false;
+    }
+    let mut record = LongDirectoryEntry {
+        name: [0; MAX_LFN_NAME_BYTES + 1],
+        short_name: alias,
+        attributes: entry[11],
+        size: read_u32(entry, 28),
+        has_long_name: 0,
+    };
+    if let Some((name, len)) = decoded {
+        record.name[..len].copy_from_slice(&name[..len]);
+        record.has_long_name = 1;
+    } else {
+        let base_len = alias[..8]
+            .iter()
+            .position(|byte| *byte == b' ')
+            .unwrap_or(8);
+        let extension_len = alias[8..]
+            .iter()
+            .position(|byte| *byte == b' ')
+            .unwrap_or(3);
+        let mut written = 0usize;
+        for byte in &alias[..base_len] {
+            record.name[written] = if byte.is_ascii_graphic() { *byte } else { b'?' };
+            written += 1;
+        }
+        if extension_len != 0 {
+            record.name[written] = b'.';
+            written += 1;
+            for byte in &alias[8..8 + extension_len] {
+                record.name[written] = if byte.is_ascii_graphic() { *byte } else { b'?' };
+                written += 1;
+            }
+        }
+    }
+    output[*count] = record;
+    *count += 1;
+    *visible_seen += 1;
+    *count == output.len()
+}
+
 fn is_short_name_character(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'~')
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {

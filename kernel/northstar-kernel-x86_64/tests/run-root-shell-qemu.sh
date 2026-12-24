@@ -62,6 +62,57 @@ child_elf = (default_build / "northstar-root-shell-child.elf").read_bytes()
 if len(child_elf) <= 4 * 512:
     raise SystemExit(f"CHILD.ELF is too small to prove multi-sector file copying: {len(child_elf)} bytes")
 
+# Add a real two-slot ASCII VFAT long name with a valid checksum. Reuse the
+# read-only README data chain so shell tests exercise LFN path lookup and output.
+image = bytearray(disk.read_bytes())
+bps = int.from_bytes(image[11:13], "little")
+reserved = int.from_bytes(image[14:16], "little")
+fat_count = image[16]
+root_entries = int.from_bytes(image[17:19], "little")
+sectors_per_fat = int.from_bytes(image[22:24], "little")
+root_offset = (reserved + fat_count * sectors_per_fat) * bps
+root = image[root_offset:root_offset + root_entries * 32]
+readme_alias = b"README  TXT"
+readme = next((root[offset:offset + 32] for offset in range(0, len(root), 32)
+               if root[offset:offset + 11] == readme_alias and root[offset] not in (0, 0xe5)), None)
+if readme is None:
+    raise SystemExit("default FAT16 image omitted README.TXT for LFN fixture")
+lfn_alias = b"LONGDO~1TXT"
+long_name = "Long Document.txt"
+name_units = [ord(char) for char in long_name]
+lfn_count = (len(name_units) + 12) // 13
+padded_units = [0xffff] * (lfn_count * 13)
+padded_units[:len(name_units)] = name_units
+if len(name_units) < len(padded_units):
+    padded_units[len(name_units)] = 0
+checksum = 0
+for value in lfn_alias:
+    checksum = ((checksum >> 1) | ((checksum & 1) << 7))
+    checksum = (checksum + value) & 0xff
+offsets = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+slot = next((index for index in range(root_entries - lfn_count - 1)
+             if root[index * 32] == 0), None)
+if slot is None:
+    raise SystemExit("default FAT16 root has no room for the LFN fixture")
+for ordinal in range(lfn_count, 0, -1):
+    entry = bytearray(32)
+    entry[0] = ordinal | (0x40 if ordinal == lfn_count else 0)
+    entry[11] = 0x0f
+    entry[13] = checksum
+    for index, offset in enumerate(offsets):
+        entry[offset:offset + 2] = padded_units[(ordinal - 1) * 13 + index].to_bytes(2, "little")
+    start = root_offset + (slot * 32)
+    image[start:start + 32] = entry
+    slot += 1
+short_entry = bytearray(32)
+short_entry[:11] = lfn_alias
+short_entry[11] = 0x20
+short_entry[26:28] = readme[26:28]
+short_entry[28:32] = readme[28:32]
+start = root_offset + (slot * 32)
+image[start:start + 32] = short_entry
+disk.write_bytes(image)
+
 # Leave one data cluster free in an isolated image so cp writes one complete
 # 512-byte block before ENOSPC, then exercise cleanup without touching the normal image.
 full_disk = build_dir / "northstar-fat16-full.img"
@@ -370,16 +421,19 @@ try:
     cursor, _ = wait_for(b"frozentail\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("list\n")
-    cursor, listing_output = wait_for(b"README.TXT", cursor)
-    listing = listing_output[:cursor]
-    for name in (b"INIT.ELF", b"CHILD.ELF", b"HTTPGET.ELF", b"HTTPD.ELF", b"README.TXT", b"EMPTY.TXT"):
+    listing_start = cursor
+    cursor, listing_output = wait_for(b"northstar# ", cursor)
+    listing = listing_output[listing_start:cursor]
+    for name in (b"INIT.ELF", b"CHILD.ELF", b"HTTPGET.ELF", b"HTTPD.ELF", b"README.TXT", b"Long Document.txt", b"EMPTY.TXT"):
         if name not in listing:
             raise RuntimeError(f"default FAT16 root listing omitted {name!r}: {listing[-3000:]!r}")
-    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat README.TXT\n")
     cursor, _ = wait_for(b"file size: 33\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat readme.txt\n")
+    cursor, _ = wait_for(b"file size: 33\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat Long Document.txt\n")
     cursor, _ = wait_for(b"file size: 33\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat INIT.ELF\n")
@@ -397,6 +451,10 @@ try:
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("cat README.TXT\n")
+    cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("cat Long Document.txt\n")
     cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 

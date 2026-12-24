@@ -6,7 +6,7 @@ mod fat16;
 mod file_abi;
 
 use fat16::{
-    DirectoryEntry, Error, SectorDevice, Volume, MAX_FILE_BYTES, MAX_WRITE_BYTES, SECTOR_SIZE,
+    DirectoryEntry, Error, MAX_FILE_BYTES, MAX_WRITE_BYTES, SECTOR_SIZE, SectorDevice, Volume,
 };
 use std::collections::BTreeMap;
 
@@ -316,6 +316,48 @@ fn put_u16(bytes: &mut [u8], at: usize, value: u16) {
 
 fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn lfn_slots(name: &str, short_name: &[u8; 11]) -> Vec<[u8; 32]> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let slot_count = units.len().div_ceil(13);
+    let mut padded = vec![0xffff; slot_count * 13];
+    padded[..units.len()].copy_from_slice(&units);
+    if units.len() < padded.len() {
+        padded[units.len()] = 0;
+    }
+    let checksum = short_name
+        .iter()
+        .fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte));
+    let offsets = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    (1..=slot_count)
+        .rev()
+        .map(|ordinal| {
+            let mut entry = [0u8; 32];
+            entry[0] = ordinal as u8 | if ordinal == slot_count { 0x40 } else { 0 };
+            entry[11] = 0x0f;
+            entry[13] = checksum;
+            for (index, offset) in offsets.iter().copied().enumerate() {
+                put_u16(&mut entry, offset, padded[(ordinal - 1) * 13 + index]);
+            }
+            entry
+        })
+        .collect()
+}
+
+fn set_root_raw_entry(disk: &mut MemoryDisk, slot: usize, entry: &[u8; 32]) {
+    let lba = ROOT_START + (slot * 32 / SECTOR_SIZE) as u32;
+    let offset = slot * 32 % SECTOR_SIZE;
+    disk.sectors.entry(lba).or_insert([0; SECTOR_SIZE])[offset..offset + 32].copy_from_slice(entry);
+}
+
+fn set_cluster_raw_entry(disk: &mut MemoryDisk, cluster: u16, slot: usize, entry: &[u8; 32]) {
+    let sectors_per_cluster = u32::from(disk.sectors.get(&0).unwrap()[13]);
+    let lba = DATA_START
+        + (u32::from(cluster) - 2) * sectors_per_cluster
+        + (slot * 32 / SECTOR_SIZE) as u32;
+    let offset = slot * 32 % SECTOR_SIZE;
+    disk.sectors.entry(lba).or_insert([0; SECTOR_SIZE])[offset..offset + 32].copy_from_slice(entry);
 }
 
 fn mounted(disk: &mut MemoryDisk) -> Volume {
@@ -869,10 +911,12 @@ fn directory_listing_rejects_bad_paths_files_small_buffers_and_cluster_loops() {
         looping_volume.list_directory(&mut looping_disk, "WEB", &mut entries),
         Err(Error::ClusterLoop)
     );
-    assert!(looping_disk
-        .requests
-        .iter()
-        .all(|lba| *lba < looping_disk.count));
+    assert!(
+        looping_disk
+            .requests
+            .iter()
+            .all(|lba| *lba < looping_disk.count)
+    );
     assert!(looping_disk.writes.is_empty());
 }
 
@@ -887,7 +931,6 @@ fn rejects_traversal_empty_components_and_paths_deeper_than_the_bound_before_io(
         "WEB/./NOTE.TXT",
         "WEB/../INIT.ELF",
         "WEB/NOTE.",
-        "WEB/TOOLONG99.TXT",
         "A/B/C/D/E.TXT",
         "WEB/NOTE.TXT/",
         "WEB/é.TXT",
@@ -903,10 +946,16 @@ fn rejects_traversal_empty_components_and_paths_deeper_than_the_bound_before_io(
         "invalid paths must cause no disk reads"
     );
 
-    let maximum = "12345678.ABC/12345678.ABC/12345678.ABC/12345678.ABC";
+    assert_eq!(
+        volume.open_file(&mut disk, "WEB/TOOLONG99.TXT"),
+        Err(Error::FileNotFound)
+    );
+
+    let component = "A".repeat(fat16::MAX_LFN_NAME_BYTES);
+    let maximum = [component.as_str(); 4].join("/");
     assert_eq!(maximum.len(), fat16::MAX_PATH_BYTES);
     assert_eq!(
-        volume.open_file(&mut disk, maximum),
+        volume.open_file(&mut disk, &maximum),
         Err(Error::FileNotFound)
     );
 }
@@ -937,8 +986,265 @@ fn normalizes_absolute_relative_dot_and_parent_paths_within_the_four_component_l
 }
 
 #[test]
+fn reads_and_lists_a_multislot_lfn_with_spaces_across_a_root_sector_boundary() {
+    let mut disk = MemoryDisk::new();
+    let alias = *b"LONGDO~1TXT";
+    let slots = lfn_slots("Long Document.txt", &alias);
+    for slot in 1..15 {
+        set_root_raw_entry(&mut disk, slot, &[0xe5; 32]);
+    }
+    set_root_raw_entry(&mut disk, 15, &slots[0]);
+    set_root_raw_entry(&mut disk, 16, &slots[1]);
+    disk.set_root_entry_at(17, &alias, 0x20, 2, 600);
+    let volume = mounted(&mut disk);
+
+    let metadata = volume.stat_path(&mut disk, "Long Document.txt").unwrap();
+    assert_eq!(metadata.name, alias);
+    let file = volume.open_file(&mut disk, "long document.TXT").unwrap();
+    assert_eq!(file.len(), 600);
+    let mut bytes = [0u8; 4];
+    assert_eq!(volume.read_file_at(&mut disk, file, 0, &mut bytes), Ok(4));
+    assert_eq!(bytes, [0, 17, 34, 51]);
+
+    let mut page = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 1];
+    let first = volume
+        .list_directory_long_page(&mut disk, "", 0, &mut page)
+        .unwrap();
+    assert_eq!((first.count, first.next_cursor), (1, 1));
+    let second = volume
+        .list_directory_long_page(&mut disk, "", first.next_cursor, &mut page)
+        .unwrap();
+    assert_eq!((second.count, second.next_cursor), (1, 2));
+    assert_eq!(page[0].has_long_name, 1);
+    assert_eq!(
+        &page[0].name[.."Long Document.txt".len()],
+        b"Long Document.txt"
+    );
+    assert_eq!(page[0].short_name, alias);
+    let end = volume
+        .list_directory_long_page(&mut disk, "", second.next_cursor, &mut page)
+        .unwrap();
+    assert_eq!((end.count, end.next_cursor), (0, 2));
+}
+
+#[test]
+fn corrupt_lfn_checksum_falls_back_to_short_alias_without_misnaming_the_entry() {
+    let mut disk = MemoryDisk::new();
+    let alias = *b"LONGDO~1TXT";
+    let mut slots = lfn_slots("Long Document.txt", &alias);
+    slots[0][13] ^= 0xff;
+    set_root_raw_entry(&mut disk, 1, &slots[0]);
+    set_root_raw_entry(&mut disk, 2, &slots[1]);
+    disk.set_root_entry_at(3, &alias, 0x20, 2, 600);
+    let volume = mounted(&mut disk);
+
+    assert_eq!(
+        volume.stat_path(&mut disk, "Long Document.txt"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.stat_path(&mut disk, "LONGDO~1.TXT").unwrap().name,
+        alias
+    );
+    let mut page = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 8];
+    let result = volume
+        .list_directory_long_page(&mut disk, "", 0, &mut page)
+        .unwrap();
+    let entry = page[..result.count]
+        .iter()
+        .find(|entry| entry.short_name == alias)
+        .unwrap();
+    assert_eq!(entry.has_long_name, 0);
+    assert_eq!(&entry.name[..12], b"LONGDO~1.TXT");
+}
+
+#[test]
+fn malformed_lfn_ordinals_and_missing_last_marker_fall_back_to_the_short_alias() {
+    let alias = *b"LONGDO~1TXT";
+    let mut malformed_sequences = Vec::new();
+
+    let mut wrong_ordinal = lfn_slots("Long Document.txt", &alias);
+    wrong_ordinal[1][0] = 2;
+    malformed_sequences.push(wrong_ordinal);
+
+    let mut missing_last = lfn_slots("Long Document.txt", &alias);
+    missing_last[0][0] &= !0x40;
+    malformed_sequences.push(missing_last);
+
+    for slots in malformed_sequences {
+        let mut disk = MemoryDisk::new();
+        set_root_raw_entry(&mut disk, 1, &slots[0]);
+        set_root_raw_entry(&mut disk, 2, &slots[1]);
+        disk.set_root_entry_at(3, &alias, 0x20, 2, 600);
+        let volume = mounted(&mut disk);
+
+        assert_eq!(
+            volume.stat_path(&mut disk, "Long Document.txt"),
+            Err(Error::FileNotFound)
+        );
+        assert_eq!(
+            volume.stat_path(&mut disk, "LONGDO~1.TXT").unwrap().name,
+            alias
+        );
+        let mut page = [fat16::LongDirectoryEntry {
+            name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+            short_name: [0; 11],
+            attributes: 0,
+            size: 0,
+            has_long_name: 0,
+        }; 8];
+        let result = volume
+            .list_directory_long_page(&mut disk, "", 0, &mut page)
+            .unwrap();
+        let entry = page[..result.count]
+            .iter()
+            .find(|entry| entry.short_name == alias)
+            .unwrap();
+        assert_eq!(entry.has_long_name, 0);
+        assert_eq!(&entry.name[..12], b"LONGDO~1.TXT");
+    }
+}
+
+#[test]
+fn invalid_lfn_attribute_type_cluster_and_terminator_padding_are_rejected() {
+    let alias = *b"LONGDO~1TXT";
+    let mut malformed_sequences = Vec::new();
+
+    let mut bad_attribute = lfn_slots("Long Document.txt", &alias);
+    bad_attribute[0][11] = 0x1f;
+    malformed_sequences.push(bad_attribute);
+
+    let mut bad_type = lfn_slots("Long Document.txt", &alias);
+    bad_type[0][12] = 1;
+    malformed_sequences.push(bad_type);
+
+    let mut bad_cluster = lfn_slots("Long Document.txt", &alias);
+    bad_cluster[0][26] = 2;
+    malformed_sequences.push(bad_cluster);
+
+    let mut bad_padding = lfn_slots("Long Document.txt", &alias);
+    bad_padding[0][14..16].copy_from_slice(&(b'X' as u16).to_le_bytes());
+    malformed_sequences.push(bad_padding);
+
+    for slots in malformed_sequences {
+        let mut disk = MemoryDisk::new();
+        set_root_raw_entry(&mut disk, 1, &slots[0]);
+        set_root_raw_entry(&mut disk, 2, &slots[1]);
+        disk.set_root_entry_at(3, &alias, 0x20, 2, 600);
+        let volume = mounted(&mut disk);
+
+        assert_eq!(
+            volume.stat_path(&mut disk, "Long Document.txt"),
+            Err(Error::FileNotFound)
+        );
+        assert_eq!(
+            volume.stat_path(&mut disk, "LONGDO~1.TXT").unwrap().name,
+            alias
+        );
+        let mut page = [fat16::LongDirectoryEntry {
+            name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+            short_name: [0; 11],
+            attributes: 0,
+            size: 0,
+            has_long_name: 0,
+        }; 8];
+        let result = volume
+            .list_directory_long_page(&mut disk, "", 0, &mut page)
+            .unwrap();
+        let entry = page[..result.count]
+            .iter()
+            .find(|entry| entry.short_name == alias)
+            .unwrap();
+        assert_eq!(entry.has_long_name, 0);
+        assert_eq!(&entry.name[..12], b"LONGDO~1.TXT");
+    }
+}
+
+#[test]
+fn ambiguous_duplicate_long_names_are_rejected_instead_of_first_match_wins() {
+    let first_alias = *b"DUPLI~1 TXT";
+    let second_alias = *b"DUPLI~2 TXT";
+    let first_slots = lfn_slots("Shared Name.txt", &first_alias);
+    let second_slots = lfn_slots("Shared Name.txt", &second_alias);
+    let mut disk = MemoryDisk::new();
+    set_root_raw_entry(&mut disk, 1, &first_slots[0]);
+    set_root_raw_entry(&mut disk, 2, &first_slots[1]);
+    disk.set_root_entry_at(3, &first_alias, 0x20, 2, 600);
+    set_root_raw_entry(&mut disk, 4, &second_slots[0]);
+    set_root_raw_entry(&mut disk, 5, &second_slots[1]);
+    disk.set_root_entry_at(6, &second_alias, 0x20, 2, 600);
+    let volume = mounted(&mut disk);
+
+    assert_eq!(
+        volume.stat_path(&mut disk, "shared name.TXT"),
+        Err(Error::InvalidPath)
+    );
+    assert_eq!(
+        volume.open_file(&mut disk, "Shared Name.txt"),
+        Err(Error::InvalidPath)
+    );
+    assert_eq!(
+        volume.stat_path(&mut disk, "DUPLI~1.TXT").unwrap().name,
+        first_alias
+    );
+    assert_eq!(
+        volume.stat_path(&mut disk, "DUPLI~2.TXT").unwrap().name,
+        second_alias
+    );
+}
+
+#[test]
+fn lfn_sequence_state_survives_a_directory_cluster_boundary() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let alias = *b"VERYL~1 TXT";
+    let slots = lfn_slots("Very Long Name.txt", &alias);
+    set_cluster_raw_entry(&mut disk, 4, 15, &slots[0]);
+    set_cluster_raw_entry(&mut disk, 7, 0, &slots[1]);
+    disk.set_cluster_entry_at(7, 1, &alias, 0x20, 6, 21);
+    let volume = mounted(&mut disk);
+
+    let file = volume
+        .open_file(&mut disk, "WEB/Very Long Name.txt")
+        .unwrap();
+    let mut content = [0u8; 21];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 0, &mut content),
+        Ok(21)
+    );
+    assert_eq!(&content, b"nested directory data");
+    let mut page = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 32];
+    let result = volume
+        .list_directory_long_page(&mut disk, "WEB", 0, &mut page)
+        .unwrap();
+    assert!(page[..result.count].iter().any(|entry| {
+        entry.has_long_name == 1
+            && &entry.name[.."Very Long Name.txt".len()] == b"Very Long Name.txt"
+    }));
+}
+
+#[test]
 fn accepts_the_maximum_canonical_path_and_rejects_more_than_four_components() {
-    let canonical = "ABCDEFGH.XYZ/ABCDEFGH.XYZ/ABCDEFGH.XYZ/ABCDEFGH.XYZ";
+    let component = "A".repeat(fat16::MAX_LFN_NAME_BYTES);
+    let canonical = [component.as_str(); 4].join("/");
     assert_eq!(canonical.len(), fat16::MAX_PATH_BYTES);
     let absolute = format!("/{canonical}");
     assert_eq!(absolute.len(), fat16::MAX_PATH_INPUT_BYTES);
@@ -1077,9 +1383,10 @@ fn mounts_supported_mbr_fat16_types_at_absolute_lbas_and_confines_writes() {
         assert_eq!(original[512], 0);
         assert!(disk.requests.contains(&(TEST_PARTITION_START + ROOT_START)));
         assert!(disk.requests.contains(&(TEST_PARTITION_START + DATA_START)));
-        assert!(disk
-            .requests
-            .contains(&(TEST_PARTITION_START + DATA_START + 1)));
+        assert!(
+            disk.requests
+                .contains(&(TEST_PARTITION_START + DATA_START + 1))
+        );
         assert!(disk.requests.iter().all(|lba| {
             *lba >= TEST_PARTITION_START && *lba < TEST_PARTITION_START + TEST_PARTITION_SECTORS
         }));
@@ -2018,7 +2325,7 @@ fn directory_creation_accepts_a_four_component_path_with_existing_parents() {
     disk.set_cluster_entry_at(10, 1, b"..         ", 0x10, 9, 0);
     let volume = mounted(&mut disk);
     let path = "DIRNAME1.EXT/DIRNAME2.EXT/DIRNAME3.EXT/DIRNAME4.EXT";
-    assert_eq!(path.len(), fat16::MAX_PATH_BYTES);
+    assert_eq!(path.len(), 51);
     assert_eq!(volume.create_directory(&mut disk, path), Ok(()));
     let mut child = [DirectoryEntry {
         name: [0; 11],
@@ -2042,9 +2349,11 @@ fn nested_create_keeps_end_marker_ahead_of_stale_entries() {
         volume.open_file(&mut disk, "WEB/ASSETS/HIDDEN.TXT"),
         Err(Error::FileNotFound)
     ));
-    assert!(volume
-        .create_file(&mut disk, "WEB/ASSETS/HIDDEN.TXT")
-        .is_ok());
+    assert!(
+        volume
+            .create_file(&mut disk, "WEB/ASSETS/HIDDEN.TXT")
+            .is_ok()
+    );
 }
 
 #[test]
@@ -2412,10 +2721,12 @@ fn nested_writes_preserve_size_limit_enospc_and_parent_sector_rollback() {
         Err(Error::NoSpace)
     );
     assert!(full_disk.writes.is_empty());
-    assert!(full_volume
-        .open_file(&mut full_disk, "WEB/ASSETS/FULL.TXT")
-        .unwrap()
-        .is_empty());
+    assert!(
+        full_volume
+            .open_file(&mut full_disk, "WEB/ASSETS/FULL.TXT")
+            .unwrap()
+            .is_empty()
+    );
 
     let mut failure_disk = MemoryDisk::new();
     install_nested_fixture(&mut failure_disk);
@@ -2435,10 +2746,12 @@ fn nested_writes_preserve_size_limit_enospc_and_parent_sector_rollback() {
     );
     assert_eq!(failure_disk.fat_value(0, 8), 0);
     assert_eq!(failure_disk.fat_value(1, 8), 0);
-    assert!(failure_volume
-        .open_file(&mut failure_disk, "WEB/ASSETS/ROLLBACK.TXT")
-        .unwrap()
-        .is_empty());
+    assert!(
+        failure_volume
+            .open_file(&mut failure_disk, "WEB/ASSETS/ROLLBACK.TXT")
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -2551,10 +2864,12 @@ fn data_fat_mirror_and_directory_write_failures_do_not_alter_other_files() {
     );
     assert_eq!(mirror_failure.fat_value(0, 4), 0);
     assert_eq!(mirror_failure.fat_value(1, 4), 0);
-    assert!(volume
-        .open_file(&mut mirror_failure, "MIRROR.TXT")
-        .unwrap()
-        .is_empty());
+    assert!(
+        volume
+            .open_file(&mut mirror_failure, "MIRROR.TXT")
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         volume
             .open_file(&mut mirror_failure, "INIT.ELF")
@@ -2582,10 +2897,12 @@ fn data_fat_mirror_and_directory_write_failures_do_not_alter_other_files() {
             .len(),
         600
     );
-    assert!(volume
-        .open_file(&mut directory_failure, "DIRFAIL.TXT")
-        .unwrap()
-        .is_empty());
+    assert!(
+        volume
+            .open_file(&mut directory_failure, "DIRFAIL.TXT")
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -2628,10 +2945,12 @@ fn transient_metadata_write_errors_restore_the_existing_file_chain_and_directory
     );
     assert_eq!(directory_failure.fat_value(0, 4), 0);
     assert_eq!(directory_failure.fat_value(1, 4), 0);
-    assert!(volume
-        .open_file(&mut directory_failure, "ROLLBACK.TXT")
-        .unwrap()
-        .is_empty());
+    assert!(
+        volume
+            .open_file(&mut directory_failure, "ROLLBACK.TXT")
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -3716,9 +4035,11 @@ fn remove_tree_preflights_open_and_readonly_descendants_before_writing() {
         Err(Error::Busy)
     );
     assert!(open_disk.writes.is_empty());
-    assert!(open_volume
-        .open_file(&mut open_disk, "TREE/OPEN.TXT")
-        .is_ok());
+    assert!(
+        open_volume
+            .open_file(&mut open_disk, "TREE/OPEN.TXT")
+            .is_ok()
+    );
 
     let mut readonly_disk = MemoryDisk::new();
     let readonly_volume = mounted(&mut readonly_disk);
@@ -3740,12 +4061,16 @@ fn remove_tree_preflights_open_and_readonly_descendants_before_writing() {
         Err(Error::ReadOnly)
     );
     assert!(readonly_disk.writes.is_empty());
-    assert!(readonly_volume
-        .open_file(&mut readonly_disk, "TREE/SAFE.TXT")
-        .is_ok());
-    assert!(readonly_volume
-        .open_file(&mut readonly_disk, "TREE/SUB/LOCKED.TXT")
-        .is_ok());
+    assert!(
+        readonly_volume
+            .open_file(&mut readonly_disk, "TREE/SAFE.TXT")
+            .is_ok()
+    );
+    assert!(
+        readonly_volume
+            .open_file(&mut readonly_disk, "TREE/SUB/LOCKED.TXT")
+            .is_ok()
+    );
 }
 
 #[test]
@@ -3835,10 +4160,12 @@ fn copy_tree_duplicates_nested_files_and_directories_without_touching_source_or_
         );
         assert_eq!(contents, expected, "path={path}");
     }
-    assert!(volume
-        .open_file(&mut disk, "CLONE/SUB/LEAF/EMPTY.TXT")
-        .unwrap()
-        .is_empty());
+    assert!(
+        volume
+            .open_file(&mut disk, "CLONE/SUB/LEAF/EMPTY.TXT")
+            .unwrap()
+            .is_empty()
+    );
 
     let mut cloned_root = [DirectoryEntry {
         name: [0; 11],
@@ -3849,12 +4176,16 @@ fn copy_tree_duplicates_nested_files_and_directories_without_touching_source_or_
         .list_directory(&mut disk, "CLONE", &mut cloned_root)
         .unwrap();
     assert_eq!(count, 2);
-    assert!(cloned_root[..count]
-        .iter()
-        .any(|entry| entry.name == *b"ROOT    TXT"));
-    assert!(cloned_root[..count]
-        .iter()
-        .any(|entry| entry.name == *b"SUB        " && entry.attributes & 0x10 != 0));
+    assert!(
+        cloned_root[..count]
+            .iter()
+            .any(|entry| entry.name == *b"ROOT    TXT")
+    );
+    assert!(
+        cloned_root[..count]
+            .iter()
+            .any(|entry| entry.name == *b"SUB        " && entry.attributes & 0x10 != 0)
+    );
 }
 
 #[test]
@@ -4050,9 +4381,11 @@ fn copy_tree_removes_partial_destination_after_write_failure_and_reports_failed_
         "writes by LBA: {:?}",
         cleanup_failure.write_counts
     );
-    assert!(volume
-        .open_file(&mut cleanup_failure, "TREE/FILE.TXT")
-        .is_ok());
+    assert!(
+        volume
+            .open_file(&mut cleanup_failure, "TREE/FILE.TXT")
+            .is_ok()
+    );
 }
 
 #[test]
@@ -4070,9 +4403,10 @@ fn free_space_counts_allocatable_clusters_and_tracks_write_and_unlink() {
     assert_eq!(disk.requests.len(), usize::from(FAT_SECTORS) * 2);
     for sector in 0..u32::from(FAT_SECTORS) {
         assert!(disk.requests.contains(&(FAT_START + sector)));
-        assert!(disk
-            .requests
-            .contains(&(FAT_START + u32::from(FAT_SECTORS) + sector)));
+        assert!(
+            disk.requests
+                .contains(&(FAT_START + u32::from(FAT_SECTORS) + sector))
+        );
     }
 
     let mut file = volume.create_file(&mut disk, "SPACE.TXT").unwrap();

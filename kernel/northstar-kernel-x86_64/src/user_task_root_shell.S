@@ -285,7 +285,7 @@ check_pwd_command:
     jne check_df_command
     movq $76, %rax
     leaq cwd_buffer(%rip), %rdi
-    movq $53, %rsi
+    movq $1025, %rsi
     int $0x80
     testq %rax, %rax
     js cwd_query_failed
@@ -357,9 +357,6 @@ check_list_path:
     movq %r12, %rdi
     movq %r14, %rcx
     subq $5, %rcx
-    movb $' ', %al
-    repne scasb
-    je list_usage
     jmp list_files
 list_root:
     leaq list_current_path(%rip), %r12
@@ -711,9 +708,6 @@ check_cat_prefix:
     movq %r12, %rcx
     subq $4, %rcx
     movq %r13, %rdi
-    movb $' ', %al
-    repne scasb
-    je cat_bad_syntax
     movq $10, %rax
     movq %r13, %rdi
     int $0x80
@@ -1677,7 +1671,7 @@ show_help:
 list_files:
     xorq %r13, %r13
 list_page:
-    movq $44, %rax
+    movq $79, %rax
     movq %r12, %rdi
     leaq root_names(%rip), %rsi
     movq $32, %rdx
@@ -1695,39 +1689,19 @@ list_entry:
     jae list_page
     leaq root_names(%rip), %rbx
     movq %r15, %rax
-    shlq $4, %rax
+    imulq $276, %rax, %rax
     addq %rax, %rbx
     leaq list_name_buffer(%rip), %rdi
     xorq %r11, %r11
-    xorq %r10, %r10
-list_base_name:
-    cmpq $8, %r10
-    je list_extension
-    movb (%rbx,%r10), %al
-    cmpb $' ', %al
-    je list_extension
+list_copy_name:
+    movb (%rbx,%r11), %al
+    testb %al, %al
+    jz list_line_end
     movb %al, (%rdi,%r11)
-    incq %r10
     incq %r11
-    jmp list_base_name
-list_extension:
-    cmpb $' ', 8(%rbx)
-    je list_line_end
-    movb $'.', (%rdi,%r11)
-    incq %r11
-    movq $8, %r10
-list_extension_chars:
-    cmpq $11, %r10
-    je list_line_end
-    movb (%rbx,%r10), %al
-    cmpb $' ', %al
-    je list_line_end
-    movb %al, (%rdi,%r11)
-    incq %r10
-    incq %r11
-    jmp list_extension_chars
+    jmp list_copy_name
 list_line_end:
-    testb $0x10, 11(%rbx)
+    testb $0x10, 267(%rbx)
     jz list_line_break
     movb $'/', (%rdi,%r11)
     incq %r11
@@ -2809,9 +2783,9 @@ dns_invalid_name_text:
 input_buffer:
     .skip 641
 root_names:
-    .skip 32 * 16
+    .skip 32 * 276
 list_name_buffer:
-    .skip 16
+    .skip 260
 stat_number_buffer:
     .skip 20
 cat_buffer:
@@ -2825,4 +2799,4 @@ status_buffer:
 stat_entry:
     .skip 16
 cwd_buffer:
-    .skip 53
+    .skip 1025
