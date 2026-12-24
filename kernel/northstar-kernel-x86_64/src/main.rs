@@ -2206,6 +2206,14 @@ impl fat16::SectorDevice for AtaFatDisk {
     ) -> Result<(), Self::Error> {
         ata_pio::write_sector(lba, sector)
     }
+
+    fn read_sectors(&mut self, lba: u32, buffer: &mut [u8]) -> Result<(), Self::Error> {
+        ata_pio::read_sectors(lba, buffer)
+    }
+
+    fn write_sectors(&mut self, lba: u32, buffer: &[u8]) -> Result<(), Self::Error> {
+        ata_pio::write_sectors(lba, buffer)
+    }
 }
 
 #[cfg(northstar_fat16_test)]

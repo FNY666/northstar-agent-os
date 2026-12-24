@@ -34,6 +34,8 @@ struct MemoryDisk {
     write_counts: BTreeMap<u32, usize>,
     requests: Vec<u32>,
     writes: Vec<u32>,
+    read_batches: Vec<(u32, usize)>,
+    write_batches: Vec<(u32, usize)>,
 }
 
 impl MemoryDisk {
@@ -49,6 +51,8 @@ impl MemoryDisk {
             write_counts: BTreeMap::new(),
             requests: Vec::new(),
             writes: Vec::new(),
+            read_batches: Vec::new(),
+            write_batches: Vec::new(),
         };
         let mut boot = [0u8; SECTOR_SIZE];
         boot[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
@@ -153,6 +157,8 @@ impl MemoryDisk {
         self.requests.clear();
         self.writes.clear();
         self.write_counts.clear();
+        self.read_batches.clear();
+        self.write_batches.clear();
     }
 
     fn fat_value(&self, copy: u32, cluster: u16) -> u16 {
@@ -212,6 +218,44 @@ impl SectorDevice for MemoryDisk {
         }
         self.sectors.insert(lba, *sector);
         Ok(())
+    }
+
+    fn read_sectors(&mut self, lba: u32, buffer: &mut [u8]) -> Result<(), Self::Error> {
+        assert_eq!(buffer.len() % SECTOR_SIZE, 0);
+        self.read_batches.push((lba, buffer.len() / SECTOR_SIZE));
+        for (index, bytes) in buffer.chunks_exact_mut(SECTOR_SIZE).enumerate() {
+            let sector: &mut [u8; SECTOR_SIZE] = bytes.try_into().unwrap();
+            self.read_sector(lba + index as u32, sector)?;
+        }
+        Ok(())
+    }
+
+    fn write_sectors(&mut self, lba: u32, buffer: &[u8]) -> Result<(), Self::Error> {
+        assert_eq!(buffer.len() % SECTOR_SIZE, 0);
+        self.write_batches.push((lba, buffer.len() / SECTOR_SIZE));
+        for (index, bytes) in buffer.chunks_exact(SECTOR_SIZE).enumerate() {
+            let sector: &[u8; SECTOR_SIZE] = bytes.try_into().unwrap();
+            self.write_sector(lba + index as u32, sector)?;
+        }
+        Ok(())
+    }
+}
+
+struct LegacyDevice<'a>(&'a mut MemoryDisk);
+
+impl SectorDevice for LegacyDevice<'_> {
+    type Error = DeviceError;
+
+    fn sector_count(&self) -> u32 {
+        self.0.sector_count()
+    }
+
+    fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        self.0.read_sector(lba, sector)
+    }
+
+    fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        self.0.write_sector(lba, sector)
     }
 }
 
@@ -331,6 +375,194 @@ fn reads_a_root_8_3_file_across_clusters_and_preserves_exact_bytes() {
     assert!(disk.requests.contains(&DATA_START));
     assert!(disk.requests.contains(&(DATA_START + 1)));
     assert!(disk.requests.iter().all(|lba| *lba < disk.count));
+}
+
+#[test]
+fn contiguous_file_data_uses_multi_sector_reads_and_writes_without_touching_output_tail() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume.create_file(&mut disk, "BATCH.TXT").unwrap();
+    let payload = (0..MAX_WRITE_BYTES)
+        .map(|index| (index * 29 + 7) as u8)
+        .collect::<Vec<_>>();
+
+    disk.clear_requests();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &payload),
+        Ok(payload.len())
+    );
+    assert!(disk.write_batches.contains(&(DATA_START + 2, 8)));
+
+    let reopened = volume.open_file(&mut disk, "BATCH.TXT").unwrap();
+    let mut output = vec![0xa5; payload.len() + 13];
+    disk.clear_requests();
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut output),
+        Ok(payload.len())
+    );
+    assert_eq!(&output[..payload.len()], payload);
+    assert_eq!(&output[payload.len()..], &[0xa5; 13]);
+    assert!(disk.read_batches.contains(&(DATA_START + 2, 8)));
+
+    output.fill(0xa5);
+    disk.clear_requests();
+    assert_eq!(
+        volume.read_file(&mut disk, "BATCH.TXT", &mut output),
+        Ok(payload.len())
+    );
+    assert_eq!(&output[..payload.len()], payload);
+    assert_eq!(&output[payload.len()..], &[0xa5; 13]);
+    assert!(disk.read_batches.contains(&(DATA_START + 2, 8)));
+}
+
+#[test]
+fn fragmented_file_clusters_split_batches_and_positioned_writes_preserve_the_chain() {
+    let mut read_disk = MemoryDisk::new();
+    read_disk.set_fat_entry(2, 4);
+    read_disk.set_fat_entry(4, 0xffff);
+    read_disk.set_root_entry(b"INIT    ELF", 0x20, 2, 1_024);
+    read_disk.sectors.insert(DATA_START, [0x21; SECTOR_SIZE]);
+    read_disk
+        .sectors
+        .insert(DATA_START + 2, [0x42; SECTOR_SIZE]);
+    let read_volume = mounted(&mut read_disk);
+    let mut output = [0xa5; 1_024];
+    read_disk.clear_requests();
+    assert_eq!(
+        read_volume.read_file(&mut read_disk, "INIT.ELF", &mut output),
+        Ok(output.len())
+    );
+    assert_eq!(&output[..SECTOR_SIZE], &[0x21; SECTOR_SIZE]);
+    assert_eq!(&output[SECTOR_SIZE..], &[0x42; SECTOR_SIZE]);
+    assert_eq!(
+        read_disk.read_batches,
+        [(DATA_START, 1), (DATA_START + 2, 1)]
+    );
+
+    let mut write_disk = MemoryDisk::new();
+    let write_volume = mounted(&mut write_disk);
+    let mut file = write_volume
+        .create_file(&mut write_disk, "FRAG.TXT")
+        .unwrap();
+    let original = [0x19; SECTOR_SIZE * 2];
+    assert_eq!(
+        write_volume.write_file_at(&mut write_disk, &mut file, 0, &original),
+        Ok(original.len())
+    );
+    write_disk.set_fat_entry(4, 6);
+    write_disk.set_fat_entry(6, 0xffff);
+    write_disk.set_fat_entry(5, 0);
+    write_disk.clear_requests();
+    let replacement = [0x73; SECTOR_SIZE * 2];
+    assert_eq!(
+        write_volume.write_file_positioned(&mut write_disk, &mut file, 0, &replacement),
+        Ok(replacement.len())
+    );
+    assert_eq!(
+        write_disk.write_batches,
+        [(DATA_START + 2, 1), (DATA_START + 4, 1)]
+    );
+    let reopened = write_volume.open_file(&mut write_disk, "FRAG.TXT").unwrap();
+    let mut readback = [0; SECTOR_SIZE * 2];
+    assert_eq!(
+        write_volume.read_file_at(&mut write_disk, reopened, 0, &mut readback),
+        Ok(readback.len())
+    );
+    assert_eq!(readback, replacement);
+}
+
+#[test]
+fn legacy_single_sector_devices_use_the_default_batch_fallback() {
+    let mut disk = MemoryDisk::new();
+    disk.set_fat_entry(3, 4);
+    disk.set_fat_entry(4, 5);
+    disk.set_fat_entry(5, 0xffff);
+    disk.set_root_entry(b"INIT    ELF", 0x20, 2, SECTOR_SIZE as u32 * 4);
+    for index in 0..4u32 {
+        disk.sectors
+            .insert(DATA_START + index, [index as u8 + 1; SECTOR_SIZE]);
+    }
+    let volume = mounted(&mut disk);
+    let file = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    disk.clear_requests();
+
+    let mut legacy = LegacyDevice(&mut disk);
+    let mut output = [0; SECTOR_SIZE * 4];
+    assert_eq!(
+        volume.read_file_at(&mut legacy, file, 0, &mut output),
+        Ok(output.len())
+    );
+    for index in 0..4 {
+        assert_eq!(
+            &output[index * SECTOR_SIZE..(index + 1) * SECTOR_SIZE],
+            &[index as u8 + 1; SECTOR_SIZE]
+        );
+    }
+    assert!(legacy.0.requests.contains(&DATA_START));
+    assert!(legacy.0.requests.contains(&(DATA_START + 3)));
+    assert!(legacy.0.read_batches.is_empty());
+
+    let mut legacy_file = volume.create_file(&mut legacy, "LEGACY.TXT").unwrap();
+    let payload = [0x6d; SECTOR_SIZE * 4];
+    legacy.0.clear_requests();
+    assert_eq!(
+        volume.write_file_at(&mut legacy, &mut legacy_file, 0, &payload),
+        Ok(payload.len())
+    );
+    assert!(legacy.0.write_batches.is_empty());
+    assert!(legacy.0.writes.windows(4).any(|sectors| {
+        sectors[1] == sectors[0] + 1 && sectors[2] == sectors[1] + 1 && sectors[3] == sectors[2] + 1
+    }));
+    let reopened = volume.open_file(&mut legacy, "LEGACY.TXT").unwrap();
+    let mut readback = [0; SECTOR_SIZE * 4];
+    assert_eq!(
+        volume.read_file_at(&mut legacy, reopened, 0, &mut readback),
+        Ok(readback.len())
+    );
+    assert_eq!(readback, payload);
+}
+
+#[test]
+fn batched_lba_range_is_rejected_before_any_data_sector_io() {
+    let mut disk = MemoryDisk::new();
+    disk.set_fat_entry(3, 4);
+    disk.set_fat_entry(4, 0xffff);
+    disk.set_root_entry(b"INIT    ELF", 0x20, 2, SECTOR_SIZE as u32 * 3);
+    let volume = mounted(&mut disk);
+    let file = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    disk.clear_requests();
+    disk.count = DATA_START + 1;
+
+    let mut output = [0xa5; SECTOR_SIZE * 3];
+    assert_eq!(
+        volume.read_file_at(&mut disk, file, 0, &mut output),
+        Err(Error::VolumeOutOfRange)
+    );
+    assert!(disk.requests.iter().all(|lba| *lba < DATA_START));
+    assert!(disk.read_batches.is_empty());
+    assert_eq!(output, [0xa5; SECTOR_SIZE * 3]);
+
+    let mut write_disk = MemoryDisk::new();
+    let write_volume = mounted(&mut write_disk);
+    let mut write_file = write_volume
+        .create_file(&mut write_disk, "RANGE.TXT")
+        .unwrap();
+    let original = [0x35; SECTOR_SIZE];
+    assert_eq!(
+        write_volume.write_file_at(&mut write_disk, &mut write_file, 0, &original),
+        Ok(original.len())
+    );
+    write_disk.clear_requests();
+    write_disk.count = DATA_START + 4;
+    let extension = [0xc7; SECTOR_SIZE * 2];
+    assert_eq!(
+        write_volume.write_file_at(&mut write_disk, &mut write_file, SECTOR_SIZE, &extension),
+        Err(Error::VolumeOutOfRange)
+    );
+    assert!(write_disk.write_batches.is_empty());
+    assert!(write_disk.writes.is_empty());
+    assert_eq!(write_file.len(), SECTOR_SIZE);
+    assert_eq!(write_disk.sectors.get(&(DATA_START + 2)), Some(&original));
 }
 
 #[test]

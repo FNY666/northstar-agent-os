@@ -58,6 +58,9 @@ if staged_user_sectors != 0:
 if disk.stat().st_size != 32768 * 512:
     raise SystemExit("default FAT16 disk image has unexpected geometry or size")
 init_elf_size = (default_build / "northstar-user-a.elf").stat().st_size
+child_elf = (default_build / "northstar-root-shell-child.elf").read_bytes()
+if len(child_elf) <= 4 * 512:
+    raise SystemExit(f"CHILD.ELF is too small to prove multi-sector file copying: {len(child_elf)} bytes")
 
 # Leave one data cluster free in an isolated image so cp writes one complete
 # 512-byte block before ENOSPC, then exercise cleanup without touching the normal image.
@@ -91,6 +94,60 @@ for fat_index in range(fat_count):
 full_disk.write_bytes(full_image)
 if free_clusters == 0 or free_cluster is None:
     raise SystemExit("partial-copy fixture did not find a free FAT16 cluster")
+
+def read_root_fat16_file(name):
+    image = disk.read_bytes()
+    bps = int.from_bytes(image[11:13], "little")
+    spc = image[13]
+    reserved = int.from_bytes(image[14:16], "little")
+    fats = image[16]
+    root_entries = int.from_bytes(image[17:19], "little")
+    total = int.from_bytes(image[19:21], "little") or int.from_bytes(image[32:36], "little")
+    sectors_per_fat = int.from_bytes(image[22:24], "little")
+    if (bps != 512 or spc == 0 or spc > 128 or spc & (spc - 1)
+            or reserved == 0 or fats == 0 or sectors_per_fat == 0 or total == 0):
+        raise RuntimeError(f"unexpected FAT16 geometry while reading {name!r}")
+    root_sectors = (root_entries * 32 + bps - 1) // bps
+    data_start = reserved + fats * sectors_per_fat + root_sectors
+    root_offset = (reserved + fats * sectors_per_fat) * bps
+    cluster_count = (total - data_start) // spc
+    if (data_start >= total or cluster_count < 1
+            or root_offset + root_entries * 32 > len(image)
+            or total * bps > len(image)):
+        raise RuntimeError(f"FAT16 geometry exceeds the disk image while reading {name!r}")
+    root_bytes = image[root_offset:root_offset + root_entries * 32]
+    entry = next((root_bytes[offset:offset + 32]
+                  for offset in range(0, len(root_bytes), 32)
+                  if root_bytes[offset:offset + 11] == name
+                  and root_bytes[offset] not in (0, 0xe5)), None)
+    if entry is None:
+        raise RuntimeError(f"FAT16 root image omitted {name!r}")
+    size = int.from_bytes(entry[28:32], "little")
+    cluster = int.from_bytes(entry[26:28], "little")
+    fat_offsets = [reserved * bps + index * sectors_per_fat * bps for index in range(fats)]
+    data = bytearray()
+    chain = []
+    seen = set()
+    while len(data) < size:
+        if cluster < 2 or cluster > cluster_count + 1 or cluster in seen:
+            raise RuntimeError(f"invalid/looping FAT16 chain for {name!r}: {chain!r}")
+        seen.add(cluster)
+        chain.append(cluster)
+        first_sector = data_start + (cluster - 2) * spc
+        byte_start = first_sector * bps
+        byte_end = byte_start + spc * bps
+        if first_sector + spc > total or byte_end > len(image):
+            raise RuntimeError(f"data cluster exceeds the FAT16 volume for {name!r}")
+        data.extend(image[byte_start:byte_end])
+        values = [int.from_bytes(image[offset + cluster * 2:offset + cluster * 2 + 2], "little")
+                  for offset in fat_offsets]
+        if not values or any(value != values[0] for value in values):
+            raise RuntimeError(f"FAT16 mirrors disagree for {name!r} cluster {cluster}")
+        if len(data) < size:
+            if values[0] >= 0xfff8:
+                raise RuntimeError(f"FAT16 chain ended early for {name!r}")
+            cluster = values[0]
+    return bytes(data[:size]), chain
 
 proc = subprocess.Popen(
     [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
@@ -342,6 +399,17 @@ try:
     type_text("cat README.TXT\n")
     cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("cp CHILD.ELF BATCH.ELF\n")
+    cursor, _ = wait_for(b"file copied", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat BATCH.ELF\n")
+    cursor, _ = wait_for(f"file size: {len(child_elf)}\r\n".encode(), cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("run BATCH.ELF\n")
+    cursor, _ = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
+    cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
+    cursor, _ = wait_for(b"northstar# ", cursor, 30)
 
     type_text("cp README.TXT COPY.TXT\n")
     cursor, _ = wait_for(b"file copied", cursor)
@@ -905,6 +973,20 @@ finally:
     if proc.returncode not in (0, -15, 143) and stderr:
         sys.stderr.write(stderr.decode("utf-8", errors="replace"))
 
+source_bytes, source_chain = read_root_fat16_file(b"CHILD   ELF")
+batch_bytes, batch_chain = read_root_fat16_file(b"BATCH   ELF")
+if source_bytes != child_elf or batch_bytes != source_bytes:
+    raise RuntimeError("QEMU FAT16 source/copy bytes differ from the built CHILD.ELF")
+if sectors_per_cluster != 1:
+    raise RuntimeError(f"expected one sector per cluster for batch-copy proof, got {sectors_per_cluster}")
+for label, chain in (("CHILD.ELF", source_chain), ("BATCH.ELF", batch_chain)):
+    if len(chain) < 5 or any(chain[index + 1] != chain[index] + 1 for index in range(4)):
+        raise RuntimeError(f"{label} must span at least five clusters with four contiguous data sectors: {chain!r}")
+print(
+    f"QEMU FAT16 batch-copy image check: {len(batch_bytes)} exact bytes across contiguous sectors; "
+    f"source_clusters={source_chain[:5]!r}, copy_clusters={batch_chain[:5]!r}"
+)
+
 # Cold-start a fresh QEMU process against the same IDE image to verify persistence.
 serial = build_dir / "cold-reboot.serial"
 qmp_path = build_dir / "cold-reboot-qmp.sock"
@@ -927,6 +1009,10 @@ try:
     cursor, cold_boot_df = run_df(cursor)
     if cold_boot_df != pre_reboot_df:
         raise RuntimeError(f"df changed across a read-only cold boot: {pre_reboot_df!r} -> {cold_boot_df!r}")
+    type_text("run BATCH.ELF\n")
+    cursor, _ = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
+    cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
+    cursor, _ = wait_for(b"northstar# ", cursor, 30)
     type_text("cat WORK/ARCHIVE/PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
@@ -1000,6 +1086,10 @@ finally:
         if proc.returncode not in (0, -15, 143) and stderr:
             sys.stderr.write(stderr.decode("utf-8", errors="replace"))
 print("QEMU cold reboot with the same IDE FAT16 image: moved directory and nested file persisted with valid parent links, then removal succeeded; cp-r data/grown entries, created text and empty-file entries also persisted")
+persisted_batch, _ = read_root_fat16_file(b"BATCH   ELF")
+if persisted_batch != child_elf:
+    raise RuntimeError("multi-sector BATCH.ELF changed across the same-image cold reboot")
+print("QEMU cold reboot: multi-sector BATCH.ELF remained byte-identical and executable")
 
 # Exercise the real no-free-cluster write path on the disposable full-volume copy.
 serial = build_dir / "full-disk.serial"
