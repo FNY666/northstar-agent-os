@@ -280,7 +280,7 @@ for lba in (2048 + 1, 2048 + 7):
         struct.unpack_from("<I", sector, 508)[0],
     )
     values = (struct.unpack_from("<I", sector, 488)[0], struct.unpack_from("<I", sector, 492)[0])
-    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_500, 27):
+    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_498, 29):
         raise SystemExit(f"FAT32 FSInfo copy at LBA {lba} is incorrect: signatures={signatures!r} values={values!r}")
 
 VOLUME_START = 2048
@@ -329,15 +329,15 @@ for cluster in range(2, 65_527):
         raise SystemExit(f"FAT mirrors disagree at cluster {cluster} after deletion")
     if primary == 0:
         free_clusters.append(cluster)
-if len(free_clusters) != 65_500 or free_clusters[0] != 27:
+if len(free_clusters) != 65_498 or free_clusters[0] != 29:
     raise SystemExit(f"unexpected free-cluster count/hint after reuse: count={len(free_clusters)} first={free_clusters[:1]}")
 if fat_value(0, 22) & 0x0FFFFFFF != 0x0FFFFFFF or fat_value(1, 22) & 0x0FFFFFFF != 0x0FFFFFFF:
     raise SystemExit("the replacement file did not reuse deleted cluster 22 in both FAT mirrors")
-for cluster in (23, 24, 25, 26):
+for cluster in (23, 24, 25, 26, 27, 28):
     if fat_value(0, cluster) & 0x0FFFFFFF < 0x0FFFFFF8 or fat_value(1, cluster) & 0x0FFFFFFF < 0x0FFFFFF8:
         raise SystemExit(f"new directory/file cluster {cluster} is not allocated in both FAT mirrors")
-if fat_value(0, 27) & 0x0FFFFFFF != 0 or fat_value(1, 27) & 0x0FFFFFFF != 0:
-    raise SystemExit("the post-mkdir-p first-free cluster 27 was unexpectedly allocated")
+if fat_value(0, 29) & 0x0FFFFFFF != 0 or fat_value(1, 29) & 0x0FFFFFFF != 0:
+    raise SystemExit("the first free cluster after recursive deletion/reuse should be 29")
 for lba in (VOLUME_START + 1, VOLUME_START + 7):
     info = image[lba * 512:(lba + 1) * 512]
     values = (struct.unpack_from("<I", info, 488)[0], struct.unpack_from("<I", info, 492)[0])
@@ -419,6 +419,29 @@ if b"DELSHORTBIN" in active_short_names or "DELETE-LONG.TXT" in active_long_name
     raise SystemExit("a deleted short or long directory entry remains active after cold boot")
 if b"TMPDIR     " in active_short_names:
     raise SystemExit("the removed root-level 8.3 directory TMPDIR remains active after cold boot")
+if "Tree😀" in active_long_names:
+    raise SystemExit("the recursively deleted Unicode tree remains active after cold boot")
+root_entries = directory_entries(ROOT_CLUSTER)
+if any((record[11] & 0x10) and record[:8].startswith(b"TREE") for _, record in root_entries):
+    raise SystemExit("a short-name alias for the recursively deleted tree remains active")
+if "TREE-DONE.FLG" not in active_long_names:
+    raise SystemExit("the tree-test completion marker did not persist across cold boot")
+recycle_entries = [record for _, record in root_entries if record[:11] == b"RECYCLE    "]
+if len(recycle_entries) != 1:
+    raise SystemExit(f"expected one persisted RECYCLE directory, found {len(recycle_entries)}")
+recycle_cluster = (struct.unpack_from("<H", recycle_entries[0], 20)[0] << 16) | struct.unpack_from("<H", recycle_entries[0], 26)[0]
+new_entries = [record for name, record in directory_entries(recycle_cluster)
+               if name is None and record[:11] == b"NEW     TXT"]
+if len(new_entries) != 1:
+    raise SystemExit(f"expected one persisted RECYCLE/NEW.TXT entry, found {len(new_entries)}")
+new_entry = new_entries[0]
+new_cluster = (struct.unpack_from("<H", new_entry, 20)[0] << 16) | struct.unpack_from("<H", new_entry, 26)[0]
+if new_cluster != 28 or struct.unpack_from("<I", new_entry, 28)[0] != 3:
+    raise SystemExit(f"NEW.TXT did not reuse a reclaimed tree cluster: cluster={new_cluster}")
+new_data = image[(VOLUME_START + DATA_START + new_cluster - 2) * 512:
+                 (VOLUME_START + DATA_START + new_cluster - 1) * 512]
+if new_data[:3] != b"NEW":
+    raise SystemExit("the replacement file's persisted payload is incorrect")
 reuse_entries = [root[offset:offset + 32] for offset in range(0, len(root), 32)
                  if root[offset] not in (0, 0xE5) and root[offset:offset + 11] == b"REUSE   BIN"]
 if len(reuse_entries) != 1:
@@ -453,7 +476,7 @@ mkdir_file = image[(VOLUME_START + DATA_START + 26 - 2) * 512:
                    (VOLUME_START + DATA_START + 27 - 2) * 512]
 if mkdir_file[:13] != b"mkdir-data!!!":
     raise SystemExit("the file written through the new nested directories did not persist")
-print("FAT32 unlink/mkdir-p/rmdir persistence, mirrored FAT allocation/reclamation, both FSInfo copies, nested LFN cleanup, reused cluster, and EOF confidentiality verified")
+print("FAT32 unlink/mkdir-p/rmdir/recursive-delete persistence, mirrored FAT allocation/reclamation, both FSInfo copies, nested LFN cleanup, reclaimed cluster reuse, and EOF confidentiality verified")
 PY
 
   SERIAL_SECOND="$BUILD_DIR/fat32-user-abi-second-boot.serial"

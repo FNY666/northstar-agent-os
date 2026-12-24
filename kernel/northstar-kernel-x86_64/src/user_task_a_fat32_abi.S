@@ -570,15 +570,179 @@ mkdir_delete_verified:
     cmpb $0, (%rdi)
     root_assert 126
 
+    /* Syscall 67 removes a complete mixed Unicode/8.3 tree and persists across reboot. */
+    movq $59, %rax
+    leaq remove_tree_marker_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jz remove_tree_second_boot
+    cmpq $-2, %rax
+    root_assert 143
+    jmp remove_tree_first_boot
+
+remove_tree_second_boot:
+    movq $59, %rax
+    leaq remove_tree_root_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 144
+    movq $59, %rax
+    leaq remove_tree_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 145
+    movq $59, %rax
+    leaq remove_tree_reuse_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 146
+    cmpl $3, stat_record+12(%rip)
+    root_assert 147
+    jmp remove_tree_boots_done
+
+remove_tree_first_boot:
+    movq $62, %rax
+    leaq remove_tree_marker_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 148
+    movq $65, %rax
+    leaq remove_tree_empty_child_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 149
+    movq $62, %rax
+    leaq remove_tree_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 150
+    movq $63, %rax
+    leaq remove_tree_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq remove_tree_old_payload(%rip), %rdx
+    movq $700, %rcx
+    int $0x80
+    cmpq $700, %rax
+    root_assert 151
+    movq $62, %rax
+    leaq remove_tree_short_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 152
+    movq $63, %rax
+    leaq remove_tree_short_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq remove_tree_short_payload(%rip), %rdx
+    movq $5, %rcx
+    int $0x80
+    cmpq $5, %rax
+    root_assert 153
+    movq $66, %rax
+    leaq remove_tree_root_path(%rip), %rdi
+    int $0x80
+    cmpq $-39, %rax
+    root_assert 154
+    movq $67, %rax
+    leaq remove_tree_file_path(%rip), %rdi
+    int $0x80
+    cmpq $-20, %rax
+    root_assert 155
+    movq $66, %rax
+    leaq remove_tree_empty_child_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 156
+    movq $67, %rax
+    leaq remove_tree_root_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 157
+    movq $59, %rax
+    leaq remove_tree_root_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 158
+    movq $67, %rax
+    leaq root_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    root_assert 159
+    movq $67, %rax
+    leaq mkdir_dot_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    root_assert 160
+    movq $67, %rax
+    leaq mkdir_dotdot_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    root_assert 161
+    movq $65, %rax
+    leaq remove_tree_empty_root_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 162
+    movq $67, %rax
+    leaq remove_tree_empty_root_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 163
+    movq $65, %rax
+    leaq remove_tree_reuse_dir_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 164
+    movq $62, %rax
+    leaq remove_tree_reuse_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 165
+    movq $63, %rax
+    leaq remove_tree_reuse_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq remove_tree_new_payload(%rip), %rdx
+    movq $3, %rcx
+    int $0x80
+    cmpq $3, %rax
+    root_assert 166
+    leaq remove_tree_readback(%rip), %rdi
+    movb $0xa5, %al
+    movq $32, %rcx
+    cld
+    rep stosb
+    movq $60, %rax
+    leaq remove_tree_reuse_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq remove_tree_readback(%rip), %rdx
+    movq $32, %rcx
+    int $0x80
+    cmpq $3, %rax
+    root_assert 167
+    leaq remove_tree_readback(%rip), %rdi
+    leaq remove_tree_new_payload(%rip), %rsi
+    movq $3, %rcx
+    cld
+    repe cmpsb
+    root_assert 168
+    cmpb $0xa5, remove_tree_readback+3(%rip)
+    root_assert 169
+
+remove_tree_boots_done:
+
     movq $61, %rax
     leaq root_path(%rip), %rdi
     leaq directory_record(%rip), %rsi
     movq $1, %rdx
-    movq $8, %rcx
+    movq $10, %rcx
     int $0x80
     testq %rax, %rax
     root_assert 127
-    cmpq $8, %rcx
+    cmpq $10, %rcx
     root_assert 128
 
     /* Strict request, cursor, path, and user-buffer validation. */
@@ -784,6 +948,32 @@ mkdir_dot_path:
     .byte 0xe9,0xa1,0xb9,0xe7,0x9b,0xae,0xf0,0x9f,0x98,0x80,0x2f,0x2e,0
 mkdir_dotdot_path:
     .byte 0xe9,0xa1,0xb9,0xe7,0x9b,0xae,0xf0,0x9f,0x98,0x80,0x2f,0x2e,0x2e,0
+remove_tree_marker_path:
+    .ascii "TREE-DONE.FLG"
+    .byte 0
+remove_tree_root_path:
+    .byte 0x54,0x72,0x65,0x65,0xf0,0x9f,0x98,0x80,0
+remove_tree_empty_child_path:
+    .byte 0x54,0x72,0x65,0x65,0xf0,0x9f,0x98,0x80,0x2f
+    .byte 0xe5,0xad,0x90,0xe7,0x9b,0xae,0x2f,0x45,0x4d,0x50,0x54,0x59
+    .byte 0xf0,0x9f,0x98,0x80,0
+remove_tree_file_path:
+    .byte 0x54,0x72,0x65,0x65,0xf0,0x9f,0x98,0x80,0x2f
+    .byte 0xe6,0x96,0x87,0xe6,0xa1,0xa3,0xf0,0x9f,0x98,0x80
+    .ascii ".TXT"
+    .byte 0
+remove_tree_short_file_path:
+    .byte 0x54,0x72,0x65,0x65,0xf0,0x9f,0x98,0x80,0x2f
+    .byte 0xe5,0xad,0x90,0xe7,0x9b,0xae,0x2f,0x41,0x2e,0x54,0x58,0x54,0
+remove_tree_empty_root_path:
+    .ascii "EMPTYTREE"
+    .byte 0
+remove_tree_reuse_dir_path:
+    .ascii "RECYCLE"
+    .byte 0
+remove_tree_reuse_file_path:
+    .ascii "RECYCLE/NEW.TXT"
+    .byte 0
 reuse_short_name:
     .ascii "REUSE   BIN"
 mkdir_keep_short_name:
@@ -829,6 +1019,12 @@ extension_payload:
     .fill 3488,1,0x5a
 out_of_space_probe:
     .fill 85,1,0x33
+remove_tree_old_payload:
+    .fill 700,1,0x6b
+remove_tree_short_payload:
+    .ascii "short"
+remove_tree_new_payload:
+    .ascii "NEW"
 
 .section .data,"aw",@progbits
 .align 8
@@ -848,3 +1044,5 @@ reuse_readback:
 .align 8
 mkdir_readback:
     .zero 16
+remove_tree_readback:
+    .zero 32

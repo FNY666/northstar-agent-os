@@ -63,6 +63,12 @@ user_b_image_start:
     cmpq $-13, %rax
     jne worker_rmdir_failed
 
+    movq $67, %rax
+    leaq worker_directory_path(%rip), %rdi
+    int $0x80
+    cmpq $-13, %rax
+    jne worker_remove_tree_failed
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80
@@ -106,6 +112,11 @@ worker_mkdir_failed:
 worker_rmdir_failed:
     movq $3, %rax
     movq $18, %rdi
+    int $0x80
+    jmp .
+worker_remove_tree_failed:
+    movq $3, %rax
+    movq $19, %rdi
     int $0x80
     jmp .
 

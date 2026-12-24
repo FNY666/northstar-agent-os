@@ -1128,6 +1128,39 @@ mod tests {
         set_fsinfo_at(disk, start + 1, free_count, next_free);
     }
 
+    fn remove_tree_fixture() -> SparseDisk {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, CLUSTERS - 5, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, CLUSTERS - 5, FAT32_FSINFO_UNKNOWN);
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume
+            .create_directories(&mut disk, "Tree😀/子目录")
+            .unwrap();
+        volume.create_file(&mut disk, "Tree😀/文档😀.TXT").unwrap();
+        let top_payload = (0..700)
+            .map(|index| (index * 31 + 9) as u8)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "Tree😀/文档😀.TXT", 0, &top_payload),
+            Ok(top_payload.len())
+        );
+        volume
+            .create_file(&mut disk, "Tree😀/子目录/NOTE.TXT")
+            .unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "Tree😀/子目录/NOTE.TXT", 0, b"nested data"),
+            Ok(11)
+        );
+        volume
+            .create_file(&mut disk, "Tree😀/子目录/A.TXT")
+            .unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "Tree😀/子目录/A.TXT", 0, b"short"),
+            Ok(5)
+        );
+        disk
+    }
+
     fn fat_entry_from_disk(disk: &SparseDisk, start: u32, copy: u32, cluster: u32) -> u32 {
         let byte_offset = cluster as usize * 4;
         let lba = start + RESERVED + copy * FAT_SECTORS + (byte_offset / SECTOR_SIZE) as u32;
@@ -1137,6 +1170,38 @@ mod tests {
                 .try_into()
                 .unwrap(),
         )
+    }
+
+    fn allocation_chain_from_disk(disk: &SparseDisk, start_cluster: u32) -> Vec<u32> {
+        let mut chain = Vec::new();
+        if start_cluster == 0 {
+            return chain;
+        }
+        let mut current = start_cluster;
+        while current >= 2 && current <= CLUSTERS + 1 && chain.len() < MAX_DIRECTORY_CLUSTERS {
+            assert!(!chain.contains(&current), "fixture chain contains a loop");
+            chain.push(current);
+            let next = fat_entry_from_disk(disk, 0, 0, current) & FAT32_ENTRY_MASK;
+            if next >= FAT32_EOC_MIN {
+                return chain;
+            }
+            current = next;
+        }
+        panic!("fixture chain is invalid or exceeds the test bound");
+    }
+
+    fn free_cluster_summary(disk: &SparseDisk) -> (u32, u32) {
+        let mut free_count = 0u32;
+        let mut first_free = FAT32_FSINFO_UNKNOWN;
+        for cluster in 2..=CLUSTERS + 1 {
+            if fat_entry_from_disk(disk, 0, 0, cluster) & FAT32_ENTRY_MASK == 0 {
+                free_count += 1;
+                if first_free == FAT32_FSINFO_UNKNOWN {
+                    first_free = cluster;
+                }
+            }
+        }
+        (free_count, first_free)
     }
 
     fn short_checksum(short: &[u8; 11]) -> u8 {
@@ -1171,6 +1236,33 @@ mod tests {
         entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
         entry[28..32].copy_from_slice(&size.to_le_bytes());
         entry
+    }
+
+    fn set_cluster_entry(
+        disk: &mut SparseDisk,
+        cluster: u32,
+        sectors_per_cluster: u32,
+        ordinal: usize,
+        entry: &[u8; 32],
+    ) {
+        let lba = DATA_START
+            + (cluster - 2) * sectors_per_cluster
+            + (ordinal / (SECTOR_SIZE / 32)) as u32;
+        let offset = (ordinal % (SECTOR_SIZE / 32)) * 32;
+        let mut sector = disk.sectors.get(&lba).copied().unwrap_or([0; SECTOR_SIZE]);
+        sector[offset..offset + 32].copy_from_slice(entry);
+        disk.sectors.insert(lba, sector);
+    }
+
+    fn disk_with_sectors_per_cluster(sectors_per_cluster: u8) -> SparseDisk {
+        let total_sectors = DATA_START + CLUSTERS * u32::from(sectors_per_cluster);
+        let mut disk = format_disk(0, total_sectors);
+        let mut boot = disk.sectors[&0];
+        boot[13] = sectors_per_cluster;
+        boot[32..36].copy_from_slice(&total_sectors.to_le_bytes());
+        disk.sectors.insert(0, boot);
+        disk.sector_count = total_sectors;
+        disk
     }
 
     fn expected_payload() -> Vec<u8> {
@@ -2667,6 +2759,470 @@ mod tests {
         );
         let root = fault.inner.sectors[&(DATA_START + ROOT_CLUSTER - 2)];
         assert_eq!(root[usize::from(entry.directory_offset)], 0xe5);
+    }
+
+    #[test]
+    fn remove_tree_deletes_nested_unicode_and_83_entries_reclaims_and_reuses_clusters() {
+        let mut disk = remove_tree_fixture();
+        let volume = Volume::mount(&mut disk).unwrap();
+        let tree = volume.resolve_path(&mut disk, "Tree😀").unwrap();
+        let top_file = volume.resolve_path(&mut disk, "Tree😀/文档😀.TXT").unwrap();
+        let subtree = volume.resolve_path(&mut disk, "Tree😀/子目录").unwrap();
+        let nested_file = volume
+            .resolve_path(&mut disk, "Tree😀/子目录/NOTE.TXT")
+            .unwrap();
+        let short_file = volume
+            .resolve_path(&mut disk, "Tree😀/子目录/A.TXT")
+            .unwrap();
+        let mut payload = vec![0; 720];
+        let expected_top: Vec<u8> = (0..700).map(|index| (index * 31 + 9) as u8).collect();
+        assert_eq!(
+            volume.read_file(&mut disk, "Tree😀/文档😀.TXT", &mut payload),
+            Ok(700)
+        );
+        assert_eq!(&payload[..700], expected_top.as_slice());
+
+        let mut released = Vec::new();
+        for directory in [tree, subtree] {
+            released.extend(allocation_chain_from_disk(&disk, directory.start_cluster));
+        }
+        for file in [top_file, nested_file, short_file] {
+            released.extend(allocation_chain_from_disk(&disk, file.start_cluster));
+        }
+        assert_eq!(released.len(), 6);
+        assert_eq!(
+            released
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            6
+        );
+
+        let before_nonempty_rmdir = disk.sectors.clone();
+        assert_eq!(
+            volume.remove_directory(&mut disk, "Tree😀"),
+            Err(Error::DirectoryNotEmpty)
+        );
+        assert_eq!(disk.sectors, before_nonempty_rmdir);
+
+        let lowest_released = *released.iter().min().unwrap();
+        volume.remove_tree(&mut disk, "Tree😀").unwrap();
+        for path in [
+            "Tree😀",
+            "Tree😀/文档😀.TXT",
+            "Tree😀/子目录",
+            "Tree😀/子目录/NOTE.TXT",
+            "Tree😀/子目录/A.TXT",
+        ] {
+            assert_eq!(volume.stat_path(&mut disk, path), Err(Error::FileNotFound));
+        }
+        assert!(volume.stat_path(&mut disk, "FILE~1.TXT").is_ok());
+        assert!(volume.stat_path(&mut disk, "NESTED~1").is_ok());
+        for cluster in &released {
+            for copy in 0..FAT_COUNT {
+                assert_eq!(
+                    fat_entry_from_disk(&disk, 0, copy, *cluster) & FAT32_ENTRY_MASK,
+                    0,
+                    "cluster {cluster} must be free in FAT copy {copy}"
+                );
+            }
+        }
+        let (free_count, first_free) = free_cluster_summary(&disk);
+        for lba in [1, 7] {
+            let fsinfo = disk.sectors[&lba];
+            assert_eq!(read_u32(&fsinfo, 488), free_count);
+            assert_eq!(read_u32(&fsinfo, 492), first_free);
+        }
+
+        volume.create_directories(&mut disk, "REUSE😀").unwrap();
+        let reuse = volume.resolve_path(&mut disk, "REUSE😀").unwrap();
+        assert_eq!(reuse.start_cluster, lowest_released);
+        volume.create_file(&mut disk, "REUSE😀/NEW.TXT").unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "REUSE😀/NEW.TXT", 0, b"new"),
+            Ok(3)
+        );
+        let mut output = [0xa5; 32];
+        assert_eq!(
+            volume.read_file(&mut disk, "REUSE😀/NEW.TXT", &mut output),
+            Ok(3)
+        );
+        assert_eq!(&output[..3], b"new");
+        assert_eq!(&output[3..], &[0xa5; 29]);
+
+        volume.create_directories(&mut disk, "Empty😀").unwrap();
+        volume.remove_tree(&mut disk, "Empty😀").unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, "Empty😀"),
+            Err(Error::FileNotFound)
+        );
+    }
+
+    #[test]
+    fn remove_tree_refuses_root_dot_file_readonly_and_reserved_attribute_targets() {
+        let mut disk = remove_tree_fixture();
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_directories(&mut disk, "LOCKED").unwrap();
+        let locked = volume.resolve_path(&mut disk, "LOCKED").unwrap();
+        let offset = usize::from(locked.directory_offset);
+        let mut parent = disk.sectors[&locked.directory_lba];
+        parent[offset + 11] |= 0x01;
+        disk.sectors.insert(locked.directory_lba, parent);
+        let original = disk.sectors.clone();
+
+        for path in ["", "/", ".", "..", "Tree😀/.", "Tree😀/.."] {
+            assert_eq!(
+                volume.remove_tree(&mut disk, path),
+                Err(Error::InvalidPath),
+                "path {path:?} must not name a removable directory"
+            );
+        }
+        assert_eq!(
+            volume.remove_tree(&mut disk, "FILE~1.TXT"),
+            Err(Error::NotDirectory)
+        );
+        assert_eq!(
+            volume.remove_tree(&mut disk, "LOCKED"),
+            Err(Error::ReadOnly)
+        );
+        assert_eq!(disk.sectors, original);
+        let mut parent = disk.sectors[&locked.directory_lba];
+        parent[offset + 11] &= !0x01;
+        parent[offset + 11] |= 0x80;
+        disk.sectors.insert(locked.directory_lba, parent);
+        let reserved_attribute_image = disk.sectors.clone();
+        assert_eq!(
+            volume.remove_tree(&mut disk, "LOCKED"),
+            Err(Error::UnsupportedOperation)
+        );
+        assert_eq!(disk.sectors, reserved_attribute_image);
+    }
+
+    #[test]
+    fn remove_tree_rejects_malformed_vfat_loops_mirrors_and_crosslinks_before_writes() {
+        for corruption in [
+            "lfn_checksum",
+            "dot",
+            "directory_loop",
+            "file_loop",
+            "mirror",
+            "internal_crosslink",
+            "external_reference",
+            "fat_predecessor",
+        ] {
+            let mut disk = remove_tree_fixture();
+            let volume = Volume::mount(&mut disk).unwrap();
+            let target = volume.resolve_path(&mut disk, "Tree😀").unwrap();
+            let subdirectory = volume.resolve_path(&mut disk, "Tree😀/子目录").unwrap();
+            let top_file = volume.resolve_path(&mut disk, "Tree😀/文档😀.TXT").unwrap();
+            let nested_short_file = volume
+                .resolve_path(&mut disk, "Tree😀/子目录/A.TXT")
+                .unwrap();
+            let expected = match corruption {
+                "lfn_checksum" => {
+                    let lfn_offset = usize::from(top_file.directory_offset) - 32;
+                    let mut sector = disk.sectors[&top_file.directory_lba];
+                    sector[lfn_offset + 13] ^= 1;
+                    disk.sectors.insert(top_file.directory_lba, sector);
+                    Error::UnsupportedOperation
+                }
+                "dot" => {
+                    let lba = DATA_START + target.start_cluster - 2;
+                    let mut sector = disk.sectors[&lba];
+                    sector[26..28].copy_from_slice(&0u16.to_le_bytes());
+                    disk.sectors.insert(lba, sector);
+                    Error::UnsupportedOperation
+                }
+                "directory_loop" => {
+                    set_fat_entry(
+                        &mut disk,
+                        0,
+                        subdirectory.start_cluster,
+                        subdirectory.start_cluster,
+                    );
+                    Error::ClusterLoop
+                }
+                "file_loop" => {
+                    let chain = allocation_chain_from_disk(&disk, top_file.start_cluster);
+                    assert_eq!(chain.len(), 2);
+                    set_fat_entry(&mut disk, 0, chain[1], chain[0]);
+                    Error::ClusterLoop
+                }
+                "mirror" => {
+                    set_fat_entry_copy(
+                        &mut disk,
+                        0,
+                        1,
+                        subdirectory.start_cluster,
+                        subdirectory.start_cluster + 1,
+                    );
+                    Error::InvalidFatTable
+                }
+                "internal_crosslink" => {
+                    let mut sector = disk.sectors[&nested_short_file.directory_lba];
+                    let offset = usize::from(nested_short_file.directory_offset);
+                    sector[offset + 20..offset + 22]
+                        .copy_from_slice(&((top_file.start_cluster >> 16) as u16).to_le_bytes());
+                    sector[offset + 26..offset + 28]
+                        .copy_from_slice(&(top_file.start_cluster as u16).to_le_bytes());
+                    disk.sectors.insert(nested_short_file.directory_lba, sector);
+                    Error::CrossLinked
+                }
+                "external_reference" => {
+                    let lba = DATA_START + ROOT_CLUSTER - 2;
+                    let mut sector = disk.sectors[&lba];
+                    sector[32 + 20..32 + 22]
+                        .copy_from_slice(&((top_file.start_cluster >> 16) as u16).to_le_bytes());
+                    sector[32 + 26..32 + 28]
+                        .copy_from_slice(&(top_file.start_cluster as u16).to_le_bytes());
+                    disk.sectors.insert(lba, sector);
+                    Error::CrossLinked
+                }
+                "fat_predecessor" => {
+                    set_fat_entry(&mut disk, 0, 13, target.start_cluster);
+                    Error::CrossLinked
+                }
+                _ => unreachable!(),
+            };
+            let original = disk.sectors.clone();
+            assert_eq!(
+                volume.remove_tree(&mut disk, "Tree😀"),
+                Err(expected),
+                "unexpected result for {corruption}"
+            );
+            assert_eq!(
+                disk.sectors, original,
+                "{corruption} rejection wrote metadata"
+            );
+        }
+    }
+
+    #[test]
+    fn remove_tree_enforces_node_depth_and_total_cluster_bounds_without_writes() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let root_lba = DATA_START + ROOT_CLUSTER - 2;
+        let mut root = disk.sectors[&root_lba];
+        root[96..128].copy_from_slice(&dir_entry(b"DEEP       ", 0x10, 20, 0));
+        disk.sectors.insert(root_lba, root);
+        for index in 0..18u32 {
+            let cluster = 20 + index;
+            set_fat_entry(&mut disk, 0, cluster, FAT32_ENTRY_MASK);
+            set_cluster_entry(
+                &mut disk,
+                cluster,
+                1,
+                0,
+                &dir_entry(b".          ", 0x10, cluster, 0),
+            );
+            set_cluster_entry(
+                &mut disk,
+                cluster,
+                1,
+                1,
+                &dir_entry(
+                    b"..         ",
+                    0x10,
+                    if index == 0 { 0 } else { cluster - 1 },
+                    0,
+                ),
+            );
+            if index != 17 {
+                let name = format!("D{:07}", index);
+                let mut alias = [b' '; 11];
+                alias[..8].copy_from_slice(name.as_bytes());
+                set_cluster_entry(
+                    &mut disk,
+                    cluster,
+                    1,
+                    2,
+                    &dir_entry(&alias, 0x10, cluster + 1, 0),
+                );
+            }
+        }
+        let original = disk.sectors.clone();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(
+            volume.remove_tree(&mut disk, "DEEP"),
+            Err(Error::DirectoryTooLarge),
+            "depth beyond 16 must be rejected"
+        );
+        assert_eq!(disk.sectors, original);
+
+        let mut disk = disk_with_sectors_per_cluster(16);
+        let root_lba = DATA_START + ROOT_CLUSTER - 2;
+        let mut root = disk.sectors[&root_lba];
+        root[96..128].copy_from_slice(&dir_entry(b"TREE       ", 0x10, 20, 0));
+        disk.sectors.insert(root_lba, root);
+        set_fat_entry(&mut disk, 0, 20, 21);
+        set_fat_entry(&mut disk, 0, 21, FAT32_ENTRY_MASK);
+        set_cluster_entry(
+            &mut disk,
+            20,
+            16,
+            0,
+            &dir_entry(b".          ", 0x10, 20, 0),
+        );
+        set_cluster_entry(&mut disk, 20, 16, 1, &dir_entry(b"..         ", 0x10, 0, 0));
+        for child in 0..256usize {
+            let (cluster, ordinal) = if child < 254 {
+                (20, child + 2)
+            } else {
+                (21, child - 254)
+            };
+            let base = format!("F{:07}", child);
+            let mut alias = [b' '; 11];
+            alias[..8].copy_from_slice(base.as_bytes());
+            alias[8..].copy_from_slice(b"TXT");
+            set_cluster_entry(
+                &mut disk,
+                cluster,
+                16,
+                ordinal,
+                &dir_entry(&alias, 0x20, 0, 0),
+            );
+        }
+        let original = disk.sectors.clone();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(
+            volume.remove_tree(&mut disk, "TREE"),
+            Err(Error::DirectoryTooLarge),
+            "more than 256 nodes must be rejected"
+        );
+        assert_eq!(disk.sectors, original);
+
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let root_lba = DATA_START + ROOT_CLUSTER - 2;
+        let mut root = disk.sectors[&root_lba];
+        root[96..128].copy_from_slice(&dir_entry(b"TREE       ", 0x10, 20, 0));
+        disk.sectors.insert(root_lba, root);
+        for cluster in 20..=275u32 {
+            set_fat_entry(
+                &mut disk,
+                0,
+                cluster,
+                if cluster == 275 {
+                    FAT32_ENTRY_MASK
+                } else {
+                    cluster + 1
+                },
+            );
+        }
+        for cluster in 276..=531u32 {
+            set_fat_entry(
+                &mut disk,
+                0,
+                cluster,
+                if cluster == 531 {
+                    FAT32_ENTRY_MASK
+                } else {
+                    cluster + 1
+                },
+            );
+        }
+        set_fat_entry(&mut disk, 0, 532, FAT32_ENTRY_MASK);
+        set_cluster_entry(&mut disk, 20, 1, 0, &dir_entry(b".          ", 0x10, 20, 0));
+        set_cluster_entry(&mut disk, 20, 1, 1, &dir_entry(b"..         ", 0x10, 0, 0));
+        set_cluster_entry(
+            &mut disk,
+            20,
+            1,
+            2,
+            &dir_entry(b"SUB        ", 0x10, 276, 0),
+        );
+        set_cluster_entry(
+            &mut disk,
+            276,
+            1,
+            0,
+            &dir_entry(b".          ", 0x10, 276, 0),
+        );
+        set_cluster_entry(
+            &mut disk,
+            276,
+            1,
+            1,
+            &dir_entry(b"..         ", 0x10, 20, 0),
+        );
+        set_cluster_entry(
+            &mut disk,
+            276,
+            1,
+            2,
+            &dir_entry(b"FILE    BIN", 0x20, 532, 1),
+        );
+        let original = disk.sectors.clone();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(
+            volume.remove_tree(&mut disk, "TREE"),
+            Err(Error::DirectoryTooLarge),
+            "513 owned clusters must be rejected"
+        );
+        assert_eq!(disk.sectors, original);
+    }
+
+    #[test]
+    fn remove_tree_rolls_back_every_mutation_write_before_and_after_and_fails_closed() {
+        let base = remove_tree_fixture();
+        let original = base.sectors.clone();
+        let mut lookup_disk = base.clone();
+        let lookup_volume = Volume::mount(&mut lookup_disk).unwrap();
+        let target = lookup_volume
+            .resolve_path(&mut lookup_disk, "Tree😀")
+            .unwrap();
+        let long_name_offset = usize::from(target.directory_offset) - 32;
+        let short_name_offset = usize::from(target.directory_offset);
+        let mut successful = FaultDisk::new(base.clone());
+        let volume = Volume::mount(&mut successful).unwrap();
+        volume.remove_tree(&mut successful, "Tree😀").unwrap();
+        let write_count = successful.writes;
+        assert!(write_count >= 15 && write_count < 64);
+
+        for after in [false, true] {
+            for failure in 1..=write_count {
+                let mut fault = FaultDisk::new(base.clone());
+                if after {
+                    fault.fail_after(&[failure]);
+                } else {
+                    fault.fail_before(&[failure]);
+                }
+                let volume = Volume::mount(&mut fault).unwrap();
+                assert!(
+                    volume.remove_tree(&mut fault, "Tree😀").is_err(),
+                    "write {failure} should fail (after={after})"
+                );
+                assert_eq!(
+                    fault.inner.sectors, original,
+                    "remove-tree rollback failed for write {failure} (after={after})"
+                );
+                assert!(volume
+                    .stat_path(&mut fault, "Tree😀/子目录/NOTE.TXT")
+                    .is_ok());
+            }
+        }
+
+        let mut fault = FaultDisk::new(base);
+        fault.fail_after(&[2]);
+        fault.fail_before(&(3..=63).collect::<Vec<_>>());
+        let volume = Volume::mount(&mut fault).unwrap();
+        assert_eq!(
+            volume.remove_tree(&mut fault, "Tree😀"),
+            Err(Error::PartialCopy)
+        );
+        assert_eq!(
+            volume.stat_path(&mut fault, "Tree😀"),
+            Err(Error::FileNotFound),
+            "the root name must stay hidden when rollback cannot be verified"
+        );
+        let root = fault.inner.sectors[&(DATA_START + ROOT_CLUSTER - 2)];
+        assert_eq!(
+            root[long_name_offset], 0xe5,
+            "the tree's VFAT name remains hidden"
+        );
+        assert_eq!(
+            root[short_name_offset], 0xe5,
+            "the tree's short alias remains hidden"
+        );
     }
 
     #[test]

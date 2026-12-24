@@ -4,6 +4,10 @@ const MAX_WRITE_SECTORS: usize = (MAX_WRITE_BYTES + SECTOR_SIZE - 1) / SECTOR_SI
 const MAX_UNLINK_DIRECTORIES: usize = 256;
 const MAX_UNLINK_DIRECTORY_CLUSTERS: usize = 512;
 const MAX_UNLINK_SCAN_ENTRIES: usize = MAX_DIRECTORY_ENTRIES;
+const MAX_REMOVE_TREE_NODES: usize = 256;
+const MAX_REMOVE_TREE_CLUSTERS: usize = 512;
+const MAX_REMOVE_TREE_DEPTH: usize = 16;
+const MAX_REMOVE_TREE_SCAN_ENTRIES: usize = MAX_DIRECTORY_ENTRIES;
 const FAT32_EOC: u32 = FAT32_ENTRY_MASK;
 
 #[derive(Clone, Copy)]
@@ -31,6 +35,27 @@ impl FsInfoSectorSnapshot {
 struct FsInfoSnapshot {
     sectors: [FsInfoSectorSnapshot; 2],
     count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RemoveTreeNode {
+    entry: Entry,
+    depth: usize,
+}
+
+impl RemoveTreeNode {
+    const EMPTY: Self = Self {
+        entry: Entry {
+            start_cluster: 0,
+            size: 0,
+            attributes: 0,
+            short_name: [0; 11],
+            parent_cluster: 0,
+            directory_lba: 0,
+            directory_offset: 0,
+        },
+        depth: 0,
+    };
 }
 
 impl Volume {
@@ -231,6 +256,448 @@ impl Volume {
             }
         }
         Ok(())
+    }
+
+    /// Remove a directory and its complete bounded subtree. All entries, VFAT sequences,
+    /// cluster chains, and volume-wide references are checked before the first write. The
+    /// requested parent entry is hidden first; on an uncertain rollback it stays hidden so
+    /// no visible name can reach a cluster that may already have been released.
+    #[inline(never)]
+    pub fn remove_tree<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (components, count) = long_path::<D::Error>(path)?;
+        let name = core::str::from_utf8(components[count - 1].as_slice())
+            .map_err(|_| Error::InvalidPath)?;
+        if name == "." || name == ".." {
+            return Err(Error::InvalidPath);
+        }
+        let (parent_path, _) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = self.resolve_directory(device, parent_path)?;
+        self.validate_vfat_directory(device, parent)?;
+        let (target, lfn_slots, lfn_count) =
+            self.find_entry_for_unlink(device, parent, &components[count - 1])?;
+        if target.attributes & 0x10 == 0 {
+            return Err(Error::NotDirectory);
+        }
+        if target.attributes & 0x01 != 0 {
+            return Err(Error::ReadOnly);
+        }
+        if target.attributes & 0x08 != 0 || target.attributes & 0xc0 != 0 || target.size != 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+        if target.short_name == *b".          " || target.short_name == *b"..         " {
+            return Err(Error::InvalidPath);
+        }
+        if target.start_cluster == self.root_cluster {
+            return Err(Error::InvalidPath);
+        }
+        if target.start_cluster < 2 || target.start_cluster > self.max_cluster() {
+            return Err(Error::InvalidStartCluster);
+        }
+
+        let mut nodes = [RemoveTreeNode::EMPTY; MAX_REMOVE_TREE_NODES];
+        nodes[0] = RemoveTreeNode {
+            entry: target,
+            depth: 0,
+        };
+        let mut node_count = 1usize;
+        let mut clusters = [0u32; MAX_REMOVE_TREE_CLUSTERS];
+        let mut old_values = [0u32; MAX_REMOVE_TREE_CLUSTERS];
+        let mut cluster_count = 0usize;
+        let mut scanned_entries = 0usize;
+        let mut cursor = 0usize;
+        while cursor < node_count {
+            let node = nodes[cursor];
+            cursor += 1;
+            if node.entry.attributes & 0x10 == 0 {
+                let (chain, chain_count) = self.read_complete_file_chain(device, node.entry)?;
+                let cluster_bytes = self
+                    .sectors_per_cluster
+                    .checked_mul(SECTOR_SIZE as u32)
+                    .ok_or(Error::InvalidGeometry)?;
+                let needed = usize::try_from(
+                    node.entry
+                        .size
+                        .checked_add(cluster_bytes - 1)
+                        .ok_or(Error::FileTooLarge)?
+                        / cluster_bytes,
+                )
+                .map_err(|_| Error::FileTooLarge)?;
+                if chain_count < needed {
+                    return Err(Error::ChainTooShort);
+                }
+                self.append_remove_tree_clusters(
+                    device,
+                    &chain[..chain_count],
+                    &mut clusters,
+                    &mut old_values,
+                    &mut cluster_count,
+                )?;
+                continue;
+            }
+
+            let (chain, chain_count, _) = self.directory_chain(device, node.entry.start_cluster)?;
+            self.append_remove_tree_clusters(
+                device,
+                &chain[..chain_count],
+                &mut clusters,
+                &mut old_values,
+                &mut cluster_count,
+            )?;
+            self.collect_remove_tree_directory(
+                device,
+                node,
+                &chain[..chain_count],
+                &mut nodes,
+                &mut node_count,
+                &mut scanned_entries,
+            )?;
+        }
+
+        self.ensure_unlink_references(device, target, &clusters[..cluster_count])?;
+        let fs_info = self.read_valid_fsinfo(device)?;
+        let (directory, directory_count) =
+            self.mark_entry_deleted(device, target, &lfn_slots[..lfn_count])?;
+
+        for index in 0..cluster_count {
+            if let Err(error) = self.set_fat_entry_all(device, clusters[index], 0) {
+                return Err(self.rollback_remove_tree(
+                    device,
+                    &clusters[..=index],
+                    &old_values[..=index],
+                    &directory,
+                    directory_count,
+                    target.directory_lba,
+                    fs_info,
+                    false,
+                    error,
+                ));
+            }
+        }
+
+        if let Some(snapshot) = fs_info {
+            let free = match self.scan_free_clusters(device, 1) {
+                Ok(free) => free,
+                Err(error) => {
+                    return Err(self.rollback_remove_tree(
+                        device,
+                        &clusters[..cluster_count],
+                        &old_values[..cluster_count],
+                        &directory,
+                        directory_count,
+                        target.directory_lba,
+                        fs_info,
+                        false,
+                        error,
+                    ));
+                }
+            };
+            if let Err(error) =
+                self.update_fsinfo(device, snapshot, free.free_count, free.clusters[0])
+            {
+                return Err(self.rollback_remove_tree(
+                    device,
+                    &clusters[..cluster_count],
+                    &old_values[..cluster_count],
+                    &directory,
+                    directory_count,
+                    target.directory_lba,
+                    fs_info,
+                    true,
+                    error,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_vfat_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: u32,
+    ) -> Result<(), Error<D::Error>> {
+        let (chain, chain_count, _) = self.directory_chain(device, directory)?;
+        let mut state = LfnState::EMPTY;
+        let mut pending_lfn = false;
+        let mut scanned = 0usize;
+        let mut end_seen = false;
+        for &cluster in &chain[..chain_count] {
+            for sector_index in 0..self.sectors_per_cluster {
+                let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_absolute(device, lba, &mut sector)?;
+                for record in sector.chunks_exact(32) {
+                    if end_seen {
+                        break;
+                    }
+                    if scanned == MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    scanned += 1;
+                    if record[0] == 0 {
+                        if pending_lfn {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        end_seen = true;
+                        break;
+                    }
+                    if record[0] == 0xe5 {
+                        if pending_lfn {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        state.reset();
+                        continue;
+                    }
+                    if record[11] == 0x0f {
+                        pending_lfn = true;
+                        state.push(record);
+                        continue;
+                    }
+                    let alias: [u8; 11] = record[..11]
+                        .try_into()
+                        .map_err(|_| Error::InvalidGeometry)?;
+                    if pending_lfn && state.decode(&alias).is_none() {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    pending_lfn = false;
+                    state.reset();
+                }
+                if end_seen {
+                    break;
+                }
+            }
+            if end_seen {
+                break;
+            }
+        }
+        if pending_lfn {
+            return Err(Error::UnsupportedOperation);
+        }
+        Ok(())
+    }
+
+    fn append_remove_tree_clusters<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        chain: &[u32],
+        clusters: &mut [u32; MAX_REMOVE_TREE_CLUSTERS],
+        old_values: &mut [u32; MAX_REMOVE_TREE_CLUSTERS],
+        cluster_count: &mut usize,
+    ) -> Result<(), Error<D::Error>> {
+        for &cluster in chain {
+            if clusters[..*cluster_count].contains(&cluster) {
+                return Err(Error::CrossLinked);
+            }
+            if *cluster_count == clusters.len() {
+                return Err(Error::DirectoryTooLarge);
+            }
+            clusters[*cluster_count] = cluster;
+            old_values[*cluster_count] = self.fat_entry(device, cluster)?;
+            *cluster_count += 1;
+        }
+        Ok(())
+    }
+
+    fn collect_remove_tree_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        node: RemoveTreeNode,
+        chain: &[u32],
+        nodes: &mut [RemoveTreeNode; MAX_REMOVE_TREE_NODES],
+        node_count: &mut usize,
+        scanned_entries: &mut usize,
+    ) -> Result<(), Error<D::Error>> {
+        let expected_parent = if node.entry.parent_cluster == self.root_cluster {
+            0
+        } else {
+            node.entry.parent_cluster
+        };
+        let mut dots_seen = 0usize;
+        let mut state = LfnState::EMPTY;
+        let mut pending_lfn = false;
+        let mut end_seen = false;
+        for &cluster in chain {
+            for sector_index in 0..self.sectors_per_cluster {
+                let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_absolute(device, lba, &mut sector)?;
+                for (slot, record) in sector.chunks_exact(32).enumerate() {
+                    if end_seen {
+                        break;
+                    }
+                    if *scanned_entries == MAX_REMOVE_TREE_SCAN_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    *scanned_entries += 1;
+                    if record[0] == 0 {
+                        if pending_lfn || dots_seen != 2 {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        end_seen = true;
+                        break;
+                    }
+                    if record[0] == 0xe5 {
+                        if pending_lfn || dots_seen < 2 {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        state.reset();
+                        continue;
+                    }
+                    if record[11] == 0x0f {
+                        if dots_seen < 2 {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        pending_lfn = true;
+                        state.push(record);
+                        continue;
+                    }
+                    let alias: [u8; 11] = record[..11]
+                        .try_into()
+                        .map_err(|_| Error::InvalidGeometry)?;
+                    if pending_lfn && state.decode(&alias).is_none() {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    pending_lfn = false;
+                    state.reset();
+                    let high = read_u16(record, 20);
+                    if high & 0xf000 != 0 {
+                        return Err(Error::InvalidStartCluster);
+                    }
+                    let start_cluster = (u32::from(high) << 16) | u32::from(read_u16(record, 26));
+                    let size = read_u32(record, 28);
+                    if dots_seen < 2 {
+                        let expected_name = if dots_seen == 0 {
+                            *b".          "
+                        } else {
+                            *b"..         "
+                        };
+                        let expected_cluster = if dots_seen == 0 {
+                            node.entry.start_cluster
+                        } else {
+                            expected_parent
+                        };
+                        let parent_matches = dots_seen != 1
+                            || start_cluster == expected_cluster
+                            || (node.entry.parent_cluster == self.root_cluster
+                                && start_cluster == self.root_cluster);
+                        if alias != expected_name
+                            || record[11] != 0x10
+                            || size != 0
+                            || !parent_matches
+                            || (dots_seen == 0 && start_cluster != expected_cluster)
+                        {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        dots_seen += 1;
+                        continue;
+                    }
+                    if alias == *b".          " || alias == *b"..         " {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    let attributes = record[11];
+                    if attributes & 0x08 != 0 || attributes & 0xc0 != 0 {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    if attributes & 0x01 != 0 {
+                        return Err(Error::ReadOnly);
+                    }
+                    let offset = u16::try_from(slot * 32).map_err(|_| Error::InvalidGeometry)?;
+                    let child = Entry {
+                        start_cluster,
+                        size,
+                        attributes,
+                        short_name: alias,
+                        parent_cluster: node.entry.start_cluster,
+                        directory_lba: lba,
+                        directory_offset: offset,
+                    };
+                    if attributes & 0x10 != 0 {
+                        if size != 0 || start_cluster < 2 || start_cluster > self.max_cluster() {
+                            return Err(Error::InvalidStartCluster);
+                        }
+                    } else if start_cluster == 0 && size != 0 {
+                        return Err(Error::InvalidStartCluster);
+                    }
+                    let depth = node.depth.checked_add(1).ok_or(Error::DirectoryTooLarge)?;
+                    if depth > MAX_REMOVE_TREE_DEPTH || *node_count == nodes.len() {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    nodes[*node_count] = RemoveTreeNode {
+                        entry: child,
+                        depth,
+                    };
+                    *node_count += 1;
+                }
+                if end_seen {
+                    break;
+                }
+            }
+            if end_seen {
+                break;
+            }
+        }
+        if pending_lfn || dots_seen != 2 {
+            return Err(Error::UnsupportedOperation);
+        }
+        Ok(())
+    }
+
+    fn rollback_remove_tree<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        clusters: &[u32],
+        old_values: &[u32],
+        directory: &[DirectoryPatch; MAX_DIRECTORY_PATCHES],
+        directory_count: usize,
+        target_lba: u32,
+        fs_info: Option<FsInfoSnapshot>,
+        restore_fsinfo: bool,
+        error: Error<D::Error>,
+    ) -> Error<D::Error> {
+        let fsinfo_restored = if restore_fsinfo {
+            fs_info.map_or(true, |snapshot| self.restore_fsinfo(device, snapshot))
+        } else {
+            true
+        };
+        let clusters_restored = self.restore_file_chain(device, clusters, old_values);
+        let directory_restored = fsinfo_restored
+            && clusters_restored
+            && self.restore_remove_tree_directory(device, directory, directory_count, target_lba);
+        if fsinfo_restored && clusters_restored && directory_restored {
+            error
+        } else {
+            Error::PartialCopy
+        }
+    }
+
+    fn restore_remove_tree_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        patches: &[DirectoryPatch; MAX_DIRECTORY_PATCHES],
+        patch_count: usize,
+        target_lba: u32,
+    ) -> bool {
+        let Some(target_index) = patches[..patch_count]
+            .iter()
+            .position(|patch| patch.lba == target_lba)
+        else {
+            return false;
+        };
+        for index in (0..patch_count).rev() {
+            if index != target_index
+                && !self.restore_sector(device, patches[index].lba, &patches[index].original)
+            {
+                return false;
+            }
+        }
+        self.restore_sector(
+            device,
+            patches[target_index].lba,
+            &patches[target_index].original,
+        )
     }
 
     /// Create every missing directory in a bounded UTF-8 path. Existing directories are
