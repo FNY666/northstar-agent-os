@@ -126,6 +126,9 @@ fat_values = {
     6: 0x0FFFFFFF,
     ROOT_CLUSTER: 0x0FFFFFFF,
 }
+# Force the allocator to skip occupied clusters between each free cluster it needs.
+for cluster in (8, 10, 12, 14, 16, 18, 20):
+    fat_values[cluster] = 0x0FFFFFFF
 for cluster, value in fat_values.items():
     # Reserved high bits are set intentionally; FAT32 readers must mask them.
     struct.pack_into("<I", fat, cluster * 4, 0xA0000000 | value)
@@ -134,6 +137,18 @@ for copy in range(FAT_COUNT):
     for sector_index in range(FAT_SECTORS):
         start = sector_index * SECTOR
         write_sector(first_lba + sector_index, bytes(fat[start:start + SECTOR]))
+
+# Reserved high bits differ by mirror and must survive each allocated link update.
+with image_path.open("r+b") as image:
+    for copy, high_bits in enumerate((0xA0000000, 0xB0000000)):
+        for cluster in (9, 11, 13, 15, 17, 19, 21):
+            byte_offset = cluster * 4
+            lba = VOLUME_START + RESERVED + copy * FAT_SECTORS + byte_offset // SECTOR
+            image.seek(lba * SECTOR)
+            sector = bytearray(image.read(SECTOR))
+            struct.pack_into("<I", sector, byte_offset % SECTOR, high_bits)
+            image.seek(lba * SECTOR)
+            image.write(sector)
 
 
 def short_checksum(alias: bytes) -> int:
@@ -192,6 +207,9 @@ write_sector(VOLUME_START + DATA_START + 6 - 2, bytes(child))
 content = bytes(((index * 17 + 3) & 0xFF) for index in range(700))
 write_sector(VOLUME_START + DATA_START + 3 - 2, content[:SECTOR])
 write_sector(VOLUME_START + DATA_START + 4 - 2, content[SECTOR:] + bytes(SECTOR - (len(content) - SECTOR)))
+for index, cluster in enumerate((9, 11, 13, 15, 17, 19, 21)):
+    pattern = bytes([0x90 + index]) * SECTOR
+    write_sector(VOLUME_START + DATA_START + cluster - 2, pattern)
 print(f"FAT32 test disk: {image_path} sectors={DEVICE_SECTORS} partition_lba={VOLUME_START} clusters={CLUSTERS}")
 PY
 
@@ -262,9 +280,41 @@ for lba in (2048 + 1, 2048 + 7):
         struct.unpack_from("<I", sector, 508)[0],
     )
     values = (struct.unpack_from("<I", sector, 488)[0], struct.unpack_from("<I", sector, 492)[0])
-    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_517, 10):
+    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_505, 22):
         raise SystemExit(f"FAT32 FSInfo copy at LBA {lba} is incorrect: signatures={signatures!r} values={values!r}")
-print("FAT32 primary and backup FSInfo copies updated consistently")
+
+VOLUME_START = 2048
+RESERVED = 32
+FAT_SECTORS = 513
+DATA_START = RESERVED + 2 * FAT_SECTORS
+ROOT_CLUSTER = 7
+chain = (9, 11, 13, 15, 17, 19, 21)
+for copy, high_bits in enumerate((0xA0000000, 0xB0000000)):
+    fat_start = VOLUME_START + RESERVED + copy * FAT_SECTORS
+    for index, cluster in enumerate(chain):
+        entry = struct.unpack_from("<I", image, (fat_start * 512) + cluster * 4)[0]
+        expected_next = chain[index + 1] if index + 1 < len(chain) else 0x0FFFFFFF
+        if entry & 0xF0000000 != high_bits or entry & 0x0FFFFFFF != expected_next:
+            raise SystemExit(f"FAT copy {copy} cluster {cluster} has an incorrect value: 0x{entry:08x}")
+
+root_lba = VOLUME_START + DATA_START + ROOT_CLUSTER - 2
+root = image[root_lba * 512:(root_lba + 1) * 512]
+file_entry = root[5 * 32:6 * 32]
+if file_entry[:11] != b"ABI-DATABIN" or struct.unpack_from("<I", file_entry, 28)[0] != 3500:
+    raise SystemExit(f"fragmented file directory entry is incorrect: {file_entry[:32]!r}")
+start_cluster = (struct.unpack_from("<H", file_entry, 20)[0] << 16) | struct.unpack_from("<H", file_entry, 26)[0]
+if start_cluster != chain[0]:
+    raise SystemExit(f"fragmented file starts at cluster {start_cluster}, expected {chain[0]}")
+file_data = b"".join(
+    image[(VOLUME_START + DATA_START + cluster - 2) * 512:(VOLUME_START + DATA_START + cluster - 1) * 512]
+    for cluster in chain
+)
+expected_data = b"FAT32-REBOOT" + b"\x5a" * 3488
+if file_data[:3500] != expected_data:
+    raise SystemExit("fragmented file contents do not match the ABI write/readback payload")
+if file_data[3500:3584] != bytes([0x96]) * 84:
+    raise SystemExit("partial-sector growth did not preserve the final sector tail")
+print("FAT32 fragmented chain, mirror high bits, partial-sector data, and both FSInfo copies verified")
 PY
 
   SERIAL_SECOND="$BUILD_DIR/fat32-user-abi-second-boot.serial"
@@ -308,6 +358,127 @@ PY
     echo "FAT32 disk image changed during the ABI persistence boot" >&2
     exit 1
   fi
+
+  for scenario in malformed nospace; do
+    CASE_DISK="$BUILD_DIR/fat32-$scenario.raw"
+    CASE_SERIAL="$BUILD_DIR/fat32-$scenario.serial"
+    cp "$DISK" "$CASE_DISK"
+    python3 - "$CASE_DISK" "$scenario" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+path = Path(sys.argv[1])
+scenario = sys.argv[2]
+image = bytearray(path.read_bytes())
+sector_size = 512
+volume_start = 2048
+reserved = 32
+fat_sectors = 513
+data_start = reserved + 2 * fat_sectors
+root_cluster = 7
+root_lba = volume_start + data_start + root_cluster - 2
+root_offset = root_lba * sector_size
+file_entry = image[root_offset + 5 * 32:root_offset + 6 * 32]
+if file_entry[:11] != b"ABI-DATABIN" or struct.unpack_from("<I", file_entry, 28)[0] != 3500:
+    raise SystemExit("failure-case fixture does not contain the persisted fragmented test file")
+
+if scenario == "malformed":
+    alias = b"MALFORM FLG"
+elif scenario == "nospace":
+    alias = b"NOSPACE FLG"
+else:
+    raise SystemExit(f"unknown failure-case scenario {scenario!r}")
+marker = bytearray(32)
+marker[:11] = alias
+marker[11] = 0x20
+image[root_offset + 6 * 32:root_offset + 7 * 32] = marker
+image[root_offset + 7 * 32] = 0
+
+fat_offsets = [
+    (volume_start + reserved + copy * fat_sectors) * sector_size
+    for copy in range(2)
+]
+def get_fat(copy: int, cluster: int) -> int:
+    return struct.unpack_from("<I", image, fat_offsets[copy] + cluster * 4)[0]
+
+def set_fat(copy: int, cluster: int, low_bits: int) -> None:
+    offset = fat_offsets[copy] + cluster * 4
+    old = struct.unpack_from("<I", image, offset)[0]
+    struct.pack_into("<I", image, offset, (old & 0xF0000000) | low_bits)
+
+if scenario == "malformed":
+    if get_fat(0, 19) & 0x0FFFFFFF != 21 or get_fat(1, 19) & 0x0FFFFFFF != 21:
+        raise SystemExit("fragmented test chain does not end in the expected cluster 21")
+    set_fat(0, 19, 9)
+    set_fat(1, 19, 9)
+else:
+    for cluster in range(2, 65_527):
+        primary = get_fat(0, cluster)
+        backup = get_fat(1, cluster)
+        if primary & 0x0FFFFFFF != backup & 0x0FFFFFFF:
+            raise SystemExit(f"FAT mirrors disagree at cluster {cluster} before ENOSPC fixture")
+        if primary & 0x0FFFFFFF == 0:
+            set_fat(0, cluster, 0x0FFFFFFF)
+            set_fat(1, cluster, 0x0FFFFFFF)
+    remaining_free = sum(get_fat(0, cluster) & 0x0FFFFFFF == 0 for cluster in range(2, 65_527))
+    if remaining_free:
+        raise SystemExit(f"ENOSPC fixture still has {remaining_free} free clusters")
+    for lba in (volume_start + 1, volume_start + 7):
+        offset = lba * sector_size
+        info = bytearray(image[offset:offset + sector_size])
+        if struct.unpack_from("<I", info, 0)[0] != 0x41615252 or struct.unpack_from("<I", info, 484)[0] != 0x61417272:
+            raise SystemExit(f"invalid FSInfo signatures at LBA {lba}")
+        struct.pack_into("<I", info, 488, 0)
+        struct.pack_into("<I", info, 492, 0xFFFFFFFF)
+        image[offset:offset + sector_size] = info
+
+path.write_bytes(image)
+print(f"Prepared {scenario} BIOS failure fixture: {path}")
+PY
+    BEFORE_CASE=$(sha256sum "$CASE_DISK" | awk '{print $1}')
+    set +e
+    timeout "$TIMEOUT" "$QEMU" \
+      -machine pc,accel=tcg \
+      -cpu max \
+      -m 64M \
+      -drive "file=$FLOPPY,format=raw,if=floppy" \
+      -drive "file=$CASE_DISK,format=raw,if=ide,index=0" \
+      -boot order=a \
+      -serial "file:$CASE_SERIAL" \
+      -monitor none \
+      -display none \
+      -no-reboot \
+      -no-shutdown \
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04
+    STATUS_CASE=$?
+    set -e
+    if [ "$STATUS_CASE" -ne 33 ]; then
+      cat "$CASE_SERIAL"
+      echo "FAT32 $scenario BIOS failure test exited with status $STATUS_CASE (expected 33)" >&2
+      exit 1
+    fi
+    for marker in \
+      'NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 root_writable=1' \
+      'NORTHSTAR_FAT32_USER_ABI_KERNEL_OK root_exit=0 untrusted_exit=0 root_authorized=1 untrusted_denied=1 fault=0'; do
+      if ! grep -Fq "$marker" "$CASE_SERIAL"; then
+        cat "$CASE_SERIAL"
+        echo "required FAT32 $scenario BIOS verification marker missing: $marker" >&2
+        exit 1
+      fi
+    done
+    if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)|NORTHSTAR_FAT32_QEMU_FAIL|NORTHSTAR_FAT32_USER_ABI_(FAIL|KERNEL_FAIL)' "$CASE_SERIAL"; then
+      cat "$CASE_SERIAL"
+      echo "kernel reported a failure during FAT32 $scenario BIOS verification" >&2
+      exit 1
+    fi
+    AFTER_CASE=$(sha256sum "$CASE_DISK" | awk '{print $1}')
+    if [ "$BEFORE_CASE" != "$AFTER_CASE" ]; then
+      echo "FAT32 disk image changed during rejected $scenario mutation" >&2
+      exit 1
+    fi
+    printf 'FAT32 BIOS/QEMU %s rejection preserved disk unchanged (%s)\n' "$scenario" "$AFTER_CASE"
+  done
   printf 'FAT32 ABI BIOS/QEMU persistence test passed; first-boot mutation persisted unchanged (%s)\n' "$AFTER"
 else
   AFTER=$FIRST_AFTER

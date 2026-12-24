@@ -778,29 +778,29 @@ impl Volume {
         let lba = self.absolute_lba(relative)?;
         let mut original = [0u8; SECTOR_SIZE];
         self.read_absolute(device, lba, &mut original)?;
-        if !self.fsinfo_sector_is_valid(&original) {
-            return Ok(None);
-        }
         let mut snapshot = FsInfoSnapshot {
             sectors: [FsInfoSectorSnapshot::EMPTY; 2],
-            count: 1,
+            count: 0,
         };
-        snapshot.sectors[0] = FsInfoSectorSnapshot { lba, original };
+        if self.fsinfo_sector_is_valid(&original) {
+            snapshot.sectors[snapshot.count] = FsInfoSectorSnapshot { lba, original };
+            snapshot.count += 1;
+        }
         if let Some(backup_relative) = self.backup_fs_info_sector {
             let backup_lba = self.absolute_lba(backup_relative)?;
             if backup_lba != lba {
                 let mut backup = [0u8; SECTOR_SIZE];
                 self.read_absolute(device, backup_lba, &mut backup)?;
                 if self.fsinfo_sector_is_valid(&backup) {
-                    snapshot.sectors[1] = FsInfoSectorSnapshot {
+                    snapshot.sectors[snapshot.count] = FsInfoSectorSnapshot {
                         lba: backup_lba,
                         original: backup,
                     };
-                    snapshot.count = 2;
+                    snapshot.count += 1;
                 }
             }
         }
-        Ok(Some(snapshot))
+        Ok((snapshot.count != 0).then_some(snapshot))
     }
 
     fn fsinfo_sector_is_valid(&self, sector: &[u8; SECTOR_SIZE]) -> bool {

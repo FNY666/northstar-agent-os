@@ -1100,6 +1100,16 @@ mod tests {
         }
     }
 
+    fn set_fat_entry_copy(disk: &mut SparseDisk, start: u32, copy: u32, cluster: u32, value: u32) {
+        let byte_offset = cluster as usize * 4;
+        let relative = RESERVED + copy * FAT_SECTORS + (byte_offset / SECTOR_SIZE) as u32;
+        let lba = start + relative;
+        let mut sector = disk.sectors.get(&lba).copied().unwrap_or([0; SECTOR_SIZE]);
+        let offset = byte_offset % SECTOR_SIZE;
+        sector[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        disk.sectors.insert(lba, sector);
+    }
+
     fn set_fsinfo_at(disk: &mut SparseDisk, lba: u32, free_count: u32, next_free: u32) {
         let mut sector = [0u8; SECTOR_SIZE];
         sector[0..4].copy_from_slice(&FAT32_FSINFO_LEAD.to_le_bytes());
@@ -1444,6 +1454,241 @@ mod tests {
         let short = core::str::from_utf8(&created.short_name).unwrap();
         let alias = format!("{}.{}", short[..8].trim_end(), short[8..].trim_end());
         assert_eq!(volume.stat_path(&mut disk, &alias).unwrap().size, 0);
+    }
+
+    #[test]
+    fn growth_allocates_fragmented_clusters_and_preserves_partial_sector_bytes() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        for cluster in [7, 9, 11, 13] {
+            set_fat_entry(&mut disk, 0, cluster, FAT32_ENTRY_MASK);
+        }
+        for (index, (cluster, fill)) in [(8, 0xa1), (10, 0xb2), (12, 0xc3), (14, 0xd4)]
+            .into_iter()
+            .enumerate()
+        {
+            for (copy, reserved_bits) in [(0, 0xa000_0000), (1, 0xb000_0000)] {
+                set_fat_entry_copy(&mut disk, 0, copy, cluster, reserved_bits);
+            }
+            disk.sectors
+                .insert(DATA_START + cluster - 2, [fill; SECTOR_SIZE]);
+            assert_eq!(index, (cluster - 8) as usize / 2);
+        }
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_file(&mut disk, "FRAG.BIN").unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "FRAG.BIN", 0, b"prefix!"),
+            Ok(7)
+        );
+
+        let extension: Vec<u8> = (0..1700).map(|index| (index * 31 + 9) as u8).collect();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "FRAG.BIN", 7, &extension),
+            Ok(extension.len())
+        );
+        let mut expected = b"prefix!".to_vec();
+        expected.extend_from_slice(&extension);
+        let mut actual = vec![0; expected.len()];
+        assert_eq!(
+            volume.read_file(&mut disk, "FRAG.BIN", &mut actual),
+            Ok(expected.len())
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(volume.stat_path(&mut disk, "FRAG.BIN").unwrap().size, 1707);
+
+        for (copy, reserved_bits) in [(0, 0xa000_0000), (1, 0xb000_0000)] {
+            for (cluster, next) in [(8, 10), (10, 12), (12, 14), (14, FAT32_ENTRY_MASK)] {
+                assert_eq!(
+                    fat_entry_from_disk(&disk, 0, copy, cluster),
+                    reserved_bits | next,
+                    "copy {copy} cluster {cluster}"
+                );
+            }
+        }
+        let last_cluster_lba = DATA_START + 14 - 2;
+        assert!(disk.sectors[&last_cluster_lba][171..]
+            .iter()
+            .all(|byte| *byte == 0xd4));
+        for lba in [1, 7] {
+            let fsinfo = disk.sectors[&lba];
+            assert_eq!(
+                u32::from_le_bytes(fsinfo[488..492].try_into().unwrap()),
+                CLUSTERS - 13
+            );
+            assert_eq!(u32::from_le_bytes(fsinfo[492..496].try_into().unwrap()), 15);
+        }
+    }
+
+    #[test]
+    fn fragmented_growth_rolls_back_data_tail_fats_and_fsinfo_on_failure() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        for cluster in [7, 9, 11, 13] {
+            set_fat_entry(&mut disk, 0, cluster, FAT32_ENTRY_MASK);
+        }
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_file(&mut disk, "ROLLBACK.BIN").unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "ROLLBACK.BIN", 0, b"prefix!"),
+            Ok(7)
+        );
+        let mut fault = FaultDisk::new(disk);
+        let original = fault.inner.sectors.clone();
+        fault.fail_before(&[14]);
+        let extension = vec![0x6b; 1700];
+        assert_eq!(
+            volume.write_file_at(&mut fault, "ROLLBACK.BIN", 7, &extension),
+            Err(Error::DeviceWrite("injected write failure"))
+        );
+        for lba in original.keys().chain(fault.inner.sectors.keys()) {
+            assert_eq!(
+                fault
+                    .inner
+                    .sectors
+                    .get(lba)
+                    .copied()
+                    .unwrap_or([0; SECTOR_SIZE]),
+                original.get(lba).copied().unwrap_or([0; SECTOR_SIZE]),
+                "sector {lba} was not restored"
+            );
+        }
+        assert_eq!(
+            volume.stat_path(&mut fault, "ROLLBACK.BIN").unwrap().size,
+            7
+        );
+        for cluster in [10, 12, 14] {
+            assert_eq!(
+                fat_entry_from_disk(&fault.inner, 0, 0, cluster) & FAT32_ENTRY_MASK,
+                0
+            );
+            assert_eq!(
+                fat_entry_from_disk(&fault.inner, 0, 1, cluster) & FAT32_ENTRY_MASK,
+                0
+            );
+        }
+        assert_eq!(
+            fat_entry_from_disk(&fault.inner, 0, 0, 8) & FAT32_ENTRY_MASK,
+            FAT32_ENTRY_MASK
+        );
+        assert_eq!(
+            fat_entry_from_disk(&fault.inner, 0, 1, 8) & FAT32_ENTRY_MASK,
+            FAT32_ENTRY_MASK
+        );
+    }
+
+    #[test]
+    fn multicluster_out_of_space_leaves_existing_file_and_metadata_untouched() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        for copy in 0..FAT_COUNT {
+            for sector_index in 0..FAT_SECTORS {
+                disk.sectors.insert(
+                    RESERVED + copy * FAT_SECTORS + sector_index,
+                    [0xff; SECTOR_SIZE],
+                );
+            }
+        }
+        for (cluster, value) in [
+            (0, 0x0fff_fff8),
+            (1, 0x0fff_ffff),
+            (2, 0x0fff_ffff),
+            (3, 0x0fff_ffff),
+            (4, 5),
+            (5, 0x0fff_ffff),
+            (7, 0x0fff_ffff),
+            (6, 0x0fff_ffff),
+        ] {
+            set_fat_entry(&mut disk, 0, cluster, value);
+        }
+        set_fsinfo(&mut disk, 0, 0, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, 0, FAT32_FSINFO_UNKNOWN);
+        for copy in 0..FAT_COUNT {
+            assert!((2..=(CLUSTERS + 1)).all(|cluster| {
+                fat_entry_from_disk(&disk, 0, copy, cluster) & FAT32_ENTRY_MASK != 0
+            }));
+        }
+        let volume = Volume::mount(&mut disk).unwrap();
+        let mut fault = FaultDisk::new(disk);
+        let original = fault.inner.sectors.clone();
+        let extension = vec![0x81; 1700];
+        assert_eq!(
+            volume.write_file_at(&mut fault, "文档😀.TXT", FILE_CONTENT_LEN, &extension),
+            Err(Error::NoSpace)
+        );
+        assert_eq!(fault.writes, 0);
+        assert_eq!(fault.inner.sectors, original);
+        assert_eq!(
+            volume.stat_path(&mut fault, "文档😀.TXT").unwrap().size,
+            700
+        );
+        let mut actual = [0u8; FILE_CONTENT_LEN];
+        assert_eq!(
+            volume.read_file(&mut fault, "文档😀.TXT", &mut actual),
+            Ok(FILE_CONTENT_LEN)
+        );
+        assert_eq!(actual.as_slice(), expected_payload());
+    }
+
+    #[test]
+    fn growth_rejects_malformed_existing_chains_before_any_write() {
+        let cases = [
+            (0, Error::FreeCluster),
+            (FILE_FIRST_CLUSTER, Error::ClusterLoop),
+            (FAT32_ENTRY_MASK, Error::ChainTooShort),
+            (FAT32_BAD_CLUSTER, Error::BadCluster),
+            (FAT32_RESERVED_MIN, Error::ReservedCluster),
+            (CLUSTERS + 2, Error::ClusterOutOfRange),
+        ];
+        for (following, expected) in cases {
+            let mut disk = format_disk(0, TOTAL_SECTORS);
+            set_fat_entry(&mut disk, 0, FILE_FIRST_CLUSTER, following);
+            let volume = Volume::mount(&mut disk).unwrap();
+            let mut fault = FaultDisk::new(disk);
+            assert_eq!(
+                volume.write_file_at(&mut fault, "文档😀.TXT", FILE_CONTENT_LEN, b"x"),
+                Err(expected),
+                "malformed next entry {following:#x}"
+            );
+            assert_eq!(fault.writes, 0, "malformed next entry {following:#x}");
+        }
+
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fat_entry_copy(&mut disk, 0, 1, FILE_FIRST_CLUSTER, FAT32_ENTRY_MASK);
+        let volume = Volume::mount(&mut disk).unwrap();
+        let mut fault = FaultDisk::new(disk);
+        assert_eq!(
+            volume.write_file_at(&mut fault, "文档😀.TXT", FILE_CONTENT_LEN, b"x"),
+            Err(Error::InvalidFatTable)
+        );
+        assert_eq!(fault.writes, 0);
+    }
+
+    #[test]
+    fn updates_a_valid_backup_fsinfo_when_the_primary_copy_is_invalid() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo_at(&mut disk, 7, CLUSTERS - 5, 7);
+        let invalid_primary = disk.sectors.get(&1).copied().unwrap_or([0; SECTOR_SIZE]);
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_file(&mut disk, "BACKUP.BIN").unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "BACKUP.BIN", 0, b"data"),
+            Ok(4)
+        );
+
+        assert_eq!(
+            disk.sectors.get(&1).copied().unwrap_or([0; SECTOR_SIZE]),
+            invalid_primary
+        );
+        let backup = disk.sectors[&7];
+        assert_eq!(read_u32(&backup, 0), FAT32_FSINFO_LEAD);
+        assert_eq!(read_u32(&backup, 484), FAT32_FSINFO_STRUCT);
+        assert_eq!(read_u32(&backup, 508), FAT32_FSINFO_TRAIL);
+        assert_eq!(
+            u32::from_le_bytes(backup[488..492].try_into().unwrap()),
+            CLUSTERS - 6
+        );
+        assert_eq!(u32::from_le_bytes(backup[492..496].try_into().unwrap()), 8);
     }
 
     #[test]

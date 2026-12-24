@@ -12,6 +12,24 @@
 .endm
 
 user_entry:
+    /* Dedicated marker files select cold-boot corruption and ENOSPC probes. */
+    movq $59, %rax
+    leaq malformed_flag_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jz malformed_chain_test
+    cmpq $-2, %rax
+    root_assert 64
+    movq $59, %rax
+    leaq no_space_flag_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jz out_of_space_test
+    cmpq $-2, %rax
+    root_assert 65
+
     /* The marker selects first-boot creation or second-boot persistence checks. */
     movq $62, %rax
     leaq boot_marker_path(%rip), %rdi
@@ -49,7 +67,7 @@ mutation_file_ready:
     root_assert 47
     cmpl $12, stat_record+12(%rip)
     je mutation_initial_size_valid
-    cmpl $712, stat_record+12(%rip)
+    cmpl $3500, stat_record+12(%rip)
     root_assert 48
 mutation_initial_size_valid:
     movq $60, %rax
@@ -67,14 +85,14 @@ mutation_initial_size_valid:
     repe cmpsb
     root_assert 50
 
-    /* Extend the file across a sector and cluster boundary, then verify it. */
+    /* Extend through seven deliberately fragmented clusters with partial-sector RMW. */
     movq $63, %rax
     leaq mutation_file_path(%rip), %rdi
     movq $12, %rsi
     leaq extension_payload(%rip), %rdx
-    movq $700, %rcx
+    movq $3488, %rcx
     int $0x80
-    cmpq $700, %rax
+    cmpq $3488, %rax
     root_assert 59
     movq $59, %rax
     leaq mutation_file_path(%rip), %rdi
@@ -82,19 +100,19 @@ mutation_initial_size_valid:
     int $0x80
     testq %rax, %rax
     root_assert 60
-    cmpl $712, stat_record+12(%rip)
+    cmpl $3500, stat_record+12(%rip)
     root_assert 61
     movq $60, %rax
     leaq mutation_file_path(%rip), %rdi
     movq $12, %rsi
     leaq extension_readback(%rip), %rdx
-    movq $700, %rcx
+    movq $3488, %rcx
     int $0x80
-    cmpq $700, %rax
+    cmpq $3488, %rax
     root_assert 62
     leaq extension_readback(%rip), %rdi
     leaq extension_payload(%rip), %rsi
-    movq $700, %rcx
+    movq $3488, %rcx
     cld
     repe cmpsb
     root_assert 63
@@ -325,6 +343,80 @@ mutation_initial_size_valid:
     int $0x80
     jmp .
 
+user_exit:
+    movq $3, %rax
+    xorq %rdi, %rdi
+    int $0x80
+    jmp .
+
+malformed_chain_test:
+    movq $59, %rax
+    leaq mutation_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 66
+    cmpl $3500, stat_record+12(%rip)
+    root_assert 67
+    movq $63, %rax
+    leaq mutation_file_path(%rip), %rdi
+    movq $3500, %rsi
+    leaq out_of_space_probe(%rip), %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-5, %rax
+    root_assert 68
+    movq $59, %rax
+    leaq mutation_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 69
+    cmpl $3500, stat_record+12(%rip)
+    root_assert 70
+    jmp user_exit
+
+out_of_space_test:
+    movq $59, %rax
+    leaq mutation_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 71
+    cmpl $3500, stat_record+12(%rip)
+    root_assert 72
+    movq $63, %rax
+    leaq mutation_file_path(%rip), %rdi
+    movq $3500, %rsi
+    leaq out_of_space_probe(%rip), %rdx
+    movq $85, %rcx
+    int $0x80
+    cmpq $-28, %rax
+    root_assert 73
+    movq $59, %rax
+    leaq mutation_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 74
+    cmpl $3500, stat_record+12(%rip)
+    root_assert 75
+    movq $60, %rax
+    leaq mutation_file_path(%rip), %rdi
+    movq $12, %rsi
+    leaq extension_readback(%rip), %rdx
+    movq $3488, %rcx
+    int $0x80
+    cmpq $3488, %rax
+    root_assert 76
+    leaq extension_readback(%rip), %rdi
+    leaq extension_payload(%rip), %rsi
+    movq $3488, %rcx
+    cld
+    repe cmpsb
+    root_assert 77
+    jmp user_exit
+
 .section .rodata,"a",@progbits
 root_path:
     .byte 0
@@ -349,6 +441,12 @@ page_one_short_name:
 invalid_path:
 	.ascii "invalid?name"
 	.byte 0
+malformed_flag_path:
+    .ascii "MALFORM.FLG"
+    .byte 0
+no_space_flag_path:
+    .ascii "NOSPACE.FLG"
+    .byte 0
 expected_bytes:
     .byte 0x37,0x48,0x59,0x6a,0x7b,0x8c,0x9d,0xae
     .byte 0xbf,0xd0,0xe1,0xf2,0x03,0x14,0x25,0x36
@@ -356,7 +454,9 @@ expected_bytes:
 mutation_payload:
     .ascii "FAT32-REBOOT"
 extension_payload:
-    .fill 700,1,0x5a
+    .fill 3488,1,0x5a
+out_of_space_probe:
+    .fill 85,1,0x33
 
 .section .data,"aw",@progbits
 .align 8
@@ -370,4 +470,4 @@ read_buffer:
 mutation_readback:
     .zero 12
 extension_readback:
-    .zero 700
+    .zero 3488
