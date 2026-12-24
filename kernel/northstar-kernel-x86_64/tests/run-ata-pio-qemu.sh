@@ -80,6 +80,7 @@ run_case() {
       required='NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259
 NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio_irq irq=14 vector=46 addressing=lba28 sectors=32768 sector_bytes=512
 NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0
+NORTHSTAR_ATA_MULTI_RANGE_REJECTION_OK capacity=2past=reject lba28_cross=reject empty=reject unaligned=reject io_issued=0
 NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=
 NORTHSTAR_ATA_WRITE_READ_OK lba=42 sectors=32768 protocol=pio_irq irq=14 words=256 flush_cache_irq=1 verified=1
 NORTHSTAR_ATA_PIO_TEST_OK phase=write'
@@ -88,9 +89,28 @@ NORTHSTAR_ATA_PIO_TEST_OK phase=write'
       required='NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259
 NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio_irq irq=14 vector=46 addressing=lba28 sectors=32768 sector_bytes=512
 NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0
+NORTHSTAR_ATA_MULTI_RANGE_REJECTION_OK capacity=2past=reject lba28_cross=reject empty=reject unaligned=reject io_issued=0
 NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=
 NORTHSTAR_ATA_PERSISTENCE_OK phase=cold_restart lba=42 read_only=1 data_match=1
 NORTHSTAR_ATA_PIO_TEST_OK phase=verify'
+      ;;
+    multi_write)
+      required='NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259
+NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio_irq irq=14 vector=46 addressing=lba28 sectors=32768 sector_bytes=512
+NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0
+NORTHSTAR_ATA_MULTI_RANGE_REJECTION_OK capacity=2past=reject lba28_cross=reject empty=reject unaligned=reject io_issued=0
+NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=
+NORTHSTAR_ATA_MULTI_WRITE_READ_OK lba=128 count=4 bytes=2048 protocol=pio_irq per_sector_irq=1 flush_cache_irq=1 verified=1
+NORTHSTAR_ATA_PIO_TEST_OK phase=multi_write'
+      ;;
+    multi_verify)
+      required='NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259
+NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio_irq irq=14 vector=46 addressing=lba28 sectors=32768 sector_bytes=512
+NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0
+NORTHSTAR_ATA_MULTI_RANGE_REJECTION_OK capacity=2past=reject lba28_cross=reject empty=reject unaligned=reject io_issued=0
+NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=
+NORTHSTAR_ATA_MULTI_PERSISTENCE_OK phase=cold_restart lba=128 count=4 read_only=1 data_match=1
+NORTHSTAR_ATA_PIO_TEST_OK phase=multi_verify'
       ;;
     no_device)
       required='NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259
@@ -116,6 +136,8 @@ NORTHSTAR_ATA_PIO_TEST_OK phase=device_error'
   case "$phase" in
     write) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=([4-9]|[1-9][0-9]+) waits=4 success=4 errors=0 timeouts=0$' ;;
     verify) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=([2-9]|[1-9][0-9]+) waits=2 success=2 errors=0 timeouts=0$' ;;
+    multi_write) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=([1-9][0-9]*) waits=10 success=10 errors=0 timeouts=0$' ;;
+    multi_verify) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=([1-9][0-9]*) waits=5 success=5 errors=0 timeouts=0$' ;;
     no_device) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=0 waits=0 success=0 errors=0 timeouts=0$' ;;
     device_error) irq_pattern='^NORTHSTAR_ATA_IRQ_EVIDENCE irq=14 vector=46 entries=([2-9]|[1-9][0-9]+) waits=2 success=1 errors=1 timeouts=0$' ;;
   esac
@@ -133,7 +155,10 @@ NORTHSTAR_ATA_PIO_TEST_OK phase=device_error'
 run_case write rw
 sync
 run_case verify rw
+run_case multi_write rw
+sync
+run_case multi_verify rw
 run_case no_device none
 run_case device_error rw
 
-echo "Real BIOS/QEMU primary-master ATA IRQ14 IDENTIFY/read/write/flush completion, cold-restart persistence, range, absent-device and device-error tests passed"
+echo "Real BIOS/QEMU primary-master ATA IRQ14 IDENTIFY/read/write/flush completion, multi-sector PIO, cold-restart persistence, range, absent-device and device-error tests passed"

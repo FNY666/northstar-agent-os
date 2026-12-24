@@ -14,6 +14,7 @@ SECTIONS
         . = ALIGN(64); KEEP(*(.northstar.hot.tcp_wait))
         . = ALIGN(64); KEEP(*(.northstar.hot.tcp_step))
         . = ALIGN(64); KEEP(*(.northstar.hot.net_poll))
+        . = ALIGN(64); KEEP(*(.northstar.ata.pio .northstar.ata.pio.*))
     }
     .rodata : ALIGN(16) { *(.rodata .rodata.*) }
     .data : ALIGN(16) { *(.data .data.*) }

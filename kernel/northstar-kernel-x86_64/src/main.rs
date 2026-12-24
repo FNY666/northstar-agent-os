@@ -8449,9 +8449,28 @@ fn initialize_ata_primary_master() -> Result<DeviceInfo, AtaError> {
 const ATA_TEST_LBA: u32 = 42;
 
 #[cfg(northstar_ata_pio_test)]
+const ATA_MULTI_TEST_LBA: u32 = 128;
+
+#[cfg(northstar_ata_pio_test)]
+const ATA_MULTI_TEST_SECTORS: usize = 4;
+
+#[cfg(northstar_ata_pio_test)]
+const ATA_MULTI_TEST_BYTES: usize = ATA_MULTI_TEST_SECTORS * 512;
+
+#[cfg(northstar_ata_pio_test)]
 fn ata_test_pattern() -> [u8; 512] {
     core::array::from_fn(|index| {
         (index as u8).wrapping_mul(37).wrapping_add(0x5a) ^ (index >> 1) as u8
+    })
+}
+
+#[cfg(northstar_ata_pio_test)]
+fn ata_multi_test_pattern() -> [u8; ATA_MULTI_TEST_BYTES] {
+    core::array::from_fn(|index| {
+        (index as u8)
+            .wrapping_mul(53)
+            .wrapping_add(((index / 512) as u8).wrapping_mul(71))
+            ^ (index >> 2) as u8
     })
 }
 
@@ -8519,6 +8538,7 @@ fn ata_test_irq_evidence(
 
 #[cfg(northstar_ata_pio_test)]
 fn ata_test_range_rejection(info: DeviceInfo) {
+    let irq_entries_before = ata_pio::irq_stats().entries;
     let mut buffer = [0xa5; 512];
     match ata_pio::read_sector(info.sector_count, &mut buffer) {
         Err(AtaError::OutOfRange { .. }) => {}
@@ -8531,7 +8551,33 @@ fn ata_test_range_rejection(info: DeviceInfo) {
         Err(AtaError::Lba28Range) => {}
         _ => ata_test_fail(b"lba28_overflow_not_rejected"),
     }
+    let mut multi_buffer = [0xa5; 2 * 512];
+    match ata_pio::read_sectors(info.sector_count - 1, &mut multi_buffer) {
+        Err(AtaError::OutOfRange { .. }) => {}
+        _ => ata_test_fail(b"multi_capacity_range_not_rejected"),
+    }
+    match ata_pio::read_sectors((1 << 28) - 1, &mut multi_buffer) {
+        Err(AtaError::Lba28Range) => {}
+        _ => ata_test_fail(b"multi_lba28_crossing_not_rejected"),
+    }
+    match ata_pio::read_sectors(0, &mut []) {
+        Err(AtaError::InvalidTransferLength) => {}
+        _ => ata_test_fail(b"empty_multi_transfer_not_rejected"),
+    }
+    match ata_pio::read_sectors(0, &mut multi_buffer[..511]) {
+        Err(AtaError::InvalidTransferLength) => {}
+        _ => ata_test_fail(b"unaligned_multi_transfer_not_rejected"),
+    }
+    if multi_buffer != [0xa5; 2 * 512] {
+        ata_test_fail(b"rejected_multi_read_modified_buffer");
+    }
+    if ata_pio::irq_stats().entries != irq_entries_before {
+        ata_test_fail(b"rejected_range_issued_device_irq");
+    }
     serial_write(b"NORTHSTAR_ATA_RANGE_REJECTION_OK capacity=1past=reject lba28=0x10000000:reject io_issued=0\r\n");
+    serial_write(
+        b"NORTHSTAR_ATA_MULTI_RANGE_REJECTION_OK capacity=2past=reject lba28_cross=reject empty=reject unaligned=reject io_issued=0\r\n",
+    );
 }
 
 #[cfg(northstar_ata_pio_test)]
@@ -8598,6 +8644,55 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
             ata_test_irq_evidence(2, 2, 0, 2);
             serial_write(b"NORTHSTAR_ATA_PERSISTENCE_OK phase=cold_restart lba=42 read_only=1 data_match=1\r\n");
             serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=verify\r\n");
+            exit_qemu(0x10)
+        }
+        "multi_write" => {
+            let info = ata_test_device(probe);
+            if info.sector_count < ATA_MULTI_TEST_LBA + ATA_MULTI_TEST_SECTORS as u32 {
+                ata_test_fail(b"multi_test_range_outside_disk");
+            }
+            ata_test_range_rejection(info);
+            let expected = ata_multi_test_pattern();
+            if let Err(error) = ata_pio::write_sectors(ATA_MULTI_TEST_LBA, &expected) {
+                serial_write(b"NORTHSTAR_ATA_TEST_FAIL multi_write=");
+                serial_write(error.as_str().as_bytes());
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            let mut actual = [0u8; ATA_MULTI_TEST_BYTES];
+            if let Err(error) = ata_pio::read_sectors(ATA_MULTI_TEST_LBA, &mut actual) {
+                serial_write(b"NORTHSTAR_ATA_TEST_FAIL multi_read_after_write=");
+                serial_write(error.as_str().as_bytes());
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            if actual != expected {
+                ata_test_fail(b"multi_read_after_write_mismatch");
+            }
+            ata_test_irq_evidence(10, 10, 0, 10);
+            serial_write(b"NORTHSTAR_ATA_MULTI_WRITE_READ_OK lba=128 count=4 bytes=2048 protocol=pio_irq per_sector_irq=1 flush_cache_irq=1 verified=1\r\n");
+            serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=multi_write\r\n");
+            exit_qemu(0x10)
+        }
+        "multi_verify" => {
+            let info = ata_test_device(probe);
+            if info.sector_count < ATA_MULTI_TEST_LBA + ATA_MULTI_TEST_SECTORS as u32 {
+                ata_test_fail(b"multi_test_range_outside_disk");
+            }
+            ata_test_range_rejection(info);
+            let mut actual = [0u8; ATA_MULTI_TEST_BYTES];
+            if let Err(error) = ata_pio::read_sectors(ATA_MULTI_TEST_LBA, &mut actual) {
+                serial_write(b"NORTHSTAR_ATA_TEST_FAIL multi_cold_restart_read=");
+                serial_write(error.as_str().as_bytes());
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            if actual != ata_multi_test_pattern() {
+                ata_test_fail(b"multi_cold_restart_data_mismatch");
+            }
+            ata_test_irq_evidence(5, 5, 0, 5);
+            serial_write(b"NORTHSTAR_ATA_MULTI_PERSISTENCE_OK phase=cold_restart lba=128 count=4 read_only=1 data_match=1\r\n");
+            serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=multi_verify\r\n");
             exit_qemu(0x10)
         }
         "no_device" => match probe {

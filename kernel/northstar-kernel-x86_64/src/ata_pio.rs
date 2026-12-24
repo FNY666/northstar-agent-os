@@ -25,6 +25,8 @@ const COMMAND_READ_SECTORS: u8 = 0x20;
 const COMMAND_WRITE_SECTORS: u8 = 0x30;
 const COMMAND_FLUSH_CACHE: u8 = 0xe7;
 const WORDS_PER_SECTOR: usize = 256;
+const SECTOR_SIZE: usize = WORDS_PER_SECTOR * 2;
+const MAX_SECTORS_PER_COMMAND: u32 = 256;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const LBA28_MAX: u32 = LBA28_SECTOR_LIMIT - 1;
 const MAX_STATUS_POLLS: usize = 1_000_000;
@@ -95,6 +97,8 @@ pub(crate) enum AtaError {
     InterruptsNotEnabled,
     Lba28Range,
     OutOfRange { lba: u32, sector_count: u32 },
+    InvalidTransferLength,
+    TooManySectors,
     LbaNotSupported,
     InvalidCapacity,
     FlushNotSupported,
@@ -111,6 +115,8 @@ impl AtaError {
             Self::InterruptsNotEnabled => "interrupts_not_enabled",
             Self::Lba28Range => "lba28_range",
             Self::OutOfRange { .. } => "out_of_range",
+            Self::InvalidTransferLength => "invalid_transfer_length",
+            Self::TooManySectors => "too_many_sectors",
             Self::LbaNotSupported => "lba_not_supported",
             Self::InvalidCapacity => "invalid_capacity",
             Self::FlushNotSupported => "flush_not_supported",
@@ -406,12 +412,57 @@ pub(crate) fn irq_stats() -> IrqStats {
     }
 }
 
+#[link_section = ".northstar.ata.pio.validate"]
+#[inline(never)]
 fn validate_lba(lba: u32, sector_count: u32) -> Result<(), AtaError> {
-    if lba > LBA28_MAX {
+    validate_lba_range(lba, 1, sector_count)
+}
+
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+fn transfer_sector_count(byte_length: usize) -> Result<u32, AtaError> {
+    if byte_length == 0 || byte_length % SECTOR_SIZE != 0 {
+        return Err(AtaError::InvalidTransferLength);
+    }
+    let sector_count = byte_length / SECTOR_SIZE;
+    if sector_count > MAX_SECTORS_PER_COMMAND as usize {
+        return Err(AtaError::TooManySectors);
+    }
+    Ok(sector_count as u32)
+}
+
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+fn encode_sector_count(sector_count: u32) -> Result<u8, AtaError> {
+    if sector_count == 0 {
+        return Err(AtaError::InvalidTransferLength);
+    }
+    if sector_count > MAX_SECTORS_PER_COMMAND {
+        return Err(AtaError::TooManySectors);
+    }
+    Ok(sector_count as u8)
+}
+
+#[link_section = ".northstar.ata.pio.validate"]
+#[inline(never)]
+fn validate_lba_range(lba: u32, requested_sectors: u32, capacity: u32) -> Result<(), AtaError> {
+    if requested_sectors == 0 {
+        return Err(AtaError::InvalidTransferLength);
+    }
+    if requested_sectors > MAX_SECTORS_PER_COMMAND {
+        return Err(AtaError::TooManySectors);
+    }
+    let end_exclusive = u64::from(lba) + u64::from(requested_sectors);
+    if u64::from(lba) >= u64::from(LBA28_SECTOR_LIMIT)
+        || end_exclusive > u64::from(LBA28_SECTOR_LIMIT)
+    {
         return Err(AtaError::Lba28Range);
     }
-    if lba >= sector_count {
-        return Err(AtaError::OutOfRange { lba, sector_count });
+    if end_exclusive > u64::from(capacity) {
+        return Err(AtaError::OutOfRange {
+            lba,
+            sector_count: capacity,
+        });
     }
     Ok(())
 }
@@ -458,36 +509,46 @@ fn identify_locked() -> Result<(u32, bool), AtaError> {
     decode_identify(&words)
 }
 
-fn prepare_lba28(lba: u32, phase: WaitPhase) -> Result<(), AtaError> {
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+fn prepare_lba28(lba: u32, sector_count: u32, phase: WaitPhase) -> Result<(), AtaError> {
+    let encoded_sector_count = encode_sector_count(sector_count)?;
     port_write_u8(DRIVE_HEAD_PORT, 0xe0 | ((lba >> 24) as u8 & 0x0f));
     io_delay_400ns();
     wait_status(phase, StatusCondition::Ready)?;
-    port_write_u8(SECTOR_COUNT_PORT, 1);
+    port_write_u8(SECTOR_COUNT_PORT, encoded_sector_count);
     port_write_u8(LBA_LOW_PORT, lba as u8);
     port_write_u8(LBA_MID_PORT, (lba >> 8) as u8);
     port_write_u8(LBA_HIGH_PORT, (lba >> 16) as u8);
     Ok(())
 }
 
-fn read_sector_locked(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
-    prepare_lba28(lba, WaitPhase::CommandReady)?;
-    let irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+fn read_sectors_locked(lba: u32, sector_count: u32, buffer: &mut [u8]) -> Result<(), AtaError> {
+    prepare_lba28(lba, sector_count, WaitPhase::CommandReady)?;
+    let mut irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_READ_SECTORS);
     io_delay_400ns();
-    wait_irq_after(
-        irq_sequence,
-        WaitPhase::ReadData,
-        StatusCondition::DataRequest,
-    )?;
-    for index in 0..WORDS_PER_SECTOR {
-        let bytes = port_read_u16(DATA_PORT).to_le_bytes();
-        buffer[index * 2] = bytes[0];
-        buffer[index * 2 + 1] = bytes[1];
+    for sector in buffer.chunks_exact_mut(SECTOR_SIZE) {
+        wait_irq_after(
+            irq_sequence,
+            WaitPhase::ReadData,
+            StatusCondition::DataRequest,
+        )?;
+        irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
+        for index in 0..WORDS_PER_SECTOR {
+            let bytes = port_read_u16(DATA_PORT).to_le_bytes();
+            sector[index * 2] = bytes[0];
+            sector[index * 2 + 1] = bytes[1];
+        }
     }
     wait_status(WaitPhase::ReadComplete, StatusCondition::CommandComplete)?;
     Ok(())
 }
 
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
 fn flush_cache_locked() -> Result<(), AtaError> {
     let irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_FLUSH_CACHE);
@@ -500,21 +561,28 @@ fn flush_cache_locked() -> Result<(), AtaError> {
     Ok(())
 }
 
-fn write_sector_locked(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
-    prepare_lba28(lba, WaitPhase::CommandReady)?;
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+fn write_sectors_locked(lba: u32, sector_count: u32, buffer: &[u8]) -> Result<(), AtaError> {
+    prepare_lba28(lba, sector_count, WaitPhase::CommandReady)?;
     port_write_u8(STATUS_COMMAND_PORT, COMMAND_WRITE_SECTORS);
     io_delay_400ns();
     wait_status(WaitPhase::WriteData, StatusCondition::DataRequest)?;
-    let completion_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
-    for index in 0..WORDS_PER_SECTOR {
-        let word = u16::from_le_bytes([buffer[index * 2], buffer[index * 2 + 1]]);
-        port_write_u16(DATA_PORT, word);
+    let mut irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
+    for (sector_index, sector) in buffer.chunks_exact(SECTOR_SIZE).enumerate() {
+        for index in 0..WORDS_PER_SECTOR {
+            let word = u16::from_le_bytes([sector[index * 2], sector[index * 2 + 1]]);
+            port_write_u16(DATA_PORT, word);
+        }
+        let final_sector = sector_index + 1 == sector_count as usize;
+        let (phase, condition) = if final_sector {
+            (WaitPhase::WriteComplete, StatusCondition::CommandComplete)
+        } else {
+            (WaitPhase::WriteData, StatusCondition::DataRequest)
+        };
+        wait_irq_after(irq_sequence, phase, condition)?;
+        irq_sequence = ATA_IRQ_SEQUENCE.load(Ordering::Acquire);
     }
-    wait_irq_after(
-        completion_sequence,
-        WaitPhase::WriteComplete,
-        StatusCondition::CommandComplete,
-    )?;
     flush_cache_locked()
 }
 
@@ -536,8 +604,12 @@ pub(crate) fn probe_primary_master() -> Result<DeviceInfo, AtaError> {
     Ok(DeviceInfo { sector_count })
 }
 
-/// Read exactly one 512-byte sector from the initialized primary-master disk.
-pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
+/// Read a nonempty whole-sector buffer (at most 256 sectors) from the primary-master disk.
+/// If a device error occurs mid-command, already completed sectors remain in the buffer.
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+pub(crate) fn read_sectors(lba: u32, buffer: &mut [u8]) -> Result<(), AtaError> {
+    let requested_sectors = transfer_sector_count(buffer.len())?;
     if !ATA_INTERRUPTS_ENABLED.load(Ordering::Acquire) {
         return Err(AtaError::InterruptsNotEnabled);
     }
@@ -546,12 +618,26 @@ pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaErr
     if sector_count == 0 {
         return Err(AtaError::NotInitialized);
     }
-    validate_lba(lba, sector_count)?;
-    read_sector_locked(lba, buffer)
+    if requested_sectors == 1 {
+        validate_lba(lba, sector_count)?;
+    } else {
+        validate_lba_range(lba, requested_sectors, sector_count)?;
+    }
+    read_sectors_locked(lba, requested_sectors, buffer)
 }
 
-/// Write one sector and issue ATA FLUSH CACHE before reporting durable success.
-pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
+/// Read exactly one 512-byte sector from the initialized primary-master disk.
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaError> {
+    read_sectors(lba, buffer)
+}
+
+/// Write a nonempty whole-sector buffer (at most 256 sectors), then flush once before success.
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+pub(crate) fn write_sectors(lba: u32, buffer: &[u8]) -> Result<(), AtaError> {
+    let requested_sectors = transfer_sector_count(buffer.len())?;
     if !ATA_INTERRUPTS_ENABLED.load(Ordering::Acquire) {
         return Err(AtaError::InterruptsNotEnabled);
     }
@@ -560,12 +646,23 @@ pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError>
     if sector_count == 0 {
         return Err(AtaError::NotInitialized);
     }
-    validate_lba(lba, sector_count)?;
+    if requested_sectors == 1 {
+        validate_lba(lba, sector_count)?;
+    } else {
+        validate_lba_range(lba, requested_sectors, sector_count)?;
+    }
     let flush_supported = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() };
     if !flush_supported {
         return Err(AtaError::FlushNotSupported);
     }
-    write_sector_locked(lba, buffer)
+    write_sectors_locked(lba, requested_sectors, buffer)
+}
+
+/// Write one sector and issue ATA FLUSH CACHE before reporting durable success.
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError> {
+    write_sectors(lba, buffer)
 }
 
 #[cfg(northstar_ata_pio_test)]
@@ -594,8 +691,10 @@ pub(crate) fn issue_invalid_command_for_test() -> Result<(), AtaError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_identify, validate_lba, wait_irq_with, wait_status_with, AtaError, StatusCondition,
-        WaitPhase, LBA28_MAX, LBA28_SECTOR_LIMIT, MAX_IRQ_POLLS, MAX_STATUS_POLLS,
+        decode_identify, encode_sector_count, transfer_sector_count, validate_lba,
+        validate_lba_range, wait_irq_with, wait_status_with, AtaError, StatusCondition, WaitPhase,
+        LBA28_MAX, LBA28_SECTOR_LIMIT, MAX_IRQ_POLLS, MAX_SECTORS_PER_COMMAND, MAX_STATUS_POLLS,
+        SECTOR_SIZE,
     };
 
     #[test]
@@ -612,6 +711,69 @@ mod tests {
                 lba: 7,
                 sector_count: 7
             })
+        );
+    }
+
+    #[test]
+    fn multi_sector_lengths_and_count_register_are_bounded() {
+        assert_eq!(
+            transfer_sector_count(0),
+            Err(AtaError::InvalidTransferLength)
+        );
+        assert_eq!(
+            transfer_sector_count(SECTOR_SIZE - 1),
+            Err(AtaError::InvalidTransferLength)
+        );
+        assert_eq!(transfer_sector_count(SECTOR_SIZE), Ok(1));
+        assert_eq!(transfer_sector_count(SECTOR_SIZE * 2), Ok(2));
+        assert_eq!(
+            transfer_sector_count(SECTOR_SIZE * MAX_SECTORS_PER_COMMAND as usize),
+            Ok(MAX_SECTORS_PER_COMMAND)
+        );
+        assert_eq!(
+            transfer_sector_count(SECTOR_SIZE * (MAX_SECTORS_PER_COMMAND as usize + 1)),
+            Err(AtaError::TooManySectors)
+        );
+        assert_eq!(encode_sector_count(1), Ok(1));
+        assert_eq!(encode_sector_count(255), Ok(255));
+        assert_eq!(encode_sector_count(256), Ok(0));
+        assert_eq!(encode_sector_count(0), Err(AtaError::InvalidTransferLength));
+        assert_eq!(encode_sector_count(257), Err(AtaError::TooManySectors));
+    }
+
+    #[test]
+    fn multi_sector_ranges_reject_capacity_and_lba28_crossings() {
+        assert_eq!(validate_lba_range(0, 2, 2), Ok(()));
+        assert_eq!(
+            validate_lba_range(LBA28_MAX - 1, 2, LBA28_SECTOR_LIMIT),
+            Ok(())
+        );
+        assert_eq!(
+            validate_lba_range(LBA28_SECTOR_LIMIT - 256, 256, LBA28_SECTOR_LIMIT),
+            Ok(())
+        );
+        assert_eq!(
+            validate_lba_range(1, 2, 2),
+            Err(AtaError::OutOfRange {
+                lba: 1,
+                sector_count: 2
+            })
+        );
+        assert_eq!(
+            validate_lba_range(LBA28_MAX, 2, LBA28_SECTOR_LIMIT),
+            Err(AtaError::Lba28Range)
+        );
+        assert_eq!(
+            validate_lba_range(LBA28_SECTOR_LIMIT, 1, LBA28_SECTOR_LIMIT),
+            Err(AtaError::Lba28Range)
+        );
+        assert_eq!(
+            validate_lba_range(0, 0, LBA28_SECTOR_LIMIT),
+            Err(AtaError::InvalidTransferLength)
+        );
+        assert_eq!(
+            validate_lba_range(0, 257, LBA28_SECTOR_LIMIT),
+            Err(AtaError::TooManySectors)
         );
     }
 
