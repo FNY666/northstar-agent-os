@@ -146,6 +146,20 @@ full_disk.write_bytes(full_image)
 if free_clusters == 0 or free_cluster is None:
     raise SystemExit("partial-copy fixture did not find a free FAT16 cluster")
 
+# Fill only free/deleted fixed-root slots with zero-length records, preserving
+# all boot files while forcing LFN creation to fail without changing the image.
+root_full_disk = build_dir / "northstar-fat16-root-full.img"
+root_full_image = bytearray(disk.read_bytes())
+root_full_offset = (reserved_sectors + fat_count * sectors_per_fat) * bytes_per_sector
+for slot in range(root_entries):
+    entry_offset = root_full_offset + slot * 32
+    if root_full_image[entry_offset] in (0, 0xe5):
+        filler = bytearray(32)
+        filler[:11] = f"F{slot:07X}".encode() + b"   "
+        filler[11] = 0x20
+        root_full_image[entry_offset:entry_offset + 32] = filler
+root_full_disk.write_bytes(root_full_image)
+
 def read_root_fat16_file(name):
     image = disk.read_bytes()
     bps = int.from_bytes(image[11:13], "little")
@@ -199,6 +213,57 @@ def read_root_fat16_file(name):
                 raise RuntimeError(f"FAT16 chain ended early for {name!r}")
             cluster = values[0]
     return bytes(data[:size]), chain
+
+def verify_root_lfn_record(name, alias, expected_data):
+    image = disk.read_bytes()
+    bps = int.from_bytes(image[11:13], "little")
+    reserved = int.from_bytes(image[14:16], "little")
+    fats = image[16]
+    root_entries = int.from_bytes(image[17:19], "little")
+    sectors_per_fat = int.from_bytes(image[22:24], "little")
+    root_offset = (reserved + fats * sectors_per_fat) * bps
+    root = image[root_offset:root_offset + root_entries * 32]
+    pending_lfn = []
+    for offset in range(0, len(root), 32):
+        entry = root[offset:offset + 32]
+        if entry[0] == 0:
+            break
+        if entry[0] == 0xe5:
+            pending_lfn = []
+            continue
+        if entry[11] == 0x0f:
+            pending_lfn.append(entry)
+            continue
+        if entry[:11] == alias:
+            units_offsets = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+            checksum = 0
+            for value in alias:
+                checksum = ((checksum >> 1) | ((checksum & 1) << 7))
+                checksum = (checksum + value) & 0xff
+            count = (len(name.encode("ascii")) + 12) // 13
+            expected_ordinals = [count | 0x40] + list(range(count - 1, 0, -1))
+            if len(pending_lfn) != count:
+                raise RuntimeError(f"{name!r} has {len(pending_lfn)} LFN slots, expected {count}")
+            units = []
+            for slot, expected_ordinal in zip(pending_lfn, expected_ordinals):
+                if (slot[0] != expected_ordinal or slot[11] != 0x0f
+                        or slot[12] != 0 or slot[13] != checksum or slot[26:28] != b"\0\0"):
+                    raise RuntimeError(f"{name!r} contains an invalid VFAT ordinal/checksum/slot")
+            for slot in reversed(pending_lfn):
+                units.extend(int.from_bytes(slot[index:index + 2], "little")
+                             for index in units_offsets)
+            terminator = units.index(0)
+            if any(unit != 0xffff for unit in units[terminator + 1:]):
+                raise RuntimeError(f"{name!r} has invalid VFAT terminator padding")
+            decoded = bytes(units[:terminator]).decode("ascii")
+            if decoded != name or entry[11] != 0x20:
+                raise RuntimeError(f"LFN record decoded to {decoded!r}, expected {name!r}")
+            actual_data, _ = read_root_fat16_file(alias)
+            if actual_data != expected_data:
+                raise RuntimeError(f"{name!r} payload mismatch: {actual_data!r}")
+            return
+        pending_lfn = []
+    raise RuntimeError(f"root image omitted the LFN record {name!r} / {alias!r}")
 
 proc = subprocess.Popen(
     [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
@@ -281,6 +346,11 @@ def send_char(char):
         qmp("input-send-event", {"events": [
             input_event("shift", True), input_event("equal", True),
             input_event("equal", False), input_event("shift", False)]})
+        time.sleep(0.003)
+    elif char == "~":
+        qmp("input-send-event", {"events": [
+            input_event("shift", True), input_event("grave_accent", True),
+            input_event("grave_accent", False), input_event("shift", False)]})
         time.sleep(0.003)
     else:
         send_key({".": "dot", "/": "slash", "-": "minus"}.get(char, char))
@@ -373,7 +443,7 @@ try:
     cursor, _ = wait_for(b"usage: chmod +w|-w PATH (closed FAT16 8.3 file)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("touch\n")
-    cursor, _ = wait_for(b"usage: touch PATH (new empty FAT16 8.3 file)", cursor)
+    cursor, _ = wait_for(b"usage: touch PATH (new empty FAT16 ASCII LFN or 8.3 file)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("mkdir -p\n")
     cursor, _ = wait_for(b"usage: mkdir -p PATH (FAT16 8.3 path, up to four components)", cursor)
@@ -457,6 +527,29 @@ try:
     type_text("cat Long Document.txt\n")
     cursor, _ = wait_for(b"Northstar OS_ROOT FAT16 volume.\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+
+    lfn_payload = b"LFNwrite"
+    type_text("write LONGFILENAME.TXT LFNwrite\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat LONGFILENAME.TXT\n")
+    cursor, _ = wait_for(lfn_payload + b"\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat LONGFI~1.TXT\n")
+    cursor, _ = wait_for(lfn_payload + b"\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write longfilename.TXT replacement\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(b"error: file already exists; it was not changed", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    lfn_listing_start = cursor
+    type_text("list\n")
+    cursor, lfn_listing = wait_for(b"northstar# ", cursor)
+    if b"LONGFILENAME.TXT" not in lfn_listing[lfn_listing_start:cursor]:
+        raise RuntimeError(
+            "root listing omitted the newly created ASCII LFN: "
+            + repr(lfn_listing[lfn_listing_start:cursor])
+        )
 
     type_text("cp CHILD.ELF BATCH.ELF\n")
     cursor, _ = wait_for(b"file copied", cursor)
@@ -610,11 +703,11 @@ try:
     cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
-    type_text("write TOOLONG99.TXT invalid\n")
+    type_text("write BADNAME. invalid\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
-    type_text("touch TOOLONG99.TXT\n")
+    type_text("touch BADNAME.\n")
     cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("touch MISSING/CHILD.TXT\n")
@@ -1035,6 +1128,7 @@ source_bytes, source_chain = read_root_fat16_file(b"CHILD   ELF")
 batch_bytes, batch_chain = read_root_fat16_file(b"BATCH   ELF")
 if source_bytes != child_elf or batch_bytes != source_bytes:
     raise RuntimeError("QEMU FAT16 source/copy bytes differ from the built CHILD.ELF")
+verify_root_lfn_record("LONGFILENAME.TXT", b"LONGFI~1TXT", b"LFNwrite")
 if sectors_per_cluster != 1:
     raise RuntimeError(f"expected one sector per cluster for batch-copy proof, got {sectors_per_cluster}")
 for label, chain in (("CHILD.ELF", source_chain), ("BATCH.ELF", batch_chain)):
@@ -1074,6 +1168,12 @@ try:
     type_text("cat WORK/ARCHIVE/PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat LONGFILENAME.TXT\n")
+    cursor, _ = wait_for(b"LFNwrite\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cat LONGFI~1.TXT\n")
+    cursor, _ = wait_for(b"LFNwrite\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat WORK/MOVBOX/KEEP.TXT\n")
     cursor, _ = wait_for(b"directory-move\r\n", cursor)
@@ -1148,6 +1248,7 @@ persisted_batch, _ = read_root_fat16_file(b"BATCH   ELF")
 if persisted_batch != child_elf:
     raise RuntimeError("multi-sector BATCH.ELF changed across the same-image cold reboot")
 print("QEMU cold reboot: multi-sector BATCH.ELF remained byte-identical and executable")
+print("QEMU cold reboot: created ASCII LFN and its generated 8.3 alias both read the persisted payload")
 
 # Exercise the real no-free-cluster write path on the disposable full-volume copy.
 serial = build_dir / "full-disk.serial"
@@ -1271,6 +1372,51 @@ for fat_index in range(fat_count):
     if not 0xFFF8 <= value <= 0xFFFF:
         raise SystemExit(f"FULL directory cluster {prefix_cluster} is not allocated in FAT {fat_index}")
 print("QEMU QMP PS/2 keyboard: cp -r full-disk preflight returned ENOSPC without creating FULLCOPY or changing FULL/CHILD; disk-full write stayed empty; cp removed its partial target, then mkdir-p reused the released cluster for the FULL prefix and preserved it after child ENOSPC")
+
+# Root-directory exhaustion is a distinct bounded failure from cluster ENOSPC.
+root_full_before = root_full_disk.read_bytes()
+serial = build_dir / "root-full.serial"
+qmp_path = build_dir / "root-full-qmp.sock"
+qmp_socket = None
+qmp_file = None
+qmp_id = 0
+proc = subprocess.Popen(
+    [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
+     "-drive", f"file={floppy},format=raw,if=floppy",
+     "-drive", f"file={root_full_disk},format=raw,if=ide,index=0", "-boot", "order=a",
+     "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
+     "-monitor", "none", "-display", "none", "-no-reboot", "-no-shutdown"],
+    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+)
+try:
+    connect_qmp()
+    cursor, _ = wait_for(b"NORTHSTAR_KEYBOARD_READY irq=1 scan=set1 queue=64 line=640", seconds=45)
+    cursor, _ = wait_for(b"northstar# ", cursor, 45)
+    type_text("write FullRootLongName.txt rejected\n")
+    cursor, _ = wait_for(b"error: FAT16 root directory is full; file was not created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat FullRootLongName.txt\n")
+    cursor, _ = wait_for(b"error: file not found", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+finally:
+    if qmp_file:
+        qmp_file.close()
+    if qmp_socket:
+        qmp_socket.close()
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    if proc.stderr:
+        stderr = proc.stderr.read()
+        if proc.returncode not in (0, -15, 143) and stderr:
+            sys.stderr.write(stderr.decode("utf-8", errors="replace"))
+if root_full_disk.read_bytes() != root_full_before:
+    raise RuntimeError("failed LFN creation changed the full root-directory image")
+print("QEMU root-directory-full LFN creation: explicit failure, no visible file, and byte-identical disk image passed")
 
 # The default kernel must fail closed and name the failure when its root disk is absent.
 missing_serial = build_dir / "missing-disk.serial"

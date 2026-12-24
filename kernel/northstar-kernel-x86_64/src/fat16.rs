@@ -1,8 +1,8 @@
 //! A bounded FAT16 reader and file writer for superfloppies and one MBR primary partition.
 //!
 //! This intentionally supports only 512-byte sectors, bounded ASCII FAT long/short
-//! name lookup, bounded subdirectory traversal, and writes to regular files in
-//! existing directories. New names created by this driver remain 8.3 names.
+//! name lookup and creation, bounded subdirectory traversal, and writes to regular
+//! files in existing directories.
 //! MBR support is limited to one non-overlapping FAT16 primary partition.
 //! All calculations are checked against both the BPB-declared volume and the
 //! block device's reported capacity.
@@ -14,6 +14,9 @@ pub const MAX_FILE_BYTES: usize = 120 * SECTOR_SIZE;
 pub const MAX_WRITE_BYTES: usize = 4 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 4;
 pub const MAX_LFN_NAME_BYTES: usize = 255;
+const MAX_LFN_SLOTS: usize = (MAX_LFN_NAME_BYTES + 12) / 13;
+const MAX_LONG_CREATE_SLOTS: usize = MAX_LFN_SLOTS + 1;
+const MAX_LONG_CREATE_PATCHES: usize = 4;
 pub const MAX_PATH_BYTES: usize =
     MAX_PATH_COMPONENTS * MAX_LFN_NAME_BYTES + MAX_PATH_COMPONENTS - 1;
 pub const MAX_PATH_INPUT_BYTES: usize = MAX_PATH_BYTES + 1;
@@ -329,6 +332,63 @@ struct DirectorySlot {
     lba: u32,
     offset: u16,
     following: Option<(u32, u16)>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryPosition {
+    lba: u32,
+    offset: u16,
+}
+
+impl DirectoryPosition {
+    const EMPTY: Self = Self { lba: 0, offset: 0 };
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryRun {
+    positions: [DirectoryPosition; MAX_LONG_CREATE_SLOTS],
+    count: usize,
+    following: Option<DirectoryPosition>,
+    trailing_free: usize,
+}
+
+impl DirectoryRun {
+    const EMPTY: Self = Self {
+        positions: [DirectoryPosition::EMPTY; MAX_LONG_CREATE_SLOTS],
+        count: 0,
+        following: None,
+        trailing_free: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryPatch {
+    lba: u32,
+    original: [u8; SECTOR_SIZE],
+    updated: [u8; SECTOR_SIZE],
+}
+
+impl DirectoryPatch {
+    const EMPTY: Self = Self {
+        lba: 0,
+        original: [0; SECTOR_SIZE],
+        updated: [0; SECTOR_SIZE],
+    };
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryGrowth {
+    clusters: [u16; MAX_LONG_CREATE_SLOTS],
+    count: usize,
+    old_tail: Option<(u16, u16)>,
+}
+
+impl DirectoryGrowth {
+    const EMPTY: Self = Self {
+        clusters: [0; MAX_LONG_CREATE_SLOTS],
+        count: 0,
+        old_tail: None,
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -1092,11 +1152,43 @@ impl Volume {
         path: &str,
     ) -> Result<File, Error<D::Error>> {
         self.reset_metadata_cache();
-        let (components, component_count) = short_path(path)?;
-        let short_name = components[component_count - 1];
-        let parent_directory =
-            self.resolve_components(device, &components[..component_count - 1])?;
-        self.create_entry_in_directory(device, parent_directory, short_name)
+        if let Ok((components, component_count)) = short_path::<D::Error>(path) {
+            let parent_directory =
+                self.resolve_components(device, &components[..component_count - 1])?;
+            return self.create_entry_in_directory(
+                device,
+                parent_directory,
+                components[component_count - 1],
+            );
+        }
+
+        let (components, component_count) = long_path::<D::Error>(path)?;
+        let (parent_path, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent_directory = self.resolve_directory(device, parent_path)?;
+        let name_bytes = name.as_bytes();
+        match self.find_entry_for_component(
+            device,
+            parent_directory,
+            components[component_count - 1].as_slice(),
+        ) {
+            Ok((_, _, attributes, _, _)) => {
+                return Err(if attributes & 0x10 != 0 {
+                    Error::IsDirectory
+                } else {
+                    Error::FileExists
+                });
+            }
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+
+        if let Ok(short_name) = short_name::<D::Error>(name) {
+            return self.create_entry_in_directory(device, parent_directory, short_name);
+        }
+        if component_count == 0 || !valid_lfn_component(name_bytes) {
+            return Err(Error::InvalidPath);
+        }
+        self.create_long_file_entry(device, parent_directory, name_bytes)
     }
 
     /// Create one short-name directory under the root or an existing directory.
@@ -3015,6 +3107,464 @@ impl Volume {
     ) -> Result<File, Error<D::Error>> {
         let slot = self.find_creation_slot_with_growth(device, parent_directory, short_name, 1)?;
         self.write_new_entry(device, parent_directory, short_name, slot, 0x20, 0)
+    }
+
+    fn create_long_file_entry<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        name: &[u8],
+    ) -> Result<File, Error<D::Error>> {
+        let short_name = self.find_unique_short_alias(device, parent_directory, name)?;
+        let lfn_count = name.len().div_ceil(13);
+        let slots_needed = lfn_count + 1;
+        let (run, growth) =
+            self.find_creation_run_with_growth(device, parent_directory, slots_needed)?;
+        match self.write_long_file_entry_transaction(
+            device,
+            parent_directory,
+            name,
+            short_name,
+            &run,
+        ) {
+            Ok(file) => Ok(file),
+            Err((error, directory_restored)) => {
+                if directory_restored && growth.count != 0 {
+                    self.rollback_fat_append(
+                        device,
+                        &growth.clusters[..growth.count],
+                        growth.old_tail,
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn find_unique_short_alias<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        long_name: &[u8],
+    ) -> Result<[u8; 11], Error<D::Error>> {
+        let mut used = [false; MAX_DIRECTORY_ENTRIES + 2];
+        let mut lfn = LfnState::EMPTY;
+        let mut consider = |entry: &[u8]| -> Result<bool, Error<D::Error>> {
+            if entry[11] == 0x0f {
+                lfn.push(entry);
+                return Ok(false);
+            }
+            if entry[0] == 0 || entry[0] == 0xe5 {
+                lfn.reset();
+                return Ok(entry[0] == 0);
+            }
+            let entry_short_name: [u8; 11] =
+                entry[..11].try_into().map_err(|_| Error::InvalidGeometry)?;
+            mark_short_alias_suffix(long_name, &entry_short_name, &mut used);
+            if entry[11] & 0x08 == 0 {
+                if let Some((existing_long_name, length)) = lfn.decode(&entry_short_name) {
+                    if let Ok(existing) = core::str::from_utf8(&existing_long_name[..length]) {
+                        if let Ok(existing_short) = short_name::<D::Error>(existing) {
+                            mark_short_alias_suffix(long_name, &existing_short, &mut used);
+                        }
+                    }
+                }
+            }
+            lfn.reset();
+            Ok(false)
+        };
+
+        match directory {
+            DirectoryLocation::Root => {
+                let mut sector = [0u8; SECTOR_SIZE];
+                let mut scanned = 0u16;
+                'root: for sector_index in 0..self.root_dir_sectors {
+                    let lba = self
+                        .root_start
+                        .checked_add(sector_index)
+                        .ok_or(Error::InvalidGeometry)?;
+                    self.read_checked(device, lba, &mut sector)?;
+                    for entry in sector.chunks_exact(32) {
+                        if scanned == self.root_entries {
+                            break 'root;
+                        }
+                        scanned += 1;
+                        if consider(entry)? {
+                            break 'root;
+                        }
+                    }
+                }
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+                let mut scanned = 0usize;
+                'subdirectory: for &cluster in &chain.clusters[..chain.count] {
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for entry in sector.chunks_exact(32) {
+                            if scanned == MAX_DIRECTORY_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            scanned += 1;
+                            if consider(entry)? {
+                                break 'subdirectory;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for suffix in 1..=MAX_DIRECTORY_ENTRIES + 1 {
+            if !used[suffix] {
+                return Ok(short_alias_for_lfn_name(long_name, suffix));
+            }
+        }
+        Err(Error::FileExists)
+    }
+
+    fn find_creation_run_with_growth<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        needed: usize,
+    ) -> Result<(DirectoryRun, DirectoryGrowth), Error<D::Error>> {
+        let run = self.find_creation_run(device, directory, needed)?;
+        if run.count == needed {
+            return Ok((run, DirectoryGrowth::EMPTY));
+        }
+        let start_cluster = match directory {
+            DirectoryLocation::Root => return Err(Error::RootDirectoryFull),
+            DirectoryLocation::Cluster(cluster) => cluster,
+        };
+        let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+        let entries_per_cluster = usize::try_from(
+            self.sectors_per_cluster
+                .checked_mul((SECTOR_SIZE / 32) as u32)
+                .ok_or(Error::InvalidGeometry)?,
+        )
+        .map_err(|_| Error::InvalidGeometry)?;
+        let missing_slots = needed.saturating_sub(run.trailing_free);
+        let growth_count = missing_slots
+            .checked_add(entries_per_cluster - 1)
+            .ok_or(Error::DirectoryTooLarge)?
+            / entries_per_cluster;
+        if growth_count == 0 {
+            return Err(Error::DirectoryFull);
+        }
+        let expanded_clusters = chain
+            .count
+            .checked_add(growth_count)
+            .ok_or(Error::DirectoryTooLarge)?;
+        let expanded_entries = expanded_clusters
+            .checked_mul(entries_per_cluster)
+            .ok_or(Error::DirectoryTooLarge)?;
+        if expanded_clusters > MAX_DIRECTORY_CLUSTERS_PER_SCAN
+            || expanded_entries > MAX_DIRECTORY_ENTRIES
+        {
+            return Err(Error::DirectoryTooLarge);
+        }
+
+        let free = self.find_free_clusters(device, growth_count)?;
+        let mut growth = DirectoryGrowth::EMPTY;
+        growth.count = growth_count;
+        growth.clusters[..growth_count].copy_from_slice(&free[..growth_count]);
+        let old_tail_index = chain.count - 1;
+        let old_tail = chain.clusters[old_tail_index];
+        let old_tail_value = chain.old_values[old_tail_index];
+        growth.old_tail = Some((old_tail, old_tail_value));
+
+        let zero_sector = [0u8; SECTOR_SIZE];
+        for &cluster in &growth.clusters[..growth_count] {
+            for sector_index in 0..self.sectors_per_cluster {
+                let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                self.write_checked(device, lba, &zero_sector)?;
+            }
+        }
+        for index in 0..growth_count {
+            let next = if index + 1 == growth_count {
+                u16::MAX
+            } else {
+                growth.clusters[index + 1]
+            };
+            if let Err(error) = self.set_fat_entry_all(device, growth.clusters[index], next) {
+                self.rollback_fat_append(device, &growth.clusters[..growth_count], None);
+                return Err(error);
+            }
+        }
+        if let Err(error) = self.set_fat_entry_all(device, old_tail, growth.clusters[0]) {
+            self.rollback_fat_append(device, &growth.clusters[..growth_count], growth.old_tail);
+            return Err(error);
+        }
+
+        let expanded_run = match self.find_creation_run(device, directory, needed) {
+            Ok(expanded_run) => expanded_run,
+            Err(error) => {
+                self.rollback_fat_append(device, &growth.clusters[..growth_count], growth.old_tail);
+                return Err(error);
+            }
+        };
+        if expanded_run.count != needed {
+            self.rollback_fat_append(device, &growth.clusters[..growth_count], growth.old_tail);
+            return Err(Error::DirectoryFull);
+        }
+        Ok((expanded_run, growth))
+    }
+
+    fn find_creation_run<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        needed: usize,
+    ) -> Result<DirectoryRun, Error<D::Error>> {
+        if needed == 0 || needed > MAX_LONG_CREATE_SLOTS {
+            return Err(Error::InvalidPath);
+        }
+        let mut run = DirectoryRun::EMPTY;
+        let mut run_length = 0usize;
+        let mut run_has_end_marker = false;
+        let mut end_of_directory = false;
+        let mut awaiting_following_marker = false;
+        let mut consider = |entry: &[u8], position: DirectoryPosition| {
+            if awaiting_following_marker {
+                run.following = Some(position);
+                return true;
+            }
+            if entry[0] == 0 {
+                end_of_directory = true;
+            }
+            if end_of_directory || entry[0] == 0xe5 {
+                if run_length < needed {
+                    run.positions[run_length] = position;
+                }
+                run_length += 1;
+                run.trailing_free = run_length;
+                run_has_end_marker |= entry[0] == 0;
+                if run_length == needed {
+                    run.count = needed;
+                    if run_has_end_marker {
+                        awaiting_following_marker = true;
+                    } else {
+                        return true;
+                    }
+                }
+            } else {
+                run_length = 0;
+                run.trailing_free = 0;
+                run_has_end_marker = false;
+            }
+            false
+        };
+
+        match directory {
+            DirectoryLocation::Root => {
+                let mut sector = [0u8; SECTOR_SIZE];
+                let mut scanned = 0u16;
+                'root: for sector_index in 0..self.root_dir_sectors {
+                    let lba = self
+                        .root_start
+                        .checked_add(sector_index)
+                        .ok_or(Error::InvalidGeometry)?;
+                    self.read_checked(device, lba, &mut sector)?;
+                    for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                        if scanned == self.root_entries {
+                            break 'root;
+                        }
+                        let position = DirectoryPosition {
+                            lba,
+                            offset: (entry_index * 32) as u16,
+                        };
+                        scanned += 1;
+                        if consider(entry, position) {
+                            break 'root;
+                        }
+                    }
+                }
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+                let mut scanned = 0usize;
+                'subdirectory: for &cluster in &chain.clusters[..chain.count] {
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                            if scanned == MAX_DIRECTORY_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            scanned += 1;
+                            let position = DirectoryPosition {
+                                lba,
+                                offset: (entry_index * 32) as u16,
+                            };
+                            if consider(entry, position) {
+                                break 'subdirectory;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(run)
+    }
+
+    fn write_long_file_entry_transaction<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        name: &[u8],
+        short_name: [u8; 11],
+        run: &DirectoryRun,
+    ) -> Result<File, (Error<D::Error>, bool)> {
+        if !valid_lfn_component(name) {
+            return Err((Error::InvalidPath, true));
+        }
+        let lfn_count = name.len().div_ceil(13);
+        let slots_needed = lfn_count + 1;
+        if run.count != slots_needed || slots_needed > MAX_LONG_CREATE_SLOTS {
+            return Err((Error::InvalidGeometry, true));
+        }
+
+        let mut patches = [DirectoryPatch::EMPTY; MAX_LONG_CREATE_PATCHES];
+        let mut patch_count = 0usize;
+        for index in 0..lfn_count {
+            let ordinal = (lfn_count - index) as u8;
+            let entry = encode_lfn_entry(name, &short_name, ordinal, lfn_count as u8);
+            let position = run.positions[index];
+            let patch_index = match self.directory_patch_index(
+                device,
+                position.lba,
+                &mut patches,
+                &mut patch_count,
+            ) {
+                Ok(index) => index,
+                Err(error) => return Err((error, true)),
+            };
+            let offset = usize::from(position.offset);
+            if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+                return Err((Error::InvalidGeometry, true));
+            }
+            patches[patch_index].updated[offset..offset + 32].copy_from_slice(&entry);
+        }
+
+        let short_position = run.positions[lfn_count];
+        let short_patch_index = match self.directory_patch_index(
+            device,
+            short_position.lba,
+            &mut patches,
+            &mut patch_count,
+        ) {
+            Ok(index) => index,
+            Err(error) => return Err((error, true)),
+        };
+        let short_offset = usize::from(short_position.offset);
+        if short_offset > SECTOR_SIZE - 32 || short_offset % 32 != 0 {
+            return Err((Error::InvalidGeometry, true));
+        }
+        let short_entry = &mut patches[short_patch_index].updated[short_offset..short_offset + 32];
+        short_entry.fill(0);
+        short_entry[..11].copy_from_slice(&short_name);
+        short_entry[11] = 0x20;
+
+        if let Some(following) = run.following {
+            let patch_index = match self.directory_patch_index(
+                device,
+                following.lba,
+                &mut patches,
+                &mut patch_count,
+            ) {
+                Ok(index) => index,
+                Err(error) => return Err((error, true)),
+            };
+            let offset = usize::from(following.offset);
+            if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+                return Err((Error::InvalidGeometry, true));
+            }
+            patches[patch_index].updated[offset] = 0;
+        }
+
+        let mut attempted = [false; MAX_LONG_CREATE_PATCHES];
+        for index in 0..patch_count {
+            if index == short_patch_index {
+                continue;
+            }
+            attempted[index] = true;
+            if let Err(error) =
+                self.write_checked(device, patches[index].lba, &patches[index].updated)
+            {
+                let restored = self.restore_directory_patches(device, &patches, &attempted);
+                return Err((error, restored));
+            }
+        }
+        attempted[short_patch_index] = true;
+        if let Err(error) = self.write_checked(
+            device,
+            patches[short_patch_index].lba,
+            &patches[short_patch_index].updated,
+        ) {
+            let restored = self.restore_directory_patches(device, &patches, &attempted);
+            return Err((error, restored));
+        }
+
+        Ok(File {
+            start_cluster: 0,
+            size: 0,
+            directory_lba: short_position.lba,
+            directory_offset: short_position.offset,
+            short_name,
+            parent_directory,
+            write_authorized: true,
+        })
+    }
+
+    fn directory_patch_index<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        lba: u32,
+        patches: &mut [DirectoryPatch; MAX_LONG_CREATE_PATCHES],
+        patch_count: &mut usize,
+    ) -> Result<usize, Error<D::Error>> {
+        if let Some(index) = patches[..*patch_count]
+            .iter()
+            .position(|patch| patch.lba == lba)
+        {
+            return Ok(index);
+        }
+        if *patch_count == patches.len() {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut original = [0u8; SECTOR_SIZE];
+        self.read_checked(device, lba, &mut original)?;
+        let index = *patch_count;
+        patches[index] = DirectoryPatch {
+            lba,
+            original,
+            updated: original,
+        };
+        *patch_count += 1;
+        Ok(index)
+    }
+
+    fn restore_directory_patches<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        patches: &[DirectoryPatch; MAX_LONG_CREATE_PATCHES],
+        attempted: &[bool; MAX_LONG_CREATE_PATCHES],
+    ) -> bool {
+        let mut restored = true;
+        for index in (0..patches.len()).rev() {
+            if attempted[index]
+                && self
+                    .write_checked(device, patches[index].lba, &patches[index].original)
+                    .is_err()
+            {
+                restored = false;
+            }
+        }
+        restored
     }
 
     fn find_creation_slot_with_growth<D: SectorDevice>(
@@ -5004,6 +5554,108 @@ fn short_name<E>(path: &str) -> Result<[u8; 11], Error<E>> {
         return Err(Error::InvalidPath);
     }
     Ok(result)
+}
+
+fn encode_lfn_entry(
+    long_name: &[u8],
+    short_name: &[u8; 11],
+    ordinal: u8,
+    slot_count: u8,
+) -> [u8; 32] {
+    let mut entry = [0xff; 32];
+    entry[0] = ordinal | if ordinal == slot_count { 0x40 } else { 0 };
+    entry[11] = 0x0f;
+    entry[12] = 0;
+    entry[13] = short_name_checksum(short_name);
+    entry[26..28].fill(0);
+    let base = usize::from(ordinal - 1) * 13;
+    for (index, offset) in LFN_UNIT_OFFSETS.iter().copied().enumerate() {
+        let name_index = base + index;
+        let unit = if name_index < long_name.len() {
+            u16::from(long_name[name_index])
+        } else if name_index == long_name.len() {
+            0
+        } else {
+            0xffff
+        };
+        entry[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    entry
+}
+
+fn short_alias_for_lfn_name(long_name: &[u8], suffix: usize) -> [u8; 11] {
+    let mut alias = [b' '; 11];
+    let dot = long_name.iter().rposition(|byte| *byte == b'.');
+    let stem = dot.map_or(long_name, |index| &long_name[..index]);
+    let extension = dot.map_or(&[][..], |index| &long_name[index + 1..]);
+    let mut stem_chars = [b'F'; 8];
+    let mut stem_count = 0usize;
+    for byte in stem.iter().copied() {
+        if is_short_name_character(byte) && stem_count < stem_chars.len() {
+            stem_chars[stem_count] = byte.to_ascii_uppercase();
+            stem_count += 1;
+        }
+    }
+    if stem_count == 0 {
+        stem_chars[0] = b'F';
+        stem_count = 1;
+    }
+
+    let mut digits = [0u8; 10];
+    let mut number = suffix;
+    let mut digit_count = 0usize;
+    while number != 0 {
+        digits[digit_count] = b'0' + (number % 10) as u8;
+        number /= 10;
+        digit_count += 1;
+    }
+    let base_prefix_len = 8usize.saturating_sub(digit_count + 1);
+    let prefix_len = stem_count.min(base_prefix_len);
+    alias[..prefix_len].copy_from_slice(&stem_chars[..prefix_len]);
+    alias[prefix_len] = b'~';
+    for index in 0..digit_count {
+        alias[prefix_len + 1 + index] = digits[digit_count - index - 1];
+    }
+    let mut extension_count = 0usize;
+    for source in extension.iter().copied() {
+        if is_short_name_character(source) && extension_count < 3 {
+            alias[8 + extension_count] = source.to_ascii_uppercase();
+            extension_count += 1;
+        }
+    }
+    alias
+}
+
+fn mark_short_alias_suffix(long_name: &[u8], existing: &[u8; 11], used: &mut [bool]) {
+    let base_end = existing[..8]
+        .iter()
+        .position(|byte| *byte == b' ')
+        .unwrap_or(8);
+    let Some(tilde) = existing[..base_end].iter().position(|byte| *byte == b'~') else {
+        return;
+    };
+    if tilde == 0 || tilde + 1 >= base_end {
+        return;
+    }
+    let mut suffix = 0usize;
+    for digit in &existing[tilde + 1..base_end] {
+        if !digit.is_ascii_digit() {
+            return;
+        }
+        let Some(next) = suffix
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(usize::from(*digit - b'0')))
+        else {
+            return;
+        };
+        suffix = next;
+    }
+    if suffix == 0 || suffix >= used.len() {
+        return;
+    }
+    if short_alias_for_lfn_name(long_name, suffix) == *existing {
+        used[suffix] = true;
+    }
 }
 
 /// Resolve a FAT16 path against a canonical cwd and return its root-relative form.

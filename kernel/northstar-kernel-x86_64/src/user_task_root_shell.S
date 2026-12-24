@@ -2399,7 +2399,7 @@ touch_exists_text:
     .ascii "error: path already exists; touch creates new files only\r\n"
 .set touch_exists_text_len, .-touch_exists_text
 touch_usage_text:
-    .ascii "usage: touch PATH (new empty FAT16 8.3 file)\r\n"
+    .ascii "usage: touch PATH (new empty FAT16 ASCII LFN or 8.3 file)\r\n"
 .set touch_usage_text_len, .-touch_usage_text
 cd_usage_text:
     .ascii "usage: cd [PATH] (no PATH returns to the FAT16 root)\r\n"

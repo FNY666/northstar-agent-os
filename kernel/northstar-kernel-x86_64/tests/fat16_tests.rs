@@ -351,6 +351,13 @@ fn set_root_raw_entry(disk: &mut MemoryDisk, slot: usize, entry: &[u8; 32]) {
     disk.sectors.entry(lba).or_insert([0; SECTOR_SIZE])[offset..offset + 32].copy_from_slice(entry);
 }
 
+fn root_raw_entry(disk: &MemoryDisk, slot: usize) -> [u8; 32] {
+    let lba = ROOT_START + (slot * 32 / SECTOR_SIZE) as u32;
+    let offset = slot * 32 % SECTOR_SIZE;
+    let sector = disk.sectors.get(&lba).copied().unwrap_or([0; SECTOR_SIZE]);
+    sector[offset..offset + 32].try_into().unwrap()
+}
+
 fn set_cluster_raw_entry(disk: &mut MemoryDisk, cluster: u16, slot: usize, entry: &[u8; 32]) {
     let sectors_per_cluster = u32::from(disk.sectors.get(&0).unwrap()[13]);
     let lba = DATA_START
@@ -1112,6 +1119,247 @@ fn malformed_lfn_ordinals_and_missing_last_marker_fall_back_to_the_short_alias()
             .unwrap();
         assert_eq!(entry.has_long_name, 0);
         assert_eq!(&entry.name[..12], b"LONGDO~1.TXT");
+    }
+}
+
+#[test]
+fn creates_writes_and_reopens_ascii_long_filename_through_long_name_and_alias() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let name = "This is a long name.txt";
+    let alias = *b"THISIS~1TXT";
+    let mut created = volume.create_file(&mut disk, name).unwrap();
+
+    let root = disk.sectors.get(&ROOT_START).unwrap();
+    let first_lfn = &root[32..64];
+    let second_lfn = &root[64..96];
+    let short_entry = &root[96..128];
+    let checksum = alias
+        .iter()
+        .fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte));
+    assert_eq!(first_lfn[0], 0x42);
+    assert_eq!(second_lfn[0], 1);
+    assert_eq!(first_lfn[11], 0x0f);
+    assert_eq!(second_lfn[11], 0x0f);
+    assert_eq!(first_lfn[13], checksum);
+    assert_eq!(second_lfn[13], checksum);
+    assert_eq!(&short_entry[..11], &alias);
+    assert_eq!(short_entry[11], 0x20);
+    assert_eq!(root[128], 0, "the next end marker must remain intact");
+
+    let payload = b"written through the LFN";
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, 0, payload),
+        Ok(payload.len())
+    );
+    let long_file = volume
+        .open_file(&mut disk, "this IS a long name.TXT")
+        .unwrap();
+    let alias_file = volume.open_file(&mut disk, "THISIS~1.TXT").unwrap();
+    assert_eq!(long_file.len(), payload.len());
+    assert_eq!(alias_file.len(), payload.len());
+    let mut readback = [0u8; 32];
+    assert_eq!(
+        volume.read_file_at(&mut disk, long_file, 0, &mut readback),
+        Ok(payload.len())
+    );
+    assert_eq!(&readback[..payload.len()], payload);
+    assert_eq!(volume.stat_path(&mut disk, name).unwrap().name, alias);
+    let mut entries = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 8];
+    let page = volume
+        .list_directory_long_page(&mut disk, "", 0, &mut entries)
+        .unwrap();
+    let listed = entries[..page.count]
+        .iter()
+        .find(|entry| entry.short_name == alias)
+        .unwrap();
+    assert_eq!(listed.has_long_name, 1);
+    assert_eq!(&listed.name[..name.len()], name.as_bytes());
+}
+
+#[test]
+fn generated_short_alias_skips_collisions_with_short_names_and_existing_long_names() {
+    let mut disk = MemoryDisk::new();
+    disk.set_root_entry_at(1, b"COLLIS~1TXT", 0x20, 0, 0);
+    let existing_alias = *b"OTHER~1 TXT";
+    let existing_lfn = lfn_slots("COLLIS~2.TXT", &existing_alias);
+    set_root_raw_entry(&mut disk, 2, &existing_lfn[0]);
+    disk.set_root_entry_at(3, &existing_alias, 0x20, 0, 0);
+    let volume = mounted(&mut disk);
+
+    let created = volume.create_file(&mut disk, "Collision Name.txt").unwrap();
+    let root = disk.sectors.get(&ROOT_START).unwrap();
+    let short_entry = &root[6 * 32..7 * 32];
+    assert_eq!(&short_entry[..11], b"COLLIS~3TXT");
+    assert_eq!(created.len(), 0);
+    let writes_before_duplicate = disk.writes.len();
+    assert_eq!(
+        volume.create_file(&mut disk, "collision name.TXT"),
+        Err(Error::FileExists)
+    );
+    assert_eq!(disk.writes.len(), writes_before_duplicate);
+    assert!(volume.open_file(&mut disk, "COLLIS~3.TXT").is_ok());
+}
+
+#[test]
+fn writes_valid_lfn_sequences_for_13_14_and_255_byte_names() {
+    for name in [
+        "ABCDEFGHIJKLM".to_owned(),
+        "ABCDEFGHIJKLMN".to_owned(),
+        "Z".repeat(255),
+    ] {
+        let mut disk = MemoryDisk::new();
+        let volume = mounted(&mut disk);
+        let created = volume.create_file(&mut disk, &name).unwrap();
+        assert!(created.is_empty());
+
+        let lfn_count = name.len().div_ceil(13);
+        let mut alias = [0u8; 11];
+        for index in 0..lfn_count {
+            let entry = root_raw_entry(&disk, index + 1);
+            let expected_ordinal = (lfn_count - index) as u8 | if index == 0 { 0x40 } else { 0 };
+            assert_eq!(entry[0], expected_ordinal, "name length={}", name.len());
+            assert_eq!(entry[11], 0x0f);
+            assert_eq!(entry[12], 0);
+            assert_eq!(&entry[26..28], &[0, 0]);
+        }
+        let short_entry = root_raw_entry(&disk, lfn_count + 1);
+        alias.copy_from_slice(&short_entry[..11]);
+        let alias_base_end = alias[..8]
+            .iter()
+            .position(|byte| *byte == b' ')
+            .unwrap_or(8);
+        let alias_ext_end = alias[8..]
+            .iter()
+            .position(|byte| *byte == b' ')
+            .map(|length| 8 + length)
+            .unwrap_or(11);
+        let alias_path = if alias_ext_end == 8 {
+            String::from_utf8(alias[..alias_base_end].to_vec()).unwrap()
+        } else {
+            format!(
+                "{}.{}",
+                String::from_utf8(alias[..alias_base_end].to_vec()).unwrap(),
+                String::from_utf8(alias[8..alias_ext_end].to_vec()).unwrap()
+            )
+        };
+        assert_eq!(root_raw_entry(&disk, lfn_count + 2)[0], 0);
+        assert!(volume.open_file(&mut disk, &name).unwrap().is_empty());
+        assert!(volume.open_file(&mut disk, &alias_path).unwrap().is_empty());
+        assert_eq!(
+            volume.stat_path(&mut disk, &name).unwrap().name,
+            alias,
+            "name length={}",
+            name.len()
+        );
+    }
+}
+
+#[test]
+fn long_name_creation_crosses_root_sector_boundary_and_keeps_the_end_marker() {
+    let mut disk = MemoryDisk::new();
+    for slot in 1..15 {
+        let name: [u8; 11] = format!("F{:07}TXT", slot).into_bytes().try_into().unwrap();
+        disk.set_root_entry_at(slot, &name, 0x20, 0, 0);
+    }
+    let volume = mounted(&mut disk);
+    volume.create_file(&mut disk, "ABCDEFGHIJKLMN").unwrap();
+
+    let first_sector = disk.sectors.get(&ROOT_START).unwrap();
+    let second_sector = disk.sectors.get(&(ROOT_START + 1)).unwrap();
+    assert_eq!(first_sector[15 * 32], 0x42);
+    assert_eq!(second_sector[0], 1);
+    assert_eq!(&second_sector[32..43], b"ABCDEF~1   ");
+    assert_eq!(second_sector[32 + 11], 0x20);
+    assert_eq!(second_sector[64], 0);
+    assert!(volume.open_file(&mut disk, "ABCDEFGHIJKLMN").is_ok());
+}
+
+#[test]
+fn full_subdirectory_grows_by_two_clusters_for_a_255_byte_lfn_and_preserves_file_io() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume.create_directory(&mut disk, "TREE").unwrap();
+    for index in 0..14 {
+        volume
+            .create_file(&mut disk, &format!("TREE/F{index:02}.TXT"))
+            .unwrap();
+    }
+    let name = "X".repeat(255);
+    let path = format!("TREE/{name}");
+    let mut created = volume.create_file(&mut disk, &path).unwrap();
+    assert_eq!(disk.fat_value(0, 4), 5);
+    assert_eq!(disk.fat_value(1, 4), 5);
+    assert_eq!(disk.fat_value(0, 5), 6);
+    assert_eq!(disk.fat_value(1, 5), 6);
+    assert!(disk.fat_value(0, 6) >= 0xfff8);
+    assert!(disk.fat_value(1, 6) >= 0xfff8);
+
+    let first_new_cluster = disk.sectors.get(&(DATA_START + 3)).unwrap();
+    let second_new_cluster = disk.sectors.get(&(DATA_START + 4)).unwrap();
+    assert_eq!(first_new_cluster[0], 0x54, "20th LFN slot starts the run");
+    assert_eq!(second_new_cluster[3 * 32], 1);
+    assert_eq!(&second_new_cluster[4 * 32..4 * 32 + 11], b"XXXXXX~1   ");
+    let payload = b"cluster-spanning long file";
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut created, 0, payload),
+        Ok(payload.len())
+    );
+    let long_file = volume.open_file(&mut disk, &path).unwrap();
+    let alias_file = volume.open_file(&mut disk, "TREE/XXXXXX~1").unwrap();
+    assert_eq!(long_file.len(), payload.len());
+    assert_eq!(alias_file.len(), payload.len());
+    let mut readback = [0u8; 32];
+    assert_eq!(
+        volume.read_file_at(&mut disk, alias_file, 0, &mut readback),
+        Ok(payload.len())
+    );
+    assert_eq!(&readback[..payload.len()], payload);
+}
+
+#[test]
+fn long_name_growth_and_directory_sector_failures_restore_tail_and_leave_no_entry() {
+    let name = "Z".repeat(255);
+    let path = format!("TREE/{name}");
+    for failure in 0..4 {
+        let mut disk = MemoryDisk::new();
+        let volume = mounted(&mut disk);
+        volume.create_directory(&mut disk, "TREE").unwrap();
+        for index in 0..14 {
+            volume
+                .create_file(&mut disk, &format!("TREE/F{index:02}.TXT"))
+                .unwrap();
+        }
+        disk.clear_requests();
+        match failure {
+            0 => disk.fail_write_once_lba = Some(DATA_START + 3),
+            1 => disk.fail_write_once_lba = Some(FAT_START + FAT_SECTORS as u32),
+            2 => disk.fail_write_at_nth_lba = Some((DATA_START + 3, 2)),
+            _ => disk.fail_write_at_nth_lba = Some((DATA_START + 4, 2)),
+        }
+
+        assert_eq!(
+            volume.create_file(&mut disk, &path),
+            Err(Error::DeviceWrite(DeviceError::Io)),
+            "failure case {failure}"
+        );
+        for copy in 0..2 {
+            assert_eq!(disk.fat_value(copy, 4), 0xffff, "failure case {failure}");
+            assert_eq!(disk.fat_value(copy, 5), 0, "failure case {failure}");
+            assert_eq!(disk.fat_value(copy, 6), 0, "failure case {failure}");
+        }
+        assert_eq!(
+            volume.open_file(&mut disk, &path),
+            Err(Error::FileNotFound),
+            "failure case {failure}"
+        );
+        assert!(volume.open_file(&mut disk, "TREE/F13.TXT").is_ok());
     }
 }
 
@@ -2770,7 +3018,7 @@ fn create_rejects_bad_names_duplicates_and_full_fixed_root_without_touching_disk
     let mut disk = MemoryDisk::new();
     let volume = mounted(&mut disk);
     disk.clear_requests();
-    for bad_name in ["../BAD.TXT", "TOOLONGNAME.TXT", "A.B.C", "BAD."] {
+    for bad_name in ["../BAD.TXT", "BAD.", "BAD/../FILE.TXT", "BAD?.TXT"] {
         assert_eq!(
             volume.create_file(&mut disk, bad_name),
             Err(Error::InvalidPath),
@@ -2793,6 +3041,10 @@ fn create_rejects_bad_names_duplicates_and_full_fixed_root_without_touching_disk
     full_disk.clear_requests();
     assert_eq!(
         full_volume.create_file(&mut full_disk, "EXTRA.TXT"),
+        Err(Error::RootDirectoryFull)
+    );
+    assert_eq!(
+        full_volume.create_file(&mut full_disk, "A long name.txt"),
         Err(Error::RootDirectoryFull)
     );
     assert!(full_disk.writes.is_empty());
