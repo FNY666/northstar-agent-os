@@ -18,7 +18,13 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from tools import ToolAccessError, ToolContext, ToolInputError, ToolResult, ToolSpec, grep_files
-from code_task import CodeTaskError, _git_environment_for_repository
+from code_task import (
+    CodeTaskError,
+    _find_real_git_directory_root,
+    _git_environment_for_repository,
+    _reject_external_git_object_alternates,
+    _validate_repository_index_paths,
+)
 
 MAX_REPOSITORY_FILES = 8_000
 MAX_PATCH_BYTES = 256 * 1024
@@ -47,9 +53,13 @@ def _run_git(
     if ctx.sandbox is None:
         raise ToolAccessError("repository tools need a workspace sandbox")
     try:
+        repository = _find_real_git_directory_root(Path(ctx.sandbox.root_real))
+        _reject_external_git_object_alternates(repository)
         environment = _git_environment_for_repository(ctx.sandbox.root_real)
+        if arguments and arguments[0] in {"status", "diff", "add", "ls-files"}:
+            _validate_repository_index_paths(ctx.sandbox.root_real, environment)
     except CodeTaskError as error:
-        raise ToolInputError(f"Git configuration was refused: {error}") from error
+        raise ToolInputError(f"Git configuration or index was refused: {error}") from error
     process = subprocess.run(
         ["git", "-C", str(ctx.sandbox.root_real), *arguments],
         input=stdin,

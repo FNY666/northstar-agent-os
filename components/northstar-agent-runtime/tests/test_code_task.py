@@ -52,6 +52,423 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
         git(root, "commit", "-m", "initial")
         return root
 
+    def test_workspace_refuses_symlinked_external_pack_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            external = parent / "external"
+            external.mkdir()
+            git(external, "init", "-b", "main")
+            git(external, "config", "user.email", "northstar-tests@example.invalid")
+            git(external, "config", "user.name", "Northstar Tests")
+            (external / "private.py").write_text("PRIVATE = True\n", encoding="utf-8")
+            git(external, "add", "private.py")
+            git(external, "commit", "-m", "private repository")
+            git(external, "gc", "--aggressive")
+            external_head = git(external, "rev-parse", "HEAD")
+
+            pack_dir = source / ".git" / "objects" / "pack"
+            pack_dir.rmdir()
+            pack_dir.symlink_to(external / ".git" / "objects" / "pack", target_is_directory=True)
+            git(source, "update-ref", git(source, "symbolic-ref", "HEAD"), external_head)
+            self.assertEqual(git(source, "show", "HEAD:private.py"), "PRIVATE = True")
+
+            evidence = parent / "evidence"
+            with self.assertRaisesRegex(CodeTaskError, "redirected Git object metadata"):
+                IsolatedCodeWorkspace(source, evidence_root=evidence).prepare()
+            self.assertFalse(evidence.exists())
+
+    def test_workspace_accepts_its_own_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            linked = parent / "linked-worktree"
+            git(source, "worktree", "add", "--detach", str(linked), "HEAD")
+            isolated = IsolatedCodeWorkspace(
+                linked, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertEqual(isolated.repository, linked.resolve())
+            finally:
+                isolated.cleanup()
+
+    def test_workspace_accepts_a_relative_linked_worktree_backlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            linked = parent / "linked-worktree"
+            git(source, "worktree", "add", "--detach", str(linked), "HEAD")
+            admin = source / ".git" / "worktrees" / "linked-worktree"
+            backlink = admin / "gitdir"
+            backlink.write_text(
+                os.path.relpath(linked / ".git", admin) + "\n", encoding="utf-8"
+            )
+            isolated = IsolatedCodeWorkspace(
+                linked, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertEqual(isolated.repository, linked.resolve())
+            finally:
+                isolated.cleanup()
+
+    def test_workspace_accepts_a_linked_worktree_of_a_bare_repository(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            bare = parent / "project.git"
+            git(parent, "init", "--bare", str(bare))
+            seed = parent / "seed"
+            seed.mkdir()
+            git(seed, "init", "-b", "main")
+            git(seed, "config", "user.email", "northstar-tests@example.invalid")
+            git(seed, "config", "user.name", "Northstar Tests")
+            (seed / "app.py").write_text("value = 1\n", encoding="utf-8")
+            git(seed, "add", "app.py")
+            git(seed, "commit", "-m", "initial")
+            git(seed, "push", str(bare), "HEAD:refs/heads/main")
+            linked = parent / "linked-bare-worktree"
+            git(bare, "worktree", "add", "--detach", str(linked), "main")
+            isolated = IsolatedCodeWorkspace(
+                linked, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertEqual(isolated.repository, linked.resolve())
+            finally:
+                isolated.cleanup()
+
+    def test_workspace_refuses_real_git_directory_with_external_commondir(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            external = parent / "external"
+            external.mkdir()
+            git(external, "init", "-b", "main")
+            git(external, "config", "user.email", "northstar-tests@example.invalid")
+            git(external, "config", "user.name", "Northstar Tests")
+            (external / "private.py").write_text("PRIVATE = True\n", encoding="utf-8")
+            git(external, "add", "private.py")
+            git(external, "commit", "-m", "private repository")
+            (source / ".git" / "commondir").write_text(
+                str(external / ".git") + "\n", encoding="utf-8"
+            )
+            evidence = parent / "evidence"
+            with self.assertRaisesRegex(CodeTaskError, "commondir"):
+                IsolatedCodeWorkspace(source, evidence_root=evidence).prepare()
+            self.assertFalse(evidence.exists())
+
+    def test_workspace_refuses_linked_worktree_with_external_commondir(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            linked = parent / "linked-worktree"
+            git(source, "worktree", "add", "--detach", str(linked), "HEAD")
+            external = parent / "external"
+            external.mkdir()
+            git(external, "init", "-b", "main")
+            (source / ".git" / "worktrees" / "linked-worktree" / "commondir").write_text(
+                str(external / ".git") + "\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(CodeTaskError, "commondir"):
+                IsolatedCodeWorkspace(
+                    linked, evidence_root=parent / "evidence"
+                ).prepare()
+
+    def test_workspace_refuses_external_git_object_alternates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            external = parent / "external"
+            external.mkdir()
+            git(external, "init", "-b", "main")
+            git(external, "config", "user.email", "northstar-tests@example.invalid")
+            git(external, "config", "user.name", "Northstar Tests")
+            (external / "private.py").write_text("PRIVATE = True\n", encoding="utf-8")
+            git(external, "add", "private.py")
+            git(external, "commit", "-m", "private repository")
+
+            alternates = source / ".git" / "objects" / "info" / "alternates"
+            alternates.write_text(
+                str(external / ".git" / "objects") + "\n", encoding="utf-8"
+            )
+            external_head = git(external, "rev-parse", "HEAD")
+            git(source, "update-ref", git(source, "symbolic-ref", "HEAD"), external_head)
+            self.assertEqual(git(source, "show", "HEAD:private.py"), "PRIVATE = True")
+
+            evidence = parent / "evidence"
+            with self.assertRaisesRegex(CodeTaskError, "external Git object alternates"):
+                IsolatedCodeWorkspace(source, evidence_root=evidence).prepare()
+            self.assertFalse(evidence.exists())
+
+    def test_workspace_refuses_symlink_in_loose_object_prefix(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            outside = parent / "outside-object"
+            outside.write_bytes(b"external object bytes")
+            object_prefix = source / ".git" / "objects" / "ff"
+            object_prefix.mkdir()
+            (object_prefix / "fake-object").symlink_to(outside)
+            with self.assertRaisesRegex(CodeTaskError, "redirected Git object metadata"):
+                IsolatedCodeWorkspace(
+                    source, evidence_root=parent / "evidence"
+                ).prepare()
+
+    def test_workspace_refuses_whitespace_prefixed_alternate_comment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            alternates = source / ".git" / "objects" / "info" / "alternates"
+            alternates.write_text("  # this is a pathname to Git\n", encoding="utf-8")
+            with self.assertRaisesRegex(CodeTaskError, "external Git object alternates"):
+                IsolatedCodeWorkspace(
+                    source, evidence_root=parent / "evidence"
+                ).prepare()
+
+    def test_workspace_accepts_standard_commit_graph_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            git(source, "commit-graph", "write", "--reachable", "--split")
+            graph_dir = source / ".git" / "objects" / "info" / "commit-graphs"
+            self.assertTrue(graph_dir.is_dir())
+            self.assertTrue(any(graph_dir.iterdir()))
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertIsNotNone(isolated.worktree)
+            finally:
+                isolated.cleanup()
+
+    def test_workspace_refuses_external_object_storage_directory(self):
+        from code_task import _reject_external_git_object_alternates
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            external_objects = parent / "external-objects"
+            external_objects.mkdir()
+
+            def fake_git(_root, *arguments, **_kwargs):
+                if arguments[-2:] == ("--git-path", "objects"):
+                    output = str(external_objects)
+                elif arguments[-2:] == ("--git-common-dir",):
+                    output = str(source / ".git")
+                else:
+                    raise AssertionError(arguments)
+                return subprocess.CompletedProcess(
+                    ["git", *arguments], 0, output.encode("utf-8") + b"\n", b""
+                )
+
+            with patch("code_task._run_git", side_effect=fake_git):
+                with self.assertRaisesRegex(
+                    CodeTaskError, "external Git object storage directory"
+                ):
+                    _reject_external_git_object_alternates(source)
+
+    def test_workspace_refuses_external_object_storage_directory(self):
+        from code_task import _reject_external_git_object_alternates
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            external_objects = parent / "external-objects"
+            external_objects.mkdir()
+
+            def fake_git(_root, *arguments, **_kwargs):
+                if arguments[-2:] == ("--git-path", "objects"):
+                    output = str(external_objects)
+                elif arguments == ("rev-parse", "--git-common-dir"):
+                    output = str(source / ".git")
+                else:
+                    raise AssertionError(arguments)
+                return subprocess.CompletedProcess(
+                    ["git", *arguments], 0, output.encode("utf-8") + b"\n", b""
+                )
+
+            with patch("code_task._run_git", side_effect=fake_git):
+                with self.assertRaisesRegex(
+                    CodeTaskError, "external Git object storage directory"
+                ):
+                    _reject_external_git_object_alternates(source)
+
+    def test_source_status_does_not_run_submodule_local_filter(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            child = parent / "child"
+            child.mkdir()
+            git(child, "init", "-b", "main")
+            git(child, "config", "user.email", "northstar-tests@example.invalid")
+            git(child, "config", "user.name", "Northstar Tests")
+            (child / "tracked.txt").write_text("tracked data\n", encoding="utf-8")
+            (child / ".gitattributes").write_text(
+                "tracked.txt filter=probe\n", encoding="utf-8"
+            )
+            git(child, "add", "tracked.txt", ".gitattributes")
+            git(child, "commit", "-m", "submodule content")
+            git(source, "-c", "protocol.file.allow=always", "submodule", "add", str(child), "sub")
+            git(source, "commit", "-m", "record submodule")
+
+            marker = parent / "submodule-filter-ran"
+            command = parent / "submodule-clean.sh"
+            command.write_text(
+                f"#!/bin/sh\n: > '{marker}'\ncat\n", encoding="utf-8"
+            )
+            command.chmod(0o700)
+            module_config = source / ".git" / "modules" / "sub" / "config"
+            git(source, "config", "--file", str(module_config), "filter.probe.clean", str(command))
+
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertFalse(marker.exists(), "submodule-local filter executed during source status")
+            finally:
+                isolated.cleanup()
+
+    def test_workspace_refuses_gitfile_pointing_at_an_external_repository(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            external = parent / "external"
+            external.mkdir()
+            git(external, "init", "-b", "main")
+            git(external, "config", "user.email", "northstar-tests@example.invalid")
+            git(external, "config", "user.name", "Northstar Tests")
+            (external / "private.py").write_text("PRIVATE = True\n", encoding="utf-8")
+            git(external, "add", "private.py")
+            git(external, "commit", "-m", "private repository")
+
+            workspace = parent / "workspace"
+            workspace.mkdir()
+            (workspace / ".git").write_text(
+                f"gitdir: {external / '.git'}\n", encoding="utf-8"
+            )
+            evidence = parent / "evidence"
+            with self.assertRaisesRegex(CodeTaskError, "refuses a .git pointer"):
+                IsolatedCodeWorkspace(workspace, evidence_root=evidence).prepare()
+            self.assertFalse(evidence.exists())
+
+    def test_repository_git_environment_disables_lazy_fetch(self):
+        from code_task import _git_environment_for_repository
+
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self.make_repository(Path(temporary))
+            environment = _git_environment_for_repository(repository)
+            self.assertEqual(environment.get("GIT_NO_LAZY_FETCH"), "1")
+
+    def test_git_output_limit_stops_child_before_buffering_large_stdout(self):
+        import time
+        from code_task import _run_git_with_output_limit
+
+        command = [
+            sys.executable,
+            "-c",
+            "import sys,time; sys.stdout.buffer.write(b'x'*1000000); "
+            "sys.stdout.flush(); time.sleep(10)",
+        ]
+        started = time.monotonic()
+        with self.assertRaisesRegex(CodeTaskError, "index exceeds the safety limit"):
+            _run_git_with_output_limit(
+                command,
+                os.environ.copy(),
+                max_bytes=4096,
+                timeout=5,
+            )
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_bounded_git_metadata_reader_refuses_symlinks_and_oversized_files(self):
+        from code_task import _read_regular_file_bounded
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            real = parent / "real"
+            real.write_text("safe\n", encoding="utf-8")
+            link = parent / "link"
+            link.symlink_to(real)
+            with self.assertRaisesRegex(CodeTaskError, "cannot safely read|not a regular file"):
+                _read_regular_file_bounded(
+                    link, max_bytes=16, description="test metadata"
+                )
+            large = parent / "large"
+            large.write_bytes(b"x" * 100)
+            with self.assertRaisesRegex(CodeTaskError, "inspection limit"):
+                _read_regular_file_bounded(
+                    large, max_bytes=32, description="test metadata"
+                )
+
+    def test_git_version_gate_requires_config_and_lazy_fetch_support(self):
+        from code_task import _git_supports_safe_environment
+
+        cases = {
+            (2, 30, 9): False,
+            (2, 39, 3): False,
+            (2, 39, 4): True,
+            (2, 39, 5): True,
+            (2, 40, 1): False,
+            (2, 40, 2): True,
+            (2, 41, 1): True,
+            (2, 42, 2): True,
+            (2, 43, 4): True,
+            (2, 44, 0): False,
+            (2, 44, 1): True,
+            (2, 45, 0): False,
+            (2, 45, 1): True,
+            (2, 46, 0): True,
+        }
+        for version, expected in cases.items():
+            with self.subTest(version=version):
+                self.assertEqual(_git_supports_safe_environment(version), expected)
+
+    def test_repository_index_admission_preserves_non_utf8_posix_names(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            blob = subprocess.run(
+                ["git", "-C", str(source), "hash-object", "-w", "--stdin"],
+                input=b"content\n",
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ).stdout.strip()
+            raw_name = b"weird-\xff-name.py"
+            subprocess.run(
+                [
+                    b"git", b"-C", os.fsencode(source), b"update-index", b"--add",
+                    b"--cacheinfo", b"100644," + blob + b"," + raw_name,
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertIsNotNone(isolated.worktree)
+            finally:
+                isolated.cleanup()
+
+    def test_repository_git_disables_promisor_lazy_fetch_commands(self):
+        from code_task import _git_environment_for_repository, _run_git
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            marker = parent / "ssh-command-ran"
+            ssh_command = parent / "ssh-command"
+            ssh_command.write_text(
+                f"#!/bin/sh\n: > '{marker}'\nexit 1\n", encoding="utf-8"
+            )
+            ssh_command.chmod(0o700)
+            git(source, "config", "remote.origin.promisor", "true")
+            git(source, "config", "remote.origin.url", "ssh://example.invalid/repository.git")
+            git(source, "config", "core.sshCommand", str(ssh_command))
+
+            environment = _git_environment_for_repository(source)
+            self.assertEqual(environment["GIT_NO_LAZY_FETCH"], "1")
+            _run_git(source, "diff", "HEAD", "d" * 40, check=False)
+            self.assertFalse(marker.exists(), "promisor remote command executed")
+
     def test_task_requires_a_goal(self):
         with self.assertRaises(CodeTaskError):
             CodeTask(goal="")
@@ -88,6 +505,44 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             self.assertTrue(patch_path.exists())
             self.assertTrue(task_path.exists())
             self.assertTrue(verification_path.exists())
+
+    def test_worktree_checkout_does_not_run_worktree_config_filter_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            (source / ".gitattributes").write_text(
+                "app.py filter=probe\n", encoding="utf-8"
+            )
+            git(source, "add", ".gitattributes")
+            git(source, "commit", "-m", "declare filter")
+            git(source, "config", "extensions.worktreeConfig", "true")
+
+            marker = parent / "filter-ran"
+            filter_command = parent / "smudge.sh"
+            filter_command.write_text(
+                f"#!/bin/sh\n: > '{marker}'\ncat\n", encoding="utf-8"
+            )
+            filter_command.chmod(0o700)
+            filter_config = parent / "filter.cfg"
+            filter_config.write_text(
+                f'[filter "probe"]\n\tsmudge = {filter_command}\n',
+                encoding="utf-8",
+            )
+            (source / ".git" / "config.worktree").write_text(
+                f"[include]\n\tpath = {filter_config}\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                git(source, "config", "--get", "filter.probe.smudge"),
+                str(filter_command),
+            )
+
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertFalse(marker.exists(), "worktree-scope smudge filter executed")
+            finally:
+                isolated.cleanup()
 
     def test_worktree_checkout_does_not_run_repository_filter_command(self):
         with tempfile.TemporaryDirectory() as temporary:

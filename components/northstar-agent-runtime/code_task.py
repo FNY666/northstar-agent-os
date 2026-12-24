@@ -7,11 +7,14 @@ is removed.  Failed runs keep their tree so a human can reconcile uncertain stat
 from __future__ import annotations
 
 import contextlib
+from functools import lru_cache
 import hashlib
 import json
 import os
 import re
+import selectors
 import subprocess
+import stat
 import tempfile
 import threading
 import time
@@ -143,6 +146,7 @@ _GIT_COMMAND_CONFIG = (
     ("merge.verifySignatures", "false"),
     ("submodule.recurse", "false"),
     ("status.submoduleSummary", "false"),
+    ("diff.ignoreSubmodules", "all"),
     ("merge.autoStash", "false"),
     ("core.pager", "cat"),
     ("safe.bareRepository", "explicit"),
@@ -151,14 +155,77 @@ _FILTER_DRIVER_SUFFIXES = frozenset({"clean", "smudge", "process"})
 _FILTER_CONFIG_PATTERN = r"^filter\..*\.(clean|smudge|process)$"
 
 
+_GIT_VERSION_RE = re.compile(
+    rb"git version ([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:[^\r\n]*)?\r?\n?\Z"
+)
+_GIT_NO_LAZY_FETCH_BACKPORTS = {
+    (2, 39): 4,
+    (2, 40): 2,
+    (2, 41): 1,
+    (2, 42): 2,
+    (2, 43): 4,
+    (2, 44): 1,
+}
+
+
+def _git_supports_safe_environment(version: tuple[int, int, int]) -> bool:
+    """Check command-config and no-lazy-fetch environment support."""
+    major, minor, patch = version
+    config_count = (major, minor) >= (2, 31)
+    if version >= (2, 45, 1):
+        no_lazy_fetch = True
+    else:
+        minimum_patch = _GIT_NO_LAZY_FETCH_BACKPORTS.get((major, minor))
+        no_lazy_fetch = minimum_patch is not None and patch >= minimum_patch
+    return config_count and no_lazy_fetch
+
+
+@lru_cache(maxsize=8)
+def _ensure_git_safety_support(path: str) -> None:
+    """Fail closed unless Git enforces config overrides and lazy-fetch disable."""
+    environment = {
+        "PATH": path,
+        "HOME": os.environ.get("HOME", ""),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    try:
+        process = subprocess.run(
+            ["git", "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=os.sep,
+            env=environment,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise CodeTaskError("cannot verify Git safety-feature support") from error
+    match = _GIT_VERSION_RE.fullmatch(process.stdout)
+    if process.returncode != 0 or match is None:
+        raise CodeTaskError("cannot verify Git safety-feature support")
+    version = tuple(int(part or b"0") for part in match.groups())
+    if not _git_supports_safe_environment(version):
+        raise CodeTaskError(
+            "Git 2.39.4+ with supported maintenance backports, or Git 2.45.1+, "
+            "is required for safe repository tools"
+        )
+
+
 def _git_environment(overrides: Sequence[tuple[str, str]]) -> dict[str, str]:
     """Build a small environment with host-controlled, non-executable Git config."""
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    _ensure_git_safety_support(path)
     environment = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": path,
         "HOME": os.environ.get("HOME", ""),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_LAZY_FETCH": "1",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -173,15 +240,16 @@ def _git_environment(overrides: Sequence[tuple[str, str]]) -> dict[str, str]:
 def _git_environment_for_repository(root: str | Path) -> dict[str, str]:
     """Neutralize repo-controlled Git commands and filters for every invocation.
 
-    Git's highest-precedence environment configuration overrides local repository
-    settings. Filter drivers are enumerated under the already-safe environment
-    and then explicitly blanked before the caller's Git command runs.
+    Git's highest-precedence environment configuration overrides repository
+    settings. With global and system config disabled, the effective query still
+    includes local, worktree-specific, and repository-included filter drivers.
+    Every discovered driver is explicitly blanked before the caller's command.
     """
     overrides = list(_GIT_COMMAND_CONFIG)
     environment = _git_environment(overrides)
     filters = subprocess.run(
         [
-            "git", "-C", str(root), "config", "--local", "--name-only",
+            "git", "-C", str(root), "config", "--name-only",
             "--get-regexp", _FILTER_CONFIG_PATTERN,
         ],
         stdin=subprocess.DEVNULL,
@@ -960,6 +1028,118 @@ def find_orphan_dissents(
     return [dissent for dissent in dissents if dissent.get("dissent_sha256") not in witnessed]
 
 
+def _run_git_with_output_limit(
+    arguments: Sequence[str],
+    environment: dict[str, str],
+    *,
+    max_bytes: int,
+    timeout: float,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run Git while bounding captured output before it enters Python memory."""
+    process: subprocess.Popen[bytes] | None = None
+    selector = selectors.DefaultSelector()
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        process = subprocess.Popen(
+            list(arguments),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            cwd=os.sep,
+        )
+        if process.stdout is None:
+            raise CodeTaskError("cannot safely capture Git output")
+        selector.register(process.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + timeout
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CodeTaskError("repository Git index inspection timed out")
+            for key, _ in selector.select(min(remaining, 0.25)):
+                chunk = os.read(key.fd, min(64 * 1024, max_bytes + 1 - total))
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise CodeTaskError("repository Git index exceeds the safety limit")
+                chunks.append(chunk)
+        returncode = process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        return subprocess.CompletedProcess(
+            list(arguments), returncode, b"".join(chunks), b""
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise CodeTaskError("cannot safely inspect the repository Git index") from error
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.SubprocessError:
+                    pass
+            if process.stdout is not None:
+                process.stdout.close()
+        selector.close()
+
+
+def _validate_repository_index_paths(
+    root: str | Path,
+    environment: dict[str, str],
+) -> None:
+    """Refuse index paths that escape the Git worktree before index consumers run."""
+    top = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=environment,
+        timeout=10,
+        check=False,
+    )
+    if top.returncode != 0:
+        raise CodeTaskError("cannot safely resolve the repository boundary")
+    try:
+        repository = Path(os.fsdecode(top.stdout.rstrip(b"\r\n"))).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CodeTaskError("cannot safely resolve the repository boundary") from error
+
+    index = _run_git_with_output_limit(
+        ["git", "-C", str(repository), "ls-files", "--stage", "-z"],
+        environment,
+        max_bytes=MAX_GIT_OUTPUT_BYTES,
+        timeout=30,
+    )
+    if index.returncode != 0:
+        raise CodeTaskError("cannot safely inspect the repository Git index")
+    for entry in index.stdout.split(b"\0"):
+        if not entry:
+            continue
+        try:
+            _, raw_path = entry.split(b"\t", 1)
+        except ValueError as error:
+            raise CodeTaskError("repository Git index contains a malformed entry") from error
+        if (
+            not raw_path
+            or raw_path.startswith((b"/", b"\\"))
+            or re.match(rb"^[A-Za-z]:", raw_path)
+            or b"\\" in raw_path
+        ):
+            raise CodeTaskError("repository Git index contains an absolute or ambiguous path")
+        parts = raw_path.split(b"/")
+        if any(part in {b"", b".", b".."} for part in parts):
+            raise CodeTaskError("repository Git index contains a path traversal")
+        if any(part.lower() == b".git" for part in parts):
+            raise CodeTaskError("repository Git index may not reference Git metadata")
+        try:
+            candidate = (repository / os.fsdecode(raw_path)).resolve(strict=False)
+            candidate.relative_to(repository)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise CodeTaskError("repository Git index path resolves outside the repository") from error
+
+
 def _run_git(
     root: Path,
     *arguments: str,
@@ -969,6 +1149,8 @@ def _run_git(
     environment = _git_environment_for_repository(root)
     if index is not None:
         environment["GIT_INDEX_FILE"] = str(index)
+    if arguments and arguments[0] in {"status", "diff", "add", "ls-files"}:
+        _validate_repository_index_paths(root, environment)
     process = subprocess.run(
         ["git", "-C", str(root), *arguments],
         stdin=subprocess.DEVNULL,
@@ -1662,6 +1844,287 @@ def validate_check_exclusions(
     return values
 
 
+MAX_GIT_METADATA_BYTES = 1024 * 1024
+
+
+def _read_regular_file_bounded(path: Path, *, max_bytes: int, description: str) -> bytes:
+    """Read one regular file through a no-follow descriptor with a hard byte cap."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    before = None
+    if not nofollow:
+        try:
+            before = path.lstat()
+        except OSError as error:
+            raise CodeTaskError(f"cannot safely inspect workspace Git {description}") from error
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(path, flags)
+        metadata = os.fstat(descriptor)
+        if before is not None and (before.st_dev, before.st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise CodeTaskError(f"workspace Git {description} changed during inspection")
+        if not stat.S_ISREG(metadata.st_mode):
+            raise CodeTaskError(f"workspace Git {description} is not a regular file")
+        if metadata.st_size > max_bytes:
+            raise CodeTaskError(f"workspace Git {description} exceeds the inspection limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise CodeTaskError(f"workspace Git {description} exceeds the inspection limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except CodeTaskError:
+        raise
+    except OSError as error:
+        raise CodeTaskError(f"cannot safely read workspace Git {description}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _read_git_metadata_line(path: Path, description: str) -> str:
+    """Read a Git pointer record, trimming only Git's trailing CR/LF bytes."""
+    contents = _read_regular_file_bounded(
+        path, max_bytes=MAX_GIT_METADATA_BYTES, description=description
+    )
+    try:
+        return contents.rstrip(b"\r\n").decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise CodeTaskError("workspace Git metadata is not valid UTF-8") from error
+
+
+def _linked_worktree_git_dir(marker: Path) -> Path:
+    """Validate a .git file as the backlink for a real linked worktree.
+
+    Arbitrary gitfiles and submodule gitfiles are not accepted as task roots.
+    The only supported pointer form is Git's own ``.git/worktrees/<id>``
+    administrative directory with a matching backlink and common directory.
+    """
+    contents = _read_git_metadata_line(marker, "gitfile")
+    if not contents.startswith("gitdir: "):
+        raise CodeTaskError("code workspace requires a real .git directory or linked worktree")
+    raw_target = contents[len("gitdir: "):]
+    if not raw_target:
+        raise CodeTaskError("code workspace .git pointer has an empty target")
+    target = Path(raw_target)
+    if not target.is_absolute():
+        target = marker.parent / target
+    try:
+        git_dir = target.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CodeTaskError("cannot safely resolve workspace Git directory") from error
+
+    worktrees_dir = git_dir.parent
+    common_git_dir = worktrees_dir.parent
+    if worktrees_dir.name != "worktrees":
+        raise CodeTaskError("code workspace refuses a .git pointer outside linked worktrees")
+
+    common_text = _read_git_metadata_line(git_dir / "commondir", "commondir")
+    if not common_text:
+        raise CodeTaskError("linked worktree commondir is empty")
+    common_path = Path(common_text)
+    if not common_path.is_absolute():
+        common_path = git_dir / common_path
+    try:
+        if common_path.resolve(strict=True) != common_git_dir.resolve(strict=True):
+            raise CodeTaskError("linked worktree commondir escapes its owning repository")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CodeTaskError("cannot safely resolve linked worktree commondir") from error
+
+    backlink_text = _read_git_metadata_line(git_dir / "gitdir", "worktree backlink")
+    if not backlink_text:
+        raise CodeTaskError("linked worktree backlink is empty")
+    backlink = Path(backlink_text)
+    if not backlink.is_absolute():
+        # Git 2.48+ writes this path relative to the worktree admin directory.
+        backlink = git_dir / backlink
+    try:
+        if backlink.resolve(strict=True) != marker.resolve(strict=True):
+            raise CodeTaskError("code workspace .git pointer belongs to another worktree")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CodeTaskError("cannot safely resolve linked worktree backlink") from error
+    return git_dir
+
+
+def _reject_foreign_common_directory(git_dir: Path) -> None:
+    """Reject a normal .git directory that redirects common metadata elsewhere."""
+    common_file = git_dir / "commondir"
+    try:
+        common_stat = common_file.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+    if not stat.S_ISREG(common_stat.st_mode):
+        raise CodeTaskError("workspace commondir is not a regular file")
+    common_text = _read_git_metadata_line(common_file, "commondir")
+    if not common_text:
+        raise CodeTaskError("workspace commondir is empty")
+    common_path = Path(common_text)
+    if not common_path.is_absolute():
+        common_path = git_dir / common_path
+    try:
+        if common_path.resolve(strict=True) != git_dir.resolve(strict=True):
+            raise CodeTaskError("code workspace refuses a Git directory with an external commondir")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CodeTaskError("cannot safely resolve workspace commondir") from error
+
+
+MAX_GIT_ALTERNATES_BYTES = 64 * 1024
+MAX_GIT_OBJECT_ENTRIES = 1_000_000
+
+
+def _validate_git_object_store_tree(objects_dir: Path) -> None:
+    """Reject symlinks and special files in Git's object-store namespace."""
+    count = 0
+
+    def visit(directory: Path, *, allowed_directories: frozenset[str]) -> None:
+        nonlocal count
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > MAX_GIT_OBJECT_ENTRIES:
+                        raise CodeTaskError(
+                            "workspace Git object store exceeds the inspection entry limit"
+                        )
+                    try:
+                        mode = entry.stat(follow_symlinks=False).st_mode
+                    except OSError as error:
+                        raise CodeTaskError(
+                            "cannot safely inspect workspace Git object metadata"
+                        ) from error
+                    if stat.S_ISLNK(mode):
+                        raise CodeTaskError(
+                            "code workspace refuses redirected Git object metadata"
+                        )
+                    if stat.S_ISDIR(mode):
+                        name = entry.name
+                        if name not in allowed_directories:
+                            raise CodeTaskError(
+                                "code workspace refuses redirected Git object metadata"
+                            )
+                        child_directories = (
+                            frozenset({"commit-graphs"}) if name == "info" else frozenset()
+                        )
+                        visit(Path(entry.path), allowed_directories=child_directories)
+                    elif not stat.S_ISREG(mode):
+                        raise CodeTaskError(
+                            "code workspace refuses redirected Git object metadata"
+                        )
+        except OSError as error:
+            raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+
+    object_prefixes = frozenset(
+        f"{value:02x}" for value in range(256)
+    )
+    visit(
+        objects_dir,
+        allowed_directories=object_prefixes | frozenset({"info", "pack"}),
+    )
+
+
+def _reject_external_git_object_alternates(repository: Path) -> None:
+    """Reject object-store paths and alternates that can read outside a repo."""
+    try:
+        output = _run_git(repository, "rev-parse", "--git-path", "objects").stdout
+        raw_path = os.fsdecode(output.rstrip(b"\r\n"))
+    except (OSError, CodeTaskError) as error:
+        raise CodeTaskError("cannot safely locate workspace Git objects") from error
+    if not raw_path:
+        raise CodeTaskError("cannot safely locate workspace Git objects")
+    objects_dir = Path(raw_path)
+    if not objects_dir.is_absolute():
+        objects_dir = repository / objects_dir
+    try:
+        lexical_path = Path(os.path.abspath(objects_dir))
+        resolved_path = objects_dir.resolve(strict=True)
+        objects_stat = objects_dir.lstat()
+        common_output = _run_git(repository, "rev-parse", "--git-common-dir").stdout
+        raw_common = Path(os.fsdecode(common_output.rstrip(b"\r\n")))
+        if not raw_common.is_absolute():
+            raw_common = repository / raw_common
+        common_git_dir = raw_common.resolve(strict=True)
+        expected_objects = (common_git_dir / "objects").resolve(strict=True)
+    except (OSError, RuntimeError, ValueError, CodeTaskError) as error:
+        raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+    if lexical_path != resolved_path or not stat.S_ISDIR(objects_stat.st_mode):
+        raise CodeTaskError("code workspace refuses redirected Git object metadata")
+    # Git 2.98+ has an experimental object-storage extension that can move its
+    # database outside the common Git directory. Repository-local config is
+    # untrusted here, so only the standard in-repository object directory is
+    # admitted; external storage requires a separate host-owned trust decision.
+    if resolved_path != expected_objects:
+        raise CodeTaskError("code workspace refuses an external Git object storage directory")
+
+    info_dir = objects_dir / "info"
+    try:
+        info_stat = info_dir.lstat()
+    except FileNotFoundError:
+        info_exists = False
+    except OSError as error:
+        raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+    else:
+        info_exists = True
+        if not stat.S_ISDIR(info_stat.st_mode):
+            raise CodeTaskError("code workspace refuses redirected Git object metadata")
+
+    if info_exists:
+        for name in ("alternates", "http-alternates"):
+            alternate_file = info_dir / name
+            try:
+                alternate_stat = alternate_file.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+            if not stat.S_ISREG(alternate_stat.st_mode):
+                raise CodeTaskError("code workspace refuses redirected Git object metadata")
+            if alternate_stat.st_size > MAX_GIT_ALTERNATES_BYTES:
+                raise CodeTaskError("code workspace Git object metadata exceeds the inspection limit")
+            contents = _read_regular_file_bounded(
+                alternate_file,
+                max_bytes=MAX_GIT_ALTERNATES_BYTES,
+                description="object alternates",
+            )
+            # Git treats '#' as a comment only when it is the first byte of a line.
+            # A whitespace-prefixed '#' is a pathname and must not be ignored.
+            if any(line and not line.startswith(b"#") for line in contents.split(b"\n")):
+                raise CodeTaskError("code workspace refuses external Git object alternates")
+
+    _validate_git_object_store_tree(objects_dir)
+
+
+def _find_real_git_directory_root(source: Path) -> Path:
+    """Find the nearest real repository root and reject redirected gitfiles."""
+    current = source
+    while True:
+        marker = current / ".git"
+        try:
+            marker_stat = marker.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+        else:
+            if stat.S_ISDIR(marker_stat.st_mode):
+                _reject_foreign_common_directory(marker)
+                return current
+            if stat.S_ISREG(marker_stat.st_mode):
+                _linked_worktree_git_dir(marker)
+                return current
+            raise CodeTaskError("workspace .git must be a real directory or linked-worktree file")
+        if current.parent == current:
+            break
+        current = current.parent
+    raise CodeTaskError("code workspace is not inside a repository with a real .git directory")
+
+
 @dataclass
 class IsolatedCodeWorkspace:
     """Lifecycle of a detached task worktree and its durable evidence directory."""
@@ -1682,8 +2145,12 @@ class IsolatedCodeWorkspace:
         source = Path(self.source).expanduser().resolve()
         if not source.is_dir():
             raise CodeTaskError(f"code workspace is not a directory: {source}")
+        repository_root = _find_real_git_directory_root(source)
         top = _run_git(source, "rev-parse", "--show-toplevel").stdout.decode().strip()
         repository = Path(top).resolve()
+        if repository != repository_root:
+            raise CodeTaskError("Git resolved a repository root outside its admitted .git directory")
+        _reject_external_git_object_alternates(repository)
         try:
             source_relative = source.relative_to(repository)
         except ValueError as error:

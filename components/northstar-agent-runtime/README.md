@@ -156,6 +156,22 @@ when the model stops, and writes `task.json`, `repository-snapshot.json`, `phase
 hash-bearing `manifest.json` to one evidence directory. It never commits or
 pushes, and it removes only the disposable worktree after success.
 
+Git-backed workspace admission fails closed on arbitrary `.git` pointers. It
+accepts a real Git directory or a linked worktree only when Git's worktree
+metadata points back to that exact `.git` marker and the common object directory
+belongs to the same repository. External object alternates, redirected/symlinked
+object-store entries, and index paths that escape the repository are refused.
+Status/diff operations do not enter submodule worktrees, so a populated
+submodule's local filters cannot run while the parent repository is inspected.
+The Git environment disables lazy fetch and neutralizes effective repository,
+worktree-specific, and included filter drivers; unsupported Git versions are
+rejected before repository data is processed. Index path checks operate on raw
+bytes so valid POSIX names outside UTF-8 remain usable. Index output is streamed
+with a 64 MiB hard capture ceiling; small Git metadata records are opened without
+following symlinks and have explicit byte caps, and object-store enumeration has
+an entry ceiling. Experimental external Git object-storage backends are refused
+unless a separate host-owned trust decision is added.
+
 Before declared checks run, the host independently proves that the patch
 replays from the recorded start commit and audits the final diff for protected
 governance paths, special files, generated artifacts, oversized changes, and
