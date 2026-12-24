@@ -233,6 +233,92 @@ unlink_verify_reuse:
     cmpb $0xa5, reuse_readback+11(%rip)
     root_assert 93
 
+    /* mkdir-p creates Unicode directories; nested file operations survive a cold boot. */
+    movq $65, %rax
+    leaq mkdir_tree_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 112
+    movq $59, %rax
+    leaq mkdir_keep_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jz mkdir_second_boot
+    cmpq $-2, %rax
+    root_assert 113
+    movq $62, %rax
+    leaq mkdir_keep_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 114
+    movq $63, %rax
+    leaq mkdir_keep_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq mkdir_payload(%rip), %rdx
+    movq $13, %rcx
+    int $0x80
+    cmpq $13, %rax
+    root_assert 115
+    jmp mkdir_verify_io
+mkdir_second_boot:
+    cmpl $13, stat_record+12(%rip)
+    root_assert 116
+mkdir_verify_io:
+    movq $60, %rax
+    leaq mkdir_keep_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq mkdir_readback(%rip), %rdx
+    movq $13, %rcx
+    int $0x80
+    cmpq $13, %rax
+    root_assert 117
+    leaq mkdir_readback(%rip), %rdi
+    leaq mkdir_payload(%rip), %rsi
+    movq $13, %rcx
+    cld
+    repe cmpsb
+    root_assert 118
+    movq $61, %rax
+    leaq mkdir_tree_path(%rip), %rdi
+    leaq directory_record(%rip), %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $1, %rax
+    root_assert 119
+    leaq directory_record+766(%rip), %rdi
+    leaq mkdir_keep_short_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    root_assert 120
+    movq $59, %rax
+    leaq mkdir_delete_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jz mkdir_delete_verified
+    cmpq $-2, %rax
+    root_assert 121
+    movq $62, %rax
+    leaq mkdir_delete_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 122
+    movq $64, %rax
+    leaq mkdir_delete_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 123
+mkdir_delete_verified:
+    movq $59, %rax
+    leaq mkdir_delete_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 124
+
     /* Stat the Unicode long-name file and validate the unchanged 16-byte record. */
     movq $59, %rax
     leaq unicode_file_path(%rip), %rdi
@@ -399,10 +485,29 @@ unlink_verify_reuse:
     movq $1, %rdx
     movq $7, %rcx
     int $0x80
-    testq %rax, %rax
+    cmpq $1, %rax
     root_assert 97
-    cmpq $7, %rcx
+    cmpq $8, %rcx
     root_assert 98
+    leaq directory_record(%rip), %rdi
+    leaq mkdir_root_name(%rip), %rsi
+    movq $10, %rcx
+    cld
+    repe cmpsb
+    root_assert 125
+    cmpb $0, (%rdi)
+    root_assert 126
+
+    movq $61, %rax
+    leaq root_path(%rip), %rdi
+    leaq directory_record(%rip), %rsi
+    movq $1, %rdx
+    movq $8, %rcx
+    int $0x80
+    testq %rax, %rax
+    root_assert 127
+    cmpq $8, %rcx
+    root_assert 128
 
     /* Strict request, cursor, path, and user-buffer validation. */
     movq $59, %rax
@@ -582,8 +687,25 @@ unlink_short_path:
 reuse_path:
     .ascii "REUSE.BIN"
     .byte 0
+mkdir_tree_path:
+    .byte 0xe9,0xa1,0xb9,0xe7,0x9b,0xae,0xf0,0x9f,0x98,0x80,0x2f
+    .byte 0xe8,0xb5,0x84,0xe6,0x96,0x99,0x2f,0x44,0x45,0x45,0x50,0
+mkdir_keep_path:
+    .byte 0xe9,0xa1,0xb9,0xe7,0x9b,0xae,0xf0,0x9f,0x98,0x80,0x2f
+    .byte 0xe8,0xb5,0x84,0xe6,0x96,0x99,0x2f,0x44,0x45,0x45,0x50,0x2f
+    .ascii "KEEP.TXT"
+    .byte 0
+mkdir_delete_path:
+    .byte 0xe9,0xa1,0xb9,0xe7,0x9b,0xae,0xf0,0x9f,0x98,0x80,0x2f
+    .byte 0xe8,0xb5,0x84,0xe6,0x96,0x99,0x2f,0x44,0x45,0x45,0x50,0x2f
+    .ascii "DELETE.TMP"
+    .byte 0
 reuse_short_name:
     .ascii "REUSE   BIN"
+mkdir_keep_short_name:
+    .ascii "KEEP    TXT"
+mkdir_root_name:
+    .byte 0xe9,0xa1,0xb9,0xe7,0x9b,0xae,0xf0,0x9f,0x98,0x80,0
 boot_marker_short_name:
     .ascii "ABI-BOOTFLG"
 mutation_file_short_name:
@@ -617,6 +739,8 @@ old_short_payload:
     .ascii "old-short"
 reuse_payload:
     .ascii "replacement"
+mkdir_payload:
+    .ascii "mkdir-data!!!"
 extension_payload:
     .fill 3488,1,0x5a
 out_of_space_probe:
@@ -637,3 +761,6 @@ extension_readback:
     .zero 3488
 reuse_readback:
     .zero 32
+.align 8
+mkdir_readback:
+    .zero 16

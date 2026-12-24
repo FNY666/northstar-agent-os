@@ -73,6 +73,10 @@ static inline long ns_fat32_create(const char *path) {
     return ns_tcp_syscall1(62, (long)path);
 }
 
+static inline long ns_fat32_mkdir(const char *path) {
+    return ns_tcp_syscall1(65, (long)path);
+}
+
 static inline long ns_fat32_pwrite(const char *path, uint64_t offset, const void *data,
                                    size_t length) {
     register long result __asm__("rax") = 63;

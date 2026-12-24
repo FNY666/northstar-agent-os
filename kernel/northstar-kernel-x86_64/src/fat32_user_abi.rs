@@ -9,6 +9,7 @@ pub const SYS_FAT32_READDIR_UNICODE: u64 = 61;
 pub const SYS_FAT32_CREATE: u64 = 62;
 pub const SYS_FAT32_PWRITE: u64 = 63;
 pub const SYS_FAT32_UNLINK: u64 = 64;
+pub const SYS_FAT32_MKDIR: u64 = 65;
 pub const MAX_READ_BYTES: usize = 4096;
 pub const MAX_WRITE_BYTES: usize = 4096;
 pub const MAX_DIRECTORY_ENTRIES: usize = 32;
@@ -82,6 +83,7 @@ mod tests {
         assert_eq!(SYS_FAT32_CREATE, 62);
         assert_eq!(SYS_FAT32_PWRITE, 63);
         assert_eq!(SYS_FAT32_UNLINK, 64);
+        assert_eq!(SYS_FAT32_MKDIR, 65);
     }
 
     #[test]

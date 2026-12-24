@@ -280,7 +280,7 @@ for lba in (2048 + 1, 2048 + 7):
         struct.unpack_from("<I", sector, 508)[0],
     )
     values = (struct.unpack_from("<I", sector, 488)[0], struct.unpack_from("<I", sector, 492)[0])
-    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_504, 23):
+    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_500, 27):
         raise SystemExit(f"FAT32 FSInfo copy at LBA {lba} is incorrect: signatures={signatures!r} values={values!r}")
 
 VOLUME_START = 2048
@@ -326,12 +326,15 @@ for cluster in range(2, 65_527):
         raise SystemExit(f"FAT mirrors disagree at cluster {cluster} after deletion")
     if primary == 0:
         free_clusters.append(cluster)
-if len(free_clusters) != 65_504 or free_clusters[0] != 23:
+if len(free_clusters) != 65_500 or free_clusters[0] != 27:
     raise SystemExit(f"unexpected free-cluster count/hint after reuse: count={len(free_clusters)} first={free_clusters[:1]}")
 if fat_value(0, 22) & 0x0FFFFFFF != 0x0FFFFFFF or fat_value(1, 22) & 0x0FFFFFFF != 0x0FFFFFFF:
     raise SystemExit("the replacement file did not reuse deleted cluster 22 in both FAT mirrors")
-if fat_value(0, 23) & 0x0FFFFFFF != 0 or fat_value(1, 23) & 0x0FFFFFFF != 0:
-    raise SystemExit("the other deleted cluster 23 was not reclaimed in both FAT mirrors")
+for cluster in (23, 24, 25, 26):
+    if fat_value(0, cluster) & 0x0FFFFFFF < 0x0FFFFFF8 or fat_value(1, cluster) & 0x0FFFFFFF < 0x0FFFFFF8:
+        raise SystemExit(f"new directory/file cluster {cluster} is not allocated in both FAT mirrors")
+if fat_value(0, 27) & 0x0FFFFFFF != 0 or fat_value(1, 27) & 0x0FFFFFFF != 0:
+    raise SystemExit("the post-mkdir-p first-free cluster 27 was unexpectedly allocated")
 for lba in (VOLUME_START + 1, VOLUME_START + 7):
     info = image[lba * 512:(lba + 1) * 512]
     values = (struct.unpack_from("<I", info, 488)[0], struct.unpack_from("<I", info, 492)[0])
@@ -378,7 +381,13 @@ reuse_data = image[(VOLUME_START + DATA_START + reuse_cluster - 2) * 512:
                    (VOLUME_START + DATA_START + reuse_cluster - 1) * 512]
 if reuse_data[:11] != b"replacement":
     raise SystemExit("REUSE.BIN payload does not match after allocating a deleted cluster")
-print("FAT32 fragmented chain, mirrored FAT reclamation, both FSInfo copies, LFN/8.3 deletion persistence, reused cluster, and EOF confidentiality verified")
+if "项目😀" not in active_long_names:
+    raise SystemExit("the Unicode mkdir-p root directory was not persisted")
+mkdir_file = image[(VOLUME_START + DATA_START + 26 - 2) * 512:
+                   (VOLUME_START + DATA_START + 27 - 2) * 512]
+if mkdir_file[:13] != b"mkdir-data!!!":
+    raise SystemExit("the file written through the new nested directories did not persist")
+print("FAT32 unlink and mkdir-p persistence, mirrored FAT allocation/reclamation, both FSInfo copies, nested LFN data, reused cluster, and EOF confidentiality verified")
 PY
 
   SERIAL_SECOND="$BUILD_DIR/fat32-user-abi-second-boot.serial"

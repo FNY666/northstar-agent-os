@@ -135,6 +135,241 @@ impl Volume {
         Ok(())
     }
 
+    /// Create every missing directory in a bounded UTF-8 path. Existing directories are
+    /// accepted, while a regular file in the path is rejected. Each component is committed
+    /// transactionally; already-created ancestors remain if a later component fails.
+    pub fn create_directories<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (components, count) = long_path::<D::Error>(path)?;
+        let mut parent = self.root_cluster;
+        for component in &components[..count] {
+            let name =
+                core::str::from_utf8(component.as_slice()).map_err(|_| Error::InvalidPath)?;
+            match self.find_entry(device, parent, component) {
+                Ok(entry) => {
+                    if entry.attributes & 0x10 == 0 {
+                        return Err(Error::NotDirectory);
+                    }
+                    if entry.start_cluster < 2 || entry.start_cluster > self.max_cluster() {
+                        return Err(Error::InvalidStartCluster);
+                    }
+                    parent = entry.start_cluster;
+                }
+                Err(Error::FileNotFound) => {
+                    parent = self.create_directory_in_directory(device, parent, name)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn create_directory_in_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent: u32,
+        name: &str,
+    ) -> Result<u32, Error<D::Error>> {
+        let alias = match short_name::<D::Error>(name) {
+            Ok(alias) => alias,
+            Err(_) => self.find_unique_short_alias(device, parent, name.as_bytes())?,
+        };
+        let lfn_slots = if short_name::<D::Error>(name).is_ok() {
+            0
+        } else {
+            name.encode_utf16().count().div_ceil(13)
+        };
+        let total_slots = lfn_slots + 1;
+        if total_slots > MAX_LONG_CREATE_SLOTS {
+            return Err(Error::InvalidPath);
+        }
+        let needs_growth = match self.find_directory_run(device, parent, total_slots) {
+            Ok(_) => false,
+            Err(Error::DirectoryFull) => true,
+            Err(error) => return Err(error),
+        };
+        let (parent_chain, parent_count, entries_per_cluster) =
+            self.directory_chain(device, parent)?;
+        if needs_growth
+            && parent_count
+                .checked_add(1)
+                .and_then(|count| count.checked_mul(entries_per_cluster))
+                .map_or(true, |entries| entries > MAX_DIRECTORY_ENTRIES)
+        {
+            return Err(Error::DirectoryFull);
+        }
+        let allocated_count = if needs_growth { 2 } else { 1 };
+        let free = self.scan_free_clusters(device, allocated_count)?;
+        let child_cluster = free.clusters[0];
+        let growth_cluster = needs_growth.then_some(free.clusters[1]);
+        let parent_tail = parent_chain[parent_count - 1];
+        let old_tail = if needs_growth {
+            Some((parent_tail, self.fat_entry(device, parent_tail)?))
+        } else {
+            None
+        };
+        let fs_info = self.read_valid_fsinfo(device)?;
+
+        self.initialize_directory_cluster(device, child_cluster, parent)?;
+        if let Some(cluster) = growth_cluster {
+            self.zero_cluster(device, cluster)?;
+        }
+
+        for &cluster in &free.clusters[..allocated_count] {
+            if let Err(error) = self.set_fat_entry_all(device, cluster, FAT32_EOC) {
+                let clean = self.rollback_allocations(
+                    device,
+                    &free.clusters[..allocated_count],
+                    None,
+                    false,
+                );
+                return Err(if clean { error } else { Error::PartialCopy });
+            }
+        }
+        if let Some(cluster) = growth_cluster {
+            if let Err(error) = self.set_fat_entry_all(device, parent_tail, cluster) {
+                let clean = self.rollback_allocations(
+                    device,
+                    &free.clusters[..allocated_count],
+                    old_tail,
+                    true,
+                );
+                return Err(if clean { error } else { Error::PartialCopy });
+            }
+        }
+
+        let fs_info_updated = if let Some(snapshot) = fs_info {
+            if let Err(error) = self.update_fsinfo(
+                device,
+                snapshot,
+                free.free_count.saturating_sub(allocated_count as u32),
+                free.next_free,
+            ) {
+                let fsinfo_clean = self.restore_fsinfo(device, snapshot);
+                let fat_clean = self.rollback_allocations(
+                    device,
+                    &free.clusters[..allocated_count],
+                    old_tail,
+                    growth_cluster.is_some(),
+                );
+                return Err(if fsinfo_clean && fat_clean {
+                    error
+                } else {
+                    Error::PartialCopy
+                });
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+
+        let (slots, following) = match self.find_directory_run(device, parent, total_slots) {
+            Ok(run) => run,
+            Err(error) => {
+                let fsinfo_clean =
+                    fs_info_updated.map_or(true, |snapshot| self.restore_fsinfo(device, snapshot));
+                let fat_clean = self.rollback_allocations(
+                    device,
+                    &free.clusters[..allocated_count],
+                    old_tail,
+                    growth_cluster.is_some(),
+                );
+                return Err(if fsinfo_clean && fat_clean {
+                    error
+                } else {
+                    Error::PartialCopy
+                });
+            }
+        };
+        let mut records = [[0u8; 32]; MAX_LONG_CREATE_SLOTS];
+        for (index, record) in records[..lfn_slots].iter_mut().enumerate() {
+            let ordinal = (lfn_slots - index) as u8;
+            *record =
+                super::super::encode_lfn_entry(name.as_bytes(), &alias, ordinal, lfn_slots as u8);
+        }
+        let short = &mut records[lfn_slots];
+        short[..11].copy_from_slice(&alias);
+        short[11] = 0x10;
+        short[20..22].copy_from_slice(&((child_cluster >> 16) as u16).to_le_bytes());
+        short[26..28].copy_from_slice(&(child_cluster as u16).to_le_bytes());
+        match self.write_directory_records(
+            device,
+            &slots[..total_slots],
+            &records[..total_slots],
+            following,
+            slots[total_slots - 1].lba,
+        ) {
+            Ok(()) => Ok(child_cluster),
+            Err(Error::PartialCopy) => Err(Error::PartialCopy),
+            Err(error) => {
+                let fsinfo_clean =
+                    fs_info_updated.map_or(true, |snapshot| self.restore_fsinfo(device, snapshot));
+                let fat_clean = self.rollback_allocations(
+                    device,
+                    &free.clusters[..allocated_count],
+                    old_tail,
+                    growth_cluster.is_some(),
+                );
+                Err(if fsinfo_clean && fat_clean {
+                    error
+                } else {
+                    Error::PartialCopy
+                })
+            }
+        }
+    }
+
+    fn initialize_directory_cluster<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cluster: u32,
+        parent: u32,
+    ) -> Result<(), Error<D::Error>> {
+        for sector_index in 0..self.sectors_per_cluster {
+            let lba = self.cluster_sector_lba(cluster, sector_index)?;
+            let mut sector = [0u8; SECTOR_SIZE];
+            if sector_index == 0 {
+                for (offset, alias, target) in [
+                    (0usize, b".          " as &[u8; 11], cluster),
+                    (
+                        32usize,
+                        b"..         " as &[u8; 11],
+                        if parent == self.root_cluster {
+                            0
+                        } else {
+                            parent
+                        },
+                    ),
+                ] {
+                    sector[offset..offset + 11].copy_from_slice(alias);
+                    sector[offset + 11] = 0x10;
+                    sector[offset + 20..offset + 22]
+                        .copy_from_slice(&((target >> 16) as u16).to_le_bytes());
+                    sector[offset + 26..offset + 28]
+                        .copy_from_slice(&(target as u16).to_le_bytes());
+                }
+            }
+            self.write_absolute(device, lba, &sector)?;
+        }
+        Ok(())
+    }
+
+    fn zero_cluster<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cluster: u32,
+    ) -> Result<(), Error<D::Error>> {
+        let zero = [0u8; SECTOR_SIZE];
+        for sector_index in 0..self.sectors_per_cluster {
+            let lba = self.cluster_sector_lba(cluster, sector_index)?;
+            self.write_absolute(device, lba, &zero)?;
+        }
+        Ok(())
+    }
+
     /// Exclusively create an empty regular file in the root or an existing directory.
     /// Long names use standard VFAT records and a collision-free 8.3 alias.
     pub fn create_file<D: SectorDevice>(

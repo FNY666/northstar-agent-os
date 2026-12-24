@@ -51,6 +51,12 @@ user_b_image_start:
     cmpq $-13, %rax
     jne worker_unlink_failed
 
+    movq $65, %rax
+    leaq worker_directory_path(%rip), %rdi
+    int $0x80
+    cmpq $-13, %rax
+    jne worker_mkdir_failed
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80
@@ -86,6 +92,11 @@ worker_unlink_failed:
     movq $16, %rdi
     int $0x80
     jmp .
+worker_mkdir_failed:
+    movq $3, %rax
+    movq $17, %rdi
+    int $0x80
+    jmp .
 
 worker_root_path:
     .byte 0
@@ -93,5 +104,8 @@ worker_file_path:
     .byte 0xe6,0x96,0x87,0xe6,0xa1,0xa3,0xf0,0x9f,0x98,0x80,0x2e,0x54,0x58,0x54,0
 worker_create_path:
     .ascii "UNTRUST.TXT"
+    .byte 0
+worker_directory_path:
+    .ascii "UNTRUSTED/DIRECTORY"
     .byte 0
 user_b_image_end:

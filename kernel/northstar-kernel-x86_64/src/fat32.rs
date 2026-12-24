@@ -1509,11 +1509,9 @@ mod tests {
             }
         }
         let last_cluster_lba = DATA_START + 14 - 2;
-        assert!(
-            disk.sectors[&last_cluster_lba][171..]
-                .iter()
-                .all(|byte| *byte == 0xd4)
-        );
+        assert!(disk.sectors[&last_cluster_lba][171..]
+            .iter()
+            .all(|byte| *byte == 0xd4));
         for lba in [1, 7] {
             let fsinfo = disk.sectors[&lba];
             assert_eq!(
@@ -2170,6 +2168,263 @@ mod tests {
         assert_eq!(
             fat_entry_from_disk(&fault.inner, 0, 1, FILE_FIRST_CLUSTER) & FAT32_ENTRY_MASK,
             FILE_SECOND_CLUSTER
+        );
+    }
+
+    #[test]
+    fn creates_unicode_mkdir_p_tree_with_correct_dot_entries_and_file_operations() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let volume = Volume::mount(&mut disk).unwrap();
+        let path = "Docs😀/资料/DEEP";
+        volume.create_directories(&mut disk, path).unwrap();
+        volume.create_directories(&mut disk, path).unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, path).unwrap().attributes & 0x10,
+            0x10
+        );
+
+        let (components, count) = long_path::<&'static str>(path).unwrap();
+        assert_eq!(count, 3);
+        let first = volume
+            .find_entry(&mut disk, ROOT_CLUSTER, &components[0])
+            .unwrap();
+        let second = volume
+            .find_entry(&mut disk, first.start_cluster, &components[1])
+            .unwrap();
+        let third = volume
+            .find_entry(&mut disk, second.start_cluster, &components[2])
+            .unwrap();
+        for (cluster, parent) in [
+            (first.start_cluster, 0),
+            (second.start_cluster, first.start_cluster),
+            (third.start_cluster, second.start_cluster),
+        ] {
+            let lba = DATA_START + cluster - 2;
+            let sector = disk.sectors[&lba];
+            assert_eq!(&sector[..11], b".          ");
+            assert_eq!(read_u32(&sector, 28), 0);
+            assert_eq!(
+                (u32::from(read_u16(&sector, 20)) << 16) | u32::from(read_u16(&sector, 26)),
+                cluster
+            );
+            assert_eq!(&sector[32..43], b"..         ");
+            assert_eq!(
+                (u32::from(read_u16(&sector, 52)) << 16) | u32::from(read_u16(&sector, 58)),
+                parent
+            );
+            for copy in 0..FAT_COUNT {
+                assert!(
+                    fat_entry_from_disk(&disk, 0, copy, cluster) & FAT32_ENTRY_MASK
+                        >= FAT32_EOC_MIN
+                );
+            }
+        }
+
+        volume
+            .create_file(&mut disk, "Docs😀/资料/DEEP/NOTE.TXT")
+            .unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "Docs😀/资料/DEEP/NOTE.TXT", 0, b"directory I/O"),
+            Ok(13)
+        );
+        let mut contents = [0u8; 16];
+        assert_eq!(
+            volume.read_file(&mut disk, "Docs😀/资料/DEEP/NOTE.TXT", &mut contents),
+            Ok(13)
+        );
+        assert_eq!(&contents[..13], b"directory I/O");
+        let mut page = [UnicodeLongDirectoryEntry {
+            name: [0; MAX_LFN_UTF8_BYTES + 1],
+            short_name: [0; 11],
+            attributes: 0,
+            size: 0,
+            has_long_name: 0,
+        }; 1];
+        assert_eq!(
+            volume
+                .list_directory_unicode_page(&mut disk, path, 0, &mut page)
+                .unwrap()
+                .count,
+            1
+        );
+        assert_eq!(
+            core::str::from_utf8(&page[0].name[..8]).unwrap(),
+            "NOTE.TXT"
+        );
+        volume
+            .unlink_file(&mut disk, "Docs😀/资料/DEEP/NOTE.TXT")
+            .unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, "Docs😀/资料/DEEP/NOTE.TXT"),
+            Err(Error::FileNotFound)
+        );
+        for lba in [1, 7] {
+            let fsinfo = disk.sectors[&lba];
+            assert_eq!(read_u32(&fsinfo, 488), CLUSTERS - 5 - 3);
+            assert_eq!(read_u32(&fsinfo, 492), 10);
+        }
+    }
+
+    #[test]
+    fn grows_a_full_root_directory_for_a_maximum_unicode_component() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let root_lba = DATA_START + ROOT_CLUSTER - 2;
+        disk.sectors.insert(root_lba, [0xe5; SECTOR_SIZE]);
+        let name = "D".repeat(MAX_LFN_CODE_UNITS);
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_directories(&mut disk, &name).unwrap();
+        let entry = volume
+            .find_entry(
+                &mut disk,
+                ROOT_CLUSTER,
+                &long_path::<&'static str>(&name).unwrap().0[0],
+            )
+            .unwrap();
+        assert_eq!(
+            fat_entry_from_disk(&disk, 0, 0, ROOT_CLUSTER) & FAT32_ENTRY_MASK,
+            8
+        );
+        assert_eq!(
+            fat_entry_from_disk(&disk, 0, 1, ROOT_CLUSTER) & FAT32_ENTRY_MASK,
+            8
+        );
+        assert!(fat_entry_from_disk(&disk, 0, 0, 7) & FAT32_ENTRY_MASK >= FAT32_EOC_MIN);
+        assert!(fat_entry_from_disk(&disk, 0, 1, 8) & FAT32_ENTRY_MASK >= FAT32_EOC_MIN);
+        assert_eq!(entry.start_cluster, 7);
+        assert_eq!(
+            volume.stat_path(&mut disk, &name).unwrap().attributes & 0x10,
+            0x10
+        );
+        for lba in [1, 7] {
+            let fsinfo = disk.sectors[&lba];
+            assert_eq!(read_u32(&fsinfo, 488), CLUSTERS - 5 - 2);
+            assert_eq!(read_u32(&fsinfo, 492), 9);
+        }
+    }
+
+    #[test]
+    fn mkdir_growth_rolls_back_each_write_phase_before_and_after_commit() {
+        let mut base = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut base, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut base, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let root_lba = DATA_START + ROOT_CLUSTER - 2;
+        base.sectors.insert(root_lba, [0xe5; SECTOR_SIZE]);
+        let name = "D".repeat(MAX_LFN_CODE_UNITS);
+        let mut successful = FaultDisk::new(base.clone());
+        let volume = Volume::mount(&mut successful).unwrap();
+        volume.create_directories(&mut successful, &name).unwrap();
+        let write_count = successful.writes;
+        assert!(write_count > 0 && write_count < 64);
+
+        for after in [false, true] {
+            for failure in 1..=write_count {
+                let mut fault = FaultDisk::new(base.clone());
+                if after {
+                    fault.fail_after(&[failure]);
+                } else {
+                    fault.fail_before(&[failure]);
+                }
+                let volume = Volume::mount(&mut fault).unwrap();
+                assert!(
+                    volume.create_directories(&mut fault, &name).is_err(),
+                    "write {failure} should fail (after={after})"
+                );
+                assert_eq!(
+                    volume.stat_path(&mut fault, &name),
+                    Err(Error::FileNotFound),
+                    "failed directory became visible (write={failure}, after={after})"
+                );
+                assert_eq!(
+                    fat_entry_from_disk(&fault.inner, 0, 0, ROOT_CLUSTER) & FAT32_ENTRY_MASK,
+                    FAT32_ENTRY_MASK
+                );
+                for cluster in [7, 8] {
+                    for copy in 0..FAT_COUNT {
+                        assert_eq!(
+                            fat_entry_from_disk(&fault.inner, 0, copy, cluster) & FAT32_ENTRY_MASK,
+                            0,
+                            "allocation leaked (cluster={cluster}, copy={copy}, write={failure}, after={after})"
+                        );
+                    }
+                }
+                for lba in [1, 7] {
+                    let expected = base.sectors[&lba];
+                    assert_eq!(fault.inner.sectors[&lba], expected);
+                }
+                assert_eq!(fault.inner.sectors[&root_lba], base.sectors[&root_lba]);
+            }
+        }
+    }
+
+    #[test]
+    fn mkdir_rejects_growth_past_maximum_directory_capacity_without_writes() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let mut clusters = Vec::with_capacity(MAX_DIRECTORY_CLUSTERS);
+        clusters.push(ROOT_CLUSTER);
+        clusters.extend(100..(100 + MAX_DIRECTORY_CLUSTERS as u32 - 1));
+        assert_eq!(clusters.len(), MAX_DIRECTORY_CLUSTERS);
+
+        for (cluster_index, &cluster) in clusters.iter().enumerate() {
+            let next = clusters
+                .get(cluster_index + 1)
+                .copied()
+                .unwrap_or(FAT32_ENTRY_MASK);
+            set_fat_entry(&mut disk, 0, cluster, next);
+            let mut sector = [0u8; SECTOR_SIZE];
+            for slot in 0..SECTOR_SIZE / 32 {
+                let entry_index = cluster_index * (SECTOR_SIZE / 32) + slot;
+                let mut entry = [0u8; 32];
+                entry[0] = b'F';
+                let mut number = entry_index as u32;
+                for digit in (1..8).rev() {
+                    entry[digit] = b'0' + (number % 10) as u8;
+                    number /= 10;
+                }
+                entry[8..11].copy_from_slice(b"TXT");
+                entry[11] = 0x20;
+                let offset = slot * 32;
+                sector[offset..offset + 32].copy_from_slice(&entry);
+            }
+            disk.sectors.insert(DATA_START + cluster - 2, sector);
+        }
+
+        let original = disk.sectors.clone();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(
+            volume.create_directories(&mut disk, "NO-MORE"),
+            Err(Error::DirectoryFull)
+        );
+        assert_eq!(disk.sectors, original, "capacity rejection must not write");
+    }
+
+    #[test]
+    fn mkdir_p_is_idempotent_rejects_files_and_bad_paths_without_mutation() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let original = disk.sectors.clone();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(volume.create_directories(&mut disk, "NESTED~1/NEW"), Ok(()));
+        assert_eq!(volume.create_directories(&mut disk, "NESTED~1/NEW"), Ok(()));
+        assert_ne!(disk.sectors, original, "successful mkdir-p must write");
+        let after_success = disk.sectors.clone();
+        assert_eq!(
+            volume.create_directories(&mut disk, "FILE~1.TXT/CHILD"),
+            Err(Error::NotDirectory)
+        );
+        assert_eq!(
+            volume.create_directories(&mut disk, "../INVALID"),
+            Err(Error::InvalidPath)
+        );
+        assert_eq!(
+            volume.create_directories(&mut disk, ""),
+            Err(Error::InvalidPath)
+        );
+        assert_eq!(
+            disk.sectors, after_success,
+            "invalid mkdir-p paths must not write"
         );
     }
 
