@@ -12,6 +12,93 @@
 .endm
 
 user_entry:
+    /* The marker selects first-boot creation or second-boot persistence checks. */
+    movq $62, %rax
+    leaq boot_marker_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jz first_boot
+    cmpq $-17, %rax
+    root_assert 43
+    movq $62, %rax
+    leaq mutation_file_path(%rip), %rdi
+    int $0x80
+    cmpq $-17, %rax
+    root_assert 44
+    jmp mutation_file_ready
+first_boot:
+    movq $62, %rax
+    leaq mutation_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 45
+    movq $63, %rax
+    leaq mutation_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq mutation_payload(%rip), %rdx
+    movq $12, %rcx
+    int $0x80
+    cmpq $12, %rax
+    root_assert 46
+mutation_file_ready:
+    movq $59, %rax
+    leaq mutation_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 47
+    cmpl $12, stat_record+12(%rip)
+    je mutation_initial_size_valid
+    cmpl $712, stat_record+12(%rip)
+    root_assert 48
+mutation_initial_size_valid:
+    movq $60, %rax
+    leaq mutation_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq mutation_readback(%rip), %rdx
+    movq $12, %rcx
+    int $0x80
+    cmpq $12, %rax
+    root_assert 49
+    leaq mutation_readback(%rip), %rdi
+    leaq mutation_payload(%rip), %rsi
+    movq $12, %rcx
+    cld
+    repe cmpsb
+    root_assert 50
+
+    /* Extend the file across a sector and cluster boundary, then verify it. */
+    movq $63, %rax
+    leaq mutation_file_path(%rip), %rdi
+    movq $12, %rsi
+    leaq extension_payload(%rip), %rdx
+    movq $700, %rcx
+    int $0x80
+    cmpq $700, %rax
+    root_assert 59
+    movq $59, %rax
+    leaq mutation_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 60
+    cmpl $712, stat_record+12(%rip)
+    root_assert 61
+    movq $60, %rax
+    leaq mutation_file_path(%rip), %rdi
+    movq $12, %rsi
+    leaq extension_readback(%rip), %rdx
+    movq $700, %rcx
+    int $0x80
+    cmpq $700, %rax
+    root_assert 62
+    leaq extension_readback(%rip), %rdi
+    leaq extension_payload(%rip), %rsi
+    movq $700, %rcx
+    cld
+    repe cmpsb
+    root_assert 63
+
     /* Stat the Unicode long-name file and validate the unchanged 16-byte record. */
     movq $59, %rax
     leaq unicode_file_path(%rip), %rdi
@@ -116,10 +203,44 @@ user_entry:
     movq $1, %rdx
     movq $3, %rcx
     int $0x80
-    testq %rax, %rax
+    cmpq $1, %rax
     root_assert 30
-    cmpq $3, %rcx
+    cmpq $4, %rcx
     root_assert 31
+    leaq directory_record+766(%rip), %rdi
+    leaq boot_marker_short_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    root_assert 51
+
+    movq $61, %rax
+    leaq root_path(%rip), %rdi
+    leaq directory_record(%rip), %rsi
+    movq $1, %rdx
+    movq $4, %rcx
+    int $0x80
+    cmpq $1, %rax
+    root_assert 52
+    cmpq $5, %rcx
+    root_assert 53
+    leaq directory_record+766(%rip), %rdi
+    leaq mutation_file_short_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    root_assert 54
+
+    movq $61, %rax
+    leaq root_path(%rip), %rdi
+    leaq directory_record(%rip), %rsi
+    movq $1, %rdx
+    movq $5, %rcx
+    int $0x80
+    testq %rax, %rax
+    root_assert 55
+    cmpq $5, %rcx
+    root_assert 56
 
     /* Strict request, cursor, path, and user-buffer validation. */
     movq $59, %rax
@@ -181,6 +302,24 @@ user_entry:
     cmpq $-22, %rax
     root_assert 38
 
+    movq $63, %rax
+    leaq mutation_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq mutation_payload(%rip), %rdx
+    movq $4097, %rcx
+    int $0x80
+    cmpq $-7, %rax
+    root_assert 57
+
+    movq $63, %rax
+    leaq mutation_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    movabsq $0x50002000, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-14, %rax
+    root_assert 58
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80
@@ -189,6 +328,16 @@ user_entry:
 .section .rodata,"a",@progbits
 root_path:
     .byte 0
+boot_marker_path:
+    .ascii "ABI-BOOT.FLG"
+    .byte 0
+mutation_file_path:
+    .ascii "ABI-DATA.BIN"
+    .byte 0
+boot_marker_short_name:
+    .ascii "ABI-BOOTFLG"
+mutation_file_short_name:
+    .ascii "ABI-DATABIN"
 unicode_file_path:
     .byte 0xe6,0x96,0x87,0xe6,0xa1,0xa3,0xf0,0x9f,0x98,0x80,0x2e,0x54,0x58,0x54,0
 unicode_file_name:
@@ -204,6 +353,10 @@ expected_bytes:
     .byte 0x37,0x48,0x59,0x6a,0x7b,0x8c,0x9d,0xae
     .byte 0xbf,0xd0,0xe1,0xf2,0x03,0x14,0x25,0x36
     .byte 0x47,0x58,0x69,0x7a,0x8b,0x9c,0xad,0xbe
+mutation_payload:
+    .ascii "FAT32-REBOOT"
+extension_payload:
+    .fill 700,1,0x5a
 
 .section .data,"aw",@progbits
 .align 8
@@ -214,3 +367,7 @@ directory_record:
     .zero 788
 read_buffer:
     .zero 24
+mutation_readback:
+    .zero 12
+extension_readback:
+    .zero 700

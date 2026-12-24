@@ -113,6 +113,7 @@ struct.pack_into("<I", fsinfo, 488, 0xFFFFFFFF)
 struct.pack_into("<I", fsinfo, 492, 0xFFFFFFFF)
 fsinfo[510:512] = b"\x55\xaa"
 write_sector(VOLUME_START + 1, fsinfo)
+write_sector(VOLUME_START + 7, fsinfo)
 
 fat = bytearray(FAT_SECTORS * SECTOR)
 fat_values = {
@@ -220,7 +221,7 @@ if [ "$STATUS" -ne 33 ]; then
 fi
 if [ "$FAT32_USER_ABI_TEST" = 1 ]; then
   for marker in \
-    'NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 readonly=1' \
+    'NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 root_writable=1' \
     'NORTHSTAR_FAT32_USER_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted' \
     'NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=floppy' \
     'NORTHSTAR_FAT32_USER_ABI_KERNEL_OK root_exit=0 untrusted_exit=0 root_authorized=1 untrusted_denied=1 fault=0'; do
@@ -239,9 +240,80 @@ if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)|NORTHSTAR_FAT32_QEMU_FAIL|NORTHSTAR_F
   echo "kernel reported a failure during FAT32 BIOS verification" >&2
   exit 1
 fi
-AFTER=$(sha256sum "$DISK" | awk '{print $1}')
-if [ "$BEFORE" != "$AFTER" ]; then
-  echo "FAT32 disk image changed during the read-only BIOS test" >&2
-  exit 1
+FIRST_AFTER=$(sha256sum "$DISK" | awk '{print $1}')
+if [ "$FAT32_USER_ABI_TEST" = 1 ]; then
+  if [ "$BEFORE" = "$FIRST_AFTER" ]; then
+    echo "FAT32 disk image did not change during the ABI mutation boot" >&2
+    exit 1
+  fi
+  python3 - "$DISK" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+image = Path(sys.argv[1]).read_bytes()
+for lba in (2048 + 1, 2048 + 7):
+    sector = image[lba * 512:(lba + 1) * 512]
+    if len(sector) != 512:
+        raise SystemExit(f"missing FAT32 FSInfo copy at LBA {lba}")
+    signatures = (
+        struct.unpack_from("<I", sector, 0)[0],
+        struct.unpack_from("<I", sector, 484)[0],
+        struct.unpack_from("<I", sector, 508)[0],
+    )
+    values = (struct.unpack_from("<I", sector, 488)[0], struct.unpack_from("<I", sector, 492)[0])
+    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_517, 10):
+        raise SystemExit(f"FAT32 FSInfo copy at LBA {lba} is incorrect: signatures={signatures!r} values={values!r}")
+print("FAT32 primary and backup FSInfo copies updated consistently")
+PY
+
+  SERIAL_SECOND="$BUILD_DIR/fat32-user-abi-second-boot.serial"
+  set +e
+  timeout "$TIMEOUT" "$QEMU" \
+    -machine pc,accel=tcg \
+    -cpu max \
+    -m 64M \
+    -drive "file=$FLOPPY,format=raw,if=floppy" \
+    -drive "file=$DISK,format=raw,if=ide,index=0" \
+    -boot order=a \
+    -serial "file:$SERIAL_SECOND" \
+    -monitor none \
+    -display none \
+    -no-reboot \
+    -no-shutdown \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04
+  STATUS_SECOND=$?
+  set -e
+
+  printf 'QEMU FAT32 ABI persistence BIOS serial output:\n'
+  cat "$SERIAL_SECOND"
+  if [ "$STATUS_SECOND" -ne 33 ]; then
+    echo "QEMU FAT32 ABI persistence test exited with status $STATUS_SECOND (expected 33)" >&2
+    exit 1
+  fi
+  for marker in \
+    'NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 root_writable=1' \
+    'NORTHSTAR_FAT32_USER_ABI_KERNEL_OK root_exit=0 untrusted_exit=0 root_authorized=1 untrusted_denied=1 fault=0'; do
+    if ! grep -Fq "$marker" "$SERIAL_SECOND"; then
+      echo "required FAT32 ABI persistence BIOS verification marker missing: $marker" >&2
+      exit 1
+    fi
+  done
+  if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)|NORTHSTAR_FAT32_QEMU_FAIL|NORTHSTAR_FAT32_USER_ABI_(FAIL|KERNEL_FAIL)' "$SERIAL_SECOND"; then
+    echo "kernel reported a failure during FAT32 ABI persistence verification" >&2
+    exit 1
+  fi
+  AFTER=$(sha256sum "$DISK" | awk '{print $1}')
+  if [ "$FIRST_AFTER" != "$AFTER" ]; then
+    echo "FAT32 disk image changed during the ABI persistence boot" >&2
+    exit 1
+  fi
+  printf 'FAT32 ABI BIOS/QEMU persistence test passed; first-boot mutation persisted unchanged (%s)\n' "$AFTER"
+else
+  AFTER=$FIRST_AFTER
+  if [ "$BEFORE" != "$AFTER" ]; then
+    echo "FAT32 disk image changed during the read-only BIOS test" >&2
+    exit 1
+  fi
+  printf 'FAT32 BIOS/QEMU test passed; disk SHA-256 unchanged (%s)\n' "$AFTER"
 fi
-printf 'FAT32 BIOS/QEMU test passed; disk SHA-256 unchanged (%s)\n' "$AFTER"

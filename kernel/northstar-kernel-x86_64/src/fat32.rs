@@ -1,4 +1,4 @@
-//! Bounded, read-only FAT32 reader with VFAT UTF-16 path lookup.
+//! Bounded FAT32 reader and root-authorized file writer with VFAT UTF-16 paths.
 //!
 //! This backend is intentionally separate from the FAT16 writer. It accepts only
 //! 512-byte sectors, one superfloppy or one unambiguous FAT32 primary partition,
@@ -8,8 +8,12 @@ use super::{
     append_long_entry, append_unicode_long_entry, directory_entry, long_path, read_u16, read_u32,
     short_name, unicode_case_eq, visible_directory_entry, DirectoryEntry, DirectoryPage, Error,
     LfnState, LongDirectoryEntry, LongPathComponent, SectorDevice, UnicodeLongDirectoryEntry,
-    MAX_DIRECTORY_ENTRIES, MAX_FILE_BYTES, MAX_FILE_CLUSTERS, SECTOR_SIZE,
+    MAX_DIRECTORY_ENTRIES, MAX_FILE_BYTES, MAX_FILE_CLUSTERS, MAX_LFN_CODE_UNITS, MAX_WRITE_BYTES,
+    SECTOR_SIZE,
 };
+
+#[path = "fat32_mutation.rs"]
+mod mutation;
 
 const FAT32_MIN_CLUSTERS: u32 = 65_525;
 const FAT32_EOC_MIN: u32 = 0x0fff_fff8;
@@ -20,6 +24,11 @@ const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const MBR_PARTITION_TABLE_OFFSET: usize = 446;
 const MBR_PARTITION_ENTRY_SIZE: usize = 16;
 const MAX_DIRECTORY_CLUSTERS: usize = MAX_DIRECTORY_ENTRIES / (SECTOR_SIZE / 32);
+const MAX_DIRECTORY_PATCHES: usize = 4;
+const FAT32_FSINFO_LEAD: u32 = 0x4161_5252;
+const FAT32_FSINFO_STRUCT: u32 = 0x6141_7272;
+const FAT32_FSINFO_TRAIL: u32 = 0xaa55_0000;
+const FAT32_FSINFO_UNKNOWN: u32 = u32::MAX;
 const MBR_FAT16_TYPES: [u8; 3] = [0x04, 0x06, 0x0e];
 const MBR_FAT32_TYPES: [u8; 2] = [0x0b, 0x0c];
 
@@ -35,9 +44,36 @@ struct Entry {
     size: u32,
     attributes: u8,
     short_name: [u8; 11],
+    directory_lba: u32,
+    directory_offset: u16,
 }
 
-/// A validated FAT32 volume. It exposes read-only operations only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DirectorySlot {
+    lba: u32,
+    offset: u16,
+}
+
+impl DirectorySlot {
+    const EMPTY: Self = Self { lba: 0, offset: 0 };
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryPatch {
+    lba: u32,
+    original: [u8; SECTOR_SIZE],
+    updated: [u8; SECTOR_SIZE],
+}
+
+impl DirectoryPatch {
+    const EMPTY: Self = Self {
+        lba: 0,
+        original: [0; SECTOR_SIZE],
+        updated: [0; SECTOR_SIZE],
+    };
+}
+
+/// A validated FAT32 volume with bounded read and mutation operations.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Volume {
     device_sectors: u32,
@@ -51,6 +87,8 @@ pub struct Volume {
     fat_start: u32,
     data_start: u32,
     cluster_count: u32,
+    fs_info_sector: Option<u32>,
+    backup_fs_info_sector: Option<u32>,
 }
 
 impl Volume {
@@ -187,6 +225,15 @@ impl Volume {
         if fat_entries < cluster_count.checked_add(2).ok_or(Error::InvalidGeometry)? {
             return Err(Error::InvalidFatTable);
         }
+        let backup_fs_info_sector = if fs_info_sector != u16::MAX
+            && backup_boot_sector != 0
+            && backup_boot_sector != u16::MAX
+        {
+            let relative = u32::from(backup_boot_sector) + u32::from(fs_info_sector);
+            (relative < reserved_sectors).then_some(relative)
+        } else {
+            None
+        };
         Ok(Self {
             device_sectors,
             volume_start,
@@ -199,6 +246,8 @@ impl Volume {
             fat_start: reserved_sectors,
             data_start,
             cluster_count,
+            fs_info_sector: (fs_info_sector != u16::MAX).then_some(u32::from(fs_info_sector)),
+            backup_fs_info_sector,
         })
     }
 
@@ -543,8 +592,9 @@ impl Volume {
                     size: read_u32(entry, 28),
                     attributes: entry[11],
                     short_name: alias,
+                    directory_lba: lba,
+                    directory_offset: offset,
                 });
-                let _ = (lba, offset);
                 return Ok(true);
             }
             Ok(false)
@@ -889,6 +939,70 @@ mod tests {
         }
     }
 
+    struct FaultDisk {
+        inner: SparseDisk,
+        writes: usize,
+        fail_before: [usize; 4],
+        fail_after: [usize; 4],
+    }
+
+    impl FaultDisk {
+        fn new(inner: SparseDisk) -> Self {
+            Self {
+                inner,
+                writes: 0,
+                fail_before: [usize::MAX; 4],
+                fail_after: [usize::MAX; 4],
+            }
+        }
+
+        fn fail_before(&mut self, attempts: &[usize]) {
+            self.fail_before = [usize::MAX; 4];
+            for (target, attempt) in self.fail_before.iter_mut().zip(attempts.iter().copied()) {
+                *target = attempt;
+            }
+        }
+
+        fn fail_after(&mut self, attempts: &[usize]) {
+            self.fail_after = [usize::MAX; 4];
+            for (target, attempt) in self.fail_after.iter_mut().zip(attempts.iter().copied()) {
+                *target = attempt;
+            }
+        }
+    }
+
+    impl SectorDevice for FaultDisk {
+        type Error = &'static str;
+
+        fn sector_count(&self) -> u32 {
+            self.inner.sector_count()
+        }
+
+        fn read_sector(
+            &mut self,
+            lba: u32,
+            sector: &mut [u8; SECTOR_SIZE],
+        ) -> Result<(), Self::Error> {
+            self.inner.read_sector(lba, sector)
+        }
+
+        fn write_sector(
+            &mut self,
+            lba: u32,
+            sector: &[u8; SECTOR_SIZE],
+        ) -> Result<(), Self::Error> {
+            self.writes += 1;
+            if self.fail_before.contains(&self.writes) {
+                return Err("injected write failure");
+            }
+            self.inner.write_sector(lba, sector)?;
+            if self.fail_after.contains(&self.writes) {
+                return Err("injected ambiguous write failure");
+            }
+            Ok(())
+        }
+    }
+
     fn format_disk(volume_start: u32, partition_sectors: u32) -> SparseDisk {
         let mut disk = SparseDisk {
             sector_count: volume_start + partition_sectors + 8,
@@ -984,6 +1098,31 @@ mod tests {
             sector[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             disk.sectors.insert(lba, sector);
         }
+    }
+
+    fn set_fsinfo_at(disk: &mut SparseDisk, lba: u32, free_count: u32, next_free: u32) {
+        let mut sector = [0u8; SECTOR_SIZE];
+        sector[0..4].copy_from_slice(&FAT32_FSINFO_LEAD.to_le_bytes());
+        sector[484..488].copy_from_slice(&FAT32_FSINFO_STRUCT.to_le_bytes());
+        sector[488..492].copy_from_slice(&free_count.to_le_bytes());
+        sector[492..496].copy_from_slice(&next_free.to_le_bytes());
+        sector[508..512].copy_from_slice(&FAT32_FSINFO_TRAIL.to_le_bytes());
+        disk.sectors.insert(lba, sector);
+    }
+
+    fn set_fsinfo(disk: &mut SparseDisk, start: u32, free_count: u32, next_free: u32) {
+        set_fsinfo_at(disk, start + 1, free_count, next_free);
+    }
+
+    fn fat_entry_from_disk(disk: &SparseDisk, start: u32, copy: u32, cluster: u32) -> u32 {
+        let byte_offset = cluster as usize * 4;
+        let lba = start + RESERVED + copy * FAT_SECTORS + (byte_offset / SECTOR_SIZE) as u32;
+        let sector = disk.sectors.get(&lba).copied().unwrap_or([0; SECTOR_SIZE]);
+        u32::from_le_bytes(
+            sector[byte_offset % SECTOR_SIZE..byte_offset % SECTOR_SIZE + 4]
+                .try_into()
+                .unwrap(),
+        )
     }
 
     fn short_checksum(short: &[u8; 11]) -> u8 {
@@ -1215,6 +1354,300 @@ mod tests {
             volume.read_file(&mut disk, "文档😀.TXT", &mut output),
             Err(Error::InvalidFatTable)
         );
+    }
+
+    #[test]
+    fn creates_unicode_and_short_files_and_writes_across_sector_and_cluster_boundaries() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        for (copy, reserved_bits) in [(0u32, 0xa000_0000u32), (1, 0xb000_0000)] {
+            let lba = RESERVED + copy * FAT_SECTORS;
+            let mut sector = disk.sectors[&lba];
+            sector[7 * 4..7 * 4 + 4].copy_from_slice(&reserved_bits.to_le_bytes());
+            disk.sectors.insert(lba, sector);
+        }
+        let volume = Volume::mount(&mut disk).unwrap();
+
+        volume.create_file(&mut disk, "新規😀.TXT").unwrap();
+        volume.create_file(&mut disk, "NOTES.TXT").unwrap();
+        volume.create_file(&mut disk, "BOUNDARY.BIN").unwrap();
+        assert_eq!(
+            volume.create_file(&mut disk, "NOTES.TXT"),
+            Err(Error::FileExists)
+        );
+        assert_eq!(
+            volume.create_file(&mut disk, "文档😀.TXT"),
+            Err(Error::FileExists)
+        );
+        assert_eq!(volume.stat_path(&mut disk, "NOTES.TXT").unwrap().size, 0);
+
+        let source: Vec<u8> = (0..700).map(|index| (index * 29 + 7) as u8).collect();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "BOUNDARY.BIN", 0, &source),
+            Ok(source.len())
+        );
+        assert_eq!(fat_entry_from_disk(&disk, 0, 0, 7) & FAT32_ENTRY_MASK, 8);
+        assert_eq!(fat_entry_from_disk(&disk, 0, 1, 7) & FAT32_ENTRY_MASK, 8);
+        assert_eq!(
+            fat_entry_from_disk(&disk, 0, 0, 7) & !FAT32_ENTRY_MASK,
+            0xa000_0000
+        );
+        assert_eq!(
+            fat_entry_from_disk(&disk, 0, 1, 7) & !FAT32_ENTRY_MASK,
+            0xb000_0000
+        );
+        assert!(fat_entry_from_disk(&disk, 0, 0, 8) & FAT32_ENTRY_MASK >= FAT32_EOC_MIN);
+        for lba in [1, 7] {
+            let fsinfo = disk.sectors[&lba];
+            assert_eq!(
+                u32::from_le_bytes(fsinfo[488..492].try_into().unwrap()),
+                CLUSTERS - 7
+            );
+            assert_eq!(u32::from_le_bytes(fsinfo[492..496].try_into().unwrap()), 9);
+        }
+
+        let patch = *b"BOUNDARY";
+        assert_eq!(
+            volume.write_file_at(&mut disk, "BOUNDARY.BIN", 508, &patch),
+            Ok(8)
+        );
+        let mut actual = [0u8; 700];
+        assert_eq!(
+            volume.read_file(&mut disk, "BOUNDARY.BIN", &mut actual),
+            Ok(700)
+        );
+        let mut expected = source;
+        expected[508..516].copy_from_slice(&patch);
+        assert_eq!(actual.as_slice(), expected.as_slice());
+        assert_eq!(
+            volume.write_file_at(&mut disk, "BOUNDARY.BIN", 701, b"x"),
+            Err(Error::InvalidOffset)
+        );
+
+        let mut entries = [UnicodeLongDirectoryEntry {
+            name: [0; MAX_LFN_UTF8_BYTES + 1],
+            short_name: [0; 11],
+            attributes: 0,
+            size: 0,
+            has_long_name: 0,
+        }; 8];
+        let page = volume
+            .list_directory_unicode_page(&mut disk, "", 0, &mut entries)
+            .unwrap();
+        assert_eq!(page.count, 5);
+        let created = entries[..page.count]
+            .iter()
+            .find(|entry| entry.name.starts_with("新規😀.TXT".as_bytes()))
+            .unwrap();
+        assert_eq!(created.has_long_name, 1);
+        let short = core::str::from_utf8(&created.short_name).unwrap();
+        let alias = format!("{}.{}", short[..8].trim_end(), short[8..].trim_end());
+        assert_eq!(volume.stat_path(&mut disk, &alias).unwrap().size, 0);
+    }
+
+    #[test]
+    fn invalid_fsinfo_is_ignored_and_no_space_or_directory_full_are_reported() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let invalid_fsinfo = disk.sectors.get(&1).copied().unwrap_or([0; SECTOR_SIZE]);
+        let invalid_backup_fsinfo = disk.sectors.get(&7).copied().unwrap_or([0; SECTOR_SIZE]);
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_file(&mut disk, "NOFSI.BIN").unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "NOFSI.BIN", 0, b"data"),
+            Ok(4)
+        );
+        assert_eq!(
+            disk.sectors.get(&1).copied().unwrap_or([0; SECTOR_SIZE]),
+            invalid_fsinfo
+        );
+        assert_eq!(
+            disk.sectors.get(&7).copied().unwrap_or([0; SECTOR_SIZE]),
+            invalid_backup_fsinfo
+        );
+
+        let mut full = format_disk(0, TOTAL_SECTORS);
+        for copy in 0..FAT_COUNT {
+            for sector_index in 0..FAT_SECTORS {
+                full.sectors.insert(
+                    RESERVED + copy * FAT_SECTORS + sector_index,
+                    [0xff; SECTOR_SIZE],
+                );
+            }
+        }
+        for (cluster, value) in [
+            (0, 0x0fff_fff8),
+            (1, 0x0fff_ffff),
+            (2, 0x0fff_ffff),
+            (3, 4),
+            (4, 0x0fff_ffff),
+            (5, 0x0fff_ffff),
+            (6, 0x0fff_ffff),
+        ] {
+            set_fat_entry(&mut full, 0, cluster, value);
+        }
+        let full_volume = Volume::mount(&mut full).unwrap();
+        full_volume.create_file(&mut full, "FULL.BIN").unwrap();
+        assert_eq!(
+            full_volume.write_file_at(&mut full, "FULL.BIN", 0, b"x"),
+            Err(Error::NoSpace)
+        );
+
+        let mut directory_full = format_disk(0, TOTAL_SECTORS);
+        let root_lba = DATA_START + ROOT_CLUSTER - 2;
+        let mut root = directory_full.sectors[&root_lba];
+        for slot in root[96..].chunks_exact_mut(32) {
+            slot[0] = b'X';
+            slot[11] = 0x20;
+        }
+        directory_full.sectors.insert(root_lba, root);
+        let full_dir_volume = Volume::mount(&mut directory_full).unwrap();
+        assert_eq!(
+            full_dir_volume.create_file(&mut directory_full, "NOMORE.TXT"),
+            Err(Error::DirectoryFull)
+        );
+    }
+
+    #[test]
+    fn rejects_old_file_chain_shorter_than_its_declared_size() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fat_entry(&mut disk, 0, FILE_FIRST_CLUSTER, FAT32_EOC_MIN);
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "文档😀.TXT", 0, b"x"),
+            Err(Error::ChainTooShort)
+        );
+    }
+
+    #[test]
+    fn write_call_limit_accepts_4k_and_rejects_more_without_disk_writes() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_file(&mut disk, "CAP.BIN").unwrap();
+        let expected = vec![0x6d; MAX_WRITE_BYTES];
+        assert_eq!(
+            volume.write_file_at(&mut disk, "CAP.BIN", 0, &expected),
+            Ok(MAX_WRITE_BYTES)
+        );
+
+        let mut fault = FaultDisk::new(disk);
+        let oversized = vec![0x99; MAX_WRITE_BYTES + 1];
+        assert_eq!(
+            volume.write_file_at(&mut fault, "CAP.BIN", 0, &oversized),
+            Err(Error::WriteTooLarge)
+        );
+        assert_eq!(fault.writes, 0);
+        assert_eq!(
+            volume.stat_path(&mut fault, "CAP.BIN").unwrap().size,
+            MAX_WRITE_BYTES as u32
+        );
+        let mut actual = vec![0; MAX_WRITE_BYTES];
+        assert_eq!(
+            volume.read_file(&mut fault, "CAP.BIN", &mut actual),
+            Ok(MAX_WRITE_BYTES)
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn create_and_data_write_failures_report_verified_rollback_or_partial_copy() {
+        let volume = Volume::mount(&mut format_disk(0, TOTAL_SECTORS)).unwrap();
+        let mut disk = FaultDisk::new(format_disk(0, TOTAL_SECTORS));
+        disk.fail_before(&[1]);
+        assert_eq!(
+            volume.create_file(&mut disk, "SAFE.TXT"),
+            Err(Error::DeviceWrite("injected write failure"))
+        );
+        assert_eq!(
+            volume.stat_path(&mut disk, "SAFE.TXT"),
+            Err(Error::FileNotFound)
+        );
+
+        let mut disk = FaultDisk::new(format_disk(0, TOTAL_SECTORS));
+        disk.fail_after(&[1]);
+        disk.fail_before(&[2]);
+        assert_eq!(
+            volume.create_file(&mut disk, "PARTIAL.TXT"),
+            Err(Error::PartialCopy)
+        );
+        assert_eq!(volume.stat_path(&mut disk, "PARTIAL.TXT").unwrap().size, 0);
+
+        let mut disk = FaultDisk::new(format_disk(0, TOTAL_SECTORS));
+        volume.create_file(&mut disk, "DATA.BIN").unwrap();
+        disk.writes = 0;
+        disk.fail_after(&[1]);
+        disk.fail_before(&[2]);
+        assert_eq!(
+            volume.write_file_at(&mut disk, "DATA.BIN", 0, b"x"),
+            Err(Error::PartialCopy)
+        );
+        assert_eq!(volume.stat_path(&mut disk, "DATA.BIN").unwrap().size, 0);
+    }
+
+    #[test]
+    fn mirrored_fat_fsinfo_and_metadata_failures_roll_back_allocations_and_copies() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_file(&mut disk, "MIRROR.BIN").unwrap();
+        let mut fault = FaultDisk::new(disk);
+        fault.fail_before(&[3]);
+        assert_eq!(
+            volume.write_file_at(&mut fault, "MIRROR.BIN", 0, b"x"),
+            Err(Error::DeviceWrite("injected write failure"))
+        );
+        assert_eq!(
+            fat_entry_from_disk(&fault.inner, 0, 0, 7) & FAT32_ENTRY_MASK,
+            0
+        );
+        assert_eq!(
+            fat_entry_from_disk(&fault.inner, 0, 1, 7) & FAT32_ENTRY_MASK,
+            0
+        );
+        assert_eq!(volume.stat_path(&mut fault, "MIRROR.BIN").unwrap().size, 0);
+
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let original_fsinfo = disk.sectors[&1];
+        let original_backup_fsinfo = disk.sectors[&7];
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_file(&mut disk, "META.BIN").unwrap();
+        let mut fault = FaultDisk::new(disk);
+        fault.fail_before(&[5]);
+        assert_eq!(
+            volume.write_file_at(&mut fault, "META.BIN", 0, b"x"),
+            Err(Error::DeviceWrite("injected write failure"))
+        );
+        assert_eq!(fault.inner.sectors[&1], original_fsinfo);
+        assert_eq!(fault.inner.sectors[&7], original_backup_fsinfo);
+        assert_eq!(volume.stat_path(&mut fault, "META.BIN").unwrap().size, 0);
+
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let original_fsinfo = disk.sectors[&1];
+        let original_backup_fsinfo = disk.sectors[&7];
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_file(&mut disk, "META.BIN").unwrap();
+        let mut fault = FaultDisk::new(disk);
+        fault.fail_before(&[6]);
+        assert_eq!(
+            volume.write_file_at(&mut fault, "META.BIN", 0, b"x"),
+            Err(Error::DeviceWrite("injected write failure"))
+        );
+        assert_eq!(volume.stat_path(&mut fault, "META.BIN").unwrap().size, 0);
+        assert_eq!(
+            fat_entry_from_disk(&fault.inner, 0, 0, 7) & FAT32_ENTRY_MASK,
+            0
+        );
+        assert_eq!(
+            fat_entry_from_disk(&fault.inner, 0, 1, 7) & FAT32_ENTRY_MASK,
+            0
+        );
+        assert_eq!(fault.inner.sectors[&1], original_fsinfo);
+        assert_eq!(fault.inner.sectors[&7], original_backup_fsinfo);
     }
 
     #[test]

@@ -170,6 +170,10 @@ const SYS_FAT32_PREAD: u64 = fat32_user_abi::SYS_FAT32_PREAD;
 #[cfg(northstar_fat16_boot)]
 const SYS_FAT32_READDIR_UNICODE: u64 = fat32_user_abi::SYS_FAT32_READDIR_UNICODE;
 #[cfg(northstar_fat16_boot)]
+const SYS_FAT32_CREATE: u64 = fat32_user_abi::SYS_FAT32_CREATE;
+#[cfg(northstar_fat16_boot)]
+const SYS_FAT32_PWRITE: u64 = fat32_user_abi::SYS_FAT32_PWRITE;
+#[cfg(northstar_fat16_boot)]
 const SYS_PROCESS_SPAWN: u64 = 13;
 #[cfg(northstar_fat16_boot)]
 const SYS_PROCESS_WAIT: u64 = 14;
@@ -2511,7 +2515,7 @@ fn prepare_fat32_user_abi_test() {
         exit_qemu(0x14);
     }
     serial_write(
-        b"NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 readonly=1\r\n",
+        b"NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 root_writable=1\r\n",
     );
 }
 
@@ -3911,6 +3915,81 @@ fn handle_fat32_readdir_unicode(
         }
     }
     Ok((page.count as i64, page.next_cursor as u64))
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fat32_create(index: usize, path_address: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    let (path_bytes, path_len) = match read_user_path(index, path_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::fat32::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    match volume.create_file(&mut device, path) {
+        Ok(()) => 0,
+        Err(error) => fat16_error_code(error),
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fat32_pwrite(
+    index: usize,
+    path_address: u64,
+    requested_offset: u64,
+    input_address: u64,
+    requested: u64,
+) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    let Some(count) = fat32_user_abi::checked_write_length(requested) else {
+        return ABI_READ_TOO_LARGE;
+    };
+    let Ok(offset) = usize::try_from(requested_offset) else {
+        return ABI_INVALID_ARGUMENT;
+    };
+    if !user_range_is_accessible(index, input_address, count, false) {
+        return ABI_BAD_ADDRESS;
+    }
+    let scratch = unsafe { &mut *addr_of_mut!(FAT16_WRITE_SCRATCH) };
+    if !copy_from_user(index, input_address, &mut scratch[..count]) {
+        return ABI_BAD_ADDRESS;
+    }
+    let (path_bytes, path_len) = match read_user_path(index, path_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::fat32::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    match volume.write_file_at(&mut device, path, offset, &scratch[..count]) {
+        Ok(amount) => amount as i64,
+        Err(error) => fat16_error_code(error),
+    }
 }
 
 #[cfg(northstar_fat16_boot)]
@@ -7421,6 +7500,17 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 }
                 Err(error) => frame.rax = error as u64,
             }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FAT32_CREATE => {
+            frame.rax = handle_fat32_create(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FAT32_PWRITE => {
+            frame.rax =
+                handle_fat32_pwrite(index, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64;
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]

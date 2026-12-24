@@ -1,4 +1,4 @@
-//! Additive, bounded FAT32 read-only syscall ABI helpers.
+//! Additive, bounded FAT32 syscall ABI helpers.
 //!
 //! These request checks are shared with host tests so the same limits used by
 //! CPL3 handlers are exercised without requiring a booted kernel.
@@ -6,13 +6,21 @@
 pub const SYS_FAT32_STAT: u64 = 59;
 pub const SYS_FAT32_PREAD: u64 = 60;
 pub const SYS_FAT32_READDIR_UNICODE: u64 = 61;
+pub const SYS_FAT32_CREATE: u64 = 62;
+pub const SYS_FAT32_PWRITE: u64 = 63;
 pub const MAX_READ_BYTES: usize = 4096;
+pub const MAX_WRITE_BYTES: usize = 4096;
 pub const MAX_DIRECTORY_ENTRIES: usize = 32;
 pub const MAX_DIRECTORY_SCAN_CURSOR: usize = 4096;
 
 pub fn checked_read_length(requested: u64) -> Option<usize> {
     let length = usize::try_from(requested).ok()?;
     (length <= MAX_READ_BYTES).then_some(length)
+}
+
+pub fn checked_write_length(requested: u64) -> Option<usize> {
+    let length = usize::try_from(requested).ok()?;
+    (length <= MAX_WRITE_BYTES).then_some(length)
 }
 
 pub fn checked_directory_request(
@@ -70,6 +78,8 @@ mod tests {
         assert_eq!(SYS_FAT32_STAT, 59);
         assert_eq!(SYS_FAT32_PREAD, 60);
         assert_eq!(SYS_FAT32_READDIR_UNICODE, 61);
+        assert_eq!(SYS_FAT32_CREATE, 62);
+        assert_eq!(SYS_FAT32_PWRITE, 63);
     }
 
     #[test]
@@ -81,6 +91,17 @@ mod tests {
         );
         assert_eq!(checked_read_length((MAX_READ_BYTES + 1) as u64), None);
         assert_eq!(checked_read_length(u64::MAX), None);
+    }
+
+    #[test]
+    fn write_request_cap_accepts_zero_and_the_exact_limit() {
+        assert_eq!(checked_write_length(0), Some(0));
+        assert_eq!(
+            checked_write_length(MAX_WRITE_BYTES as u64),
+            Some(MAX_WRITE_BYTES)
+        );
+        assert_eq!(checked_write_length((MAX_WRITE_BYTES + 1) as u64), None);
+        assert_eq!(checked_write_length(u64::MAX), None);
     }
 
     #[test]

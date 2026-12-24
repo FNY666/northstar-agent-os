@@ -35,7 +35,7 @@ static inline long ns_fs_unlink(const char *path) {
     return ns_tcp_syscall1(46, (long)path);
 }
 
-/* FAT32 is read-only; these calls use distinct, additive syscall numbers. */
+/* FAT32 calls use a distinct additive syscall block; mutations are OS_ROOT-only. */
 static inline long ns_fat32_stat(const char *path, struct ns_fat_directory_entry *metadata) {
     return ns_tcp_syscall2(59, (long)path, (long)metadata);
 }
@@ -66,6 +66,24 @@ static inline long ns_fat32_readdir_unicode(
     if (result >= 0) {
         *cursor = cursor_reg;
     }
+    return result;
+}
+
+static inline long ns_fat32_create(const char *path) {
+    return ns_tcp_syscall1(62, (long)path);
+}
+
+static inline long ns_fat32_pwrite(const char *path, uint64_t offset, const void *data,
+                                   size_t length) {
+    register long result __asm__("rax") = 63;
+    register const char *path_reg __asm__("rdi") = path;
+    register uint64_t offset_reg __asm__("rsi") = offset;
+    register const void *data_reg __asm__("rdx") = data;
+    register size_t length_reg __asm__("rcx") = length;
+    __asm__ volatile("int $0x80"
+                     : "+a"(result), "+c"(length_reg)
+                     : "D"(path_reg), "S"(offset_reg), "d"(data_reg)
+                     : "r11", "memory");
     return result;
 }
 
