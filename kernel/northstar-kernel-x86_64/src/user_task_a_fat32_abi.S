@@ -595,13 +595,59 @@ remove_tree_second_boot:
     cmpq $-2, %rax
     root_assert 145
     movq $59, %rax
-    leaq remove_tree_reuse_file_path(%rip), %rdi
+    leaq rename_recycle_unicode_path(%rip), %rdi
     leaq stat_record(%rip), %rsi
     int $0x80
     testq %rax, %rax
     root_assert 146
     cmpl $3, stat_record+12(%rip)
     root_assert 147
+    movq $59, %rax
+    leaq remove_tree_reuse_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 170
+    movq $59, %rax
+    leaq rename_move_directory_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 171
+    movq $59, %rax
+    leaq rename_old_directory_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 172
+    movq $59, %rax
+    leaq rename_move_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 173
+    cmpl $14, stat_record+12(%rip)
+    root_assert 174
+    movq $60, %rax
+    leaq rename_move_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq mkdir_readback(%rip), %rdx
+    movq $14, %rcx
+    int $0x80
+    cmpq $14, %rax
+    root_assert 175
+    leaq mkdir_readback(%rip), %rdi
+    leaq rename_move_payload(%rip), %rsi
+    movq $14, %rcx
+    cld
+    repe cmpsb
+    root_assert 176
+    movq $59, %rax
+    leaq rename_old_file_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 177
     jmp remove_tree_boots_done
 
 remove_tree_first_boot:
@@ -732,17 +778,60 @@ remove_tree_first_boot:
     cmpb $0xa5, remove_tree_readback+3(%rip)
     root_assert 169
 
+    /* Rename the reclaimed 8.3 file to a Unicode LFN and move a directory across parents. */
+    movq $68, %rax
+    leaq remove_tree_reuse_file_path(%rip), %rdi
+    leaq rename_recycle_unicode_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 178
+    movq $65, %rax
+    leaq rename_source_directory_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 179
+    movq $65, %rax
+    leaq rename_destination_directory_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 180
+    movq $62, %rax
+    leaq rename_source_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 181
+    movq $63, %rax
+    leaq rename_source_file_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq rename_move_payload(%rip), %rdx
+    movq $14, %rcx
+    int $0x80
+    cmpq $14, %rax
+    root_assert 182
+    movq $68, %rax
+    leaq rename_source_dot_path(%rip), %rdi
+    leaq rename_destination_dotdot_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 183
+    movq $68, %rax
+    leaq rename_destination_keep_dot_path(%rip), %rdi
+    leaq rename_destination_file_dotdot_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 184
+
 remove_tree_boots_done:
 
     movq $61, %rax
     leaq root_path(%rip), %rdi
     leaq directory_record(%rip), %rsi
     movq $1, %rdx
-    movq $10, %rcx
+    movq $12, %rcx
     int $0x80
     testq %rax, %rax
     root_assert 127
-    cmpq $10, %rcx
+    cmpq $12, %rcx
     root_assert 128
 
     /* Strict request, cursor, path, and user-buffer validation. */
@@ -974,6 +1063,50 @@ remove_tree_reuse_dir_path:
 remove_tree_reuse_file_path:
     .ascii "RECYCLE/NEW.TXT"
     .byte 0
+rename_recycle_unicode_path:
+    .ascii "RECYCLE/"
+    .byte 0xe5,0xb7,0xb2,0xe7,0xa7,0xbb,0xe5,0x8a,0xa8,0xf0,0x9f,0x98,0x80
+    .ascii ".TXT"
+    .byte 0
+rename_source_directory_path:
+    .ascii "MOVE-SOURCE/CHILD"
+    .byte 0
+rename_destination_directory_path:
+    .ascii "MOVE-DEST"
+    .byte 0
+rename_source_file_path:
+    .ascii "MOVE-SOURCE/CHILD/KEEP.TXT"
+    .byte 0
+rename_source_dot_path:
+    .ascii "MOVE-SOURCE/./CHILD"
+    .byte 0
+rename_destination_dotdot_path:
+    .ascii "MOVE-DEST/../MOVE-DEST/Moved"
+    .byte 0xf0,0x9f,0x98,0x80,0
+rename_destination_keep_dot_path:
+    .ascii "MOVE-DEST/Moved"
+    .byte 0xf0,0x9f,0x98,0x80
+    .ascii "/./KEEP.TXT"
+    .byte 0
+rename_destination_file_dotdot_path:
+    .ascii "MOVE-DEST/../MOVE-DEST/Moved"
+    .byte 0xf0,0x9f,0x98,0x80
+    .ascii "/MOVED.BIN"
+    .byte 0
+rename_move_directory_path:
+    .ascii "MOVE-DEST/Moved"
+    .byte 0xf0,0x9f,0x98,0x80,0
+rename_old_directory_path:
+    .ascii "MOVE-SOURCE/CHILD"
+    .byte 0
+rename_move_file_path:
+    .ascii "MOVE-DEST/Moved"
+    .byte 0xf0,0x9f,0x98,0x80
+    .ascii "/MOVED.BIN"
+    .byte 0
+rename_old_file_path:
+    .ascii "MOVE-SOURCE/CHILD/KEEP.TXT"
+    .byte 0
 reuse_short_name:
     .ascii "REUSE   BIN"
 mkdir_keep_short_name:
@@ -1025,7 +1158,8 @@ remove_tree_short_payload:
     .ascii "short"
 remove_tree_new_payload:
     .ascii "NEW"
-
+rename_move_payload:
+    .ascii "directory-data"
 .section .data,"aw",@progbits
 .align 8
 stat_record:

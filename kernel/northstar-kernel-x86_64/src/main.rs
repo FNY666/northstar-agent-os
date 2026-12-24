@@ -98,9 +98,10 @@ const MAX_PROCESS_ELF_BYTES: usize = USER_ELF_MAX_BYTES;
 const MAX_PROCESS_ARGUMENT_BYTES: usize = 128;
 const MAX_RUNTIME_TASKS: usize = 3;
 const PAGE_TABLE_FRAME_COUNT: usize = 4;
-// FAT16 syscalls and child-image validation can nest bounded path buffers;
-// reserve sixteen kernel-stack pages for each running FAT16 task.
-#[cfg(northstar_fat16_boot)]
+// FAT32 mutation syscalls hold bounded path and transaction state on the kernel stack.
+#[cfg(all(northstar_fat16_boot, not(northstar_fat16_process_test)))]
+const PROCESS_KERNEL_STACK_PAGES: usize = 24;
+#[cfg(all(northstar_fat16_boot, northstar_fat16_process_test))]
 const PROCESS_KERNEL_STACK_PAGES: usize = 16;
 #[cfg(northstar_fat16_boot)]
 const FAT16_CHILD_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
@@ -181,6 +182,8 @@ const SYS_FAT32_MKDIR: u64 = fat32_user_abi::SYS_FAT32_MKDIR;
 const SYS_FAT32_RMDIR: u64 = fat32_user_abi::SYS_FAT32_RMDIR;
 #[cfg(northstar_fat16_boot)]
 const SYS_FAT32_REMOVE_TREE: u64 = fat32_user_abi::SYS_FAT32_REMOVE_TREE;
+#[cfg(northstar_fat16_boot)]
+const SYS_FAT32_RENAME: u64 = fat32_user_abi::SYS_FAT32_RENAME;
 #[cfg(northstar_fat16_boot)]
 const SYS_PROCESS_SPAWN: u64 = 13;
 #[cfg(northstar_fat16_boot)]
@@ -3813,6 +3816,7 @@ fn handle_fs_stat(index: usize, path_address: u64, output_address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+#[inline(never)]
 fn handle_fat32_stat(index: usize, path_address: u64, output_address: u64) -> i64 {
     if !os_root_filesystem_authorized(index, current_id()) {
         return ABI_NOT_WRITABLE;
@@ -3855,6 +3859,7 @@ fn handle_fat32_stat(index: usize, path_address: u64, output_address: u64) -> i6
 }
 
 #[cfg(northstar_fat16_boot)]
+#[inline(never)]
 fn handle_fat32_pread(
     index: usize,
     path_address: u64,
@@ -3903,6 +3908,7 @@ fn handle_fat32_pread(
 }
 
 #[cfg(northstar_fat16_boot)]
+#[inline(never)]
 fn handle_fat32_readdir_unicode(
     index: usize,
     path_address: u64,
@@ -3953,6 +3959,7 @@ fn handle_fat32_readdir_unicode(
 }
 
 #[cfg(northstar_fat16_boot)]
+#[inline(never)]
 fn handle_fat32_create(index: usize, path_address: u64) -> i64 {
     if !os_root_filesystem_authorized(index, current_id()) {
         return ABI_NOT_WRITABLE;
@@ -3981,6 +3988,7 @@ fn handle_fat32_create(index: usize, path_address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+#[inline(never)]
 fn handle_fat32_unlink(index: usize, path_address: u64) -> i64 {
     if !os_root_filesystem_authorized(index, current_id()) {
         return ABI_NOT_WRITABLE;
@@ -4009,6 +4017,7 @@ fn handle_fat32_unlink(index: usize, path_address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+#[inline(never)]
 fn handle_fat32_mkdir(index: usize, path_address: u64) -> i64 {
     if !os_root_filesystem_authorized(index, current_id()) {
         return ABI_NOT_WRITABLE;
@@ -4037,6 +4046,7 @@ fn handle_fat32_mkdir(index: usize, path_address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+#[inline(never)]
 fn handle_fat32_rmdir(index: usize, path_address: u64) -> i64 {
     if !os_root_filesystem_authorized(index, current_id()) {
         return ABI_NOT_WRITABLE;
@@ -4088,6 +4098,7 @@ fn handle_fat32_rmdir(index: usize, path_address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+#[inline(never)]
 fn handle_fat32_remove_tree(index: usize, path_address: u64) -> i64 {
     if !os_root_filesystem_authorized(index, current_id()) {
         return ABI_NOT_WRITABLE;
@@ -4139,6 +4150,75 @@ fn handle_fat32_remove_tree(index: usize, path_address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+#[inline(never)]
+fn handle_fat32_rename(index: usize, old_address: u64, new_address: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    if runtime_task(index).task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let (old_raw, old_raw_len) = match read_user_raw_path(index, old_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let (new_raw, new_raw_len) = match read_user_raw_path(index, new_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let old_input = match core::str::from_utf8(&old_raw[..old_raw_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let new_input = match core::str::from_utf8(&new_raw[..new_raw_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let runtime = runtime_task(index);
+    let cwd_length = usize::from(runtime.cwd_len);
+    if cwd_length > fat16::MAX_PATH_BYTES {
+        return ABI_INVALID_ARGUMENT;
+    }
+    let cwd = match core::str::from_utf8(&runtime.cwd[..cwd_length]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let (old_path_bytes, old_path_len) = match fat16::normalize_path(old_input, cwd) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let (new_path_bytes, new_path_len) = match fat16::normalize_path(new_input, cwd) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    if old_path_len == 0 || new_path_len == 0 {
+        return ABI_INVALID_ARGUMENT;
+    }
+    let old_path = match core::str::from_utf8(&old_path_bytes[..old_path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let new_path = match core::str::from_utf8(&new_path_bytes[..new_path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::fat32::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    match volume.rename_path(&mut device, old_path, new_path) {
+        Ok(()) => 0,
+        Err(error) => fat16_error_code(error),
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+#[inline(never)]
 fn handle_fat32_pwrite(
     index: usize,
     path_address: u64,
@@ -7724,6 +7804,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         #[cfg(northstar_fat16_boot)]
         SYS_FAT32_REMOVE_TREE => {
             frame.rax = handle_fat32_remove_tree(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FAT32_RENAME => {
+            frame.rax = handle_fat32_rename(index, frame.rdi, frame.rsi) as u64;
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]

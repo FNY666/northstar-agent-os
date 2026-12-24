@@ -280,7 +280,7 @@ for lba in (2048 + 1, 2048 + 7):
         struct.unpack_from("<I", sector, 508)[0],
     )
     values = (struct.unpack_from("<I", sector, 488)[0], struct.unpack_from("<I", sector, 492)[0])
-    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_498, 29):
+    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_493, 34):
         raise SystemExit(f"FAT32 FSInfo copy at LBA {lba} is incorrect: signatures={signatures!r} values={values!r}")
 
 VOLUME_START = 2048
@@ -329,15 +329,15 @@ for cluster in range(2, 65_527):
         raise SystemExit(f"FAT mirrors disagree at cluster {cluster} after deletion")
     if primary == 0:
         free_clusters.append(cluster)
-if len(free_clusters) != 65_498 or free_clusters[0] != 29:
+if len(free_clusters) != 65_493 or free_clusters[0] != 34:
     raise SystemExit(f"unexpected free-cluster count/hint after reuse: count={len(free_clusters)} first={free_clusters[:1]}")
 if fat_value(0, 22) & 0x0FFFFFFF != 0x0FFFFFFF or fat_value(1, 22) & 0x0FFFFFFF != 0x0FFFFFFF:
     raise SystemExit("the replacement file did not reuse deleted cluster 22 in both FAT mirrors")
-for cluster in (23, 24, 25, 26, 27, 28):
+for cluster in range(23, 34):
     if fat_value(0, cluster) & 0x0FFFFFFF < 0x0FFFFFF8 or fat_value(1, cluster) & 0x0FFFFFFF < 0x0FFFFFF8:
         raise SystemExit(f"new directory/file cluster {cluster} is not allocated in both FAT mirrors")
-if fat_value(0, 29) & 0x0FFFFFFF != 0 or fat_value(1, 29) & 0x0FFFFFFF != 0:
-    raise SystemExit("the first free cluster after recursive deletion/reuse should be 29")
+if fat_value(0, 34) & 0x0FFFFFFF != 0 or fat_value(1, 34) & 0x0FFFFFFF != 0:
+    raise SystemExit("the first free cluster after recursive deletion/reuse and rename fixture creation should be 34")
 for lba in (VOLUME_START + 1, VOLUME_START + 7):
     info = image[lba * 512:(lba + 1) * 512]
     values = (struct.unpack_from("<I", info, 488)[0], struct.unpack_from("<I", info, 492)[0])
@@ -430,18 +430,20 @@ recycle_entries = [record for _, record in root_entries if record[:11] == b"RECY
 if len(recycle_entries) != 1:
     raise SystemExit(f"expected one persisted RECYCLE directory, found {len(recycle_entries)}")
 recycle_cluster = (struct.unpack_from("<H", recycle_entries[0], 20)[0] << 16) | struct.unpack_from("<H", recycle_entries[0], 26)[0]
-new_entries = [record for name, record in directory_entries(recycle_cluster)
-               if name is None and record[:11] == b"NEW     TXT"]
+recycle_children = directory_entries(recycle_cluster)
+new_entries = [record for name, record in recycle_children if name == "已移动😀.TXT"]
 if len(new_entries) != 1:
-    raise SystemExit(f"expected one persisted RECYCLE/NEW.TXT entry, found {len(new_entries)}")
+    raise SystemExit(f"expected one persisted Unicode RECYCLE rename target, found {len(new_entries)}")
+if any(record[0] != 0xE5 and record[:11] == b"NEW     TXT" for _, record in recycle_children):
+    raise SystemExit("the old RECYCLE/NEW.TXT alias remained active after rename")
 new_entry = new_entries[0]
 new_cluster = (struct.unpack_from("<H", new_entry, 20)[0] << 16) | struct.unpack_from("<H", new_entry, 26)[0]
 if new_cluster != 28 or struct.unpack_from("<I", new_entry, 28)[0] != 3:
-    raise SystemExit(f"NEW.TXT did not reuse a reclaimed tree cluster: cluster={new_cluster}")
+    raise SystemExit(f"Unicode rename did not preserve the reclaimed tree cluster: cluster={new_cluster}")
 new_data = image[(VOLUME_START + DATA_START + new_cluster - 2) * 512:
                  (VOLUME_START + DATA_START + new_cluster - 1) * 512]
 if new_data[:3] != b"NEW":
-    raise SystemExit("the replacement file's persisted payload is incorrect")
+    raise SystemExit("the renamed file's persisted payload is incorrect")
 reuse_entries = [root[offset:offset + 32] for offset in range(0, len(root), 32)
                  if root[offset] not in (0, 0xE5) and root[offset:offset + 11] == b"REUSE   BIN"]
 if len(reuse_entries) != 1:
@@ -476,7 +478,42 @@ mkdir_file = image[(VOLUME_START + DATA_START + 26 - 2) * 512:
                    (VOLUME_START + DATA_START + 27 - 2) * 512]
 if mkdir_file[:13] != b"mkdir-data!!!":
     raise SystemExit("the file written through the new nested directories did not persist")
-print("FAT32 unlink/mkdir-p/rmdir/recursive-delete persistence, mirrored FAT allocation/reclamation, both FSInfo copies, nested LFN cleanup, reclaimed cluster reuse, and EOF confidentiality verified")
+
+def start_cluster(record: bytes) -> int:
+    return (struct.unpack_from("<H", record, 20)[0] << 16) | struct.unpack_from("<H", record, 26)[0]
+
+move_source = [record for name, record in root_entries if name == "MOVE-SOURCE"]
+move_destination = [record for name, record in root_entries if name == "MOVE-DEST"]
+if len(move_source) != 1 or len(move_destination) != 1:
+    raise SystemExit("the rename source/destination directories did not persist exactly once")
+move_source_cluster = start_cluster(move_source[0])
+move_destination_cluster = start_cluster(move_destination[0])
+source_children = directory_entries(move_source_cluster)
+if any(record[0] != 0xE5 and record[:11] == b"CHILD      " for _, record in source_children):
+    raise SystemExit("the moved directory remains active under MOVE-SOURCE")
+destination_children = directory_entries(move_destination_cluster)
+moved_directories = [record for name, record in destination_children
+                     if name == "Moved😀" and record[11] & 0x10]
+if len(moved_directories) != 1:
+    raise SystemExit("the Unicode directory move target did not persist exactly once")
+moved_cluster = start_cluster(moved_directories[0])
+moved_contents = directory_entries(moved_cluster)
+if len(moved_contents) < 3 or moved_contents[0][1][:11] != b".          " or moved_contents[1][1][:11] != b"..         ":
+    raise SystemExit("the moved directory's dot entries are missing or malformed")
+if start_cluster(moved_contents[1][1]) != move_destination_cluster:
+    raise SystemExit("the moved directory's .. entry does not name MOVE-DEST")
+moved_files = [record for name, record in moved_contents
+               if name is None and record[:11] == b"MOVED   BIN"]
+if len(moved_files) != 1 or struct.unpack_from("<I", moved_files[0], 28)[0] != 14:
+    raise SystemExit("the nested 8.3 file rename did not persist in the moved directory")
+moved_file_cluster = start_cluster(moved_files[0])
+if moved_file_cluster != 33:
+    raise SystemExit(f"the moved directory fixture's data cluster is {moved_file_cluster}, expected 33")
+moved_file_data = image[(VOLUME_START + DATA_START + moved_file_cluster - 2) * 512:
+                        (VOLUME_START + DATA_START + moved_file_cluster - 1) * 512]
+if moved_file_data[:14] != b"directory-data":
+    raise SystemExit("the moved directory's file data changed across rename and cold boot")
+print("FAT32 rename/move and recursive-delete persistence, mirrored FAT allocation/reclamation, both FSInfo copies, LFN/8.3 names, updated .., reclaimed cluster reuse, and data preservation verified")
 PY
 
   SERIAL_SECOND="$BUILD_DIR/fat32-user-abi-second-boot.serial"

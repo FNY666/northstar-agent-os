@@ -8,6 +8,7 @@ const MAX_REMOVE_TREE_NODES: usize = 256;
 const MAX_REMOVE_TREE_CLUSTERS: usize = 512;
 const MAX_REMOVE_TREE_DEPTH: usize = 16;
 const MAX_REMOVE_TREE_SCAN_ENTRIES: usize = MAX_DIRECTORY_ENTRIES;
+const MAX_RENAME_DIRECTORY_PATCHES: usize = 8;
 const FAT32_EOC: u32 = FAT32_ENTRY_MASK;
 
 #[derive(Clone, Copy)]
@@ -258,6 +259,763 @@ impl Volume {
         Ok(())
     }
 
+    /// Rename or move one file or directory without replacing an existing target.
+    /// The source tree and all owned clusters are validated before any write; file data
+    /// clusters are never changed. Directory moves update the canonical `..` entry.
+    pub fn rename_path<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (old_components, old_count) = long_path::<D::Error>(old_path)?;
+        let (new_components, new_count) = long_path::<D::Error>(new_path)?;
+        let old_name = core::str::from_utf8(old_components[old_count - 1].as_slice())
+            .map_err(|_| Error::InvalidPath)?;
+        let new_name = new_path.rsplit_once('/').map_or(new_path, |(_, name)| name);
+        if matches!(old_name, "." | "..") || matches!(new_name, "." | "..") {
+            return Err(Error::InvalidPath);
+        }
+
+        let (old_parent_path, _) = old_path.rsplit_once('/').unwrap_or(("", old_path));
+        let (new_parent_path, _) = new_path.rsplit_once('/').unwrap_or(("", new_path));
+        let old_parent = self.resolve_rename_parent(device, old_parent_path)?;
+        let new_parent = self.resolve_rename_parent(device, new_parent_path)?;
+        let (source, source_lfn_slots, source_lfn_count) =
+            self.find_entry_for_unlink(device, old_parent, &old_components[old_count - 1])?;
+        if source.short_name == *b".          " || source.short_name == *b"..         " {
+            return Err(Error::InvalidPath);
+        }
+
+        match self.find_entry_for_unlink(device, new_parent, &new_components[new_count - 1]) {
+            Ok((target, _, _))
+                if target.parent_cluster == source.parent_cluster
+                    && target.directory_lba == source.directory_lba
+                    && target.directory_offset == source.directory_offset =>
+            {
+                if source_lfn_count == 0 {
+                    if short_name::<D::Error>(new_name).ok() == Some(source.short_name) {
+                        return Ok(());
+                    }
+                } else {
+                    let mut state = LfnState::EMPTY;
+                    for slot in &source_lfn_slots[..source_lfn_count] {
+                        let mut sector = [0u8; SECTOR_SIZE];
+                        self.read_absolute(device, slot.lba, &mut sector)?;
+                        let offset = usize::from(slot.offset);
+                        state.push(&sector[offset..offset + 32]);
+                    }
+                    if state
+                        .decode(&source.short_name)
+                        .is_some_and(|(name, length)| name[..length] == *new_name.as_bytes())
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(_) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+
+        let mut source_sector = [0u8; SECTOR_SIZE];
+        self.read_absolute(device, source.directory_lba, &mut source_sector)?;
+        let source_offset = usize::from(source.directory_offset);
+        if source_offset > SECTOR_SIZE - 32 || source_offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut source_record = [0u8; 32];
+        source_record.copy_from_slice(&source_sector[source_offset..source_offset + 32]);
+        if source_record[0] == 0
+            || source_record[0] == 0xe5
+            || source_record[11] != source.attributes
+            || source_record[..11] != source.short_name
+            || ((u32::from(read_u16(&source_record, 20)) << 16)
+                | u32::from(read_u16(&source_record, 26)))
+                != source.start_cluster
+            || read_u32(&source_record, 28) != source.size
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+        if source.attributes & 0x01 != 0 {
+            return Err(Error::ReadOnly);
+        }
+        if source.attributes & 0x08 != 0 || source.attributes & 0xc0 != 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let mut nodes = [RemoveTreeNode::EMPTY; MAX_REMOVE_TREE_NODES];
+        let mut node_count = 0usize;
+        let mut clusters = [0u32; MAX_REMOVE_TREE_CLUSTERS];
+        let mut old_values = [0u32; MAX_REMOVE_TREE_CLUSTERS];
+        let mut cluster_count = 0usize;
+        let mut scanned_entries = 0usize;
+        if source.attributes & 0x10 != 0 {
+            if source.size != 0
+                || source.start_cluster < 2
+                || source.start_cluster > self.max_cluster()
+            {
+                return Err(Error::InvalidStartCluster);
+            }
+            nodes[0] = RemoveTreeNode {
+                entry: source,
+                depth: 0,
+            };
+            node_count = 1;
+        } else {
+            let (chain, chain_count) = self.read_complete_file_chain(device, source)?;
+            let cluster_bytes = self
+                .sectors_per_cluster
+                .checked_mul(SECTOR_SIZE as u32)
+                .ok_or(Error::InvalidGeometry)?;
+            let needed = usize::try_from(
+                source
+                    .size
+                    .checked_add(cluster_bytes - 1)
+                    .ok_or(Error::FileTooLarge)?
+                    / cluster_bytes,
+            )
+            .map_err(|_| Error::FileTooLarge)?;
+            if chain_count < needed {
+                return Err(Error::ChainTooShort);
+            }
+            self.append_remove_tree_clusters(
+                device,
+                &chain[..chain_count],
+                &mut clusters,
+                &mut old_values,
+                &mut cluster_count,
+            )?;
+        }
+
+        let mut cursor = 0usize;
+        while cursor < node_count {
+            let node = nodes[cursor];
+            cursor += 1;
+            if node.entry.attributes & 0x10 == 0 {
+                let (chain, chain_count) = self.read_complete_file_chain(device, node.entry)?;
+                let cluster_bytes = self
+                    .sectors_per_cluster
+                    .checked_mul(SECTOR_SIZE as u32)
+                    .ok_or(Error::InvalidGeometry)?;
+                let needed = usize::try_from(
+                    node.entry
+                        .size
+                        .checked_add(cluster_bytes - 1)
+                        .ok_or(Error::FileTooLarge)?
+                        / cluster_bytes,
+                )
+                .map_err(|_| Error::FileTooLarge)?;
+                if chain_count < needed {
+                    return Err(Error::ChainTooShort);
+                }
+                self.append_remove_tree_clusters(
+                    device,
+                    &chain[..chain_count],
+                    &mut clusters,
+                    &mut old_values,
+                    &mut cluster_count,
+                )?;
+                continue;
+            }
+
+            if node.entry.start_cluster == new_parent {
+                return Err(Error::DirectoryCycle);
+            }
+            let (chain, chain_count, _) = self.directory_chain(device, node.entry.start_cluster)?;
+            self.append_remove_tree_clusters(
+                device,
+                &chain[..chain_count],
+                &mut clusters,
+                &mut old_values,
+                &mut cluster_count,
+            )?;
+            self.collect_remove_tree_directory(
+                device,
+                node,
+                &chain[..chain_count],
+                &mut nodes,
+                &mut node_count,
+                &mut scanned_entries,
+                false,
+            )?;
+        }
+        self.ensure_unlink_references(device, source, &clusters[..cluster_count])?;
+
+        let alias = match short_name::<D::Error>(new_name) {
+            Ok(alias) => alias,
+            Err(_) => self.find_unique_short_alias_ignoring(
+                device,
+                new_parent,
+                new_name.as_bytes(),
+                source,
+            )?,
+        };
+        let destination_lfn_count = if short_name::<D::Error>(new_name).is_ok() {
+            0
+        } else {
+            new_name.encode_utf16().count().div_ceil(13)
+        };
+        let slot_count = destination_lfn_count
+            .checked_add(1)
+            .ok_or(Error::DirectoryTooLarge)?;
+        if slot_count > MAX_LONG_CREATE_SLOTS {
+            return Err(Error::InvalidPath);
+        }
+        let source_short = DirectorySlot {
+            lba: source.directory_lba,
+            offset: source.directory_offset,
+        };
+        let source_slot_count = source_lfn_count
+            .checked_add(1)
+            .ok_or(Error::DirectoryTooLarge)?;
+        let (destination_slots, following) =
+            match self.find_directory_run(device, new_parent, slot_count) {
+                Ok(run) => run,
+                Err(Error::DirectoryFull)
+                    if new_parent == source.parent_cluster && slot_count <= source_slot_count =>
+                {
+                    let mut slots = [DirectorySlot::EMPTY; MAX_LONG_CREATE_SLOTS];
+                    if destination_lfn_count == 0 {
+                        slots[0] = source_short;
+                    } else {
+                        slots[..destination_lfn_count]
+                            .copy_from_slice(&source_lfn_slots[..destination_lfn_count]);
+                        slots[destination_lfn_count] = if destination_lfn_count < source_lfn_count {
+                            source_lfn_slots[destination_lfn_count]
+                        } else {
+                            source_short
+                        };
+                    }
+                    (slots, None)
+                }
+                Err(error) => return Err(error),
+            };
+        self.commit_rename_transaction(
+            device,
+            source,
+            &source_lfn_slots[..source_lfn_count],
+            source_record,
+            &destination_slots[..slot_count],
+            destination_lfn_count,
+            following,
+            alias,
+            new_name,
+            new_parent,
+        )
+    }
+
+    fn resolve_rename_parent<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<u32, Error<D::Error>> {
+        if path.is_empty() {
+            self.validate_vfat_directory(device, self.root_cluster)?;
+            return Ok(self.root_cluster);
+        }
+        let (components, count) = long_path::<D::Error>(path)?;
+        let mut visited = [0u32; super::super::MAX_PATH_COMPONENTS + 1];
+        let mut visited_count = 1usize;
+        visited[0] = self.root_cluster;
+        let mut directory = self.root_cluster;
+        for component in &components[..count] {
+            self.validate_vfat_directory(device, directory)?;
+            let entry = self.find_entry(device, directory, component)?;
+            if entry.attributes & 0x10 == 0 {
+                return Err(Error::NotDirectory);
+            }
+            if entry.start_cluster < 2 || entry.start_cluster > self.max_cluster() {
+                return Err(Error::InvalidStartCluster);
+            }
+            if visited[..visited_count].contains(&entry.start_cluster) {
+                return Err(Error::DirectoryCycle);
+            }
+            self.validate_rename_directory_dots(device, entry.start_cluster, directory)?;
+            visited[visited_count] = entry.start_cluster;
+            visited_count += 1;
+            directory = entry.start_cluster;
+        }
+        self.validate_vfat_directory(device, directory)?;
+        Ok(directory)
+    }
+
+    fn validate_rename_directory_dots<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: u32,
+        parent: u32,
+    ) -> Result<(), Error<D::Error>> {
+        if directory < 2 || directory > self.max_cluster() {
+            return Err(Error::InvalidStartCluster);
+        }
+        self.directory_chain(device, directory)?;
+        let lba = self.cluster_sector_lba(directory, 0)?;
+        let mut sector = [0u8; SECTOR_SIZE];
+        self.read_absolute(device, lba, &mut sector)?;
+        let dot = &sector[..32];
+        let dotdot = &sector[32..64];
+        let dot_cluster = (u32::from(read_u16(dot, 20)) << 16) | u32::from(read_u16(dot, 26));
+        let dotdot_high = read_u16(dotdot, 20);
+        let dotdot_cluster = (u32::from(dotdot_high) << 16) | u32::from(read_u16(dotdot, 26));
+        let expected_parent = if parent == self.root_cluster {
+            0
+        } else {
+            parent
+        };
+        let parent_matches = dotdot_cluster == expected_parent
+            || (parent == self.root_cluster && dotdot_cluster == self.root_cluster);
+        if dot[..11] != *b".          "
+            || dot[11] != 0x10
+            || read_u16(dot, 20) & 0xf000 != 0
+            || dot_cluster != directory
+            || read_u32(dot, 28) != 0
+            || dotdot[..11] != *b"..         "
+            || dotdot[11] != 0x10
+            || dotdot_high & 0xf000 != 0
+            || !parent_matches
+            || read_u32(dotdot, 28) != 0
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+        Ok(())
+    }
+
+    fn find_unique_short_alias_ignoring<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: u32,
+        long_name: &[u8],
+        excluded: Entry,
+    ) -> Result<[u8; 11], Error<D::Error>> {
+        let mut used = [false; MAX_DIRECTORY_ENTRIES + 2];
+        self.scan_directory(device, directory, |record, state, lba, offset| {
+            if record[11] == 0x0f {
+                state.push(record);
+                return Ok(false);
+            }
+            if record[0] == 0xe5 {
+                state.reset();
+                return Ok(false);
+            }
+            let alias: [u8; 11] = record[..11]
+                .try_into()
+                .map_err(|_| Error::InvalidGeometry)?;
+            let is_source = directory == excluded.parent_cluster
+                && lba == excluded.directory_lba
+                && offset == excluded.directory_offset;
+            if !is_source {
+                super::super::mark_short_alias_suffix(long_name, &alias, &mut used);
+                if record[11] & 0x08 == 0 {
+                    if let Some((decoded, length)) = state.decode(&alias) {
+                        if let Ok(decoded) = core::str::from_utf8(&decoded[..length]) {
+                            if let Ok(short) = short_name::<D::Error>(decoded) {
+                                super::super::mark_short_alias_suffix(long_name, &short, &mut used);
+                            }
+                        }
+                    }
+                }
+            }
+            state.reset();
+            Ok(false)
+        })?;
+        for suffix in 1..=MAX_DIRECTORY_ENTRIES + 1 {
+            if !used[suffix] {
+                return Ok(super::super::short_alias_for_lfn_name(long_name, suffix));
+            }
+        }
+        Err(Error::FileExists)
+    }
+
+    fn commit_rename_transaction<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        source: Entry,
+        source_lfn_slots: &[DirectorySlot],
+        source_record: [u8; 32],
+        destination_slots: &[DirectorySlot],
+        destination_lfn_count: usize,
+        following: Option<DirectorySlot>,
+        alias: [u8; 11],
+        new_name: &str,
+        new_parent: u32,
+    ) -> Result<(), Error<D::Error>> {
+        if destination_slots.is_empty()
+            || destination_slots.len() != destination_lfn_count + 1
+            || source_lfn_slots.len() >= MAX_LONG_CREATE_SLOTS
+        {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut patches = [DirectoryPatch::EMPTY; MAX_RENAME_DIRECTORY_PATCHES];
+        let mut patch_count = 0usize;
+        for slot in source_lfn_slots
+            .iter()
+            .copied()
+            .chain(core::iter::once(DirectorySlot {
+                lba: source.directory_lba,
+                offset: source.directory_offset,
+            }))
+        {
+            let index = self.stage_directory_patch(device, &mut patches, &mut patch_count, slot)?;
+            let offset = usize::from(slot.offset);
+            let record = &patches[index].updated[offset..offset + 32];
+            if record[0] == 0 || record[0] == 0xe5 {
+                return Err(Error::UnsupportedOperation);
+            }
+            if slot.lba == source.directory_lba && slot.offset == source.directory_offset {
+                if record[11] != source.attributes
+                    || record[..11] != source.short_name
+                    || ((u32::from(read_u16(record, 20)) << 16) | u32::from(read_u16(record, 26)))
+                        != source.start_cluster
+                    || read_u32(record, 28) != source.size
+                {
+                    return Err(Error::UnsupportedOperation);
+                }
+            } else if record[11] != 0x0f {
+                return Err(Error::UnsupportedOperation);
+            }
+        }
+        for slot in destination_slots {
+            let index =
+                self.stage_directory_patch(device, &mut patches, &mut patch_count, *slot)?;
+            let first = patches[index].updated[usize::from(slot.offset)];
+            let reuses_source_slot = source.parent_cluster == new_parent
+                && (source_lfn_slots.contains(slot)
+                    || *slot
+                        == (DirectorySlot {
+                            lba: source.directory_lba,
+                            offset: source.directory_offset,
+                        }));
+            if first != 0 && first != 0xe5 && !reuses_source_slot {
+                return Err(Error::FileExists);
+            }
+        }
+        if let Some(slot) = following {
+            let index = self.stage_directory_patch(device, &mut patches, &mut patch_count, slot)?;
+            if patches[index].updated[usize::from(slot.offset)] != 0 {
+                return Err(Error::UnsupportedOperation);
+            }
+        }
+
+        let moving_directory = source.attributes & 0x10 != 0 && source.parent_cluster != new_parent;
+        let mut dotdot_slot = None;
+        if moving_directory {
+            let lba = self.cluster_sector_lba(source.start_cluster, 0)?;
+            let slot = DirectorySlot { lba, offset: 32 };
+            let index = self.stage_directory_patch(device, &mut patches, &mut patch_count, slot)?;
+            let offset = usize::from(slot.offset);
+            let dotdot = &patches[index].updated[offset..offset + 32];
+            let parent_cluster =
+                (u32::from(read_u16(dotdot, 20)) << 16) | u32::from(read_u16(dotdot, 26));
+            let expected_parent = if source.parent_cluster == self.root_cluster {
+                0
+            } else {
+                source.parent_cluster
+            };
+            if dotdot[..11] != *b"..         "
+                || dotdot[11] != 0x10
+                || read_u16(dotdot, 20) & 0xf000 != 0
+                || (parent_cluster != expected_parent
+                    && !(source.parent_cluster == self.root_cluster
+                        && parent_cluster == self.root_cluster))
+            {
+                return Err(Error::UnsupportedOperation);
+            }
+            let new_parent_cluster = if new_parent == self.root_cluster {
+                0
+            } else {
+                new_parent
+            };
+            patches[index].updated[offset + 20..offset + 22]
+                .copy_from_slice(&((new_parent_cluster >> 16) as u16).to_le_bytes());
+            patches[index].updated[offset + 26..offset + 28]
+                .copy_from_slice(&(new_parent_cluster as u16).to_le_bytes());
+            dotdot_slot = Some(slot);
+        }
+
+        let mut records = [[0u8; 32]; MAX_LONG_CREATE_SLOTS];
+        for (index, record) in records[..destination_lfn_count].iter_mut().enumerate() {
+            let ordinal = (destination_lfn_count - index) as u8;
+            *record = super::super::encode_lfn_entry(
+                new_name.as_bytes(),
+                &alias,
+                ordinal,
+                destination_lfn_count as u8,
+            );
+        }
+        let mut moved_short = source_record;
+        moved_short[..11].copy_from_slice(&alias);
+        records[destination_lfn_count] = moved_short;
+        for (slot, record) in destination_slots[..destination_lfn_count]
+            .iter()
+            .zip(records[..destination_lfn_count].iter())
+        {
+            let index =
+                self.stage_directory_patch(device, &mut patches, &mut patch_count, *slot)?;
+            let offset = usize::from(slot.offset);
+            patches[index].updated[offset..offset + 32].copy_from_slice(record);
+        }
+        if let Some(slot) = following {
+            let index = self.stage_directory_patch(device, &mut patches, &mut patch_count, slot)?;
+            patches[index].updated[usize::from(slot.offset)] = 0;
+        }
+
+        let destination_short = destination_slots[destination_lfn_count];
+        let destination_short_index =
+            self.patch_index(&patches, patch_count, destination_short.lba)?;
+        let source_short = DirectorySlot {
+            lba: source.directory_lba,
+            offset: source.directory_offset,
+        };
+        let source_short_index = self.patch_index(&patches, patch_count, source_short.lba)?;
+        let mut attempted = [0usize; MAX_RENAME_DIRECTORY_PATCHES];
+        let mut attempted_count = 0usize;
+
+        let mut destination_lfn_lbas = [0u32; MAX_RENAME_DIRECTORY_PATCHES];
+        let mut destination_lfn_lba_count = 0usize;
+        for slot in destination_slots[..destination_lfn_count]
+            .iter()
+            .copied()
+            .chain(following)
+        {
+            if !destination_lfn_lbas[..destination_lfn_lba_count].contains(&slot.lba) {
+                destination_lfn_lbas[destination_lfn_lba_count] = slot.lba;
+                destination_lfn_lba_count += 1;
+            }
+        }
+        for lba in &destination_lfn_lbas[..destination_lfn_lba_count] {
+            let index = self.patch_index(&patches, patch_count, *lba)?;
+            if let Err(error) = self.write_rename_patch(
+                device,
+                &patches,
+                index,
+                &mut attempted,
+                &mut attempted_count,
+            ) {
+                return Err(self.rollback_rename_transaction(
+                    device,
+                    &patches,
+                    &attempted[..attempted_count],
+                    source_lfn_slots,
+                    source_short,
+                    destination_slots,
+                    following,
+                    error,
+                ));
+            }
+        }
+        if let Some(slot) = dotdot_slot {
+            let index = self.patch_index(&patches, patch_count, slot.lba)?;
+            if let Err(error) = self.write_rename_patch(
+                device,
+                &patches,
+                index,
+                &mut attempted,
+                &mut attempted_count,
+            ) {
+                return Err(self.rollback_rename_transaction(
+                    device,
+                    &patches,
+                    &attempted[..attempted_count],
+                    source_lfn_slots,
+                    source_short,
+                    destination_slots,
+                    following,
+                    error,
+                ));
+            }
+        }
+
+        let destination_offset = usize::from(destination_short.offset);
+        patches[destination_short_index].updated[destination_offset..destination_offset + 32]
+            .copy_from_slice(&records[destination_lfn_count]);
+        if let Err(error) = self.write_rename_patch(
+            device,
+            &patches,
+            destination_short_index,
+            &mut attempted,
+            &mut attempted_count,
+        ) {
+            return Err(self.rollback_rename_transaction(
+                device,
+                &patches,
+                &attempted[..attempted_count],
+                source_lfn_slots,
+                source_short,
+                destination_slots,
+                following,
+                error,
+            ));
+        }
+
+        let mut source_lfn_lbas = [0u32; MAX_RENAME_DIRECTORY_PATCHES];
+        let mut source_lfn_lba_count = 0usize;
+        for slot in source_lfn_slots {
+            if destination_slots.contains(slot) {
+                continue;
+            }
+            let offset = usize::from(slot.offset);
+            let index = self.patch_index(&patches, patch_count, slot.lba)?;
+            patches[index].updated[offset] = 0xe5;
+            if !source_lfn_lbas[..source_lfn_lba_count].contains(&slot.lba) {
+                source_lfn_lbas[source_lfn_lba_count] = slot.lba;
+                source_lfn_lba_count += 1;
+            }
+        }
+        for lba in &source_lfn_lbas[..source_lfn_lba_count] {
+            let index = self.patch_index(&patches, patch_count, *lba)?;
+            if let Err(error) = self.write_rename_patch(
+                device,
+                &patches,
+                index,
+                &mut attempted,
+                &mut attempted_count,
+            ) {
+                return Err(self.rollback_rename_transaction(
+                    device,
+                    &patches,
+                    &attempted[..attempted_count],
+                    source_lfn_slots,
+                    source_short,
+                    destination_slots,
+                    following,
+                    error,
+                ));
+            }
+        }
+        if !destination_slots.contains(&source_short) {
+            patches[source_short_index].updated[usize::from(source_short.offset)] = 0xe5;
+            if let Err(error) = self.write_rename_patch(
+                device,
+                &patches,
+                source_short_index,
+                &mut attempted,
+                &mut attempted_count,
+            ) {
+                return Err(self.rollback_rename_transaction(
+                    device,
+                    &patches,
+                    &attempted[..attempted_count],
+                    source_lfn_slots,
+                    source_short,
+                    destination_slots,
+                    following,
+                    error,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn patch_index<const PATCH_CAPACITY: usize, E>(
+        &self,
+        patches: &[DirectoryPatch; PATCH_CAPACITY],
+        patch_count: usize,
+        lba: u32,
+    ) -> Result<usize, Error<E>> {
+        patches[..patch_count]
+            .iter()
+            .position(|patch| patch.lba == lba)
+            .ok_or(Error::InvalidGeometry)
+    }
+
+    fn write_rename_patch<const PATCH_CAPACITY: usize, D: SectorDevice>(
+        &self,
+        device: &mut D,
+        patches: &[DirectoryPatch; PATCH_CAPACITY],
+        index: usize,
+        attempted: &mut [usize; PATCH_CAPACITY],
+        attempted_count: &mut usize,
+    ) -> Result<(), Error<D::Error>> {
+        if !attempted[..*attempted_count].contains(&index) {
+            if *attempted_count == attempted.len() {
+                return Err(Error::DirectoryTooLarge);
+            }
+            attempted[*attempted_count] = index;
+            *attempted_count += 1;
+        }
+        self.write_absolute(device, patches[index].lba, &patches[index].updated)?;
+        let mut observed = [0u8; SECTOR_SIZE];
+        self.read_absolute(device, patches[index].lba, &mut observed)?;
+        if observed != patches[index].updated {
+            return Err(Error::PartialCopy);
+        }
+        Ok(())
+    }
+
+    fn rollback_rename_transaction<const PATCH_CAPACITY: usize, D: SectorDevice>(
+        &self,
+        device: &mut D,
+        patches: &[DirectoryPatch; PATCH_CAPACITY],
+        attempted: &[usize],
+        source_lfn_slots: &[DirectorySlot],
+        source_short: DirectorySlot,
+        destination_slots: &[DirectorySlot],
+        following: Option<DirectorySlot>,
+        error: Error<D::Error>,
+    ) -> Error<D::Error> {
+        if self.restore_rename_patches(device, patches, attempted) {
+            return error;
+        }
+        let mut source_slots = [DirectorySlot::EMPTY; MAX_LONG_CREATE_SLOTS];
+        source_slots[..source_lfn_slots.len()].copy_from_slice(source_lfn_slots);
+        source_slots[source_lfn_slots.len()] = source_short;
+        self.hide_rename_slots_best_effort(device, &source_slots[..source_lfn_slots.len() + 1]);
+        self.hide_rename_slots_best_effort(device, destination_slots);
+        if let Some(slot) = following {
+            let _ = slot;
+        }
+        Error::PartialCopy
+    }
+
+    fn restore_rename_patches<const PATCH_CAPACITY: usize, D: SectorDevice>(
+        &self,
+        device: &mut D,
+        patches: &[DirectoryPatch; PATCH_CAPACITY],
+        attempted: &[usize],
+    ) -> bool {
+        let mut restored = true;
+        for &index in attempted.iter().rev() {
+            let _ = self.write_absolute(device, patches[index].lba, &patches[index].original);
+            let mut observed = [0u8; SECTOR_SIZE];
+            let verified = self
+                .read_absolute(device, patches[index].lba, &mut observed)
+                .is_ok()
+                && observed == patches[index].original;
+            restored &= verified;
+        }
+        restored
+    }
+
+    fn hide_rename_slots_best_effort<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        slots: &[DirectorySlot],
+    ) {
+        let mut processed = [0u32; MAX_RENAME_DIRECTORY_PATCHES];
+        let mut processed_count = 0usize;
+        for slot in slots {
+            if processed[..processed_count].contains(&slot.lba) {
+                continue;
+            }
+            processed[processed_count] = slot.lba;
+            processed_count += 1;
+            let mut sector = [0u8; SECTOR_SIZE];
+            if self.read_absolute(device, slot.lba, &mut sector).is_err() {
+                continue;
+            }
+            for candidate in slots.iter().filter(|candidate| candidate.lba == slot.lba) {
+                let offset = usize::from(candidate.offset);
+                if offset <= SECTOR_SIZE - 32 && offset % 32 == 0 {
+                    sector[offset] = 0xe5;
+                }
+            }
+            let _ = self.write_absolute(device, slot.lba, &sector);
+            let mut observed = [0u8; SECTOR_SIZE];
+            let _ = self.read_absolute(device, slot.lba, &mut observed);
+        }
+    }
+
     /// Remove a directory and its complete bounded subtree. All entries, VFAT sequences,
     /// cluster chains, and volume-wide references are checked before the first write. The
     /// requested parent entry is hidden first; on an uncertain rollback it stays hidden so
@@ -354,6 +1112,7 @@ impl Volume {
                 &mut nodes,
                 &mut node_count,
                 &mut scanned_entries,
+                true,
             )?;
         }
 
@@ -509,6 +1268,7 @@ impl Volume {
         nodes: &mut [RemoveTreeNode; MAX_REMOVE_TREE_NODES],
         node_count: &mut usize,
         scanned_entries: &mut usize,
+        reject_readonly: bool,
     ) -> Result<(), Error<D::Error>> {
         let expected_parent = if node.entry.parent_cluster == self.root_cluster {
             0
@@ -601,7 +1361,7 @@ impl Volume {
                     if attributes & 0x08 != 0 || attributes & 0xc0 != 0 {
                         return Err(Error::UnsupportedOperation);
                     }
-                    if attributes & 0x01 != 0 {
+                    if reject_readonly && attributes & 0x01 != 0 {
                         return Err(Error::ReadOnly);
                     }
                     let offset = u16::try_from(slot * 32).map_err(|_| Error::InvalidGeometry)?;
@@ -1863,10 +2623,10 @@ impl Volume {
         Err(Error::DirectoryFull)
     }
 
-    fn stage_directory_patch<D: SectorDevice>(
+    fn stage_directory_patch<const PATCH_CAPACITY: usize, D: SectorDevice>(
         &self,
         device: &mut D,
-        patches: &mut [DirectoryPatch; MAX_DIRECTORY_PATCHES],
+        patches: &mut [DirectoryPatch; PATCH_CAPACITY],
         patch_count: &mut usize,
         slot: DirectorySlot,
     ) -> Result<usize, Error<D::Error>> {

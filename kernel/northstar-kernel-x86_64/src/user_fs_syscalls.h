@@ -85,6 +85,10 @@ static inline long ns_fat32_remove_tree(const char *path) {
     return ns_tcp_syscall1(67, (long)path);
 }
 
+static inline long ns_fat32_rename(const char *old_path, const char *new_path) {
+    return ns_tcp_syscall2(68, (long)old_path, (long)new_path);
+}
+
 static inline long ns_fat32_pwrite(const char *path, uint64_t offset, const void *data,
                                    size_t length) {
     register long result __asm__("rax") = 63;

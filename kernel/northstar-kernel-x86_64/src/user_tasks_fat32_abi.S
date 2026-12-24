@@ -69,6 +69,13 @@ user_b_image_start:
     cmpq $-13, %rax
     jne worker_remove_tree_failed
 
+    movq $68, %rax
+    leaq worker_file_path(%rip), %rdi
+    leaq worker_rename_path(%rip), %rsi
+    int $0x80
+    cmpq $-13, %rax
+    jne worker_rename_failed
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80
@@ -119,6 +126,11 @@ worker_remove_tree_failed:
     movq $19, %rdi
     int $0x80
     jmp .
+worker_rename_failed:
+    movq $3, %rax
+    movq $20, %rdi
+    int $0x80
+    jmp .
 
 worker_root_path:
     .byte 0
@@ -129,5 +141,8 @@ worker_create_path:
     .byte 0
 worker_directory_path:
     .ascii "UNTRUSTED/DIRECTORY"
+    .byte 0
+worker_rename_path:
+    .ascii "RENAMED.TXT"
     .byte 0
 user_b_image_end:

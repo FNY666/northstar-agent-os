@@ -3225,6 +3225,421 @@ mod tests {
         );
     }
 
+    fn rename_fixture() -> SparseDisk {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_directories(&mut disk, "SRC/CHILD").unwrap();
+        volume.create_directories(&mut disk, "DST").unwrap();
+        volume
+            .create_file(&mut disk, "SRC/Long Source 😀.TXT")
+            .unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "SRC/Long Source 😀.TXT", 0, b"long-source-data"),
+            Ok(16)
+        );
+        volume.create_file(&mut disk, "SRC/SHORT.TXT").unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "SRC/SHORT.TXT", 0, b"short-source"),
+            Ok(12)
+        );
+        volume.create_file(&mut disk, "SRC/Long Name.txt").unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "SRC/Long Name.txt", 0, b"alias-source"),
+            Ok(12)
+        );
+        volume.create_file(&mut disk, "DST/TAKEN.BIN").unwrap();
+        volume.create_file(&mut disk, "DST/LONGNA~1.TXT").unwrap();
+        volume.create_file(&mut disk, "SRC/CHILD/KEEP.TXT").unwrap();
+        assert_eq!(
+            volume.write_file_at(&mut disk, "SRC/CHILD/KEEP.TXT", 0, b"directory-data"),
+            Ok(14)
+        );
+        disk
+    }
+
+    fn rename_full_directory_fixture() -> SparseDisk {
+        let mut disk = rename_fixture();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(volume.sectors_per_cluster, 1);
+        volume
+            .create_file(&mut disk, "DST/Long Source.txt")
+            .unwrap();
+        for path in [
+            "DST/FILL00.TXT",
+            "DST/FILL01.TXT",
+            "DST/FILL02.TXT",
+            "DST/FILL03.TXT",
+            "DST/FILL04.TXT",
+            "DST/FILL05.TXT",
+            "DST/FILL06.TXT",
+            "DST/FILL07.TXT",
+            "DST/FILL08.TXT",
+        ] {
+            volume.create_file(&mut disk, path).unwrap();
+        }
+        let directory = volume.resolve_path(&mut disk, "DST").unwrap();
+        let lba = DATA_START + directory.start_cluster - 2;
+        let sector = disk.sectors[&lba];
+        assert!(
+            (0..SECTOR_SIZE)
+                .step_by(32)
+                .all(|offset| sector[offset] != 0 && sector[offset] != 0xe5),
+            "the full-directory fixture must occupy all 16 directory slots"
+        );
+        disk
+    }
+
+    #[test]
+    fn rename_moves_lfn_and_83_files_without_replacing_or_changing_data_clusters() {
+        let mut disk = rename_fixture();
+        let volume = Volume::mount(&mut disk).unwrap();
+        let fat_start = RESERVED;
+        let fat_end = RESERVED + FAT_COUNT * FAT_SECTORS;
+        let fat_before = disk
+            .sectors
+            .iter()
+            .filter(|(lba, _)| **lba >= fat_start && **lba < fat_end)
+            .map(|(lba, sector)| (*lba, *sector))
+            .collect::<Vec<_>>();
+        let long_cluster = volume
+            .resolve_path(&mut disk, "SRC/Long Source 😀.TXT")
+            .unwrap()
+            .start_cluster;
+        let short_cluster = volume
+            .resolve_path(&mut disk, "SRC/SHORT.TXT")
+            .unwrap()
+            .start_cluster;
+        let long_data = disk.sectors[&(DATA_START + long_cluster - 2)];
+        let short_data = disk.sectors[&(DATA_START + short_cluster - 2)];
+
+        volume
+            .rename_path(&mut disk, "SRC/Long Source 😀.TXT", "DST/MOVED.BIN")
+            .unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, "SRC/Long Source 😀.TXT"),
+            Err(Error::FileNotFound)
+        );
+        let moved_long = volume.resolve_path(&mut disk, "DST/MOVED.BIN").unwrap();
+        assert_eq!(moved_long.start_cluster, long_cluster);
+        let mut long_readback = [0u8; 16];
+        assert_eq!(
+            volume.read_file_at(&mut disk, "DST/MOVED.BIN", 0, &mut long_readback),
+            Ok(16)
+        );
+        assert_eq!(&long_readback, b"long-source-data");
+
+        volume
+            .rename_path(&mut disk, "SRC/SHORT.TXT", "DST/新名字😀.TXT")
+            .unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, "SRC/SHORT.TXT"),
+            Err(Error::FileNotFound)
+        );
+        let moved_short = volume.resolve_path(&mut disk, "DST/新名字😀.TXT").unwrap();
+        assert_eq!(moved_short.start_cluster, short_cluster);
+        let mut short_readback = [0u8; 12];
+        assert_eq!(
+            volume.read_file_at(&mut disk, "DST/新名字😀.TXT", 0, &mut short_readback),
+            Ok(12)
+        );
+        assert_eq!(&short_readback, b"short-source");
+
+        assert_eq!(
+            volume.rename_path(&mut disk, "SRC/Long Name.txt", "DST/TAKEN.BIN"),
+            Err(Error::FileExists),
+            "an existing destination must never be replaced"
+        );
+        assert!(volume.stat_path(&mut disk, "SRC/Long Name.txt").is_ok());
+        volume
+            .rename_path(&mut disk, "SRC/Long Name.txt", "DST/Long Name.txt")
+            .unwrap();
+        assert!(volume.stat_path(&mut disk, "DST/LONGNA~1.TXT").is_ok());
+        assert!(volume.stat_path(&mut disk, "DST/LONGNA~2.TXT").is_ok());
+        assert_eq!(
+            volume
+                .resolve_path(&mut disk, "DST/LONGNA~2.TXT")
+                .unwrap()
+                .short_name,
+            *b"LONGNA~2TXT",
+            "the generated short alias must skip an occupied ~1 alias"
+        );
+
+        let mut alias_readback = [0u8; 12];
+        assert_eq!(
+            volume.read_file_at(&mut disk, "DST/Long Name.txt", 0, &mut alias_readback),
+            Ok(12)
+        );
+        assert_eq!(&alias_readback, b"alias-source");
+        volume
+            .rename_path(&mut disk, "DST/Long Name.txt", "DST/LONG NAME.TXT")
+            .unwrap();
+        let recased = volume.resolve_path(&mut disk, "DST/LONG NAME.TXT").unwrap();
+        let mut state = LfnState::EMPTY;
+        let lfn_offset = usize::from(recased.directory_offset) - 32;
+        state.push(&disk.sectors[&recased.directory_lba][lfn_offset..lfn_offset + 32]);
+        let (stored_name, stored_length) = state.decode(&recased.short_name).unwrap();
+        assert_eq!(&stored_name[..stored_length], b"LONG NAME.TXT");
+        let fat_after = disk
+            .sectors
+            .iter()
+            .filter(|(lba, _)| **lba >= fat_start && **lba < fat_end)
+            .map(|(lba, sector)| (*lba, *sector))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fat_after, fat_before,
+            "rename must not alter FAT allocations"
+        );
+        assert_eq!(disk.sectors[&(DATA_START + long_cluster - 2)], long_data);
+        assert_eq!(disk.sectors[&(DATA_START + short_cluster - 2)], short_data);
+    }
+
+    #[test]
+    fn rename_reuses_full_parent_source_slots_and_rolls_back_faults() {
+        let base = rename_full_directory_fixture();
+        let original = base.sectors.clone();
+        let cases = [
+            ("DST/TAKEN.BIN", "DST/RENAMED.BIN"),
+            ("DST/Long Source.txt", "DST/New Name.txt"),
+        ];
+        for (old_path, new_path) in cases {
+            let mut successful = FaultDisk::new(base.clone());
+            let volume = Volume::mount(&mut successful).unwrap();
+            volume
+                .rename_path(&mut successful, old_path, new_path)
+                .unwrap();
+            assert_eq!(
+                volume.stat_path(&mut successful, old_path),
+                Err(Error::FileNotFound)
+            );
+            assert!(volume.stat_path(&mut successful, new_path).is_ok());
+            for path in [
+                "DST/FILL00.TXT",
+                "DST/FILL01.TXT",
+                "DST/FILL02.TXT",
+                "DST/FILL03.TXT",
+                "DST/FILL04.TXT",
+                "DST/FILL05.TXT",
+                "DST/FILL06.TXT",
+                "DST/FILL07.TXT",
+                "DST/FILL08.TXT",
+            ] {
+                assert!(volume.stat_path(&mut successful, path).is_ok());
+            }
+            let write_count = successful.writes;
+            assert!(write_count > 0 && write_count < 16);
+
+            for after in [false, true] {
+                for failure in 1..=write_count {
+                    let mut fault = FaultDisk::new(base.clone());
+                    if after {
+                        fault.fail_after(&[failure]);
+                    } else {
+                        fault.fail_before(&[failure]);
+                    }
+                    let volume = Volume::mount(&mut fault).unwrap();
+                    assert!(
+                        volume.rename_path(&mut fault, old_path, new_path).is_err(),
+                        "write {failure} should fail (after={after}) for {old_path}"
+                    );
+                    assert_eq!(fault.inner.sectors, original);
+                    assert!(volume.stat_path(&mut fault, old_path).is_ok());
+                    assert_eq!(
+                        volume.stat_path(&mut fault, new_path),
+                        Err(Error::FileNotFound)
+                    );
+                }
+            }
+        }
+
+        let mut fault = FaultDisk::new(base);
+        fault.fail_after(&[1]);
+        fault.fail_before(&[2]);
+        let volume = Volume::mount(&mut fault).unwrap();
+        assert_eq!(
+            volume.rename_path(&mut fault, "DST/TAKEN.BIN", "DST/RENAMED.BIN"),
+            Err(Error::PartialCopy)
+        );
+        assert_eq!(
+            volume.stat_path(&mut fault, "DST/TAKEN.BIN"),
+            Err(Error::FileNotFound)
+        );
+        assert_eq!(
+            volume.stat_path(&mut fault, "DST/RENAMED.BIN"),
+            Err(Error::FileNotFound)
+        );
+    }
+
+    #[test]
+    fn rename_moves_directories_updates_dotdot_and_rejects_cycles_root_and_dots() {
+        let mut disk = rename_fixture();
+        let volume = Volume::mount(&mut disk).unwrap();
+        let source = volume.resolve_path(&mut disk, "SRC/CHILD").unwrap();
+        let destination_parent = volume.resolve_path(&mut disk, "DST").unwrap();
+        volume
+            .rename_path(&mut disk, "SRC/CHILD", "DST/Child Moved😀")
+            .unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, "SRC/CHILD"),
+            Err(Error::FileNotFound)
+        );
+        let moved = volume.resolve_path(&mut disk, "DST/Child Moved😀").unwrap();
+        assert_eq!(moved.start_cluster, source.start_cluster);
+        let mut moved_lfn = LfnState::EMPTY;
+        let moved_lfn_offset = usize::from(moved.directory_offset) - 32;
+        moved_lfn
+            .push(&disk.sectors[&moved.directory_lba][moved_lfn_offset..moved_lfn_offset + 32]);
+        let (stored_moved_name, stored_moved_length) = moved_lfn.decode(&moved.short_name).unwrap();
+        assert_eq!(
+            &stored_moved_name[..stored_moved_length],
+            "Child Moved😀".as_bytes(),
+            "rename must preserve the requested LFN display case"
+        );
+        let dotdot_lba = DATA_START + source.start_cluster - 2;
+        let dotdot = disk.sectors[&dotdot_lba];
+        let dotdot_cluster =
+            (u32::from(read_u16(&dotdot, 52)) << 16) | u32::from(read_u16(&dotdot, 58));
+        assert_eq!(dotdot_cluster, destination_parent.start_cluster);
+        let mut payload = [0u8; 14];
+        assert_eq!(
+            volume.read_file_at(&mut disk, "DST/Child Moved😀/KEEP.TXT", 0, &mut payload,),
+            Ok(14)
+        );
+        assert_eq!(&payload, b"directory-data");
+        let cwd = "DST/Child Moved😀";
+        let (old_bytes, old_length) = super::super::normalize_path("KEEP.TXT", cwd).unwrap();
+        let (new_bytes, new_length) =
+            super::super::normalize_path("../Child Moved😀/MOVED.BIN", cwd).unwrap();
+        let old_relative = core::str::from_utf8(&old_bytes[..old_length]).unwrap();
+        let new_relative = core::str::from_utf8(&new_bytes[..new_length]).unwrap();
+        assert_eq!(old_relative, "DST/Child Moved😀/KEEP.TXT");
+        assert_eq!(new_relative, "DST/Child Moved😀/MOVED.BIN");
+        volume
+            .rename_path(&mut disk, old_relative, new_relative)
+            .unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, "DST/Child Moved😀/KEEP.TXT"),
+            Err(Error::FileNotFound)
+        );
+        assert!(volume
+            .stat_path(&mut disk, "DST/Child Moved😀/MOVED.BIN")
+            .is_ok());
+
+        volume
+            .create_directories(&mut disk, "DST/Child Moved😀/SUB")
+            .unwrap();
+        assert_eq!(
+            volume.rename_path(&mut disk, "DST", "DST/Child Moved😀/SUB/NESTED",),
+            Err(Error::DirectoryCycle)
+        );
+        assert_eq!(
+            volume.rename_path(&mut disk, "", "DST/ROOT"),
+            Err(Error::InvalidPath)
+        );
+        assert_eq!(
+            volume.rename_path(&mut disk, "DST/Child Moved😀/..", "DST/ROOT"),
+            Err(Error::InvalidPath)
+        );
+        assert!(volume.stat_path(&mut disk, "DST").is_ok());
+    }
+
+    #[test]
+    fn rename_rejects_malformed_parent_and_cross_linked_directory_before_writes() {
+        let mut malformed = rename_fixture();
+        let volume = Volume::mount(&mut malformed).unwrap();
+        let destination = volume.resolve_path(&mut malformed, "DST").unwrap();
+        let destination_lba = DATA_START + destination.start_cluster - 2;
+        let mut sector = malformed.sectors[&destination_lba];
+        sector[64..96].copy_from_slice(&lfn_entry("orphan.txt", b"ORPHAN~1TXT"));
+        malformed.sectors.insert(destination_lba, sector);
+        let original = malformed.sectors.clone();
+        assert_eq!(
+            volume.rename_path(&mut malformed, "SRC/Long Source 😀.TXT", "DST/New Name.txt",),
+            Err(Error::UnsupportedOperation),
+            "an unterminated LFN in the final parent must fail closed"
+        );
+        assert_eq!(malformed.sectors, original);
+
+        let mut cross_linked = rename_fixture();
+        let volume = Volume::mount(&mut cross_linked).unwrap();
+        volume.create_directories(&mut cross_linked, "DUP").unwrap();
+        let source = volume.resolve_path(&mut cross_linked, "SRC/CHILD").unwrap();
+        let duplicate = volume.resolve_path(&mut cross_linked, "DUP").unwrap();
+        let mut root = cross_linked.sectors[&duplicate.directory_lba];
+        let offset = usize::from(duplicate.directory_offset);
+        root[offset + 20..offset + 22]
+            .copy_from_slice(&((source.start_cluster >> 16) as u16).to_le_bytes());
+        root[offset + 26..offset + 28]
+            .copy_from_slice(&(source.start_cluster as u16).to_le_bytes());
+        cross_linked.sectors.insert(duplicate.directory_lba, root);
+        let original = cross_linked.sectors.clone();
+        assert_eq!(
+            volume.rename_path(&mut cross_linked, "SRC/CHILD", "DST/MOVED"),
+            Err(Error::CrossLinked),
+            "a directory cluster referenced by another root entry must be rejected"
+        );
+        assert_eq!(cross_linked.sectors, original);
+    }
+
+    #[test]
+    fn rename_rolls_back_every_directory_and_dotdot_write_and_hides_names_if_unverified() {
+        let base = rename_fixture();
+        let original = base.sectors.clone();
+        let mut successful = FaultDisk::new(base.clone());
+        let volume = Volume::mount(&mut successful).unwrap();
+        volume
+            .rename_path(&mut successful, "SRC/CHILD", "DST/Child Moved😀")
+            .unwrap();
+        let write_count = successful.writes;
+        assert!(write_count >= 4 && write_count < 16);
+
+        for after in [false, true] {
+            for failure in 1..=write_count {
+                let mut fault = FaultDisk::new(base.clone());
+                if after {
+                    fault.fail_after(&[failure]);
+                } else {
+                    fault.fail_before(&[failure]);
+                }
+                let volume = Volume::mount(&mut fault).unwrap();
+                assert!(
+                    volume
+                        .rename_path(&mut fault, "SRC/CHILD", "DST/Child Moved😀")
+                        .is_err(),
+                    "write {failure} should fail (after={after})"
+                );
+                assert_eq!(
+                    fault.inner.sectors, original,
+                    "rename rollback failed for write {failure} (after={after})"
+                );
+                assert!(volume.stat_path(&mut fault, "SRC/CHILD/KEEP.TXT").is_ok());
+                assert_eq!(
+                    volume.stat_path(&mut fault, "DST/Child Moved😀"),
+                    Err(Error::FileNotFound)
+                );
+            }
+        }
+
+        let mut fault = FaultDisk::new(base);
+        fault.fail_after(&[2]);
+        fault.fail_before(&[3]);
+        let volume = Volume::mount(&mut fault).unwrap();
+        assert_eq!(
+            volume.rename_path(&mut fault, "SRC/CHILD", "DST/Child Moved😀"),
+            Err(Error::PartialCopy)
+        );
+        assert_eq!(
+            volume.stat_path(&mut fault, "SRC/CHILD"),
+            Err(Error::FileNotFound),
+            "the old name remains hidden when rollback cannot be verified"
+        );
+        assert_eq!(
+            volume.stat_path(&mut fault, "DST/Child Moved😀"),
+            Err(Error::FileNotFound),
+            "the new name remains hidden when rollback cannot be verified"
+        );
+        assert!(volume.stat_path(&mut fault, "SRC/CHILD/KEEP.TXT").is_err());
+    }
+
     #[test]
     fn read_only_mount_rejects_non_fat32_volumes_explicitly() {
         let mut disk = format_disk(0, TOTAL_SECTORS);
