@@ -6,12 +6,15 @@
 //! All calculations are checked against both the BPB-declared volume and the
 //! block device's reported capacity.
 
+use core::cell::RefCell;
+
 pub const SECTOR_SIZE: usize = 512;
 pub const MAX_FILE_BYTES: usize = 120 * SECTOR_SIZE;
 pub const MAX_WRITE_BYTES: usize = 4 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 4;
 pub const MAX_PATH_BYTES: usize = MAX_PATH_COMPONENTS * 12 + MAX_PATH_COMPONENTS - 1;
 pub const MAX_PATH_INPUT_BYTES: usize = MAX_PATH_BYTES + 1;
+pub const MAX_METADATA_CACHE_SECTORS: usize = 4;
 const FAT16_MIN_CLUSTERS: u32 = 4_085;
 const FAT16_MAX_CLUSTERS: u32 = 65_524;
 const MAX_ROOT_ENTRIES: u16 = 4_096;
@@ -158,6 +161,69 @@ impl<E> Error<E> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MetadataCacheEntry {
+    valid: bool,
+    lba: u32,
+    bytes: [u8; SECTOR_SIZE],
+}
+
+impl MetadataCacheEntry {
+    const EMPTY: Self = Self {
+        valid: false,
+        lba: 0,
+        bytes: [0; SECTOR_SIZE],
+    };
+}
+
+#[derive(Debug)]
+struct MetadataCache {
+    entries: [MetadataCacheEntry; MAX_METADATA_CACHE_SECTORS],
+    next_victim: usize,
+}
+
+impl MetadataCache {
+    const EMPTY: Self = Self {
+        entries: [MetadataCacheEntry::EMPTY; MAX_METADATA_CACHE_SECTORS],
+        next_victim: 0,
+    };
+
+    fn clear(&mut self) {
+        self.entries = [MetadataCacheEntry::EMPTY; MAX_METADATA_CACHE_SECTORS];
+        self.next_victim = 0;
+    }
+
+    fn copy_sector(&self, lba: u32, output: &mut [u8; SECTOR_SIZE]) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.valid && entry.lba == lba)
+        else {
+            return false;
+        };
+        output.copy_from_slice(&entry.bytes);
+        true
+    }
+
+    fn insert(&mut self, lba: u32, bytes: &[u8; SECTOR_SIZE]) {
+        self.entries[self.next_victim] = MetadataCacheEntry {
+            valid: true,
+            lba,
+            bytes: *bytes,
+        };
+        self.next_victim = (self.next_victim + 1) % MAX_METADATA_CACHE_SECTORS;
+    }
+
+    fn invalidate_range(&mut self, first_lba: u32, sector_count: usize) {
+        let end_lba = first_lba + sector_count as u32;
+        for entry in &mut self.entries {
+            if entry.valid && entry.lba >= first_lba && entry.lba < end_lba {
+                entry.valid = false;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Volume {
     device_sectors: u32,
     volume_start: u32,
@@ -172,7 +238,28 @@ pub struct Volume {
     root_dir_sectors: u32,
     data_start: u32,
     cluster_count: u32,
+    metadata_cache: RefCell<MetadataCache>,
 }
+
+impl PartialEq for Volume {
+    fn eq(&self, other: &Self) -> bool {
+        self.device_sectors == other.device_sectors
+            && self.volume_start == other.volume_start
+            && self.partition_sectors == other.partition_sectors
+            && self.total_sectors == other.total_sectors
+            && self.sectors_per_cluster == other.sectors_per_cluster
+            && self.sectors_per_fat == other.sectors_per_fat
+            && self.fat_count == other.fat_count
+            && self.root_entries == other.root_entries
+            && self.fat_start == other.fat_start
+            && self.root_start == other.root_start
+            && self.root_dir_sectors == other.root_dir_sectors
+            && self.data_start == other.data_start
+            && self.cluster_count == other.cluster_count
+    }
+}
+
+impl Eq for Volume {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PrimaryPartition {
@@ -309,6 +396,10 @@ impl Volume {
         )
     }
 
+    fn reset_metadata_cache(&self) {
+        self.metadata_cache.borrow_mut().clear();
+    }
+
     fn mount_from_boot<E>(
         device_sectors: u32,
         volume_start: u32,
@@ -415,6 +506,7 @@ impl Volume {
             root_dir_sectors,
             data_start,
             cluster_count,
+            metadata_cache: RefCell::new(MetadataCache::EMPTY),
         };
         // Ensure the final metadata sector is inside both the volume and disk.
         volume.check_lba(device_sectors, data_start - 1)?;
@@ -426,6 +518,7 @@ impl Volume {
         &self,
         device: &mut D,
     ) -> Result<SpaceInfo, Error<D::Error>> {
+        self.reset_metadata_cache();
         let mut free_clusters = 0u32;
         let mut copies = [[0u8; SECTOR_SIZE]; 2];
         for sector_index in 0..self.sectors_per_fat {
@@ -486,6 +579,7 @@ impl Volume {
         path: &str,
         output: &mut [u8],
     ) -> Result<usize, Error<D::Error>> {
+        self.reset_metadata_cache();
         let short_name = short_name(path)?;
         let (start_cluster, file_size, _, _) = self.find_root_file(device, &short_name)?;
         if file_size == 0 {
@@ -545,7 +639,7 @@ impl Volume {
         if tail_bytes != 0 {
             let lba = self.file_sector_lba(&chain[..needed_clusters], full_bytes / SECTOR_SIZE)?;
             let mut sector = [0u8; SECTOR_SIZE];
-            self.read_checked(device, lba, &mut sector)?;
+            self.read_data_checked(device, lba, &mut sector)?;
             output[full_bytes..file_len].copy_from_slice(&sector[..tail_bytes]);
         }
         Ok(file_len)
@@ -557,6 +651,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
+        self.reset_metadata_cache();
         let (components, component_count) = short_path(path)?;
         let mut directory = DirectoryLocation::Root;
         for (index, short_name) in components[..component_count].iter().enumerate() {
@@ -596,6 +691,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<DirectoryEntry, Error<D::Error>> {
+        self.reset_metadata_cache();
         if path.is_empty() {
             return Ok(DirectoryEntry {
                 name: [b' '; 11],
@@ -638,6 +734,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
+        self.reset_metadata_cache();
         let mut file = self.open_file(device, path)?;
         file.write_authorized = true;
         self.validate_file_record(device, file)?;
@@ -655,6 +752,7 @@ impl Volume {
         path: &str,
         output: &mut [DirectoryEntry],
     ) -> Result<usize, Error<D::Error>> {
+        self.reset_metadata_cache();
         let directory = self.resolve_directory(device, path)?;
         self.list_directory_entries(device, directory, output)
     }
@@ -672,6 +770,7 @@ impl Volume {
         cursor: usize,
         output: &mut [DirectoryEntry],
     ) -> Result<DirectoryPage, Error<D::Error>> {
+        self.reset_metadata_cache();
         if cursor > MAX_DIRECTORY_ENTRIES {
             return Err(Error::DirectoryTooLarge);
         }
@@ -721,6 +820,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
+        self.reset_metadata_cache();
         let (components, component_count) = short_path(path)?;
         let short_name = components[component_count - 1];
         let parent_directory =
@@ -735,6 +835,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.reset_metadata_cache();
         let (components, component_count) = short_path(path)?;
         let short_name = components[component_count - 1];
         let parent_directory =
@@ -751,6 +852,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.reset_metadata_cache();
         let (components, component_count) = short_path(path)?;
         let mut directory = DirectoryLocation::Root;
         for short_name in &components[..component_count] {
@@ -811,6 +913,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.reset_metadata_cache();
         let (components, component_count) = short_path(path)?;
         let short_name = components[component_count - 1];
         let parent_directory =
@@ -901,6 +1004,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.reset_metadata_cache();
         let (components, component_count) = short_path(path)?;
         let short_name = components[component_count - 1];
         let parent_directory =
@@ -995,6 +1099,7 @@ impl Volume {
         path: &str,
         readonly: bool,
     ) -> Result<(), Error<D::Error>> {
+        self.reset_metadata_cache();
         let file = self.open_file(device, path)?;
         let mut original_directory = [0u8; SECTOR_SIZE];
         self.read_checked(device, file.directory_lba, &mut original_directory)?;
@@ -1041,6 +1146,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.reset_metadata_cache();
         let (components, component_count) = short_path(path)?;
         let short_name = components[component_count - 1];
         let parent_directory =
@@ -1133,6 +1239,7 @@ impl Volume {
         D: SectorDevice,
         F: FnMut(File) -> bool,
     {
+        self.reset_metadata_cache();
         let (mut components, component_count) = short_path(path)?;
         let parent = self.resolve_components(device, &components[..component_count - 1])?;
         let mut remaining = MAX_REMOVE_TREE_ENTRIES;
@@ -1172,6 +1279,7 @@ impl Volume {
         D: SectorDevice,
         F: FnMut(File) -> bool,
     {
+        self.reset_metadata_cache();
         let (mut source_components, source_count) = short_path(source)?;
         let (mut destination_components, destination_count) = short_path(destination)?;
         if destination_count >= source_count
@@ -1801,6 +1909,7 @@ impl Volume {
         old_path: &str,
         new_path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.reset_metadata_cache();
         let (old_components, old_count) = short_path(old_path)?;
         let (new_components, new_count) = short_path(new_path)?;
         let old_name = old_components[old_count - 1];
@@ -2953,6 +3062,7 @@ impl Volume {
         offset: usize,
         output: &mut [u8],
     ) -> Result<usize, Error<D::Error>> {
+        self.reset_metadata_cache();
         let chain = self.validate_file_chain(device, file)?;
         let file_len = file.len();
         if offset >= file_len || output.is_empty() {
@@ -2968,7 +3078,7 @@ impl Volume {
             let sector_index = position / SECTOR_SIZE;
             let lba = self.file_sector_lba(&chain.clusters[..chain.count], sector_index)?;
             let mut sector = [0u8; SECTOR_SIZE];
-            self.read_checked(device, lba, &mut sector)?;
+            self.read_data_checked(device, lba, &mut sector)?;
             let sector_offset = position % SECTOR_SIZE;
             let copied = core::cmp::min(remaining, SECTOR_SIZE - sector_offset);
             output[..copied].copy_from_slice(&sector[sector_offset..sector_offset + copied]);
@@ -2994,7 +3104,7 @@ impl Volume {
             let sector_index = position / SECTOR_SIZE;
             let lba = self.file_sector_lba(&chain.clusters[..chain.count], sector_index)?;
             let mut sector = [0u8; SECTOR_SIZE];
-            self.read_checked(device, lba, &mut sector)?;
+            self.read_data_checked(device, lba, &mut sector)?;
             output[written..written + remaining].copy_from_slice(&sector[..remaining]);
             written += remaining;
         }
@@ -3012,6 +3122,7 @@ impl Volume {
         offset: usize,
         input: &[u8],
     ) -> Result<usize, Error<D::Error>> {
+        self.reset_metadata_cache();
         if input.len() > MAX_WRITE_BYTES {
             return Err(Error::WriteTooLarge);
         }
@@ -3141,6 +3252,7 @@ impl Volume {
         offset: usize,
         input: &[u8],
     ) -> Result<usize, Error<D::Error>> {
+        self.reset_metadata_cache();
         if !file.write_authorized {
             return Err(Error::ReadOnly);
         }
@@ -3529,7 +3641,7 @@ impl Volume {
         let cluster = *clusters.get(cluster_index).ok_or(Error::NoSpace)?;
         let lba = self.cluster_sector_lba(cluster, sector_index as u32)?;
         let mut sector = [0u8; SECTOR_SIZE];
-        self.read_checked(device, lba, &mut sector)?;
+        self.read_data_checked(device, lba, &mut sector)?;
         sector[offset_in_sector..offset_in_sector + input.len()].copy_from_slice(input);
         self.write_checked(device, lba, &sector)
     }
@@ -3807,6 +3919,7 @@ impl Volume {
         device: &mut D,
         output: &mut [[u8; 11]],
     ) -> Result<usize, Error<D::Error>> {
+        self.reset_metadata_cache();
         let mut sector = [0u8; SECTOR_SIZE];
         let mut scanned = 0u16;
         let mut count = 0usize;
@@ -4239,6 +4352,24 @@ impl Volume {
         sector: &mut [u8; SECTOR_SIZE],
     ) -> Result<(), Error<D::Error>> {
         let device_lba = self.check_lba(device.sector_count(), lba)?;
+        let cache_hit = { self.metadata_cache.borrow().copy_sector(device_lba, sector) };
+        if cache_hit {
+            return Ok(());
+        }
+        device
+            .read_sector(device_lba, sector)
+            .map_err(Error::Device)?;
+        self.metadata_cache.borrow_mut().insert(device_lba, sector);
+        Ok(())
+    }
+
+    fn read_data_checked<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        lba: u32,
+        sector: &mut [u8; SECTOR_SIZE],
+    ) -> Result<(), Error<D::Error>> {
+        let device_lba = self.check_lba(device.sector_count(), lba)?;
         device
             .read_sector(device_lba, sector)
             .map_err(Error::Device)
@@ -4251,6 +4382,9 @@ impl Volume {
         sector: &[u8; SECTOR_SIZE],
     ) -> Result<(), Error<D::Error>> {
         let device_lba = self.check_lba(device.sector_count(), lba)?;
+        self.metadata_cache
+            .borrow_mut()
+            .invalidate_range(device_lba, 1);
         device
             .write_sector(device_lba, sector)
             .map_err(Error::DeviceWrite)
@@ -4289,6 +4423,9 @@ impl Volume {
             return Ok(());
         }
         let device_lba = self.check_lba_range(device.sector_count(), lba, sector_count)?;
+        self.metadata_cache
+            .borrow_mut()
+            .invalidate_range(device_lba, sector_count);
         device
             .write_sectors(device_lba, buffer)
             .map_err(Error::DeviceWrite)
@@ -4667,4 +4804,229 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
         bytes[offset + 2],
         bytes[offset + 3],
     ])
+}
+
+#[cfg(test)]
+mod metadata_cache_tests {
+    use super::*;
+    use std::vec::Vec;
+
+    const DEVICE_SECTORS: u32 = 8;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum TestIoError {
+        Read,
+        Write,
+    }
+
+    struct TestDevice {
+        sectors: [[u8; SECTOR_SIZE]; DEVICE_SECTORS as usize],
+        reads: Vec<u32>,
+        writes: Vec<u32>,
+        fail_read_once_lba: Option<u32>,
+        fail_write_after_commit_lba: Option<u32>,
+    }
+
+    impl TestDevice {
+        fn new() -> Self {
+            Self {
+                sectors: [[0; SECTOR_SIZE]; DEVICE_SECTORS as usize],
+                reads: Vec::new(),
+                writes: Vec::new(),
+                fail_read_once_lba: None,
+                fail_write_after_commit_lba: None,
+            }
+        }
+    }
+
+    impl SectorDevice for TestDevice {
+        type Error = TestIoError;
+
+        fn sector_count(&self) -> u32 {
+            DEVICE_SECTORS
+        }
+
+        fn read_sector(
+            &mut self,
+            lba: u32,
+            sector: &mut [u8; SECTOR_SIZE],
+        ) -> Result<(), Self::Error> {
+            self.reads.push(lba);
+            if self.fail_read_once_lba == Some(lba) {
+                self.fail_read_once_lba = None;
+                return Err(TestIoError::Read);
+            }
+            *sector = self.sectors[lba as usize];
+            Ok(())
+        }
+
+        fn write_sector(
+            &mut self,
+            lba: u32,
+            sector: &[u8; SECTOR_SIZE],
+        ) -> Result<(), Self::Error> {
+            self.writes.push(lba);
+            self.sectors[lba as usize] = *sector;
+            if self.fail_write_after_commit_lba == Some(lba) {
+                self.fail_write_after_commit_lba = None;
+                return Err(TestIoError::Write);
+            }
+            Ok(())
+        }
+    }
+
+    fn test_volume() -> Volume {
+        Volume {
+            device_sectors: DEVICE_SECTORS,
+            volume_start: 0,
+            partition_sectors: DEVICE_SECTORS,
+            total_sectors: DEVICE_SECTORS,
+            sectors_per_cluster: 1,
+            sectors_per_fat: 1,
+            fat_count: 1,
+            root_entries: 0,
+            fat_start: 0,
+            root_start: 1,
+            root_dir_sectors: 1,
+            data_start: 2,
+            cluster_count: DEVICE_SECTORS - 3,
+            metadata_cache: RefCell::new(MetadataCache::EMPTY),
+        }
+    }
+
+    fn metadata_read(
+        volume: &Volume,
+        device: &mut TestDevice,
+        lba: u32,
+    ) -> Result<[u8; SECTOR_SIZE], Error<TestIoError>> {
+        let mut sector = [0; SECTOR_SIZE];
+        volume.read_checked(device, lba, &mut sector)?;
+        Ok(sector)
+    }
+
+    #[test]
+    fn cache_hits_and_round_robin_eviction_stay_within_the_fixed_capacity() {
+        let volume = test_volume();
+        let mut device = TestDevice::new();
+
+        for lba in 1..=MAX_METADATA_CACHE_SECTORS as u32 {
+            device.sectors[lba as usize] = [lba as u8; SECTOR_SIZE];
+            assert_eq!(
+                metadata_read(&volume, &mut device, lba),
+                Ok([lba as u8; SECTOR_SIZE])
+            );
+        }
+        assert_eq!(device.reads.len(), MAX_METADATA_CACHE_SECTORS);
+
+        assert_eq!(metadata_read(&volume, &mut device, 2), Ok([2; SECTOR_SIZE]));
+        assert_eq!(device.reads.len(), MAX_METADATA_CACHE_SECTORS);
+
+        device.sectors[5] = [5; SECTOR_SIZE];
+        assert_eq!(metadata_read(&volume, &mut device, 5), Ok([5; SECTOR_SIZE]));
+        assert_eq!(device.reads.len(), MAX_METADATA_CACHE_SECTORS + 1);
+        assert_eq!(metadata_read(&volume, &mut device, 1), Ok([1; SECTOR_SIZE]));
+        assert_eq!(device.reads.len(), MAX_METADATA_CACHE_SECTORS + 2);
+        assert_eq!(metadata_read(&volume, &mut device, 3), Ok([3; SECTOR_SIZE]));
+        assert_eq!(device.reads.len(), MAX_METADATA_CACHE_SECTORS + 2);
+    }
+
+    #[test]
+    fn failed_metadata_reads_are_not_cached_and_are_retried() {
+        let volume = test_volume();
+        let mut device = TestDevice::new();
+        device.sectors[6] = [0x6a; SECTOR_SIZE];
+        device.fail_read_once_lba = Some(6);
+
+        assert_eq!(
+            metadata_read(&volume, &mut device, 6),
+            Err(Error::Device(TestIoError::Read))
+        );
+        assert_eq!(
+            metadata_read(&volume, &mut device, 6),
+            Ok([0x6a; SECTOR_SIZE])
+        );
+        assert_eq!(device.reads, [6, 6]);
+    }
+
+    #[test]
+    fn single_and_batched_writes_invalidate_only_their_metadata_ranges() {
+        let volume = test_volume();
+        let mut device = TestDevice::new();
+        for lba in 1..=4 {
+            device.sectors[lba as usize] = [lba as u8; SECTOR_SIZE];
+            let _ = metadata_read(&volume, &mut device, lba).unwrap();
+        }
+
+        volume
+            .write_checked(&mut device, 1, &[0xa1; SECTOR_SIZE])
+            .unwrap();
+        let mut batch = [0u8; SECTOR_SIZE * 2];
+        batch[..SECTOR_SIZE].fill(0xa2);
+        batch[SECTOR_SIZE..].fill(0xa3);
+        volume
+            .write_checked_sectors(&mut device, 2, &batch)
+            .unwrap();
+
+        assert_eq!(
+            metadata_read(&volume, &mut device, 1),
+            Ok([0xa1; SECTOR_SIZE])
+        );
+        assert_eq!(
+            metadata_read(&volume, &mut device, 2),
+            Ok([0xa2; SECTOR_SIZE])
+        );
+        assert_eq!(
+            metadata_read(&volume, &mut device, 3),
+            Ok([0xa3; SECTOR_SIZE])
+        );
+        assert_eq!(metadata_read(&volume, &mut device, 4), Ok([4; SECTOR_SIZE]));
+        assert_eq!(device.reads, [1, 2, 3, 4, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_write_error_after_device_commit_still_invalidates_the_cached_sector() {
+        let volume = test_volume();
+        let mut device = TestDevice::new();
+        device.sectors[5] = [0x15; SECTOR_SIZE];
+        assert_eq!(
+            metadata_read(&volume, &mut device, 5),
+            Ok([0x15; SECTOR_SIZE])
+        );
+        device.fail_write_after_commit_lba = Some(5);
+
+        assert_eq!(
+            volume.write_checked(&mut device, 5, &[0x55; SECTOR_SIZE]),
+            Err(Error::DeviceWrite(TestIoError::Write))
+        );
+        assert_eq!(
+            metadata_read(&volume, &mut device, 5),
+            Ok([0x55; SECTOR_SIZE])
+        );
+        assert_eq!(device.reads, [5, 5]);
+    }
+
+    #[test]
+    fn single_and_batched_file_data_reads_bypass_metadata_cache() {
+        let volume = test_volume();
+        let mut device = TestDevice::new();
+        device.sectors[7] = [0x17; SECTOR_SIZE];
+        assert_eq!(
+            metadata_read(&volume, &mut device, 7),
+            Ok([0x17; SECTOR_SIZE])
+        );
+
+        device.sectors[7] = [0x77; SECTOR_SIZE];
+        let mut single = [0; SECTOR_SIZE];
+        volume
+            .read_data_checked(&mut device, 7, &mut single)
+            .unwrap();
+        assert_eq!(single, [0x77; SECTOR_SIZE]);
+
+        let mut batch = [0; SECTOR_SIZE];
+        volume
+            .read_checked_sectors(&mut device, 7, &mut batch)
+            .unwrap();
+        assert_eq!(batch, [0x77; SECTOR_SIZE]);
+        assert_eq!(device.reads, [7, 7, 7]);
+    }
 }

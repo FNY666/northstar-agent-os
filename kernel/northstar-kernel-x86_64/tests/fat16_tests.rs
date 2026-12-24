@@ -4321,3 +4321,65 @@ fn positioned_write_updates_file_metadata_without_moving_handle_offset() {
     );
     assert_eq!(&readback, b"bXYe!Z");
 }
+
+#[test]
+fn metadata_cache_hits_repeated_directory_reads_inside_one_public_operation() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    disk.clear_requests();
+
+    let file = volume
+        .open_file_for_append(&mut disk, "INIT.ELF")
+        .expect("the existing root file is writable for append");
+
+    assert_eq!(file.len(), 600);
+    assert_eq!(
+        disk.requests
+            .iter()
+            .filter(|lba| **lba == ROOT_START)
+            .count(),
+        1,
+        "the second metadata read of the root sector must hit the bounded cache"
+    );
+    assert!(disk.writes.is_empty());
+}
+
+#[test]
+fn separate_public_operations_observe_external_metadata_changes() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+
+    let first = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    assert_eq!(first.len(), 600);
+    disk.set_root_entry(b"INIT    ELF", 0x20, 2, 400);
+
+    let second = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    assert_eq!(second.len(), 400);
+    assert!(disk.requests.contains(&ROOT_START));
+}
+
+#[test]
+fn file_payload_sectors_are_read_from_device_on_each_call_not_cached() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let file = volume.open_file(&mut disk, "INIT.ELF").unwrap();
+    disk.clear_requests();
+
+    for _ in 0..2 {
+        let mut payload = [0u8; SECTOR_SIZE];
+        assert_eq!(
+            volume.read_file_at(&mut disk, file, 0, &mut payload),
+            Ok(SECTOR_SIZE)
+        );
+        assert_eq!(payload, disk.sectors[&DATA_START]);
+    }
+
+    assert_eq!(
+        disk.requests
+            .iter()
+            .filter(|lba| **lba == DATA_START)
+            .count(),
+        2,
+        "file payload reads must bypass the metadata-sector cache"
+    );
+}
