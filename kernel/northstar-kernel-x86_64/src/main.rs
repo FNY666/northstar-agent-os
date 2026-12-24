@@ -96,17 +96,11 @@ const MAX_PROCESS_ELF_BYTES: usize = USER_ELF_MAX_BYTES;
 const MAX_PROCESS_ARGUMENT_BYTES: usize = 128;
 const MAX_RUNTIME_TASKS: usize = 3;
 const PAGE_TABLE_FRAME_COUNT: usize = 4;
-// Directory syscalls recurse through bounded path processing; the ordinary
-// FAT16 runtime reserves twelve kernel-stack pages for those operations.
-#[cfg(all(northstar_fat16_boot, northstar_fat16_process_test))]
-const PROCESS_KERNEL_STACK_PAGES: usize = 8;
-#[cfg(all(northstar_fat16_boot, not(northstar_fat16_process_test)))]
-const PROCESS_KERNEL_STACK_PAGES: usize = 12;
-// Keep the focused process-spawn fixture's independent four-page child stack;
-// this preserves its existing exact child-frame accounting.
-#[cfg(all(northstar_fat16_boot, northstar_fat16_process_test))]
-const FAT16_CHILD_KERNEL_STACK_PAGES: usize = PAGE_TABLE_FRAME_COUNT;
-#[cfg(all(northstar_fat16_boot, not(northstar_fat16_process_test)))]
+// FAT16 syscalls and child-image validation can nest bounded path buffers;
+// reserve sixteen kernel-stack pages for each running FAT16 task.
+#[cfg(northstar_fat16_boot)]
+const PROCESS_KERNEL_STACK_PAGES: usize = 16;
+#[cfg(northstar_fat16_boot)]
 const FAT16_CHILD_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
 #[cfg(northstar_fat16_boot)]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
@@ -211,6 +205,8 @@ const SYS_FS_CHDIR: u64 = 75;
 const SYS_FS_GETCWD: u64 = 76;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_READDIR_LONG: u64 = 79;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_READDIR_UNICODE: u64 = 80;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_PING: u64 = 22;
 #[cfg(northstar_fat16_boot)]
@@ -500,6 +496,16 @@ static mut FAT16_LONG_DIRECTORY_LIST_SCRATCH: [fat16::LongDirectoryEntry; MAX_FS
         size: 0,
         has_long_name: 0,
     }; MAX_FS_LIST_ENTRIES];
+#[cfg(northstar_fat16_boot)]
+#[unsafe(link_section = ".bss.early_scratch")]
+static mut FAT16_UNICODE_DIRECTORY_LIST_SCRATCH: [fat16::UnicodeLongDirectoryEntry;
+    MAX_FS_LIST_ENTRIES] = [fat16::UnicodeLongDirectoryEntry {
+    name: [0; fat16::MAX_LFN_UTF8_BYTES + 1],
+    short_name: [0; 11],
+    attributes: 0,
+    size: 0,
+    has_long_name: 0,
+}; MAX_FS_LIST_ENTRIES];
 #[cfg(all(
     northstar_fat16_boot,
     any(northstar_serial_console, not(northstar_serial_shell))
@@ -2444,9 +2450,6 @@ fn read_user_normalized_path(
                 }
                 return Err(ABI_INVALID_ARGUMENT);
             }
-            if path[..offset].iter().any(|value| !value.is_ascii()) {
-                return Err(ABI_INVALID_ARGUMENT);
-            }
             let input = core::str::from_utf8(&path[..offset]).map_err(|_| ABI_INVALID_ARGUMENT)?;
             let runtime = runtime_task(index);
             let cwd_length = usize::from(runtime.cwd_len);
@@ -3458,6 +3461,48 @@ fn handle_fs_readdir_long(
         .list_directory_long_page(&mut device, path, cursor, &mut entries[..requested])
         .map_err(fat16_error_code)?;
     let byte_length = page.count * size_of::<fat16::LongDirectoryEntry>();
+    let bytes = unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), byte_length) };
+    if !copy_to_user(index, output_address, bytes) {
+        return Err(ABI_BAD_ADDRESS);
+    }
+    Ok((page.count as i64, page.next_cursor as u64))
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_readdir_unicode(
+    index: usize,
+    path_address: u64,
+    output_address: u64,
+    requested: u64,
+    cursor: u64,
+) -> Result<(i64, u64), i64> {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return Err(ABI_NOT_WRITABLE);
+    }
+    let requested = usize::try_from(requested).map_err(|_| ABI_READ_TOO_LARGE)?;
+    if requested == 0 || requested > MAX_FS_LIST_ENTRIES {
+        return Err(ABI_READ_TOO_LARGE);
+    }
+    let cursor = usize::try_from(cursor).map_err(|_| ABI_READ_TOO_LARGE)?;
+    let output_length = requested
+        .checked_mul(size_of::<fat16::UnicodeLongDirectoryEntry>())
+        .ok_or(ABI_READ_TOO_LARGE)?;
+    if !user_range_is_accessible(index, output_address, output_length, true) {
+        return Err(ABI_BAD_ADDRESS);
+    }
+    let (path_bytes, path_len) = read_user_directory_path(index, path_address)?;
+    let path = core::str::from_utf8(&path_bytes[..path_len]).map_err(|_| ABI_INVALID_ARGUMENT)?;
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return Err(ABI_IO_ERROR);
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = fat16::Volume::mount(&mut device).map_err(fat16_error_code)?;
+    let entries = unsafe { &mut *addr_of_mut!(FAT16_UNICODE_DIRECTORY_LIST_SCRATCH) };
+    let page = volume
+        .list_directory_unicode_page(&mut device, path, cursor, &mut entries[..requested])
+        .map_err(fat16_error_code)?;
+    let byte_length = page.count * size_of::<fat16::UnicodeLongDirectoryEntry>();
     let bytes = unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), byte_length) };
     if !copy_to_user(index, output_address, bytes) {
         return Err(ABI_BAD_ADDRESS);
@@ -5041,6 +5086,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (0, 58) => {
             unsafe { addr_of_mut!(OBSERVED_FS_USER_NO_SPACE).write(true) };
             serial_write(b"NORTHSTAR_FS_USER_WRITE_NOSPACE_OK task=2 nested=WEB/ASSETS enospc=-28 empty_readback=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 80) => {
+            serial_write(b"NORTHSTAR_FS_UNICODE_VFAT_OK task=2 paths=utf8_to_utf16=1 surrogate_pairs=1 max_utf16_units=255 readdir79=layout_preserved_alias_fallback=1 readdir80=788-byte_utf8_records paging_cursor=1 malformed_utf8=-22 bounds=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -7009,6 +7059,17 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         #[cfg(northstar_fat16_boot)]
         SYS_FS_READDIR_LONG => {
             match handle_fs_readdir_long(index, frame.rdi, frame.rsi, frame.rdx, frame.rcx) {
+                Ok((count, next_cursor)) => {
+                    frame.rax = count as u64;
+                    frame.rcx = next_cursor;
+                }
+                Err(error) => frame.rax = error as u64,
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_READDIR_UNICODE => {
+            match handle_fs_readdir_unicode(index, frame.rdi, frame.rsi, frame.rdx, frame.rcx) {
                 Ok((count, next_cursor)) => {
                     frame.rax = count as u64;
                     frame.rcx = next_cursor;

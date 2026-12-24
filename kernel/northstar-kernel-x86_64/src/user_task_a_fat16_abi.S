@@ -1783,6 +1783,241 @@ user_a_unlink_enum_done:
     movq $1, %rax
     movq $62, %rdi
     int $0x80
+
+    /* Exercise UTF-8 paths, surrogate-pair VFAT names, and additive syscall 80. */
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq $52, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $52, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
+    movq $19, %rax
+    leaq unicode_first_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $18, %rax
+    movq %r13, %rdi
+    leaq unicode_test_text(%rip), %rsi
+    movq $unicode_test_text_len, %rdx
+    int $0x80
+    cmpq $unicode_test_text_len, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
+    movq $19, %rax
+    leaq unicode_second_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
+    /* 255 BMP characters occupy 255 VFAT UTF-16 units but 765 UTF-8 bytes. */
+    movq $19, %rax
+    leaq unicode_long_file_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jle user_a_unexpected_return
+    movq %rax, %r13
+    movq $12, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
+    movq $19, %rax
+    leaq unicode_invalid_utf8_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+
+    /* Syscall 79 keeps its record size and safely substitutes the long alias. */
+    movq $79, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    leaq unicode_legacy_record(%rip), %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    cmpq $1, %rcx
+    jne user_a_unexpected_return
+    leaq unicode_legacy_record(%rip), %rdi
+    leaq unicode_first_name(%rip), %rsi
+    movq $unicode_first_name_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0, unicode_legacy_record+unicode_first_name_len(%rip)
+    jne user_a_unexpected_return
+    cmpb $1, unicode_legacy_record+272(%rip)
+    jne user_a_unexpected_return
+
+    movq $79, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    leaq unicode_legacy_record(%rip), %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    cmpq $2, %rcx
+    jne user_a_unexpected_return
+    leaq unicode_legacy_record(%rip), %rdi
+    leaq unicode_second_name(%rip), %rsi
+    movq $unicode_second_name_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $1, unicode_legacy_record+272(%rip)
+    jne user_a_unexpected_return
+
+    movq $79, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    leaq unicode_legacy_record(%rip), %rsi
+    movq $1, %rdx
+    movq $2, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    cmpq $3, %rcx
+    jne user_a_unexpected_return
+    cmpb $0, unicode_legacy_record+272(%rip)
+    jne user_a_unexpected_return
+    cmpb $'F', unicode_legacy_record(%rip)
+    jne user_a_unexpected_return
+    cmpb $'~', unicode_legacy_record+1(%rip)
+    jne user_a_unexpected_return
+    cmpb $'1', unicode_legacy_record+2(%rip)
+    jne user_a_unexpected_return
+    cmpb $0, unicode_legacy_record+3(%rip)
+    jne user_a_unexpected_return
+
+    /* Syscall 80 returns full UTF-8 records and a stable visible-entry cursor. */
+    movq $80, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    leaq unicode_full_record(%rip), %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    cmpq $1, %rcx
+    jne user_a_unexpected_return
+    leaq unicode_full_record(%rip), %rdi
+    leaq unicode_first_name(%rip), %rsi
+    movq $unicode_first_name_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0, unicode_full_record+unicode_first_name_len(%rip)
+    jne user_a_unexpected_return
+    cmpb $1, unicode_full_record+784(%rip)
+    jne user_a_unexpected_return
+
+    movq $80, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    leaq unicode_full_record(%rip), %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    cmpq $2, %rcx
+    jne user_a_unexpected_return
+    leaq unicode_full_record(%rip), %rdi
+    leaq unicode_second_name(%rip), %rsi
+    movq $unicode_second_name_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $1, unicode_full_record+784(%rip)
+    jne user_a_unexpected_return
+
+    movq $80, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    leaq unicode_full_record(%rip), %rsi
+    movq $1, %rdx
+    movq $2, %rcx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    cmpq $3, %rcx
+    jne user_a_unexpected_return
+    leaq unicode_full_record(%rip), %rdi
+    leaq unicode_long_name(%rip), %rsi
+    movq $765, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $0, unicode_full_record+765(%rip)
+    jne user_a_unexpected_return
+    cmpb $1, unicode_full_record+784(%rip)
+    jne user_a_unexpected_return
+
+    movq $80, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    leaq unicode_full_record(%rip), %rsi
+    movq $1, %rdx
+    movq $3, %rcx
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $3, %rcx
+    jne user_a_unexpected_return
+
+    movq $80, %rax
+    leaq unicode_invalid_utf8_path(%rip), %rdi
+    leaq unicode_full_record(%rip), %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+    movq $80, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    movabsq $0x50002000, %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $80, %rax
+    leaq unicode_directory_path(%rip), %rdi
+    leaq unicode_full_record(%rip), %rsi
+    movq $33, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    /* Emit evidence only after UTF-8 paths, both directory ABIs, paging, and errors pass. */
+    movq $1, %rax
+    movq $80, %rdi
+    int $0x80
     movq $1, %rax
     movq $59, %rdi
     int $0x80
@@ -2508,6 +2743,36 @@ nested_write_path:
     .asciz "WEB/ASSETS/NESTED.TXT"
 mkdir_path:
     .asciz "WEB/ASSETS/CREATED"
+unicode_directory_path:
+    .byte 0xe6,0x96,0x87,0xe6,0xa1,0xa3,0xf0,0x9f,0x8c,0x9f,0x2f
+    .byte 0xe5,0xb9,0xb4,0xe5,0xba,0xa6,0
+unicode_first_file_path:
+    .byte 0xe6,0x96,0x87,0xe6,0xa1,0xa3,0xf0,0x9f,0x8c,0x9f,0x2f
+    .byte 0xe5,0xb9,0xb4,0xe5,0xba,0xa6,0x2f
+    .byte 0x52,0xc3,0xa9,0x73,0x75,0x6d,0xc3,0xa9,0xf0,0x9f,0x8c,0x9f,0x2e,0x74,0x78,0x74,0
+unicode_second_file_path:
+    .byte 0xe6,0x96,0x87,0xe6,0xa1,0xa3,0xf0,0x9f,0x8c,0x9f,0x2f
+    .byte 0xe5,0xb9,0xb4,0xe5,0xba,0xa6,0x2f
+    .byte 0xe7,0x8c,0xab,0xf0,0x9f,0x9a,0x80,0x2e,0x74,0x78,0x74,0
+unicode_long_file_path:
+    .byte 0xe6,0x96,0x87,0xe6,0xa1,0xa3,0xf0,0x9f,0x8c,0x9f,0x2f
+    .byte 0xe5,0xb9,0xb4,0xe5,0xba,0xa6,0x2f
+unicode_long_name:
+    .rept 255
+    .byte 0xe7,0x95,0x8c
+    .endr
+    .byte 0
+unicode_invalid_utf8_path:
+    .byte 0xc0,0xaf,0
+unicode_first_name:
+    .byte 0x52,0xc3,0xa9,0x73,0x75,0x6d,0xc3,0xa9,0xf0,0x9f,0x8c,0x9f,0x2e,0x74,0x78,0x74
+.set unicode_first_name_len, .-unicode_first_name
+unicode_second_name:
+    .byte 0xe7,0x8c,0xab,0xf0,0x9f,0x9a,0x80,0x2e,0x74,0x78,0x74
+.set unicode_second_name_len, .-unicode_second_name
+unicode_test_text:
+    .ascii "Unicode BIOS ABI"
+.set unicode_test_text_len, .-unicode_test_text
 mkdir_file_path:
     .asciz "WEB/ASSETS/CREATED/NOTE.TXT"
 mkdir_p_path:
@@ -2605,5 +2870,9 @@ capacity_expected_buffer:
     .skip 4096
 directory_buffer:
     .skip 32*16
+unicode_legacy_record:
+    .skip 276
+unicode_full_record:
+    .skip 788
 stat_buffer:
     .skip 16

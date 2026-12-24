@@ -938,7 +938,6 @@ fn rejects_traversal_empty_components_and_paths_deeper_than_the_bound_before_io(
         "WEB/NOTE.",
         "A/B/C/D/E.TXT",
         "WEB/NOTE.TXT/",
-        "WEB/é.TXT",
     ] {
         assert_eq!(
             volume.open_file(&mut disk, path),
@@ -956,7 +955,7 @@ fn rejects_traversal_empty_components_and_paths_deeper_than_the_bound_before_io(
         Err(Error::FileNotFound)
     );
 
-    let component = "A".repeat(fat16::MAX_LFN_NAME_BYTES);
+    let component = "界".repeat(fat16::MAX_LFN_CODE_UNITS);
     let maximum = [component.as_str(); 4].join("/");
     assert_eq!(maximum.len(), fat16::MAX_PATH_BYTES);
     assert_eq!(
@@ -1540,8 +1539,197 @@ fn lfn_sequence_state_survives_a_directory_cluster_boundary() {
 }
 
 #[test]
+fn unicode_vfat_paths_round_trip_bmp_surrogates_aliases_and_both_listing_abis() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let directory = "文档🌟/年度";
+    volume.create_directories(&mut disk, directory).unwrap();
+
+    for name in ["猫🌟.txt", "猫🚀.txt"] {
+        volume
+            .create_file(&mut disk, &format!("{directory}/{name}"))
+            .unwrap();
+    }
+    let path = format!("{directory}/Résumé🌟.txt");
+    let mut file = volume.create_file(&mut disk, &path).unwrap();
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, b"unicode-vfat"),
+        Ok(12)
+    );
+    let case_variant = format!("{directory}/résumé🌟.TXT");
+    let reopened = volume.open_file(&mut disk, &case_variant).unwrap();
+    let mut contents = [0u8; 12];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut contents),
+        Ok(contents.len())
+    );
+    assert_eq!(&contents, b"unicode-vfat");
+
+    let mut unicode_page = [fat16::UnicodeLongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_UTF8_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 8];
+    let result = volume
+        .list_directory_unicode_page(&mut disk, directory, 0, &mut unicode_page)
+        .unwrap();
+    assert_eq!(result.count, 3);
+    let names = ["Résumé🌟.txt", "猫🌟.txt", "猫🚀.txt"];
+    let mut aliases = Vec::new();
+    for name in names {
+        let entry = unicode_page[..result.count]
+            .iter()
+            .find(|entry| entry.name[..name.len()] == *name.as_bytes())
+            .unwrap_or_else(|| panic!("missing UTF-8 listing for {name}"));
+        assert_eq!(entry.has_long_name, 1);
+        assert_eq!(entry.name[name.len()], 0);
+        aliases.push(entry.short_name);
+    }
+    assert_ne!(
+        aliases[1], aliases[2],
+        "Unicode names need unique 8.3 aliases"
+    );
+
+    let mut legacy_page = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 8];
+    let legacy_result = volume
+        .list_directory_long_page(&mut disk, directory, 0, &mut legacy_page)
+        .unwrap();
+    let legacy = legacy_page[..legacy_result.count]
+        .iter()
+        .find(|entry| entry.short_name == aliases[0])
+        .unwrap();
+    assert_eq!(legacy.has_long_name, 1);
+    assert_eq!(
+        &legacy.name[.."Résumé🌟.txt".len()],
+        "Résumé🌟.txt".as_bytes()
+    );
+}
+
+#[test]
+fn unicode_lfn_limits_use_utf16_units_and_legacy_listing_falls_back_safely() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    for (name, expected_units, expected_slots) in [
+        (format!("{}a", "🌟".repeat(6)), 13usize, 1usize),
+        (format!("{}aa", "🌟".repeat(6)), 14usize, 2usize),
+    ] {
+        assert_eq!(name.encode_utf16().count(), expected_units);
+        let first_free = (0..512)
+            .find(|slot| root_raw_entry(&disk, *slot)[0] == 0)
+            .unwrap();
+        volume.create_file(&mut disk, &name).unwrap();
+        assert_eq!(
+            root_raw_entry(&disk, first_free)[0],
+            0x40 | expected_slots as u8,
+            "wrong slot ordinal for {} UTF-16 units",
+            name.encode_utf16().count()
+        );
+        assert_eq!(root_raw_entry(&disk, first_free + expected_slots)[11], 0x20);
+    }
+    let maximum = "界".repeat(fat16::MAX_LFN_CODE_UNITS);
+    assert_eq!(maximum.encode_utf16().count(), 255);
+    assert_eq!(maximum.len(), fat16::MAX_LFN_UTF8_BYTES);
+    volume.create_file(&mut disk, &maximum).unwrap();
+    assert_eq!(volume.stat_path(&mut disk, &maximum).unwrap().size, 0);
+
+    let too_many_units = "🌟".repeat(fat16::MAX_LFN_CODE_UNITS / 2 + 1);
+    assert_eq!(too_many_units.encode_utf16().count(), 256);
+    disk.clear_requests();
+    assert_eq!(
+        volume.create_file(&mut disk, &too_many_units),
+        Err(Error::InvalidPath)
+    );
+    assert!(
+        disk.writes.is_empty(),
+        "oversized UTF-16 names must not write"
+    );
+
+    let mut unicode_page = [fat16::UnicodeLongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_UTF8_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 4];
+    let result = volume
+        .list_directory_unicode_page(&mut disk, "", 0, &mut unicode_page)
+        .unwrap();
+    let full = unicode_page[..result.count]
+        .iter()
+        .find(|entry| {
+            entry.has_long_name == 1 && entry.name[..maximum.len()] == *maximum.as_bytes()
+        })
+        .unwrap();
+    assert_eq!(full.name[maximum.len()], 0);
+
+    let mut legacy_page = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 4];
+    let legacy_result = volume
+        .list_directory_long_page(&mut disk, "", 0, &mut legacy_page)
+        .unwrap();
+    let fallback = legacy_page[..legacy_result.count]
+        .iter()
+        .find(|entry| entry.short_name == full.short_name)
+        .unwrap();
+    assert_eq!(fallback.has_long_name, 0);
+    assert!(fallback.name[..8].iter().all(u8::is_ascii));
+}
+
+#[test]
+fn malformed_utf16_surrogate_sequences_are_hidden_and_use_the_short_alias() {
+    let alias = *b"SURRO~1 TXT";
+    let mut slots = lfn_slots("Surrogate Name.txt", &alias);
+    put_u16(slots.last_mut().unwrap(), 1, 0xd800);
+    let mut disk = MemoryDisk::new();
+    for (index, slot) in slots.iter().enumerate() {
+        set_root_raw_entry(&mut disk, index + 1, slot);
+    }
+    disk.set_root_entry_at(slots.len() + 1, &alias, 0x20, 2, 0);
+    let volume = mounted(&mut disk);
+
+    assert_eq!(
+        volume.stat_path(&mut disk, "Surrogate Name.txt"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(
+        volume.stat_path(&mut disk, "SURRO~1.TXT").unwrap().name,
+        alias
+    );
+    let mut unicode_page = [fat16::UnicodeLongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_UTF8_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 4];
+    let result = volume
+        .list_directory_unicode_page(&mut disk, "", 0, &mut unicode_page)
+        .unwrap();
+    let entry = unicode_page[..result.count]
+        .iter()
+        .find(|entry| entry.short_name == alias)
+        .unwrap();
+    assert_eq!(entry.has_long_name, 0);
+    assert_eq!(&entry.name[..11], b"SURRO~1.TXT");
+    assert_eq!(entry.name[11], 0);
+}
+
+#[test]
 fn accepts_the_maximum_canonical_path_and_rejects_more_than_four_components() {
-    let component = "A".repeat(fat16::MAX_LFN_NAME_BYTES);
+    let component = "界".repeat(fat16::MAX_LFN_CODE_UNITS);
     let canonical = [component.as_str(); 4].join("/");
     assert_eq!(canonical.len(), fat16::MAX_PATH_BYTES);
     let absolute = format!("/{canonical}");
@@ -2833,20 +3021,22 @@ fn directory_creation_rolls_back_fat_and_parent_on_cluster_or_metadata_write_fai
         assert!(disk.writes.iter().all(|lba| *lba < disk.count));
     }
 
-    for failed_lba in [DATA_START + 2, FAT_START + FAT_SECTORS as u32, ROOT_START] {
-        let mut disk = MemoryDisk::new();
-        let root_before = *disk.sectors.get(&ROOT_START).unwrap();
-        disk.fail_write_once_lba = Some(failed_lba);
-        let volume = mounted(&mut disk);
-        assert_eq!(
-            volume.create_directory(&mut disk, "Long Release Directory"),
-            Err(Error::DeviceWrite(DeviceError::Io)),
-            "LFN failed_lba={failed_lba}"
-        );
-        assert_eq!(*disk.sectors.get(&ROOT_START).unwrap(), root_before);
-        assert_eq!(disk.fat_value(0, 4), 0);
-        assert_eq!(disk.fat_value(1, 4), 0);
-        assert!(disk.writes.iter().all(|lba| *lba < disk.count));
+    for name in ["Long Release Directory", "目录🌟Release"] {
+        for failed_lba in [DATA_START + 2, FAT_START + FAT_SECTORS as u32, ROOT_START] {
+            let mut disk = MemoryDisk::new();
+            let root_before = *disk.sectors.get(&ROOT_START).unwrap();
+            disk.fail_write_once_lba = Some(failed_lba);
+            let volume = mounted(&mut disk);
+            assert_eq!(
+                volume.create_directory(&mut disk, name),
+                Err(Error::DeviceWrite(DeviceError::Io)),
+                "LFN name={name} failed_lba={failed_lba}"
+            );
+            assert_eq!(*disk.sectors.get(&ROOT_START).unwrap(), root_before);
+            assert_eq!(disk.fat_value(0, 4), 0);
+            assert_eq!(disk.fat_value(1, 4), 0);
+            assert!(disk.writes.iter().all(|lba| *lba < disk.count));
+        }
     }
 }
 

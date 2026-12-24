@@ -238,6 +238,7 @@ NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=fat16_root entry=0x000000
 NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted
 NORTHSTAR_FS_SPACE_NON_ROOT_DENIED task=3 syscall=54 result=EACCES
 NORTHSTAR_FS_USER_READDIR_OK task=2 abi=44+79 nested=WEB/ASSETS entries=short83+attributes+size BIGDIR=40 pages=32+8+eof cursor=visible_ordinal traversal_rejected=1 lfn_buffer_bounds=1
+NORTHSTAR_FS_UNICODE_VFAT_OK task=2 paths=utf8_to_utf16=1 surrogate_pairs=1 max_utf16_units=255 readdir79=layout_preserved_alias_fallback=1 readdir80=788-byte_utf8_records paging_cursor=1 malformed_utf8=-22 bounds=1
 NORTHSTAR_FS_USER_STAT_OK task=2 syscall=56 root=1 file=1 nested=1 path_bounds=1 errors=1 readonly=1
 NORTHSTAR_FS_USER_READ_OK task=2 file=PERSIST.TXT bytes=40 eof=1 opaque_handle=1 stale_generation_rejected=1 bounds=1 errors=1
 NORTHSTAR_FS_SEEK_OK task=2 syscall=55 absolute=1 eof=1 invalid_offset_unchanged=1 writable_denied=1 descriptor_checked=1

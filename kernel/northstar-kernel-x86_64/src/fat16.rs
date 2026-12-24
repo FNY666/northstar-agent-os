@@ -1,8 +1,8 @@
 //! A bounded FAT16 reader and file writer for superfloppies and one MBR primary partition.
 //!
-//! This intentionally supports only 512-byte sectors, bounded ASCII FAT long/short
-//! name lookup and creation, bounded subdirectory traversal, and writes to regular
-//! files in existing directories.
+//! This intentionally supports only 512-byte sectors, bounded UTF-8 API paths and
+//! VFAT UTF-16 long names (including surrogate pairs), 8.3 short names, bounded
+//! subdirectory traversal, and writes to regular files in existing directories.
 //! MBR support is limited to one non-overlapping FAT16 primary partition.
 //! All calculations are checked against both the BPB-declared volume and the
 //! block device's reported capacity.
@@ -14,11 +14,13 @@ pub const MAX_FILE_BYTES: usize = 120 * SECTOR_SIZE;
 pub const MAX_WRITE_BYTES: usize = 4 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 4;
 pub const MAX_LFN_NAME_BYTES: usize = 255;
-const MAX_LFN_SLOTS: usize = (MAX_LFN_NAME_BYTES + 12) / 13;
+pub const MAX_LFN_CODE_UNITS: usize = 255;
+pub const MAX_LFN_UTF8_BYTES: usize = MAX_LFN_CODE_UNITS * 3;
+const MAX_LFN_SLOTS: usize = (MAX_LFN_CODE_UNITS + 12) / 13;
 const MAX_LONG_CREATE_SLOTS: usize = MAX_LFN_SLOTS + 1;
 const MAX_LONG_CREATE_PATCHES: usize = 4;
 pub const MAX_PATH_BYTES: usize =
-    MAX_PATH_COMPONENTS * MAX_LFN_NAME_BYTES + MAX_PATH_COMPONENTS - 1;
+    MAX_PATH_COMPONENTS * MAX_LFN_UTF8_BYTES + MAX_PATH_COMPONENTS - 1;
 const MAX_SHORT_PATH_BYTES: usize = MAX_PATH_COMPONENTS * 12 + MAX_PATH_COMPONENTS - 1;
 pub const MAX_PATH_INPUT_BYTES: usize = MAX_PATH_BYTES + 1;
 pub const MAX_METADATA_CACHE_SECTORS: usize = 4;
@@ -294,13 +296,24 @@ pub struct DirectoryEntry {
     pub size: u32,
 }
 
-/// LFN-aware directory record for the additive syscall ABI. `name` is NUL-terminated
-/// UTF-8 for a validated ASCII LFN, or a printable 8.3 name when no valid LFN exists.
-/// `short_name` always preserves the on-disk alias used by the legacy file operations.
+/// Stable syscall-79 directory record. Its 256-byte name field is retained for ABI
+/// compatibility; valid UTF-8 LFNs that fit are returned, otherwise the 8.3 alias is used.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LongDirectoryEntry {
     pub name: [u8; MAX_LFN_NAME_BYTES + 1],
+    pub short_name: [u8; 11],
+    pub attributes: u8,
+    pub size: u32,
+    pub has_long_name: u8,
+}
+
+/// Full UTF-8 directory record for syscall 80. A VFAT name with 255 BMP code units
+/// can require 765 UTF-8 bytes, so this additive ABI has its own larger record.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnicodeLongDirectoryEntry {
+    pub name: [u8; MAX_LFN_UTF8_BYTES + 1],
     pub short_name: [u8; 11],
     pub attributes: u8,
     pub size: u32,
@@ -452,7 +465,7 @@ impl LfnState {
         self.expected_ordinal -= 1;
     }
 
-    fn decode(&self, short_name: &[u8]) -> Option<([u8; MAX_LFN_NAME_BYTES + 1], usize)> {
+    fn decode(&self, short_name: &[u8]) -> Option<([u8; MAX_LFN_UTF8_BYTES + 1], usize)> {
         if !self.active
             || !self.valid
             || self.expected_ordinal != 0
@@ -478,25 +491,33 @@ impl LfnState {
                 unit_count -= 1;
             }
         }
-        if unit_count == 0 || unit_count > MAX_LFN_NAME_BYTES {
+        if unit_count == 0 || unit_count > MAX_LFN_CODE_UNITS {
             return None;
         }
-        let mut output = [0u8; MAX_LFN_NAME_BYTES + 1];
-        for (index, unit) in self.units[..unit_count].iter().copied().enumerate() {
-            if !(0x20..=0x7e).contains(&unit)
-                || matches!(
-                    unit as u8,
-                    b'"' | b'*' | b'/' | b':' | b'<' | b'>' | b'?' | b'\\' | b'|'
-                )
-            {
+        if self.units[..unit_count].contains(&0xffff) {
+            return None;
+        }
+        let mut output = [0u8; MAX_LFN_UTF8_BYTES + 1];
+        let mut written = 0usize;
+        for decoded in core::char::decode_utf16(self.units[..unit_count].iter().copied()) {
+            let character = decoded.ok()?;
+            if !valid_lfn_character(character) {
                 return None;
             }
-            output[index] = unit as u8;
+            let mut encoded = [0u8; 4];
+            let bytes = character.encode_utf8(&mut encoded).as_bytes();
+            let end = written.checked_add(bytes.len())?;
+            if end > MAX_LFN_UTF8_BYTES {
+                return None;
+            }
+            output[written..end].copy_from_slice(bytes);
+            written = end;
         }
-        if output[unit_count - 1] == b' ' || output[unit_count - 1] == b'.' {
+        let name = core::str::from_utf8(&output[..written]).ok()?;
+        if name.ends_with([' ', '.']) {
             return None;
         }
-        Some((output, unit_count))
+        Some((output, written))
     }
 }
 
@@ -1068,6 +1089,128 @@ impl Volume {
                                 });
                             }
                             if append_long_entry(
+                                entry,
+                                &mut lfn,
+                                cursor,
+                                output,
+                                &mut count,
+                                &mut visible_seen,
+                            ) {
+                                return Ok(DirectoryPage {
+                                    count,
+                                    next_cursor: cursor + count,
+                                });
+                            }
+                        }
+                    }
+                    let next = self.fat_entry(device, current)?;
+                    if next >= FAT16_EOC_MIN {
+                        break;
+                    }
+                    self.validate_next_cluster(
+                        next,
+                        self.cluster_count + 1,
+                        &visited[..visited_count],
+                    )?;
+                    current = next;
+                }
+            }
+        }
+        Ok(DirectoryPage {
+            count,
+            next_cursor: visible_seen,
+        })
+    }
+
+    /// Read a full UTF-8 LFN page without changing the stable syscall-79 record ABI.
+    pub fn list_directory_unicode_page<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+        cursor: usize,
+        output: &mut [UnicodeLongDirectoryEntry],
+    ) -> Result<DirectoryPage, Error<D::Error>> {
+        self.reset_metadata_cache();
+        if cursor > MAX_DIRECTORY_ENTRIES {
+            return Err(Error::DirectoryTooLarge);
+        }
+        if output.is_empty() {
+            return Err(Error::DirectoryOutputTooSmall);
+        }
+        let directory = self.resolve_directory(device, path)?;
+        let mut lfn = LfnState::EMPTY;
+        let mut count = 0usize;
+        let mut visible_seen = 0usize;
+        match directory {
+            DirectoryLocation::Root => {
+                let mut sector = [0u8; SECTOR_SIZE];
+                let mut scanned = 0u16;
+                for sector_index in 0..self.root_dir_sectors {
+                    let lba = self
+                        .root_start
+                        .checked_add(sector_index)
+                        .ok_or(Error::InvalidGeometry)?;
+                    self.read_checked(device, lba, &mut sector)?;
+                    for entry in sector.chunks_exact(32) {
+                        if scanned == self.root_entries || entry[0] == 0 {
+                            return Ok(DirectoryPage {
+                                count,
+                                next_cursor: visible_seen,
+                            });
+                        }
+                        scanned += 1;
+                        if append_unicode_long_entry(
+                            entry,
+                            &mut lfn,
+                            cursor,
+                            output,
+                            &mut count,
+                            &mut visible_seen,
+                        ) {
+                            return Ok(DirectoryPage {
+                                count,
+                                next_cursor: cursor + count,
+                            });
+                        }
+                    }
+                }
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let mut visited = [0u16; MAX_DIRECTORY_CLUSTERS_PER_SCAN];
+                let mut visited_count = 0usize;
+                let mut scanned = 0usize;
+                let mut current = start_cluster;
+                loop {
+                    if scanned >= MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    if current < 2 || u32::from(current) > self.cluster_count + 1 {
+                        return Err(Error::ClusterOutOfRange);
+                    }
+                    if visited[..visited_count].contains(&current) {
+                        return Err(Error::ClusterLoop);
+                    }
+                    if visited_count == visited.len() {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    visited[visited_count] = current;
+                    visited_count += 1;
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(current, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for entry in sector.chunks_exact(32) {
+                            if scanned == MAX_DIRECTORY_ENTRIES {
+                                return Err(Error::DirectoryTooLarge);
+                            }
+                            scanned += 1;
+                            if entry[0] == 0 {
+                                return Ok(DirectoryPage {
+                                    count,
+                                    next_cursor: visible_seen,
+                                });
+                            }
+                            if append_unicode_long_entry(
                                 entry,
                                 &mut lfn,
                                 cursor,
@@ -1825,7 +1968,12 @@ impl Volume {
             .and_then(|name| short_name::<D::Error>(name).ok())
         {
             Some(_) => 1,
-            None => destination_name_bytes.len().div_ceil(13) + 1,
+            None => {
+                lfn_unit_count(destination_name_bytes)
+                    .ok_or(Error::InvalidPath)?
+                    .div_ceil(13)
+                    + 1
+            }
         };
         let mut required_clusters =
             self.required_directory_growth_clusters(device, destination_parent, destination_slots)?;
@@ -1987,7 +2135,15 @@ impl Volume {
                         return Err(Error::UnsupportedOperation);
                     }
                     child_slots = child_slots
-                        .checked_add(1 + long_name.map_or(0, |(_, length)| length.div_ceil(13)))
+                        .checked_add(
+                            1 + long_name.map_or(0, |(name, length)| {
+                                core::str::from_utf8(&name[..length])
+                                    .expect("decoded VFAT name is UTF-8")
+                                    .encode_utf16()
+                                    .count()
+                                    .div_ceil(13)
+                            }),
+                        )
                         .ok_or(Error::DirectoryTooLarge)?;
                     if source_count == MAX_PATH_COMPONENTS
                         || destination_count == MAX_PATH_COMPONENTS
@@ -2664,7 +2820,11 @@ impl Volume {
         } else {
             Some(new_name_bytes)
         };
-        let slots_needed = long_name.map_or(1, |name| name.len().div_ceil(13) + 1);
+        let slots_needed = long_name.map_or(Ok(1), |name| {
+            lfn_unit_count(name)
+                .map(|units| units.div_ceil(13) + 1)
+                .ok_or(Error::InvalidPath)
+        })?;
         let (run, growth) = self.find_creation_run_with_growth(device, new_parent, slots_needed)?;
         let new_file = match self.write_rename_entry_transaction(
             device,
@@ -3621,7 +3781,7 @@ impl Volume {
         name: &[u8],
     ) -> Result<File, Error<D::Error>> {
         let short_name = self.find_unique_short_alias(device, parent_directory, name)?;
-        let lfn_count = name.len().div_ceil(13);
+        let lfn_count = lfn_unit_count(name).ok_or(Error::InvalidPath)?.div_ceil(13);
         let slots_needed = lfn_count + 1;
         let (run, growth) =
             self.find_creation_run_with_growth(device, parent_directory, slots_needed)?;
@@ -3658,7 +3818,7 @@ impl Volume {
             return Err(Error::InvalidPath);
         }
         let short_name = self.find_unique_short_alias(device, parent_directory, name)?;
-        let slots_needed = name.len().div_ceil(13) + 1;
+        let slots_needed = lfn_unit_count(name).ok_or(Error::InvalidPath)?.div_ceil(13) + 1;
         let (run, growth) =
             self.find_creation_run_with_growth(device, parent_directory, slots_needed)?;
         let cluster = match self.find_free_clusters(device, 1) {
@@ -4035,7 +4195,9 @@ impl Volume {
         source_entry: &[u8; 32],
     ) -> Result<File, (Error<D::Error>, bool)> {
         let lfn_count = match long_name {
-            Some(name) if valid_lfn_component(name) => name.len().div_ceil(13),
+            Some(name) if valid_lfn_component(name) => lfn_unit_count(name)
+                .expect("validated LFN has a UTF-16 length")
+                .div_ceil(13),
             Some(_) => return Err((Error::InvalidPath, true)),
             None => 0,
         };
@@ -4133,7 +4295,9 @@ impl Volume {
         if !valid_lfn_component(name) {
             return Err((Error::InvalidPath, true));
         }
-        let lfn_count = name.len().div_ceil(13);
+        let lfn_count = lfn_unit_count(name)
+            .ok_or((Error::InvalidPath, true))?
+            .div_ceil(13);
         let slots_needed = lfn_count + 1;
         if run.count != slots_needed || slots_needed > MAX_LONG_CREATE_SLOTS {
             return Err((Error::InvalidGeometry, true));
@@ -5883,12 +6047,9 @@ impl Volume {
             let short_name: [u8; 11] =
                 entry[..11].try_into().map_err(|_| Error::InvalidGeometry)?;
             let alias_matches = wanted_alias == Some(short_name);
-            let long_match = lfn.decode(&short_name).is_some_and(|(name, len)| {
-                name[..len]
-                    .iter()
-                    .map(u8::to_ascii_uppercase)
-                    .eq(wanted.iter().copied())
-            });
+            let long_match = lfn
+                .decode(&short_name)
+                .is_some_and(|(name, len)| unicode_case_eq(&name[..len], wanted));
             lfn.reset();
             if alias_matches || long_match {
                 if let Some(previous) = found {
@@ -6439,11 +6600,14 @@ fn encode_lfn_entry(
     entry[13] = short_name_checksum(short_name);
     entry[26..28].fill(0);
     let base = usize::from(ordinal - 1) * 13;
+    let name = core::str::from_utf8(long_name).expect("validated LFN is UTF-8");
+    let unit_count = name.encode_utf16().count();
+    let mut units = name.encode_utf16().skip(base);
     for (index, offset) in LFN_UNIT_OFFSETS.iter().copied().enumerate() {
         let name_index = base + index;
-        let unit = if name_index < long_name.len() {
-            u16::from(long_name[name_index])
-        } else if name_index == long_name.len() {
+        let unit = if name_index < unit_count {
+            units.next().expect("UTF-16 iterator covers validated name")
+        } else if name_index == unit_count {
             0
         } else {
             0xffff
@@ -6528,9 +6692,18 @@ fn mark_short_alias_suffix(long_name: &[u8], existing: &[u8; 11], used: &mut [bo
     }
 }
 
+fn unicode_case_eq(left: &[u8], right: &[u8]) -> bool {
+    let (Ok(left), Ok(right)) = (core::str::from_utf8(left), core::str::from_utf8(right)) else {
+        return false;
+    };
+    left.chars()
+        .flat_map(char::to_uppercase)
+        .eq(right.chars().flat_map(char::to_uppercase))
+}
+
 /// Resolve a FAT16 path against a canonical cwd and return its root-relative form.
 /// A leading slash starts at the volume root; `.` and `..` are resolved before
-/// validating ordinary components as ASCII FAT names. Valid 8.3 components are
+/// validating ordinary components as UTF-8 FAT names. Valid 8.3 components are
 /// uppercased as before, while LFN components retain their supplied display case.
 /// Repeated and trailing slashes are ignored, and attempts to move above the root
 /// remain at the root.
@@ -6538,11 +6711,7 @@ pub fn normalize_path(
     path: &str,
     cwd: &str,
 ) -> Result<([u8; MAX_PATH_BYTES], usize), Error<core::convert::Infallible>> {
-    if path.len() > MAX_PATH_INPUT_BYTES
-        || cwd.len() > MAX_PATH_BYTES
-        || !path.is_ascii()
-        || !cwd.is_ascii()
-    {
+    if path.len() > MAX_PATH_INPUT_BYTES || cwd.len() > MAX_PATH_BYTES {
         return Err(Error::InvalidPath);
     }
 
@@ -6641,13 +6810,13 @@ fn short_path<E>(path: &str) -> Result<([[u8; 11]; MAX_PATH_COMPONENTS], usize),
 
 #[derive(Clone, Copy)]
 struct LongPathComponent {
-    bytes: [u8; MAX_LFN_NAME_BYTES],
+    bytes: [u8; MAX_LFN_UTF8_BYTES],
     len: u16,
 }
 
 impl LongPathComponent {
     const EMPTY: Self = Self {
-        bytes: [0; MAX_LFN_NAME_BYTES],
+        bytes: [0; MAX_LFN_UTF8_BYTES],
         len: 0,
     };
 
@@ -6656,23 +6825,35 @@ impl LongPathComponent {
     }
 }
 
+fn valid_lfn_character(character: char) -> bool {
+    !character.is_control()
+        && !matches!(
+            character,
+            '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|'
+        )
+}
+
+fn lfn_unit_count(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() || bytes.len() > MAX_LFN_UTF8_BYTES {
+        return None;
+    }
+    let name = core::str::from_utf8(bytes).ok()?;
+    let count = name.encode_utf16().count();
+    (count != 0 && count <= MAX_LFN_CODE_UNITS).then_some(count)
+}
+
 fn valid_lfn_component(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes.len() <= MAX_LFN_NAME_BYTES
-        && bytes.iter().all(|byte| {
-            (0x20..=0x7e).contains(byte)
-                && !matches!(
-                    *byte,
-                    b'"' | b'*' | b'/' | b':' | b'<' | b'>' | b'?' | b'\\' | b'|'
-                )
-        })
-        && !bytes
-            .last()
-            .is_some_and(|byte| matches!(*byte, b' ' | b'.'))
+    let Some(name) = core::str::from_utf8(bytes).ok() else {
+        return false;
+    };
+    lfn_unit_count(bytes).is_some()
+        && name.chars().all(valid_lfn_character)
+        && !name.ends_with(' ')
+        && !name.ends_with('.')
 }
 
 fn long_path<E>(path: &str) -> Result<([LongPathComponent; MAX_PATH_COMPONENTS], usize), Error<E>> {
-    if path.is_empty() || path.len() > MAX_PATH_BYTES || !path.is_ascii() {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES {
         return Err(Error::InvalidPath);
     }
     let mut components = [LongPathComponent::EMPTY; MAX_PATH_COMPONENTS];
@@ -6842,36 +7023,87 @@ fn append_long_entry(
         size: read_u32(entry, 28),
         has_long_name: 0,
     };
-    if let Some((name, len)) = decoded {
+    if let Some((name, len)) = decoded.filter(|(_, len)| *len <= MAX_LFN_NAME_BYTES) {
         record.name[..len].copy_from_slice(&name[..len]);
         record.has_long_name = 1;
     } else {
-        let base_len = alias[..8]
-            .iter()
-            .position(|byte| *byte == b' ')
-            .unwrap_or(8);
-        let extension_len = alias[8..]
-            .iter()
-            .position(|byte| *byte == b' ')
-            .unwrap_or(3);
-        let mut written = 0usize;
-        for byte in &alias[..base_len] {
-            record.name[written] = if byte.is_ascii_graphic() { *byte } else { b'?' };
-            written += 1;
-        }
-        if extension_len != 0 {
-            record.name[written] = b'.';
-            written += 1;
-            for byte in &alias[8..8 + extension_len] {
-                record.name[written] = if byte.is_ascii_graphic() { *byte } else { b'?' };
-                written += 1;
-            }
-        }
+        format_short_alias(&alias, &mut record.name);
     }
     output[*count] = record;
     *count += 1;
     *visible_seen += 1;
     *count == output.len()
+}
+
+fn append_unicode_long_entry(
+    entry: &[u8],
+    lfn: &mut LfnState,
+    cursor: usize,
+    output: &mut [UnicodeLongDirectoryEntry],
+    count: &mut usize,
+    visible_seen: &mut usize,
+) -> bool {
+    if entry[11] == 0x0f {
+        lfn.push(entry);
+        return false;
+    }
+    let alias: [u8; 11] = match entry[..11].try_into() {
+        Ok(alias) => alias,
+        Err(_) => {
+            lfn.reset();
+            return false;
+        }
+    };
+    let decoded = lfn.decode(&alias);
+    lfn.reset();
+    if !visible_directory_entry(entry) {
+        return false;
+    }
+    if *visible_seen < cursor {
+        *visible_seen += 1;
+        return false;
+    }
+    let mut record = UnicodeLongDirectoryEntry {
+        name: [0; MAX_LFN_UTF8_BYTES + 1],
+        short_name: alias,
+        attributes: entry[11],
+        size: read_u32(entry, 28),
+        has_long_name: 0,
+    };
+    if let Some((name, len)) = decoded {
+        record.name[..len].copy_from_slice(&name[..len]);
+        record.has_long_name = 1;
+    } else {
+        format_short_alias(&alias, &mut record.name);
+    }
+    output[*count] = record;
+    *count += 1;
+    *visible_seen += 1;
+    *count == output.len()
+}
+
+fn format_short_alias(alias: &[u8; 11], output: &mut [u8]) {
+    let base_len = alias[..8]
+        .iter()
+        .position(|byte| *byte == b' ')
+        .unwrap_or(8);
+    let extension_len = alias[8..]
+        .iter()
+        .position(|byte| *byte == b' ')
+        .unwrap_or(3);
+    let mut written = 0usize;
+    for byte in &alias[..base_len] {
+        output[written] = if byte.is_ascii_graphic() { *byte } else { b'?' };
+        written += 1;
+    }
+    if extension_len != 0 {
+        output[written] = b'.';
+        written += 1;
+        for byte in &alias[8..8 + extension_len] {
+            output[written] = if byte.is_ascii_graphic() { *byte } else { b'?' };
+            written += 1;
+        }
+    }
 }
 
 fn is_short_name_character(byte: u8) -> bool {

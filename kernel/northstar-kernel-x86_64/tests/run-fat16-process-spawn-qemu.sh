@@ -166,10 +166,10 @@ NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4
 NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=5
 NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=6
 NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=7
-NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=28 frames_released=12 cr3_cleared=1 fd_table_cleared=1
-NORTHSTAR_PROCESS_REAPED task=5 parent=2 state=exited status=0 frames_released=12 cr3_cleared=1 fd_table_cleared=1
-NORTHSTAR_PROCESS_REAPED task=6 parent=2 state=faulted status=393216 frames_released=12 cr3_cleared=1 fd_table_cleared=1
-NORTHSTAR_PROCESS_REAPED task=7 parent=2 state=exited status=28 frames_released=12 cr3_cleared=1 fd_table_cleared=1
+NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=28 frames_released=24 cr3_cleared=1 fd_table_cleared=1
+NORTHSTAR_PROCESS_REAPED task=5 parent=2 state=exited status=0 frames_released=24 cr3_cleared=1 fd_table_cleared=1
+NORTHSTAR_PROCESS_REAPED task=6 parent=2 state=faulted status=393216 frames_released=24 cr3_cleared=1 fd_table_cleared=1
+NORTHSTAR_PROCESS_REAPED task=7 parent=2 state=exited status=28 frames_released=24 cr3_cleared=1 fd_table_cleared=1
 NORTHSTAR_PROCESS_ISOLATION_CHECK parent=2 child=4 root_principal=1 cpl=3 separate_cr3=1 private_page=1 owned_frames=disjoint fd_table=empty
 NORTHSTAR_PROCESS_ISOLATION_CHECK parent=2 child=5 root_principal=1 cpl=3 separate_cr3=1 private_page=1 owned_frames=disjoint fd_table=empty
 NORTHSTAR_PROCESS_ISOLATION_CHECK parent=2 child=6 root_principal=1 cpl=3 separate_cr3=1 private_page=1 owned_frames=disjoint fd_table=empty
