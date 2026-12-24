@@ -72,6 +72,12 @@ fn main() {
     }
     let ata_pio_test = env::var("NORTHSTAR_ATA_PIO_TEST").ok();
     let fat16_test = env::var("NORTHSTAR_FAT16_TEST").ok();
+    let fat32_test = env::var("NORTHSTAR_FAT32_TEST").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_FAT32_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_FAT32_TEST must be 0 or 1");
+        }
+    }
     let fat16_user_abi_test =
         env::var("NORTHSTAR_FAT16_USER_ABI_TEST").ok().as_deref() == Some("1");
     let fat16_process_test = env::var("NORTHSTAR_FAT16_PROCESS_TEST").ok().as_deref() == Some("1");
@@ -124,6 +130,7 @@ fn main() {
         || e1000_test
         || ata_pio_test.is_some()
         || fat16_test.is_some()
+        || fat32_test
         || fat16_user_abi_test
         || fat16_process_test
         || udp_user_api_test;
@@ -191,6 +198,7 @@ fn main() {
         brk_test,
         e1000_test,
         ata_pio_test.is_some(),
+        fat32_test,
         fat16_boot,
     ]
     .into_iter()
@@ -296,6 +304,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BIOS_LARGE_KERNEL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT32_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_USER_ABI_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_PROCESS_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL_TEST");
@@ -320,6 +329,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_bios_large_kernel_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_fat32_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_user_abi_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_process_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_shell)");
@@ -383,6 +393,9 @@ fn main() {
     if let Some(scenario) = fat16_test.as_deref() {
         println!("cargo:rustc-cfg=northstar_fat16_test");
         println!("cargo:rustc-env=NORTHSTAR_FAT16_TEST_SCENARIO={scenario}");
+    }
+    if fat32_test {
+        println!("cargo:rustc-cfg=northstar_fat32_test");
     }
     if fat16_boot {
         println!("cargo:rustc-cfg=northstar_fat16_boot");

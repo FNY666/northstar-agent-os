@@ -2200,12 +2200,12 @@ fn boot_user_elf_bytes() -> Option<&'static [u8]> {
     Some(unsafe { from_raw_parts(USER_ELF_PHYS_BASE as *const u8, size) })
 }
 
-#[cfg(northstar_fat16_boot)]
+#[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
 struct AtaFatDisk {
     sector_count: u32,
 }
 
-#[cfg(northstar_fat16_boot)]
+#[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
 impl fat16::SectorDevice for AtaFatDisk {
     type Error = AtaError;
 
@@ -2302,6 +2302,176 @@ fn report_fat16_rejection(error: fat16::Error<AtaError>) -> ! {
     }
     serial_write(b"\r\n");
     exit_qemu(0x13)
+}
+
+#[cfg(northstar_fat32_test)]
+fn report_fat32_test_failure(reason: &[u8]) -> ! {
+    serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=");
+    serial_write(reason);
+    serial_write(b"\r\n");
+    exit_qemu(0x14)
+}
+
+#[cfg(northstar_fat32_test)]
+fn fat32_test_require(condition: bool, reason: &[u8]) {
+    if !condition {
+        report_fat32_test_failure(reason);
+    }
+}
+
+#[cfg(northstar_fat32_test)]
+fn fat32_test_name_is(entry: &fat16::UnicodeLongDirectoryEntry, expected: &[u8]) -> bool {
+    entry.name.get(..expected.len()) == Some(expected) && entry.name.get(expected.len()) == Some(&0)
+}
+
+#[cfg(northstar_fat32_test)]
+fn run_fat32_boot_test() -> ! {
+    let info = match initialize_ata_primary_master() {
+        Ok(info) => info,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=ata_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    let mut device = AtaFatDisk {
+        sector_count: info.sector_count,
+    };
+    let volume = match fat16::fat32::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=mount_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    fat32_test_require(volume.volume_start() == 2048, b"mbr_hidden_lba");
+    fat32_test_require(volume.root_cluster() == 7, b"root_cluster_semantics");
+
+    let mut page_entries = [fat16::UnicodeLongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_UTF8_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 2];
+    let first_page = match volume.list_directory_unicode_page(&mut device, "", 0, &mut page_entries)
+    {
+        Ok(page) => page,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=list_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    fat32_test_require(
+        first_page.count == 2 && first_page.next_cursor == 2,
+        b"directory_page_1",
+    );
+    fat32_test_require(
+        fat32_test_name_is(&page_entries[0], "文档😀.TXT".as_bytes())
+            && page_entries[0].short_name == *b"FILE~1  TXT"
+            && page_entries[0].has_long_name == 1,
+        b"unicode_surrogate_name",
+    );
+    fat32_test_require(
+        page_entries[1].short_name == *b"NESTED     " && page_entries[1].attributes & 0x10 != 0,
+        b"nested_directory_record",
+    );
+
+    let second_page = match volume.list_directory_unicode_page(
+        &mut device,
+        "",
+        first_page.next_cursor,
+        &mut page_entries,
+    ) {
+        Ok(page) => page,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=list_page2_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    fat32_test_require(
+        second_page.count == 1
+            && second_page.next_cursor == 3
+            && page_entries[0].short_name == *b"PAGE1   BIN",
+        b"directory_page_2",
+    );
+
+    let metadata = match volume.stat_path(&mut device, "文档😀.TXT") {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=stat_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    fat32_test_require(
+        metadata.size == 700 && metadata.attributes & 0x10 == 0,
+        b"unicode_path_lookup",
+    );
+
+    let mut full_file = [0u8; 700];
+    let bytes_read = match volume.read_file(&mut device, "文档😀.TXT", &mut full_file) {
+        Ok(count) => count,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=read_file_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    fat32_test_require(bytes_read == full_file.len(), b"full_file_length");
+    for (index, byte) in full_file.iter().enumerate() {
+        fat32_test_require(
+            *byte == ((index * 17 + 3) & 0xff) as u8,
+            b"full_file_contents",
+        );
+    }
+
+    let mut cross_cluster = [0u8; 24];
+    let range_read = match volume.read_file_at(&mut device, "文档😀.TXT", 500, &mut cross_cluster)
+    {
+        Ok(count) => count,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=read_range_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    fat32_test_require(range_read == cross_cluster.len(), b"cross_cluster_length");
+    for (index, byte) in cross_cluster.iter().enumerate() {
+        let absolute = 500 + index;
+        fat32_test_require(
+            *byte == ((absolute * 17 + 3) & 0xff) as u8,
+            b"cross_cluster_contents",
+        );
+    }
+
+    let mut nested_file = [0u8; 4];
+    let nested_count = match volume.read_file(&mut device, "NESTED/CHILD.TXT", &mut nested_file) {
+        Ok(count) => count,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=nested_read_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    fat32_test_require(
+        nested_count == 4 && nested_file == *b"nest",
+        b"nested_path_read",
+    );
+
+    serial_write(b"NORTHSTAR_FAT32_QEMU_OK start_lba=2048 root_cluster=7 unicode_path=1 directory_pagination=1 nested_lookup=1 cross_cluster_read=1 readonly=1\r\n");
+    exit_qemu(0x10)
 }
 
 #[cfg(northstar_fat16_boot)]
@@ -9193,7 +9363,13 @@ extern "C" fn kernel_main() -> ! {
     let _ = os_network::initialize_monotonic_clock();
     #[cfg(northstar_ata_pio_test)]
     run_ata_pio_boot_test(initialize_ata_primary_master());
-    #[cfg(all(not(northstar_ata_pio_test), not(northstar_fat16_boot)))]
+    #[cfg(northstar_fat32_test)]
+    run_fat32_boot_test();
+    #[cfg(all(
+        not(northstar_ata_pio_test),
+        not(northstar_fat16_boot),
+        not(northstar_fat32_test)
+    ))]
     let _ = initialize_ata_primary_master();
     #[cfg(northstar_kernel_exception_test)]
     unsafe {

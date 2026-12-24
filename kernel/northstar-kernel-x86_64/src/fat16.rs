@@ -7,6 +7,9 @@
 //! All calculations are checked against both the BPB-declared volume and the
 //! block device's reported capacity.
 
+#[path = "fat32.rs"]
+pub mod fat32;
+
 use core::cell::RefCell;
 
 pub const SECTOR_SIZE: usize = 512;
@@ -89,6 +92,8 @@ pub enum Error<E> {
     InvalidGeometry,
     UnsupportedPartitionedVolume,
     NotFat16,
+    NotFat32,
+    UnsupportedFat32Layout,
     VolumeOutOfRange,
     InvalidPath,
     InvalidOffset,
@@ -134,6 +139,8 @@ impl<E> Error<E> {
             Self::InvalidGeometry => "InvalidGeometry",
             Self::UnsupportedPartitionedVolume => "UnsupportedPartitionedVolume",
             Self::NotFat16 => "NotFat16",
+            Self::NotFat32 => "NotFat32",
+            Self::UnsupportedFat32Layout => "UnsupportedFat32Layout",
             Self::VolumeOutOfRange => "VolumeOutOfRange",
             Self::InvalidPath => "InvalidPath",
             Self::InvalidOffset => "InvalidOffset",
