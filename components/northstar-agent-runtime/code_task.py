@@ -146,6 +146,7 @@ _GIT_COMMAND_CONFIG = (
     ("merge.verifySignatures", "false"),
     ("submodule.recurse", "false"),
     ("status.submoduleSummary", "false"),
+    ("diff.ignoreSubmodules", "all"),
     ("merge.autoStash", "false"),
     ("core.pager", "cat"),
     ("safe.bareRepository", "explicit"),

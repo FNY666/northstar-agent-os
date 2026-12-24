@@ -291,6 +291,41 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
                 ):
                     _reject_external_git_object_alternates(source)
 
+    def test_source_status_does_not_run_submodule_local_filter(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            child = parent / "child"
+            child.mkdir()
+            git(child, "init", "-b", "main")
+            git(child, "config", "user.email", "northstar-tests@example.invalid")
+            git(child, "config", "user.name", "Northstar Tests")
+            (child / "tracked.txt").write_text("tracked data\n", encoding="utf-8")
+            (child / ".gitattributes").write_text(
+                "tracked.txt filter=probe\n", encoding="utf-8"
+            )
+            git(child, "add", "tracked.txt", ".gitattributes")
+            git(child, "commit", "-m", "submodule content")
+            git(source, "-c", "protocol.file.allow=always", "submodule", "add", str(child), "sub")
+            git(source, "commit", "-m", "record submodule")
+
+            marker = parent / "submodule-filter-ran"
+            command = parent / "submodule-clean.sh"
+            command.write_text(
+                f"#!/bin/sh\n: > '{marker}'\ncat\n", encoding="utf-8"
+            )
+            command.chmod(0o700)
+            module_config = source / ".git" / "modules" / "sub" / "config"
+            git(source, "config", "--file", str(module_config), "filter.probe.clean", str(command))
+
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertFalse(marker.exists(), "submodule-local filter executed during source status")
+            finally:
+                isolated.cleanup()
+
     def test_workspace_refuses_gitfile_pointing_at_an_external_repository(self):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)

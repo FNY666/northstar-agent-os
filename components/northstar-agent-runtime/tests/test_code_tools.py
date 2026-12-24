@@ -189,6 +189,36 @@ index 760a15b..87de0d4 100644
         with self.assertRaisesRegex(ToolInputError, "external Git object alternates"):
             self.registry.require("GitInspect").handler({"action": "diff"}, self.context)
 
+    def test_git_inspect_status_does_not_run_submodule_local_filter(self):
+        child = self.root / "child-source"
+        child.mkdir()
+        git(child, "init", "-b", "main")
+        git(child, "config", "user.email", "northstar-tests@example.invalid")
+        git(child, "config", "user.name", "Northstar Tests")
+        (child / "tracked.txt").write_text("tracked data\n", encoding="utf-8")
+        (child / ".gitattributes").write_text(
+            "tracked.txt filter=probe\n", encoding="utf-8"
+        )
+        git(child, "add", "tracked.txt", ".gitattributes")
+        git(child, "commit", "-m", "submodule content")
+        git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", str(child), "sub")
+        git(self.root, "commit", "-m", "record submodule")
+
+        marker = self.root / "submodule-filter-ran"
+        command = self.root / "submodule-clean.sh"
+        command.write_text(
+            f"#!/bin/sh\n: > '{marker}'\ncat\n", encoding="utf-8"
+        )
+        command.chmod(0o700)
+        module_config = self.root / ".git" / "modules" / "sub" / "config"
+        git(self.root, "config", "--file", str(module_config), "filter.probe.clean", str(command))
+
+        inspected = self.registry.require("GitInspect").handler(
+            {"action": "status"}, self.context
+        )
+        self.assertFalse(inspected.is_error, inspected.text())
+        self.assertFalse(marker.exists(), "GitInspect entered and ran the submodule-local filter")
+
     def test_git_inspect_does_not_run_repository_fsmonitor_command(self):
         marker = self.root / "fsmonitor-ran"
         fsmonitor = self.root / "fsmonitor.sh"

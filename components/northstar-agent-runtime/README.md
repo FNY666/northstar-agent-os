@@ -161,6 +161,8 @@ accepts a real Git directory or a linked worktree only when Git's worktree
 metadata points back to that exact `.git` marker and the common object directory
 belongs to the same repository. External object alternates, redirected/symlinked
 object-store entries, and index paths that escape the repository are refused.
+Status/diff operations do not enter submodule worktrees, so a populated
+submodule's local filters cannot run while the parent repository is inspected.
 The Git environment disables lazy fetch and neutralizes effective repository,
 worktree-specific, and included filter drivers; unsupported Git versions are
 rejected before repository data is processed. Index path checks operate on raw
