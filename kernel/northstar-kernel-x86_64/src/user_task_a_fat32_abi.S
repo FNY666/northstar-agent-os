@@ -117,6 +117,122 @@ mutation_initial_size_valid:
     repe cmpsb
     root_assert 63
 
+    /* Create and delete both a VFAT long-name file and a short 8.3 file. */
+    movq $62, %rax
+    leaq unlink_boot_marker_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jz unlink_first_boot
+    cmpq $-17, %rax
+    root_assert 78
+    jmp unlink_second_boot
+unlink_first_boot:
+    movq $62, %rax
+    leaq unlink_long_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 79
+    movq $63, %rax
+    leaq unlink_long_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq old_long_payload(%rip), %rdx
+    movq $16, %rcx
+    int $0x80
+    cmpq $16, %rax
+    root_assert 80
+    movq $62, %rax
+    leaq unlink_short_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 81
+    movq $63, %rax
+    leaq unlink_short_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq old_short_payload(%rip), %rdx
+    movq $9, %rcx
+    int $0x80
+    cmpq $9, %rax
+    root_assert 82
+    movq $64, %rax
+    leaq unlink_long_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 83
+    movq $64, %rax
+    leaq unlink_short_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 84
+    movq $59, %rax
+    leaq unlink_long_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 85
+    movq $59, %rax
+    leaq unlink_short_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 86
+    movq $62, %rax
+    leaq reuse_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 87
+    movq $63, %rax
+    leaq reuse_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq reuse_payload(%rip), %rdx
+    movq $11, %rcx
+    int $0x80
+    cmpq $11, %rax
+    root_assert 88
+    jmp unlink_verify_reuse
+unlink_second_boot:
+    movq $59, %rax
+    leaq unlink_long_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 85
+    movq $59, %rax
+    leaq unlink_short_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 86
+    movq $59, %rax
+    leaq reuse_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 89
+    cmpl $11, stat_record+12(%rip)
+    root_assert 90
+unlink_verify_reuse:
+    leaq reuse_readback(%rip), %rdi
+    movb $0xa5, %al
+    movq $32, %rcx
+    cld
+    rep stosb
+    movq $60, %rax
+    leaq reuse_path(%rip), %rdi
+    xorq %rsi, %rsi
+    leaq reuse_readback(%rip), %rdx
+    movq $32, %rcx
+    int $0x80
+    cmpq $11, %rax
+    root_assert 91
+    leaq reuse_readback(%rip), %rdi
+    leaq reuse_payload(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    root_assert 92
+    cmpb $0xa5, reuse_readback+11(%rip)
+    root_assert 93
+
     /* Stat the Unicode long-name file and validate the unchanged 16-byte record. */
     movq $59, %rax
     leaq unicode_file_path(%rip), %rdi
@@ -255,10 +371,38 @@ mutation_initial_size_valid:
     movq $1, %rdx
     movq $5, %rcx
     int $0x80
-    testq %rax, %rax
+    cmpq $1, %rax
     root_assert 55
-    cmpq $5, %rcx
+    cmpq $6, %rcx
     root_assert 56
+
+    movq $61, %rax
+    leaq root_path(%rip), %rdi
+    leaq directory_record(%rip), %rsi
+    movq $1, %rdx
+    movq $6, %rcx
+    int $0x80
+    cmpq $1, %rax
+    root_assert 94
+    cmpq $7, %rcx
+    root_assert 95
+    leaq directory_record+766(%rip), %rdi
+    leaq reuse_short_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    root_assert 96
+
+    movq $61, %rax
+    leaq root_path(%rip), %rdi
+    leaq directory_record(%rip), %rsi
+    movq $1, %rdx
+    movq $7, %rcx
+    int $0x80
+    testq %rax, %rax
+    root_assert 97
+    cmpq $7, %rcx
+    root_assert 98
 
     /* Strict request, cursor, path, and user-buffer validation. */
     movq $59, %rax
@@ -426,6 +570,20 @@ boot_marker_path:
 mutation_file_path:
     .ascii "ABI-DATA.BIN"
     .byte 0
+unlink_boot_marker_path:
+    .ascii "DELETE-BOOT.FLG"
+    .byte 0
+unlink_long_path:
+    .ascii "DELETE-LONG.TXT"
+    .byte 0
+unlink_short_path:
+    .ascii "DELSHORT.BIN"
+    .byte 0
+reuse_path:
+    .ascii "REUSE.BIN"
+    .byte 0
+reuse_short_name:
+    .ascii "REUSE   BIN"
 boot_marker_short_name:
     .ascii "ABI-BOOTFLG"
 mutation_file_short_name:
@@ -453,6 +611,12 @@ expected_bytes:
     .byte 0x47,0x58,0x69,0x7a,0x8b,0x9c,0xad,0xbe
 mutation_payload:
     .ascii "FAT32-REBOOT"
+old_long_payload:
+    .ascii "old-long-payload"
+old_short_payload:
+    .ascii "old-short"
+reuse_payload:
+    .ascii "replacement"
 extension_payload:
     .fill 3488,1,0x5a
 out_of_space_probe:
@@ -471,3 +635,5 @@ mutation_readback:
     .zero 12
 extension_readback:
     .zero 3488
+reuse_readback:
+    .zero 32

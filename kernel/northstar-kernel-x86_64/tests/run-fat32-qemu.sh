@@ -280,7 +280,7 @@ for lba in (2048 + 1, 2048 + 7):
         struct.unpack_from("<I", sector, 508)[0],
     )
     values = (struct.unpack_from("<I", sector, 488)[0], struct.unpack_from("<I", sector, 492)[0])
-    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_505, 22):
+    if signatures != (0x41615252, 0x61417272, 0xAA550000) or values != (65_504, 23):
         raise SystemExit(f"FAT32 FSInfo copy at LBA {lba} is incorrect: signatures={signatures!r} values={values!r}")
 
 VOLUME_START = 2048
@@ -314,7 +314,71 @@ if file_data[:3500] != expected_data:
     raise SystemExit("fragmented file contents do not match the ABI write/readback payload")
 if file_data[3500:3584] != bytes([0x96]) * 84:
     raise SystemExit("partial-sector growth did not preserve the final sector tail")
-print("FAT32 fragmented chain, mirror high bits, partial-sector data, and both FSInfo copies verified")
+def fat_value(copy: int, cluster: int) -> int:
+    fat_start = VOLUME_START + RESERVED + copy * FAT_SECTORS
+    return struct.unpack_from("<I", image, fat_start * 512 + cluster * 4)[0]
+
+free_clusters = []
+for cluster in range(2, 65_527):
+    primary = fat_value(0, cluster) & 0x0FFFFFFF
+    backup = fat_value(1, cluster) & 0x0FFFFFFF
+    if primary != backup:
+        raise SystemExit(f"FAT mirrors disagree at cluster {cluster} after deletion")
+    if primary == 0:
+        free_clusters.append(cluster)
+if len(free_clusters) != 65_504 or free_clusters[0] != 23:
+    raise SystemExit(f"unexpected free-cluster count/hint after reuse: count={len(free_clusters)} first={free_clusters[:1]}")
+if fat_value(0, 22) & 0x0FFFFFFF != 0x0FFFFFFF or fat_value(1, 22) & 0x0FFFFFFF != 0x0FFFFFFF:
+    raise SystemExit("the replacement file did not reuse deleted cluster 22 in both FAT mirrors")
+if fat_value(0, 23) & 0x0FFFFFFF != 0 or fat_value(1, 23) & 0x0FFFFFFF != 0:
+    raise SystemExit("the other deleted cluster 23 was not reclaimed in both FAT mirrors")
+for lba in (VOLUME_START + 1, VOLUME_START + 7):
+    info = image[lba * 512:(lba + 1) * 512]
+    values = (struct.unpack_from("<I", info, 488)[0], struct.unpack_from("<I", info, 492)[0])
+    if values != (len(free_clusters), free_clusters[0]):
+        raise SystemExit(f"FSInfo at LBA {lba} does not match the FAT: {values!r}")
+
+active_short_names = []
+active_long_names = []
+lfn_records = []
+lfn_offsets = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+for offset in range(0, len(root), 32):
+    record = root[offset:offset + 32]
+    if record[0] == 0:
+        break
+    if record[0] == 0xE5:
+        lfn_records = []
+        continue
+    if record[11] == 0x0F:
+        lfn_records.append(record)
+        continue
+    active_short_names.append(record[:11])
+    if lfn_records:
+        units = []
+        for lfn in sorted(lfn_records, key=lambda item: item[0] & 0x1F):
+            units.extend(struct.unpack_from("<H", lfn, field)[0] for field in lfn_offsets)
+        name_bytes = bytearray()
+        for unit in units:
+            if unit in (0, 0xFFFF):
+                break
+            name_bytes += struct.pack("<H", unit)
+        active_long_names.append(name_bytes.decode("utf-16le"))
+    lfn_records = []
+if b"DELSHORTBIN" in active_short_names or "DELETE-LONG.TXT" in active_long_names:
+    raise SystemExit("a deleted short or long directory entry remains active after cold boot")
+reuse_entries = [root[offset:offset + 32] for offset in range(0, len(root), 32)
+                 if root[offset] not in (0, 0xE5) and root[offset:offset + 11] == b"REUSE   BIN"]
+if len(reuse_entries) != 1:
+    raise SystemExit(f"expected one persisted REUSE.BIN entry, found {len(reuse_entries)}")
+reuse_entry = reuse_entries[0]
+reuse_cluster = (struct.unpack_from("<H", reuse_entry, 20)[0] << 16) | struct.unpack_from("<H", reuse_entry, 26)[0]
+if reuse_cluster != 22 or struct.unpack_from("<I", reuse_entry, 28)[0] != 11:
+    raise SystemExit(f"REUSE.BIN did not persist with the reclaimed cluster and expected length: cluster={reuse_cluster}")
+reuse_data = image[(VOLUME_START + DATA_START + reuse_cluster - 2) * 512:
+                   (VOLUME_START + DATA_START + reuse_cluster - 1) * 512]
+if reuse_data[:11] != b"replacement":
+    raise SystemExit("REUSE.BIN payload does not match after allocating a deleted cluster")
+print("FAT32 fragmented chain, mirrored FAT reclamation, both FSInfo copies, LFN/8.3 deletion persistence, reused cluster, and EOF confidentiality verified")
 PY
 
   SERIAL_SECOND="$BUILD_DIR/fat32-user-abi-second-boot.serial"

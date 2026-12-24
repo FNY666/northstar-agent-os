@@ -44,6 +44,7 @@ struct Entry {
     size: u32,
     attributes: u8,
     short_name: [u8; 11],
+    parent_cluster: u32,
     directory_lba: u32,
     directory_offset: u16,
 }
@@ -592,6 +593,7 @@ impl Volume {
                     size: read_u32(entry, 28),
                     attributes: entry[11],
                     short_name: alias,
+                    parent_cluster: directory,
                     directory_lba: lba,
                     directory_offset: offset,
                 });
@@ -901,7 +903,7 @@ mod tests {
     const FILE_SECOND_CLUSTER: u32 = 5;
     const NESTED_FILE_CLUSTER: u32 = 6;
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct SparseDisk {
         sector_count: u32,
         sectors: BTreeMap<u32, [u8; SECTOR_SIZE]>,
@@ -942,8 +944,8 @@ mod tests {
     struct FaultDisk {
         inner: SparseDisk,
         writes: usize,
-        fail_before: [usize; 4],
-        fail_after: [usize; 4],
+        fail_before: [usize; 64],
+        fail_after: [usize; 64],
     }
 
     impl FaultDisk {
@@ -951,20 +953,20 @@ mod tests {
             Self {
                 inner,
                 writes: 0,
-                fail_before: [usize::MAX; 4],
-                fail_after: [usize::MAX; 4],
+                fail_before: [usize::MAX; 64],
+                fail_after: [usize::MAX; 64],
             }
         }
 
         fn fail_before(&mut self, attempts: &[usize]) {
-            self.fail_before = [usize::MAX; 4];
+            self.fail_before = [usize::MAX; 64];
             for (target, attempt) in self.fail_before.iter_mut().zip(attempts.iter().copied()) {
                 *target = attempt;
             }
         }
 
         fn fail_after(&mut self, attempts: &[usize]) {
-            self.fail_after = [usize::MAX; 4];
+            self.fail_after = [usize::MAX; 64];
             for (target, attempt) in self.fail_after.iter_mut().zip(attempts.iter().copied()) {
                 *target = attempt;
             }
@@ -1507,9 +1509,11 @@ mod tests {
             }
         }
         let last_cluster_lba = DATA_START + 14 - 2;
-        assert!(disk.sectors[&last_cluster_lba][171..]
-            .iter()
-            .all(|byte| *byte == 0xd4));
+        assert!(
+            disk.sectors[&last_cluster_lba][171..]
+                .iter()
+                .all(|byte| *byte == 0xd4)
+        );
         for lba in [1, 7] {
             let fsinfo = disk.sectors[&lba];
             assert_eq!(
@@ -1893,6 +1897,280 @@ mod tests {
         );
         assert_eq!(fault.inner.sectors[&1], original_fsinfo);
         assert_eq!(fault.inner.sectors[&7], original_backup_fsinfo);
+    }
+
+    #[test]
+    fn unlink_removes_lfn_slots_frees_the_complete_chain_updates_fsinfo_and_reuses_clusters() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fat_entry(&mut disk, 0, FILE_SECOND_CLUSTER, 8);
+        set_fat_entry(&mut disk, 0, 8, FAT32_ENTRY_MASK);
+        set_fsinfo(&mut disk, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let volume = Volume::mount(&mut disk).unwrap();
+
+        volume.unlink_file(&mut disk, "文档😀.TXT").unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, "文档😀.TXT"),
+            Err(Error::FileNotFound)
+        );
+        assert_eq!(
+            volume.stat_path(&mut disk, "FILE~1.TXT"),
+            Err(Error::FileNotFound)
+        );
+        let root = disk.sectors[&(DATA_START + ROOT_CLUSTER - 2)];
+        assert_eq!(root[0], 0xe5, "the VFAT long-name slot is deleted");
+        assert_eq!(root[32], 0xe5, "the 8.3 directory slot is deleted");
+        for cluster in [FILE_FIRST_CLUSTER, FILE_SECOND_CLUSTER, 8] {
+            for copy in 0..FAT_COUNT {
+                assert_eq!(
+                    fat_entry_from_disk(&disk, 0, copy, cluster) & FAT32_ENTRY_MASK,
+                    0,
+                    "cluster {cluster} is free in FAT copy {copy}"
+                );
+            }
+        }
+        for lba in [1, 7] {
+            let fsinfo = disk.sectors[&lba];
+            assert_eq!(read_u32(&fsinfo, 488), 65_522);
+            assert_eq!(read_u32(&fsinfo, 492), FILE_FIRST_CLUSTER);
+        }
+
+        volume.create_file(&mut disk, "REUSE.BIN").unwrap();
+        let replacement = vec![0x5a; FILE_CONTENT_LEN];
+        assert_eq!(
+            volume.write_file_at(&mut disk, "REUSE.BIN", 0, &replacement),
+            Ok(replacement.len())
+        );
+        let replacement_entry = volume.resolve_path(&mut disk, "REUSE.BIN").unwrap();
+        assert_eq!(replacement_entry.start_cluster, FILE_FIRST_CLUSTER);
+        assert_eq!(
+            fat_entry_from_disk(&disk, 0, 0, FILE_FIRST_CLUSTER) & FAT32_ENTRY_MASK,
+            FILE_SECOND_CLUSTER
+        );
+        let mut actual = vec![0; replacement.len() + 16];
+        actual[replacement.len()..].fill(0xa5);
+        assert_eq!(
+            volume.read_file(&mut disk, "REUSE.BIN", &mut actual),
+            Ok(replacement.len())
+        );
+        assert_eq!(&actual[..replacement.len()], replacement.as_slice());
+        assert_eq!(&actual[replacement.len()..], &[0xa5; 16]);
+    }
+
+    #[test]
+    fn unlink_accepts_empty_83_files_and_rejects_invalid_targets_without_writes() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let root_lba = DATA_START + ROOT_CLUSTER - 2;
+        let mut root = disk.sectors[&root_lba];
+        root[96..128].copy_from_slice(&dir_entry(b"EMPTY   TXT", 0x20, 0, 0));
+        root[128..160].copy_from_slice(&dir_entry(b"LOCKED  TXT", 0x21, 0, 0));
+        disk.sectors.insert(root_lba, root);
+        let volume = Volume::mount(&mut disk).unwrap();
+        let before = disk.sectors.clone();
+
+        assert_eq!(
+            volume.unlink_file(&mut disk, "NESTED~1"),
+            Err(Error::IsDirectory)
+        );
+        assert_eq!(
+            volume.unlink_file(&mut disk, "LOCKED.TXT"),
+            Err(Error::ReadOnly)
+        );
+        assert_eq!(
+            volume.unlink_file(&mut disk, "MISSING.TXT"),
+            Err(Error::FileNotFound)
+        );
+        assert_eq!(disk.sectors, before);
+
+        volume.unlink_file(&mut disk, "EMPTY.TXT").unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, "EMPTY.TXT"),
+            Err(Error::FileNotFound)
+        );
+        assert_eq!(
+            fat_entry_from_disk(&disk, 0, 0, FILE_FIRST_CLUSTER) & FAT32_ENTRY_MASK,
+            FILE_SECOND_CLUSTER
+        );
+    }
+
+    #[test]
+    fn unlink_rejects_corrupt_chains_before_any_directory_fat_or_fsinfo_write() {
+        let cases = [
+            (0, Error::FreeCluster),
+            (FAT32_BAD_CLUSTER, Error::BadCluster),
+            (FAT32_RESERVED_MIN, Error::ReservedCluster),
+            (CLUSTERS + 2, Error::ClusterOutOfRange),
+            (FILE_FIRST_CLUSTER, Error::ClusterLoop),
+            (FAT32_ENTRY_MASK, Error::ChainTooShort),
+        ];
+        for (next, expected) in cases {
+            let mut disk = format_disk(0, TOTAL_SECTORS);
+            set_fsinfo(&mut disk, 0, 65_520, 7);
+            set_fsinfo_at(&mut disk, 7, 65_520, 7);
+            set_fat_entry(&mut disk, 0, FILE_FIRST_CLUSTER, next);
+            let original = disk.sectors.clone();
+            let volume = Volume::mount(&mut disk).unwrap();
+            assert_eq!(
+                volume.unlink_file(&mut disk, "文档😀.TXT"),
+                Err(expected),
+                "unexpected result for next FAT value 0x{next:08x}"
+            );
+            assert_eq!(disk.sectors, original, "chain failure mutated the image");
+        }
+
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fat_entry(&mut disk, 0, FILE_SECOND_CLUSTER, FILE_FIRST_CLUSTER);
+        let original = disk.sectors.clone();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(
+            volume.unlink_file(&mut disk, "文档😀.TXT"),
+            Err(Error::ClusterLoop)
+        );
+        assert_eq!(disk.sectors, original);
+
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fat_entry_copy(&mut disk, 0, 1, FILE_FIRST_CLUSTER, FAT32_EOC_MIN);
+        let original = disk.sectors.clone();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(
+            volume.unlink_file(&mut disk, "文档😀.TXT"),
+            Err(Error::InvalidFatTable)
+        );
+        assert_eq!(disk.sectors, original);
+    }
+
+    #[test]
+    fn unlink_rejects_direct_and_fat_predecessor_cross_links_without_writes() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let root_lba = DATA_START + ROOT_CLUSTER - 2;
+        let mut root = disk.sectors[&root_lba];
+        root[96..128].copy_from_slice(&dir_entry(b"DUPLICATE  ", 0x20, FILE_FIRST_CLUSTER, 1));
+        disk.sectors.insert(root_lba, root);
+        let original = disk.sectors.clone();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(
+            volume.unlink_file(&mut disk, "文档😀.TXT"),
+            Err(Error::CrossLinked)
+        );
+        assert_eq!(disk.sectors, original);
+
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fat_entry(&mut disk, 0, 8, FILE_FIRST_CLUSTER);
+        let original = disk.sectors.clone();
+        let volume = Volume::mount(&mut disk).unwrap();
+        assert_eq!(
+            volume.unlink_file(&mut disk, "文档😀.TXT"),
+            Err(Error::CrossLinked)
+        );
+        assert_eq!(disk.sectors, original);
+    }
+
+    #[test]
+    fn unlink_updates_a_valid_backup_fsinfo_without_touching_an_invalid_primary() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let invalid_primary = [0xa5; SECTOR_SIZE];
+        disk.sectors.insert(1, invalid_primary);
+        set_fsinfo_at(&mut disk, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let volume = Volume::mount(&mut disk).unwrap();
+
+        volume.unlink_file(&mut disk, "FILE~1.TXT").unwrap();
+
+        assert_eq!(disk.sectors[&1], invalid_primary);
+        let backup = disk.sectors[&7];
+        assert_eq!(read_u32(&backup, 488), 65_522);
+        assert_eq!(read_u32(&backup, 492), FILE_FIRST_CLUSTER);
+    }
+
+    #[test]
+    fn unlink_on_a_full_root_directory_reuses_deleted_slots() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let root_lba = DATA_START + ROOT_CLUSTER - 2;
+        let mut root = disk.sectors[&root_lba];
+        for slot in 3..SECTOR_SIZE / 32 {
+            let mut alias = [b' '; 11];
+            let base = format!("F{:07}", slot);
+            alias[..8].copy_from_slice(base.as_bytes());
+            alias[8..].copy_from_slice(b"TXT");
+            let offset = slot * 32;
+            root[offset..offset + 32].copy_from_slice(&dir_entry(&alias, 0x20, 0, 0));
+        }
+        disk.sectors.insert(root_lba, root);
+        let volume = Volume::mount(&mut disk).unwrap();
+
+        volume.unlink_file(&mut disk, "文档😀.TXT").unwrap();
+        assert_eq!(
+            volume.stat_path(&mut disk, "文档😀.TXT"),
+            Err(Error::FileNotFound)
+        );
+        volume.create_file(&mut disk, "REUSED.TXT").unwrap();
+        assert_eq!(volume.stat_path(&mut disk, "REUSED.TXT").unwrap().size, 0);
+        let root = disk.sectors[&root_lba];
+        assert_eq!(&root[..11], b"REUSED  TXT");
+        assert_eq!(root[32], 0xe5, "the deleted short alias stays deleted");
+    }
+
+    #[test]
+    fn unlink_rolls_back_each_directory_fat_and_fsinfo_write_failure() {
+        let mut base = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut base, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut base, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let original = base.sectors.clone();
+
+        for after in [false, true] {
+            for failure in 1..=7 {
+                let mut fault = FaultDisk::new(base.clone());
+                if after {
+                    fault.fail_after(&[failure]);
+                } else {
+                    fault.fail_before(&[failure]);
+                }
+                let volume = Volume::mount(&mut fault).unwrap();
+                assert!(
+                    volume.unlink_file(&mut fault, "文档😀.TXT").is_err(),
+                    "write {failure} should be injected (after={after})"
+                );
+                assert_eq!(
+                    fault.inner.sectors, original,
+                    "failed unlink did not restore write {failure} (after={after})"
+                );
+                assert_eq!(
+                    volume.stat_path(&mut fault, "文档😀.TXT").unwrap().size,
+                    FILE_CONTENT_LEN as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unlink_keeps_the_name_hidden_when_fat_rollback_cannot_be_verified() {
+        let mut base = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut base, 0, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut base, 7, FAT32_FSINFO_UNKNOWN, FAT32_FSINFO_UNKNOWN);
+        let mut fault = FaultDisk::new(base);
+        fault.fail_after(&[2]);
+        let rollback_failures: Vec<usize> = (3..=20).collect();
+        fault.fail_before(&rollback_failures);
+        let volume = Volume::mount(&mut fault).unwrap();
+
+        assert_eq!(
+            volume.unlink_file(&mut fault, "文档😀.TXT"),
+            Err(Error::PartialCopy)
+        );
+        assert_eq!(
+            volume.stat_path(&mut fault, "文档😀.TXT"),
+            Err(Error::FileNotFound)
+        );
+        let root = fault.inner.sectors[&(DATA_START + ROOT_CLUSTER - 2)];
+        assert_eq!(root[0], 0xe5);
+        assert_eq!(root[32], 0xe5);
+        assert_eq!(
+            fat_entry_from_disk(&fault.inner, 0, 0, FILE_FIRST_CLUSTER) & FAT32_ENTRY_MASK,
+            0
+        );
+        assert_eq!(
+            fat_entry_from_disk(&fault.inner, 0, 1, FILE_FIRST_CLUSTER) & FAT32_ENTRY_MASK,
+            FILE_SECOND_CLUSTER
+        );
     }
 
     #[test]
