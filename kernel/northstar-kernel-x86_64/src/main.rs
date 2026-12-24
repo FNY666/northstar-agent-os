@@ -1069,7 +1069,7 @@ fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
                     serial_write(b"\x08 \x08");
                 }
             }
-            0x20..=0x7e => {
+            0x20..=0x7e | 0x80..=0xff => {
                 if length < capacity {
                     scratch[length] = byte;
                     length += 1;

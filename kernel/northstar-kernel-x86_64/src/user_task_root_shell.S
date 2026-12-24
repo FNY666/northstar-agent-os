@@ -1400,12 +1400,12 @@ rm_recursive:
 
 check_mv_prefix:
     cmpq $2, %r12
-    jb unknown_command
+    jb check_rename_prefix
     leaq input_buffer(%rip), %rdi
     leaq mv_literal(%rip), %rsi
     movq $2, %rcx
     repe cmpsb
-    jne unknown_command
+    jne check_rename_prefix
     cmpq $2, %r12
     je mv_usage
     cmpb $' ', input_buffer+2(%rip)
@@ -1443,6 +1443,150 @@ check_mv_prefix:
     testq %rax, %rax
     jz mv_success
     jmp fileop_failed
+
+check_rename_prefix:
+    cmpq $6, %r12
+    jb unknown_command
+    leaq input_buffer(%rip), %rdi
+    leaq rename_literal(%rip), %rsi
+    movq $6, %rcx
+    repe cmpsb
+    jne unknown_command
+    cmpq $6, %r12
+    je rename_usage
+    cmpb $' ', input_buffer+6(%rip)
+    jne unknown_command
+    cmpq $10, %r12
+    jb rename_usage
+    leaq input_buffer+7(%rip), %r13
+    leaq input_buffer(%rip), %rbx
+    addq %r12, %rbx
+    cmpb $'"', (%r13)
+    je rename_quoted_source
+rename_unquoted_source:
+    movq %r13, %rdi
+    movq %rbx, %rcx
+    subq %r13, %rcx
+    movb $' ', %al
+    repne scasb
+    jne rename_usage
+    leaq -1(%rdi), %rax
+    cmpq %r13, %rax
+    je rename_usage
+    movb $0, (%rax)
+    movq %rdi, %r15
+    jmp rename_skip_source_spaces
+rename_quoted_source:
+    incq %r13
+    movq %rbx, %rcx
+    subq %r13, %rcx
+    movq %r13, %rdi
+    movb $'"', %al
+    repne scasb
+    jne rename_usage
+    leaq -1(%rdi), %rax
+    cmpq %r13, %rax
+    je rename_usage
+    movb $0, (%rax)
+    cmpq %rbx, %rdi
+    jae rename_usage
+    cmpb $' ', (%rdi)
+    jne rename_usage
+    movq %rdi, %r15
+    incq %r15
+rename_skip_source_spaces:
+    cmpq %rbx, %r15
+    jae rename_usage
+    cmpb $' ', (%r15)
+    jne rename_parse_target
+    incq %r15
+    jmp rename_skip_source_spaces
+rename_parse_target:
+    cmpb $'"', (%r15)
+    je rename_quoted_target
+    movq %r15, %rdi
+    movq %rbx, %rcx
+    subq %r15, %rcx
+    movb $' ', %al
+    repne scasb
+    jne rename_invoke
+    jmp rename_usage
+rename_quoted_target:
+    incq %r15
+    movq %rbx, %rcx
+    subq %r15, %rcx
+    movq %r15, %rdi
+    movb $'"', %al
+    repne scasb
+    jne rename_usage
+    leaq -1(%rdi), %rax
+    cmpq %r15, %rax
+    je rename_usage
+    movb $0, (%rax)
+rename_check_target_tail:
+    cmpq %rbx, %rdi
+    jae rename_invoke
+    cmpb $' ', (%rdi)
+    jne rename_usage
+    incq %rdi
+    jmp rename_check_target_tail
+rename_invoke:
+    movq $68, %rax
+    movq %r13, %rdi
+    movq %r15, %rsi
+    int $0x80
+    testq %rax, %rax
+    jz rename_success
+    jmp rename_failed
+rename_success:
+    jmp mv_success
+rename_usage:
+    leaq rename_usage_text(%rip), %rdi
+    movq $rename_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rename_failed:
+    cmpq $-2, %rax
+    je file_not_found
+    cmpq $-17, %rax
+    je fileop_exists
+    cmpq $-22, %rax
+    je rename_invalid_path
+    cmpq $-36, %rax
+    je rename_path_too_long
+    cmpq $-13, %rax
+    je rename_denied
+    cmpq $-20, %rax
+    je fileop_not_directory
+    cmpq $-21, %rax
+    je fileop_is_directory
+    cmpq $-39, %rax
+    je fileop_not_empty
+    cmpq $-40, %rax
+    je fileop_directory_cycle
+    cmpq $-16, %rax
+    je fileop_busy
+    cmpq $-28, %rax
+    je fileop_no_space
+    leaq rename_error_text(%rip), %rdi
+    movq $rename_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rename_invalid_path:
+    leaq rename_invalid_path_text(%rip), %rdi
+    movq $rename_invalid_path_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rename_path_too_long:
+    leaq rename_path_too_long_text(%rip), %rdi
+    movq $rename_path_too_long_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rename_denied:
+    leaq rename_denied_text(%rip), %rdi
+    movq $rename_denied_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 
 chmod_success:
     cmpq $0, %rsi
@@ -2290,6 +2434,8 @@ rm_literal:
     .ascii "rm"
 mv_literal:
     .ascii "mv"
+rename_literal:
+    .ascii "rename"
 truncate_literal:
     .ascii "truncate"
 chmod_literal:
@@ -2297,7 +2443,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], http-serve, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, rename SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], http-serve, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
 .set help_text_command_len, .-help_text
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
@@ -2324,6 +2470,7 @@ help_text_rest_4:
 .set help_text_rest_4_len, .-help_text_rest_4
 help_text_rest_5:
     .ascii "rm -r, rmdir and mv accept ASCII LFN/8.3 directory paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files or directories without overwriting.\r\n"
+    .ascii "rename moves FAT32 UTF-8 LFN/8.3 files or directories without overwriting; quote either path to preserve spaces. Serial-console input accepts UTF-8; lines remain limited to 640 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 directory entries (ASCII LFN/8.3 path defaults to the current directory; directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
     .ascii "df reports allocatable FAT16 data bytes and free clusters after checking all FAT copies.\r\n"
     .ascii "run PATH.ELF [ARGS] launches an ELF; ARGS is one unparsed byte string of up to 128 bytes, passed in RDI/RSI to the child entry.\r\n"
@@ -2480,6 +2627,21 @@ rmdir_usage_text:
 mv_usage_text:
     .ascii "usage: mv SRC DST (file or directory; no overwrite)\r\n"
 .set mv_usage_text_len, .-mv_usage_text
+rename_usage_text:
+    .ascii "usage: rename SRC DST (FAT32 UTF-8 LFN/8.3 paths; quote names with spaces; no overwrite)\r\n"
+.set rename_usage_text_len, .-rename_usage_text
+rename_error_text:
+    .ascii "error: FAT32 rename failed; check the volume and retry\r\n"
+.set rename_error_text_len, .-rename_error_text
+rename_invalid_path_text:
+    .ascii "error: invalid FAT32 path; root and dot entries cannot be moved\r\n"
+.set rename_invalid_path_text_len, .-rename_invalid_path_text
+rename_path_too_long_text:
+    .ascii "error: FAT32 path exceeds the rename limit\r\n"
+.set rename_path_too_long_text_len, .-rename_path_too_long_text
+rename_denied_text:
+    .ascii "error: FAT32 rename requires OS_ROOT\r\n"
+.set rename_denied_text_len, .-rename_denied_text
 fileop_exists_text:
     .ascii "error: path already exists (moves do not overwrite)\r\n"
 .set fileop_exists_text_len, .-fileop_exists_text

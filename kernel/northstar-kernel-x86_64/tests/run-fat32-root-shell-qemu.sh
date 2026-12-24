@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-fat32-root-shell.XXXXXX")
+QEMU=${QEMU:-qemu-system-x86_64}
+trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
+for tool in "$QEMU" python3; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    echo "required FAT32 root-shell test tool not found: $tool" >&2
+    exit 1
+  }
+done
+unset NORTHSTAR_USER_ELF NORTHSTAR_COMPAT_BUILD NORTHSTAR_FAT16_BOOT \
+  NORTHSTAR_ATA_PIO_TEST NORTHSTAR_TIMER_PREEMPTION_TEST NORTHSTAR_IDLE_TASK_TEST \
+  NORTHSTAR_PROCESS_LIFECYCLE_TEST NORTHSTAR_USER_FAULT_TEST \
+  NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO \
+  NORTHSTAR_KERNEL_EXCEPTION_TEST NORTHSTAR_FRAME_ALLOCATOR_TEST NORTHSTAR_HIGH_FRAME_TEST \
+  NORTHSTAR_DEMAND_PAGING_TEST NORTHSTAR_BRK_TEST NORTHSTAR_FAT16_TEST \
+  NORTHSTAR_FAT16_USER_ABI_TEST NORTHSTAR_FAT16_PROCESS_TEST \
+  NORTHSTAR_SERIAL_SHELL NORTHSTAR_SERIAL_SHELL_TEST NORTHSTAR_FAT32_USER_ABI_TEST \
+  NORTHSTAR_FAT32_TEST NORTHSTAR_SERIAL_CONSOLE || true
+if ! NORTHSTAR_SERIAL_CONSOLE=1 NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/build" \
+  sh "$ROOT/build.sh" >"$BUILD_DIR/build.log" 2>&1; then
+  cat "$BUILD_DIR/build.log" >&2
+  exit 1
+fi
+cat "$BUILD_DIR/build.log"
+python3 "$ROOT/tests/fat32_root_shell_qemu.py" \
+  --qemu "$QEMU" \
+  --floppy "$BUILD_DIR/build/northstar-kernel.img" \
+  --fat16-root "$BUILD_DIR/build/northstar-fat16-root.img" \
+  --work-dir "$BUILD_DIR"
