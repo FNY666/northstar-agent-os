@@ -80,6 +80,8 @@ fn main() {
     }
     let fat16_user_abi_test =
         env::var("NORTHSTAR_FAT16_USER_ABI_TEST").ok().as_deref() == Some("1");
+    let fat32_user_abi_test =
+        env::var("NORTHSTAR_FAT32_USER_ABI_TEST").ok().as_deref() == Some("1");
     let fat16_process_test = env::var("NORTHSTAR_FAT16_PROCESS_TEST").ok().as_deref() == Some("1");
     let serial_shell_test = env::var("NORTHSTAR_SERIAL_SHELL_TEST").ok().as_deref() == Some("1");
     let serial_console_value = env::var("NORTHSTAR_SERIAL_CONSOLE").ok();
@@ -132,6 +134,7 @@ fn main() {
         || fat16_test.is_some()
         || fat32_test
         || fat16_user_abi_test
+        || fat32_user_abi_test
         || fat16_process_test
         || udp_user_api_test;
     if bios_large_kernel_test && (compat_build || runtime_test_build) {
@@ -150,16 +153,27 @@ fn main() {
     if fat16_user_abi_test && fat16_test.is_some() {
         panic!("NORTHSTAR_FAT16_USER_ABI_TEST cannot be combined with NORTHSTAR_FAT16_TEST");
     }
+    if fat32_user_abi_test
+        && (fat32_test || fat16_user_abi_test || fat16_test.is_some() || fat16_process_test)
+    {
+        panic!("NORTHSTAR_FAT32_USER_ABI_TEST cannot be combined with another FAT filesystem or process test mode");
+    }
     if fat16_process_test && (fat16_test.is_some() || fat16_user_abi_test) {
         panic!("NORTHSTAR_FAT16_PROCESS_TEST cannot be combined with another FAT16 test mode");
     }
-    if serial_shell && (fat16_test.is_some() || fat16_user_abi_test || fat16_process_test) {
+    if serial_shell
+        && (fat16_test.is_some()
+            || fat16_user_abi_test
+            || fat32_user_abi_test
+            || fat16_process_test)
+    {
         panic!("NORTHSTAR_SERIAL_SHELL cannot be combined with another FAT16 test mode");
     }
     let fat16_boot = !compat_build
         && (env::var("NORTHSTAR_FAT16_BOOT").ok().as_deref() == Some("1")
             || fat16_test.is_some()
             || fat16_user_abi_test
+            || fat32_user_abi_test
             || fat16_process_test
             || serial_shell);
     if bios_large_kernel_test && (!fat16_boot || !serial_shell) {
@@ -199,7 +213,8 @@ fn main() {
         e1000_test,
         ata_pio_test.is_some(),
         fat32_test,
-        fat16_boot,
+        fat32_user_abi_test,
+        fat16_boot && !fat32_user_abi_test,
     ]
     .into_iter()
     .filter(|enabled| *enabled)
@@ -211,6 +226,8 @@ fn main() {
     let boot_source = manifest.join("src/boot.S");
     let user_source = manifest.join(if tcp_user_api_test {
         "src/user_tasks_tcp_api.S"
+    } else if fat32_user_abi_test {
+        "src/user_tasks_fat32_abi.S"
     } else if fat16_user_abi_test {
         "src/user_tasks_fat16_abi.S"
     } else if fat16_process_test {
@@ -306,6 +323,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT32_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_USER_ABI_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT32_USER_ABI_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_PROCESS_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_SERIAL_SHELL");
@@ -331,6 +349,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat32_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_user_abi_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_fat32_user_abi_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_process_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_shell)");
     println!("cargo:rustc-check-cfg=cfg(northstar_serial_console)");
@@ -402,6 +421,9 @@ fn main() {
     }
     if fat16_user_abi_test {
         println!("cargo:rustc-cfg=northstar_fat16_user_abi_test");
+    }
+    if fat32_user_abi_test {
+        println!("cargo:rustc-cfg=northstar_fat32_user_abi_test");
     }
     if fat16_process_test {
         println!("cargo:rustc-cfg=northstar_fat16_process_test");

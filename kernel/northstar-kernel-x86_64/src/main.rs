@@ -61,6 +61,8 @@ use ata_pio::{AtaError, DeviceInfo};
 #[allow(dead_code)]
 mod fat16;
 #[cfg(northstar_fat16_boot)]
+mod fat32_user_abi;
+#[cfg(northstar_fat16_boot)]
 mod file_abi;
 #[cfg(northstar_fat16_boot)]
 use file_abi::{FileTable, TableError, MAX_OPEN_FILES, MAX_READ_BYTES, MAX_WRITE_BYTES};
@@ -85,9 +87,9 @@ const _: () = assert!(USER_STACK_PAGE - USER_STACK_GUARD_PAGE == PAGE_SIZE as u6
 const _: () = assert!(USER_STACK_GUARD_PAGE - USER_PRIVATE_PAGE == PAGE_SIZE as u64);
 const _: () = assert!(USER_HEAP_END == USER_PRIVATE_PAGE);
 const _: () = assert!(USER_ELF_WINDOW_END == USER_HEAP_START);
-#[cfg(northstar_fat16_boot)]
+#[cfg(all(northstar_fat16_boot, not(northstar_fat32_user_abi_test)))]
 const USER_ELF_PHYS_BASE: u64 = 0x0040_0000;
-#[cfg(not(northstar_fat16_boot))]
+#[cfg(any(not(northstar_fat16_boot), northstar_fat32_user_abi_test))]
 const USER_ELF_PHYS_BASE: u64 = 0x0008_0000;
 const USER_ELF_MAX_BYTES: usize = 120 * 512;
 #[cfg(northstar_fat16_boot)]
@@ -118,7 +120,7 @@ const MAX_TASK_OWNED_FRAMES: usize = MAX_ELF_PAGES
 const FRAME_TEST_POOL_FRAMES: usize = 24;
 #[cfg(northstar_high_frame_test)]
 const HIGH_FRAME_TEST_LOW_END: u64 = 0x0400_0000;
-#[cfg(not(northstar_fat16_boot))]
+#[cfg(any(not(northstar_fat16_boot), northstar_fat32_user_abi_test))]
 const BOOT_ELF_SIZE_ADDR: u64 = 0x0600;
 const KERNEL_CODE_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u64 = 0x23;
@@ -161,6 +163,12 @@ const SYS_FS_STAT: u64 = 56;
 const SYS_FS_PREAD: u64 = 57;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_PWRITE: u64 = 58;
+#[cfg(northstar_fat16_boot)]
+const SYS_FAT32_STAT: u64 = fat32_user_abi::SYS_FAT32_STAT;
+#[cfg(northstar_fat16_boot)]
+const SYS_FAT32_PREAD: u64 = fat32_user_abi::SYS_FAT32_PREAD;
+#[cfg(northstar_fat16_boot)]
+const SYS_FAT32_READDIR_UNICODE: u64 = fat32_user_abi::SYS_FAT32_READDIR_UNICODE;
 #[cfg(northstar_fat16_boot)]
 const SYS_PROCESS_SPAWN: u64 = 13;
 #[cfg(northstar_fat16_boot)]
@@ -2191,7 +2199,7 @@ fn load_external_user_elf(elf_bytes: &[u8]) -> Result<LoadedImage, ElfError> {
     }
 }
 
-#[cfg(not(northstar_fat16_boot))]
+#[cfg(any(not(northstar_fat16_boot), northstar_fat32_user_abi_test))]
 fn boot_user_elf_bytes() -> Option<&'static [u8]> {
     let size = unsafe { (BOOT_ELF_SIZE_ADDR as *const u32).read_unaligned() as usize };
     if size == 0 || size > USER_ELF_MAX_BYTES {
@@ -2268,7 +2276,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-#[cfg(northstar_fat16_boot)]
+#[cfg(all(northstar_fat16_boot, not(northstar_fat32_user_abi_test)))]
 fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<AtaError>> {
     let info = initialize_ata_primary_master().map_err(fat16::Error::Device)?;
     unsafe { addr_of_mut!(FAT16_DEVICE_SECTORS).write(info.sector_count) };
@@ -2472,6 +2480,39 @@ fn run_fat32_boot_test() -> ! {
 
     serial_write(b"NORTHSTAR_FAT32_QEMU_OK start_lba=2048 root_cluster=7 unicode_path=1 directory_pagination=1 nested_lookup=1 cross_cluster_read=1 readonly=1\r\n");
     exit_qemu(0x10)
+}
+
+#[cfg(northstar_fat32_user_abi_test)]
+fn prepare_fat32_user_abi_test() {
+    let info = match initialize_ata_primary_master() {
+        Ok(info) => info,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_USER_ABI_FAIL reason=ata_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    unsafe { addr_of_mut!(FAT16_DEVICE_SECTORS).write(info.sector_count) };
+    let mut device = AtaFatDisk {
+        sector_count: info.sector_count,
+    };
+    let volume = match fat16::fat32::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_FAT32_USER_ABI_FAIL reason=mount_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+    };
+    if volume.volume_start() != 2048 || volume.root_cluster() != 7 {
+        serial_write(b"NORTHSTAR_FAT32_USER_ABI_FAIL reason=volume_identity\r\n");
+        exit_qemu(0x14);
+    }
+    serial_write(
+        b"NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 readonly=1\r\n",
+    );
 }
 
 #[cfg(northstar_fat16_boot)]
@@ -3672,10 +3713,20 @@ fn handle_fs_readdir_unicode(
     let page = volume
         .list_directory_unicode_page(&mut device, path, cursor, &mut entries[..requested])
         .map_err(fat16_error_code)?;
-    let byte_length = page.count * size_of::<fat16::UnicodeLongDirectoryEntry>();
-    let bytes = unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), byte_length) };
-    if !copy_to_user(index, output_address, bytes) {
-        return Err(ABI_BAD_ADDRESS);
+    let record_size = size_of::<fat16::UnicodeLongDirectoryEntry>();
+    let mut serialized = [0u8; size_of::<fat16::UnicodeLongDirectoryEntry>()];
+    for (entry_index, entry) in entries[..page.count].iter().enumerate() {
+        if !fat32_user_abi::serialize_unicode_directory_entry(entry, &mut serialized) {
+            return Err(ABI_IO_ERROR);
+        }
+        let offset = entry_index
+            .checked_mul(record_size)
+            .ok_or(ABI_BAD_ADDRESS)?;
+        let offset = u64::try_from(offset).map_err(|_| ABI_BAD_ADDRESS)?;
+        let destination = output_address.checked_add(offset).ok_or(ABI_BAD_ADDRESS)?;
+        if !copy_to_user(index, destination, &serialized) {
+            return Err(ABI_BAD_ADDRESS);
+        }
     }
     Ok((page.count as i64, page.next_cursor as u64))
 }
@@ -3720,6 +3771,146 @@ fn handle_fs_stat(index: usize, path_address: u64, output_address: u64) -> i64 {
         return ABI_BAD_ADDRESS;
     }
     0
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fat32_stat(index: usize, path_address: u64, output_address: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    let output_length = size_of::<fat16::DirectoryEntry>();
+    if !user_range_is_accessible(index, output_address, output_length, true) {
+        return ABI_BAD_ADDRESS;
+    }
+    let (path_bytes, path_len) = match read_user_directory_path(index, path_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::fat32::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let metadata = match volume.stat_path(&mut device, path) {
+        Ok(metadata) => metadata,
+        Err(error) => return fat16_error_code(error),
+    };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&metadata as *const fat16::DirectoryEntry).cast::<u8>(),
+            output_length,
+        )
+    };
+    if !copy_to_user(index, output_address, bytes) {
+        return ABI_BAD_ADDRESS;
+    }
+    0
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fat32_pread(
+    index: usize,
+    path_address: u64,
+    requested_offset: u64,
+    output_address: u64,
+    requested: u64,
+) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    let Some(count) = fat32_user_abi::checked_read_length(requested) else {
+        return ABI_READ_TOO_LARGE;
+    };
+    let Ok(offset) = usize::try_from(requested_offset) else {
+        return ABI_INVALID_ARGUMENT;
+    };
+    if !user_range_is_accessible(index, output_address, count, true) {
+        return ABI_BAD_ADDRESS;
+    }
+    let (path_bytes, path_len) = match read_user_path(index, path_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::fat32::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let scratch = unsafe { &mut *addr_of_mut!(FAT16_READ_SCRATCH) };
+    let amount = match volume.read_file_at(&mut device, path, offset, &mut scratch[..count]) {
+        Ok(amount) => amount,
+        Err(error) => return fat16_error_code(error),
+    };
+    if !copy_to_user(index, output_address, &scratch[..amount]) {
+        return ABI_BAD_ADDRESS;
+    }
+    amount as i64
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fat32_readdir_unicode(
+    index: usize,
+    path_address: u64,
+    output_address: u64,
+    requested: u64,
+    cursor: u64,
+) -> Result<(i64, u64), i64> {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return Err(ABI_NOT_WRITABLE);
+    }
+    let (requested, cursor, output_length) = fat32_user_abi::checked_directory_request(
+        requested,
+        cursor,
+        size_of::<fat16::UnicodeLongDirectoryEntry>(),
+    )
+    .ok_or(ABI_READ_TOO_LARGE)?;
+    if !user_range_is_accessible(index, output_address, output_length, true) {
+        return Err(ABI_BAD_ADDRESS);
+    }
+    let (path_bytes, path_len) = read_user_directory_path(index, path_address)?;
+    let path = core::str::from_utf8(&path_bytes[..path_len]).map_err(|_| ABI_INVALID_ARGUMENT)?;
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return Err(ABI_IO_ERROR);
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = fat16::fat32::Volume::mount(&mut device).map_err(fat16_error_code)?;
+    let entries = unsafe { &mut *addr_of_mut!(FAT16_UNICODE_DIRECTORY_LIST_SCRATCH) };
+    let page = volume
+        .list_directory_unicode_page(&mut device, path, cursor, &mut entries[..requested])
+        .map_err(fat16_error_code)?;
+    let record_size = size_of::<fat16::UnicodeLongDirectoryEntry>();
+    let mut serialized = [0u8; size_of::<fat16::UnicodeLongDirectoryEntry>()];
+    for (entry_index, entry) in entries[..page.count].iter().enumerate() {
+        if !fat32_user_abi::serialize_unicode_directory_entry(entry, &mut serialized) {
+            return Err(ABI_IO_ERROR);
+        }
+        let offset = entry_index
+            .checked_mul(record_size)
+            .ok_or(ABI_BAD_ADDRESS)?;
+        let offset = u64::try_from(offset).map_err(|_| ABI_BAD_ADDRESS)?;
+        let destination = output_address.checked_add(offset).ok_or(ABI_BAD_ADDRESS)?;
+        if !copy_to_user(index, destination, &serialized) {
+            return Err(ABI_BAD_ADDRESS);
+        }
+    }
+    Ok((page.count as i64, page.next_cursor as u64))
 }
 
 #[cfg(northstar_fat16_boot)]
@@ -7211,6 +7402,28 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_FAT32_STAT => {
+            frame.rax = handle_fat32_stat(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FAT32_PREAD => {
+            frame.rax =
+                handle_fat32_pread(index, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FAT32_READDIR_UNICODE => {
+            match handle_fat32_readdir_unicode(index, frame.rdi, frame.rsi, frame.rdx, frame.rcx) {
+                Ok((count, next_cursor)) => {
+                    frame.rax = count as u64;
+                    frame.rcx = next_cursor;
+                }
+                Err(error) => frame.rax = error as u64,
+            }
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_FS_LIST => {
             frame.rax = handle_fs_list(index, frame.rdi, frame.rsi) as u64;
             frame as *mut TrapFrame
@@ -8286,6 +8499,76 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_fat32_user_abi_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let root_task = runtime_task(0).task_id;
+    let untrusted_task = runtime_task(1).task_id;
+    let root_completed = kernel.task_record(root_task).is_some_and(|task| {
+        task.principal_id == ROOT_PRINCIPAL_ID
+            && task.state == TaskState::Exited
+            && task.exit_code == Some(0)
+    });
+    let root_record = kernel.task_record(root_task);
+    let root_principal = root_record.map_or(u32::MAX, |task| task.principal_id.get());
+    let root_state = root_record.map_or(u32::MAX, |task| match task.state {
+        TaskState::Ready => 0,
+        TaskState::Running => 1,
+        TaskState::Blocked => 2,
+        TaskState::Exited => 3,
+        TaskState::Terminated => 4,
+        TaskState::Faulted => 5,
+    });
+    let root_exit_code = root_record.and_then(|task| task.exit_code).unwrap_or(-1);
+    let untrusted_completed = kernel
+        .task_record(untrusted_task)
+        .is_some_and(|task| task.state == TaskState::Exited && task.exit_code == Some(0));
+    let untrusted_exit_code = kernel
+        .task_record(untrusted_task)
+        .and_then(|task| task.exit_code)
+        .unwrap_or(-1);
+    let untrusted_record = kernel.task_record(untrusted_task);
+    let untrusted_principal = untrusted_record.map_or(u32::MAX, |task| task.principal_id.get());
+    let untrusted_state = untrusted_record.map_or(u32::MAX, |task| match task.state {
+        TaskState::Ready => 0,
+        TaskState::Running => 1,
+        TaskState::Blocked => 2,
+        TaskState::Exited => 3,
+        TaskState::Terminated => 4,
+        TaskState::Faulted => 5,
+    });
+    let no_unexpected_fault = !unsafe { addr_of!(OBSERVED_USER_FAULT).read() };
+    if root_completed && untrusted_completed && no_unexpected_fault {
+        serial_write(b"NORTHSTAR_FAT32_USER_ABI_KERNEL_OK root_exit=0 untrusted_exit=0 root_authorized=1 untrusted_denied=1 fault=0\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_FAT32_USER_ABI_KERNEL_FAIL root_exit=");
+    serial_write_byte(if root_completed { b'1' } else { b'0' });
+    serial_write(b" untrusted_exit=");
+    serial_write_byte(if untrusted_completed { b'1' } else { b'0' });
+    serial_write(b" untrusted_code=");
+    serial_write_u32(untrusted_exit_code as u32);
+    serial_write(b" untrusted_id=");
+    serial_write_u32(untrusted_task.get());
+    serial_write(b" untrusted_principal=");
+    serial_write_u32(untrusted_principal);
+    serial_write(b" untrusted_state=");
+    serial_write_u32(untrusted_state);
+    serial_write(b" root_id=");
+    serial_write_u32(root_task.get());
+    serial_write(b" root_principal=");
+    serial_write_u32(root_principal);
+    serial_write(b" root_state=");
+    serial_write_u32(root_state);
+    serial_write(b" root_code=");
+    serial_write_u32(root_exit_code as u32);
+    serial_write(b" unexpected_fault=");
+    serial_write_byte(if no_unexpected_fault { b'0' } else { b'1' });
+    serial_write(b"\r\n");
+    exit_qemu(0x11)
+}
+
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_idle_task_test),
@@ -8294,7 +8577,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     not(northstar_elf_page_permissions_test),
     not(northstar_fat16_process_test),
     not(northstar_tcp_user_api_test),
-    not(northstar_udp_user_api_test)
+    not(northstar_udp_user_api_test),
+    not(northstar_fat32_user_abi_test)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -9165,12 +9449,15 @@ extern "C" fn kernel_main() -> ! {
     }
     #[cfg(northstar_high_frame_test)]
     drain_legacy_low_frames();
+    #[cfg(northstar_fat32_user_abi_test)]
+    prepare_fat32_user_abi_test();
     let mut kernel = unsafe { Kernel::boot_in_place(&mut *addr_of_mut!(KERNEL)) };
     let root_principal = ROOT_PRINCIPAL_ID.get();
     let root_task = kernel.root_task_id();
     #[cfg(any(
         northstar_fat16_process_test,
         northstar_fat16_user_abi_test,
+        northstar_fat32_user_abi_test,
         northstar_serial_shell,
         northstar_brk_test
     ))]
@@ -9191,6 +9478,7 @@ extern "C" fn kernel_main() -> ! {
     #[cfg(not(any(
         northstar_fat16_process_test,
         northstar_fat16_user_abi_test,
+        northstar_fat32_user_abi_test,
         northstar_serial_shell,
         northstar_brk_test
     )))]
@@ -9259,7 +9547,7 @@ extern "C" fn kernel_main() -> ! {
             b"NORTHSTAR_OS_ROOT_SHELL_IDENTITY task=2 principal=1 class=system_service\r\n",
         );
     }
-    #[cfg(northstar_fat16_user_abi_test)]
+    #[cfg(any(northstar_fat16_user_abi_test, northstar_fat32_user_abi_test))]
     {
         let abi_parent_is_os_root = kernel.task_record(task_a).is_some_and(|record| {
             record.principal_id == ROOT_PRINCIPAL_ID
@@ -9275,17 +9563,22 @@ extern "C" fn kernel_main() -> ! {
             serial_write(b"NORTHSTAR_KERNEL_FAIL fat16_abi_task_principal_setup\r\n");
             exit_qemu(0x11);
         }
+        #[cfg(northstar_fat16_user_abi_test)]
         serial_write(
             b"NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted\r\n",
         );
+        #[cfg(northstar_fat32_user_abi_test)]
+        serial_write(
+            b"NORTHSTAR_FAT32_USER_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted\r\n",
+        );
     }
 
-    #[cfg(northstar_fat16_boot)]
+    #[cfg(all(northstar_fat16_boot, not(northstar_fat32_user_abi_test)))]
     let elf_bytes = match load_fat16_user_elf() {
         Ok(bytes) => bytes,
         Err(error) => report_fat16_rejection(error),
     };
-    #[cfg(not(northstar_fat16_boot))]
+    #[cfg(any(not(northstar_fat16_boot), northstar_fat32_user_abi_test))]
     let elf_bytes = match boot_user_elf_bytes() {
         Some(bytes) => bytes,
         None => {
@@ -9302,9 +9595,9 @@ extern "C" fn kernel_main() -> ! {
         Ok(image) => image,
         Err(error) => report_elf_rejection(error),
     };
-    #[cfg(northstar_fat16_boot)]
+    #[cfg(all(northstar_fat16_boot, not(northstar_fat32_user_abi_test)))]
     serial_write(b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=fat16_root entry=");
-    #[cfg(not(northstar_fat16_boot))]
+    #[cfg(any(not(northstar_fat16_boot), northstar_fat32_user_abi_test))]
     serial_write(b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=floppy entry=");
     serial_write_hex(loaded.entry);
     serial_write(b" segments=");

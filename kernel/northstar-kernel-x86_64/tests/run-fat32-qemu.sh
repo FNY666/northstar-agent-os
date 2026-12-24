@@ -5,6 +5,11 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-fat32-qemu.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
 TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-30s}
+FAT32_USER_ABI_TEST=${NORTHSTAR_FAT32_USER_ABI_TEST:-0}
+case "$FAT32_USER_ABI_TEST" in
+  0|1) ;;
+  *) echo "NORTHSTAR_FAT32_USER_ABI_TEST must be 0 or 1" >&2; exit 1 ;;
+esac
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 
 for tool in "$QEMU" timeout python3 sha256sum; do
@@ -16,15 +21,22 @@ done
 
 unset NORTHSTAR_USER_ELF NORTHSTAR_FAT16_BOOT NORTHSTAR_FAT16_TEST \
   NORTHSTAR_FAT16_USER_ABI_TEST NORTHSTAR_FAT16_PROCESS_TEST \
+  NORTHSTAR_FAT32_TEST NORTHSTAR_FAT32_USER_ABI_TEST \
   NORTHSTAR_ATA_PIO_TEST NORTHSTAR_TIMER_PREEMPTION_TEST \
   NORTHSTAR_IDLE_TASK_TEST NORTHSTAR_PROCESS_LIFECYCLE_TEST \
   NORTHSTAR_USER_FAULT_TEST NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST \
   NORTHSTAR_KERNEL_EXCEPTION_TEST NORTHSTAR_FRAME_ALLOCATOR_TEST \
   NORTHSTAR_HIGH_FRAME_TEST NORTHSTAR_DEMAND_PAGING_TEST NORTHSTAR_BRK_TEST || true
 
-NORTHSTAR_FAT32_TEST=1 \
-  NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/build" \
-  sh "$ROOT/build.sh"
+if [ "$FAT32_USER_ABI_TEST" = 1 ]; then
+  NORTHSTAR_FAT32_USER_ABI_TEST=1 \
+    NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/build" \
+    sh "$ROOT/build.sh"
+else
+  NORTHSTAR_FAT32_TEST=1 \
+    NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/build" \
+    sh "$ROOT/build.sh"
+fi
 
 FLOPPY="$BUILD_DIR/build/northstar-kernel.img"
 DISK="$BUILD_DIR/fat32-primary-master.raw"
@@ -206,11 +218,24 @@ if [ "$STATUS" -ne 33 ]; then
   echo "QEMU FAT32 BIOS test exited with status $STATUS (expected 33)" >&2
   exit 1
 fi
-if ! grep -Fq 'NORTHSTAR_FAT32_QEMU_OK start_lba=2048 root_cluster=7 unicode_path=1 directory_pagination=1 nested_lookup=1 cross_cluster_read=1 readonly=1' "$SERIAL"; then
-  echo "required FAT32 BIOS verification marker missing" >&2
-  exit 1
+if [ "$FAT32_USER_ABI_TEST" = 1 ]; then
+  for marker in \
+    'NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 readonly=1' \
+    'NORTHSTAR_FAT32_USER_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted' \
+    'NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=floppy' \
+    'NORTHSTAR_FAT32_USER_ABI_KERNEL_OK root_exit=0 untrusted_exit=0 root_authorized=1 untrusted_denied=1 fault=0'; do
+    if ! grep -Fq "$marker" "$SERIAL"; then
+      echo "required FAT32 user ABI BIOS verification marker missing: $marker" >&2
+      exit 1
+    fi
+  done
+else
+  if ! grep -Fq 'NORTHSTAR_FAT32_QEMU_OK start_lba=2048 root_cluster=7 unicode_path=1 directory_pagination=1 nested_lookup=1 cross_cluster_read=1 readonly=1' "$SERIAL"; then
+    echo "required FAT32 BIOS verification marker missing" >&2
+    exit 1
+  fi
 fi
-if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)|NORTHSTAR_FAT32_QEMU_FAIL' "$SERIAL"; then
+if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)|NORTHSTAR_FAT32_QEMU_FAIL|NORTHSTAR_FAT32_USER_ABI_(FAIL|KERNEL_FAIL)' "$SERIAL"; then
   echo "kernel reported a failure during FAT32 BIOS verification" >&2
   exit 1
 fi

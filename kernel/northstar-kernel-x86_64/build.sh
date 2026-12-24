@@ -45,6 +45,7 @@ if [ "$COMPAT_BUILD" != 1 ]; then
   elif [ "${NORTHSTAR_FAT16_TEST+x}" = x ] \
     || [ "${NORTHSTAR_FAT32_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_FAT32_USER_ABI_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_ATA_PIO_TEST+x}" = x ] \
     || [ "${NORTHSTAR_TIMER_PREEMPTION_TEST:-0}" = 1 ] \
@@ -69,11 +70,13 @@ if [ "$COMPAT_BUILD" != 1 ] \
     || [ "${NORTHSTAR_FAT16_BOOT:-0}" = 1 ] \
     || [ "${NORTHSTAR_FAT16_TEST+x}" = x ] \
     || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_FAT32_USER_ABI_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ]; }; then
   FAT16_BOOT_BUILD=1
 fi
 BIOS_STAGE_USER_ELF=1
-if [ "$FAT16_BOOT_BUILD" = 1 ]; then
+if [ "$FAT16_BOOT_BUILD" = 1 ] \
+  && [ "${NORTHSTAR_FAT32_USER_ABI_TEST:-0}" != 1 ]; then
   BIOS_STAGE_USER_ELF=0
 fi
 
@@ -91,6 +94,7 @@ mkdir -p "$BUILD_DIR"
 if [ "$ROOT_SHELL_BUILD" = 1 ] \
   || [ "${NORTHSTAR_FAT16_BOOT:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \
+  || [ "${NORTHSTAR_FAT32_USER_ABI_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT32_TEST:-0}" = 1 ] \
   || [ "${NORTHSTAR_SERIAL_SHELL:-0}" = 1 ] \
@@ -123,6 +127,12 @@ if [ "${NORTHSTAR_USER_ELF+x}" = x ]; then
 elif [ "$ROOT_SHELL_BUILD" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-root-shell.o"
   as --64 "$ROOT/src/user_task_root_shell.S" -o "$USER_OBJ"
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
+    -o "$USER_ELF" "$USER_OBJ"
+elif [ "${NORTHSTAR_FAT32_USER_ABI_TEST:-0}" = 1 ]; then
+  USER_OBJ="$BUILD_DIR/user-task-a-fat32-abi.o"
+  as --64 "$ROOT/src/user_task_a_fat32_abi.S" -o "$USER_OBJ"
   ld -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"

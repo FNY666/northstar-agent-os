@@ -4,6 +4,8 @@
 mod fat16;
 #[path = "../src/file_abi.rs"]
 mod file_abi;
+#[path = "../src/fat32_user_abi.rs"]
+mod fat32_user_abi;
 
 use fat16::{
     DirectoryEntry, Error, SectorDevice, Volume, MAX_FILE_BYTES, MAX_WRITE_BYTES, SECTOR_SIZE,
