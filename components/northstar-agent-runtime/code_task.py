@@ -171,7 +171,7 @@ def _git_supports_safe_environment(version: tuple[int, int, int]) -> bool:
     """Check command-config and no-lazy-fetch environment support."""
     major, minor, patch = version
     config_count = (major, minor) >= (2, 31)
-    if (major, minor) >= (2, 45):
+    if version >= (2, 45, 1):
         no_lazy_fetch = True
     else:
         minimum_patch = _GIT_NO_LAZY_FETCH_BACKPORTS.get((major, minor))
@@ -209,7 +209,7 @@ def _ensure_git_safety_support(path: str) -> None:
     version = tuple(int(part or b"0") for part in match.groups())
     if not _git_supports_safe_environment(version):
         raise CodeTaskError(
-            "Git 2.39.4+ with supported maintenance backports, or Git 2.45+, "
+            "Git 2.39.4+ with supported maintenance backports, or Git 2.45.1+, "
             "is required for safe repository tools"
         )
 

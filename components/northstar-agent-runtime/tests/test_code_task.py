@@ -376,7 +376,8 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             (2, 43, 4): True,
             (2, 44, 0): False,
             (2, 44, 1): True,
-            (2, 45, 0): True,
+            (2, 45, 0): False,
+            (2, 45, 1): True,
             (2, 46, 0): True,
         }
         for version, expected in cases.items():
