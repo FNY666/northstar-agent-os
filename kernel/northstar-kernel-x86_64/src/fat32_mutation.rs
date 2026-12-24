@@ -135,6 +135,104 @@ impl Volume {
         Ok(())
     }
 
+    /// Remove one empty directory by Unicode long name or 8.3 alias.
+    /// The root and dot entries are never targets; the complete directory chain,
+    /// canonical dot entries, emptiness, and volume-wide cluster ownership are checked
+    /// before the parent name is hidden or any FAT/FSInfo metadata is changed.
+    pub fn remove_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        let (components, count) = long_path::<D::Error>(path)?;
+        let name = core::str::from_utf8(components[count - 1].as_slice())
+            .map_err(|_| Error::InvalidPath)?;
+        if name == "." || name == ".." {
+            return Err(Error::InvalidPath);
+        }
+        let (parent_path, _) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = self.resolve_directory(device, parent_path)?;
+        let (entry, lfn_slots, lfn_count) =
+            self.find_entry_for_unlink(device, parent, &components[count - 1])?;
+        if entry.attributes & 0x10 == 0 {
+            return Err(Error::NotDirectory);
+        }
+        if entry.attributes & 0x01 != 0 {
+            return Err(Error::ReadOnly);
+        }
+        if entry.attributes & 0x08 != 0 || entry.size != 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+        if entry.short_name == *b".          " || entry.short_name == *b"..         " {
+            return Err(Error::InvalidPath);
+        }
+        if entry.start_cluster == self.root_cluster {
+            return Err(Error::InvalidPath);
+        }
+        if entry.start_cluster < 2 || entry.start_cluster > self.max_cluster() {
+            return Err(Error::InvalidStartCluster);
+        }
+
+        let (chain, chain_count, _) = self.directory_chain(device, entry.start_cluster)?;
+        self.validate_empty_directory(device, entry, &chain[..chain_count])?;
+        let mut old_values = [0u32; MAX_DIRECTORY_CLUSTERS];
+        for index in 0..chain_count {
+            old_values[index] = self.fat_entry(device, chain[index])?;
+        }
+        self.ensure_unlink_references(device, entry, &chain[..chain_count])?;
+        let fs_info = self.read_valid_fsinfo(device)?;
+        let (directory, directory_count) =
+            self.mark_entry_deleted(device, entry, &lfn_slots[..lfn_count])?;
+
+        for index in 0..chain_count {
+            if let Err(error) = self.set_fat_entry_all(device, chain[index], 0) {
+                return Err(self.rollback_unlink(
+                    device,
+                    &chain[..chain_count],
+                    &old_values[..chain_count],
+                    &directory,
+                    directory_count,
+                    fs_info,
+                    false,
+                    error,
+                ));
+            }
+        }
+
+        if let Some(snapshot) = fs_info {
+            let free = match self.scan_free_clusters(device, 1) {
+                Ok(free) => free,
+                Err(error) => {
+                    return Err(self.rollback_unlink(
+                        device,
+                        &chain[..chain_count],
+                        &old_values[..chain_count],
+                        &directory,
+                        directory_count,
+                        fs_info,
+                        false,
+                        error,
+                    ));
+                }
+            };
+            if let Err(error) =
+                self.update_fsinfo(device, snapshot, free.free_count, free.clusters[0])
+            {
+                return Err(self.rollback_unlink(
+                    device,
+                    &chain[..chain_count],
+                    &old_values[..chain_count],
+                    &directory,
+                    directory_count,
+                    fs_info,
+                    true,
+                    error,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Create every missing directory in a bounded UTF-8 path. Existing directories are
     /// accepted, while a regular file in the path is rejected. Each component is committed
     /// transactionally; already-created ancestors remain if a later component fails.
@@ -877,6 +975,95 @@ impl Volume {
             } else {
                 Error::FileExists
             });
+        }
+        Ok(())
+    }
+
+    fn validate_empty_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        entry: Entry,
+        chain: &[u32],
+    ) -> Result<(), Error<D::Error>> {
+        if chain.is_empty() {
+            return Err(Error::InvalidStartCluster);
+        }
+        let expected_parent = if entry.parent_cluster == self.root_cluster {
+            0
+        } else {
+            entry.parent_cluster
+        };
+        let mut expected_dot = 0usize;
+        let mut ordinal = 0usize;
+        let mut end_seen = false;
+        for &cluster in chain {
+            for sector_index in 0..self.sectors_per_cluster {
+                let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                let mut sector = [0u8; SECTOR_SIZE];
+                self.read_absolute(device, lba, &mut sector)?;
+                for record in sector.chunks_exact(32) {
+                    if end_seen {
+                        continue;
+                    }
+                    if record[0] == 0 {
+                        end_seen = true;
+                        if expected_dot != 2 {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        continue;
+                    }
+                    if ordinal >= MAX_DIRECTORY_ENTRIES {
+                        return Err(Error::DirectoryTooLarge);
+                    }
+                    ordinal += 1;
+                    if record[0] == 0xe5 {
+                        if expected_dot < 2 {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        continue;
+                    }
+                    if record[11] == 0x0f {
+                        return Err(Error::DirectoryNotEmpty);
+                    }
+                    if expected_dot == 0 {
+                        if ordinal != 1
+                            || record[..11] != *b".          "
+                            || record[11] != 0x10
+                            || read_u16(record, 20) & 0xf000 != 0
+                            || read_u32(record, 28) != 0
+                            || ((u32::from(read_u16(record, 20)) << 16)
+                                | u32::from(read_u16(record, 26)))
+                                != entry.start_cluster
+                        {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        expected_dot = 1;
+                    } else if expected_dot == 1 {
+                        let parent_cluster = (u32::from(read_u16(record, 20)) << 16)
+                            | u32::from(read_u16(record, 26));
+                        let parent_matches = parent_cluster == expected_parent
+                            || (entry.parent_cluster == self.root_cluster
+                                && parent_cluster == self.root_cluster);
+                        if ordinal != 2
+                            || record[..11] != *b"..         "
+                            || record[11] != 0x10
+                            || read_u16(record, 20) & 0xf000 != 0
+                            || read_u32(record, 28) != 0
+                            || !parent_matches
+                        {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        expected_dot = 2;
+                    } else if record[..11] == *b".          " || record[..11] == *b"..         " {
+                        return Err(Error::UnsupportedOperation);
+                    } else {
+                        return Err(Error::DirectoryNotEmpty);
+                    }
+                }
+            }
+        }
+        if expected_dot != 2 {
+            return Err(Error::UnsupportedOperation);
         }
         Ok(())
     }

@@ -288,6 +288,9 @@ RESERVED = 32
 FAT_SECTORS = 513
 DATA_START = RESERVED + 2 * FAT_SECTORS
 ROOT_CLUSTER = 7
+SECTORS_PER_CLUSTER = image[VOLUME_START * 512 + 13]
+if SECTORS_PER_CLUSTER == 0:
+    raise SystemExit("FAT32 image has an invalid zero sectors-per-cluster value")
 chain = (9, 11, 13, 15, 17, 19, 21)
 for copy, high_bits in enumerate((0xA0000000, 0xB0000000)):
     fat_start = VOLUME_START + RESERVED + copy * FAT_SECTORS
@@ -367,8 +370,55 @@ for offset in range(0, len(root), 32):
             name_bytes += struct.pack("<H", unit)
         active_long_names.append(name_bytes.decode("utf-16le"))
     lfn_records = []
+
+def directory_entries(first_cluster: int):
+    contents = bytearray()
+    visited = set()
+    cluster = first_cluster
+    while True:
+        if cluster < 2 or cluster > 65_526 or cluster in visited:
+            raise SystemExit(f"invalid or cyclic directory chain at cluster {cluster}")
+        visited.add(cluster)
+        lba = VOLUME_START + DATA_START + (cluster - 2) * SECTORS_PER_CLUSTER
+        start = lba * 512
+        size = SECTORS_PER_CLUSTER * 512
+        contents.extend(image[start:start + size])
+        next_cluster = fat_value(0, cluster) & 0x0FFFFFFF
+        if next_cluster >= 0x0FFFFFF8:
+            break
+        cluster = next_cluster
+
+    entries = []
+    pending_lfn = []
+    for offset in range(0, len(contents), 32):
+        record = contents[offset:offset + 32]
+        if record[0] == 0:
+            break
+        if record[0] == 0xE5:
+            pending_lfn = []
+            continue
+        if record[11] == 0x0F:
+            pending_lfn.append(record)
+            continue
+        long_name = None
+        if pending_lfn:
+            units = []
+            for lfn in sorted(pending_lfn, key=lambda item: item[0] & 0x1F):
+                units.extend(struct.unpack_from("<H", lfn, field)[0] for field in lfn_offsets)
+            name_bytes = bytearray()
+            for unit in units:
+                if unit in (0, 0xFFFF):
+                    break
+                name_bytes += struct.pack("<H", unit)
+            long_name = name_bytes.decode("utf-16le")
+        entries.append((long_name, record))
+        pending_lfn = []
+    return entries
+
 if b"DELSHORTBIN" in active_short_names or "DELETE-LONG.TXT" in active_long_names:
     raise SystemExit("a deleted short or long directory entry remains active after cold boot")
+if b"TMPDIR     " in active_short_names:
+    raise SystemExit("the removed root-level 8.3 directory TMPDIR remains active after cold boot")
 reuse_entries = [root[offset:offset + 32] for offset in range(0, len(root), 32)
                  if root[offset] not in (0, 0xE5) and root[offset:offset + 11] == b"REUSE   BIN"]
 if len(reuse_entries) != 1:
@@ -383,11 +433,27 @@ if reuse_data[:11] != b"replacement":
     raise SystemExit("REUSE.BIN payload does not match after allocating a deleted cluster")
 if "项目😀" not in active_long_names:
     raise SystemExit("the Unicode mkdir-p root directory was not persisted")
+project_entries = [record for name, record in directory_entries(ROOT_CLUSTER) if name == "项目😀"]
+if len(project_entries) != 1:
+    raise SystemExit(f"expected one active 项目😀 root directory, found {len(project_entries)}")
+project_cluster = (struct.unpack_from("<H", project_entries[0], 20)[0] << 16) | struct.unpack_from("<H", project_entries[0], 26)[0]
+materials_entries = [record for name, record in directory_entries(project_cluster) if name == "资料"]
+if len(materials_entries) != 1:
+    raise SystemExit(f"expected one active 资料 child directory, found {len(materials_entries)}")
+materials_cluster = (struct.unpack_from("<H", materials_entries[0], 20)[0] << 16) | struct.unpack_from("<H", materials_entries[0], 26)[0]
+materials_children = directory_entries(materials_cluster)
+if any(
+    name == "EMPTY😀"
+    or record[:8].startswith(b"EMPTY~")
+    or ((record[11] & 0x10) and (((struct.unpack_from("<H", record, 20)[0] << 16) | struct.unpack_from("<H", record, 26)[0]) == 27))
+    for name, record in materials_children
+):
+    raise SystemExit("the removed Unicode EMPTY😀 directory or its reclaimed cluster remains referenced")
 mkdir_file = image[(VOLUME_START + DATA_START + 26 - 2) * 512:
                    (VOLUME_START + DATA_START + 27 - 2) * 512]
 if mkdir_file[:13] != b"mkdir-data!!!":
     raise SystemExit("the file written through the new nested directories did not persist")
-print("FAT32 unlink and mkdir-p persistence, mirrored FAT allocation/reclamation, both FSInfo copies, nested LFN data, reused cluster, and EOF confidentiality verified")
+print("FAT32 unlink/mkdir-p/rmdir persistence, mirrored FAT allocation/reclamation, both FSInfo copies, nested LFN cleanup, reused cluster, and EOF confidentiality verified")
 PY
 
   SERIAL_SECOND="$BUILD_DIR/fat32-user-abi-second-boot.serial"

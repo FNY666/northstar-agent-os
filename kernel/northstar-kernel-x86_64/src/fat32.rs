@@ -1057,7 +1057,9 @@ mod tests {
         root[64..96].copy_from_slice(&dir_entry(&nested_alias, 0x10, NESTED_CLUSTER, 0));
         disk.sectors.insert(data_start + (ROOT_CLUSTER - 2), root);
         let mut nested = [0u8; SECTOR_SIZE];
-        nested[..32].copy_from_slice(&dir_entry(b"CHILD   TXT", 0x20, NESTED_FILE_CLUSTER, 4));
+        nested[..32].copy_from_slice(&dir_entry(b".          ", 0x10, NESTED_CLUSTER, 0));
+        nested[32..64].copy_from_slice(&dir_entry(b"..         ", 0x10, 0, 0));
+        nested[64..96].copy_from_slice(&dir_entry(b"CHILD   TXT", 0x20, NESTED_FILE_CLUSTER, 4));
         disk.sectors
             .insert(data_start + (NESTED_CLUSTER - 2), nested);
         let mut first = [0u8; SECTOR_SIZE];
@@ -2426,6 +2428,245 @@ mod tests {
             disk.sectors, after_success,
             "invalid mkdir-p paths must not write"
         );
+    }
+
+    #[test]
+    fn removes_empty_unicode_nested_and_83_directories_and_reuses_the_reclaimed_cluster() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut disk, 0, CLUSTERS - 5, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut disk, 7, CLUSTERS - 5, FAT32_FSINFO_UNKNOWN);
+        let volume = Volume::mount(&mut disk).unwrap();
+
+        volume
+            .create_directories(&mut disk, "Docs😀/资料/Deep")
+            .unwrap();
+        let deep = volume.resolve_path(&mut disk, "Docs😀/资料/Deep").unwrap();
+        assert_eq!(deep.attributes & 0x10, 0x10);
+        assert_eq!(
+            volume.remove_directory(&mut disk, "Docs😀/资料/Deep"),
+            Ok(())
+        );
+        assert_eq!(volume.remove_directory(&mut disk, "Docs😀/资料"), Ok(()));
+        assert_eq!(volume.remove_directory(&mut disk, "Docs😀"), Ok(()));
+        for path in ["Docs😀", "Docs😀/资料", "Docs😀/资料/Deep"] {
+            assert_eq!(volume.stat_path(&mut disk, path), Err(Error::FileNotFound));
+        }
+
+        volume
+            .create_directories(&mut disk, "NESTED~1/Empty😀")
+            .unwrap();
+        let nested_empty = volume.resolve_path(&mut disk, "NESTED~1/Empty😀").unwrap();
+        assert_eq!(
+            volume.remove_directory(&mut disk, "NESTED~1/Empty😀"),
+            Ok(())
+        );
+        assert_eq!(
+            volume.stat_path(&mut disk, "NESTED~1/Empty😀"),
+            Err(Error::FileNotFound)
+        );
+
+        volume.create_directories(&mut disk, "SHORT").unwrap();
+        let short = volume.resolve_path(&mut disk, "SHORT").unwrap();
+        assert_eq!(short.start_cluster, nested_empty.start_cluster);
+        volume.remove_directory(&mut disk, "SHORT").unwrap();
+        for copy in 0..FAT_COUNT {
+            assert_eq!(
+                fat_entry_from_disk(&disk, 0, copy, short.start_cluster) & FAT32_ENTRY_MASK,
+                0
+            );
+        }
+        for lba in [1, 7] {
+            let fsinfo = disk.sectors[&lba];
+            assert_eq!(read_u32(&fsinfo, 488), CLUSTERS - 5);
+            assert_eq!(read_u32(&fsinfo, 492), 7);
+        }
+
+        volume.create_directories(&mut disk, "REUSE").unwrap();
+        let reuse = volume.resolve_path(&mut disk, "REUSE").unwrap();
+        assert_eq!(reuse.start_cluster, short.start_cluster);
+        volume.remove_directory(&mut disk, "REUSE").unwrap();
+    }
+
+    #[test]
+    fn rmdir_refuses_root_dots_files_nonempty_and_readonly_directories_without_writes() {
+        let mut disk = format_disk(0, TOTAL_SECTORS);
+        let volume = Volume::mount(&mut disk).unwrap();
+        volume.create_directories(&mut disk, "LOCKED").unwrap();
+        let locked = volume.resolve_path(&mut disk, "LOCKED").unwrap();
+        let offset = usize::from(locked.directory_offset);
+        let mut parent = disk.sectors[&locked.directory_lba];
+        parent[offset + 11] |= 0x01;
+        disk.sectors.insert(locked.directory_lba, parent);
+        let original = disk.sectors.clone();
+
+        for path in ["", ".", "..", "NESTED~1/.", "NESTED~1/.."] {
+            assert_eq!(
+                volume.remove_directory(&mut disk, path),
+                Err(Error::InvalidPath),
+                "path {path:?} must not name a removable directory"
+            );
+        }
+        assert_eq!(
+            volume.remove_directory(&mut disk, "NESTED~1"),
+            Err(Error::DirectoryNotEmpty)
+        );
+        assert_eq!(
+            volume.remove_directory(&mut disk, "FILE~1.TXT"),
+            Err(Error::NotDirectory)
+        );
+        assert_eq!(
+            volume.remove_directory(&mut disk, "LOCKED"),
+            Err(Error::ReadOnly)
+        );
+        assert_eq!(
+            volume.remove_directory(&mut disk, "MISSING"),
+            Err(Error::FileNotFound)
+        );
+        assert_eq!(disk.sectors, original);
+    }
+
+    #[test]
+    fn rmdir_rejects_corrupt_entries_loops_mirror_mismatch_and_crosslinks_before_writes() {
+        for corruption in [
+            "dot",
+            "dotdot",
+            "stale_entry",
+            "loop",
+            "mirror",
+            "crosslink",
+        ] {
+            let mut disk = format_disk(0, TOTAL_SECTORS);
+            let volume = Volume::mount(&mut disk).unwrap();
+            volume.create_directories(&mut disk, "BROKEN😀").unwrap();
+            let entry = volume.resolve_path(&mut disk, "BROKEN😀").unwrap();
+            let data_lba = DATA_START + entry.start_cluster - 2;
+            let root_lba = DATA_START + ROOT_CLUSTER - 2;
+            let expected = match corruption {
+                "dot" => {
+                    let mut sector = disk.sectors[&data_lba];
+                    sector[26..28].copy_from_slice(&0u16.to_le_bytes());
+                    disk.sectors.insert(data_lba, sector);
+                    Error::UnsupportedOperation
+                }
+                "dotdot" => {
+                    let mut sector = disk.sectors[&data_lba];
+                    sector[52..54].copy_from_slice(&99u16.to_le_bytes());
+                    disk.sectors.insert(data_lba, sector);
+                    Error::UnsupportedOperation
+                }
+                "stale_entry" => {
+                    let mut sector = disk.sectors[&data_lba];
+                    sector[64..96].copy_from_slice(&dir_entry(b"STALE   TXT", 0x20, 0, 0));
+                    disk.sectors.insert(data_lba, sector);
+                    Error::DirectoryNotEmpty
+                }
+                "loop" => {
+                    set_fat_entry(&mut disk, 0, entry.start_cluster, entry.start_cluster);
+                    Error::ClusterLoop
+                }
+                "mirror" => {
+                    set_fat_entry_copy(
+                        &mut disk,
+                        0,
+                        1,
+                        entry.start_cluster,
+                        entry.start_cluster + 1,
+                    );
+                    Error::InvalidFatTable
+                }
+                "crosslink" => {
+                    let mut root = disk.sectors[&root_lba];
+                    root[160..192].copy_from_slice(&dir_entry(
+                        b"DUP     DIR",
+                        0x10,
+                        entry.start_cluster,
+                        0,
+                    ));
+                    disk.sectors.insert(root_lba, root);
+                    Error::CrossLinked
+                }
+                _ => unreachable!(),
+            };
+            let original = disk.sectors.clone();
+            assert_eq!(
+                volume.remove_directory(&mut disk, "BROKEN😀"),
+                Err(expected),
+                "unexpected result for {corruption}"
+            );
+            assert_eq!(
+                disk.sectors, original,
+                "{corruption} rejection wrote metadata"
+            );
+        }
+    }
+
+    #[test]
+    fn rmdir_rolls_back_each_parent_fat_and_fsinfo_write_failure() {
+        let mut base = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut base, 0, CLUSTERS - 5, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut base, 7, CLUSTERS - 5, FAT32_FSINFO_UNKNOWN);
+        let volume = Volume::mount(&mut base).unwrap();
+        volume.create_directories(&mut base, "Fault😀").unwrap();
+        let original = base.sectors.clone();
+
+        let mut successful = FaultDisk::new(base.clone());
+        let volume = Volume::mount(&mut successful).unwrap();
+        volume.remove_directory(&mut successful, "Fault😀").unwrap();
+        let write_count = successful.writes;
+        assert_eq!(
+            write_count, 5,
+            "parent, two mirrored FATs, two FSInfo copies"
+        );
+
+        for after in [false, true] {
+            for failure in 1..=write_count {
+                let mut fault = FaultDisk::new(base.clone());
+                if after {
+                    fault.fail_after(&[failure]);
+                } else {
+                    fault.fail_before(&[failure]);
+                }
+                let volume = Volume::mount(&mut fault).unwrap();
+                assert!(
+                    volume.remove_directory(&mut fault, "Fault😀").is_err(),
+                    "write {failure} should fail (after={after})"
+                );
+                assert_eq!(
+                    fault.inner.sectors, original,
+                    "rmdir rollback failed for write {failure} (after={after})"
+                );
+                assert_eq!(
+                    volume.stat_path(&mut fault, "Fault😀").unwrap().attributes & 0x10,
+                    0x10
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rmdir_leaves_name_hidden_when_fat_rollback_cannot_be_verified() {
+        let mut base = format_disk(0, TOTAL_SECTORS);
+        set_fsinfo(&mut base, 0, CLUSTERS - 5, FAT32_FSINFO_UNKNOWN);
+        set_fsinfo_at(&mut base, 7, CLUSTERS - 5, FAT32_FSINFO_UNKNOWN);
+        let volume = Volume::mount(&mut base).unwrap();
+        volume.create_directories(&mut base, "Hidden").unwrap();
+        let entry = volume.resolve_path(&mut base, "Hidden").unwrap();
+        let mut fault = FaultDisk::new(base);
+        fault.fail_after(&[2]);
+        let rollback_failures: Vec<usize> = (3..=63).collect();
+        fault.fail_before(&rollback_failures);
+        let volume = Volume::mount(&mut fault).unwrap();
+
+        assert_eq!(
+            volume.remove_directory(&mut fault, "Hidden"),
+            Err(Error::PartialCopy)
+        );
+        assert_eq!(
+            volume.stat_path(&mut fault, "Hidden"),
+            Err(Error::FileNotFound)
+        );
+        let root = fault.inner.sectors[&(DATA_START + ROOT_CLUSTER - 2)];
+        assert_eq!(root[usize::from(entry.directory_offset)], 0xe5);
     }
 
     #[test]

@@ -178,6 +178,8 @@ const SYS_FAT32_UNLINK: u64 = fat32_user_abi::SYS_FAT32_UNLINK;
 #[cfg(northstar_fat16_boot)]
 const SYS_FAT32_MKDIR: u64 = fat32_user_abi::SYS_FAT32_MKDIR;
 #[cfg(northstar_fat16_boot)]
+const SYS_FAT32_RMDIR: u64 = fat32_user_abi::SYS_FAT32_RMDIR;
+#[cfg(northstar_fat16_boot)]
 const SYS_PROCESS_SPAWN: u64 = 13;
 #[cfg(northstar_fat16_boot)]
 const SYS_PROCESS_WAIT: u64 = 14;
@@ -2642,6 +2644,33 @@ fn read_user_path(index: usize, address: u64) -> Result<([u8; fat16::MAX_PATH_BY
 }
 
 #[cfg(northstar_fat16_boot)]
+fn read_user_raw_path(
+    index: usize,
+    address: u64,
+) -> Result<([u8; fat16::MAX_PATH_INPUT_BYTES], usize), i64> {
+    let mut path = [0u8; fat16::MAX_PATH_INPUT_BYTES];
+    for offset in 0..=path.len() {
+        let source = address.checked_add(offset as u64).ok_or(ABI_BAD_ADDRESS)?;
+        let mut byte = [0u8; 1];
+        if !copy_from_user(index, source, &mut byte) {
+            return Err(ABI_BAD_ADDRESS);
+        }
+        if byte[0] == 0 {
+            if offset == 0 {
+                return Err(ABI_INVALID_ARGUMENT);
+            }
+            core::str::from_utf8(&path[..offset]).map_err(|_| ABI_INVALID_ARGUMENT)?;
+            return Ok((path, offset));
+        }
+        if offset == path.len() {
+            return Err(ABI_NAME_TOO_LONG);
+        }
+        path[offset] = byte[0];
+    }
+    Err(ABI_NAME_TOO_LONG)
+}
+
+#[cfg(northstar_fat16_boot)]
 fn read_user_directory_path(
     index: usize,
     address: u64,
@@ -4000,6 +4029,57 @@ fn handle_fat32_mkdir(index: usize, path_address: u64) -> i64 {
         Err(error) => return fat16_error_code(error),
     };
     match volume.create_directories(&mut device, path) {
+        Ok(()) => 0,
+        Err(error) => fat16_error_code(error),
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fat32_rmdir(index: usize, path_address: u64) -> i64 {
+    if !os_root_filesystem_authorized(index, current_id()) {
+        return ABI_NOT_WRITABLE;
+    }
+    let (raw_path_bytes, raw_path_len) = match read_user_raw_path(index, path_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let input = match core::str::from_utf8(&raw_path_bytes[..raw_path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    if input
+        .split('/')
+        .any(|component| component == "." || component == "..")
+    {
+        return ABI_INVALID_ARGUMENT;
+    }
+    let runtime = runtime_task(index);
+    let cwd_length = usize::from(runtime.cwd_len);
+    if cwd_length > fat16::MAX_PATH_BYTES {
+        return ABI_INVALID_ARGUMENT;
+    }
+    let cwd = match core::str::from_utf8(&runtime.cwd[..cwd_length]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let (path_bytes, path_len) = match fat16::normalize_path(input, cwd) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let volume = match fat16::fat32::Volume::mount(&mut device) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    match volume.remove_directory(&mut device, path) {
         Ok(()) => 0,
         Err(error) => fat16_error_code(error),
     }
@@ -7580,6 +7660,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         #[cfg(northstar_fat16_boot)]
         SYS_FAT32_MKDIR => {
             frame.rax = handle_fat32_mkdir(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FAT32_RMDIR => {
+            frame.rax = handle_fat32_rmdir(index, frame.rdi) as u64;
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]

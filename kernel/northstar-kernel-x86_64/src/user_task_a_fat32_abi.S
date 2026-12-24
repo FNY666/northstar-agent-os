@@ -260,10 +260,54 @@ unlink_verify_reuse:
     int $0x80
     cmpq $13, %rax
     root_assert 115
+    movq $65, %rax
+    leaq mkdir_remove_unicode_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 129
+    movq $66, %rax
+    leaq mkdir_remove_unicode_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 130
+    movq $59, %rax
+    leaq mkdir_remove_unicode_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 131
+    movq $65, %rax
+    leaq mkdir_remove_short_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 132
+    movq $66, %rax
+    leaq mkdir_remove_short_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    root_assert 133
+    movq $59, %rax
+    leaq mkdir_remove_short_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 134
     jmp mkdir_verify_io
 mkdir_second_boot:
     cmpl $13, stat_record+12(%rip)
     root_assert 116
+    movq $59, %rax
+    leaq mkdir_remove_unicode_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 135
+    movq $59, %rax
+    leaq mkdir_remove_short_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    cmpq $-2, %rax
+    root_assert 136
 mkdir_verify_io:
     movq $60, %rax
     leaq mkdir_keep_path(%rip), %rdi
@@ -279,6 +323,34 @@ mkdir_verify_io:
     cld
     repe cmpsb
     root_assert 118
+    movq $66, %rax
+    leaq root_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    root_assert 137
+    movq $66, %rax
+    leaq mkdir_dot_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    root_assert 138
+    movq $66, %rax
+    leaq mkdir_dotdot_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    root_assert 139
+    movq $66, %rax
+    leaq mkdir_tree_path(%rip), %rdi
+    int $0x80
+    cmpq $-39, %rax
+    root_assert 140
+    movq $59, %rax
+    leaq mkdir_tree_path(%rip), %rdi
+    leaq stat_record(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    root_assert 141
+    cmpb $0x10, stat_record+11(%rip)
+    root_assert 142
     movq $61, %rax
     leaq mkdir_tree_path(%rip), %rdi
     leaq directory_record(%rip), %rsi
@@ -700,6 +772,18 @@ mkdir_delete_path:
     .byte 0xe8,0xb5,0x84,0xe6,0x96,0x99,0x2f,0x44,0x45,0x45,0x50,0x2f
     .ascii "DELETE.TMP"
     .byte 0
+mkdir_remove_unicode_path:
+    .byte 0xe9,0xa1,0xb9,0xe7,0x9b,0xae,0xf0,0x9f,0x98,0x80,0x2f
+    .byte 0xe8,0xb5,0x84,0xe6,0x96,0x99,0x2f
+    .ascii "EMPTY"
+    .byte 0xf0,0x9f,0x98,0x80,0
+mkdir_remove_short_path:
+    .ascii "TMPDIR"
+    .byte 0
+mkdir_dot_path:
+    .byte 0xe9,0xa1,0xb9,0xe7,0x9b,0xae,0xf0,0x9f,0x98,0x80,0x2f,0x2e,0
+mkdir_dotdot_path:
+    .byte 0xe9,0xa1,0xb9,0xe7,0x9b,0xae,0xf0,0x9f,0x98,0x80,0x2f,0x2e,0x2e,0
 reuse_short_name:
     .ascii "REUSE   BIN"
 mkdir_keep_short_name:
