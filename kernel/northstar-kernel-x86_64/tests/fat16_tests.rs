@@ -991,6 +991,58 @@ fn normalizes_absolute_relative_dot_and_parent_paths_within_the_four_component_l
 }
 
 #[test]
+fn preserves_lfn_case_while_keeping_short_path_components_canonical() {
+    let (absolute, absolute_len) =
+        fat16::normalize_path("web/Project Archive/Quarterly Reports", "")
+            .expect("ASCII LFN components normalize without losing display case");
+    assert_eq!(
+        &absolute[..absolute_len],
+        b"WEB/Project Archive/Quarterly Reports"
+    );
+
+    let (relative, relative_len) =
+        fat16::normalize_path("../Final Release", "WEB/Project Archive/Quarterly Reports")
+            .expect("relative paths retain the cwd's LFN display case");
+    assert_eq!(
+        &relative[..relative_len],
+        b"WEB/Project Archive/Final Release"
+    );
+}
+
+#[test]
+fn normalized_lfn_path_keeps_directory_display_case_when_created_and_listed() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    let (path, path_len) =
+        fat16::normalize_path("web/Project Archive/Quarterly Reports/Final Release", "")
+            .expect("normalize the same path form used by filesystem syscalls");
+    let path = core::str::from_utf8(&path[..path_len]).unwrap();
+
+    volume
+        .create_directories(&mut disk, path)
+        .expect("normalized path creates all LFN directory levels");
+    let mut page = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 32];
+    let listing = volume
+        .list_directory_long_page(
+            &mut disk,
+            "WEB/Project Archive/Quarterly Reports",
+            0,
+            &mut page,
+        )
+        .unwrap();
+    assert!(page[..listing.count].iter().any(|entry| {
+        &entry.name[.."Final Release".len()] == b"Final Release" && entry.attributes & 0x10 != 0
+    }));
+}
+
+#[test]
 fn reads_and_lists_a_multislot_lfn_with_spaces_across_a_root_sector_boundary() {
     let mut disk = MemoryDisk::new();
     let alias = *b"LONGDO~1TXT";
@@ -2463,8 +2515,8 @@ fn directory_creation_rejects_bad_names_duplicates_missing_or_file_parents_befor
         "WEB//NEW",
         "WEB/./NEW",
         "WEB/../NEW",
-        "WEB/TOOLONG99",
-        "WEB/NEW.TOOLONG",
+        "WEB/BAD?NAME",
+        "WEB/NEW.BAD:NAME",
         "A/B/C/D/E",
         "WEB/NEW/",
     ] {
@@ -2498,6 +2550,197 @@ fn directory_creation_rejects_bad_names_duplicates_missing_or_file_parents_befor
 }
 
 #[test]
+fn creates_and_traverses_ascii_long_name_directories_through_long_names_and_aliases() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+
+    volume
+        .create_directory(&mut disk, "WEB/Project Archive")
+        .unwrap();
+    volume
+        .create_directories(
+            &mut disk,
+            "WEB/Project Archive/Quarterly Reports/Final Release",
+        )
+        .unwrap();
+    volume
+        .create_directories(
+            &mut disk,
+            "WEB/Project Archive/Quarterly Reports/Final Release",
+        )
+        .unwrap();
+
+    let metadata = volume
+        .stat_path(
+            &mut disk,
+            "WEB/Project Archive/Quarterly Reports/Final Release",
+        )
+        .unwrap();
+    assert_eq!(metadata.attributes & 0x10, 0x10);
+    assert_eq!(metadata.size, 0);
+    assert_eq!(
+        volume.open_file(&mut disk, "WEB/Project Archive"),
+        Err(Error::IsDirectory)
+    );
+
+    let mut page = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 32];
+    let listing = volume
+        .list_directory_long_page(&mut disk, "WEB", 0, &mut page)
+        .unwrap();
+    let project = page[..listing.count]
+        .iter()
+        .find(|entry| &entry.name[.."Project Archive".len()] == b"Project Archive")
+        .expect("LFN-aware listing exposes the directory name");
+    assert_eq!(project.has_long_name, 1);
+    assert_eq!(project.attributes & 0x10, 0x10);
+
+    let mut nested_page = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 32];
+    let nested_listing = volume
+        .list_directory_long_page(
+            &mut disk,
+            "WEB/Project Archive/Quarterly Reports",
+            0,
+            &mut nested_page,
+        )
+        .unwrap();
+    assert!(nested_page[..nested_listing.count]
+        .iter()
+        .any(|entry| { &entry.name[.."Final Release".len()] == b"Final Release" }));
+
+    let alias = project.short_name;
+    let base_end = alias[..8].iter().rposition(|byte| *byte != b' ').unwrap() + 1;
+    let ext_end = alias[8..]
+        .iter()
+        .rposition(|byte| *byte != b' ')
+        .map(|i| i + 1);
+    let base = core::str::from_utf8(&alias[..base_end]).unwrap();
+    let alias_path = if let Some(ext_end) = ext_end {
+        format!(
+            "WEB/{base}.{}",
+            core::str::from_utf8(&alias[8..8 + ext_end]).unwrap()
+        )
+    } else {
+        format!("WEB/{base}")
+    };
+    assert_eq!(
+        volume.stat_path(&mut disk, &alias_path).unwrap().name,
+        alias
+    );
+    assert_eq!(
+        volume
+            .stat_path(
+                &mut disk,
+                &format!("{alias_path}/Quarterly Reports/Final Release")
+            )
+            .unwrap()
+            .attributes
+            & 0x10,
+        0x10
+    );
+}
+
+#[test]
+fn unlink_and_rmdir_remove_lfn_slots_and_restore_them_after_fat_failure() {
+    let mut file_disk = MemoryDisk::new();
+    let file_volume = mounted(&mut file_disk);
+    file_volume
+        .create_file(&mut file_disk, "Long Document.txt")
+        .unwrap();
+    assert_eq!(root_raw_entry(&file_disk, 1)[11], 0x0f);
+    assert_eq!(root_raw_entry(&file_disk, 2)[11], 0x0f);
+    file_volume
+        .unlink_file(&mut file_disk, "Long Document.txt")
+        .unwrap();
+    for slot in 1..=3 {
+        assert_eq!(root_raw_entry(&file_disk, slot)[0], 0xe5);
+    }
+    assert_eq!(
+        file_volume.stat_path(&mut file_disk, "Long Document.txt"),
+        Err(Error::FileNotFound)
+    );
+
+    let mut failure_disk = MemoryDisk::new();
+    let failure_volume = mounted(&mut failure_disk);
+    failure_volume
+        .create_directory(&mut failure_disk, "Project Archive")
+        .unwrap();
+    let original_slots = [
+        root_raw_entry(&failure_disk, 1),
+        root_raw_entry(&failure_disk, 2),
+        root_raw_entry(&failure_disk, 3),
+    ];
+    failure_disk.fail_write_once_lba = Some(FAT_START + FAT_SECTORS as u32);
+    assert!(matches!(
+        failure_volume.remove_directory(&mut failure_disk, "Project Archive"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    ));
+    for (index, slot) in (1..=3).enumerate() {
+        assert_eq!(root_raw_entry(&failure_disk, slot), original_slots[index]);
+    }
+    assert_eq!(
+        failure_volume
+            .stat_path(&mut failure_disk, "Project Archive")
+            .unwrap()
+            .attributes
+            & 0x10,
+        0x10
+    );
+
+    let mut directory_disk = MemoryDisk::new();
+    let directory_volume = mounted(&mut directory_disk);
+    directory_volume
+        .create_directory(&mut directory_disk, "Project Archive")
+        .unwrap();
+    directory_volume
+        .remove_directory(&mut directory_disk, "Project Archive")
+        .unwrap();
+    for slot in 1..=3 {
+        assert_eq!(root_raw_entry(&directory_disk, slot)[0], 0xe5);
+    }
+}
+
+#[test]
+fn remove_tree_accepts_long_directory_paths_and_deletes_descendant_lfn_slots() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume
+        .create_directories(&mut disk, "Research Archive/Quarterly Reports")
+        .unwrap();
+    volume
+        .create_file(
+            &mut disk,
+            "Research Archive/Quarterly Reports/Long Document.txt",
+        )
+        .unwrap();
+
+    volume
+        .remove_tree(&mut disk, "Research Archive", |_| false)
+        .unwrap();
+    assert_eq!(
+        volume.stat_path(&mut disk, "Research Archive"),
+        Err(Error::FileNotFound)
+    );
+    assert_eq!(volume.open_file(&mut disk, "INIT.ELF").unwrap().len(), 600);
+    assert!(
+        (1..=3).all(|slot| root_raw_entry(&disk, slot)[0] == 0xe5),
+        "the removed root directory's LFN and short slots are all marked deleted"
+    );
+}
+
+#[test]
 fn directory_creation_returns_enospc_or_parent_full_without_modifying_parent_or_fat() {
     let mut full_disk = MemoryDisk::new();
     let root_before = *full_disk.sectors.get(&ROOT_START).unwrap();
@@ -2508,6 +2751,10 @@ fn directory_creation_returns_enospc_or_parent_full_without_modifying_parent_or_
     full_disk.clear_requests();
     assert_eq!(
         full_volume.create_directory(&mut full_disk, "NOSPACE"),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(
+        full_volume.create_directory(&mut full_disk, "Long Directory Name"),
         Err(Error::NoSpace)
     );
     assert!(full_disk.writes.is_empty());
@@ -2525,6 +2772,10 @@ fn directory_creation_returns_enospc_or_parent_full_without_modifying_parent_or_
         parent_full_volume.create_directory(&mut parent_full_disk, "FRESH"),
         Err(Error::RootDirectoryFull)
     );
+    assert_eq!(
+        parent_full_volume.create_directory(&mut parent_full_disk, "Fresh Long Directory"),
+        Err(Error::RootDirectoryFull)
+    );
     assert!(parent_full_disk.writes.is_empty());
     assert_eq!(
         *parent_full_disk.sectors.get(&ROOT_START).unwrap(),
@@ -2532,6 +2783,36 @@ fn directory_creation_returns_enospc_or_parent_full_without_modifying_parent_or_
     );
     assert_eq!(parent_full_disk.fat_value(0, 4), 0);
     assert_eq!(parent_full_disk.fat_value(1, 4), 0);
+}
+
+#[test]
+fn long_directory_creation_accepts_255_bytes_grows_full_parent_and_rejects_256() {
+    let mut disk = MemoryDisk::new();
+    install_nested_fixture(&mut disk);
+    let volume = mounted(&mut disk);
+    let component = "D".repeat(fat16::MAX_LFN_NAME_BYTES);
+    let path = format!("WEB/{component}");
+    let before = volume.free_space(&mut disk).unwrap().free_clusters;
+    volume.create_directory(&mut disk, &path).unwrap();
+    let after = volume.free_space(&mut disk).unwrap().free_clusters;
+    assert_eq!(
+        before - after,
+        2,
+        "one cluster grows WEB and one backs the new directory"
+    );
+    assert_eq!(
+        volume.stat_path(&mut disk, &path).unwrap().attributes & 0x10,
+        0x10
+    );
+
+    let too_long = "X".repeat(fat16::MAX_LFN_NAME_BYTES + 1);
+    disk.clear_requests();
+    assert_eq!(
+        volume.create_directory(&mut disk, &format!("WEB/{too_long}")),
+        Err(Error::InvalidPath)
+    );
+    assert!(disk.requests.is_empty());
+    assert!(disk.writes.is_empty());
 }
 
 #[test]
@@ -2545,6 +2826,22 @@ fn directory_creation_rolls_back_fat_and_parent_on_cluster_or_metadata_write_fai
             volume.create_directory(&mut disk, "NEW"),
             Err(Error::DeviceWrite(DeviceError::Io)),
             "failed_lba={failed_lba}"
+        );
+        assert_eq!(*disk.sectors.get(&ROOT_START).unwrap(), root_before);
+        assert_eq!(disk.fat_value(0, 4), 0);
+        assert_eq!(disk.fat_value(1, 4), 0);
+        assert!(disk.writes.iter().all(|lba| *lba < disk.count));
+    }
+
+    for failed_lba in [DATA_START + 2, FAT_START + FAT_SECTORS as u32, ROOT_START] {
+        let mut disk = MemoryDisk::new();
+        let root_before = *disk.sectors.get(&ROOT_START).unwrap();
+        disk.fail_write_once_lba = Some(failed_lba);
+        let volume = mounted(&mut disk);
+        assert_eq!(
+            volume.create_directory(&mut disk, "Long Release Directory"),
+            Err(Error::DeviceWrite(DeviceError::Io)),
+            "LFN failed_lba={failed_lba}"
         );
         assert_eq!(*disk.sectors.get(&ROOT_START).unwrap(), root_before);
         assert_eq!(disk.fat_value(0, 4), 0);
@@ -3391,7 +3688,7 @@ fn unlinks_empty_files_and_rejects_invalid_missing_directory_and_readonly_target
         .unwrap();
     assert_eq!(empty_disk.sectors[&ROOT_START][32], 0xe5);
 
-    for path in ["../INIT.ELF", "INIT/../ELF", "", "BAD.NAME.TXT"] {
+    for path in ["../INIT.ELF", "INIT/../ELF", "", "BAD?NAME"] {
         let mut disk = MemoryDisk::new();
         let volume = mounted(&mut disk);
         disk.clear_requests();
@@ -3639,7 +3936,7 @@ fn rmdir_rejects_nonempty_files_bad_paths_missing_targets_and_readonly_directori
         volume.remove_directory(&mut disk, "MISSING"),
         Err(Error::FileNotFound)
     );
-    for path in ["", "/", "../EMPTY", "EMPTY/../INIT.ELF", "BAD.NAME.TXT"] {
+    for path in ["", "/", "../EMPTY", "EMPTY/../INIT.ELF", "BAD?NAME"] {
         assert_eq!(
             volume.remove_directory(&mut disk, path),
             Err(Error::InvalidPath),
@@ -4153,7 +4450,7 @@ fn rename_rejects_overwrite_malformed_directory_readonly_cross_directory_and_bad
         volume.rename_path(&mut disk, "MISSING.TXT", "RENAMED.TXT"),
         Err(Error::FileNotFound)
     );
-    for path in ["", "../INIT.ELF", "INIT/../ELF", "BAD.NAME.TXT"] {
+    for path in ["", "../INIT.ELF", "INIT/../ELF", "BAD?NAME"] {
         assert_eq!(
             volume.rename_path(&mut disk, "INIT.ELF", path),
             Err(Error::InvalidPath),
@@ -4609,6 +4906,213 @@ fn copy_tree_removes_partial_destination_after_write_failure_and_reports_failed_
     assert!(volume
         .open_file(&mut cleanup_failure, "TREE/FILE.TXT")
         .is_ok());
+}
+
+#[test]
+fn copy_tree_preserves_nested_ascii_lfn_names_and_alias_traversal() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume
+        .create_directories(&mut disk, "Source Archive/Quarterly Reports")
+        .unwrap();
+    let mut source = volume
+        .create_file(
+            &mut disk,
+            "Source Archive/Quarterly Reports/Long Document.txt",
+        )
+        .unwrap();
+    volume
+        .write_file_at(&mut disk, &mut source, 0, b"copied LFN payload")
+        .unwrap();
+
+    volume
+        .copy_tree(&mut disk, "Source Archive", "Copied Archive", |_| false)
+        .unwrap();
+
+    assert_eq!(
+        volume
+            .stat_path(&mut disk, "Copied Archive/Quarterly Reports")
+            .unwrap()
+            .attributes
+            & 0x10,
+        0x10
+    );
+    let copied = volume
+        .open_file(
+            &mut disk,
+            "Copied Archive/Quarterly Reports/Long Document.txt",
+        )
+        .unwrap();
+    let mut bytes = [0; 18];
+    assert_eq!(
+        volume.read_file_at(&mut disk, copied, 0, &mut bytes),
+        Ok(18)
+    );
+    assert_eq!(&bytes, b"copied LFN payload");
+
+    let mut page = [fat16::LongDirectoryEntry {
+        name: [0; fat16::MAX_LFN_NAME_BYTES + 1],
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+        has_long_name: 0,
+    }; 32];
+    let listing = volume
+        .list_directory_long_page(&mut disk, "", 0, &mut page)
+        .unwrap();
+    let copied_directory = page[..listing.count]
+        .iter()
+        .find(|entry| &entry.name[.."Copied Archive".len()] == b"Copied Archive")
+        .expect("copied root directory keeps its LFN");
+    assert_eq!(copied_directory.has_long_name, 1);
+    let alias = copied_directory.short_name;
+    let base_end = alias[..8].iter().rposition(|byte| *byte != b' ').unwrap() + 1;
+    let ext_end = alias[8..]
+        .iter()
+        .rposition(|byte| *byte != b' ')
+        .map(|index| index + 1);
+    let base = core::str::from_utf8(&alias[..base_end]).unwrap();
+    let alias_path = if let Some(ext_end) = ext_end {
+        format!(
+            "{base}.{}",
+            core::str::from_utf8(&alias[8..8 + ext_end]).unwrap()
+        )
+    } else {
+        base.to_string()
+    };
+    let via_alias = volume
+        .open_file(
+            &mut disk,
+            &format!("{alias_path}/Quarterly Reports/Long Document.txt"),
+        )
+        .unwrap();
+    assert_eq!(via_alias.len(), 18);
+    assert_eq!(root_raw_entry(&disk, 4)[11], 0x0f);
+    assert_eq!(root_raw_entry(&disk, 5)[11], 0x0f);
+    assert_eq!(root_raw_entry(&disk, 6)[11], 0x10);
+}
+
+#[test]
+fn renames_long_files_and_directories_across_lfn_parents() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    volume
+        .create_directories(&mut disk, "Parent One/Origin Archive/Nested Reports")
+        .unwrap();
+    volume.create_directory(&mut disk, "Parent Two").unwrap();
+    let mut file = volume
+        .create_file(
+            &mut disk,
+            "Parent One/Origin Archive/Nested Reports/Long Source.txt",
+        )
+        .unwrap();
+    volume
+        .write_file_at(&mut disk, &mut file, 0, b"rename keeps this data")
+        .unwrap();
+    let mut retained = volume
+        .create_file(
+            &mut disk,
+            "Parent One/Origin Archive/Nested Reports/Retained File.txt",
+        )
+        .unwrap();
+    volume
+        .write_file_at(&mut disk, &mut retained, 0, b"inside moved directory")
+        .unwrap();
+
+    volume
+        .rename_path(
+            &mut disk,
+            "Parent One/Origin Archive/Nested Reports/Long Source.txt",
+            "Parent Two/Renamed Document.txt",
+        )
+        .unwrap();
+    assert_eq!(
+        volume.open_file(
+            &mut disk,
+            "Parent One/Origin Archive/Nested Reports/Long Source.txt"
+        ),
+        Err(Error::FileNotFound)
+    );
+    let renamed = volume
+        .open_file(&mut disk, "Parent Two/Renamed Document.txt")
+        .unwrap();
+    let mut bytes = [0; 22];
+    assert_eq!(
+        volume.read_file_at(&mut disk, renamed, 0, &mut bytes),
+        Ok(22)
+    );
+    assert_eq!(&bytes, b"rename keeps this data");
+
+    volume
+        .rename_path(
+            &mut disk,
+            "Parent One/Origin Archive",
+            "Parent Two/Imported Archive",
+        )
+        .unwrap();
+    assert_eq!(
+        volume
+            .stat_path(&mut disk, "Parent Two/Imported Archive/Nested Reports")
+            .unwrap()
+            .attributes
+            & 0x10,
+        0x10
+    );
+    let retained = volume
+        .open_file(
+            &mut disk,
+            "Parent Two/Imported Archive/Nested Reports/Retained File.txt",
+        )
+        .unwrap();
+    let mut moved_bytes = [0; 22];
+    assert_eq!(
+        volume.read_file_at(&mut disk, retained, 0, &mut moved_bytes),
+        Ok(22)
+    );
+    assert_eq!(&moved_bytes, b"inside moved directory");
+}
+
+#[test]
+fn failed_lfn_rename_source_removal_restores_source_and_cleans_destination() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let mut file = volume
+        .create_file(&mut disk, "Original Long Name.txt")
+        .unwrap();
+    volume
+        .write_file_at(&mut disk, &mut file, 0, b"source remains intact")
+        .unwrap();
+    let source_slots = [
+        root_raw_entry(&disk, 1),
+        root_raw_entry(&disk, 2),
+        root_raw_entry(&disk, 3),
+    ];
+    disk.clear_requests();
+    disk.fail_write_at_nth_lba = Some((ROOT_START, 2));
+
+    assert_eq!(
+        volume.rename_path(&mut disk, "Original Long Name.txt", "Renamed Long Name.txt"),
+        Err(Error::DeviceWrite(DeviceError::Io))
+    );
+    for (index, slot) in (1..=3).enumerate() {
+        assert_eq!(root_raw_entry(&disk, slot), source_slots[index]);
+    }
+    for slot in 4..=6 {
+        assert_eq!(root_raw_entry(&disk, slot)[0], 0xe5);
+    }
+    assert_eq!(
+        volume.open_file(&mut disk, "Renamed Long Name.txt"),
+        Err(Error::FileNotFound)
+    );
+    let source = volume
+        .open_file(&mut disk, "Original Long Name.txt")
+        .unwrap();
+    let mut bytes = [0; 21];
+    assert_eq!(
+        volume.read_file_at(&mut disk, source, 0, &mut bytes),
+        Ok(21)
+    );
+    assert_eq!(&bytes, b"source remains intact");
 }
 
 #[test]

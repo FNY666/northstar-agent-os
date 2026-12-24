@@ -1292,12 +1292,6 @@ mkdir_single_path:
     cmpq $7, %r12
     jb mkdir_usage
     leaq input_buffer+6(%rip), %r13
-    movq %r12, %rcx
-    subq $6, %rcx
-    movq %r13, %rdi
-    movb $' ', %al
-    repne scasb
-    je mkdir_usage
     movq $45, %rax
     movq %r13, %rdi
     int $0x80
@@ -1312,12 +1306,6 @@ mkdir_option_prefix:
     cmpq $10, %r12
     jb mkdir_p_usage
     leaq input_buffer+9(%rip), %r13
-    movq %r12, %rcx
-    subq $9, %rcx
-    movq %r13, %rdi
-    movb $' ', %al
-    repne scasb
-    je mkdir_p_usage
     movq $52, %rax
     movq %r13, %rdi
     int $0x80
@@ -2331,12 +2319,12 @@ help_text_rest_3:
     .ascii "chmod +w/-w toggles the FAT16 read-only flag on a closed regular file without changing its data or other metadata.\r\n"
 .set help_text_rest_3_len, .-help_text_rest_3
 help_text_rest_4:
-    .ascii "cp copies FAT16 files up to 61440 bytes; cp -r copies up to 256 tree entries and uses four path components. Destinations must be new; a full nested destination parent may grow to the 4096-entry scan limit.\r\n"
-    .ascii "mkdir PATH creates one directory; mkdir -p PATH creates missing FAT16 8.3 directories and reuses existing ones (up to four components).\r\n"
+    .ascii "cp copies FAT16 files up to 61440 bytes; cp -r copies up to 256 tree entries and uses four ASCII LFN/8.3 path components. Destinations must be new; a full nested destination parent may grow to the 4096-entry scan limit.\r\n"
+    .ascii "mkdir PATH creates one directory; mkdir -p PATH creates or reuses ASCII LFN/8.3 directories (up to four components).\r\n"
 .set help_text_rest_4_len, .-help_text_rest_4
 help_text_rest_5:
-    .ascii "rm, rm -r, rmdir and mv use FAT16 8.3 paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files without overwriting.\r\n"
-    .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 8.3 directory entries (PATH defaults to the current directory; directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
+    .ascii "rm -r, rmdir and mv accept ASCII LFN/8.3 directory paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files or directories without overwriting.\r\n"
+    .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 directory entries (ASCII LFN/8.3 path defaults to the current directory; directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
     .ascii "df reports allocatable FAT16 data bytes and free clusters after checking all FAT copies.\r\n"
     .ascii "run PATH.ELF [ARGS] launches an ELF; ARGS is one unparsed byte string of up to 128 bytes, passed in RDI/RSI to the child entry.\r\n"
 .set help_text_rest_5_len, .-help_text_rest_5
@@ -2402,7 +2390,7 @@ touch_usage_text:
     .ascii "usage: touch PATH (new empty FAT16 ASCII LFN or 8.3 file)\r\n"
 .set touch_usage_text_len, .-touch_usage_text
 cd_usage_text:
-    .ascii "usage: cd [PATH] (no PATH returns to the FAT16 root)\r\n"
+    .ascii "usage: cd [PATH] (ASCII LFN or 8.3 path; no PATH returns to the FAT16 root)\r\n"
 .set cd_usage_text_len, .-cd_usage_text
 cwd_error_text:
     .ascii "error: current directory operation failed; cwd unchanged\r\n"
@@ -2430,7 +2418,7 @@ cp_tree_success_text:
     .ascii "directory tree copied\r\n"
 .set cp_tree_success_text_len, .-cp_tree_success_text
 cp_usage_text:
-    .ascii "usage: cp SRC DST | cp -r SRC DST (FAT16 8.3 paths; new destination only)\r\n"
+    .ascii "usage: cp SRC DST | cp -r SRC DST (8.3 file or ASCII LFN/8.3 tree paths; new destination only)\r\n"
 .set cp_usage_text_len, .-cp_usage_text
 cp_tree_error_text:
     .ascii "error: recursive copy failed; partial destination may remain after a media-write failure\r\n"
@@ -2472,10 +2460,10 @@ mv_success_text:
     .ascii "path moved\r\n"
 .set mv_success_text_len, .-mv_success_text
 mkdir_usage_text:
-    .ascii "usage: mkdir PATH (FAT16 8.3 path)\r\n"
+    .ascii "usage: mkdir PATH (FAT16 ASCII LFN or 8.3 path)\r\n"
 .set mkdir_usage_text_len, .-mkdir_usage_text
 mkdir_p_usage_text:
-    .ascii "usage: mkdir -p PATH (FAT16 8.3 path, up to four components)\r\n"
+    .ascii "usage: mkdir -p PATH (FAT16 ASCII LFN or 8.3 path, up to four components)\r\n"
 .set mkdir_p_usage_text_len, .-mkdir_p_usage_text
 rm_usage_text:
     .ascii "usage: rm FILE (regular file only)\r\n"
@@ -2484,7 +2472,7 @@ rm_recursive_success_text:
     .ascii "directory tree removed\r\n"
 .set rm_recursive_success_text_len, .-rm_recursive_success_text
 rm_recursive_usage_text:
-    .ascii "usage: rm -r DIR (FAT16 8.3 tree; max 4 path levels, 256 entries)\r\n"
+    .ascii "usage: rm -r DIR (FAT16 ASCII LFN or 8.3 tree; max 4 path levels, 256 entries)\r\n"
 .set rm_recursive_usage_text_len, .-rm_recursive_usage_text
 rmdir_usage_text:
     .ascii "usage: rmdir DIR (empty directory only)\r\n"
@@ -2532,7 +2520,7 @@ list_error_text:
     .ascii "error: FAT16 directory listing failed\r\n"
 .set list_error_text_len, .-list_error_text
 stat_usage_text:
-    .ascii "usage: stat PATH (FAT16 8.3 file or directory path)\r\n"
+    .ascii "usage: stat PATH (FAT16 ASCII LFN or 8.3 file or directory path)\r\n"
 .set stat_usage_text_len, .-stat_usage_text
 stat_directory_text:
     .ascii "directory\r\n"
@@ -2556,7 +2544,7 @@ df_error_text:
     .ascii "error: FAT16 space query failed (I/O or FAT mirror mismatch)\r\n"
 .set df_error_text_len, .-df_error_text
 list_usage_text:
-    .ascii "usage: list [PATH] (FAT16 8.3 directory path)\r\n"
+    .ascii "usage: list [PATH] (FAT16 ASCII LFN or 8.3 directory path)\r\n"
 .set list_usage_text_len, .-list_usage_text
 list_not_directory_text:
     .ascii "error: path is not a directory\r\n"

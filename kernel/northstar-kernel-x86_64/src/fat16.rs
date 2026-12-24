@@ -19,6 +19,7 @@ const MAX_LONG_CREATE_SLOTS: usize = MAX_LFN_SLOTS + 1;
 const MAX_LONG_CREATE_PATCHES: usize = 4;
 pub const MAX_PATH_BYTES: usize =
     MAX_PATH_COMPONENTS * MAX_LFN_NAME_BYTES + MAX_PATH_COMPONENTS - 1;
+const MAX_SHORT_PATH_BYTES: usize = MAX_PATH_COMPONENTS * 12 + MAX_PATH_COMPONENTS - 1;
 pub const MAX_PATH_INPUT_BYTES: usize = MAX_PATH_BYTES + 1;
 pub const MAX_METADATA_CACHE_SECTORS: usize = 4;
 const FAT16_MIN_CLUSTERS: u32 = 4_085;
@@ -1145,6 +1146,82 @@ impl Volume {
         Ok(directory)
     }
 
+    fn resolve_path_entry<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<(DirectoryLocation, [u8; 11], u16, u32, u8, u32, u16), Error<D::Error>> {
+        if let Ok((components, component_count)) = short_path::<D::Error>(path) {
+            let parent = self.resolve_components(device, &components[..component_count - 1])?;
+            let short_name = components[component_count - 1];
+            let (cluster, size, attributes, lba, offset) =
+                self.find_entry_in_directory(device, parent, &short_name)?;
+            return Ok((parent, short_name, cluster, size, attributes, lba, offset));
+        }
+        let (components, component_count) = long_path(path)?;
+        let mut parent = DirectoryLocation::Root;
+        for component in &components[..component_count - 1] {
+            let (cluster, _, attributes, _, _) =
+                self.find_entry_for_component(device, parent, component.as_slice())?;
+            if attributes & 0x10 == 0 {
+                return Err(Error::NotDirectory);
+            }
+            if cluster < 2 || u32::from(cluster) > self.cluster_count + 1 {
+                return Err(Error::InvalidStartCluster);
+            }
+            parent = DirectoryLocation::Cluster(cluster);
+        }
+        let (cluster, size, attributes, lba, offset) = self.find_entry_for_component(
+            device,
+            parent,
+            components[component_count - 1].as_slice(),
+        )?;
+        let mut sector = [0u8; SECTOR_SIZE];
+        self.read_checked(device, lba, &mut sector)?;
+        let entry_offset = usize::from(offset);
+        if entry_offset > SECTOR_SIZE - 32 || entry_offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let short_name = sector[entry_offset..entry_offset + 11]
+            .try_into()
+            .map_err(|_| Error::InvalidGeometry)?;
+        Ok((parent, short_name, cluster, size, attributes, lba, offset))
+    }
+
+    fn resolve_existing_path_components<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        path: &str,
+    ) -> Result<([[u8; 11]; MAX_PATH_COMPONENTS], usize), Error<D::Error>> {
+        if let Ok((components, component_count)) = short_path::<D::Error>(path) {
+            return Ok((components, component_count));
+        }
+        let (components, component_count) = long_path(path)?;
+        let mut short_components = [[0u8; 11]; MAX_PATH_COMPONENTS];
+        let mut directory = DirectoryLocation::Root;
+        for (index, component) in components[..component_count].iter().enumerate() {
+            let (cluster, _, attributes, lba, offset) =
+                self.find_entry_for_component(device, directory, component.as_slice())?;
+            let mut sector = [0u8; SECTOR_SIZE];
+            self.read_checked(device, lba, &mut sector)?;
+            let entry_offset = usize::from(offset);
+            if entry_offset > SECTOR_SIZE - 32 || entry_offset % 32 != 0 {
+                return Err(Error::InvalidGeometry);
+            }
+            short_components[index].copy_from_slice(&sector[entry_offset..entry_offset + 11]);
+            if index + 1 < component_count {
+                if attributes & 0x10 == 0 {
+                    return Err(Error::NotDirectory);
+                }
+                if cluster < 2 || u32::from(cluster) > self.cluster_count + 1 {
+                    return Err(Error::InvalidStartCluster);
+                }
+                directory = DirectoryLocation::Cluster(cluster);
+            }
+        }
+        Ok((short_components, component_count))
+    }
+
     /// Exclusively create a regular file in the root or an existing subdirectory.
     pub fn create_file<D: SectorDevice>(
         &self,
@@ -1199,15 +1276,23 @@ impl Volume {
         path: &str,
     ) -> Result<(), Error<D::Error>> {
         self.reset_metadata_cache();
-        let (components, component_count) = short_path(path)?;
-        let short_name = components[component_count - 1];
-        let parent_directory =
-            self.resolve_components(device, &components[..component_count - 1])?;
-        self.create_directory_in_directory(device, parent_directory, short_name)?;
+        let (components, component_count) = long_path(path)?;
+        let (parent_path, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent_directory = self.resolve_directory(device, parent_path)?;
+        match self.find_entry_for_component(
+            device,
+            parent_directory,
+            components[component_count - 1].as_slice(),
+        ) {
+            Ok(_) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+        self.create_directory_named(device, parent_directory, name.as_bytes())?;
         Ok(())
     }
 
-    /// Create each missing directory in a bounded short-name path. Existing directories are
+    /// Create each missing directory in a bounded ASCII short- or long-name path. Existing directories are
     /// accepted; an existing regular file in any component is rejected as NotDirectory.
     /// Earlier components remain created if a later component cannot be created.
     pub fn create_directories<D: SectorDevice>(
@@ -1216,10 +1301,12 @@ impl Volume {
         path: &str,
     ) -> Result<(), Error<D::Error>> {
         self.reset_metadata_cache();
-        let (components, component_count) = short_path(path)?;
+        let (components, component_count) = long_path(path)?;
         let mut directory = DirectoryLocation::Root;
-        for short_name in &components[..component_count] {
-            match self.find_entry_in_directory(device, directory, short_name) {
+        let mut original_components = path.split('/');
+        for component in &components[..component_count] {
+            let original_name = original_components.next().ok_or(Error::InvalidPath)?;
+            match self.find_entry_for_component(device, directory, component.as_slice()) {
                 Ok((start_cluster, _, attributes, _, _)) => {
                     if attributes & 0x10 == 0 {
                         return Err(Error::NotDirectory);
@@ -1231,13 +1318,27 @@ impl Volume {
                 }
                 Err(Error::FileNotFound) => {
                     let cluster =
-                        self.create_directory_in_directory(device, directory, *short_name)?;
+                        self.create_directory_named(device, directory, original_name.as_bytes())?;
                     directory = DirectoryLocation::Cluster(cluster);
                 }
                 Err(error) => return Err(error),
             }
         }
         Ok(())
+    }
+
+    fn create_directory_named<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        name: &[u8],
+    ) -> Result<u16, Error<D::Error>> {
+        if let Ok(name) = core::str::from_utf8(name) {
+            if let Ok(short_name) = short_name::<D::Error>(name) {
+                return self.create_directory_in_directory(device, parent_directory, short_name);
+            }
+        }
+        self.create_long_directory_in_directory(device, parent_directory, name)
     }
 
     fn create_directory_in_directory<D: SectorDevice>(
@@ -1277,12 +1378,15 @@ impl Volume {
         path: &str,
     ) -> Result<(), Error<D::Error>> {
         self.reset_metadata_cache();
-        let (components, component_count) = short_path(path)?;
-        let short_name = components[component_count - 1];
-        let parent_directory =
-            self.resolve_components(device, &components[..component_count - 1])?;
-        let (start_cluster, size, attributes, directory_lba, directory_offset) =
-            self.find_entry_in_directory(device, parent_directory, &short_name)?;
+        let (
+            parent_directory,
+            short_name,
+            start_cluster,
+            size,
+            attributes,
+            directory_lba,
+            directory_offset,
+        ) = self.resolve_path_entry(device, path)?;
         if attributes & 0x10 != 0 {
             return Err(Error::IsDirectory);
         }
@@ -1327,12 +1431,15 @@ impl Volume {
             return Err(Error::UnsupportedOperation);
         }
 
-        let mut deleted_directory = original_directory;
-        deleted_directory[offset] = 0xe5;
-        if let Err(error) = self.write_checked(device, directory_lba, &deleted_directory) {
-            let _ = self.write_checked(device, directory_lba, &original_directory);
-            return Err(error);
-        }
+        let (directory_snapshot, directory_patch_count) = self
+            .mark_entry_deleted_with_lfn(
+                device,
+                parent_directory,
+                directory_lba,
+                directory_offset,
+                &short_name,
+            )
+            .map_err(|(error, _)| error)?;
 
         for index in 0..chain.count {
             if let Err(error) = self.set_fat_entry_all(device, chain.clusters[index], 0) {
@@ -1350,7 +1457,11 @@ impl Volume {
                     }
                 }
                 if chain_restored {
-                    let _ = self.write_checked(device, directory_lba, &original_directory);
+                    let _ = self.restore_directory_snapshot(
+                        device,
+                        &directory_snapshot,
+                        directory_patch_count,
+                    );
                 }
                 return Err(error);
             }
@@ -1368,12 +1479,15 @@ impl Volume {
         path: &str,
     ) -> Result<(), Error<D::Error>> {
         self.reset_metadata_cache();
-        let (components, component_count) = short_path(path)?;
-        let short_name = components[component_count - 1];
-        let parent_directory =
-            self.resolve_components(device, &components[..component_count - 1])?;
-        let (start_cluster, size, attributes, directory_lba, directory_offset) =
-            self.find_entry_in_directory(device, parent_directory, &short_name)?;
+        let (
+            parent_directory,
+            short_name,
+            start_cluster,
+            size,
+            attributes,
+            directory_lba,
+            directory_offset,
+        ) = self.resolve_path_entry(device, path)?;
         if attributes & 0x10 != 0 {
             return Err(Error::IsDirectory);
         }
@@ -1510,12 +1624,15 @@ impl Volume {
         path: &str,
     ) -> Result<(), Error<D::Error>> {
         self.reset_metadata_cache();
-        let (components, component_count) = short_path(path)?;
-        let short_name = components[component_count - 1];
-        let parent_directory =
-            self.resolve_components(device, &components[..component_count - 1])?;
-        let (start_cluster, size, attributes, directory_lba, directory_offset) =
-            self.find_entry_in_directory(device, parent_directory, &short_name)?;
+        let (
+            parent_directory,
+            short_name,
+            start_cluster,
+            size,
+            attributes,
+            directory_lba,
+            directory_offset,
+        ) = self.resolve_path_entry(device, path)?;
         if attributes & 0x10 == 0 {
             return Err(Error::NotDirectory);
         }
@@ -1558,12 +1675,15 @@ impl Volume {
             return Err(Error::UnsupportedOperation);
         }
 
-        let mut deleted_directory = original_directory;
-        deleted_directory[offset] = 0xe5;
-        if let Err(error) = self.write_checked(device, directory_lba, &deleted_directory) {
-            let _ = self.write_checked(device, directory_lba, &original_directory);
-            return Err(error);
-        }
+        let (directory_snapshot, directory_patch_count) = self
+            .mark_entry_deleted_with_lfn(
+                device,
+                parent_directory,
+                directory_lba,
+                directory_offset,
+                &short_name,
+            )
+            .map_err(|(error, _)| error)?;
 
         for index in 0..chain.count {
             if let Err(error) = self.set_fat_entry_all(device, chain.clusters[index], 0) {
@@ -1581,7 +1701,11 @@ impl Volume {
                     }
                 }
                 if chain_restored {
-                    let _ = self.write_checked(device, directory_lba, &original_directory);
+                    let _ = self.restore_directory_snapshot(
+                        device,
+                        &directory_snapshot,
+                        directory_patch_count,
+                    );
                 }
                 return Err(error);
             }
@@ -1590,7 +1714,7 @@ impl Volume {
     }
 
     /// Remove a file or directory tree after validating every entry before the first write.
-    /// Traversal is limited to four 8.3 components and 256 total entries. Open files,
+    /// Traversal is limited to four path components and 256 total entries. Open files,
     /// read-only entries, malformed directory records, and cross-linked chains are rejected.
     pub fn remove_tree<D, F>(
         &self,
@@ -1603,7 +1727,8 @@ impl Volume {
         F: FnMut(File) -> bool,
     {
         self.reset_metadata_cache();
-        let (mut components, component_count) = short_path(path)?;
+        let (mut components, component_count) =
+            self.resolve_existing_path_components(device, path)?;
         let parent = self.resolve_components(device, &components[..component_count - 1])?;
         let mut remaining = MAX_REMOVE_TREE_ENTRIES;
         self.validate_remove_tree_entry(
@@ -1626,7 +1751,7 @@ impl Volume {
         )
     }
 
-    /// Copy a directory tree to a new 8.3 path after validating the whole source first.
+    /// Copy a directory tree to a new path after validating the whole source first.
     /// The destination must be absent and its parent must already exist. Traversal is
     /// limited to 256 entries and four path components; a full nested destination
     /// parent may grow up to the 4,096-entry scan limit. Write failures trigger
@@ -1643,8 +1768,44 @@ impl Volume {
         F: FnMut(File) -> bool,
     {
         self.reset_metadata_cache();
-        let (mut source_components, source_count) = short_path(source)?;
-        let (mut destination_components, destination_count) = short_path(destination)?;
+        let (mut source_components, source_count) =
+            self.resolve_existing_path_components(device, source)?;
+        let (destination_path_components, destination_count) = long_path::<D::Error>(destination)?;
+        let (destination_parent_path, destination_name) =
+            destination.rsplit_once('/').unwrap_or(("", destination));
+        let destination_name_bytes = destination_name.as_bytes();
+        let destination_parent = self.resolve_directory(device, destination_parent_path)?;
+        match self.find_entry_for_component(
+            device,
+            destination_parent,
+            destination_path_components[destination_count - 1].as_slice(),
+        ) {
+            Ok(_) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let destination_short_name = match core::str::from_utf8(destination_name_bytes)
+            .ok()
+            .and_then(|name| short_name::<D::Error>(name).ok())
+        {
+            Some(short_name) => short_name,
+            None => {
+                self.find_unique_short_alias(device, destination_parent, destination_name_bytes)?
+            }
+        };
+        let mut destination_components = [[0u8; 11]; MAX_PATH_COMPONENTS];
+        let destination_parent_count = if destination_parent_path.is_empty() {
+            0
+        } else {
+            let (parent_components, count) =
+                self.resolve_existing_path_components(device, destination_parent_path)?;
+            destination_components[..count].copy_from_slice(&parent_components[..count]);
+            count
+        };
+        if destination_parent_count + 1 != destination_count {
+            return Err(Error::InvalidPath);
+        }
+        destination_components[destination_parent_count] = destination_short_name;
         if destination_count >= source_count
             && destination_components[..source_count] == source_components[..source_count]
         {
@@ -1653,27 +1814,22 @@ impl Volume {
 
         let source_parent =
             self.resolve_components(device, &source_components[..source_count - 1])?;
-        let destination_parent =
-            self.resolve_components(device, &destination_components[..destination_count - 1])?;
         let source_name = source_components[source_count - 1];
-        let destination_name = destination_components[destination_count - 1];
         let (source_cluster, _, source_attributes, _, _) =
             self.find_entry_in_directory(device, source_parent, &source_name)?;
         if source_attributes & 0x10 == 0 {
             return Err(Error::NotDirectory);
         }
-        match self.find_entry_in_directory(device, destination_parent, &destination_name) {
-            Ok(_) => return Err(Error::FileExists),
-            Err(Error::FileNotFound) => {}
-            Err(error) => return Err(error),
-        }
-        let mut entries_remaining = MAX_COPY_TREE_ENTRIES;
+        let destination_slots = match core::str::from_utf8(destination_name_bytes)
+            .ok()
+            .and_then(|name| short_name::<D::Error>(name).ok())
+        {
+            Some(_) => 1,
+            None => destination_name_bytes.len().div_ceil(13) + 1,
+        };
         let mut required_clusters =
-            match self.find_creation_slot(device, destination_parent, destination_name) {
-                Ok(_) => 0,
-                Err(Error::DirectoryFull) => 1,
-                Err(error) => return Err(error),
-            };
+            self.required_directory_growth_clusters(device, destination_parent, destination_slots)?;
+        let mut entries_remaining = MAX_COPY_TREE_ENTRIES;
         self.validate_copy_tree_entry(
             device,
             source_parent,
@@ -1688,14 +1844,13 @@ impl Volume {
         )?;
         self.ensure_free_clusters_available(device, required_clusters)?;
 
-        let source_directory = DirectoryLocation::Cluster(source_cluster);
         let destination_cluster =
-            self.create_directory_in_directory(device, destination_parent, destination_name)?;
+            self.create_directory_named(device, destination_parent, destination_name_bytes)?;
         let mut entries_remaining = MAX_COPY_TREE_ENTRIES - 1;
         if let Err(error) = self.copy_tree_contents(
             device,
             source_parent,
-            source_directory,
+            DirectoryLocation::Cluster(source_cluster),
             DirectoryLocation::Cluster(destination_cluster),
             &mut source_components,
             source_count,
@@ -1788,9 +1943,10 @@ impl Volume {
                 .ok_or(Error::InvalidGeometry)?,
         )
         .map_err(|_| Error::InvalidGeometry)?;
-        let mut child_count = 0usize;
+        let mut child_slots = 0usize;
         let mut scanned = 0usize;
         let mut finished = false;
+        let mut lfn = LfnState::EMPTY;
         for &cluster in &chain.clusters[..chain.count] {
             for sector_index in 0..self.sectors_per_cluster {
                 let lba = self.cluster_sector_lba(cluster, sector_index)?;
@@ -1802,19 +1958,37 @@ impl Volume {
                     }
                     scanned += 1;
                     if entry[0] == 0 {
+                        if lfn.active {
+                            return Err(Error::UnsupportedOperation);
+                        }
                         finished = true;
                         break;
                     }
-                    if entry[0] == 0xe5
-                        || &entry[..11] == b".          "
-                        || &entry[..11] == b"..         "
-                    {
+                    if entry[0] == 0xe5 {
+                        lfn.reset();
                         continue;
                     }
-                    if entry[11] == 0x0f || entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
+                    if entry[11] == 0x0f {
+                        lfn.push(entry);
+                        if !lfn.active || !lfn.valid {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        continue;
+                    }
+                    let long_name = lfn.decode(&entry[..11]);
+                    if lfn.active && long_name.is_none() {
                         return Err(Error::UnsupportedOperation);
                     }
-                    child_count = child_count.checked_add(1).ok_or(Error::DirectoryTooLarge)?;
+                    lfn.reset();
+                    if &entry[..11] == b".          " || &entry[..11] == b"..         " {
+                        continue;
+                    }
+                    if entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    child_slots = child_slots
+                        .checked_add(1 + long_name.map_or(0, |(_, length)| length.div_ceil(13)))
+                        .ok_or(Error::DirectoryTooLarge)?;
                     if source_count == MAX_PATH_COMPONENTS
                         || destination_count == MAX_PATH_COMPONENTS
                     {
@@ -1823,7 +1997,7 @@ impl Volume {
                     let child_name = normalized_short_name(&entry[..11])?;
                     source_components[source_count] = child_name;
                     destination_components[destination_count] = child_name;
-                    let mut checked_path = [0u8; MAX_PATH_BYTES];
+                    let mut checked_path = [0u8; MAX_SHORT_PATH_BYTES];
                     let _ = format_short_path(
                         &source_components[..source_count + 1],
                         &mut checked_path,
@@ -1857,7 +2031,7 @@ impl Volume {
             .checked_sub(2)
             .filter(|capacity| *capacity > 0)
             .ok_or(Error::InvalidGeometry)?;
-        let entries_beyond_first_cluster = child_count.saturating_sub(first_cluster_capacity);
+        let entries_beyond_first_cluster = child_slots.saturating_sub(first_cluster_capacity);
         let additional_directory_clusters = entries_beyond_first_cluster
             .checked_add(entries_per_cluster - 1)
             .ok_or(Error::DirectoryTooLarge)?
@@ -1888,6 +2062,7 @@ impl Volume {
         self.validate_directory_dots(device, source_parent, start_cluster, &chain)?;
         let mut scanned = 0usize;
         let mut finished = false;
+        let mut lfn = LfnState::EMPTY;
         for &cluster in &chain.clusters[..chain.count] {
             for sector_index in 0..self.sectors_per_cluster {
                 let lba = self.cluster_sector_lba(cluster, sector_index)?;
@@ -1899,16 +2074,32 @@ impl Volume {
                     }
                     scanned += 1;
                     if entry[0] == 0 {
+                        if lfn.active {
+                            return Err(Error::UnsupportedOperation);
+                        }
                         finished = true;
                         break;
                     }
-                    if entry[0] == 0xe5
-                        || &entry[..11] == b".          "
-                        || &entry[..11] == b"..         "
-                    {
+                    if entry[0] == 0xe5 {
+                        lfn.reset();
                         continue;
                     }
-                    if entry[11] == 0x0f || entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
+                    if entry[11] == 0x0f {
+                        lfn.push(entry);
+                        if !lfn.active || !lfn.valid {
+                            return Err(Error::UnsupportedOperation);
+                        }
+                        continue;
+                    }
+                    let long_name = lfn.decode(&entry[..11]);
+                    if lfn.active && long_name.is_none() {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    lfn.reset();
+                    if &entry[..11] == b".          " || &entry[..11] == b"..         " {
+                        continue;
+                    }
+                    if entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
                         return Err(Error::UnsupportedOperation);
                     }
                     if *entries_remaining == 0
@@ -1930,11 +2121,15 @@ impl Volume {
                         if source_start < 2 || u32::from(source_start) > self.cluster_count + 1 {
                             return Err(Error::InvalidStartCluster);
                         }
-                        let destination_start = self.create_directory_in_directory(
-                            device,
-                            destination_directory,
-                            name,
-                        )?;
+                        let destination_start = if let Some((long_name, length)) = long_name {
+                            self.create_directory_named(
+                                device,
+                                destination_directory,
+                                &long_name[..length],
+                            )?
+                        } else {
+                            self.create_directory_in_directory(device, destination_directory, name)?
+                        };
                         self.copy_tree_contents(
                             device,
                             source_directory,
@@ -1963,8 +2158,15 @@ impl Volume {
                             write_authorized: false,
                         };
                         let _ = self.validate_complete_file_chain(device, source_file)?;
-                        let mut destination_file =
-                            self.create_entry_in_directory(device, destination_directory, name)?;
+                        let mut destination_file = if let Some((long_name, length)) = long_name {
+                            self.create_long_file_entry(
+                                device,
+                                destination_directory,
+                                &long_name[..length],
+                            )?
+                        } else {
+                            self.create_entry_in_directory(device, destination_directory, name)?
+                        };
                         self.copy_file_contents(device, source_file, &mut destination_file)?;
                     }
                 }
@@ -2083,6 +2285,7 @@ impl Volume {
         let mut current = start_cluster;
         let mut scanned = 0usize;
         let mut finished = false;
+        let mut lfn = LfnState::EMPTY;
         for cluster_index in 0..cluster_count {
             for sector_index in 0..self.sectors_per_cluster {
                 let lba = self.cluster_sector_lba(current, sector_index)?;
@@ -2094,16 +2297,28 @@ impl Volume {
                     }
                     scanned += 1;
                     if entry[0] == 0 {
+                        if lfn.active {
+                            return Err(Error::UnsupportedOperation);
+                        }
                         finished = true;
                         break;
                     }
-                    if entry[0] == 0xe5
-                        || &entry[..11] == b".          "
-                        || &entry[..11] == b"..         "
-                    {
+                    if entry[0] == 0xe5 {
+                        lfn.reset();
                         continue;
                     }
-                    if entry[11] == 0x0f || entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
+                    if entry[11] == 0x0f {
+                        lfn.push(entry);
+                        continue;
+                    }
+                    if lfn.active && lfn.decode(&entry[..11]).is_none() {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    lfn.reset();
+                    if &entry[..11] == b".          " || &entry[..11] == b"..         " {
+                        continue;
+                    }
+                    if entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
                         return Err(Error::UnsupportedOperation);
                     }
                     if component_count == MAX_PATH_COMPONENTS {
@@ -2111,7 +2326,7 @@ impl Volume {
                     }
                     let child_name = normalized_short_name(&entry[..11])?;
                     components[component_count] = child_name;
-                    let mut checked_path = [0u8; MAX_PATH_BYTES];
+                    let mut checked_path = [0u8; MAX_SHORT_PATH_BYTES];
                     let _ =
                         format_short_path(&components[..component_count + 1], &mut checked_path)?;
                     self.validate_remove_tree_entry(
@@ -2154,7 +2369,7 @@ impl Volume {
         *remaining -= 1;
         let (start_cluster, size, attributes, _, _) =
             self.find_entry_in_directory(device, parent, &name)?;
-        let mut path_buffer = [0u8; MAX_PATH_BYTES];
+        let mut path_buffer = [0u8; MAX_SHORT_PATH_BYTES];
         if attributes & 0x10 == 0 {
             let path = format_short_path(&components[..component_count], &mut path_buffer)?;
             return self.unlink_file(device, path);
@@ -2176,6 +2391,7 @@ impl Volume {
         let mut current = start_cluster;
         let mut scanned = 0usize;
         let mut finished = false;
+        let mut lfn = LfnState::EMPTY;
         for cluster_index in 0..cluster_count {
             for sector_index in 0..self.sectors_per_cluster {
                 let lba = self.cluster_sector_lba(current, sector_index)?;
@@ -2187,16 +2403,28 @@ impl Volume {
                     }
                     scanned += 1;
                     if entry[0] == 0 {
+                        if lfn.active {
+                            return Err(Error::UnsupportedOperation);
+                        }
                         finished = true;
                         break;
                     }
-                    if entry[0] == 0xe5
-                        || &entry[..11] == b".          "
-                        || &entry[..11] == b"..         "
-                    {
+                    if entry[0] == 0xe5 {
+                        lfn.reset();
                         continue;
                     }
-                    if entry[11] == 0x0f || entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
+                    if entry[11] == 0x0f {
+                        lfn.push(entry);
+                        continue;
+                    }
+                    if lfn.active && lfn.decode(&entry[..11]).is_none() {
+                        return Err(Error::UnsupportedOperation);
+                    }
+                    lfn.reset();
+                    if &entry[..11] == b".          " || &entry[..11] == b"..         " {
+                        continue;
+                    }
+                    if entry[11] & 0x08 != 0 || entry[11] & 0xc0 != 0 {
                         return Err(Error::UnsupportedOperation);
                     }
                     if component_count == MAX_PATH_COMPONENTS {
@@ -2204,7 +2432,7 @@ impl Volume {
                     }
                     let child_name = normalized_short_name(&entry[..11])?;
                     components[component_count] = child_name;
-                    let mut checked_path = [0u8; MAX_PATH_BYTES];
+                    let mut checked_path = [0u8; MAX_SHORT_PATH_BYTES];
                     let _ =
                         format_short_path(&components[..component_count + 1], &mut checked_path)?;
                     self.remove_tree_entry(
@@ -2267,6 +2495,283 @@ impl Volume {
     /// Rename a file or directory in place or move it to another existing directory.
     /// Moves preserve metadata and cluster chains, never replace a target, and reject cycles.
     pub fn rename_path<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        self.reset_metadata_cache();
+        if let (Ok((old_short, old_count)), Ok((_new_short, _new_count))) = (
+            short_path::<D::Error>(old_path),
+            short_path::<D::Error>(new_path),
+        ) {
+            let old_parent = self.resolve_components(device, &old_short[..old_count - 1])?;
+            if let Ok((_, _, _, lba, offset)) =
+                self.find_entry_in_directory(device, old_parent, &old_short[old_count - 1])
+            {
+                let (_, lfn_count) = self.find_preceding_lfn_positions(
+                    device,
+                    old_parent,
+                    lba,
+                    offset,
+                    &old_short[old_count - 1],
+                )?;
+                if lfn_count == 0 {
+                    return self.rename_path_short(device, old_path, new_path);
+                }
+            } else {
+                return self.rename_path_short(device, old_path, new_path);
+            }
+        }
+        self.rename_path_with_lfn(device, old_path, new_path)
+    }
+
+    fn rename_path_with_lfn<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), Error<D::Error>> {
+        self.reset_metadata_cache();
+        let (old_components, old_count) =
+            self.resolve_existing_path_components(device, old_path)?;
+        let (destination_components, destination_count) = long_path::<D::Error>(new_path)?;
+        let (new_parent_path, new_name) = new_path.rsplit_once('/').unwrap_or(("", new_path));
+        let new_name_bytes = new_name.as_bytes();
+        let old_parent = self.resolve_components(device, &old_components[..old_count - 1])?;
+        let new_parent = self.resolve_directory(device, new_parent_path)?;
+        let (new_parent_components, new_parent_count) = if new_parent_path.is_empty() {
+            ([[0u8; 11]; MAX_PATH_COMPONENTS], 0)
+        } else {
+            self.resolve_existing_path_components(device, new_parent_path)?
+        };
+        if new_parent_count + 1 != destination_count {
+            return Err(Error::InvalidPath);
+        }
+        let old_name = old_components[old_count - 1];
+        let (start_cluster, size, attributes, directory_lba, directory_offset) =
+            self.find_entry_in_directory(device, old_parent, &old_name)?;
+        self.find_preceding_lfn_positions(
+            device,
+            old_parent,
+            directory_lba,
+            directory_offset,
+            &old_name,
+        )?;
+
+        let mut original_source_sector = [0u8; SECTOR_SIZE];
+        self.read_checked(device, directory_lba, &mut original_source_sector)?;
+        let source_offset = usize::from(directory_offset);
+        if source_offset > SECTOR_SIZE - 32 || source_offset % 32 != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut source_entry = [0u8; 32];
+        source_entry.copy_from_slice(&original_source_sector[source_offset..source_offset + 32]);
+        if source_entry[0] == 0
+            || source_entry[0] == 0xe5
+            || &source_entry[..11] != &old_name
+            || source_entry[11] != attributes
+            || read_u16(&source_entry, 26) != start_cluster
+            || read_u32(&source_entry, 28) != size
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let is_directory = attributes & 0x10 != 0;
+        if is_directory {
+            if attributes & 0x19 != 0x10 || attributes & 0xc0 != 0 || size != 0 {
+                return Err(Error::UnsupportedOperation);
+            }
+            if start_cluster < 2 || u32::from(start_cluster) > self.cluster_count + 1 {
+                return Err(Error::InvalidStartCluster);
+            }
+            let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+            self.validate_directory_dots(device, old_parent, start_cluster, &chain)?;
+            let checked_old_parent = self.resolve_directory_move_parent(
+                device,
+                &old_components[..old_count - 1],
+                start_cluster,
+            )?;
+            let checked_new_parent = self.resolve_directory_move_parent(
+                device,
+                &new_parent_components[..new_parent_count],
+                start_cluster,
+            )?;
+            if checked_old_parent != old_parent || checked_new_parent != new_parent {
+                return Err(Error::UnsupportedOperation);
+            }
+        } else {
+            if attributes & 0x01 != 0 {
+                return Err(Error::ReadOnly);
+            }
+            if attributes & 0x18 != 0 || attributes & 0xc0 != 0 {
+                return Err(Error::UnsupportedOperation);
+            }
+            let file = File {
+                start_cluster,
+                size,
+                directory_lba,
+                directory_offset,
+                short_name: old_name,
+                parent_directory: old_parent,
+                write_authorized: false,
+            };
+            let _ = self.validate_complete_file_chain(device, file)?;
+        }
+
+        let existing_destination = self.find_entry_for_component(
+            device,
+            new_parent,
+            destination_components[destination_count - 1].as_slice(),
+        );
+        let same_source = match existing_destination {
+            Ok((_, _, _, lba, offset)) => {
+                if lba != directory_lba || offset != directory_offset {
+                    return Err(Error::FileExists);
+                }
+                true
+            }
+            Err(Error::FileNotFound) => false,
+            Err(error) => return Err(error),
+        };
+        let destination_short_name = match core::str::from_utf8(new_name_bytes)
+            .ok()
+            .and_then(|name| short_name::<D::Error>(name).ok())
+        {
+            Some(short_name) => short_name,
+            None if same_source => old_name,
+            None => self.find_unique_short_alias(device, new_parent, new_name_bytes)?,
+        };
+        if same_source
+            && new_parent == old_parent
+            && core::str::from_utf8(new_name_bytes)
+                .ok()
+                .and_then(|name| short_name::<D::Error>(name).ok())
+                == Some(old_name)
+        {
+            return Ok(());
+        }
+        if old_parent == new_parent && old_path.rsplit('/').next() == Some(new_name) {
+            return Ok(());
+        }
+
+        let long_name = if core::str::from_utf8(new_name_bytes)
+            .ok()
+            .and_then(|name| short_name::<D::Error>(name).ok())
+            .is_some()
+        {
+            None
+        } else {
+            Some(new_name_bytes)
+        };
+        let slots_needed = long_name.map_or(1, |name| name.len().div_ceil(13) + 1);
+        let (run, growth) = self.find_creation_run_with_growth(device, new_parent, slots_needed)?;
+        let new_file = match self.write_rename_entry_transaction(
+            device,
+            new_parent,
+            long_name,
+            destination_short_name,
+            &run,
+            &source_entry,
+        ) {
+            Ok(file) => file,
+            Err((error, directory_restored)) => {
+                if directory_restored && growth.count != 0 {
+                    self.rollback_fat_append(
+                        device,
+                        &growth.clusters[..growth.count],
+                        growth.old_tail,
+                    );
+                }
+                return Err(if directory_restored {
+                    error
+                } else {
+                    Error::PartialCopy
+                });
+            }
+        };
+
+        let mut original_dotdot = None;
+        if is_directory && old_parent != new_parent {
+            let dotdot_lba = self.cluster_sector_lba(start_cluster, 0)?;
+            let mut original = [0u8; SECTOR_SIZE];
+            self.read_checked(device, dotdot_lba, &mut original)?;
+            let mut updated = original;
+            let new_parent_cluster = match new_parent {
+                DirectoryLocation::Root => 0,
+                DirectoryLocation::Cluster(cluster) => cluster,
+            };
+            updated[32 + 26..32 + 28].copy_from_slice(&new_parent_cluster.to_le_bytes());
+            if let Err(error) = self.write_checked(device, dotdot_lba, &updated) {
+                if self.write_checked(device, dotdot_lba, &original).is_err() {
+                    return Err(Error::PartialCopy);
+                }
+                if self
+                    .mark_entry_deleted_with_lfn(
+                        device,
+                        new_parent,
+                        new_file.directory_lba,
+                        new_file.directory_offset,
+                        &destination_short_name,
+                    )
+                    .is_err()
+                {
+                    return Err(Error::PartialCopy);
+                }
+                if growth.count != 0 {
+                    self.rollback_fat_append(
+                        device,
+                        &growth.clusters[..growth.count],
+                        growth.old_tail,
+                    );
+                }
+                return Err(error);
+            }
+            original_dotdot = Some((dotdot_lba, original));
+        }
+
+        match self.mark_entry_deleted_with_lfn(
+            device,
+            old_parent,
+            directory_lba,
+            directory_offset,
+            &old_name,
+        ) {
+            Ok(_) => Ok(()),
+            Err((error, source_restored)) => {
+                if !source_restored {
+                    return Err(Error::PartialCopy);
+                }
+                if let Some((lba, original)) = original_dotdot {
+                    if self.write_checked(device, lba, &original).is_err() {
+                        return Err(Error::PartialCopy);
+                    }
+                }
+                if self
+                    .mark_entry_deleted_with_lfn(
+                        device,
+                        new_parent,
+                        new_file.directory_lba,
+                        new_file.directory_offset,
+                        &destination_short_name,
+                    )
+                    .is_err()
+                {
+                    return Err(Error::PartialCopy);
+                }
+                if growth.count != 0 {
+                    self.rollback_fat_append(
+                        device,
+                        &growth.clusters[..growth.count],
+                        growth.old_tail,
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn rename_path_short<D: SectorDevice>(
         &self,
         device: &mut D,
         old_path: &str,
@@ -3120,12 +3625,14 @@ impl Volume {
         let slots_needed = lfn_count + 1;
         let (run, growth) =
             self.find_creation_run_with_growth(device, parent_directory, slots_needed)?;
-        match self.write_long_file_entry_transaction(
+        match self.write_long_entry_transaction(
             device,
             parent_directory,
             name,
             short_name,
             &run,
+            0x20,
+            0,
         ) {
             Ok(file) => Ok(file),
             Err((error, directory_restored)) => {
@@ -3135,6 +3642,71 @@ impl Volume {
                         &growth.clusters[..growth.count],
                         growth.old_tail,
                     );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn create_long_directory_in_directory<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        name: &[u8],
+    ) -> Result<u16, Error<D::Error>> {
+        if !valid_lfn_component(name) {
+            return Err(Error::InvalidPath);
+        }
+        let short_name = self.find_unique_short_alias(device, parent_directory, name)?;
+        let slots_needed = name.len().div_ceil(13) + 1;
+        let (run, growth) =
+            self.find_creation_run_with_growth(device, parent_directory, slots_needed)?;
+        let cluster = match self.find_free_clusters(device, 1) {
+            Ok(clusters) => clusters[0],
+            Err(error) => {
+                if growth.count != 0 {
+                    self.rollback_fat_append(
+                        device,
+                        &growth.clusters[..growth.count],
+                        growth.old_tail,
+                    );
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.initialize_directory_cluster(device, cluster, parent_directory) {
+            if growth.count != 0 {
+                self.rollback_fat_append(device, &growth.clusters[..growth.count], growth.old_tail);
+            }
+            return Err(error);
+        }
+        if let Err(error) = self.set_fat_entry_all(device, cluster, u16::MAX) {
+            self.rollback_fat_append(device, &[cluster], None);
+            if growth.count != 0 {
+                self.rollback_fat_append(device, &growth.clusters[..growth.count], growth.old_tail);
+            }
+            return Err(error);
+        }
+        match self.write_long_entry_transaction(
+            device,
+            parent_directory,
+            name,
+            short_name,
+            &run,
+            0x10,
+            cluster,
+        ) {
+            Ok(_) => Ok(cluster),
+            Err((error, directory_restored)) => {
+                if directory_restored {
+                    self.rollback_fat_append(device, &[cluster], None);
+                    if growth.count != 0 {
+                        self.rollback_fat_append(
+                            device,
+                            &growth.clusters[..growth.count],
+                            growth.old_tail,
+                        );
+                    }
                 }
                 Err(error)
             }
@@ -3313,6 +3885,48 @@ impl Volume {
         Ok((expanded_run, growth))
     }
 
+    fn required_directory_growth_clusters<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        needed_slots: usize,
+    ) -> Result<usize, Error<D::Error>> {
+        let run = self.find_creation_run(device, directory, needed_slots)?;
+        if run.count == needed_slots {
+            return Ok(0);
+        }
+        let start_cluster = match directory {
+            DirectoryLocation::Root => return Err(Error::RootDirectoryFull),
+            DirectoryLocation::Cluster(cluster) => cluster,
+        };
+        let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+        let entries_per_cluster = usize::try_from(
+            self.sectors_per_cluster
+                .checked_mul((SECTOR_SIZE / 32) as u32)
+                .ok_or(Error::InvalidGeometry)?,
+        )
+        .map_err(|_| Error::InvalidGeometry)?;
+        let missing_slots = needed_slots.saturating_sub(run.trailing_free);
+        let growth_count = missing_slots
+            .checked_add(entries_per_cluster - 1)
+            .ok_or(Error::DirectoryTooLarge)?
+            / entries_per_cluster;
+        let expanded_clusters = chain
+            .count
+            .checked_add(growth_count)
+            .ok_or(Error::DirectoryTooLarge)?;
+        let expanded_entries = expanded_clusters
+            .checked_mul(entries_per_cluster)
+            .ok_or(Error::DirectoryTooLarge)?;
+        if growth_count == 0
+            || expanded_clusters > MAX_DIRECTORY_CLUSTERS_PER_SCAN
+            || expanded_entries > MAX_DIRECTORY_ENTRIES
+        {
+            return Err(Error::DirectoryTooLarge);
+        }
+        Ok(growth_count)
+    }
+
     fn find_creation_run<D: SectorDevice>(
         &self,
         device: &mut D,
@@ -3411,13 +4025,110 @@ impl Volume {
         Ok(run)
     }
 
-    fn write_long_file_entry_transaction<D: SectorDevice>(
+    fn write_rename_entry_transaction<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        parent_directory: DirectoryLocation,
+        long_name: Option<&[u8]>,
+        short_name: [u8; 11],
+        run: &DirectoryRun,
+        source_entry: &[u8; 32],
+    ) -> Result<File, (Error<D::Error>, bool)> {
+        let lfn_count = match long_name {
+            Some(name) if valid_lfn_component(name) => name.len().div_ceil(13),
+            Some(_) => return Err((Error::InvalidPath, true)),
+            None => 0,
+        };
+        let slots_needed = lfn_count + 1;
+        if run.count != slots_needed || slots_needed > MAX_LONG_CREATE_SLOTS {
+            return Err((Error::InvalidGeometry, true));
+        }
+
+        let mut patches = [DirectoryPatch::EMPTY; MAX_LONG_CREATE_PATCHES];
+        let mut patch_count = 0usize;
+        if let Some(name) = long_name {
+            for index in 0..lfn_count {
+                let ordinal = (lfn_count - index) as u8;
+                let entry = encode_lfn_entry(name, &short_name, ordinal, lfn_count as u8);
+                let position = run.positions[index];
+                let patch_index = self
+                    .directory_patch_index(device, position.lba, &mut patches, &mut patch_count)
+                    .map_err(|error| (error, true))?;
+                let offset = usize::from(position.offset);
+                if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+                    return Err((Error::InvalidGeometry, true));
+                }
+                patches[patch_index].updated[offset..offset + 32].copy_from_slice(&entry);
+            }
+        }
+
+        let short_position = run.positions[lfn_count];
+        let short_patch_index = self
+            .directory_patch_index(device, short_position.lba, &mut patches, &mut patch_count)
+            .map_err(|error| (error, true))?;
+        let short_offset = usize::from(short_position.offset);
+        if short_offset > SECTOR_SIZE - 32 || short_offset % 32 != 0 {
+            return Err((Error::InvalidGeometry, true));
+        }
+        let mut renamed_entry = *source_entry;
+        renamed_entry[..11].copy_from_slice(&short_name);
+        patches[short_patch_index].updated[short_offset..short_offset + 32]
+            .copy_from_slice(&renamed_entry);
+
+        if let Some(following) = run.following {
+            let patch_index = self
+                .directory_patch_index(device, following.lba, &mut patches, &mut patch_count)
+                .map_err(|error| (error, true))?;
+            let offset = usize::from(following.offset);
+            if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+                return Err((Error::InvalidGeometry, true));
+            }
+            patches[patch_index].updated[offset] = 0;
+        }
+
+        let mut attempted = [false; MAX_LONG_CREATE_PATCHES];
+        for index in 0..patch_count {
+            if index == short_patch_index {
+                continue;
+            }
+            attempted[index] = true;
+            if let Err(error) =
+                self.write_checked(device, patches[index].lba, &patches[index].updated)
+            {
+                let restored = self.restore_directory_patches(device, &patches, &attempted);
+                return Err((error, restored));
+            }
+        }
+        attempted[short_patch_index] = true;
+        if let Err(error) = self.write_checked(
+            device,
+            patches[short_patch_index].lba,
+            &patches[short_patch_index].updated,
+        ) {
+            let restored = self.restore_directory_patches(device, &patches, &attempted);
+            return Err((error, restored));
+        }
+
+        Ok(File {
+            start_cluster: read_u16(source_entry, 26),
+            size: read_u32(source_entry, 28),
+            directory_lba: short_position.lba,
+            directory_offset: short_position.offset,
+            short_name,
+            parent_directory,
+            write_authorized: false,
+        })
+    }
+
+    fn write_long_entry_transaction<D: SectorDevice>(
         &self,
         device: &mut D,
         parent_directory: DirectoryLocation,
         name: &[u8],
         short_name: [u8; 11],
         run: &DirectoryRun,
+        attributes: u8,
+        start_cluster: u16,
     ) -> Result<File, (Error<D::Error>, bool)> {
         if !valid_lfn_component(name) {
             return Err((Error::InvalidPath, true));
@@ -3467,7 +4178,8 @@ impl Volume {
         let short_entry = &mut patches[short_patch_index].updated[short_offset..short_offset + 32];
         short_entry.fill(0);
         short_entry[..11].copy_from_slice(&short_name);
-        short_entry[11] = 0x20;
+        short_entry[11] = attributes;
+        short_entry[26..28].copy_from_slice(&start_cluster.to_le_bytes());
 
         if let Some(following) = run.following {
             let patch_index = match self.directory_patch_index(
@@ -3565,6 +4277,164 @@ impl Volume {
             }
         }
         restored
+    }
+
+    fn find_preceding_lfn_positions<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        target_lba: u32,
+        target_offset: u16,
+        short_name: &[u8; 11],
+    ) -> Result<([DirectoryPosition; MAX_LFN_SLOTS], usize), Error<D::Error>> {
+        let mut positions = [DirectoryPosition::EMPTY; MAX_LFN_SLOTS];
+        let mut position_count = 0usize;
+        let mut lfn = LfnState::EMPTY;
+        let mut found = None;
+        let mut inspect = |entry: &[u8], position: DirectoryPosition| -> bool {
+            if position.lba == target_lba && position.offset == target_offset {
+                if &entry[..11] == short_name {
+                    found = Some(
+                        if position_count == usize::from(lfn.slot_count)
+                            && lfn.decode(short_name).is_some()
+                        {
+                            position_count
+                        } else {
+                            0
+                        },
+                    );
+                } else {
+                    found = Some(0);
+                }
+                return true;
+            }
+            if entry[11] == 0x0f {
+                if entry[0] & 0x40 != 0 {
+                    lfn.reset();
+                    position_count = 0;
+                }
+                lfn.push(entry);
+                if lfn.active && position_count < positions.len() {
+                    positions[position_count] = position;
+                    position_count += 1;
+                }
+            } else {
+                lfn.reset();
+                position_count = 0;
+            }
+            false
+        };
+
+        match directory {
+            DirectoryLocation::Root => {
+                let mut scanned = 0u16;
+                let mut sector = [0u8; SECTOR_SIZE];
+                'root: for sector_index in 0..self.root_dir_sectors {
+                    let lba = self
+                        .root_start
+                        .checked_add(sector_index)
+                        .ok_or(Error::InvalidGeometry)?;
+                    self.read_checked(device, lba, &mut sector)?;
+                    for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                        if scanned == self.root_entries || entry[0] == 0 {
+                            break 'root;
+                        }
+                        scanned += 1;
+                        if inspect(
+                            entry,
+                            DirectoryPosition {
+                                lba,
+                                offset: (entry_index * 32) as u16,
+                            },
+                        ) {
+                            break 'root;
+                        }
+                    }
+                }
+            }
+            DirectoryLocation::Cluster(start_cluster) => {
+                let chain = self.validate_complete_directory_chain(device, start_cluster)?;
+                let mut scanned = 0usize;
+                'directory: for &cluster in &chain.clusters[..chain.count] {
+                    let mut sector = [0u8; SECTOR_SIZE];
+                    for sector_index in 0..self.sectors_per_cluster {
+                        let lba = self.cluster_sector_lba(cluster, sector_index)?;
+                        self.read_checked(device, lba, &mut sector)?;
+                        for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                            if scanned == MAX_DIRECTORY_ENTRIES || entry[0] == 0 {
+                                break 'directory;
+                            }
+                            scanned += 1;
+                            if inspect(
+                                entry,
+                                DirectoryPosition {
+                                    lba,
+                                    offset: (entry_index * 32) as u16,
+                                },
+                            ) {
+                                break 'directory;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let count = found.ok_or(Error::FileNotFound)?;
+        Ok((positions, count))
+    }
+
+    fn mark_entry_deleted_with_lfn<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        directory: DirectoryLocation,
+        target_lba: u32,
+        target_offset: u16,
+        short_name: &[u8; 11],
+    ) -> Result<([DirectoryPatch; MAX_LONG_CREATE_PATCHES], usize), (Error<D::Error>, bool)> {
+        let (lfn_positions, lfn_count) = self
+            .find_preceding_lfn_positions(device, directory, target_lba, target_offset, short_name)
+            .map_err(|error| (error, true))?;
+        let mut patches = [DirectoryPatch::EMPTY; MAX_LONG_CREATE_PATCHES];
+        let mut patch_count = 0usize;
+        for position in lfn_positions[..lfn_count]
+            .iter()
+            .copied()
+            .chain(core::iter::once(DirectoryPosition {
+                lba: target_lba,
+                offset: target_offset,
+            }))
+        {
+            let patch_index = self
+                .directory_patch_index(device, position.lba, &mut patches, &mut patch_count)
+                .map_err(|error| (error, true))?;
+            let offset = usize::from(position.offset);
+            if offset > SECTOR_SIZE - 32 || offset % 32 != 0 {
+                return Err((Error::InvalidGeometry, true));
+            }
+            patches[patch_index].updated[offset] = 0xe5;
+        }
+        let mut attempted = [false; MAX_LONG_CREATE_PATCHES];
+        for index in 0..patch_count {
+            attempted[index] = true;
+            if let Err(error) =
+                self.write_checked(device, patches[index].lba, &patches[index].updated)
+            {
+                let restored = self.restore_directory_patches(device, &patches, &attempted);
+                return Err((error, restored));
+            }
+        }
+        Ok((patches, patch_count))
+    }
+
+    fn restore_directory_snapshot<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        patches: &[DirectoryPatch; MAX_LONG_CREATE_PATCHES],
+        patch_count: usize,
+    ) -> bool {
+        let mut attempted = [false; MAX_LONG_CREATE_PATCHES];
+        attempted[..patch_count].fill(true);
+        self.restore_directory_patches(device, patches, &attempted)
     }
 
     fn find_creation_slot_with_growth<D: SectorDevice>(
@@ -5660,8 +6530,10 @@ fn mark_short_alias_suffix(long_name: &[u8], existing: &[u8; 11], used: &mut [bo
 
 /// Resolve a FAT16 path against a canonical cwd and return its root-relative form.
 /// A leading slash starts at the volume root; `.` and `..` are resolved before
-/// validating ordinary components as 8.3 names. Repeated and trailing slashes
-/// are ignored, and attempts to move above the root remain at the root.
+/// validating ordinary components as ASCII FAT names. Valid 8.3 components are
+/// uppercased as before, while LFN components retain their supplied display case.
+/// Repeated and trailing slashes are ignored, and attempts to move above the root
+/// remain at the root.
 pub fn normalize_path(
     path: &str,
     cwd: &str,
@@ -5677,9 +6549,16 @@ pub fn normalize_path(
     let mut components = [LongPathComponent::EMPTY; MAX_PATH_COMPONENTS];
     let mut count = 0usize;
     if !path.starts_with('/') && !cwd.is_empty() {
-        let (current, current_count) = long_path::<core::convert::Infallible>(cwd)?;
-        components[..current_count].copy_from_slice(&current[..current_count]);
-        count = current_count;
+        if cwd.is_empty() || cwd.len() > MAX_PATH_BYTES {
+            return Err(Error::InvalidPath);
+        }
+        for component in cwd.split('/') {
+            if count == MAX_PATH_COMPONENTS {
+                return Err(Error::InvalidPath);
+            }
+            components[count] = normalized_path_component(component)?;
+            count += 1;
+        }
     }
 
     for component in path.split('/') {
@@ -5693,13 +6572,7 @@ pub fn normalize_path(
         if count == MAX_PATH_COMPONENTS {
             return Err(Error::InvalidPath);
         }
-        if !valid_lfn_component(component.as_bytes()) {
-            return Err(Error::InvalidPath);
-        }
-        components[count].len = component.len() as u16;
-        for (destination, source) in components[count].bytes.iter_mut().zip(component.bytes()) {
-            *destination = source.to_ascii_uppercase();
-        }
+        components[count] = normalized_path_component(component)?;
         count += 1;
     }
 
@@ -5725,6 +6598,25 @@ pub fn normalize_path(
         canonical_len += bytes.len();
     }
     Ok((output, canonical_len))
+}
+
+fn normalized_path_component(
+    component: &str,
+) -> Result<LongPathComponent, Error<core::convert::Infallible>> {
+    if !valid_lfn_component(component.as_bytes()) {
+        return Err(Error::InvalidPath);
+    }
+    let uppercase = short_name::<core::convert::Infallible>(component).is_ok();
+    let mut normalized = LongPathComponent::EMPTY;
+    normalized.len = component.len() as u16;
+    for (destination, source) in normalized.bytes.iter_mut().zip(component.bytes()) {
+        *destination = if uppercase {
+            source.to_ascii_uppercase()
+        } else {
+            source
+        };
+    }
+    Ok(normalized)
 }
 
 fn short_path<E>(path: &str) -> Result<([[u8; 11]; MAX_PATH_COMPONENTS], usize), Error<E>> {
@@ -5840,7 +6732,7 @@ fn normalized_short_name<E>(bytes: &[u8]) -> Result<[u8; 11], Error<E>> {
 
 fn format_short_path<'a, E>(
     components: &[[u8; 11]],
-    output: &'a mut [u8; MAX_PATH_BYTES],
+    output: &'a mut [u8; MAX_SHORT_PATH_BYTES],
 ) -> Result<&'a str, Error<E>> {
     if components.is_empty() || components.len() > MAX_PATH_COMPONENTS {
         return Err(Error::InvalidPath);

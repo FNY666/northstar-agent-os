@@ -96,10 +96,14 @@ const MAX_PROCESS_ELF_BYTES: usize = USER_ELF_MAX_BYTES;
 const MAX_PROCESS_ARGUMENT_BYTES: usize = 128;
 const MAX_RUNTIME_TASKS: usize = 3;
 const PAGE_TABLE_FRAME_COUNT: usize = 4;
-#[cfg(northstar_fat16_boot)]
+// Directory syscalls recurse through bounded path processing; the ordinary
+// FAT16 runtime reserves twelve kernel-stack pages for those operations.
+#[cfg(all(northstar_fat16_boot, northstar_fat16_process_test))]
 const PROCESS_KERNEL_STACK_PAGES: usize = 8;
-// The focused process-spawn fixture keeps its original exact 12-frame child
-// accounting; ordinary FAT16 builds retain the production eight-page stack.
+#[cfg(all(northstar_fat16_boot, not(northstar_fat16_process_test)))]
+const PROCESS_KERNEL_STACK_PAGES: usize = 12;
+// Keep the focused process-spawn fixture's independent four-page child stack;
+// this preserves its existing exact child-frame accounting.
 #[cfg(all(northstar_fat16_boot, northstar_fat16_process_test))]
 const FAT16_CHILD_KERNEL_STACK_PAGES: usize = PAGE_TABLE_FRAME_COUNT;
 #[cfg(all(northstar_fat16_boot, not(northstar_fat16_process_test)))]

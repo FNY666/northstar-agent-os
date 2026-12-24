@@ -265,6 +265,64 @@ def verify_root_lfn_record(name, alias, expected_data):
         pending_lfn = []
     raise RuntimeError(f"root image omitted the LFN record {name!r} / {alias!r}")
 
+def verify_root_lfn_directory(name, alias):
+    image = disk.read_bytes()
+    bps = int.from_bytes(image[11:13], "little")
+    reserved = int.from_bytes(image[14:16], "little")
+    fats = image[16]
+    root_entries = int.from_bytes(image[17:19], "little")
+    sectors_per_fat = int.from_bytes(image[22:24], "little")
+    root_offset = (reserved + fats * sectors_per_fat) * bps
+    root = image[root_offset:root_offset + root_entries * 32]
+    alias_count = sum(
+        1 for offset in range(0, len(root), 32)
+        if root[offset] not in (0, 0xe5) and root[offset + 11] != 0x0f
+        and root[offset:offset + 11] == alias
+    )
+    pending_lfn = []
+    for offset in range(0, len(root), 32):
+        entry = root[offset:offset + 32]
+        if entry[0] == 0:
+            break
+        if entry[0] == 0xe5:
+            pending_lfn = []
+            continue
+        if entry[11] == 0x0f:
+            pending_lfn.append(entry)
+            continue
+        if entry[:11] == alias:
+            units_offsets = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+            checksum = 0
+            for value in alias:
+                checksum = ((checksum >> 1) | ((checksum & 1) << 7))
+                checksum = (checksum + value) & 0xff
+            count = (len(name.encode("ascii")) + 12) // 13
+            expected_ordinals = [count | 0x40] + list(range(count - 1, 0, -1))
+            if len(pending_lfn) != count:
+                raise RuntimeError(f"{name!r} has {len(pending_lfn)} LFN slots, expected {count}")
+            units = []
+            for slot, expected_ordinal in zip(pending_lfn, expected_ordinals):
+                if (slot[0] != expected_ordinal or slot[11] != 0x0f
+                        or slot[12] != 0 or slot[13] != checksum or slot[26:28] != b"\0\0"):
+                    raise RuntimeError(f"{name!r} contains an invalid VFAT ordinal/checksum/slot")
+            for slot in reversed(pending_lfn):
+                units.extend(int.from_bytes(slot[index:index + 2], "little")
+                             for index in units_offsets)
+            terminator = units.index(0)
+            if any(unit != 0xffff for unit in units[terminator + 1:]):
+                raise RuntimeError(f"{name!r} has invalid VFAT terminator padding")
+            decoded = bytes(units[:terminator]).decode("ascii")
+            if decoded != name or entry[11] & 0x10 == 0:
+                raise RuntimeError(f"LFN record decoded to {decoded!r}, expected directory {name!r}")
+            if alias_count != 1:
+                raise RuntimeError(f"directory alias {alias!r} is not unique in the root")
+            cluster = int.from_bytes(entry[26:28], "little")
+            if cluster < 2:
+                raise RuntimeError(f"directory {name!r} has invalid first cluster {cluster}")
+            return cluster
+        pending_lfn = []
+    raise RuntimeError(f"root image omitted the LFN directory {name!r} / {alias!r}")
+
 proc = subprocess.Popen(
     [qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
      "-drive", f"file={floppy},format=raw,if=floppy",
@@ -423,10 +481,10 @@ try:
         raise RuntimeError(f"df did not restore free capacity after unlink: {initial_df!r} -> {restored_df!r}")
 
     type_text("cp\n")
-    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (FAT16 8.3 paths; new destination only)", cursor)
+    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (8.3 file or ASCII LFN/8.3 tree paths; new destination only)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cp -r\n")
-    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (FAT16 8.3 paths; new destination only)", cursor)
+    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (8.3 file or ASCII LFN/8.3 tree paths; new destination only)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("append\n")
@@ -445,11 +503,14 @@ try:
     type_text("touch\n")
     cursor, _ = wait_for(b"usage: touch PATH (new empty FAT16 ASCII LFN or 8.3 file)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir\n")
+    cursor, _ = wait_for(b"usage: mkdir PATH (FAT16 ASCII LFN or 8.3 path)", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("mkdir -p\n")
-    cursor, _ = wait_for(b"usage: mkdir -p PATH (FAT16 8.3 path, up to four components)", cursor)
+    cursor, _ = wait_for(b"usage: mkdir -p PATH (FAT16 ASCII LFN or 8.3 path, up to four components)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("rm -r\n")
-    cursor, _ = wait_for(b"usage: rm -r DIR (FAT16 8.3 tree; max 4 path levels, 256 entries)", cursor)
+    cursor, _ = wait_for(b"usage: rm -r DIR (FAT16 ASCII LFN or 8.3 tree; max 4 path levels, 256 entries)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("touch EMPTY.TXT\n")
     cursor, _ = wait_for(b"empty file created", cursor)
@@ -510,7 +571,7 @@ try:
     cursor, _ = wait_for(f"file size: {init_elf_size}\r\n".encode(), cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat\n")
-    cursor, _ = wait_for(b"usage: stat PATH (FAT16 8.3 file or directory path)", cursor)
+    cursor, _ = wait_for(b"usage: stat PATH (FAT16 ASCII LFN or 8.3 file or directory path)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("list MISSING\n")
@@ -760,8 +821,55 @@ try:
     type_text("mkdir -p README.TXT/CHILD\n")
     cursor, _ = wait_for(b"error: path is not a directory", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
-    type_text("mkdir -p TOOLONG99\n")
+    type_text("mkdir -p BADNAME.\n")
     cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir Project Archive\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir Project Archive Two\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir -p Project Archive/Quarterly Reports/Final Release\n")
+    cursor, _ = wait_for(b"directories ready", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir -p Project Archive/Quarterly Reports/Final Release\n")
+    cursor, _ = wait_for(b"directories ready", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir -p Project Archive Two/Quarterly Reports/Final Release\n")
+    cursor, _ = wait_for(b"directories ready", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("stat Project Archive/Quarterly Reports/Final Release\n")
+    cursor, _ = wait_for(b"directory\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("list Project Archive/Quarterly Reports\n")
+    cursor, _ = wait_for(b"Final Release/\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd Project Archive/Quarterly Reports\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/Project Archive/Quarterly Reports\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("list\n")
+    cursor, _ = wait_for(b"Final Release/\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd /PROJEC~2\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/PROJEC~2\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("list\n")
+    cursor, _ = wait_for(b"Quarterly Reports/\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd /Project Archive Two/Quarterly Reports\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/Project Archive Two/Quarterly Reports\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("list\n")
+    cursor, _ = wait_for(b"Final Release/\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd\n")
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("stat BAD\n")
     cursor, _ = wait_for(b"error: file not found", cursor)
@@ -888,7 +996,7 @@ try:
     cursor, _ = wait_for(b"error: path is a directory", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("rm -r TEMP extra\n")
-    cursor, _ = wait_for(b"usage: rm -r DIR (FAT16 8.3 tree; max 4 path levels, 256 entries)", cursor)
+    cursor, _ = wait_for(b"usage: rm -r DIR (FAT16 ASCII LFN or 8.3 tree; max 4 path levels, 256 entries)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("rm -r TEMP\n")
     cursor, _ = wait_for(b"directory tree removed", cursor)
@@ -1035,7 +1143,7 @@ try:
     type_text("pwd\n")
     cursor, _ = wait_for(canonical_max_path.encode() + b"\r\n", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
-    type_text("cd ABCDEFGH.XYZ\n")
+    type_text("cd BADNAME.\n")
     cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("pwd\n")
@@ -1069,6 +1177,9 @@ try:
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
         b"Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST",
+        b"usage: mkdir -p PATH (FAT16 ASCII LFN or 8.3 path, up to four components)",
+        b"/Project Archive/Quarterly Reports", b"/Project Archive Two/Quarterly Reports", b"/PROJEC~2",
+        b"Final Release/", b"Quarterly Reports/",
         b"FAT16 data: ",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file size: 33", f"file size: {len(persistence_text)}".encode(), b"file size: 1", b"file size: 2", b"directory",
@@ -1103,7 +1214,7 @@ try:
         if marker not in vga:
             raise RuntimeError(f"VGA text buffer omitted {marker!r}: {vga!r}")
 
-    print("QEMU QMP PS/2 keyboard: help/df capacity and allocation-release deltas/list/stat root+nested/40-entry paging/cat/cp/cp-r nested-tree copy/readback/no-overwrite/self-nesting rejection, multi-cluster directory growth/copy, touch empty files/write/append/pwrite overwrite+EOF extension+hole rejection/truncate/chmod, read-only enforcement and cold-reboot persistence, mkdir/mkdir-p/rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
+    print("QEMU QMP PS/2 keyboard: help/df capacity and allocation-release deltas/list/stat root+nested/40-entry paging/cat/cp/cp-r nested-tree copy/readback/no-overwrite/self-nesting rejection, multi-cluster directory growth/copy, mkdir/mkdir-p ASCII LFN directories with spaces/unique short aliases/idempotence/cd-pwd-list/stat/cold-boot persistence, touch empty files/write/append/pwrite overwrite+EOF extension+hole rejection/truncate/chmod, read-only enforcement, rm/rm-r/rmdir/mv, recursive nested-tree deletion with sibling preservation, 8.3 validation, cross-directory copy/move, empty-directory checks, long-line recovery, copied child ELF exit/reap and prompt return passed")
     print("VGA text buffer: shell/child output verified from 0xb8000 physical memory")
     print("Keyboard queue overflow policy: saturated FIFO/drop-new behavior and editor recovery covered by host unit tests")
     print(f"BIOS payload: {payload_sectors} sectors (kernel={kernel_sectors}, FAT16 INIT ELF staging=0, stage2=4); FAT16 image={disk.stat().st_size} bytes")
@@ -1129,6 +1240,10 @@ batch_bytes, batch_chain = read_root_fat16_file(b"BATCH   ELF")
 if source_bytes != child_elf or batch_bytes != source_bytes:
     raise RuntimeError("QEMU FAT16 source/copy bytes differ from the built CHILD.ELF")
 verify_root_lfn_record("LONGFILENAME.TXT", b"LONGFI~1TXT", b"LFNwrite")
+project_cluster = verify_root_lfn_directory("Project Archive", b"PROJEC~1   ")
+project_two_cluster = verify_root_lfn_directory("Project Archive Two", b"PROJEC~2   ")
+if project_cluster == project_two_cluster:
+    raise RuntimeError("distinct LFN directories share one first cluster")
 if sectors_per_cluster != 1:
     raise RuntimeError(f"expected one sector per cluster for batch-copy proof, got {sectors_per_cluster}")
 for label, chain in (("CHILD.ELF", source_chain), ("BATCH.ELF", batch_chain)):
@@ -1161,6 +1276,24 @@ try:
     cursor, cold_boot_df = run_df(cursor)
     if cold_boot_df != pre_reboot_df:
         raise RuntimeError(f"df changed across a read-only cold boot: {pre_reboot_df!r} -> {cold_boot_df!r}")
+    type_text("cd /Project Archive/Quarterly Reports\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/Project Archive/Quarterly Reports\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("list\n")
+    cursor, _ = wait_for(b"Final Release/\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd /Project Archive Two/Quarterly Reports\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("pwd\n")
+    cursor, _ = wait_for(b"/Project Archive Two/Quarterly Reports\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("list\n")
+    cursor, _ = wait_for(b"Final Release/\r\n", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("cd\n")
+    cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("run BATCH.ELF\n")
     cursor, _ = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor, 30)
     cursor, _ = wait_for(b"child exit code: 23", cursor, 30)
