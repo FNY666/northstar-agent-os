@@ -6,7 +6,7 @@ mod fat16;
 mod file_abi;
 
 use fat16::{
-    DirectoryEntry, Error, MAX_FILE_BYTES, MAX_WRITE_BYTES, SECTOR_SIZE, SectorDevice, Volume,
+    DirectoryEntry, Error, SectorDevice, Volume, MAX_FILE_BYTES, MAX_WRITE_BYTES, SECTOR_SIZE,
 };
 use std::collections::BTreeMap;
 
@@ -911,12 +911,10 @@ fn directory_listing_rejects_bad_paths_files_small_buffers_and_cluster_loops() {
         looping_volume.list_directory(&mut looping_disk, "WEB", &mut entries),
         Err(Error::ClusterLoop)
     );
-    assert!(
-        looping_disk
-            .requests
-            .iter()
-            .all(|lba| *lba < looping_disk.count)
-    );
+    assert!(looping_disk
+        .requests
+        .iter()
+        .all(|lba| *lba < looping_disk.count));
     assert!(looping_disk.writes.is_empty());
 }
 
@@ -1383,10 +1381,9 @@ fn mounts_supported_mbr_fat16_types_at_absolute_lbas_and_confines_writes() {
         assert_eq!(original[512], 0);
         assert!(disk.requests.contains(&(TEST_PARTITION_START + ROOT_START)));
         assert!(disk.requests.contains(&(TEST_PARTITION_START + DATA_START)));
-        assert!(
-            disk.requests
-                .contains(&(TEST_PARTITION_START + DATA_START + 1))
-        );
+        assert!(disk
+            .requests
+            .contains(&(TEST_PARTITION_START + DATA_START + 1)));
         assert!(disk.requests.iter().all(|lba| {
             *lba >= TEST_PARTITION_START && *lba < TEST_PARTITION_START + TEST_PARTITION_SECTORS
         }));
@@ -2349,11 +2346,9 @@ fn nested_create_keeps_end_marker_ahead_of_stale_entries() {
         volume.open_file(&mut disk, "WEB/ASSETS/HIDDEN.TXT"),
         Err(Error::FileNotFound)
     ));
-    assert!(
-        volume
-            .create_file(&mut disk, "WEB/ASSETS/HIDDEN.TXT")
-            .is_ok()
-    );
+    assert!(volume
+        .create_file(&mut disk, "WEB/ASSETS/HIDDEN.TXT")
+        .is_ok());
 }
 
 #[test]
@@ -2721,12 +2716,10 @@ fn nested_writes_preserve_size_limit_enospc_and_parent_sector_rollback() {
         Err(Error::NoSpace)
     );
     assert!(full_disk.writes.is_empty());
-    assert!(
-        full_volume
-            .open_file(&mut full_disk, "WEB/ASSETS/FULL.TXT")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(full_volume
+        .open_file(&mut full_disk, "WEB/ASSETS/FULL.TXT")
+        .unwrap()
+        .is_empty());
 
     let mut failure_disk = MemoryDisk::new();
     install_nested_fixture(&mut failure_disk);
@@ -2746,12 +2739,10 @@ fn nested_writes_preserve_size_limit_enospc_and_parent_sector_rollback() {
     );
     assert_eq!(failure_disk.fat_value(0, 8), 0);
     assert_eq!(failure_disk.fat_value(1, 8), 0);
-    assert!(
-        failure_volume
-            .open_file(&mut failure_disk, "WEB/ASSETS/ROLLBACK.TXT")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(failure_volume
+        .open_file(&mut failure_disk, "WEB/ASSETS/ROLLBACK.TXT")
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -2864,12 +2855,10 @@ fn data_fat_mirror_and_directory_write_failures_do_not_alter_other_files() {
     );
     assert_eq!(mirror_failure.fat_value(0, 4), 0);
     assert_eq!(mirror_failure.fat_value(1, 4), 0);
-    assert!(
-        volume
-            .open_file(&mut mirror_failure, "MIRROR.TXT")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(volume
+        .open_file(&mut mirror_failure, "MIRROR.TXT")
+        .unwrap()
+        .is_empty());
     assert_eq!(
         volume
             .open_file(&mut mirror_failure, "INIT.ELF")
@@ -2897,12 +2886,10 @@ fn data_fat_mirror_and_directory_write_failures_do_not_alter_other_files() {
             .len(),
         600
     );
-    assert!(
-        volume
-            .open_file(&mut directory_failure, "DIRFAIL.TXT")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(volume
+        .open_file(&mut directory_failure, "DIRFAIL.TXT")
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -2945,12 +2932,10 @@ fn transient_metadata_write_errors_restore_the_existing_file_chain_and_directory
     );
     assert_eq!(directory_failure.fat_value(0, 4), 0);
     assert_eq!(directory_failure.fat_value(1, 4), 0);
-    assert!(
-        volume
-            .open_file(&mut directory_failure, "ROLLBACK.TXT")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(volume
+        .open_file(&mut directory_failure, "ROLLBACK.TXT")
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -4035,11 +4020,9 @@ fn remove_tree_preflights_open_and_readonly_descendants_before_writing() {
         Err(Error::Busy)
     );
     assert!(open_disk.writes.is_empty());
-    assert!(
-        open_volume
-            .open_file(&mut open_disk, "TREE/OPEN.TXT")
-            .is_ok()
-    );
+    assert!(open_volume
+        .open_file(&mut open_disk, "TREE/OPEN.TXT")
+        .is_ok());
 
     let mut readonly_disk = MemoryDisk::new();
     let readonly_volume = mounted(&mut readonly_disk);
@@ -4061,16 +4044,12 @@ fn remove_tree_preflights_open_and_readonly_descendants_before_writing() {
         Err(Error::ReadOnly)
     );
     assert!(readonly_disk.writes.is_empty());
-    assert!(
-        readonly_volume
-            .open_file(&mut readonly_disk, "TREE/SAFE.TXT")
-            .is_ok()
-    );
-    assert!(
-        readonly_volume
-            .open_file(&mut readonly_disk, "TREE/SUB/LOCKED.TXT")
-            .is_ok()
-    );
+    assert!(readonly_volume
+        .open_file(&mut readonly_disk, "TREE/SAFE.TXT")
+        .is_ok());
+    assert!(readonly_volume
+        .open_file(&mut readonly_disk, "TREE/SUB/LOCKED.TXT")
+        .is_ok());
 }
 
 #[test]
@@ -4160,12 +4139,10 @@ fn copy_tree_duplicates_nested_files_and_directories_without_touching_source_or_
         );
         assert_eq!(contents, expected, "path={path}");
     }
-    assert!(
-        volume
-            .open_file(&mut disk, "CLONE/SUB/LEAF/EMPTY.TXT")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(volume
+        .open_file(&mut disk, "CLONE/SUB/LEAF/EMPTY.TXT")
+        .unwrap()
+        .is_empty());
 
     let mut cloned_root = [DirectoryEntry {
         name: [0; 11],
@@ -4176,16 +4153,12 @@ fn copy_tree_duplicates_nested_files_and_directories_without_touching_source_or_
         .list_directory(&mut disk, "CLONE", &mut cloned_root)
         .unwrap();
     assert_eq!(count, 2);
-    assert!(
-        cloned_root[..count]
-            .iter()
-            .any(|entry| entry.name == *b"ROOT    TXT")
-    );
-    assert!(
-        cloned_root[..count]
-            .iter()
-            .any(|entry| entry.name == *b"SUB        " && entry.attributes & 0x10 != 0)
-    );
+    assert!(cloned_root[..count]
+        .iter()
+        .any(|entry| entry.name == *b"ROOT    TXT"));
+    assert!(cloned_root[..count]
+        .iter()
+        .any(|entry| entry.name == *b"SUB        " && entry.attributes & 0x10 != 0));
 }
 
 #[test]
@@ -4381,11 +4354,9 @@ fn copy_tree_removes_partial_destination_after_write_failure_and_reports_failed_
         "writes by LBA: {:?}",
         cleanup_failure.write_counts
     );
-    assert!(
-        volume
-            .open_file(&mut cleanup_failure, "TREE/FILE.TXT")
-            .is_ok()
-    );
+    assert!(volume
+        .open_file(&mut cleanup_failure, "TREE/FILE.TXT")
+        .is_ok());
 }
 
 #[test]
@@ -4403,10 +4374,9 @@ fn free_space_counts_allocatable_clusters_and_tracks_write_and_unlink() {
     assert_eq!(disk.requests.len(), usize::from(FAT_SECTORS) * 2);
     for sector in 0..u32::from(FAT_SECTORS) {
         assert!(disk.requests.contains(&(FAT_START + sector)));
-        assert!(
-            disk.requests
-                .contains(&(FAT_START + u32::from(FAT_SECTORS) + sector))
-        );
+        assert!(disk
+            .requests
+            .contains(&(FAT_START + u32::from(FAT_SECTORS) + sector)));
     }
 
     let mut file = volume.create_file(&mut disk, "SPACE.TXT").unwrap();
