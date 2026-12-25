@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ MISMATCH_EVERY = 17
 
 
 class RustHexShadowTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cargo"), "cargo not available in this CI job")
     def test_subprocess_optimization_and_egress_real_path(self):
         manifest = REPO_ROOT / "tools" / "hex-rust-shadow" / "Cargo.toml"
         build = subprocess.run(
