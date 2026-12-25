@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 SCHEMA_VERSION = "northstar.kernel.hex.alert.v1"
+SUPERVISION_SCHEMA_VERSION = "northstar.kernel.hex.supervision.v1"
+DEFAULT_STATUS_MAX_AGE_SECONDS = 300
 ALERT_STATES = frozenset({"open", "acknowledged", "resolved"})
 _TRANSITIONS = {"open": "acknowledged", "acknowledged": "resolved"}
 
@@ -144,6 +147,70 @@ class HexAlertStore:
             "alerts": ordered,
         }
 
+    def write_status(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        generated_at: int | None = None,
+        max_age_seconds: int = DEFAULT_STATUS_MAX_AGE_SECONDS,
+    ) -> dict[str, Any]:
+        """Atomically publish a dashboard-pollable supervision status file."""
+        if isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, int) or max_age_seconds <= 0:
+            raise ValueError("max_age_seconds must be a positive integer")
+        generated = int(time.time()) if generated_at is None else generated_at
+        if isinstance(generated, bool) or not isinstance(generated, int) or generated < 0:
+            raise ValueError("generated_at must be a non-negative integer")
+        status = {
+            "schema_version": SUPERVISION_SCHEMA_VERSION,
+            "generated_at": generated,
+            "max_age_seconds": max_age_seconds,
+            "status": self.readout(now=generated),
+        }
+        destination = Path(path).absolute()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=destination.name + ".", dir=str(destination.parent))
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(_canonical(status) + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, destination)
+        except OSError as error:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise ValueError("supervision status could not be published") from error
+        return status
+
+    @staticmethod
+    def read_status(
+        path: str | os.PathLike[str],
+        *,
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        """Read a published status file and recompute its freshness."""
+        try:
+            status = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError("supervision status could not be read") from error
+        if not isinstance(status, dict) or status.get("schema_version") != SUPERVISION_SCHEMA_VERSION:
+            raise ValueError("supervision status schema is invalid")
+        generated = status.get("generated_at")
+        max_age = status.get("max_age_seconds")
+        if isinstance(generated, bool) or not isinstance(generated, int) or generated < 0:
+            raise ValueError("supervision generated_at is invalid")
+        if isinstance(max_age, bool) or not isinstance(max_age, int) or max_age <= 0:
+            raise ValueError("supervision max_age_seconds is invalid")
+        age = max(0, (int(time.time()) if now is None else now) - generated)
+        status["freshness"] = {
+            "generated_at": generated,
+            "age_seconds": age,
+            "max_age_seconds": max_age,
+            "state": "fresh" if age <= max_age else "stale",
+        }
+        return status
+
 
 def run_hex_shadow(
     request: Mapping[str, Any],
@@ -164,4 +231,11 @@ def run_hex_shadow(
     return response
 
 
-__all__ = ["ALERT_STATES", "HexAlertStore", "SCHEMA_VERSION", "run_hex_shadow"]
+__all__ = [
+    "ALERT_STATES",
+    "DEFAULT_STATUS_MAX_AGE_SECONDS",
+    "HexAlertStore",
+    "SCHEMA_VERSION",
+    "SUPERVISION_SCHEMA_VERSION",
+    "run_hex_shadow",
+]

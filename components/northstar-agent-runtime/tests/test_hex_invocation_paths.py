@@ -86,6 +86,13 @@ class HexInvocationPathTests(unittest.TestCase):
             self.assertEqual(result.text, "sidecar-primary")
             self.assertEqual(store.readout()["alert_count"], 0)
             self.assertFalse(alert_path.exists())
+            status_path = Path(directory) / "hex-status.json"
+            store.write_status(status_path, generated_at=100, max_age_seconds=300)
+            status = HexAlertStore.read_status(status_path, now=101)
+            self.assertEqual(status["schema_version"], "northstar.kernel.hex.supervision.v1")
+            self.assertEqual(status["status"]["alert_count"], 0)
+            self.assertEqual(status["status"]["per_path"], {})
+            self.assertEqual(status["freshness"]["state"], "fresh")
 
     def test_egress_real_socket_mismatch_becomes_alert_and_readout(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -142,6 +149,12 @@ class HexInvocationPathTests(unittest.TestCase):
             self.assertEqual(readout["latest_alert"]["status"], "open")
             self.assertEqual(readout["per_path"]["EgressClient.request_hex"]["open"], 1)
             self.assertEqual(readout["freshness"]["state"], "fresh")
+            status_path = Path(directory) / "hex-status.json"
+            store.write_status(status_path, generated_at=100, max_age_seconds=300)
+            status = HexAlertStore.read_status(status_path, now=401)
+            self.assertEqual(status["status"]["latest_alert"]["status"], "open")
+            self.assertEqual(status["status"]["per_path"]["EgressClient.request_hex"]["open"], 1)
+            self.assertEqual(status["freshness"]["state"], "stale")
 
             acknowledged = store.acknowledge(
                 alert_id, operator_id="operator-1", note="reviewed", occurred_at=1_002
@@ -160,6 +173,46 @@ class HexInvocationPathTests(unittest.TestCase):
             self.assertEqual(len(records), 3)
             self.assertEqual(json.loads(records[1])["action"], "acknowledge")
             self.assertEqual(json.loads(records[2])["action"], "resolve")
+
+    def test_sidecar_probe_hex_is_a_third_real_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            socket_path = Path(directory) / "sidecar.sock"
+            alert_path = Path(directory) / "alerts.jsonl"
+            store = HexAlertStore(alert_path)
+
+            def response(request):
+                return {
+                    "request_id": request["request_id"],
+                    "status": "ok",
+                    "text": "probe-primary",
+                }
+
+            def divergent_shadow(envelope):
+                return {
+                    "request_id": envelope["request_id"],
+                    "status": "ok",
+                    "text": "probe-shadow-different",
+                    "error": "",
+                    "errors": [],
+                    "truncated": False,
+                    "wire_mode": "unchecked",
+                }
+
+            client = SidecarClient(str(socket_path), timeout_ms=1_000)
+            mismatch_log = []
+            with UnixResponder(socket_path, response):
+                result = client.probe_hex(
+                    shadow=divergent_shadow,
+                    alert_store=store,
+                    request_id="probe-hex-001",
+                    mismatch_log=mismatch_log,
+                )
+
+            self.assertEqual(result.text, "probe-primary")
+            self.assertEqual(len(mismatch_log), 1)
+            readout = store.readout()
+            self.assertEqual(readout["alert_count"], 1)
+            self.assertEqual(readout["latest_alert"]["path"], "SidecarClient.probe_hex")
 
 
 if __name__ == "__main__":
