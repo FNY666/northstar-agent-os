@@ -13,6 +13,7 @@
 //! kill host processes.
 
 pub mod agent_contract;
+pub mod hex_contract;
 
 #[cfg(test)]
 extern crate std;

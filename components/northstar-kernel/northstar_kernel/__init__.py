@@ -1,6 +1,18 @@
 """Northstar Agent OS kernel: process table, scheduler and supervisor."""
 
 from .cgroup import CgroupScope, CgroupStats, CgroupUnavailable
+from .hex_contract import (
+    CONTRACT_NAME,
+    CONTRACT_VERSION,
+    ERROR_CODES,
+    FAULTS,
+    HexContractError,
+    ShadowFault,
+    inject_fault,
+    make_response,
+    shadow_dual_run,
+    validate_response,
+)
 from .integration_contract import (
     INTEGRATION_SCHEMA,
     IntegrationContractError,
@@ -22,6 +34,16 @@ from .supervisor import Supervisor
 
 __all__ = [
     "SCHEMA",
+    "CONTRACT_NAME",
+    "CONTRACT_VERSION",
+    "ERROR_CODES",
+    "FAULTS",
+    "HexContractError",
+    "ShadowFault",
+    "make_response",
+    "validate_response",
+    "shadow_dual_run",
+    "inject_fault",
     "INTEGRATION_SCHEMA",
     "IntegrationContractError",
     "make_request",
