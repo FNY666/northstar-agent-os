@@ -591,6 +591,8 @@ class ActionGateway:
         enforcement_failure_policy: str = "fail_closed",
         timelock: Timelock | None = None,
         audit_sink: Callable[[dict[str, Any]], None] | None = None,
+        kernel_shadow: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        hex_mismatch_log: list[dict[str, Any]] | None = None,
     ):
         _require_secret(approval_secret)
         self._approval_secret = approval_secret
@@ -598,6 +600,12 @@ class ActionGateway:
         self._max_tombstones = _require_positive_int(max_tombstones, "max_tombstones")
         self._receipts: dict[str, dict[str, Any]] = {}
         self._audit_sink = audit_sink
+        if kernel_shadow is not None and not callable(kernel_shadow):
+            raise ValueError("kernel_shadow must be callable or None")
+        if hex_mismatch_log is not None and not isinstance(hex_mismatch_log, list):
+            raise ValueError("hex_mismatch_log must be a list or None")
+        self._kernel_shadow = kernel_shadow
+        self.hex_mismatch_log = hex_mismatch_log if hex_mismatch_log is not None else []
         if tool_allowlist is not None and not isinstance(
             tool_allowlist, ToolAllowlist
         ):
@@ -623,6 +631,52 @@ class ActionGateway:
             OrderedDict()
         )
         self._tombstones: OrderedDict[str, tuple[str, int]] = OrderedDict()
+
+    def _invoke_tool(self, call: ToolCall, arguments: dict[str, Any], spec: ToolSpec) -> dict[str, Any]:
+        """Invoke the registered tool through Hex v1 when a kernel shadow is bound.
+
+        Authorization and reservation have already completed at this point. The
+        primary callback is the existing real executor; the shadow receives the
+        exact same versioned request and can never replace the primary result.
+        """
+        if self._kernel_shadow is None:
+            return spec.executor(arguments)
+        try:
+            from northstar_kernel.hex_contract import (
+                make_request as make_hex_request,
+                make_response as make_hex_response,
+                shadow_dual_run,
+            )
+        except ImportError:  # component-local test/runtime PYTHONPATH layout
+            from hex_contract import (  # type: ignore[no-redef]
+                make_request as make_hex_request,
+                make_response as make_hex_response,
+                shadow_dual_run,
+            )
+        request = make_hex_request(
+            call.idempotency_key,
+            call.tool_name,
+            {
+                "task_id": call.task_id,
+                "run_id": call.run_id,
+                "actor_id": call.actor_id,
+                "workspace_id": call.workspace_id,
+                "arguments": arguments,
+            },
+        )
+
+        def primary(envelope: dict[str, Any]) -> dict[str, Any]:
+            output = spec.executor(envelope["payload"]["arguments"])
+            return make_hex_response(envelope, result=output)
+
+        def shadow(envelope: dict[str, Any]) -> dict[str, Any]:
+            output = self._kernel_shadow(envelope)
+            return make_hex_response(envelope, result=output)
+
+        response = shadow_dual_run(
+            request, primary, shadow, mismatch_log=self.hex_mismatch_log
+        )
+        return response["result"]
 
     def register(self, spec: ToolSpec) -> None:
         if not isinstance(spec, ToolSpec):
@@ -901,7 +955,7 @@ class ActionGateway:
             )
         self._reserve_idempotency_slot(now)
         try:
-            output = spec.executor(arguments)
+            output = self._invoke_tool(call, arguments, spec)
         except (ToolRefused, ToolExecutionFailed):
             # The executor distinguished an admission refusal from a failed
             # execution on purpose. Flattening them into one ValueError would
