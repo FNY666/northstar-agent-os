@@ -616,6 +616,13 @@ def verify():
         checks["ratchet_replay_refused"] = False
     except ValueError:
         checks["ratchet_replay_refused"] = True
+    _salt, _cblob = _se.seal_combined(b"pw", _pub, b"all", {"t": 6})
+    checks["envelope_combined_roundtrip"] = _se.open_combined(b"pw", _salt, _priv, _cblob) == ({"t": 6}, b"all")
+    try:
+        _se.open_combined(b"bad", _salt, _priv, _cblob)
+        checks["envelope_combined_wrong_pass_refused"] = False
+    except ValueError:
+        checks["envelope_combined_wrong_pass_refused"] = True
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())

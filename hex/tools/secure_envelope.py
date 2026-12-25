@@ -364,3 +364,25 @@ class RatchetSession:
         if not hmac.compare_digest(tag, expect):
             raise ValueError("tampered ratchet message")
         return _unpad(_chacha20(msg_key, nonce, cipher))
+
+
+# --- combined: every layer stacked ---
+def seal_combined(passphrase: bytes, recipient_pub: bytes, plaintext: bytes, header: dict):
+    """Stack: scrypt KDF -> 1024 codebook + pinned encrypt-then-MAC (v1)
+    -> length-hiding pad + double wrap (v2) -> ephemeral X25519 forward
+    secrecy + HKDF + ChaCha20-Poly1305 (v3). Returns (salt, blob); the
+    recipient identity key itself can be Shamir-split (v4) and sessions
+    can run Double Ratchet (v5) inside."""
+    salt = os.urandom(16)
+    key = derive_key(passphrase, salt)
+    layer1 = seal(key, plaintext, header, key_fingerprint(key))
+    layer2 = seal_v2(key, layer1, {"layer": 2}, key_fingerprint(key))
+    blob = seal_v3(recipient_pub, layer2, {"layer": 3})
+    return salt, blob
+
+
+def open_combined(passphrase: bytes, salt: bytes, recipient_priv: bytes, blob: bytes):
+    _, layer2 = open_v3(recipient_priv, blob)
+    key = derive_key(passphrase, salt)
+    _, layer1 = open_v2(key, layer2, key_fingerprint(key))
+    return open_envelope(key, layer1, key_fingerprint(key))
