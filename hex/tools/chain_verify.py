@@ -549,6 +549,16 @@ def verify():
     import lifecycle_check as lcc
     checks["lifecycle_hit"] = lcc.judge("running", False)=="hit"
     checks["lifecycle_miss"] = lcc.judge("running", True)=="miss"
+    import guard_failclosed as gfc
+    checks["guard_allow"] = gfc.guard_decide(lambda p: True, "x") == "ALLOW"
+    checks["guard_crash_deny"] = gfc.guard_decide(lambda p: 1/0, "x") == "DENY"
+    checks["guard_big_deny"] = gfc.guard_decide(lambda p: True, "x"*70000) == "DENY"
+    checks["guard_bad_deny"] = gfc.guard_decide(lambda p: True, 123) == "DENY"
+    import completion_gate as cpg
+    _h = cpg.pin("rule")
+    checks["completion_allow"] = cpg.check_completion({"fresh": 1}, _h, "rule").startswith("ALLOW") if isinstance(cpg.check_completion({"fresh": 1}, _h, "rule"), str) else bool(cpg.check_completion({"fresh": 1}, _h, "rule"))
+    checks["completion_block_no_evidence"] = "BLOCK" in str(cpg.check_completion({}, _h, "rule"))
+    checks["completion_block_tampered"] = "BLOCK" in str(cpg.check_completion({"fresh": 1}, _h, "tampered"))
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
