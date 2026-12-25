@@ -357,6 +357,8 @@ class SubjectCommitCountTests(unittest.TestCase):
 
     def test_many_slices_have_two_or_more_subject_commits(self):
         """If this ever drops to 0, the newline bug is no longer reachable."""
+        if not list(HOME.glob("b173-*.files")):
+            self.skipTest("external batch manifests absent (CI)")
         slugs = 0
         multi = 0
         for manifest in sorted(HOME.glob("b173-*.files")):

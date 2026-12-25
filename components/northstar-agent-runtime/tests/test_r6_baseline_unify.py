@@ -238,6 +238,7 @@ class GeneratorScriptTests(unittest.TestCase):
         self.assertFalse(residue.exists(), "nsar-* scratch must be cleared")
 
 
+@unittest.skipUnless(PATCH_FILE.is_file(), "external patch absent (CI)")
 class AcceptancePatchTests(unittest.TestCase):
     """The patch handed to the coordinator for b173-accept.sh.
 

@@ -17,6 +17,7 @@ import unittest
 ACCEPT = pathlib.Path("/home/muse-newapi/b173-accept.sh")
 
 
+@unittest.skipUnless(ACCEPT.is_file(), "external accept script absent (CI)")
 class NewTestsThresholdTests(unittest.TestCase):
     def test_the_judge_requires_at_least_nine_new_test_methods(self):
         """The NEW_TESTS threshold must be 9 for a slice WITH a taskbook."""
