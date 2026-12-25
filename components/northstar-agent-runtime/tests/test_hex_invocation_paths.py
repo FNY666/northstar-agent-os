@@ -1,0 +1,144 @@
+import json
+import socket
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+COMPONENT_ROOT = Path(__file__).resolve().parents[1]
+KERNEL_ROOT = COMPONENT_ROOT.parent / "northstar-kernel"
+sys.path.insert(0, str(COMPONENT_ROOT))
+sys.path.insert(0, str(KERNEL_ROOT))
+
+from egress_client import EgressClient  # noqa: E402
+from hex_integration import HexAlertStore  # noqa: E402
+from sidecar_client import SidecarClient  # noqa: E402
+
+
+class UnixResponder:
+    def __init__(self, path, response):
+        self.path = str(path)
+        self.response = response
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.error = None
+
+    def __enter__(self):
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(self.path)
+        self.listener.listen(1)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.thread.join(timeout=2)
+        self.listener.close()
+        if self.error:
+            raise self.error
+
+    def _serve(self):
+        try:
+            connection, _ = self.listener.accept()
+            with connection:
+                raw = b""
+                while not raw.endswith(b"\n"):
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        break
+                    raw += chunk
+                request = json.loads(raw.decode("utf-8"))
+                payload = self.response(request)
+                connection.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        except BaseException as error:  # surfaced by __exit__
+            self.error = error
+
+
+class HexInvocationPathTests(unittest.TestCase):
+    def test_sidecar_real_socket_clean_run_has_no_alert(self):
+        with tempfile.TemporaryDirectory() as directory:
+            socket_path = Path(directory) / "sidecar.sock"
+            alert_path = Path(directory) / "alerts.jsonl"
+            store = HexAlertStore(alert_path)
+
+            def response(request):
+                return {
+                    "request_id": request["request_id"],
+                    "status": "ok",
+                    "text": "sidecar-primary",
+                }
+
+            client = SidecarClient(str(socket_path), timeout_ms=1_000)
+            shadow = lambda envelope: {
+                "request_id": envelope["request_id"],
+                "status": "ok",
+                "text": "sidecar-primary",
+                "error": "",
+                "errors": [],
+                "truncated": False,
+                "wire_mode": "unchecked",
+            }
+            with UnixResponder(socket_path, response):
+                result = client.execute_hex(
+                    "real sidecar task", request_id="sidecar-hex-001",
+                    shadow=shadow, alert_store=store,
+                )
+
+            self.assertEqual(result.text, "sidecar-primary")
+            self.assertEqual(store.readout()["alert_count"], 0)
+            self.assertFalse(alert_path.exists())
+
+    def test_egress_real_socket_mismatch_becomes_alert_and_readout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            socket_path = Path(directory) / "egress.sock"
+            alert_path = Path(directory) / "alerts.jsonl"
+            store = HexAlertStore(alert_path)
+
+            def response(request):
+                return {
+                    "request_id": request["request_id"],
+                    "status": "ok",
+                    "http_status": 200,
+                    "headers": {"content-type": "text/plain"},
+                    "body_b64": "aGVsbG8=",
+                    "truncated": False,
+                    "errors": [],
+                    "lease_id": "lease-1",
+                }
+
+            client = EgressClient("/var/run/northstar-egress/egress.sock", timeout_ms=1_000)
+            client.socket_path = str(socket_path)
+            mismatch_log = []
+
+            def divergent_shadow(envelope):
+                return {
+                    "request_id": envelope["request_id"],
+                    "status": "ok",
+                    "http_status": 201,
+                    "headers": {"content-type": "text/plain"},
+                    "body_b64": "aGVsbG8=",
+                    "truncated": False,
+                    "deny_code": "",
+                    "reason": "",
+                    "errors": [],
+                }
+
+            with UnixResponder(socket_path, response):
+                result = client.request_hex(
+                    shadow=divergent_shadow, alert_store=store,
+                    mismatch_log=mismatch_log, request_id="egress-hex-001",
+                    agent_id="agent-1", run_id="run-1", host="example.test",
+                    port=443, method="GET", path="/task", call_id="call-1",
+                )
+
+            self.assertEqual(result.status, "ok")
+            self.assertEqual(result.http_status, 200)
+            self.assertEqual(len(mismatch_log), 1)
+            readout = store.readout()
+            self.assertEqual(readout["alert_count"], 1)
+            self.assertEqual(readout["alerts"][0]["path"], "EgressClient.request_hex")
+            self.assertEqual(readout["alerts"][0]["kind"], "response_mismatch")
+            self.assertEqual(readout["alerts"][0]["request_id"], "egress-hex-001")
+
+
+if __name__ == "__main__":
+    unittest.main()

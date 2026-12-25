@@ -125,6 +125,21 @@ class EgressResult:
     lease_id: str = ""
 
 
+def _egress_hex_result(result: EgressResult) -> dict[str, Any]:
+    """Stable semantic result used for primary/shadow comparison."""
+    return {
+        "request_id": result.request_id,
+        "status": result.status,
+        "http_status": result.http_status,
+        "headers": dict(result.headers),
+        "body_b64": base64.b64encode(result.body).decode("ascii"),
+        "truncated": result.truncated,
+        "deny_code": result.deny_code,
+        "reason": result.reason,
+        "errors": list(result.errors),
+    }
+
+
 def validate_socket_path(value: str | os.PathLike[str]) -> tuple[bool, tuple[str, ...]]:
     text = os.fspath(value)
     path = PurePosixPath(text)
@@ -316,6 +331,48 @@ class EgressClient:
             latency_ms=latency_ms,
             lease_id=lease_id,
         )
+
+    def request_hex(
+        self,
+        *,
+        shadow: Any,
+        alert_store: Any,
+        mismatch_log: list[dict[str, Any]] | None = None,
+        **request_kwargs: Any,
+    ) -> EgressResult:
+        """Run this real egress sidecar path through Hex v1 with a shadow."""
+        from hex_integration import run_hex_shadow
+        from northstar_kernel.hex_contract import make_request, make_response
+
+        mismatches = mismatch_log if mismatch_log is not None else []
+        request_id = request_kwargs.get("request_id") or "egress-hex-" + secrets.token_hex(8)
+        request_kwargs["request_id"] = request_id
+        payload = {
+            key: value for key, value in request_kwargs.items()
+            if key not in {"card", "approval_receipt"}
+        }
+        if isinstance(payload.get("body"), bytes):
+            payload["body"] = base64.b64encode(payload["body"]).decode("ascii")
+        request = make_request(request_id, "egress.request", payload)
+        primary_result: EgressResult | None = None
+
+        def primary(_envelope: dict[str, Any]) -> dict[str, Any]:
+            nonlocal primary_result
+            primary_result = self.request(**request_kwargs)
+            return make_response(_envelope, result=_egress_hex_result(primary_result))
+
+        def shadow_call(envelope: dict[str, Any]) -> dict[str, Any]:
+            return make_response(envelope, result=shadow(envelope))
+
+        response = run_hex_shadow(
+            request, primary, shadow_call, mismatch_log=mismatches,
+            alert_store=alert_store, path="EgressClient.request_hex",
+        )
+        if primary_result is None:
+            raise RuntimeError("Hex primary did not execute")
+        if response["result"] != _egress_hex_result(primary_result):
+            raise RuntimeError("Hex primary response does not match egress result")
+        return primary_result
 
     @staticmethod
     def _validate_request_inputs(**values: Any) -> tuple[str, ...]:

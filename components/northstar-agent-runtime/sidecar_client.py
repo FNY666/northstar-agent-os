@@ -237,6 +237,19 @@ class SidecarResult:
         return " | ".join(parts)
 
 
+def _sidecar_hex_result(result: SidecarResult) -> dict[str, Any]:
+    """Stable semantic result used for primary/shadow comparison."""
+    return {
+        "request_id": result.request_id,
+        "status": result.status,
+        "text": result.text,
+        "error": result.error,
+        "errors": list(result.errors),
+        "truncated": result.truncated,
+        "wire_mode": result.wire_mode,
+    }
+
+
 class SidecarClient:
     """One-connection-per-request Unix socket client for the sidecar."""
 
@@ -377,6 +390,48 @@ class SidecarClient:
                 "chars": len(result.text) if result.ok else 0,
             },
         )
+
+    def execute_hex(
+        self,
+        prompt: str,
+        *,
+        shadow: Any,
+        alert_store: Any,
+        timeout_ms: int | None = None,
+        request_id: str | None = None,
+        mismatch_log: list[dict[str, Any]] | None = None,
+    ) -> SidecarResult:
+        """Run this real sidecar path through Hex v1 with a kernel shadow."""
+        from hex_integration import run_hex_shadow
+        from northstar_kernel.hex_contract import make_request, make_response
+
+        mismatches = mismatch_log if mismatch_log is not None else []
+        rid = request_id or self.new_request_id()
+        request = make_request(
+            rid,
+            "sidecar.execute",
+            {"prompt": prompt, "timeout_ms": timeout_ms, "request_id": rid},
+        )
+        primary_result: SidecarResult | None = None
+
+        def primary(_envelope: dict[str, Any]) -> dict[str, Any]:
+            nonlocal primary_result
+            primary_result = self.execute(prompt, timeout_ms=timeout_ms, request_id=rid)
+            return make_response(_envelope, result=_sidecar_hex_result(primary_result))
+
+        def shadow_call(envelope: dict[str, Any]) -> dict[str, Any]:
+            shadow_result = shadow(envelope)
+            return make_response(envelope, result=shadow_result)
+
+        response = run_hex_shadow(
+            request, primary, shadow_call, mismatch_log=mismatches,
+            alert_store=alert_store, path="SidecarClient.execute_hex",
+        )
+        if primary_result is None:
+            raise RuntimeError("Hex primary did not execute")
+        if response["result"] != _sidecar_hex_result(primary_result):
+            raise RuntimeError("Hex primary response does not match sidecar result")
+        return primary_result
 
     def probe(self) -> SidecarResult:
         """Health check the CLI can call without spending a run turn."""
