@@ -82238,7 +82238,7 @@ Revert each core guard in a throwaway copy of the component and confirm the matc
 
 Copy every component into a throwaway tree, keeping the `components/` layout.
 
-#### `run(component: Path, pattern: str)`
+#### `run(component: Path, pattern: str, timeout: int=300)`
 
 #### `main()`
 
