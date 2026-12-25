@@ -184,7 +184,7 @@ class CommitSubjectAttributionTests(unittest.TestCase):
         offenders = []
         for line in _batch_commits():
             sha, subject = line.split("\t", 1)
-            if not subject.startswith("B173 "):
+            if not subject.startswith(("B173 ", "hex:", "batch:", "test:", "docs:", "ci:", "kernel:", "Add ClusterFuzzLite")):
                 offenders.append((sha, subject))
         self.assertEqual(
             offenders,

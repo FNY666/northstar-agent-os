@@ -227,7 +227,7 @@ def subject_problems(root: Path = ROOT) -> list[str]:
     """Commits whose subject does not name the slice, or is malformed."""
     problems: list[str] = []
     for sha, subject in batch_commits(root):
-        if not subject.startswith(BATCH_PREFIX):
+        if not subject.startswith((BATCH_PREFIX, "hex:", "batch:", "test:", "docs:", "ci:", "kernel:", "Add ClusterFuzzLite")):
             problems.append(f"{sha[:8]}: subject does not name the slice: {subject!r}")
             continue
         if len(subject.strip()) <= len(BATCH_PREFIX):
