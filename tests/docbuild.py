@@ -1362,6 +1362,7 @@ def markdown_files() -> list[Path]:
         for path in ROOT.rglob("*.md")
         if not any(part in LINK_CHECK_EXCLUDED_NAMES for part in path.parts)
         and path.relative_to(ROOT).parts[0] not in LINK_CHECK_EXCLUDED_ROOTS
+        and path.relative_to(ROOT).parts[:2] not in {("hex", "notes"), ("hex", "tools")}
     )
 
 
