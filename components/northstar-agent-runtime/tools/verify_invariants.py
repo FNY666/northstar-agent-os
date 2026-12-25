@@ -161,7 +161,7 @@ def prepare(root: Path) -> Path:
     # root, outside `components/`; include it so the copied baseline represents
     # the same checkout shape as CI instead of failing before a guard mutation.
     shutil.copytree(REPO / "examples", root / "examples", ignore=shutil.ignore_patterns("__pycache__"))
-    for name in ("docs", "scripts", "bin", "tools", "kernel", "hex"):
+    for name in ("docs", "scripts", "bin", "tools", "kernel"):
         src = REPO / name
         if src.is_dir():
             shutil.copytree(src, root / name, ignore=shutil.ignore_patterns("__pycache__", "target"))
