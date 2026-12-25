@@ -293,3 +293,74 @@ def reconstruct_key(shares) -> bytes:
             val ^= _gf_mul(share[1 + i], _gf_div(num, den))
         secret.append(val)
     return bytes(secret)
+
+
+# --- v5: Double Ratchet (Signal-style) - per-message keys, DH ratchet ---
+class RatchetSession:
+    """Each message gets a fresh key; chain advances one-way so a leaked
+    current key cannot decrypt past messages. DH ratchet on reply heals
+    after compromise (post-compromise security)."""
+
+    def __init__(self, root_key: bytes, own_priv: bytes, peer_pub: bytes, initiator: bool = True):
+        self.root = root_key
+        self.own_priv, self.peer_pub = own_priv, peer_pub
+        self.send_chain = self.recv_chain = None
+        self.send_n = self.recv_n = 0
+        self.skipped = {}
+        self._dh_ratchet(peer_pub, sending=initiator)
+
+    def _kdf_root(self, dh_out):
+        material = _hkdf(dh_out, self.root, b"hex-ratchet-root", 64)
+        self.root, chain = material[:32], material[32:]
+        return chain
+
+    def _dh_ratchet(self, peer_pub, sending):
+        shared = _x25519(self.own_priv, int.from_bytes(peer_pub, "little"))
+        chain = self._kdf_root(shared)
+        if sending:
+            self.send_chain, self.send_n = chain, 0
+        else:
+            self.recv_chain, self.recv_n = chain, 0
+
+    @staticmethod
+    def _step(chain):
+        msg_key = hmac.new(chain, b"\x01", hashlib.sha256).digest()
+        next_chain = hmac.new(chain, b"\x02", hashlib.sha256).digest()
+        return msg_key, next_chain
+
+    def encrypt(self, plaintext: bytes) -> bytes:
+        if self.send_chain is None:
+            self.own_priv = os.urandom(32)
+            self._dh_ratchet(self.peer_pub, sending=True)
+        msg_key, self.send_chain = self._step(self.send_chain)
+        nonce = os.urandom(12)
+        cipher = _chacha20(msg_key, nonce, _pad(plaintext))
+        tag = _poly1305_mac(_chacha20_block(msg_key, 0, nonce)[:32], nonce + cipher)
+        header = _x25519(self.own_priv) + struct.pack(">I", self.send_n)
+        self.send_n += 1
+        return header + nonce + tag + cipher
+
+    def decrypt(self, blob: bytes) -> bytes:
+        peer_pub, n = blob[:32], struct.unpack(">I", blob[32:36])[0]
+        nonce, tag, cipher = blob[36:48], blob[48:64], blob[64:]
+        if peer_pub != self.peer_pub:
+            self.peer_pub = peer_pub
+            self._dh_ratchet(peer_pub, sending=False)
+            # heal: fresh own keypair for next sending chain
+            self.own_priv = os.urandom(32)
+            self._dh_ratchet(peer_pub, sending=True)
+        if n < self.recv_n and n not in self.skipped:
+            raise ValueError("replayed or old message key already erased")
+        while self.recv_n < n:  # skip-ahead: stash keys for out-of-order
+            skipped_key, self.recv_chain = self._step(self.recv_chain)
+            self.skipped[self.recv_n] = skipped_key
+            self.recv_n += 1
+        if n in self.skipped:
+            msg_key = self.skipped.pop(n)
+        else:
+            msg_key, self.recv_chain = self._step(self.recv_chain)
+            self.recv_n += 1
+        expect = _poly1305_mac(_chacha20_block(msg_key, 0, nonce)[:32], nonce + cipher)
+        if not hmac.compare_digest(tag, expect):
+            raise ValueError("tampered ratchet message")
+        return _unpad(_chacha20(msg_key, nonce, cipher))

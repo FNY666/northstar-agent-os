@@ -603,6 +603,19 @@ def verify():
         _se.reconstruct_key([_shares[i], _shares[j]]) == _priv
         for i, j in [(0, 1), (0, 2), (1, 2)])
     checks["shamir_single_not_key"] = _shares[0][1:] != _priv
+    _ap, _apub = _se.new_identity(); _bp, _bpub = _se.new_identity()
+    _root = _se._hkdf(_se._x25519(_ap, int.from_bytes(_bpub, "little")), b"salt", b"hex-session")
+    _alice = _se.RatchetSession(_root, _ap, _bpub, initiator=True)
+    _bob = _se.RatchetSession(_root, _bp, _apub, initiator=False)
+    _m1 = _alice.encrypt(b"hi")
+    checks["ratchet_roundtrip"] = _bob.decrypt(_m1) == b"hi" and _alice.decrypt(_bob.encrypt(b"yo")) == b"yo"
+    _m4 = _alice.encrypt(b"four"); _m5 = _alice.encrypt(b"five")
+    checks["ratchet_out_of_order"] = _bob.decrypt(_m5) == b"five" and _bob.decrypt(_m4) == b"four"
+    try:
+        _bob.decrypt(_m4)
+        checks["ratchet_replay_refused"] = False
+    except ValueError:
+        checks["ratchet_replay_refused"] = True
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
