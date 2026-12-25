@@ -91,3 +91,41 @@ def open_envelope(key: bytes, blob: bytes, pinned_fingerprint: str):
     header_len = struct.unpack(">I", frame[:4])[0]
     header = json.loads(frame[4:4 + header_len])
     return header, frame[4 + header_len:]
+
+
+# --- v2 hardening ---
+def derive_key(passphrase: bytes, salt: bytes) -> bytes:
+    """scrypt KDF: memory-hard, slows offline guessing."""
+    return hashlib.scrypt(passphrase, salt=salt, n=2**15, r=8, p=1, dklen=32, maxmem=64*1024*1024)
+
+
+def _pad(data: bytes) -> bytes:
+    bucket = 256
+    while bucket < len(data) + 4:
+        bucket *= 2
+    return struct.pack(">I", len(data)) + data + os.urandom(bucket - len(data) - 4)
+
+
+def _unpad(data: bytes) -> bytes:
+    n = struct.unpack(">I", data[:4])[0]
+    return data[4:4 + n]
+
+
+def seal_v2(key: bytes, plaintext: bytes, header: dict, pinned_fingerprint: str) -> bytes:
+    """Length-hiding padding + double wrap (inner and outer envelope)."""
+    inner = seal(key, _pad(plaintext), header, pinned_fingerprint)
+    outer_key = hmac.new(key, b"outer-wrap", hashlib.sha256).digest()
+    return seal(outer_key, inner, {"wrap": 2}, key_fingerprint(outer_key))
+
+
+def open_v2(key: bytes, blob: bytes, pinned_fingerprint: str):
+    outer_key = hmac.new(key, b"outer-wrap", hashlib.sha256).digest()
+    _, inner = open_envelope(outer_key, blob, key_fingerprint(outer_key))
+    header, padded = open_envelope(key, inner, pinned_fingerprint)
+    return header, _unpad(padded)
+
+
+def rotate_key(old_key: bytes, new_key: bytes, blob: bytes) -> bytes:
+    """Re-seal under a new key; old key no longer opens the result."""
+    header, plain = open_v2(old_key, blob, key_fingerprint(old_key))
+    return seal_v2(new_key, plain, header, key_fingerprint(new_key))

@@ -574,6 +574,20 @@ def verify():
         checks["envelope_pin_refused"] = False
     except ValueError:
         checks["envelope_pin_refused"] = True
+    _k2 = _se.derive_key(b"pw", b"salt0123456789ab")
+    _p2 = _se.key_fingerprint(_k2)
+    _a = _se.seal_v2(_k2, b"short", {"t": 1}, _p2)
+    _b = _se.seal_v2(_k2, b"x" * 200, {"t": 1}, _p2)
+    checks["envelope_v2_roundtrip"] = _se.open_v2(_k2, _a, _p2) == ({"t": 1}, b"short")
+    checks["envelope_v2_hides_length"] = len(_a) == len(_b)
+    _nk = _se.derive_key(b"pw2", b"salt0123456789ab")
+    _rot = _se.rotate_key(_k2, _nk, _a)
+    checks["envelope_rotate_new_key"] = _se.open_v2(_nk, _rot, _se.key_fingerprint(_nk))[1] == b"short"
+    try:
+        _se.open_v2(_k2, _rot, _p2)
+        checks["envelope_rotate_old_refused"] = False
+    except ValueError:
+        checks["envelope_rotate_old_refused"] = True
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
