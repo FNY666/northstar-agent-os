@@ -173,6 +173,9 @@ def prepare(root: Path) -> Path:
     # copied, and the baseline goes red for a reason that has nothing to do
     # with the component under test.
     shutil.copytree(REPO / "bin", root / "bin", ignore=shutil.ignore_patterns("__pycache__"))
+    # The rust hex shadow test builds tools/hex-rust-shadow via cargo; without
+    # tools/ the baseline copy fails on a missing manifest, not on a guard.
+    shutil.copytree(REPO / "tools", root / "tools", ignore=shutil.ignore_patterns("__pycache__", "target"))
     return root / "components/northstar-agent-runtime"
 
 
