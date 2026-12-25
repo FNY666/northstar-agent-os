@@ -559,6 +559,21 @@ def verify():
     checks["completion_allow"] = cpg.check_completion({"fresh": 1}, _h, "rule").startswith("ALLOW") if isinstance(cpg.check_completion({"fresh": 1}, _h, "rule"), str) else bool(cpg.check_completion({"fresh": 1}, _h, "rule"))
     checks["completion_block_no_evidence"] = "BLOCK" in str(cpg.check_completion({}, _h, "rule"))
     checks["completion_block_tampered"] = "BLOCK" in str(cpg.check_completion({"fresh": 1}, _h, "tampered"))
+    import secure_envelope as _se
+    _k = b"k" * 32; _pin = _se.key_fingerprint(_k)
+    _blob = _se.seal(_k, b"body", {"task": "t"}, _pin)
+    checks["envelope_roundtrip"] = _se.open_envelope(_k, _blob, _pin) == ({"task": "t"}, b"body")
+    checks["envelope_header_encrypted"] = b"task" not in _blob and b"body" not in _blob
+    try:
+        _se.open_envelope(_k, _blob[:-1] + bytes([_blob[-1] ^ 1]), _pin)
+        checks["envelope_tamper_refused"] = False
+    except ValueError:
+        checks["envelope_tamper_refused"] = True
+    try:
+        _se.open_envelope(_k, _blob, "0" * 64)
+        checks["envelope_pin_refused"] = False
+    except ValueError:
+        checks["envelope_pin_refused"] = True
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
