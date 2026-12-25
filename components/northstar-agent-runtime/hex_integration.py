@@ -1,4 +1,4 @@
-"""Hex v1 dual-run adapters and durable mismatch alert readout."""
+"""Hex v1 dual-run adapters, durable alerts, and supervision readout."""
 from __future__ import annotations
 
 import json
@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 SCHEMA_VERSION = "northstar.kernel.hex.alert.v1"
+ALERT_STATES = frozenset({"open", "acknowledged", "resolved"})
+_TRANSITIONS = {"open": "acknowledged", "acknowledged": "resolved"}
 
 
 def _canonical(value: Any) -> bytes:
@@ -16,16 +18,26 @@ def _canonical(value: Any) -> bytes:
 
 
 class HexAlertStore:
-    """Small append-only alert journal for Hex shadow mismatches."""
+    """Append-only alert and operator-state journal for Hex mismatches."""
 
     def __init__(self, path: str | os.PathLike[str]):
         self.path = Path(path).absolute()
+
+    def _append(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        value = dict(record)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("ab") as stream:
+            stream.write(_canonical(value) + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        return value
 
     def record(self, mismatch: Mapping[str, Any], *, path: str) -> dict[str, Any]:
         if not isinstance(mismatch, Mapping):
             raise ValueError("mismatch must be an object")
         alert = {
             "schema_version": SCHEMA_VERSION,
+            "record_type": "alert",
             "alert_id": "hex-alert-" + uuid.uuid4().hex,
             "occurred_at": int(time.time()),
             "path": path,
@@ -33,28 +45,104 @@ class HexAlertStore:
             "kind": mismatch.get("kind", "corrupt_response"),
             "primary": mismatch.get("primary"),
             "shadow": mismatch.get("shadow"),
+            "status": "open",
         }
         if not isinstance(alert["request_id"], str) or not alert["request_id"]:
             raise ValueError("mismatch request_id is invalid")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        line = _canonical(alert) + b"\n"
-        with self.path.open("ab") as stream:
-            stream.write(line)
-            stream.flush()
-            os.fsync(stream.fileno())
-        return alert
+        return self._append(alert)
 
-    def readout(self) -> dict[str, Any]:
-        alerts: list[dict[str, Any]] = []
-        if self.path.exists():
-            for line_number, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), 1):
-                if not line.strip():
-                    raise ValueError(f"alert journal contains blank line {line_number}")
-                value = json.loads(line)
-                if not isinstance(value, dict) or value.get("schema_version") != SCHEMA_VERSION:
-                    raise ValueError(f"alert journal contains invalid record at line {line_number}")
-                alerts.append(value)
-        return {"schema_version": SCHEMA_VERSION, "alert_count": len(alerts), "alerts": alerts}
+    def _records(self) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        if not self.path.exists():
+            return records
+        for line_number, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                raise ValueError(f"alert journal contains blank line {line_number}")
+            value = json.loads(line)
+            if not isinstance(value, dict) or value.get("schema_version") != SCHEMA_VERSION:
+                raise ValueError(f"alert journal contains invalid record at line {line_number}")
+            if value.get("record_type") not in {"alert", "state_transition"}:
+                raise ValueError(f"alert journal contains unknown record at line {line_number}")
+            records.append(value)
+        return records
+
+    def _current_alert(self, alert_id: str) -> dict[str, Any]:
+        alerts = {record["alert_id"]: dict(record) for record in self._records() if record["record_type"] == "alert"}
+        if alert_id not in alerts:
+            raise ValueError("alert_id is not known")
+        for record in self._records():
+            if record["record_type"] == "state_transition" and record["alert_id"] == alert_id:
+                alerts[alert_id]["status"] = record["status"]
+                alerts[alert_id]["last_transition_at"] = record["occurred_at"]
+                alerts[alert_id]["last_operator_id"] = record["operator_id"]
+        return alerts[alert_id]
+
+    def transition(
+        self,
+        alert_id: str,
+        action: str,
+        *,
+        operator_id: str,
+        note: str = "",
+        occurred_at: int | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(alert_id, str) or not alert_id:
+            raise ValueError("alert_id is invalid")
+        if action not in {"acknowledge", "resolve"}:
+            raise ValueError("action must be acknowledge or resolve")
+        if not isinstance(operator_id, str) or not operator_id:
+            raise ValueError("operator_id is invalid")
+        current = self._current_alert(alert_id)
+        expected_action = {"open": "acknowledge", "acknowledged": "resolve"}.get(current["status"])
+        if action != expected_action:
+            raise ValueError(f"invalid alert transition from {current['status']}")
+        next_status = _TRANSITIONS[current["status"]]
+        transition = {
+            "schema_version": SCHEMA_VERSION,
+            "record_type": "state_transition",
+            "alert_id": alert_id,
+            "path": current["path"],
+            "request_id": current["request_id"],
+            "occurred_at": int(time.time()) if occurred_at is None else occurred_at,
+            "action": action,
+            "status": next_status,
+            "operator_id": operator_id,
+            "note": note,
+        }
+        return self._append(transition)
+
+    def acknowledge(self, alert_id: str, *, operator_id: str, note: str = "", occurred_at: int | None = None) -> dict[str, Any]:
+        return self.transition(alert_id, "acknowledge", operator_id=operator_id, note=note, occurred_at=occurred_at)
+
+    def resolve(self, alert_id: str, *, operator_id: str, note: str = "", occurred_at: int | None = None) -> dict[str, Any]:
+        return self.transition(alert_id, "resolve", operator_id=operator_id, note=note, occurred_at=occurred_at)
+
+    def readout(self, *, now: int | None = None) -> dict[str, Any]:
+        alerts: dict[str, dict[str, Any]] = {}
+        for record in self._records():
+            if record["record_type"] == "alert":
+                alerts[record["alert_id"]] = dict(record)
+            elif record["alert_id"] in alerts:
+                alerts[record["alert_id"]]["status"] = record["status"]
+                alerts[record["alert_id"]]["last_transition_at"] = record["occurred_at"]
+                alerts[record["alert_id"]]["last_operator_id"] = record["operator_id"]
+        ordered = sorted(alerts.values(), key=lambda item: (item["occurred_at"], item["alert_id"]))
+        latest = ordered[-1] if ordered else None
+        current_time = int(time.time()) if now is None else now
+        age = None if latest is None else max(0, current_time - latest["occurred_at"])
+        by_path: dict[str, dict[str, int]] = {}
+        for alert in ordered:
+            bucket = by_path.setdefault(alert["path"], {"total": 0, "open": 0, "acknowledged": 0, "resolved": 0})
+            bucket["total"] += 1
+            bucket[alert["status"]] += 1
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "alert_count": len(ordered),
+            "latest_alert": latest,
+            "per_path": by_path,
+            "freshness": {"latest_occurred_at": None if latest is None else latest["occurred_at"], "age_seconds": age, "state": "none" if age is None else ("fresh" if age <= 300 else "stale")},
+            "alerts": ordered,
+        }
 
 
 def run_hex_shadow(
@@ -76,4 +164,4 @@ def run_hex_shadow(
     return response
 
 
-__all__ = ["HexAlertStore", "SCHEMA_VERSION", "run_hex_shadow"]
+__all__ = ["ALERT_STATES", "HexAlertStore", "SCHEMA_VERSION", "run_hex_shadow"]

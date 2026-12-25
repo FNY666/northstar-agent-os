@@ -133,11 +133,33 @@ class HexInvocationPathTests(unittest.TestCase):
             self.assertEqual(result.status, "ok")
             self.assertEqual(result.http_status, 200)
             self.assertEqual(len(mismatch_log), 1)
-            readout = store.readout()
+            readout = store.readout(now=1_001)
             self.assertEqual(readout["alert_count"], 1)
             self.assertEqual(readout["alerts"][0]["path"], "EgressClient.request_hex")
             self.assertEqual(readout["alerts"][0]["kind"], "response_mismatch")
             self.assertEqual(readout["alerts"][0]["request_id"], "egress-hex-001")
+            alert_id = readout["latest_alert"]["alert_id"]
+            self.assertEqual(readout["latest_alert"]["status"], "open")
+            self.assertEqual(readout["per_path"]["EgressClient.request_hex"]["open"], 1)
+            self.assertEqual(readout["freshness"]["state"], "fresh")
+
+            acknowledged = store.acknowledge(
+                alert_id, operator_id="operator-1", note="reviewed", occurred_at=1_002
+            )
+            self.assertEqual(acknowledged["status"], "acknowledged")
+            self.assertEqual(store.readout(now=1_003)["latest_alert"]["status"], "acknowledged")
+            resolved = store.resolve(
+                alert_id, operator_id="operator-1", note="shadow corrected", occurred_at=1_004
+            )
+            self.assertEqual(resolved["status"], "resolved")
+            final_readout = store.readout(now=1_005)
+            self.assertEqual(final_readout["latest_alert"]["status"], "resolved")
+            self.assertEqual(final_readout["per_path"]["EgressClient.request_hex"]["resolved"], 1)
+            self.assertEqual(final_readout["per_path"]["EgressClient.request_hex"]["total"], 1)
+            records = alert_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(records), 3)
+            self.assertEqual(json.loads(records[1])["action"], "acknowledge")
+            self.assertEqual(json.loads(records[2])["action"], "resolve")
 
 
 if __name__ == "__main__":
