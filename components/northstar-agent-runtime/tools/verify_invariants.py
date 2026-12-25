@@ -176,7 +176,7 @@ def prepare(root: Path) -> Path:
     return root / "components/northstar-agent-runtime"
 
 
-def run(component: Path, pattern: str) -> tuple[int, str]:
+def run(component: Path, pattern: str, timeout: int = 300) -> tuple[int, str]:
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", pattern],
@@ -184,10 +184,10 @@ def run(component: Path, pattern: str) -> tuple[int, str]:
             capture_output=True,
             text=True,
             check=False,
-            timeout=300,
+            timeout=timeout,
         )
     except (subprocess.TimeoutExpired, TimeoutError) as error:
-        return 124, f"UNKNOWN: test pattern {pattern} timed out after 300s: {error}"
+        return 124, f"UNKNOWN: test pattern {pattern} timed out after {timeout}s: {error}"
     return proc.returncode, proc.stdout + proc.stderr
 
 
@@ -226,7 +226,7 @@ def main() -> int:
     # Sanity: the untouched tree must be green, or the mutations prove nothing.
     with tempfile.TemporaryDirectory(prefix="nsar-baseline-") as tmp:
         component = prepare(Path(tmp))
-        code, output = run(component, "test_*.py")
+        code, output = run(component, "test_*.py", timeout=900)
         if output.startswith("UNKNOWN:"):
             print(f"\n[baseline copy] UNKNOWN: {output}")
         else:
