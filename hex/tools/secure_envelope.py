@@ -238,3 +238,58 @@ def open_v3(recipient_priv: bytes, blob: bytes):
 def new_identity():
     priv = os.urandom(32)
     return priv, _x25519(priv)
+
+
+# --- v4: Shamir threshold sharing of the identity key (any 2 of 3) ---
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    _GF_EXP[_i] = _x; _GF_LOG[_x] = _i
+    _x ^= (_x << 1)  # generator 3 for AES polynomial 0x11B
+    if _x & 0x100:
+        _x ^= 0x11B
+    _x &= 0xFF
+for _i in range(255, 512):
+    _GF_EXP[_i] = _GF_EXP[_i - 255]
+
+
+def _gf_mul(a, b):
+    return 0 if a == 0 or b == 0 else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _gf_div(a, b):
+    return 0 if a == 0 else _GF_EXP[(_GF_LOG[a] - _GF_LOG[b]) % 255]
+
+
+def split_key(secret: bytes, threshold: int = 2, shares: int = 3):
+    """One share alone reveals nothing; any `threshold` reconstruct."""
+    coeffs = [os.urandom(len(secret)) for _ in range(threshold - 1)]
+    out = []
+    for x in range(1, shares + 1):
+        y = bytearray()
+        for i, byte in enumerate(secret):
+            val, xpow = byte, 1
+            for c in coeffs:
+                xpow = _gf_mul(xpow, x)
+                val ^= _gf_mul(c[i], xpow)
+            y.append(val)
+        out.append(bytes([x]) + bytes(y))
+    return out
+
+
+def reconstruct_key(shares) -> bytes:
+    xs = [s[0] for s in shares]
+    length = len(shares[0]) - 1
+    secret = bytearray()
+    for i in range(length):
+        val = 0
+        for j, share in enumerate(shares):
+            num, den = 1, 1
+            for m, xm in enumerate(xs):
+                if m != j:
+                    num = _gf_mul(num, xm)
+                    den = _gf_mul(den, xs[j] ^ xm)
+            val ^= _gf_mul(share[1 + i], _gf_div(num, den))
+        secret.append(val)
+    return bytes(secret)

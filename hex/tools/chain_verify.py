@@ -598,6 +598,11 @@ def verify():
         checks["envelope_v3_wrong_recipient_refused"] = False
     except ValueError:
         checks["envelope_v3_wrong_recipient_refused"] = True
+    _shares = _se.split_key(_priv, 2, 3)
+    checks["shamir_any_pair"] = all(
+        _se.reconstruct_key([_shares[i], _shares[j]]) == _priv
+        for i, j in [(0, 1), (0, 2), (1, 2)])
+    checks["shamir_single_not_key"] = _shares[0][1:] != _priv
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
