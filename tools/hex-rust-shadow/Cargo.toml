@@ -1,0 +1,7 @@
+[package]
+name = "northstar-hex-rust-shadow"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+northstar-kernel-core = { path = "../../kernel/northstar-kernel-core" }
