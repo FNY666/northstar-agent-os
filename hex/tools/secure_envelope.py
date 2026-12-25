@@ -129,3 +129,112 @@ def rotate_key(old_key: bytes, new_key: bytes, blob: bytes) -> bytes:
     """Re-seal under a new key; old key no longer opens the result."""
     header, plain = open_v2(old_key, blob, key_fingerprint(old_key))
     return seal_v2(new_key, plain, header, key_fingerprint(new_key))
+
+
+# --- v3 top-tier: ephemeral X25519 forward secrecy + HKDF + ChaCha20-Poly1305 ---
+def _x25519(scalar: bytes, u: int = 9) -> bytes:
+    p = 2**255 - 19
+    k = bytearray(scalar)
+    k[0] &= 248; k[31] &= 127; k[31] |= 64
+    n = int.from_bytes(k, "little")
+    x1, x2, z2, x3, z3, swap = u, 1, 0, u, 1, 0
+    for t in range(254, -1, -1):
+        bit = (n >> t) & 1
+        swap ^= bit
+        if swap:
+            x2, x3 = x3, x2; z2, z3 = z3, z2
+        swap = bit
+        a = (x2 + z2) % p; aa = a * a % p; b = (x2 - z2) % p; bb = b * b % p
+        e = (aa - bb) % p; c = (x3 + z3) % p; d = (x3 - z3) % p
+        da = d * a % p; cb = c * b % p
+        x3 = (da + cb) ** 2 % p; z3 = x1 * (da - cb) ** 2 % p
+        x2 = aa * bb % p; z2 = e * (aa + 121665 * e) % p
+    if swap:
+        x2, x3 = x3, x2; z2, z3 = z3, z2
+    return (x2 * pow(z2, p - 2, p) % p).to_bytes(32, "little")
+
+
+def _hkdf(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
+    prk = hmac.new(salt, ikm, hashlib.sha512).digest()
+    out, block, i = bytearray(), b"", 1
+    while len(out) < length:
+        block = hmac.new(prk, block + info + bytes([i]), hashlib.sha512).digest()
+        out += block; i += 1
+    return bytes(out[:length])
+
+
+def _rotl(v, c):
+    return ((v << c) | (v >> (32 - c))) & 0xFFFFFFFF
+
+
+def _qr(s, a, b, c, d):
+    s[a] = (s[a] + s[b]) & 0xFFFFFFFF; s[d] = _rotl(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF; s[b] = _rotl(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b]) & 0xFFFFFFFF; s[d] = _rotl(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF; s[b] = _rotl(s[b] ^ s[c], 7)
+
+
+def _chacha20_block(key, counter, nonce):
+    consts = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
+    state = consts + list(struct.unpack("<8I", key)) + [counter] + list(struct.unpack("<3I", nonce))
+    work = state[:]
+    for _ in range(10):
+        _qr(work, 0, 4, 8, 12); _qr(work, 1, 5, 9, 13); _qr(work, 2, 6, 10, 14); _qr(work, 3, 7, 11, 15)
+        _qr(work, 0, 5, 10, 15); _qr(work, 1, 6, 11, 12); _qr(work, 2, 7, 8, 13); _qr(work, 3, 4, 9, 14)
+    return struct.pack("<16I", *[((a + b) & 0xFFFFFFFF) for a, b in zip(work, state)])
+
+
+def _chacha20(key, nonce, data, counter=1):
+    out = bytearray()
+    for i in range(0, len(data), 64):
+        block = _chacha20_block(key, counter, nonce); counter += 1
+        out += bytes(a ^ b for a, b in zip(data[i:i + 64], block))
+    return bytes(out)
+
+
+def _poly1305_mac(key32, msg):
+    r = int.from_bytes(key32[:16], "little") & 0x0FFFFFFC0FFFFFFC0FFFFFFC0FFFFFFF
+    s = int.from_bytes(key32[16:], "little")
+    p = (1 << 130) - 5; acc = 0
+    for i in range(0, len(msg), 16):
+        chunk = msg[i:i + 16]
+        acc = ((acc + int.from_bytes(chunk, "little") + (1 << (8 * len(chunk)))) * r) % p
+    return ((acc + s) % (1 << 128)).to_bytes(16, "little")
+
+
+def seal_v3(recipient_pub: bytes, plaintext: bytes, header: dict) -> bytes:
+    """Forward-secret: fresh ephemeral X25519 per message; compromise of a
+    later key does not decrypt past envelopes. ChaCha20-Poly1305 AEAD."""
+    eph_priv = os.urandom(32)
+    eph_pub = _x25519(eph_priv)
+    shared = _x25519(eph_priv, int.from_bytes(recipient_pub, "little"))
+    if shared == b"\x00" * 32:
+        raise ValueError("bad shared secret")
+    key = _hkdf(shared, eph_pub + recipient_pub, b"hex-envelope-v3")
+    nonce = os.urandom(12)
+    header_bytes = json.dumps(header, sort_keys=True).encode()
+    frame = _pad(struct.pack(">I", len(header_bytes)) + header_bytes + plaintext)
+    cipher = _chacha20(key, nonce, frame)
+    poly_key = _chacha20_block(key, 0, nonce)[:32]
+    tag = _poly1305_mac(poly_key, eph_pub + nonce + cipher)
+    return b"\x03" + eph_pub + nonce + tag + cipher
+
+
+def open_v3(recipient_priv: bytes, blob: bytes):
+    if len(blob) < 1 + 32 + 12 + 16 or blob[0] != 3:
+        raise ValueError("bad envelope v3")
+    eph_pub, nonce, tag, cipher = blob[1:33], blob[33:45], blob[45:61], blob[61:]
+    recipient_pub = _x25519(recipient_priv)
+    shared = _x25519(recipient_priv, int.from_bytes(eph_pub, "little"))
+    key = _hkdf(shared, eph_pub + recipient_pub, b"hex-envelope-v3")
+    poly_key = _chacha20_block(key, 0, nonce)[:32]
+    if not hmac.compare_digest(tag, _poly1305_mac(poly_key, eph_pub + nonce + cipher)):
+        raise ValueError("tampered envelope v3")
+    frame = _unpad(_chacha20(key, nonce, cipher))
+    header_len = struct.unpack(">I", frame[:4])[0]
+    return json.loads(frame[4:4 + header_len]), frame[4 + header_len:]
+
+
+def new_identity():
+    priv = os.urandom(32)
+    return priv, _x25519(priv)

@@ -588,6 +588,16 @@ def verify():
         checks["envelope_rotate_old_refused"] = False
     except ValueError:
         checks["envelope_rotate_old_refused"] = True
+    _priv, _pub = _se.new_identity()
+    _blob3 = _se.seal_v3(_pub, b"top", {"t": 3})
+    checks["envelope_v3_roundtrip"] = _se.open_v3(_priv, _blob3) == ({"t": 3}, b"top")
+    checks["envelope_v3_fresh_ephemeral"] = _se.seal_v3(_pub, b"top", {"t": 3}) != _blob3
+    _priv2, _pub2 = _se.new_identity()
+    try:
+        _se.open_v3(_priv2, _blob3)
+        checks["envelope_v3_wrong_recipient_refused"] = False
+    except ValueError:
+        checks["envelope_v3_wrong_recipient_refused"] = True
     matrix = capability_matrix()
     checks["all_slices_available"] = len(matrix) == len(SLICES) and \
         all(v == "可用" for v in matrix.values())
