@@ -6027,6 +6027,8 @@ One-connection-per-request Unix socket client for the egress sidecar.
 - `new_request_id()`
 - `request(*, agent_id: str, run_id: str, host: str, port: int, method: str, path: str, headers: dict[str, str] | None=None, body: bytes=b'', timeout_ms: int | None=None, call_id: str='', arguments: dict[str, Any] | None=None, card: dict[str, Any] | None=None, approval_receipt: dict[str, Any] | None=None, request_id: str | None=None, session_id: str | None=None, idempotency_key: str | None=None)`
   - Send one egress request through the sidecar. Never raises for an expected condition (denial, rejection, transport failure).
+- `request_hex(*, shadow: Any, alert_store: Any, mismatch_log: list[dict[str, Any]] | None=None, **request_kwargs: Any)`
+  - Run this real egress sidecar path through Hex v1 with a shadow.
 - `probe()`
   - Health check: a deliberately invalid request; the sidecar must answer ``rejected`` (proving it is alive) rather than time out.
 ### `egress_enforcer`
@@ -6165,6 +6167,29 @@ One audit event for a check pass: counts, codes, and digests only.
 #### `main()`
 
 Tiny self-check: every request legal, the sequence is not.
+
+### `hex_integration`
+
+Source: `components/northstar-agent-runtime/hex_integration.py`
+
+Hex v1 dual-run adapters, durable alerts, and supervision readout.
+
+#### `HexAlertStore`
+
+Append-only alert and operator-state journal for Hex mismatches.
+
+- `record(mismatch: Mapping[str, Any], *, path: str)`
+- `transition(alert_id: str, action: str, *, operator_id: str, note: str='', occurred_at: int | None=None)`
+- `acknowledge(alert_id: str, *, operator_id: str, note: str='', occurred_at: int | None=None)`
+- `resolve(alert_id: str, *, operator_id: str, note: str='', occurred_at: int | None=None)`
+- `readout(*, now: int | None=None)`
+- `write_status(path: str | os.PathLike[str], *, generated_at: int | None=None, max_age_seconds: int=DEFAULT_STATUS_MAX_AGE_SECONDS)`
+  - Atomically publish a dashboard-pollable supervision status file.
+- `read_status(path: str | os.PathLike[str], *, now: int | None=None)`
+  - Read a published status file and recompute its freshness.
+#### `run_hex_shadow(request: Mapping[str, Any], primary: Callable[[Mapping[str, Any]], Mapping[str, Any]], shadow: Callable[[Mapping[str, Any]], Mapping[str, Any]], *, mismatch_log: list[dict[str, Any]], alert_store: HexAlertStore, path: str)`
+
+Run the existing v1 dual-run and durably persist newly observed alerts.
 
 ### `attack_engine`
 
@@ -11587,6 +11612,10 @@ Read-only report on one lease file (never creates it, never steals anything).
 
 ``<directory>/<session_id>.lease`` - the sibling of the transcript it guards.
 
+#### `lock_path_for(path: str | Path)`
+
+Return the stable sibling inode used for flock arbitration.
+
 #### `SessionLease`
 
 An exclusive, kernel-enforced claim on one session file's write path.
@@ -11675,7 +11704,11 @@ One-connection-per-request Unix socket client for the sidecar.
   - Run one prompt. Never raises for an expected condition.
 - `execute_tool(*, prompt: Any, timeout_ms: Any=None)`
   - Adapter used by the ``CodexReadOnly`` tool handler.
-- `probe()`
+- `execute_hex(prompt: str, *, shadow: Any, alert_store: Any, timeout_ms: int | None=None, request_id: str | None=None, mismatch_log: list[dict[str, Any]] | None=None, hex_path: str='SidecarClient.execute_hex')`
+  - Run this real sidecar path through Hex v1 with a kernel shadow.
+- `probe_hex(*, shadow: Any, alert_store: Any, request_id: str | None=None, mismatch_log: list[dict[str, Any]] | None=None)`
+  - Run the real health-check sidecar path through Hex v1.
+- `probe(*, request_id: str | None=None)`
   - Health check the CLI can call without spending a run turn.
 #### `SidecarSocketMissingError`
 
@@ -53675,6 +53708,8 @@ One-connection-per-request Unix socket client for the egress sidecar.
 - `new_request_id()`
 - `request(*, agent_id: str, run_id: str, host: str, port: int, method: str, path: str, headers: dict[str, str] | None=None, body: bytes=b'', timeout_ms: int | None=None, call_id: str='', arguments: dict[str, Any] | None=None, card: dict[str, Any] | None=None, approval_receipt: dict[str, Any] | None=None, request_id: str | None=None, session_id: str | None=None, idempotency_key: str | None=None)`
   - Send one egress request through the sidecar. Never raises for an expected condition (denial, rejection, transport failure).
+- `request_hex(*, shadow: Any, alert_store: Any, mismatch_log: list[dict[str, Any]] | None=None, **request_kwargs: Any)`
+  - Run this real egress sidecar path through Hex v1 with a shadow.
 - `probe()`
   - Health check: a deliberately invalid request; the sidecar must answer ``rejected`` (proving it is alive) rather than time out.
 ### `egress_enforcer`
@@ -88509,6 +88544,10 @@ Read-only report on one lease file (never creates it, never steals anything).
 
 ``<directory>/<session_id>.lease`` - the sibling of the transcript it guards.
 
+#### `lock_path_for(path: str | Path)`
+
+Return the stable sibling inode used for flock arbitration.
+
 #### `SessionLease`
 
 An exclusive, kernel-enforced claim on one session file's write path.
@@ -88977,7 +89016,11 @@ One-connection-per-request Unix socket client for the sidecar.
   - Run one prompt. Never raises for an expected condition.
 - `execute_tool(*, prompt: Any, timeout_ms: Any=None)`
   - Adapter used by the ``CodexReadOnly`` tool handler.
-- `probe()`
+- `execute_hex(prompt: str, *, shadow: Any, alert_store: Any, timeout_ms: int | None=None, request_id: str | None=None, mismatch_log: list[dict[str, Any]] | None=None, hex_path: str='SidecarClient.execute_hex')`
+  - Run this real sidecar path through Hex v1 with a kernel shadow.
+- `probe_hex(*, shadow: Any, alert_store: Any, request_id: str | None=None, mismatch_log: list[dict[str, Any]] | None=None)`
+  - Run the real health-check sidecar path through Hex v1.
+- `probe(*, request_id: str | None=None)`
   - Health check the CLI can call without spending a run turn.
 #### `SidecarSocketMissingError`
 

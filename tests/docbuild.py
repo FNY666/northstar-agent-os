@@ -182,6 +182,7 @@ MANIFEST: dict[str, tuple[str, ...]] = {
         "egress_client",
         "egress_enforcer",
         "egress_watch",
+        "hex_integration",
         "attack_engine",
         "dast_join",
         "dast_scanner",
