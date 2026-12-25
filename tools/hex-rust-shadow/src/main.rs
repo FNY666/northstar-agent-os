@@ -22,10 +22,13 @@ fn json_escape(value: &str) -> String {
 }
 
 fn main() {
-    let mismatch_every = env::args()
-        .skip(1)
+    let args: Vec<String> = env::args().skip(1).collect();
+    let compact = args.iter().any(|arg| arg == "--compact");
+    let egress = args.iter().any(|arg| arg == "--egress");
+    let mismatch_every = args
+        .iter()
         .position(|arg| arg == "--mismatch-every")
-        .and_then(|index| env::args().skip(1).nth(index + 1))
+        .and_then(|index| args.get(index + 1))
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
     let stdin = io::stdin();
@@ -54,6 +57,25 @@ fn main() {
         };
         let _contract_version = response.version;
         let _result_tag = response.result_tag;
+        if egress {
+            let http_status = if mismatch_every > 0 && (index as u64) % mismatch_every == 0 {
+                201
+            } else {
+                200
+            };
+            let output = format!(
+                "{{\"request_id\":\"{}\",\"status\":\"ok\",\"http_status\":{},\"headers\":{{\"content-type\":\"text/plain\"}},\"body_b64\":\"c29hay1wcmltYXJ5\",\"truncated\":false,\"deny_code\":\"\",\"reason\":\"\",\"errors\":[]}}",
+                json_escape(&request_id), http_status
+            );
+            let _ = writeln!(stdout, "{output}");
+            let _ = stdout.flush();
+            continue;
+        }
+        if compact {
+            let _ = writeln!(stdout, "{}\t{}", request_id, text);
+            let _ = stdout.flush();
+            continue;
+        }
         let output = format!(
             "{{\"request_id\":\"{}\",\"status\":\"ok\",\"text\":\"{}\",\"error\":\"\",\"errors\":[],\"truncated\":false,\"wire_mode\":\"unchecked\"}}",
             json_escape(&request_id), text
