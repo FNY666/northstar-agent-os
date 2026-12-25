@@ -143,6 +143,8 @@ SOURCE_DIRS = (
     "research",
     "benchmarks",
     "docs",
+    "hex",
+    "fuzz",
 )
 
 #: Directories that hold generated or vendored code, not the repository's
