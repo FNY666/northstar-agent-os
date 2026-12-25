@@ -674,7 +674,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_2(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -683,7 +683,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_2(ws.MARKER)
 
 # The receipt is FINE except that the `shot` SECTION is a LIST.
 # `receipt.get("shot") or {}` gives the list, and `shot.get(...)` on
@@ -759,7 +759,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_3(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -768,7 +768,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_3(ws.MARKER)
 
 # The receipt is FINE except that `captured` is the STRING "no".  A
 # non-empty string is TRUTHY, so `if not shot.get("captured")` does
@@ -839,7 +839,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_4(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -848,7 +848,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_4(ws.MARKER)
 
 # The receipt is FINE except that `distinct_colours` is None.  The
 # comparison `shot.get("distinct_colours", 0) < MIN_DISTINCT_COLOURS`
@@ -882,7 +882,7 @@ sys.exit(1 if not ok else 0)
 #: that tooth would not fire.  Two guards on one failure mask each
 #: other.  So every probe must satisfy every guard except the one it
 #: is testing.
-def _make_target(marker):
+def _make_target_5(marker):
     """Write a file containing the marker, and return its path."""
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
@@ -937,7 +937,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_6(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -946,7 +946,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_6(ws.MARKER)
 
 # A REAL x86-64 ELF to name.  The host's own binaries are aarch64, so
 # the fixture is BUILT: a real ELF header with the x86-64 machine,
@@ -1002,7 +1002,7 @@ import windows_side as ws
 LOADER = ws.find_wine_loader()
 
 
-def _make_target(marker):
+def _make_target_7(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -1011,7 +1011,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_7(ws.MARKER)
 
 # A REAL x86-64 PE to name.  A minimal MZ/PE header with the x86-64
 # machine, written to scratch -- the same shape the tool's own
@@ -1551,7 +1551,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_8(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -1560,7 +1560,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_8(ws.MARKER)
 
 # The receipt is FINE except that the marker is the NUMBER 5 rather
 # than a string.  `marker not in text` raises TypeError on it.
@@ -1618,7 +1618,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_9(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -1627,7 +1627,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_9(ws.MARKER)
 
 # A REAL binary file: it exists, it can be opened, and its bytes are
 # not valid UTF-8.
@@ -1700,7 +1700,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_10(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -1709,7 +1709,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_10(ws.MARKER)
 
 # The receipt is FINE except that the loader the receipt NAMES is a
 # LIST rather than a path.  `open()` raises TypeError on it, so the
@@ -1781,7 +1781,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_11(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -1790,7 +1790,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_11(ws.MARKER)
 
 # The descriptor is opened on a file that DOES contain the marker, so
 # an acceptance cannot be blamed on the content: the receipt named no
@@ -1846,7 +1846,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_12(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -1855,7 +1855,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_12(ws.MARKER)
 
 # The receipt is FINE except that the wine loader is NOT a native
 # aarch64 one.  An emulated or x86-64 loader is a different thing and
@@ -1907,7 +1907,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_13(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -1916,7 +1916,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_13(ws.MARKER)
 
 # The receipt is FINE except that the marker was ALREADY in the file
 # before the run.  A marker that was already there is not evidence of
@@ -1968,7 +1968,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_14(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -1977,7 +1977,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_14(ws.MARKER)
 
 # The receipt is FINE except that the marker is NOT in the file after
 # the run -- the app never received the synthetic keystrokes, so
@@ -2029,7 +2029,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_15(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -2038,7 +2038,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_15(ws.MARKER)
 
 # The receipt is FINE except that the screenshot is BLANK: one colour
 # and no non-black pixel.  A capture that is one colour is not
@@ -2094,7 +2094,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_16(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -2103,7 +2103,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_16(ws.MARKER)
 
 # A TRUNCATED capture: the header says 1280x900 but the file holds
 # only the 100-byte header.  It has NO pixels in it at all.
@@ -2191,7 +2191,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_17(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -2200,7 +2200,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_17(ws.MARKER)
 
 FIELDS = ["header_size", "file_version", "pixmap_format", "pixmap_depth",
           "pixmap_width", "pixmap_height", "xoffset", "byte_order",
@@ -2346,7 +2346,7 @@ def _find_sample():
 SAMPLE = _find_sample()
 
 
-def _make_target(marker):
+def _make_target_18(marker):
     import tempfile as _tf
     d = _tf.mkdtemp(prefix="g4-winside-target-")
     p = os.path.join(d, "g4_target.txt")
@@ -2355,7 +2355,7 @@ def _make_target(marker):
     return p
 
 
-TARGET = _make_target(ws.MARKER)
+TARGET = _make_target_18(ws.MARKER)
 
 out = os.path.join(tmp, "shot.xwd")
 stats = ws.capture(":91", out)
