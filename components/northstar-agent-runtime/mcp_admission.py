@@ -68,7 +68,7 @@ from typing import Any, Mapping, Sequence
 #: records the rule version it ran under, so "no findings" from an older rule
 #: set is reported as drift rather than trusted (same habit as
 #: ``skill_audit.RULES_VERSION``).
-RULES_VERSION = "mcp-admission-rules/5"
+RULES_VERSION = "mcp-admission-rules/6"
 
 #: Identity of admission decisions, reported in scan/policy dicts so a log line
 #: can say which rules produced it.
@@ -163,11 +163,17 @@ MCP_SERVER_GIT_CRITICAL_ADVISORIES: tuple[str, ...] = (
     "GHSA-xg98-h8vw-5545",
 )
 
-#: The latest published and reviewed mcp-server-git release. Future exact date
-#: pins get a high-severity review finding while the upstream v2/main line has
-#: removed defenses against repository-supplied Git configuration and content.
-#: The current v2.7.0 release remains 2026.12.5; later versions are not
-#: characterized here as published vulnerabilities.
+#: The v2.10.0 release published a separate high-severity credential
+#: disclosure advisory, affecting exact PyPI pins through 2026.12.18.
+#: https://github.com/modelcontextprotocol/servers/security/advisories/GHSA-wmqp-mjqx-wrvr
+MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_ADVISORY = "GHSA-wmqp-mjqx-wrvr"
+MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_LAST_AFFECTED_VERSION = (2026, 12, 18)
+MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_FIXED_VERSION = (2026, 12, 25)
+
+#: The latest mcp-server-git release reviewed for the separate repository
+#: trust-model finding. Future exact date pins get a high-severity review
+#: finding while upstream keeps a trusted-repository model that executes
+#: repository-provided Git configuration and content.
 #: Upstream threat-model decision: https://github.com/modelcontextprotocol/servers/issues/5839
 #: Release-note follow-up: https://github.com/modelcontextprotocol/servers/issues/5846
 MCP_SERVER_GIT_LAST_REVIEWED_VERSION = (2026, 12, 5)
@@ -426,6 +432,15 @@ def _mcp_server_git_is_affected(spec: _PackageSpec) -> bool:
     return version is not None and version < MCP_SERVER_GIT_FIXED_VERSION
 
 
+def _mcp_server_git_credential_disclosure_is_affected(spec: _PackageSpec) -> bool:
+    """Whether an exact pin is in the published GHSA-wmqp-mjqx-wrvr range."""
+    version = _mcp_server_git_version(spec)
+    return (
+        version is not None
+        and version <= MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_LAST_AFFECTED_VERSION
+    )
+
+
 def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
     """Whether an exact pin is newer than the last release reviewed for repo trust."""
     version = _mcp_server_git_version(spec)
@@ -443,6 +458,23 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
     if command:
         spec = extract_package_spec(command, args)
         if spec is not None:
+            if _mcp_server_git_credential_disclosure_is_affected(spec):
+                findings.append(
+                    AdmissionFinding(
+                        rule="MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE",
+                        severity="high",
+                        server=name,
+                        message=(
+                            f'server "{name}" pins mcp-server-git@{spec.version}, affected by '
+                            f"{MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_ADVISORY}: "
+                            "a remote URL credential can be returned in an error to the model"
+                        ),
+                        recommendation=(
+                            "Upgrade to mcp-server-git 2026.12.25. The upstream advisory marks "
+                            "versions through 2026.12.18 as affected."
+                        ),
+                    )
+                )
             vulnerability_ids = _published_package_cves(spec)
             if vulnerability_ids:
                 findings.append(
