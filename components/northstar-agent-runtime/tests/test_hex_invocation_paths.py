@@ -58,7 +58,8 @@ class HexInvocationPathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             socket_path = Path(directory) / "sidecar.sock"
             alert_path = Path(directory) / "alerts.jsonl"
-            store = HexAlertStore(alert_path)
+            status_path = Path(directory) / "hex-status.json"
+            store = HexAlertStore(alert_path, status_path=status_path)
 
             def response(request):
                 return {
@@ -86,9 +87,7 @@ class HexInvocationPathTests(unittest.TestCase):
             self.assertEqual(result.text, "sidecar-primary")
             self.assertEqual(store.readout()["alert_count"], 0)
             self.assertFalse(alert_path.exists())
-            status_path = Path(directory) / "hex-status.json"
-            store.write_status(status_path, generated_at=100, max_age_seconds=300)
-            status = HexAlertStore.read_status(status_path, now=101)
+            status = HexAlertStore.read_status(status_path)
             self.assertEqual(status["schema_version"], "northstar.kernel.hex.supervision.v1")
             self.assertEqual(status["status"]["alert_count"], 0)
             self.assertEqual(status["status"]["per_path"], {})
@@ -98,7 +97,8 @@ class HexInvocationPathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             socket_path = Path(directory) / "egress.sock"
             alert_path = Path(directory) / "alerts.jsonl"
-            store = HexAlertStore(alert_path)
+            status_path = Path(directory) / "hex-status.json"
+            store = HexAlertStore(alert_path, status_path=status_path)
 
             def response(request):
                 return {
@@ -149,7 +149,9 @@ class HexInvocationPathTests(unittest.TestCase):
             self.assertEqual(readout["latest_alert"]["status"], "open")
             self.assertEqual(readout["per_path"]["EgressClient.request_hex"]["open"], 1)
             self.assertEqual(readout["freshness"]["state"], "fresh")
-            status_path = Path(directory) / "hex-status.json"
+            live_status = HexAlertStore.read_status(status_path)
+            self.assertEqual(live_status["status"]["latest_alert"]["status"], "open")
+            self.assertEqual(live_status["status"]["per_path"]["EgressClient.request_hex"]["open"], 1)
             store.write_status(status_path, generated_at=100, max_age_seconds=300)
             status = HexAlertStore.read_status(status_path, now=401)
             self.assertEqual(status["status"]["latest_alert"]["status"], "open")
@@ -165,6 +167,8 @@ class HexInvocationPathTests(unittest.TestCase):
                 alert_id, operator_id="operator-1", note="shadow corrected", occurred_at=1_004
             )
             self.assertEqual(resolved["status"], "resolved")
+            live_status = HexAlertStore.read_status(status_path)
+            self.assertEqual(live_status["status"]["latest_alert"]["status"], "resolved")
             final_readout = store.readout(now=1_005)
             self.assertEqual(final_readout["latest_alert"]["status"], "resolved")
             self.assertEqual(final_readout["per_path"]["EgressClient.request_hex"]["resolved"], 1)

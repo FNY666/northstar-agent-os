@@ -23,8 +23,24 @@ def _canonical(value: Any) -> bytes:
 class HexAlertStore:
     """Append-only alert and operator-state journal for Hex mismatches."""
 
-    def __init__(self, path: str | os.PathLike[str]):
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        status_path: str | os.PathLike[str] | None = None,
+        status_max_age_seconds: int = DEFAULT_STATUS_MAX_AGE_SECONDS,
+    ):
+        if isinstance(status_max_age_seconds, bool) or not isinstance(status_max_age_seconds, int) or status_max_age_seconds <= 0:
+            raise ValueError("status_max_age_seconds must be a positive integer")
         self.path = Path(path).absolute()
+        self.status_path = None if status_path is None else Path(status_path).absolute()
+        self.status_max_age_seconds = status_max_age_seconds
+        if self.status_path is not None:
+            try:
+                self.write_status(self.status_path, max_age_seconds=self.status_max_age_seconds)
+            except (OSError, ValueError):
+                # A supervision surface is best effort and never changes primary setup.
+                pass
 
     def _append(self, record: Mapping[str, Any]) -> dict[str, Any]:
         value = dict(record)
@@ -33,6 +49,12 @@ class HexAlertStore:
             stream.write(_canonical(value) + b"\n")
             stream.flush()
             os.fsync(stream.fileno())
+        if self.status_path is not None:
+            try:
+                self.write_status(self.status_path, max_age_seconds=self.status_max_age_seconds)
+            except (OSError, ValueError):
+                # Supervision publication must not alter the primary or journal result.
+                pass
         return value
 
     def record(self, mismatch: Mapping[str, Any], *, path: str) -> dict[str, Any]:
