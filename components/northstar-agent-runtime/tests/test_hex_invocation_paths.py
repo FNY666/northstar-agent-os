@@ -54,6 +54,60 @@ class UnixResponder:
 
 
 class HexInvocationPathTests(unittest.TestCase):
+    def test_egress_status_publication_failure_preserves_primary_and_alert(self):
+        class FailingStatusStore(HexAlertStore):
+            def write_status(self, *args, **kwargs):
+                raise OSError("injected supervision publication failure")
+
+        with tempfile.TemporaryDirectory() as directory:
+            socket_path = Path(directory) / "egress.sock"
+            alert_path = Path(directory) / "alerts.jsonl"
+            status_path = Path(directory) / "hex-status.json"
+            store = FailingStatusStore(alert_path, status_path=status_path)
+
+            def response(request):
+                return {
+                    "request_id": request["request_id"],
+                    "status": "ok",
+                    "http_status": 200,
+                    "headers": {"content-type": "text/plain"},
+                    "body_b64": "aGVsbG8=",
+                    "truncated": False,
+                    "errors": [],
+                    "lease_id": "lease-1",
+                }
+
+            client = EgressClient("/var/run/northstar-egress/egress.sock", timeout_ms=1_000)
+            client.socket_path = str(socket_path)
+            mismatch_log = []
+
+            def divergent_shadow(envelope):
+                return {
+                    "request_id": envelope["request_id"],
+                    "status": "ok",
+                    "http_status": 201,
+                    "headers": {"content-type": "text/plain"},
+                    "body_b64": "aGVsbG8=",
+                    "truncated": False,
+                    "deny_code": "",
+                    "reason": "",
+                    "errors": [],
+                }
+
+            with UnixResponder(socket_path, response):
+                result = client.request_hex(
+                    shadow=divergent_shadow, alert_store=store,
+                    mismatch_log=mismatch_log, request_id="egress-hex-failing-status",
+                    agent_id="agent-1", run_id="run-1", host="example.test",
+                    port=443, method="GET", path="/task", call_id="call-1",
+                )
+
+            self.assertEqual(result.status, "ok")
+            self.assertEqual(result.http_status, 200)
+            self.assertEqual(len(mismatch_log), 1)
+            self.assertEqual(len(alert_path.read_text(encoding="utf-8").splitlines()), 1)
+            self.assertFalse(status_path.exists())
+
     def test_sidecar_real_socket_clean_run_has_no_alert(self):
         with tempfile.TemporaryDirectory() as directory:
             socket_path = Path(directory) / "sidecar.sock"
