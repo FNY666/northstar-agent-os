@@ -224,6 +224,17 @@ class HexAlertStore:
             raise ValueError("supervision generated_at is invalid")
         if isinstance(max_age, bool) or not isinstance(max_age, int) or max_age <= 0:
             raise ValueError("supervision max_age_seconds is invalid")
+        readout = status.get("status")
+        if not isinstance(readout, dict) or readout.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError("supervision readout schema is invalid")
+        required_readout_fields = {"alert_count", "latest_alert", "per_path", "freshness", "alerts"}
+        if not required_readout_fields.issubset(readout):
+            raise ValueError("supervision readout is incomplete")
+        alert_count = readout["alert_count"]
+        if isinstance(alert_count, bool) or not isinstance(alert_count, int) or alert_count < 0:
+            raise ValueError("supervision alert_count is invalid")
+        if not isinstance(readout["per_path"], dict) or not isinstance(readout["alerts"], list):
+            raise ValueError("supervision readout collections are invalid")
         age = max(0, (int(time.time()) if now is None else now) - generated)
         status["freshness"] = {
             "generated_at": generated,

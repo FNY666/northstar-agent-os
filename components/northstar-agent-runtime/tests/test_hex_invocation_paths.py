@@ -54,6 +54,23 @@ class UnixResponder:
 
 
 class HexInvocationPathTests(unittest.TestCase):
+    def test_status_reader_rejects_incomplete_inner_readout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            alert_path = Path(directory) / "alerts.jsonl"
+            status_path = Path(directory) / "hex-status.json"
+            store = HexAlertStore(alert_path, status_path=status_path)
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+
+            del status["status"]["alerts"]
+            status_path.write_text(json.dumps(status), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "readout is incomplete"):
+                HexAlertStore.read_status(status_path)
+
+            status["status"] = {"schema_version": "wrong.schema"}
+            status_path.write_text(json.dumps(status), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "readout schema is invalid"):
+                HexAlertStore.read_status(status_path)
+
     def test_egress_status_publication_failure_preserves_primary_and_alert(self):
         class FailingStatusStore(HexAlertStore):
             def write_status(self, *args, **kwargs):
