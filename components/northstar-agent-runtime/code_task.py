@@ -297,29 +297,20 @@ def _git_environment_for_repository(root: str | Path) -> dict[str, str]:
     safe_environment["GIT_WORK_TREE"] = str(repository_root)
     return safe_environment
 
-_CODE_SHELL_RESERVED_GIT_ENV = frozenset(
+_CODE_SHELL_ALLOWED_IDENTITY_ENV = frozenset(
     {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_INDEX_FILE",
-        "GIT_NO_LAZY_FETCH",
-        "GIT_OPTIONAL_LOCKS",
-        "GIT_TERMINAL_PROMPT",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_EXEC_PATH",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_PAGER",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
     }
 )
 
 
 def _is_code_shell_reserved_git_env(name: str) -> bool:
-    return name.startswith("GIT_CONFIG_") or name in _CODE_SHELL_RESERVED_GIT_ENV
+    return name.startswith("GIT_") and name not in _CODE_SHELL_ALLOWED_IDENTITY_ENV
 
 
 def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:

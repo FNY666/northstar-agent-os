@@ -336,15 +336,14 @@ index 760a15b..87de0d4 100644
         self.assertFalse(marker.exists(), "code-task Shell ran submodule-local filter")
 
     def test_code_task_shell_rejects_git_safety_environment_override(self):
-        result = self.registry.require("Shell").handler(
-            {
-                "command": "git status --short",
-                "env": {"GIT_CONFIG_COUNT": "0"},
-            },
-            self.context,
-        )
-        self.assertTrue(result.is_error, result.text())
-        self.assertIn("host-controlled", result.text())
+        for key in ("GIT_CONFIG_COUNT", "GIT_INDEX_FILE", "GIT_TRACE"):
+            with self.subTest(key=key):
+                result = self.registry.require("Shell").handler(
+                    {"command": "git status --short", "env": {key: "0"}},
+                    self.context,
+                )
+                self.assertTrue(result.is_error, result.text())
+                self.assertIn("host-controlled", result.text())
 
     def test_git_inspect_does_not_run_repository_fsmonitor_command(self):
         marker = self.root / "fsmonitor-ran"
