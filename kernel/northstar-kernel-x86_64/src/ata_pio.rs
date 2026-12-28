@@ -78,7 +78,7 @@ pub(crate) enum StatusCondition {
 pub(crate) enum AtaError {
     NotInitialized,
     NoDevice,
-    Timeout(WaitPhase),
+    Timeout { phase: WaitPhase, last_status: u8 },
     DeviceError { status: u8, error: u8 },
     DeviceFault { status: u8 },
     Lba28Range,
@@ -94,7 +94,7 @@ impl AtaError {
         match self {
             Self::NotInitialized => "not_initialized",
             Self::NoDevice => "no_device",
-            Self::Timeout(_) => "timeout",
+            Self::Timeout { .. } => "timeout",
             Self::DeviceError { .. } => "device_error",
             Self::DeviceFault { .. } => "device_fault",
             Self::Lba28Range => "lba28_range",
@@ -216,6 +216,7 @@ pub(crate) fn wait_status_with(
     phase: WaitPhase,
     condition: StatusCondition,
 ) -> Result<u8, AtaError> {
+    let mut last_status = 0;
     for iteration in 0..MAX_STATUS_POLLS {
         #[cfg(test)]
         let _ = iteration;
@@ -226,6 +227,7 @@ pub(crate) fn wait_status_with(
             crate::host_wait::yield_to_host();
         }
         let status = read_status();
+        last_status = status;
         if status == 0 || status == u8::MAX {
             return Err(AtaError::NoDevice);
         }
@@ -252,7 +254,7 @@ pub(crate) fn wait_status_with(
         }
         spin_loop();
     }
-    Err(AtaError::Timeout(phase))
+    Err(AtaError::Timeout { phase, last_status })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -604,7 +606,10 @@ mod tests {
                 WaitPhase::FlushComplete,
                 StatusCondition::CommandComplete,
             ),
-            Err(AtaError::Timeout(WaitPhase::FlushComplete))
+            Err(AtaError::Timeout {
+                phase: WaitPhase::FlushComplete,
+                last_status: 0x80,
+            })
         );
         assert_eq!(polls, MAX_STATUS_POLLS);
     }

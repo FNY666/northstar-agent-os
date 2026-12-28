@@ -9,7 +9,13 @@ mod host_wait;
 fn status_wait_poll_budget_is_bounded() {
     let mut polls = 0;
     let result = ata_pio::wait_status_with(|| { polls += 1; 0x40 }, || 0, ata_pio::WaitPhase::WriteData, ata_pio::StatusCondition::DataRequest);
-    assert_eq!(result, Err(ata_pio::AtaError::Timeout(ata_pio::WaitPhase::WriteData)));
+    assert_eq!(
+        result,
+        Err(ata_pio::AtaError::Timeout {
+            phase: ata_pio::WaitPhase::WriteData,
+            last_status: 0x40,
+        })
+    );
     assert_eq!(polls, ata_pio::MAX_STATUS_POLLS);
 }
 
