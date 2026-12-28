@@ -69,7 +69,7 @@ FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 
 
 `tests/run-idle-task-qemu.sh` 使用独立 ELF 先令 task B 阻塞在 IPC receive，再令 task A 睡眠 5 个 PIT tick。两者均为 Blocked、没有 Ready task 时，scheduler 切换到专用 CPL0 idle 栈并执行 `sti; hlt`；PIT IRQ 到期后将 task A 置为 Ready，从 IRQ handler 选择其保存的用户 trap frame，`iretq` 恢复到 CPL3。测试还要求 task A 实际报告恢复、发送 IPC 唤醒 task B 并让 task B 恢复运行，最后检查 core 审计与任务状态。
 
-`tests/run-process-lifecycle-qemu.sh` 由 OS root 在内核启动流程中创建一个不可信 CPL3 child。child ELF 在构建时生成并作为内核预载模块嵌入，再经同一 ELF64 loader 校验；这不是从文件系统读取的运行时动态加载。child 获得独立 CR3、用户栈、内核栈、私有页和单调递增的 task ID；QEMU 验证它实际运行于 CPL3、用户态创建 `SystemService` 被拒、退出时 mailbox 清空。root 在切出 child 后清除页表映射和资源，再 reap 并复用唯一 child slot，随后启动 replacement 并再次验证退出/回收。此测试构建有 3 个 runtime user slots：两个既有回归任务和一个可复用 child slot；不是通用多进程或文件系统执行环境。
+`tests/run-process-lifecycle-qemu.sh` 由 OS root 在内核启动流程中创建一个不可信 CPL3 child。child ELF 在构建时生成并作为内核预载模块嵌入，再经同一 ELF64 loader 校验；这不是从文件系统读取的运行时动态加载。child 获得独立 CR3、用户栈、内核栈、私有页和单调递增的 task ID；QEMU 验证它实际运行于 CPL3、用户态创建 `SystemService` 被拒、退出时 mailbox 清空。root 在切出 child 后清除页表映射和资源，再 reap 并复用第一个 child slot，随后启动 replacement 并再次验证退出/回收。此测试构建有 4 个 runtime user slots：两个既有回归任务和两个可复用 child slot，此场景仅使用其中一个子槽；不是通用多进程或文件系统执行环境。
 
 `tests/run-user-fault-isolation-qemu.sh` 通过 BIOS floppy 冷启动，让独立 CPL3 child 4 执行真实 `ud2`（#UD），child 5 读未映射用户页触发 #PF，child 6 对 present 的 DPL0 IDT gate 执行 `int $0x81` 触发 #GP。两名健康 CPL3 sibling 在每次 fault 前后继续运行；内核按真实 vector、硬件 error code 和 #PF 的 CR2 记录 fault，将当前 task 标记为 `Faulted` 并立即切出，再由 root 在后续调度点清空 mailbox、清除页表/栈资源、reap task 并复用 child slot。测试先给 child 4 留下待处理 IPC 消息，再验证 fault 时邮箱清空。`run-kernel-exception-qemu.sh` 另在 CPL0 执行 `ud2`，要求内核记录 vector 6 后 fail-closed 停止，不走用户 task containment。`run-trap-frame-tests.sh` 与 kernel-core host tests 覆盖归一化 error slot 和 faulted task 清理/reap。
 
@@ -106,7 +106,7 @@ FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 
 
 ## 加载器当前边界
 
-这是有边界的静态启动介质加载器，不是完整文件系统或通用动态进程执行环境。只接受 64 位 little-endian x86_64 `ET_EXEC`，最多 4 个不共享页的 `PT_LOAD`，总计不超过 16 页；BIOS stage2 最多加载 896 扇区（kernel 与可选 ELF 合计），stage1 固定为 4 扇区的 stage2 提供入口，独立 staging ELF 最多 120 扇区。`tests/run-bios-multistage-qemu.sh` 在真实 QEMU BIOS 下验证超过 120 扇区的大内核、FAT16 OS_ROOT shell 与 child ELF，并验证损坏和截断 payload 在 CRC/BIOS 读取路径 fail-closed。`ET_DYN`/PIE、动态链接、解释器、重定位、共享页段合并、未知 program header/权限位、分区扫描、FAT16 以外的完整通用文件系统、异步/多扇区块队列、DMA 和用户态块设备 syscall 均未实现；FAT16 文件 syscall 仅限上一节所述的 `open/read/close/create/write`，只可独占新建根目录文件并顺序追加，不支持覆盖或 seek。块访问目前仅限 primary-master ATA PIO LBA28 单扇区 API。ELF 载入只做格式与边界/权限校验，不验证签名或启动介质真实性。若 CPU 不支持 NX，loader 仍拒绝 W+X 段并保持代码页只读，但硬件无法禁止数据/栈页执行。物理页框池依据 BIOS E820 管理 `[1 MiB,1 GiB)`；超过 1 GiB 的范围只计数、不分配。allocator 的实测高帧路径依赖当前 1 GiB identity map；启动期 ELF scratch/idle 栈仍是静态 BSS 对象。进程生命周期验收场景只有两个基础 runtime user slots 和一个由 OS root 管理、退出后清理并复用的 child slot，不是可并发扩展的通用进程表。IPC 当前只支持同一 parent/run/session 的 64-bit 消息队列（每 task 8 条）、一个阻塞接收者在入队成功后被唤醒，没有共享内存、端点名称、跨 session 通信或权限委托。所有任务阻塞时现在会进入内核 idle loop，不再走 final-invariant failure-exit；此里程碑只实现 PIT tick deadline 睡眠与 IRQ0 驱动唤醒，不是通用等待队列，IPC-blocked 任务仍等待授权消息。定时器调度只支持单核双用户任务和 idle 中的 IRQ0；AVX/AVX-512/更高 xstate 保存未实现。用户态上下文仅保存 legacy x87/SSE 区（MXCSR 与 XMM0–15），`CR4.OSXSAVE` 未启用；IRQ0 以外的 PIC IRQ 保持屏蔽，也没有通用用户进程管理。
+这是有边界的静态启动介质加载器，不是完整文件系统或通用动态进程执行环境。只接受 64 位 little-endian x86_64 `ET_EXEC`，最多 4 个不共享页的 `PT_LOAD`，总计不超过 16 页；BIOS stage2 最多加载 896 扇区（kernel 与可选 ELF 合计），stage1 固定为 4 扇区的 stage2 提供入口，独立 staging ELF 最多 120 扇区。`tests/run-bios-multistage-qemu.sh` 在真实 QEMU BIOS 下验证超过 120 扇区的大内核、FAT16 OS_ROOT shell 与 child ELF，并验证损坏和截断 payload 在 CRC/BIOS 读取路径 fail-closed。`ET_DYN`/PIE、动态链接、解释器、重定位、共享页段合并、未知 program header/权限位、分区扫描、FAT16 以外的完整通用文件系统、异步/多扇区块队列、DMA 和用户态块设备 syscall 均未实现；FAT16 文件 syscall 仅限上一节所述的 `open/read/close/create/write`，只可独占新建根目录文件并顺序追加，不支持覆盖或 seek。块访问目前仅限 primary-master ATA PIO LBA28 单扇区 API。ELF 载入只做格式与边界/权限校验，不验证签名或启动介质真实性。若 CPU 不支持 NX，loader 仍拒绝 W+X 段并保持代码页只读，但硬件无法禁止数据/栈页执行。物理页框池依据 BIOS E820 管理 `[1 MiB,1 GiB)`；超过 1 GiB 的范围只计数、不分配。allocator 的实测高帧路径依赖当前 1 GiB identity map；启动期 ELF scratch/idle 栈仍是静态 BSS 对象。运行时有两个基础任务槽和两个可复用子槽，不是可并发扩展的通用进程表。IPC 当前只支持同一 parent/run/session 的 64-bit 消息队列（每 task 8 条）、一个阻塞接收者在入队成功后被唤醒，没有共享内存、端点名称、跨 session 通信或权限委托。所有任务阻塞时现在会进入内核 idle loop，不再走 final-invariant failure-exit；此里程碑只实现 PIT tick deadline 睡眠与 IRQ0 驱动唤醒，不是通用等待队列，IPC-blocked 任务仍等待授权消息。定时器调度只支持单核双用户任务和 idle 中的 IRQ0；AVX/AVX-512/更高 xstate 保存未实现。用户态上下文仅保存 legacy x87/SSE 区（MXCSR 与 XMM0–15），`CR4.OSXSAVE` 未启用；IRQ0 以外的 PIC IRQ 保持屏蔽，也没有通用用户进程管理。
 因此，本版本可实测从 BIOS floppy 载入独立构建的 ELF64、校验 `PT_LOAD` 并以用户权限执行；它不等于通用 Unix ELF ABI、生产级 OS 或经全面审计的恶意代码沙箱。
 
 ## 相关实现
@@ -125,3 +125,7 @@ FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 
 - `src/user_tasks.S`：task B 的内置回归镜像。
 - `src/main.rs`：启动介质映射、页表权限映射、受限 syscall、异常隔离、调度、VGA/PS2 与串口控制台。
 - `build.sh` / `run-qemu.sh`：软盘镜像构建及正向 QEMU 验收；`tests/run-elf-rejection-qemu.sh`：负向拒绝验证。
+
+## 双子进程验收
+
+FAT16 spawn 测试在 IRQ0 屏蔽下同时保留子任务 4、5，第三次创建返回 EAGAIN。父任务等待 4 时阻塞，等待已退出的 5 时直接回收；6 验证文件描述符隔离，7 故障，8 复用槽。最终检查五次回收及空闲帧基线。协作调度、定时抢占与 idle 唤醒共用四槽扫描。此场景不证明四任务定时抢占或多核并行。

@@ -91,7 +91,7 @@ for ram in 32M 64M 128M; do
     echo "child CR3/code/stack E820 eligibility audit missing for -m $ram" >&2
     exit 1
   }
-  grep -Fq 'NORTHSTAR_PROCESS_LIFECYCLE_OK root_managed=1 bounded_runtime_slots=3 per_child_cr3=1 per_child_stacks=1 identity_monotonic=1' "$SERIAL" || {
+  grep -Fq 'NORTHSTAR_PROCESS_LIFECYCLE_OK root_managed=1 bounded_runtime_slots=4 per_child_cr3=1 per_child_stacks=1 identity_monotonic=1' "$SERIAL" || {
     echo "process-lifecycle regression marker missing for -m $ram" >&2
     exit 1
   }

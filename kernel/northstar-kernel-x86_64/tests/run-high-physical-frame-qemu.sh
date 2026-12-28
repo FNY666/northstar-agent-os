@@ -117,7 +117,7 @@ for marker in (
     "NORTHSTAR_CHILD_EXECUTED task=4 cpl=3",
     "NORTHSTAR_FRAME_REUSE_ZERO_OK old_task=4 new_task=5 old_frames=9 reused=9 all_zero=1",
     "NORTHSTAR_CHILD_REAP_OK task=4 slot=2 mailbox=empty frames_released=9 frames_zero=1 free_restored=1",
-    "NORTHSTAR_PROCESS_LIFECYCLE_OK root_managed=1 bounded_runtime_slots=3 per_child_cr3=1 per_child_stacks=1 identity_monotonic=1",
+    "NORTHSTAR_PROCESS_LIFECYCLE_OK root_managed=1 bounded_runtime_slots=4 per_child_cr3=1 per_child_stacks=1 identity_monotonic=1",
 ):
     if marker not in text:
         raise SystemExit(f"missing high-frame CPL3/release regression marker: {marker}")

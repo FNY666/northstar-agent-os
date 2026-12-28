@@ -80,7 +80,16 @@ user_entry:
     cmpq $4, %rax
     jne process_test_fail
 
-    /* Runtime capacity is three tasks: two boot tasks plus one child. */
+    /* Four runtime slots: two boot tasks plus two concurrent children. */
+    movq $13, %rax
+    leaq child_path(%rip), %rdi
+    leaq argument_128(%rip), %rsi
+    movq $128, %rdx
+    int $0x80
+    cmpq $5, %rax
+    jne process_test_fail
+
+    /* A third child is refused while both child runtime slots are occupied. */
     movq $13, %rax
     leaq child_path(%rip), %rdi
     leaq argument_128(%rip), %rsi
@@ -91,6 +100,11 @@ user_entry:
 
     movq $14, %rax
     movq $4, %rdi
+    int $0x80
+    cmpq $28, %rax
+    jne process_test_fail
+    movq $14, %rax
+    movq $5, %rdi
     int $0x80
     cmpq $28, %rax
     jne process_test_fail
@@ -109,10 +123,10 @@ user_entry:
     leaq probe_argument(%rip), %rsi
     movq $5, %rdx
     int $0x80
-    cmpq $5, %rax
+    cmpq $6, %rax
     jne process_test_fail
     movq $14, %rax
-    movq $5, %rdi
+    movq $6, %rdi
     int $0x80
     testq %rax, %rax
     jne process_test_fail
@@ -146,10 +160,10 @@ user_entry:
     leaq fault_argument(%rip), %rsi
     movq $5, %rdx
     int $0x80
-    cmpq $6, %rax
+    cmpq $7, %rax
     jne process_test_fail
     movq $14, %rax
-    movq $6, %rdi
+    movq $7, %rdi
     int $0x80
     testq %rax, %rax
     jz process_test_fail
@@ -160,10 +174,10 @@ user_entry:
     leaq argument_128(%rip), %rsi
     movq $128, %rdx
     int $0x80
-    cmpq $7, %rax
+    cmpq $8, %rax
     jne process_test_fail
     movq $14, %rax
-    movq $7, %rdi
+    movq $8, %rdi
     int $0x80
     cmpq $28, %rax
     jne process_test_fail

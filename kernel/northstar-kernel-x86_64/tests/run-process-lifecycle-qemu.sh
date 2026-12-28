@@ -56,7 +56,7 @@ NORTHSTAR_TASK_EXITED task=5
 NORTHSTAR_FRAME_RECLAIM_OK task=5 frames=9 restored=1 zeroed=1
 NORTHSTAR_CHILD_REAP_OK task=5 slot=2 mailbox=empty frames_released=9 frames_zero=1 free_restored=1
 NORTHSTAR_PROCESS_LIFECYCLE_EVIDENCE initial_child=4 cpl3_executions=2 create_denied=2 mailbox_pending_then_cleared=1 reaped=4,5 mappings_cleared=1 slot_reused=2 replacement=5 replacement_exited=1 replacement_reaped=1
-NORTHSTAR_PROCESS_LIFECYCLE_OK root_managed=1 bounded_runtime_slots=3 per_child_cr3=1 per_child_stacks=1 identity_monotonic=1'
+NORTHSTAR_PROCESS_LIFECYCLE_OK root_managed=1 bounded_runtime_slots=4 per_child_cr3=1 per_child_stacks=1 identity_monotonic=1'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$SERIAL"; then
     echo "required QEMU evidence missing: $marker" >&2
