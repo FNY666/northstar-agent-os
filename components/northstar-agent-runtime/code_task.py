@@ -13,6 +13,7 @@ import json
 import os
 import re
 import selectors
+import shutil
 import subprocess
 import stat
 import tempfile
@@ -176,9 +177,36 @@ def _git_supports_safe_environment(version: tuple[int, int, int]) -> bool:
     return config_count and no_lazy_fetch
 
 
-@lru_cache(maxsize=8)
-def _ensure_git_safety_support(path: str) -> None:
-    """Fail closed unless Git enforces config overrides and lazy-fetch disable."""
+def _resolve_git_executable(path: str) -> tuple[str, tuple[int, int, int, int, int]]:
+    """Resolve Git to a host executable and capture replacement-sensitive identity."""
+    candidate = shutil.which("git", path=path)
+    if candidate is None:
+        raise CodeTaskError("cannot verify Git safety-feature support")
+    try:
+        executable = Path(candidate).resolve(strict=True)
+        details = executable.stat()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CodeTaskError("cannot verify Git safety-feature support") from error
+    if not stat.S_ISREG(details.st_mode) or not os.access(executable, os.X_OK):
+        raise CodeTaskError("cannot verify Git safety-feature support")
+    identity = (
+        details.st_dev,
+        details.st_ino,
+        details.st_size,
+        details.st_mtime_ns,
+        details.st_ctime_ns,
+    )
+    return str(executable), identity
+
+
+@lru_cache(maxsize=16)
+def _ensure_git_safety_support_cached(
+    path: str,
+    executable: str,
+    identity: tuple[int, int, int, int, int],
+) -> None:
+    """Fail closed unless this exact Git executable supports required guards."""
+    del identity  # Included in the cache key so replaced binaries are rechecked.
     environment = {
         "PATH": path,
         "HOME": os.environ.get("HOME", ""),
@@ -189,7 +217,7 @@ def _ensure_git_safety_support(path: str) -> None:
     }
     try:
         process = subprocess.run(
-            ["git", "--version"],
+            [executable, "--version"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -203,7 +231,11 @@ def _ensure_git_safety_support(path: str) -> None:
     match = _GIT_VERSION_RE.fullmatch(process.stdout)
     if process.returncode != 0 or match is None:
         raise CodeTaskError("cannot verify Git safety-feature support")
-    version = tuple(int(part or b"0") for part in match.groups())
+    version = (
+        int(match.group(1) or b"0"),
+        int(match.group(2) or b"0"),
+        int(match.group(3) or b"0"),
+    )
     if not _git_supports_safe_environment(version):
         raise CodeTaskError(
             "Git 2.39.4+ with supported maintenance backports, or Git 2.45.1+, "
@@ -211,12 +243,19 @@ def _ensure_git_safety_support(path: str) -> None:
         )
 
 
+def _ensure_git_safety_support(path: str) -> str:
+    executable, identity = _resolve_git_executable(path)
+    _ensure_git_safety_support_cached(path, executable, identity)
+    return executable
+
+
 def _git_environment(overrides: Sequence[tuple[str, str]]) -> dict[str, str]:
     """Build a small environment with host-controlled, non-executable Git config."""
     path = os.environ.get("PATH", "/usr/bin:/bin")
-    _ensure_git_safety_support(path)
+    git_executable = _ensure_git_safety_support(path)
     environment = {
         "PATH": path,
+        "NORTHSTAR_GIT_EXECUTABLE": git_executable,
         "HOME": os.environ.get("HOME", ""),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
@@ -266,7 +305,7 @@ def _git_environment_for_repository(root: str | Path) -> dict[str, str]:
     environment["GIT_WORK_TREE"] = str(repository_root)
     filters = subprocess.run(
         [
-            "git", "-C", str(root), "config", "--name-only",
+            environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), "config", "--name-only",
             "--get-regexp", _FILTER_CONFIG_PATTERN,
         ],
         stdin=subprocess.DEVNULL,
@@ -345,7 +384,7 @@ def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
         )
         modules = subprocess.run(
             [
-                "git", "-C", str(actual_root), "config", "--file", str(modules_file),
+                environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(actual_root), "config", "--file", str(modules_file),
                 "--name-only", "--get-regexp", r"^submodule\..*\.path$",
             ],
             stdin=subprocess.DEVNULL,
@@ -1006,7 +1045,7 @@ def _temporary_index(root: Path) -> Iterator[Path]:
         environment = _git_environment_for_repository(root)
         environment["GIT_INDEX_FILE"] = str(index)
         seeded = subprocess.run(
-            ["git", "-C", str(root), "read-tree", "HEAD"],
+            [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), "read-tree", "HEAD"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1190,11 +1229,14 @@ def _capture_bounded_process_output(
 def _read_repository_index_bounded(
     repository: Path,
     environment: dict[str, str],
+    *,
+    max_bytes: int = MAX_GIT_OUTPUT_BYTES,
+    timeout: float = 30,
 ) -> bytes:
     """Read the admitted repository index with a static Git command and cap."""
     try:
         process = subprocess.Popen(
-            ["git", "-C", str(repository), "ls-files", "--stage", "-z"],
+            [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(repository), "ls-files", "--stage", "-z"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1204,7 +1246,7 @@ def _read_repository_index_bounded(
     except OSError as error:
         raise CodeTaskError("cannot safely inspect the repository Git index") from error
     output, returncode = _capture_bounded_process_output(
-        process, max_bytes=MAX_GIT_OUTPUT_BYTES, timeout=30
+        process, max_bytes=max_bytes, timeout=timeout
     )
     if returncode != 0:
         raise CodeTaskError("cannot safely inspect the repository Git index")
@@ -1224,7 +1266,7 @@ def _validate_repository_worktree_root(
 ) -> Path:
     """Resolve Git's effective worktree and bind it to the admitted marker."""
     top = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+        [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), "rev-parse", "--show-toplevel"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1237,15 +1279,35 @@ def _validate_repository_worktree_root(
     try:
         repository = Path(_git_path_output(top.stdout)).resolve(strict=True)
         admitted_root = _find_real_git_directory_root(Path(root).resolve(strict=True))
-        if repository != admitted_root.resolve(strict=True):
-            raise CodeTaskError(
-                "Git resolved a repository root outside its admitted sandbox repository"
-            )
-        return repository
-    except CodeTaskError:
-        raise
-    except (OSError, RuntimeError, ValueError) as error:
+        expected_root = admitted_root.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
         raise CodeTaskError("cannot safely resolve the repository boundary") from error
+    if repository != expected_root:
+        raise CodeTaskError(
+            "Git resolved a repository root outside its admitted sandbox repository"
+        )
+    return repository
+
+
+def _validate_repository_index_path(raw_path: bytes, repository: Path) -> None:
+    """Reject one raw Git index pathname that escapes or aliases metadata."""
+    if (
+        not raw_path
+        or raw_path.startswith((b"/", b"\\"))
+        or re.match(rb"^[A-Za-z]:", raw_path)
+        or b"\\" in raw_path
+    ):
+        raise CodeTaskError("repository Git index contains an absolute or ambiguous path")
+    parts = raw_path.split(b"/")
+    if any(part in {b"", b".", b".."} for part in parts):
+        raise CodeTaskError("repository Git index contains a path traversal")
+    if any(part.lower() == b".git" for part in parts):
+        raise CodeTaskError("repository Git index may not reference Git metadata")
+    try:
+        candidate = (repository / os.fsdecode(raw_path)).resolve(strict=False)
+        candidate.relative_to(repository)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CodeTaskError("repository Git index path resolves outside the repository") from error
 
 
 def _validate_repository_index_paths(
@@ -1263,23 +1325,7 @@ def _validate_repository_index_paths(
             _, raw_path = entry.split(b"\t", 1)
         except ValueError as error:
             raise CodeTaskError("repository Git index contains a malformed entry") from error
-        if (
-            not raw_path
-            or raw_path.startswith((b"/", b"\\"))
-            or re.match(rb"^[A-Za-z]:", raw_path)
-            or b"\\" in raw_path
-        ):
-            raise CodeTaskError("repository Git index contains an absolute or ambiguous path")
-        parts = raw_path.split(b"/")
-        if any(part in {b"", b".", b".."} for part in parts):
-            raise CodeTaskError("repository Git index contains a path traversal")
-        if any(part.lower() == b".git" for part in parts):
-            raise CodeTaskError("repository Git index may not reference Git metadata")
-        try:
-            candidate = (repository / os.fsdecode(raw_path)).resolve(strict=False)
-            candidate.relative_to(repository)
-        except (OSError, RuntimeError, ValueError) as error:
-            raise CodeTaskError("repository Git index path resolves outside the repository") from error
+        _validate_repository_index_path(raw_path, repository)
 
 
 def _git_arguments_without_submodule_worktree_scan(
@@ -1313,7 +1359,7 @@ def _run_git(
     else:
         _validate_repository_worktree_root(root, environment)
     process = subprocess.run(
-        ["git", "-C", str(root), *safe_arguments],
+        [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), *safe_arguments],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1368,7 +1414,7 @@ def validate_patch_replay(
         environment["GIT_INDEX_FILE"] = str(index)
         try:
             seeded = subprocess.run(
-                ["git", "-C", str(root), "read-tree", start_commit],
+                [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), "read-tree", start_commit],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1378,7 +1424,7 @@ def validate_patch_replay(
             read_tree_exit = seeded.returncode
             if seeded.returncode == 0:
                 checked = subprocess.run(
-                    ["git", "-C", str(root), "apply", "--check", "--cached", "--binary", "-"],
+                    [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), "apply", "--check", "--cached", "--binary", "-"],
                     input=patch,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -2190,8 +2236,8 @@ def _validate_git_object_store_tree(objects_dir: Path) -> None:
     )
 
 
-def _reject_external_git_object_alternates(repository: Path) -> None:
-    """Reject object-store paths and alternates that can read outside a repo."""
+def _resolve_git_object_directory(repository: Path) -> Path:
+    """Resolve and bind Git's effective object directory to common metadata."""
     try:
         output = _run_git(repository, "rev-parse", "--git-path", "objects").stdout
         raw_path = _git_path_output(output)
@@ -2206,58 +2252,63 @@ def _reject_external_git_object_alternates(repository: Path) -> None:
         lexical_path = Path(os.path.abspath(objects_dir))
         resolved_path = objects_dir.resolve(strict=True)
         objects_stat = objects_dir.lstat()
-        common_output = _run_git(repository, "rev-parse", "--git-common-dir").stdout
-        raw_common = Path(_git_path_output(common_output))
-        if not raw_common.is_absolute():
-            raw_common = repository / raw_common
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+
+    common_output = _run_git(repository, "rev-parse", "--git-common-dir").stdout
+    raw_common = Path(_git_path_output(common_output))
+    if not raw_common.is_absolute():
+        raw_common = repository / raw_common
+    try:
         common_git_dir = raw_common.resolve(strict=True)
         expected_objects = (common_git_dir / "objects").resolve(strict=True)
-    except (OSError, RuntimeError, ValueError, CodeTaskError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
     if lexical_path != resolved_path or not stat.S_ISDIR(objects_stat.st_mode):
         raise CodeTaskError("code workspace refuses redirected Git object metadata")
-    # Git 2.98+ has an experimental object-storage extension that can move its
-    # database outside the common Git directory. Repository-local config is
-    # untrusted here, so only the standard in-repository object directory is
-    # admitted; external storage requires a separate host-owned trust decision.
+    # Experimental Git object storage must remain under the admitted common dir.
     if resolved_path != expected_objects:
         raise CodeTaskError("code workspace refuses an external Git object storage directory")
+    return objects_dir
 
-    info_dir = objects_dir / "info"
+
+def _reject_git_alternate_files(info_dir: Path) -> None:
+    """Refuse both local and HTTP alternate metadata without following links."""
     try:
         info_stat = info_dir.lstat()
     except FileNotFoundError:
-        info_exists = False
+        return
     except OSError as error:
         raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
-    else:
-        info_exists = True
-        if not stat.S_ISDIR(info_stat.st_mode):
+    if not stat.S_ISDIR(info_stat.st_mode):
+        raise CodeTaskError("code workspace refuses redirected Git object metadata")
+
+    for name in ("alternates", "http-alternates"):
+        alternate_file = info_dir / name
+        try:
+            alternate_stat = alternate_file.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
+        if not stat.S_ISREG(alternate_stat.st_mode):
             raise CodeTaskError("code workspace refuses redirected Git object metadata")
+        if alternate_stat.st_size > MAX_GIT_ALTERNATES_BYTES:
+            raise CodeTaskError("code workspace Git object metadata exceeds the inspection limit")
+        contents = _read_regular_file_bounded(
+            alternate_file,
+            max_bytes=MAX_GIT_ALTERNATES_BYTES,
+            description="object alternates",
+        )
+        # '#' is a comment only when it is the first byte of a line.
+        if any(line and not line.startswith(b"#") for line in contents.split(b"\n")):
+            raise CodeTaskError("code workspace refuses external Git object alternates")
 
-    if info_exists:
-        for name in ("alternates", "http-alternates"):
-            alternate_file = info_dir / name
-            try:
-                alternate_stat = alternate_file.lstat()
-            except FileNotFoundError:
-                continue
-            except OSError as error:
-                raise CodeTaskError("cannot safely inspect workspace Git object metadata") from error
-            if not stat.S_ISREG(alternate_stat.st_mode):
-                raise CodeTaskError("code workspace refuses redirected Git object metadata")
-            if alternate_stat.st_size > MAX_GIT_ALTERNATES_BYTES:
-                raise CodeTaskError("code workspace Git object metadata exceeds the inspection limit")
-            contents = _read_regular_file_bounded(
-                alternate_file,
-                max_bytes=MAX_GIT_ALTERNATES_BYTES,
-                description="object alternates",
-            )
-            # Git treats '#' as a comment only when it is the first byte of a line.
-            # A whitespace-prefixed '#' is a pathname and must not be ignored.
-            if any(line and not line.startswith(b"#") for line in contents.split(b"\n")):
-                raise CodeTaskError("code workspace refuses external Git object alternates")
 
+def _reject_external_git_object_alternates(repository: Path) -> None:
+    """Reject object-store paths and alternates that can read outside a repo."""
+    objects_dir = _resolve_git_object_directory(repository)
+    _reject_git_alternate_files(objects_dir / "info")
     _validate_git_object_store_tree(objects_dir)
 
 

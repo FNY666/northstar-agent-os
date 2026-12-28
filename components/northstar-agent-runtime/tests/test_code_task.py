@@ -212,6 +212,19 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
                     source, evidence_root=parent / "evidence"
                 ).prepare()
 
+    def test_workspace_refuses_http_alternates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            http_alternates = source / ".git" / "objects" / "info" / "http-alternates"
+            http_alternates.write_text(
+                "https://example.invalid/objects/info/packs\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(CodeTaskError, "external Git object alternates"):
+                IsolatedCodeWorkspace(
+                    source, evidence_root=parent / "evidence"
+                ).prepare()
+
     def test_workspace_refuses_whitespace_prefixed_alternate_comment(self):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)
@@ -335,23 +348,28 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
 
     def test_git_output_limit_stops_child_before_buffering_large_stdout(self):
         import time
-        from code_task import _capture_bounded_process_output
+        from code_task import _read_repository_index_bounded
 
-        command = [
-            sys.executable,
-            "-c",
-            "import sys,time; sys.stdout.buffer.write(b'x'*1000000); "
-            "sys.stdout.flush(); time.sleep(10)",
-        ]
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        started = time.monotonic()
-        with self.assertRaisesRegex(CodeTaskError, "index exceeds the safety limit"):
-            _capture_bounded_process_output(process, max_bytes=4096, timeout=5)
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            fake_git = parent / "git"
+            fake_git.write_text(
+                "#!/usr/bin/python3\n"
+                "import sys, time\n"
+                "sys.stdout.buffer.write(b'x' * 1000000)\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            fake_git.chmod(0o700)
+            environment = os.environ.copy()
+            environment["PATH"] = str(parent) + os.pathsep + environment.get("PATH", "")
+            environment["NORTHSTAR_GIT_EXECUTABLE"] = str(fake_git)
+            started = time.monotonic()
+            with self.assertRaisesRegex(CodeTaskError, "index exceeds the safety limit"):
+                _read_repository_index_bounded(
+                    parent / "repo", environment, max_bytes=4096, timeout=5
+                )
         self.assertLess(time.monotonic() - started, 3)
 
     def test_bounded_git_metadata_reader_refuses_symlinks_and_oversized_files(self):

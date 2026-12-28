@@ -139,7 +139,7 @@ index 760a15b..87de0d4 100644
         # Replace a same-sized root file path with a traversal path and recompute
         # the index checksum, so Git accepts the hostile index before dispatch.
         index = index.replace(b"app.py", b"../out", 1)
-        index[-20:] = hashlib.sha1(index[:-20]).digest()
+        index[-20:] = hashlib.sha1(index[:-20], usedforsecurity=False).digest()
         index_path.write_bytes(index)
         context = ToolContext(
             session_id="unsafe-index-test",

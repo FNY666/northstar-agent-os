@@ -66,7 +66,7 @@ def _run_git(
     except CodeTaskError as error:
         raise ToolInputError(f"Git configuration or index was refused: {error}") from error
     process = subprocess.run(
-        ["git", "-C", str(ctx.sandbox.root_real), *arguments],
+        [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(ctx.sandbox.root_real), *arguments],
         input=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
