@@ -335,7 +335,7 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
 
     def test_git_output_limit_stops_child_before_buffering_large_stdout(self):
         import time
-        from code_task import _run_git_with_output_limit
+        from code_task import _capture_bounded_process_output
 
         command = [
             sys.executable,
@@ -343,14 +343,15 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             "import sys,time; sys.stdout.buffer.write(b'x'*1000000); "
             "sys.stdout.flush(); time.sleep(10)",
         ]
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
         started = time.monotonic()
         with self.assertRaisesRegex(CodeTaskError, "index exceeds the safety limit"):
-            _run_git_with_output_limit(
-                command,
-                os.environ.copy(),
-                max_bytes=4096,
-                timeout=5,
-            )
+            _capture_bounded_process_output(process, max_bytes=4096, timeout=5)
         self.assertLess(time.monotonic() - started, 3)
 
     def test_bounded_git_metadata_reader_refuses_symlinks_and_oversized_files(self):

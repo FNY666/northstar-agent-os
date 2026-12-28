@@ -1143,27 +1143,17 @@ def find_orphan_dissents(
     return [dissent for dissent in dissents if dissent.get("dissent_sha256") not in witnessed]
 
 
-def _run_git_with_output_limit(
-    arguments: Sequence[str],
-    environment: dict[str, str],
+def _capture_bounded_process_output(
+    process: subprocess.Popen[bytes],
     *,
     max_bytes: int,
     timeout: float,
-) -> subprocess.CompletedProcess[bytes]:
-    """Run Git while bounding captured output before it enters Python memory."""
-    process: subprocess.Popen[bytes] | None = None
+) -> tuple[bytes, int]:
+    """Drain one already-started child without buffering beyond its byte cap."""
     selector = selectors.DefaultSelector()
     chunks: list[bytes] = []
     total = 0
     try:
-        process = subprocess.Popen(
-            list(arguments),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=environment,
-            cwd=os.sep,
-        )
         if process.stdout is None:
             raise CodeTaskError("cannot safely capture Git output")
         selector.register(process.stdout, selectors.EVENT_READ)
@@ -1182,22 +1172,43 @@ def _run_git_with_output_limit(
                     raise CodeTaskError("repository Git index exceeds the safety limit")
                 chunks.append(chunk)
         returncode = process.wait(timeout=max(0.1, deadline - time.monotonic()))
-        return subprocess.CompletedProcess(
-            list(arguments), returncode, b"".join(chunks), b""
-        )
+        return b"".join(chunks), returncode
     except (OSError, subprocess.SubprocessError) as error:
         raise CodeTaskError("cannot safely inspect the repository Git index") from error
     finally:
-        if process is not None:
-            if process.poll() is None:
-                process.kill()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.SubprocessError:
-                    pass
-            if process.stdout is not None:
-                process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+            try:
+                process.wait(timeout=2)
+            except subprocess.SubprocessError:
+                pass
+        if process.stdout is not None:
+            process.stdout.close()
         selector.close()
+
+
+def _read_repository_index_bounded(
+    repository: Path,
+    environment: dict[str, str],
+) -> bytes:
+    """Read the admitted repository index with a static Git command and cap."""
+    try:
+        process = subprocess.Popen(
+            ["git", "-C", str(repository), "ls-files", "--stage", "-z"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            cwd=os.sep,
+        )
+    except OSError as error:
+        raise CodeTaskError("cannot safely inspect the repository Git index") from error
+    output, returncode = _capture_bounded_process_output(
+        process, max_bytes=MAX_GIT_OUTPUT_BYTES, timeout=30
+    )
+    if returncode != 0:
+        raise CodeTaskError("cannot safely inspect the repository Git index")
+    return output
 
 
 def _git_path_output(output: bytes) -> str:
@@ -1244,15 +1255,8 @@ def _validate_repository_index_paths(
     """Refuse index paths that escape the Git worktree before index consumers run."""
     repository = _validate_repository_worktree_root(root, environment)
 
-    index = _run_git_with_output_limit(
-        ["git", "-C", str(repository), "ls-files", "--stage", "-z"],
-        environment,
-        max_bytes=MAX_GIT_OUTPUT_BYTES,
-        timeout=30,
-    )
-    if index.returncode != 0:
-        raise CodeTaskError("cannot safely inspect the repository Git index")
-    for entry in index.stdout.split(b"\0"):
+    index = _read_repository_index_bounded(repository, environment)
+    for entry in index.split(b"\0"):
         if not entry:
             continue
         try:

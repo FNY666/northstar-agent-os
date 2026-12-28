@@ -339,15 +339,6 @@ def shell_handler(payload: dict[str, Any], ctx: "ToolContext") -> Any:
             env = merged or None
             session_mem["env"] = dict(merged)
             ctx.shell_sessions[session_key] = session_mem
-        if code_task_active:
-            from code_task import _is_code_shell_reserved_git_env
-            safe_env = {
-                key: value for key, value in (env or {}).items()
-                if not _is_code_shell_reserved_git_env(key)
-            }
-            safe_env.update(code_task_git_env)
-            env = safe_env
-
         request = SandboxRequest(
             argv=argv,
             cwd=cwd_path,
@@ -360,6 +351,7 @@ def shell_handler(payload: dict[str, Any], ctx: "ToolContext") -> Any:
             aggregate_resource_scope=aggregate_resource_scope,
             max_tasks=max_tasks,
             env=env,
+            host_env=code_task_git_env if code_task_active else None,
             network=bool(payload.get("network", False)),
             seccomp=seccomp,
             capdrop_whitelist=capdrop_whitelist,

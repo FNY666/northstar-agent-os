@@ -321,6 +321,7 @@ class OsSandboxProcessBackendTests(RuntimeTestCase):
             memory_limit_bytes=kwargs.get("memory_limit_bytes", 2 * 1024 * 1024 * 1024),
             file_size_limit_bytes=kwargs.get("file_size_limit_bytes", 1024 * 1024 * 1024),
             env=kwargs.get("env"),
+            host_env=kwargs.get("host_env"),
             seccomp=kwargs.get("seccomp", "auto"),
             landlock=kwargs.get("landlock", "auto"),
             capdrop_whitelist=kwargs.get("capdrop_whitelist", ()),
@@ -663,6 +664,19 @@ class OsSandboxProcessBackendTests(RuntimeTestCase):
             os.environ.pop("NORTHSTAR_TEST_SECRET", None)
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(result.stdout.strip(), "ABSENT")
+
+    def test_host_environment_has_separate_budget_and_overrides_caller_values(self):
+        caller = {f"NORTHSTAR_USER_{index}": str(index) for index in range(31)}
+        caller["GIT_SAFETY_63"] = "caller-value"
+        host = {f"GIT_SAFETY_{index}": str(index) for index in range(64)}
+        request = self._request(
+            [sys.executable, "-c", "import os; print(os.environ['GIT_SAFETY_63'])"],
+            env=caller,
+            host_env=host,
+        )
+        result = run_sandboxed(request, backend="process")
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.stdout.strip(), "63")
 
     def test_process_backend_rejects_reserved_env_keys(self):
         with self.assertRaises(SandboxError):
