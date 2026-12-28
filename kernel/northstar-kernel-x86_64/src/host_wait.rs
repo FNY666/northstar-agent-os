@@ -29,7 +29,8 @@ pub(crate) fn yield_to_host() -> bool {
             return false;
         }
         let flags: u64;
-        asm!("pushfq; cli; pop {}", out(reg) flags, options(nomem, nostack));
+        // PUSHFQ uses the stack even though POP restores RSP.
+        asm!("pushfq; cli; pop {}", out(reg) flags, options(nomem));
         if flags & (1 << 9) == 0 {
             return false;
         }
