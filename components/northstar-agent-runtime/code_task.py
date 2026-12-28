@@ -216,7 +216,7 @@ def _ensure_git_safety_support_cached(
         "GIT_CONFIG_GLOBAL": os.devnull,
     }
     try:
-        process = subprocess.run(
+        process = subprocess.run(  # nosec B603,B607: absolute host-resolved Git executable; fixed version probe
             [executable, "--version"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -303,7 +303,7 @@ def _git_environment_for_repository(root: str | Path) -> dict[str, str]:
     # later .git marker replacement and repository-controlled core.worktree.
     environment["GIT_DIR"] = str(git_dir)
     environment["GIT_WORK_TREE"] = str(repository_root)
-    filters = subprocess.run(
+    filters = subprocess.run(  # nosec B603,B607: fixed Git config query against the admitted repository
         [
             environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), "config", "--name-only",
             "--get-regexp", _FILTER_CONFIG_PATTERN,
@@ -349,20 +349,53 @@ def _is_code_shell_reserved_git_env(name: str) -> bool:
     return name.startswith("GIT_") and name not in _CODE_SHELL_ALLOWED_IDENTITY_ENV
 
 
-def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
-    """Return host-owned Git safeguards for a code-task Shell child.
+def _submodule_ignore_overrides(
+    repository: Path,
+    environment: dict[str, str],
+) -> tuple[tuple[str, str], ...]:
+    """Disable dirty child-worktree inspection for each declared submodule."""
+    modules_file = repository / ".gitmodules"
+    try:
+        modules_file.lstat()
+    except FileNotFoundError:
+        return ()
+    except OSError as error:
+        raise CodeTaskError("cannot safely inspect code-task .gitmodules") from error
+    _read_regular_file_bounded(
+        modules_file, max_bytes=MAX_GIT_METADATA_BYTES, description=".gitmodules"
+    )
+    modules = subprocess.run(  # nosec B603,B607: fixed Git config query over bounded .gitmodules
+        [
+            environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(repository),
+            "config", "--file", str(modules_file), "--name-only", "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=environment,
+        timeout=10,
+        check=False,
+    )
+    if modules.returncode not in {0, 1} or len(modules.stdout) > 64 * 1024:
+        raise CodeTaskError("cannot safely enumerate code-task submodules")
+    try:
+        keys = modules.stdout.decode("utf-8", errors="strict").splitlines()
+    except UnicodeDecodeError as error:
+        raise CodeTaskError("code-task submodule names are not valid UTF-8") from error
+    overrides: list[tuple[str, str]] = []
+    for key in dict.fromkeys(keys):
+        if not key.startswith("submodule.") or not key.endswith(".path"):
+            raise CodeTaskError("Git returned an unexpected submodule path key")
+        overrides.append((key[:-len(".path")] + ".ignore", "dirty"))
+    return tuple(overrides)
 
-    The generic shell can run commands such as `git status` directly, outside
-    the structured Git-tool wrapper. During a code task we therefore validate
-    repository identity/index/object storage again and pass the same protected
-    config/filter environment to the sandbox child. Per-submodule ignore rules
-    use command-scope overrides so a repository's `.gitmodules` cannot re-enable
-    recursive worktree inspection.
-    """
+
+def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
+    """Return host-owned Git safeguards for a code-task Shell child."""
     root_path = Path(root).resolve(strict=True)
     environment = _git_environment_for_repository(root_path)
     actual_root = _validate_repository_worktree_root(root_path, environment)
-
     _reject_external_git_object_alternates(actual_root)
     _validate_repository_index_paths(root_path, environment)
 
@@ -371,46 +404,10 @@ def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
         (environment[f"GIT_CONFIG_KEY_{index}"], environment[f"GIT_CONFIG_VALUE_{index}"])
         for index in range(count)
     ]
-    modules_file = actual_root / ".gitmodules"
-    try:
-        modules_stat = modules_file.lstat()
-    except FileNotFoundError:
-        modules_stat = None
-    except OSError as error:
-        raise CodeTaskError("cannot safely inspect code-task .gitmodules") from error
-    if modules_stat is not None:
-        _read_regular_file_bounded(
-            modules_file, max_bytes=MAX_GIT_METADATA_BYTES, description=".gitmodules"
-        )
-        modules = subprocess.run(
-            [
-                environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(actual_root), "config", "--file", str(modules_file),
-                "--name-only", "--get-regexp", r"^submodule\..*\.path$",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=environment,
-            timeout=10,
-            check=False,
-        )
-        if modules.returncode not in {0, 1} or len(modules.stdout) > 64 * 1024:
-            raise CodeTaskError("cannot safely enumerate code-task submodules")
-        try:
-            keys = modules.stdout.decode("utf-8", errors="strict").splitlines()
-        except UnicodeDecodeError as error:
-            raise CodeTaskError("code-task submodule names are not valid UTF-8") from error
-        for key in dict.fromkeys(keys):
-            if not key.startswith("submodule.") or not key.endswith(".path"):
-                raise CodeTaskError("Git returned an unexpected submodule path key")
-            overrides.append((key[:-len(".path")] + ".ignore", "dirty"))
-
+    overrides.extend(_submodule_ignore_overrides(actual_root, environment))
     safe_environment = _git_environment(overrides)
-    safe_environment["GIT_DIR"] = environment["GIT_DIR"]
-    safe_environment["GIT_COMMON_DIR"] = environment["GIT_COMMON_DIR"]
-    safe_environment["GIT_WORK_TREE"] = environment["GIT_WORK_TREE"]
-    # Give the shell only Git's guarded configuration and its pinned metadata
-    # roots. Do not forward optional-locking and unrelated parent variables.
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
+        safe_environment[key] = environment[key]
     fixed_keys = {
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_GLOBAL",
@@ -1235,7 +1232,7 @@ def _read_repository_index_bounded(
 ) -> bytes:
     """Read the admitted repository index with a static Git command and cap."""
     try:
-        process = subprocess.Popen(
+        process = subprocess.Popen(  # nosec B603,B607: fixed Git index argv; absolute host-resolved executable
             [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(repository), "ls-files", "--stage", "-z"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1265,7 +1262,7 @@ def _validate_repository_worktree_root(
     environment: dict[str, str],
 ) -> Path:
     """Resolve Git's effective worktree and bind it to the admitted marker."""
-    top = subprocess.run(
+    top = subprocess.run(  # nosec B603,B607: fixed Git root query in an admitted repository
         [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), "rev-parse", "--show-toplevel"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -1358,7 +1355,7 @@ def _run_git(
         _validate_repository_index_paths(root, environment)
     else:
         _validate_repository_worktree_root(root, environment)
-    process = subprocess.run(
+    process = subprocess.run(  # nosec B603,B607: structured Git argv; shell is never invoked
         [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), *safe_arguments],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -2085,8 +2082,6 @@ def _read_regular_file_bounded(path: Path, *, max_bytes: int, description: str) 
                 raise CodeTaskError(f"workspace Git {description} exceeds the inspection limit")
             chunks.append(chunk)
         return b"".join(chunks)
-    except CodeTaskError:
-        raise
     except OSError as error:
         raise CodeTaskError(f"cannot safely read workspace Git {description}") from error
     finally:

@@ -30,7 +30,7 @@ load_delivery_dissent,
 
 
 def git(root: Path, *args: str) -> str:
-    process = subprocess.run(
+    process = subprocess.run(  # nosec B603,B607: test fixture Git helper uses structured argv
         ["git", "-C", str(root), *args],
         check=True,
         stdout=subprocess.PIPE,
@@ -440,11 +440,24 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             with self.subTest(version=version):
                 self.assertEqual(_git_supports_safe_environment(version), expected)
 
+    def test_unsupported_git_is_refused_before_repository_inspection(self):
+        from code_task import _git_environment_for_repository
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = self.make_repository(Path(temporary))
+            with patch(
+                "code_task._ensure_git_safety_support",
+                side_effect=CodeTaskError("unsupported Git version"),
+            ), patch("code_task.subprocess.run") as git_run:
+                with self.assertRaisesRegex(CodeTaskError, "unsupported Git version"):
+                    _git_environment_for_repository(source)
+                git_run.assert_not_called()
+
     def test_repository_index_admission_preserves_non_utf8_posix_names(self):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)
             source = self.make_repository(parent)
-            blob = subprocess.run(
+            blob = subprocess.run(  # nosec B603,B607: fixed Git test command over a temporary repository
                 ["git", "-C", str(source), "hash-object", "-w", "--stdin"],
                 input=b"content\n",
                 check=True,
@@ -452,7 +465,7 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
             ).stdout.strip()
             raw_name = b"weird-\xff-name.py"
-            subprocess.run(
+            subprocess.run(  # nosec B603,B607: fixed Git index fixture command
                 [
                     b"git", b"-C", os.fsencode(source), b"update-index", b"--add",
                     b"--cacheinfo", b"100644," + blob + b"," + raw_name,
