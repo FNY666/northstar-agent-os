@@ -1,3 +1,4 @@
+.include "four_pit.inc"
 .section .text.entry,"ax",@progbits
 .global user_entry
 .type user_entry,@function
@@ -98,6 +99,7 @@ user_entry:
     cmpq $-11, %rax
     jne process_test_fail
 
+    check_pit_context $2
     movq $14, %rax
     movq $4, %rdi
     int $0x80

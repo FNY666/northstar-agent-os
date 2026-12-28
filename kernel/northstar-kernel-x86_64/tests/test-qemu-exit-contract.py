@@ -38,7 +38,7 @@ class QemuExitContractTests(unittest.TestCase):
                 with self.subTest(launcher=launcher.name):
                     ast.parse(block)
                     parsed += 1
-        self.assertEqual(parsed, 10)
+        self.assertEqual(parsed, 11)
 
     def test_guest_port_matches_the_debug_exit_device(self):
         source = (ROOT / "src/main.rs").read_text()

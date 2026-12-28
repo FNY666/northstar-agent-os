@@ -30,10 +30,10 @@ parent_elf="$BUILD_DIR/process-parent.elf"
 staging_elf="$BUILD_DIR/staging-user-a.elf"
 child_obj="$BUILD_DIR/process-child.o"
 child_elf="$BUILD_DIR/CHILD.ELF"
-"$AS" --64 "$ROOT/src/user_task_a_fat16_process.S" -o "$parent_obj"
+"$AS" -I "$ROOT/src" --64 "$ROOT/src/user_task_a_fat16_process.S" -o "$parent_obj"
 "$LD" -m elf_x86_64 -s -z max-page-size=0x200 -T "$ROOT/user_elf_compact.ld" \
   --build-id=none -o "$parent_elf" "$parent_obj"
-"$AS" --64 "$ROOT/src/user_task_fat16_process_child.S" -o "$child_obj"
+"$AS" -I "$ROOT/src" --64 "$ROOT/src/user_task_fat16_process_child.S" -o "$child_obj"
 "$LD" -m elf_x86_64 -s -z max-page-size=0x200 -T "$ROOT/user_elf_compact.ld" \
   --build-id=none -o "$child_elf" "$child_obj"
 sh "$ROOT/tests/build-fat16-staging-elf.sh" "$staging_elf"
@@ -200,4 +200,15 @@ if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)' "$serial"; then
   echo "kernel reported an invariant failure in the FAT16 process-spawn test" >&2
   exit 1
 fi
+python3 - "$serial" <<'PY'
+from pathlib import Path
+import re, sys
+text = Path(sys.argv[1]).read_text()
+turns = re.findall(r'NORTHSTAR_PIT_ROTATE from=(\d+) to=(\d+)', text)
+if turns != [('0','1'), ('1','2'), ('2','3'), ('3','0')] * 2:
+    raise SystemExit(f'unexpected PIT rotation: {turns}')
+checks = re.findall(r'NORTHSTAR_PIT_CONTEXT_OK task=(\d+) regs=r15,xmm15,mxcsr,x87cw', text)
+if sorted(checks) != list('2345'):
+    raise SystemExit(f'incomplete register checks: {checks}')
+PY
 echo "QEMU FAT16 root-owned child ELF spawn, isolation, parameter/resource bounds, wait/reap and fault cleanup test passed"

@@ -235,6 +235,7 @@ fn main() {
     let mut user_assembler = Command::new(&assembler_name);
     user_assembler
         .arg("--64")
+        .arg("-I").arg(manifest.join("src"))
         .arg(&user_source)
         .arg("-o")
         .arg(&user_object);
@@ -264,6 +265,7 @@ fn main() {
     run(child_linker, "linker for the preloaded process child ELF");
 
     println!("cargo:rerun-if-changed={}", boot_source.display());
+    println!("cargo:rerun-if-changed=src/four_pit.inc");
     println!("cargo:rerun-if-changed={}", user_source.display());
     println!("cargo:rerun-if-changed={}", child_source.display());
     println!("cargo:rerun-if-changed={}", linker_script.display());

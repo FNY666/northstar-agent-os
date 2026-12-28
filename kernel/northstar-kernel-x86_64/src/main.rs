@@ -3493,7 +3493,74 @@ unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
     }
 }
 
+// Single CPU; both gates enter with IF clear. Only this test build
+// exposes the rendezvous, never the normal user ABI.
+#[cfg(northstar_fat16_process_test)]
+mod four_pit {
+    use super::*;
+    static mut ARMED: u8 = 0;
+    static mut TURNS: u32 = 0;
+    static mut CHECKED: u8 = 0;
+
+    pub(super) fn report(slot: usize, marker: u64) -> i64 {
+        let bit = 1u8 << slot;
+        unsafe {
+            match marker {
+                90 if ARMED & bit == 0 => {
+                    ARMED |= bit;
+                    // Channel 0 was programmed at boot. Start only after both
+                    // children exist and the capacity refusal was observed.
+                    if slot == 0 {
+                        port_out(0x21, 0xfe);
+                    }
+                    0
+                }
+                91 => (TURNS == 8) as i64,
+                92 if TURNS == 8 && CHECKED & bit == 0 => {
+                    CHECKED |= bit;
+                    serial_write(b"NORTHSTAR_PIT_CONTEXT_OK task=");
+                    serial_write_u32(current_id());
+                    serial_write(b" regs=r15,xmm15,mxcsr,x87cw\r\n");
+                    0
+                }
+                _ => -1,
+            }
+        }
+    }
+
+    pub(super) fn switched(from: usize, to: usize) {
+        unsafe {
+            // Start measuring at slot zero after every task set its sentinels.
+            if ARMED != 0xf || (TURNS == 0 && from != 0) {
+                return;
+            }
+            if from != TURNS as usize % 4 || to != (from + 1) % 4 {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL four_slot_rotation\r\n");
+                exit_qemu(0x11);
+            }
+            TURNS += 1;
+            serial_write(b"NORTHSTAR_PIT_ROTATE from=");
+            serial_write_u32(from as u32);
+            serial_write(b" to=");
+            serial_write_u32(to as u32);
+            serial_write(b"\r\n");
+            if TURNS == 8 {
+                // Return to parent; retain deterministic wait/reap coverage.
+                port_out(0x21, 0xff);
+            }
+        }
+    }
+
+    pub(super) fn complete() -> bool {
+        unsafe { TURNS == 8 && CHECKED == 0xf }
+    }
+}
+
 fn emit_marker(task_index: usize, marker: u64) -> i64 {
+    #[cfg(northstar_fat16_process_test)]
+    if (90..=92).contains(&marker) {
+        return four_pit::report(task_index, marker);
+    }
     match (task_index, marker) {
         (0, 1) => {
             unsafe {
@@ -4309,6 +4376,8 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         set_tss_rsp0(selected.kernel_stack_top);
         asm!("mov cr3, {}", in(reg) selected.cr3, options(nostack, preserves_flags));
     }
+    #[cfg(northstar_fat16_process_test)]
+    four_pit::switched(current, next);
     if preemptions <= 4 {
         serial_write(b"NORTHSTAR_TIMER_PREEMPT from=");
         serial_write_u32(current_id.get());
@@ -5622,6 +5691,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && root.is_some_and(|task| task.state == TaskState::Running)
         && all_reaped
         && all_spawn_audits_root_owned
+        && four_pit::complete()
         && all_waits_completed
         && wait_blocked
         && all_reap_audits_root_owned

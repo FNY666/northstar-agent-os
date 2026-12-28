@@ -1,3 +1,4 @@
+.include "four_pit.inc"
 .section .text.entry,"ax",@progbits
 .global user_entry
 .type user_entry,@function
@@ -8,6 +9,10 @@ user_entry:
     cmpq $4, %r14
     jb child_fail
 
+    cmpq $5, %r14
+    ja 8f
+    check_pit_context %r14
+8:
     cmpq $128, %r13
     je child_check_128
     cmpq $5, %r13
