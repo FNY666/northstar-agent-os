@@ -390,6 +390,13 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
                     git(root, "commit", "-m", "initial")
                     environment = _git_environment_for_repository(root)
                     _validate_repository_index_paths(root, environment)
+                    isolated = IsolatedCodeWorkspace(
+                        root, evidence_root=parent / ("evidence" + suffix)
+                    ).prepare()
+                    try:
+                        self.assertEqual(isolated.repository, root.resolve())
+                    finally:
+                        isolated.cleanup()
 
     def test_git_version_gate_requires_config_and_lazy_fetch_support(self):
         from code_task import _git_supports_safe_environment

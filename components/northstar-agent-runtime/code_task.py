@@ -143,11 +143,8 @@ _GIT_COMMAND_CONFIG = (
     ("core.hooksPath", os.devnull),
     ("diff.external", ""),
     ("commit.gpgSign", "false"),
-    ("merge.verifySignatures", "false"),
     ("submodule.recurse", "false"),
     ("status.submoduleSummary", "false"),
-    ("merge.autoStash", "false"),
-    ("core.pager", "cat"),
     ("safe.bareRepository", "explicit"),
 )
 _FILTER_DRIVER_SUFFIXES = frozenset({"clean", "smudge", "process"})
@@ -324,27 +321,8 @@ def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
     recursive worktree inspection.
     """
     root_path = Path(root).resolve(strict=True)
-    admitted_root = _find_real_git_directory_root(root_path)
     environment = _git_environment_for_repository(root_path)
-    top = subprocess.run(
-        ["git", "-C", str(root_path), "rev-parse", "--show-toplevel"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=environment,
-        timeout=10,
-        check=False,
-    )
-    if top.returncode != 0:
-        raise CodeTaskError("cannot safely resolve the code-task Git root for Shell")
-    try:
-        actual_root = Path(_git_path_output(top.stdout)).resolve(strict=True)
-        if actual_root != admitted_root.resolve(strict=True):
-            raise CodeTaskError("Git resolved a root outside the admitted code-task workspace")
-    except CodeTaskError:
-        raise
-    except (OSError, RuntimeError, ValueError) as error:
-        raise CodeTaskError("cannot safely resolve the code-task Git root for Shell") from error
+    actual_root = _validate_repository_worktree_root(root_path, environment)
 
     _reject_external_git_object_alternates(actual_root)
     _validate_repository_index_paths(root_path, environment)
@@ -402,7 +380,6 @@ def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
         "GIT_COMMON_DIR",
         "GIT_WORK_TREE",
         "GIT_NO_LAZY_FETCH",
-        "GIT_TERMINAL_PROMPT",
     }
     return {
         key: value
@@ -1230,11 +1207,11 @@ def _git_path_output(output: bytes) -> str:
     return os.fsdecode(output)
 
 
-def _validate_repository_index_paths(
+def _validate_repository_worktree_root(
     root: str | Path,
     environment: dict[str, str],
-) -> None:
-    """Refuse index paths that escape the Git worktree before index consumers run."""
+) -> Path:
+    """Resolve Git's effective worktree and bind it to the admitted marker."""
     top = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
         stdin=subprocess.DEVNULL,
@@ -1253,10 +1230,19 @@ def _validate_repository_index_paths(
             raise CodeTaskError(
                 "Git resolved a repository root outside its admitted sandbox repository"
             )
+        return repository
     except CodeTaskError:
         raise
     except (OSError, RuntimeError, ValueError) as error:
         raise CodeTaskError("cannot safely resolve the repository boundary") from error
+
+
+def _validate_repository_index_paths(
+    root: str | Path,
+    environment: dict[str, str],
+) -> None:
+    """Refuse index paths that escape the Git worktree before index consumers run."""
+    repository = _validate_repository_worktree_root(root, environment)
 
     index = _run_git_with_output_limit(
         ["git", "-C", str(repository), "ls-files", "--stage", "-z"],
@@ -1318,7 +1304,10 @@ def _run_git(
     if index is not None:
         environment["GIT_INDEX_FILE"] = str(index)
     safe_arguments = _git_arguments_without_submodule_worktree_scan(arguments)
-    _validate_repository_index_paths(root, environment)
+    if safe_arguments and safe_arguments[0] in {"status", "diff", "add", "ls-files"}:
+        _validate_repository_index_paths(root, environment)
+    else:
+        _validate_repository_worktree_root(root, environment)
     process = subprocess.run(
         ["git", "-C", str(root), *safe_arguments],
         stdin=subprocess.DEVNULL,
@@ -2314,7 +2303,7 @@ class IsolatedCodeWorkspace:
         if not source.is_dir():
             raise CodeTaskError(f"code workspace is not a directory: {source}")
         repository_root = _find_real_git_directory_root(source)
-        top = _run_git(source, "rev-parse", "--show-toplevel").stdout.decode().strip()
+        top = _git_path_output(_run_git(source, "rev-parse", "--show-toplevel").stdout)
         repository = Path(top).resolve()
         if repository != repository_root:
             raise CodeTaskError("Git resolved a repository root outside its admitted .git directory")

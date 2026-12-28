@@ -24,6 +24,7 @@ from code_task import (
     _git_environment_for_repository,
     _reject_external_git_object_alternates,
     _validate_repository_index_paths,
+    _validate_repository_worktree_root,
     _git_arguments_without_submodule_worktree_scan,
 )
 
@@ -58,7 +59,10 @@ def _run_git(
         _reject_external_git_object_alternates(repository)
         environment = _git_environment_for_repository(ctx.sandbox.root_real)
         arguments = _git_arguments_without_submodule_worktree_scan(arguments)
-        _validate_repository_index_paths(ctx.sandbox.root_real, environment)
+        if arguments and arguments[0] in {"status", "diff", "add", "ls-files"}:
+            _validate_repository_index_paths(ctx.sandbox.root_real, environment)
+        else:
+            _validate_repository_worktree_root(ctx.sandbox.root_real, environment)
     except CodeTaskError as error:
         raise ToolInputError(f"Git configuration or index was refused: {error}") from error
     process = subprocess.run(

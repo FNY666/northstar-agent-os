@@ -179,7 +179,7 @@ index 760a15b..87de0d4 100644
 -    return 1
 +    return 2
 """
-        result = self.registry.require("ApplyPatch").handler(
+        self.registry.require("ApplyPatch").handler(
             {"patch": patch}, self.context
         )
         self.assertEqual(
@@ -317,7 +317,18 @@ index 760a15b..87de0d4 100644
         git(child, "add", "tracked.txt", ".gitattributes")
         git(child, "commit", "-m", "submodule content")
         git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", str(child), "sub")
-        git(self.root, "commit", "-m", "record submodule")
+        second = self.root / "child-source-2"
+        second.mkdir()
+        git(second, "init", "-b", "main")
+        git(second, "config", "user.email", "northstar-tests@example.invalid")
+        git(second, "config", "user.name", "Northstar Tests")
+        (second / "tracked.txt").write_text("second child\n", encoding="utf-8")
+        git(second, "add", "tracked.txt")
+        git(second, "commit", "-m", "second submodule content")
+        git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", str(second), "sub2")
+        git(self.root, "commit", "-m", "record submodules")
+        git(self.root, "config", "filter.capacity-one.clean", "/bin/cat")
+        git(self.root, "config", "filter.capacity-two.clean", "/bin/cat")
 
         marker = self.root / "shell-submodule-filter-ran"
         command = self.root / "shell-submodule-clean.sh"
