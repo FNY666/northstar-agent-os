@@ -146,7 +146,6 @@ _GIT_COMMAND_CONFIG = (
     ("merge.verifySignatures", "false"),
     ("submodule.recurse", "false"),
     ("status.submoduleSummary", "false"),
-    ("diff.ignoreSubmodules", "all"),
     ("merge.autoStash", "false"),
     ("core.pager", "cat"),
     ("safe.bareRepository", "explicit"),
@@ -245,8 +244,29 @@ def _git_environment_for_repository(root: str | Path) -> dict[str, str]:
     includes local, worktree-specific, and repository-included filter drivers.
     Every discovered driver is explicitly blanked before the caller's command.
     """
+    root_path = Path(root).resolve(strict=True)
+    repository_root = _find_real_git_directory_root(root_path)
+    marker = repository_root / ".git"
+    try:
+        marker_stat = marker.lstat()
+    except OSError as error:
+        raise CodeTaskError("cannot safely inspect workspace Git metadata") from error
+    if stat.S_ISDIR(marker_stat.st_mode):
+        git_dir = marker.resolve(strict=True)
+        common_git_dir = git_dir
+    elif stat.S_ISREG(marker_stat.st_mode):
+        git_dir = _linked_worktree_git_dir(marker)
+        common_git_dir = git_dir.parent.parent.resolve(strict=True)
+    else:
+        raise CodeTaskError("workspace .git must be a real directory or linked-worktree file")
+
     overrides = list(_GIT_COMMAND_CONFIG)
+    overrides.append(("core.worktree", str(repository_root)))
     environment = _git_environment(overrides)
+    # Pin Git to the already-admitted metadata and worktree paths. This blocks
+    # later .git marker replacement and repository-controlled core.worktree.
+    environment["GIT_DIR"] = str(git_dir)
+    environment["GIT_WORK_TREE"] = str(repository_root)
     filters = subprocess.run(
         [
             "git", "-C", str(root), "config", "--name-only",
@@ -271,7 +291,134 @@ def _git_environment_for_repository(root: str | Path) -> dict[str, str]:
         if not key.startswith("filter.") or key.rsplit(".", 1)[-1] not in _FILTER_DRIVER_SUFFIXES:
             raise CodeTaskError("Git returned an unexpected filter configuration key")
         overrides.append((key, ""))
-    return _git_environment(overrides)
+    safe_environment = _git_environment(overrides)
+    safe_environment["GIT_DIR"] = str(git_dir)
+    safe_environment["GIT_COMMON_DIR"] = str(common_git_dir)
+    safe_environment["GIT_WORK_TREE"] = str(repository_root)
+    return safe_environment
+
+_CODE_SHELL_RESERVED_GIT_ENV = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_INDEX_FILE",
+        "GIT_NO_LAZY_FETCH",
+        "GIT_OPTIONAL_LOCKS",
+        "GIT_TERMINAL_PROMPT",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_EXEC_PATH",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+    }
+)
+
+
+def _is_code_shell_reserved_git_env(name: str) -> bool:
+    return name.startswith("GIT_CONFIG_") or name in _CODE_SHELL_RESERVED_GIT_ENV
+
+
+def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
+    """Return host-owned Git safeguards for a code-task Shell child.
+
+    The generic shell can run commands such as `git status` directly, outside
+    the structured Git-tool wrapper. During a code task we therefore validate
+    repository identity/index/object storage again and pass the same protected
+    config/filter environment to the sandbox child. Per-submodule ignore rules
+    use command-scope overrides so a repository's `.gitmodules` cannot re-enable
+    recursive worktree inspection.
+    """
+    root_path = Path(root).resolve(strict=True)
+    admitted_root = _find_real_git_directory_root(root_path)
+    environment = _git_environment_for_repository(root_path)
+    top = subprocess.run(
+        ["git", "-C", str(root_path), "rev-parse", "--show-toplevel"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=environment,
+        timeout=10,
+        check=False,
+    )
+    if top.returncode != 0:
+        raise CodeTaskError("cannot safely resolve the code-task Git root for Shell")
+    try:
+        actual_root = Path(_git_path_output(top.stdout)).resolve(strict=True)
+        if actual_root != admitted_root.resolve(strict=True):
+            raise CodeTaskError("Git resolved a root outside the admitted code-task workspace")
+    except CodeTaskError:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CodeTaskError("cannot safely resolve the code-task Git root for Shell") from error
+
+    _reject_external_git_object_alternates(actual_root)
+    _validate_repository_index_paths(root_path, environment)
+
+    count = int(environment.get("GIT_CONFIG_COUNT", "0"))
+    overrides = [
+        (environment[f"GIT_CONFIG_KEY_{index}"], environment[f"GIT_CONFIG_VALUE_{index}"])
+        for index in range(count)
+    ]
+    modules_file = actual_root / ".gitmodules"
+    try:
+        modules_stat = modules_file.lstat()
+    except FileNotFoundError:
+        modules_stat = None
+    except OSError as error:
+        raise CodeTaskError("cannot safely inspect code-task .gitmodules") from error
+    if modules_stat is not None:
+        _read_regular_file_bounded(
+            modules_file, max_bytes=MAX_GIT_METADATA_BYTES, description=".gitmodules"
+        )
+        modules = subprocess.run(
+            [
+                "git", "-C", str(actual_root), "config", "--file", str(modules_file),
+                "--name-only", "--get-regexp", r"^submodule\..*\.path$",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            timeout=10,
+            check=False,
+        )
+        if modules.returncode not in {0, 1} or len(modules.stdout) > 64 * 1024:
+            raise CodeTaskError("cannot safely enumerate code-task submodules")
+        try:
+            keys = modules.stdout.decode("utf-8", errors="strict").splitlines()
+        except UnicodeDecodeError as error:
+            raise CodeTaskError("code-task submodule names are not valid UTF-8") from error
+        for key in dict.fromkeys(keys):
+            if not key.startswith("submodule.") or not key.endswith(".path"):
+                raise CodeTaskError("Git returned an unexpected submodule path key")
+            overrides.append((key[:-len(".path")] + ".ignore", "dirty"))
+
+    safe_environment = _git_environment(overrides)
+    safe_environment["GIT_DIR"] = environment["GIT_DIR"]
+    safe_environment["GIT_COMMON_DIR"] = environment["GIT_COMMON_DIR"]
+    safe_environment["GIT_WORK_TREE"] = environment["GIT_WORK_TREE"]
+    # Give the shell only Git's guarded configuration and its pinned metadata
+    # roots. Do not forward optional-locking and unrelated parent variables.
+    fixed_keys = {
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_NO_LAZY_FETCH",
+        "GIT_TERMINAL_PROMPT",
+    }
+    return {
+        key: value
+        for key, value in safe_environment.items()
+        if key in fixed_keys or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+
 
 CODE_PHASE_TERMINALS = frozenset(
     {
@@ -1085,6 +1232,13 @@ def _run_git_with_output_limit(
         selector.close()
 
 
+def _git_path_output(output: bytes) -> str:
+    """Decode one Git path line without trimming path-significant CR/LF bytes."""
+    if output.endswith(b"\n"):
+        output = output[:-1]
+    return os.fsdecode(output)
+
+
 def _validate_repository_index_paths(
     root: str | Path,
     environment: dict[str, str],
@@ -1102,7 +1256,14 @@ def _validate_repository_index_paths(
     if top.returncode != 0:
         raise CodeTaskError("cannot safely resolve the repository boundary")
     try:
-        repository = Path(os.fsdecode(top.stdout.rstrip(b"\r\n"))).resolve(strict=True)
+        repository = Path(_git_path_output(top.stdout)).resolve(strict=True)
+        admitted_root = _find_real_git_directory_root(Path(root).resolve(strict=True))
+        if repository != admitted_root.resolve(strict=True):
+            raise CodeTaskError(
+                "Git resolved a repository root outside its admitted sandbox repository"
+            )
+    except CodeTaskError:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
         raise CodeTaskError("cannot safely resolve the repository boundary") from error
 
@@ -1140,6 +1301,22 @@ def _validate_repository_index_paths(
             raise CodeTaskError("repository Git index path resolves outside the repository") from error
 
 
+def _git_arguments_without_submodule_worktree_scan(
+    arguments: Sequence[str],
+) -> tuple[str, ...]:
+    """Ignore dirty submodule worktrees while retaining gitlink commit changes.
+
+    The command-line option has precedence over per-submodule `ignore=none`
+    entries. `dirty` prevents Git from running child-repository status and
+    filters, but unlike `all` still reports a changed gitlink commit.
+    """
+    values = list(arguments)
+    if values and values[0] in {"status", "diff"}:
+        if not any(value.startswith("--ignore-submodules") for value in values[1:]):
+            values.insert(1, "--ignore-submodules=dirty")
+    return tuple(values)
+
+
 def _run_git(
     root: Path,
     *arguments: str,
@@ -1149,10 +1326,10 @@ def _run_git(
     environment = _git_environment_for_repository(root)
     if index is not None:
         environment["GIT_INDEX_FILE"] = str(index)
-    if arguments and arguments[0] in {"status", "diff", "add", "ls-files"}:
-        _validate_repository_index_paths(root, environment)
+    safe_arguments = _git_arguments_without_submodule_worktree_scan(arguments)
+    _validate_repository_index_paths(root, environment)
     process = subprocess.run(
-        ["git", "-C", str(root), *arguments],
+        ["git", "-C", str(root), *safe_arguments],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2033,7 +2210,7 @@ def _reject_external_git_object_alternates(repository: Path) -> None:
     """Reject object-store paths and alternates that can read outside a repo."""
     try:
         output = _run_git(repository, "rev-parse", "--git-path", "objects").stdout
-        raw_path = os.fsdecode(output.rstrip(b"\r\n"))
+        raw_path = _git_path_output(output)
     except (OSError, CodeTaskError) as error:
         raise CodeTaskError("cannot safely locate workspace Git objects") from error
     if not raw_path:
@@ -2046,7 +2223,7 @@ def _reject_external_git_object_alternates(repository: Path) -> None:
         resolved_path = objects_dir.resolve(strict=True)
         objects_stat = objects_dir.lstat()
         common_output = _run_git(repository, "rev-parse", "--git-common-dir").stdout
-        raw_common = Path(os.fsdecode(common_output.rstrip(b"\r\n")))
+        raw_common = Path(_git_path_output(common_output))
         if not raw_common.is_absolute():
             raw_common = repository / raw_common
         common_git_dir = raw_common.resolve(strict=True)
@@ -2171,8 +2348,19 @@ class IsolatedCodeWorkspace:
         parent = Path(tempfile.mkdtemp(prefix="northstar-code-"))
         worktree = parent / "worktree"
         try:
-            _run_git(repository, "worktree", "add", "--detach", str(worktree), start_commit)
+            # Register the isolated tree without checking files out. Its .git
+            # administrative directory is needed to evaluate includeIf.gitdir
+            # rules that match only this new worktree before any filter runs.
+            _run_git(
+                repository, "worktree", "add", "--detach", "--no-checkout",
+                str(worktree), start_commit,
+            )
+            # _run_git re-enumerates effective filter config from the new
+            # worktree's own Git directory and neutralizes it for checkout.
+            _run_git(worktree, "checkout", "--detach", start_commit)
         except Exception:
+            _run_git(repository, "worktree", "remove", "--force", str(worktree), check=False)
+            _run_git(repository, "worktree", "prune", check=False)
             try:
                 parent.rmdir()
             except OSError:
@@ -2484,6 +2672,9 @@ class IsolatedCodeWorkspace:
         """Capture tracked and untracked changes as one binary-capable patch."""
         if self.worktree is None or self.evidence_dir is None:
             raise CodeTaskError("code workspace has not been prepared")
+        # Task code may change Git metadata after admission. Recheck the object
+        # store before host-side patch collection reads repository objects.
+        _reject_external_git_object_alternates(self.worktree)
         # A scratch index makes untracked files visible to the diff without
         # writing the worktree's own index.
         with _temporary_index(self.worktree) as index:

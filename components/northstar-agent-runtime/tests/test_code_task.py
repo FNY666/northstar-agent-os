@@ -251,33 +251,7 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             def fake_git(_root, *arguments, **_kwargs):
                 if arguments[-2:] == ("--git-path", "objects"):
                     output = str(external_objects)
-                elif arguments[-2:] == ("--git-common-dir",):
-                    output = str(source / ".git")
-                else:
-                    raise AssertionError(arguments)
-                return subprocess.CompletedProcess(
-                    ["git", *arguments], 0, output.encode("utf-8") + b"\n", b""
-                )
-
-            with patch("code_task._run_git", side_effect=fake_git):
-                with self.assertRaisesRegex(
-                    CodeTaskError, "external Git object storage directory"
-                ):
-                    _reject_external_git_object_alternates(source)
-
-    def test_workspace_refuses_external_object_storage_directory(self):
-        from code_task import _reject_external_git_object_alternates
-
-        with tempfile.TemporaryDirectory() as temporary:
-            parent = Path(temporary)
-            source = self.make_repository(parent)
-            external_objects = parent / "external-objects"
-            external_objects.mkdir()
-
-            def fake_git(_root, *arguments, **_kwargs):
-                if arguments[-2:] == ("--git-path", "objects"):
-                    output = str(external_objects)
-                elif arguments == ("rev-parse", "--git-common-dir"):
+                elif arguments[-1:] == ("--git-common-dir",):
                     output = str(source / ".git")
                 else:
                     raise AssertionError(arguments)
@@ -317,6 +291,9 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             command.chmod(0o700)
             module_config = source / ".git" / "modules" / "sub" / "config"
             git(source, "config", "--file", str(module_config), "filter.probe.clean", str(command))
+            # A repository may explicitly request submodule traversal; the
+            # host command-line override must still keep this child disabled.
+            git(source, "config", "submodule.sub.ignore", "none")
 
             isolated = IsolatedCodeWorkspace(
                 source, evidence_root=parent / "evidence"
@@ -395,6 +372,24 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
                 _read_regular_file_bounded(
                     large, max_bytes=32, description="test metadata"
                 )
+
+    def test_git_index_boundary_preserves_trailing_cr_and_lf_in_root_name(self):
+        from code_task import _git_environment_for_repository, _validate_repository_index_paths
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            for suffix in ("\r", "\n"):
+                with self.subTest(suffix=repr(suffix)):
+                    root = parent / ("repo" + suffix)
+                    root.mkdir()
+                    git(root, "init", "-b", "main")
+                    git(root, "config", "user.email", "northstar-tests@example.invalid")
+                    git(root, "config", "user.name", "Northstar Tests")
+                    (root / "app.py").write_text("value = 1\n", encoding="utf-8")
+                    git(root, "add", "app.py")
+                    git(root, "commit", "-m", "initial")
+                    environment = _git_environment_for_repository(root)
+                    _validate_repository_index_paths(root, environment)
 
     def test_git_version_gate_requires_config_and_lazy_fetch_support(self):
         from code_task import _git_supports_safe_environment
@@ -541,6 +536,37 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
             ).prepare()
             try:
                 self.assertFalse(marker.exists(), "worktree-scope smudge filter executed")
+            finally:
+                isolated.cleanup()
+
+    def test_worktree_only_gitdir_include_filter_is_disabled_before_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            source = self.make_repository(parent)
+            (source / ".gitattributes").write_text("app.py filter=worktree-only\n", encoding="utf-8")
+            git(source, "add", ".gitattributes")
+            git(source, "commit", "-m", "declare worktree filter")
+
+            marker = parent / "worktree-only-filter-ran"
+            filter_command = parent / "smudge-worktree.sh"
+            filter_command.write_text(
+                f"#!/bin/sh\n: > '{marker}'\ncat\n", encoding="utf-8"
+            )
+            filter_command.chmod(0o700)
+            filter_config = parent / "worktree-only-filter.cfg"
+            filter_config.write_text(
+                f'[filter "worktree-only"]\n\tsmudge = {filter_command}\n',
+                encoding="utf-8",
+            )
+            git(source, "config", "extensions.worktreeConfig", "true")
+            gitdir_pattern = (source / ".git" / "worktrees" / "*").as_posix()
+            git(source, "config", f"includeIf.gitdir:{gitdir_pattern}.path", str(filter_config))
+
+            isolated = IsolatedCodeWorkspace(
+                source, evidence_root=parent / "evidence"
+            ).prepare()
+            try:
+                self.assertFalse(marker.exists(), "new-worktree includeIf smudge filter executed")
             finally:
                 isolated.cleanup()
 

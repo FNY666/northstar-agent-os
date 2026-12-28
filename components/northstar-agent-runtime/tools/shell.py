@@ -308,16 +308,45 @@ def shell_handler(payload: dict[str, Any], ctx: "ToolContext") -> Any:
             if not isinstance(env_payload, dict):
                 raise SandboxError("env must be an object of string keys to string values")
             env = {str(k): str(v) for k, v in env_payload.items()}
+
+        code_task_git_env: dict[str, str] = {}
+        code_task_active = ctx.service("code_phase_machine") is not None
+        if code_task_active:
+            from code_task import (
+                CodeTaskError,
+                _git_environment_for_code_shell,
+                _is_code_shell_reserved_git_env,
+            )
+            if env and any(_is_code_shell_reserved_git_env(key) for key in env):
+                raise SandboxError("Git safety environment variables are host-controlled in code tasks")
+            try:
+                code_task_git_env = _git_environment_for_code_shell(ctx.sandbox.root_real)
+            except CodeTaskError as error:
+                raise SandboxError(f"code-task Shell Git admission refused: {error}") from error
         if session_mem is not None and session_key is not None:
             # Session env persists across calls; per-call env wins on conflict.
             # The sandbox still filters protected vars (PATH/HOME/TMPDIR/LD_*)
             # downstream, so remembered env grants nothing new.
             merged = dict(session_mem["env"])
+            if code_task_active:
+                from code_task import _is_code_shell_reserved_git_env
+                merged = {
+                    key: value for key, value in merged.items()
+                    if not _is_code_shell_reserved_git_env(key)
+                }
             if env:
                 merged.update(env)
             env = merged or None
             session_mem["env"] = dict(merged)
             ctx.shell_sessions[session_key] = session_mem
+        if code_task_active:
+            from code_task import _is_code_shell_reserved_git_env
+            safe_env = {
+                key: value for key, value in (env or {}).items()
+                if not _is_code_shell_reserved_git_env(key)
+            }
+            safe_env.update(code_task_git_env)
+            env = safe_env
 
         request = SandboxRequest(
             argv=argv,

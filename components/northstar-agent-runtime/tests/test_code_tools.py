@@ -153,6 +153,90 @@ index 760a15b..87de0d4 100644
             )
         self.assertNotIn("OUTSIDE-REPOSITORY-CONTENT", str(raised.exception))
 
+    def test_apply_patch_does_not_follow_core_worktree_redirect(self):
+        outside = self.root / "outside-worktree"
+        outside.mkdir()
+        git(outside, "init", "-b", "main")
+        git(outside, "config", "user.email", "northstar-tests@example.invalid")
+        git(outside, "config", "user.name", "Northstar Tests")
+        (outside / "src").mkdir()
+        (outside / "src" / "app.py").write_text(
+            "def value():\n    return 1\n", encoding="utf-8"
+        )
+        git(outside, "add", "src/app.py")
+        git(outside, "commit", "-m", "outside worktree")
+        git(self.root, "config", "core.worktree", str(outside))
+        plan = self.registry.require("SubmitPlan").handler(
+            {"summary": "edit", "files": ["src/app.py"], "steps": ["patch"], "risks": [], "check_indices": []},
+            self.context,
+        )
+        self.assertFalse(plan.is_error, plan.text())
+        patch = """diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -1,2 +1,2 @@
+ def value():
+-    return 1
++    return 2
+"""
+        result = self.registry.require("ApplyPatch").handler(
+            {"patch": patch}, self.context
+        )
+        self.assertEqual(
+            (outside / "src" / "app.py").read_text(encoding="utf-8"),
+            "def value():\n    return 1\n",
+        )
+
+    def test_git_inspect_does_not_follow_core_worktree_redirect(self):
+        outside = self.root / "outside-worktree"
+        outside.mkdir()
+        git(outside, "init", "-b", "main")
+        git(outside, "config", "user.email", "northstar-tests@example.invalid")
+        git(outside, "config", "user.name", "Northstar Tests")
+        (outside / "src").mkdir()
+        (outside / "src" / "app.py").write_text(
+            "def value():\n    return 999\n", encoding="utf-8"
+        )
+        git(outside, "add", "src/app.py")
+        git(outside, "commit", "-m", "outside worktree")
+        (outside / "src" / "app.py").write_text(
+            "def value():\n    return 1000\n", encoding="utf-8"
+        )
+        git(self.root, "config", "core.worktree", str(outside))
+        self.assertEqual(git(self.root, "rev-parse", "--show-toplevel").strip(), str(outside))
+
+        inspected = self.registry.require("GitInspect").handler(
+            {"action": "diff"}, self.context
+        )
+        self.assertFalse(inspected.is_error, inspected.text())
+        self.assertNotIn("return 1000", inspected.text())
+        self.assertNotIn(str(outside), inspected.text())
+
+    def test_git_inspect_keeps_changed_submodule_gitlink_visible(self):
+        child = self.root / "child-source"
+        child.mkdir()
+        git(child, "init", "-b", "main")
+        git(child, "config", "user.email", "northstar-tests@example.invalid")
+        git(child, "config", "user.name", "Northstar Tests")
+        (child / "tracked.txt").write_text("version one\n", encoding="utf-8")
+        git(child, "add", "tracked.txt")
+        git(child, "commit", "-m", "submodule v1")
+        git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", str(child), "sub")
+        git(self.root, "commit", "-m", "record submodule")
+
+        submodule = self.root / "sub"
+        git(submodule, "config", "user.email", "northstar-tests@example.invalid")
+        git(submodule, "config", "user.name", "Northstar Tests")
+        (submodule / "tracked.txt").write_text("version two\n", encoding="utf-8")
+        git(submodule, "commit", "-am", "submodule v2")
+
+        inspected = self.registry.require("GitInspect").handler(
+            {"action": "diff"}, self.context
+        )
+        self.assertFalse(inspected.is_error, inspected.text())
+        self.assertIn("Subproject commit", inspected.text())
+        self.assertIn("sub", inspected.text())
+
     def test_git_inspect_refuses_external_gitfile_pointer(self):
         external = self.root / "external-repository"
         external.mkdir()
@@ -212,12 +296,55 @@ index 760a15b..87de0d4 100644
         command.chmod(0o700)
         module_config = self.root / ".git" / "modules" / "sub" / "config"
         git(self.root, "config", "--file", str(module_config), "filter.probe.clean", str(command))
+        git(self.root, "config", "submodule.sub.ignore", "none")
 
         inspected = self.registry.require("GitInspect").handler(
             {"action": "status"}, self.context
         )
         self.assertFalse(inspected.is_error, inspected.text())
         self.assertFalse(marker.exists(), "GitInspect entered and ran the submodule-local filter")
+
+    def test_code_task_shell_neutralizes_submodule_local_git_filter(self):
+        child = self.root / "child-source"
+        child.mkdir()
+        git(child, "init", "-b", "main")
+        git(child, "config", "user.email", "northstar-tests@example.invalid")
+        git(child, "config", "user.name", "Northstar Tests")
+        (child / "tracked.txt").write_text("tracked data\n", encoding="utf-8")
+        (child / ".gitattributes").write_text(
+            "tracked.txt filter=probe\n", encoding="utf-8"
+        )
+        git(child, "add", "tracked.txt", ".gitattributes")
+        git(child, "commit", "-m", "submodule content")
+        git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", str(child), "sub")
+        git(self.root, "commit", "-m", "record submodule")
+
+        marker = self.root / "shell-submodule-filter-ran"
+        command = self.root / "shell-submodule-clean.sh"
+        command.write_text(
+            f"#!/bin/sh\n: > '{marker}'\ncat\n", encoding="utf-8"
+        )
+        command.chmod(0o700)
+        module_config = self.root / ".git" / "modules" / "sub" / "config"
+        git(self.root, "config", "--file", str(module_config), "filter.probe.clean", str(command))
+        git(self.root, "config", "submodule.sub.ignore", "none")
+
+        shell = self.registry.require("Shell").handler(
+            {"command": "git status --short"}, self.context
+        )
+        self.assertFalse(shell.is_error, shell.text())
+        self.assertFalse(marker.exists(), "code-task Shell ran submodule-local filter")
+
+    def test_code_task_shell_rejects_git_safety_environment_override(self):
+        result = self.registry.require("Shell").handler(
+            {
+                "command": "git status --short",
+                "env": {"GIT_CONFIG_COUNT": "0"},
+            },
+            self.context,
+        )
+        self.assertTrue(result.is_error, result.text())
+        self.assertIn("host-controlled", result.text())
 
     def test_git_inspect_does_not_run_repository_fsmonitor_command(self):
         marker = self.root / "fsmonitor-ran"

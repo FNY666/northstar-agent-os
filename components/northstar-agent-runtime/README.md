@@ -161,10 +161,16 @@ accepts a real Git directory or a linked worktree only when Git's worktree
 metadata points back to that exact `.git` marker and the common object directory
 belongs to the same repository. External object alternates, redirected/symlinked
 object-store entries, and index paths that escape the repository are refused.
-Status/diff operations do not enter submodule worktrees, so a populated
-submodule's local filters cannot run while the parent repository is inspected.
-The Git environment disables lazy fetch and neutralizes effective repository,
-worktree-specific, and included filter drivers; unsupported Git versions are
+Status/diff operations pin the admitted Git directory and worktree, and use
+`--ignore-submodules=dirty` plus command-scope per-submodule overrides. This
+prevents populated child repositories from running local filters while keeping
+submodule commit (gitlink) changes visible. A new worktree is registered with
+`--no-checkout`; its own effective filter configuration is neutralized before
+checkout, including `includeIf.gitdir` rules that match only that worktree.
+Code-task Shell children receive the same host-owned Git safety environment and
+cannot replace its reserved `GIT_*` settings. The Git environment also disables
+lazy fetch and neutralizes effective repository, worktree-specific, and included
+filter drivers; unsupported Git versions are
 rejected before repository data is processed. Index path checks operate on raw
 bytes so valid POSIX names outside UTF-8 remain usable. Index output is streamed
 with a 64 MiB hard capture ceiling; small Git metadata records are opened without
