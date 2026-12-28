@@ -65,7 +65,7 @@ def _run_git(
             _validate_repository_worktree_root(ctx.sandbox.root_real, environment)
     except CodeTaskError as error:
         raise ToolInputError(f"Git configuration or index was refused: {error}") from error
-    process = subprocess.run(  # nosec B603,B607: validated Git tool argv, shell=False
+    process = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — validated Git tool argv, shell=False
         [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(ctx.sandbox.root_real), *arguments],
         input=stdin,
         stdout=subprocess.PIPE,

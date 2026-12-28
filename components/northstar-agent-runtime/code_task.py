@@ -23,7 +23,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 MAX_GIT_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_SNAPSHOT_FILES = 8_000
@@ -206,7 +206,19 @@ def _ensure_git_safety_support_cached(
     identity: tuple[int, int, int, int, int],
 ) -> None:
     """Fail closed unless this exact Git executable supports required guards."""
-    del identity  # Included in the cache key so replaced binaries are rechecked.
+    try:
+        current = Path(executable).stat()
+    except OSError as error:
+        raise CodeTaskError("cannot verify Git safety-feature support") from error
+    current_identity = (
+        current.st_dev,
+        current.st_ino,
+        current.st_size,
+        current.st_mtime_ns,
+        current.st_ctime_ns,
+    )
+    if current_identity != identity:
+        raise CodeTaskError("Git executable changed during safety verification")
     environment = {
         "PATH": path,
         "HOME": os.environ.get("HOME", ""),
@@ -216,7 +228,7 @@ def _ensure_git_safety_support_cached(
         "GIT_CONFIG_GLOBAL": os.devnull,
     }
     try:
-        process = subprocess.run(  # nosec B603,B607: absolute host-resolved Git executable; fixed version probe
+        process = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — absolute host-resolved Git executable; fixed version probe
             [executable, "--version"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -303,7 +315,7 @@ def _git_environment_for_repository(root: str | Path) -> dict[str, str]:
     # later .git marker replacement and repository-controlled core.worktree.
     environment["GIT_DIR"] = str(git_dir)
     environment["GIT_WORK_TREE"] = str(repository_root)
-    filters = subprocess.run(  # nosec B603,B607: fixed Git config query against the admitted repository
+    filters = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — fixed Git config query against the admitted repository
         [
             environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), "config", "--name-only",
             "--get-regexp", _FILTER_CONFIG_PATTERN,
@@ -364,7 +376,7 @@ def _submodule_ignore_overrides(
     _read_regular_file_bounded(
         modules_file, max_bytes=MAX_GIT_METADATA_BYTES, description=".gitmodules"
     )
-    modules = subprocess.run(  # nosec B603,B607: fixed Git config query over bounded .gitmodules
+    modules = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — fixed Git config query over bounded .gitmodules
         [
             environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(repository),
             "config", "--file", str(modules_file), "--name-only", "--get-regexp",
@@ -449,7 +461,7 @@ class CodePhaseMachine:
     active phase so provider, budget, and permission failures are still recorded.
     """
 
-    _FORWARD = {
+    FORWARD = {
         "created": frozenset({"understanding"}),
         "understanding": frozenset({"planned"}),
         "planned": frozenset({"executing", "verifying"}),
@@ -622,7 +634,7 @@ class CodePhaseMachine:
     def _transition(self, target: str, *, reason: str, data: dict[str, Any] | None = None) -> None:
         if self._outcome is not None:
             raise CodeTaskError(f"code phase is already terminal: {self._outcome}")
-        allowed = self._FORWARD.get(self._state, frozenset())
+        allowed = self.FORWARD.get(self._state, frozenset())
         if target not in allowed:
             raise CodeTaskError(f"invalid code phase transition: {self._state} -> {target}")
         previous = self._state
@@ -763,7 +775,7 @@ class CodePhaseMachine:
         self._start_tree_hash = tree_resolved.stdout.decode("ascii", errors="strict").strip()
 
         # Validate each exclusion path exists as a file at the start commit
-        for path, reason in self.check_exclusions:
+        for path, _ in self.check_exclusions:
             resolved = _run_git(
                 self.worktree, "rev-parse", f"{self.start_commit}:{path}", check=False
             )
@@ -1232,7 +1244,7 @@ def _read_repository_index_bounded(
 ) -> bytes:
     """Read the admitted repository index with a static Git command and cap."""
     try:
-        process = subprocess.Popen(  # nosec B603,B607: fixed Git index argv; absolute host-resolved executable
+        process = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — fixed Git index argv; absolute host-resolved executable
             [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(repository), "ls-files", "--stage", "-z"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1262,7 +1274,7 @@ def _validate_repository_worktree_root(
     environment: dict[str, str],
 ) -> Path:
     """Resolve Git's effective worktree and bind it to the admitted marker."""
-    top = subprocess.run(  # nosec B603,B607: fixed Git root query in an admitted repository
+    top = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — fixed Git root query in an admitted repository
         [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), "rev-parse", "--show-toplevel"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -1335,9 +1347,12 @@ def _git_arguments_without_submodule_worktree_scan(
     filters, but unlike `all` still reports a changed gitlink commit.
     """
     values = list(arguments)
-    if values and values[0] in {"status", "diff"}:
-        if not any(value.startswith("--ignore-submodules") for value in values[1:]):
-            values.insert(1, "--ignore-submodules=dirty")
+    if (
+        values
+        and values[0] in {"status", "diff"}
+        and not any(value.startswith("--ignore-submodules") for value in values[1:])
+    ):
+        values.insert(1, "--ignore-submodules=dirty")
     return tuple(values)
 
 
@@ -1355,7 +1370,7 @@ def _run_git(
         _validate_repository_index_paths(root, environment)
     else:
         _validate_repository_worktree_root(root, environment)
-    process = subprocess.run(  # nosec B603,B607: structured Git argv; shell is never invoked
+    process = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — structured Git argv; shell is never invoked
         [environment["NORTHSTAR_GIT_EXECUTABLE"], "-C", str(root), *safe_arguments],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -1745,7 +1760,7 @@ def reconcile_code_evidence(evidence_dir: str | Path) -> dict[str, Any]:
         except (OSError, CodeTaskError) as error:
             integrity_errors.append(f"{artifact_key}: {error}")
 
-    active_states = set(CodePhaseMachine._FORWARD)
+    active_states = set(CodePhaseMachine.FORWARD)
     state = str(phases.get("state") or "")
     outcome = phases.get("outcome")
     if state not in active_states and state not in CODE_PHASE_TERMINALS:
@@ -1770,7 +1785,7 @@ def reconcile_code_evidence(evidence_dir: str | Path) -> dict[str, Any]:
         if transition.get("sequence") != index + 1 or transition.get("from") != previous_state:
             integrity_errors.append(f"transition {index + 1} breaks the phase chain")
         if not isinstance(target, str) or (
-            target not in CodePhaseMachine._FORWARD.get(previous_state, ())
+            target not in CodePhaseMachine.FORWARD.get(previous_state, ())
             and not (previous_state in active_states and target in CODE_PHASE_TERMINALS)
         ):
             integrity_errors.append(f"transition {index + 1} is not allowed")

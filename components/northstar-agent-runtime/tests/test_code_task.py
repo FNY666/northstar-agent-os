@@ -30,7 +30,7 @@ load_delivery_dissent,
 
 
 def git(root: Path, *args: str) -> str:
-    process = subprocess.run(  # nosec B603,B607: test fixture Git helper uses structured argv
+    process = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — test fixture Git helper uses structured argv
         ["git", "-C", str(root), *args],
         check=True,
         stdout=subprocess.PIPE,
@@ -457,7 +457,7 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)
             source = self.make_repository(parent)
-            blob = subprocess.run(  # nosec B603,B607: fixed Git test command over a temporary repository
+            blob = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — fixed Git test command over a temporary repository
                 ["git", "-C", str(source), "hash-object", "-w", "--stdin"],
                 input=b"content\n",
                 check=True,
@@ -465,7 +465,7 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
             ).stdout.strip()
             raw_name = b"weird-\xff-name.py"
-            subprocess.run(  # nosec B603,B607: fixed Git index fixture command
+            subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit; nosec B603,B607 — fixed Git index fixture command
                 [
                     b"git", b"-C", os.fsencode(source), b"update-index", b"--add",
                     b"--cacheinfo", b"100644," + blob + b"," + raw_name,
