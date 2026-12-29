@@ -249,6 +249,10 @@ pub enum Syscall {
         payload: u64,
     },
     ReceiveMessage,
+    /// Block for a message up to a monotonic tick budget; zero is a poll.
+    ReceiveMessageTimeout {
+        timeout_ticks: u64,
+    },
     SleepSelf {
         ticks: u64,
     },
@@ -319,6 +323,7 @@ pub enum KernelReply {
         sequence: u64,
     },
     MessageReceived(IpcMessage),
+    MessageTimedOut(TaskId),
     NamespaceCreated(NamespaceId),
     CapabilityIssued(CapabilityHandle),
     CapabilityRevoked(CapabilityHandle),
@@ -394,6 +399,7 @@ pub enum Outcome {
     IdentifierExhausted,
     QueueFull,
     Blocked,
+    TimedOut,
 }
 
 /// Machine-checkable reason attached to a failed capability operation.
@@ -533,6 +539,8 @@ pub struct Kernel {
     timer_ticks: u64,
     timer_wakeups: u64,
     sleep_deadlines: [Option<u64>; MAX_TASKS],
+    receive_deadlines: [Option<u64>; MAX_TASKS],
+    receive_timeout_pending: [bool; MAX_TASKS],
     waiting_for_child: [Option<TaskId>; MAX_TASKS],
     next_principal_id: u32,
     next_task_id: u32,
@@ -597,6 +605,8 @@ impl Kernel {
             timer_ticks: 0,
             timer_wakeups: 0,
             sleep_deadlines: [None; MAX_TASKS],
+            receive_deadlines: [None; MAX_TASKS],
+            receive_timeout_pending: [false; MAX_TASKS],
             waiting_for_child: [None; MAX_TASKS],
             next_principal_id: 2,
             next_task_id: 2,
@@ -656,6 +666,7 @@ impl Kernel {
         let result = self.apply(context.caller_task, call);
         let outcome = match result {
             Ok(KernelReply::TaskBlocked(_)) => Outcome::Blocked,
+            Ok(KernelReply::MessageTimedOut(_)) => Outcome::TimedOut,
             Ok(_) => Outcome::Success,
             Err(KernelError::InvalidCaller) => Outcome::InvalidCaller,
             Err(KernelError::PermissionDenied) => Outcome::Denied,
@@ -691,7 +702,9 @@ impl Kernel {
                 | KernelReply::TaskExited(task_id)
                 | KernelReply::TaskFaulted(task_id),
             ) => Some(task_id),
-            Ok(KernelReply::TaskBlocked(task_id)) => Some(task_id),
+            Ok(KernelReply::TaskBlocked(task_id) | KernelReply::MessageTimedOut(task_id)) => {
+                Some(task_id)
+            }
             Ok(KernelReply::Task(task)) => Some(task.id),
             Ok(KernelReply::MessageSent { recipient, .. }) => Some(recipient),
             Ok(KernelReply::MessageReceived(message)) => Some(message.sender),
@@ -833,6 +846,25 @@ impl Kernel {
                 }
             }
         }
+        for index in 0..MAX_TASKS {
+            let Some(deadline) = self.receive_deadlines[index] else {
+                continue;
+            };
+            if deadline > now {
+                continue;
+            }
+            self.receive_deadlines[index] = None;
+            if self.sleep_deadlines[index].is_none() && self.waiting_for_child[index].is_none() {
+                if let Some(mut task) = self.tasks[index] {
+                    if task.state == TaskState::Blocked {
+                        task.state = TaskState::Ready;
+                        self.tasks[index] = Some(task);
+                        self.receive_timeout_pending[index] = true;
+                        woken += 1;
+                    }
+                }
+            }
+        }
         self.timer_wakeups = self.timer_wakeups.saturating_add(woken as u64);
         woken
     }
@@ -941,7 +973,9 @@ impl Kernel {
             Syscall::YieldSelf => (Operation::YieldSelf, None),
             Syscall::FaultSelf { .. } => (Operation::FaultSelf, None),
             Syscall::SendMessage { target_task, .. } => (Operation::SendMessage, Some(target_task)),
-            Syscall::ReceiveMessage => (Operation::ReceiveMessage, None),
+            Syscall::ReceiveMessage | Syscall::ReceiveMessageTimeout { .. } => {
+                (Operation::ReceiveMessage, None)
+            }
             Syscall::SleepSelf { .. } => (Operation::SleepSelf, None),
             Syscall::CreateNamespace { .. } => (Operation::CreateNamespace, None),
             Syscall::BindNamespace { task_id, .. } => (Operation::BindNamespace, Some(task_id)),
@@ -998,6 +1032,8 @@ impl Kernel {
         }
         self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
         self.sleep_deadlines[target_slot] = None;
+        self.receive_deadlines[target_slot] = None;
+        self.receive_timeout_pending[target_slot] = false;
         self.waiting_for_child[target_slot] = None;
         self.task_count -= 1;
         Ok(KernelReply::TaskReaped(task_id))
@@ -1010,6 +1046,11 @@ impl Kernel {
         let principal = self
             .principal_record(caller.principal_id)
             .ok_or(KernelError::InvalidCaller)?;
+        if !matches!(call, Syscall::ReceiveMessageTimeout { .. }) {
+            if let Some(slot) = self.task_slot(caller_task_id) {
+                self.receive_timeout_pending[slot] = false;
+            }
+        }
 
         match call {
             Syscall::CreateRootTask {
@@ -1046,6 +1087,8 @@ impl Kernel {
                 });
                 self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
                 self.waiting_for_child[task_slot] = None;
+                self.receive_deadlines[task_slot] = None;
+                self.receive_timeout_pending[task_slot] = false;
                 self.agent_contract
                     .initialize_task(task_slot, ROOT_NAMESPACE_ID);
                 self.task_count += 1;
@@ -1110,6 +1153,8 @@ impl Kernel {
                 self.tasks[task_slot] = Some(child_task);
                 self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
                 self.waiting_for_child[task_slot] = None;
+                self.receive_deadlines[task_slot] = None;
+                self.receive_timeout_pending[task_slot] = false;
                 self.agent_contract
                     .initialize_task(task_slot, ROOT_NAMESPACE_ID);
                 self.principal_count += 1;
@@ -1156,6 +1201,8 @@ impl Kernel {
                 self.tasks[task_slot] = Some(child_task);
                 self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
                 self.waiting_for_child[task_slot] = None;
+                self.receive_deadlines[task_slot] = None;
+                self.receive_timeout_pending[task_slot] = false;
                 let parent_slot = self
                     .task_slot(caller_task_id)
                     .ok_or(KernelError::InvalidCaller)?;
@@ -1220,6 +1267,8 @@ impl Kernel {
                 self.tasks[task_slot] = Some(child_task);
                 self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
                 self.waiting_for_child[task_slot] = None;
+                self.receive_deadlines[task_slot] = None;
+                self.receive_timeout_pending[task_slot] = false;
                 let parent_slot = self
                     .task_slot(caller_task_id)
                     .ok_or(KernelError::InvalidCaller)?;
@@ -1468,6 +1517,8 @@ impl Kernel {
                 self.tasks[target_slot] = Some(target);
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 self.sleep_deadlines[target_slot] = None;
+                self.receive_deadlines[target_slot] = None;
+                self.receive_timeout_pending[target_slot] = false;
                 self.wake_waiting_parent(task_id);
                 if is_self {
                     Ok(KernelReply::TaskExited(task_id))
@@ -1515,6 +1566,8 @@ impl Kernel {
                 self.tasks[caller_slot] = Some(blocked);
                 self.waiting_for_child[caller_slot] = Some(task_id);
                 self.sleep_deadlines[caller_slot] = None;
+                self.receive_deadlines[caller_slot] = None;
+                self.receive_timeout_pending[caller_slot] = false;
                 Ok(KernelReply::TaskBlocked(caller_task_id))
             }
             Syscall::ExitSelf { exit_code } => {
@@ -1539,6 +1592,8 @@ impl Kernel {
                 self.tasks[target_slot] = Some(target);
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 self.sleep_deadlines[target_slot] = None;
+                self.receive_deadlines[target_slot] = None;
+                self.receive_timeout_pending[target_slot] = false;
                 self.wake_waiting_parent(caller_task_id);
                 Ok(KernelReply::TaskExited(caller_task_id))
             }
@@ -1586,6 +1641,8 @@ impl Kernel {
                 }
                 target.state = TaskState::Blocked;
                 self.tasks[target_slot] = Some(target);
+                self.receive_deadlines[target_slot] = None;
+                self.receive_timeout_pending[target_slot] = false;
                 self.sleep_deadlines[target_slot] = Some(deadline);
                 Ok(KernelReply::TaskBlocked(caller_task_id))
             }
@@ -1611,6 +1668,8 @@ impl Kernel {
                 self.tasks[target_slot] = Some(target);
                 self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
                 self.sleep_deadlines[target_slot] = None;
+                self.receive_deadlines[target_slot] = None;
+                self.receive_timeout_pending[target_slot] = false;
                 self.wake_waiting_parent(caller_task_id);
                 Ok(KernelReply::TaskFaulted(caller_task_id))
             }
@@ -1666,6 +1725,8 @@ impl Kernel {
                     && self.sleep_deadlines[target_slot].is_none()
                     && self.waiting_for_child[target_slot].is_none()
                 {
+                    self.receive_deadlines[target_slot] = None;
+                    self.receive_timeout_pending[target_slot] = false;
                     target.state = TaskState::Ready;
                     self.tasks[target_slot] = Some(target);
                 }
@@ -1674,6 +1735,55 @@ impl Kernel {
                     recipient: target_task,
                     sequence,
                 })
+            }
+            Syscall::ReceiveMessageTimeout { timeout_ticks } => {
+                if caller_task_id == ROOT_TASK_ID
+                    || !principal.capabilities.contains(Capabilities::IPC_RECEIVE)
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if caller.state != TaskState::Running {
+                    return Err(KernelError::InvalidTaskState);
+                }
+                let caller_slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                if self.receive_timeout_pending[caller_slot] {
+                    self.receive_timeout_pending[caller_slot] = false;
+                    return Ok(KernelReply::MessageTimedOut(caller_task_id));
+                }
+                if self.mailboxes[caller_slot].len != 0 {
+                    let mailbox = &mut self.mailboxes[caller_slot];
+                    let Some(message) = mailbox.messages[mailbox.head].take() else {
+                        return Err(KernelError::InvalidTaskState);
+                    };
+                    mailbox.head = (mailbox.head + 1) % MAX_IPC_MESSAGES_PER_TASK;
+                    mailbox.len -= 1;
+                    self.receive_deadlines[caller_slot] = None;
+                    return Ok(KernelReply::MessageReceived(message));
+                }
+                if timeout_ticks == 0 {
+                    self.receive_deadlines[caller_slot] = None;
+                    return Ok(KernelReply::MessageTimedOut(caller_task_id));
+                }
+                let deadline = match self.receive_deadlines[caller_slot] {
+                    Some(deadline) => deadline,
+                    None => self
+                        .timer_ticks
+                        .checked_add(timeout_ticks)
+                        .ok_or(KernelError::InvalidTaskState)?,
+                };
+                if deadline <= self.timer_ticks {
+                    self.receive_deadlines[caller_slot] = None;
+                    return Ok(KernelReply::MessageTimedOut(caller_task_id));
+                }
+                self.receive_deadlines[caller_slot] = Some(deadline);
+                let mut blocked = caller;
+                blocked.state = TaskState::Blocked;
+                self.tasks[caller_slot] = Some(blocked);
+                self.sleep_deadlines[caller_slot] = None;
+                self.waiting_for_child[caller_slot] = None;
+                Ok(KernelReply::TaskBlocked(caller_task_id))
             }
             Syscall::ReceiveMessage => {
                 if caller_task_id == ROOT_TASK_ID
@@ -1687,6 +1797,8 @@ impl Kernel {
                 let caller_slot = self
                     .task_slot(caller_task_id)
                     .ok_or(KernelError::InvalidCaller)?;
+                self.receive_deadlines[caller_slot] = None;
+                self.receive_timeout_pending[caller_slot] = false;
                 let mailbox = &mut self.mailboxes[caller_slot];
                 if mailbox.len == 0 {
                     let mut blocked = caller;
@@ -3659,6 +3771,186 @@ mod tests {
     }
 
     #[test]
+    fn timed_receive_wakes_at_deadline_and_reports_timeout() {
+        let mut kernel = Kernel::boot();
+        let receiver = create_running_skill(&mut kernel);
+        let context = SyscallContext::from_kernel_current_task(receiver);
+        let timed = Syscall::ReceiveMessageTimeout { timeout_ticks: 3 };
+        assert_eq!(
+            kernel.dispatch(context, timed),
+            Ok(KernelReply::TaskBlocked(receiver))
+        );
+        assert_eq!(kernel.timer_tick(), 0);
+        assert_eq!(
+            kernel.task_record(receiver).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(kernel.timer_tick(), 0);
+        assert_eq!(
+            kernel.task_record(receiver).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(kernel.timer_tick(), 1);
+        assert_eq!(
+            kernel.task_record(receiver).unwrap().state,
+            TaskState::Ready
+        );
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: receiver }).unwrap();
+        assert_eq!(
+            kernel.dispatch(context, timed),
+            Ok(KernelReply::MessageTimedOut(receiver))
+        );
+        let timeout = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        assert_eq!(timeout.actor_task, Some(receiver));
+        assert_eq!(timeout.operation, Operation::ReceiveMessage);
+        assert_eq!(timeout.outcome, Outcome::TimedOut);
+    }
+
+    #[test]
+    fn timed_receive_message_arriving_before_deadline_cancels_timeout() {
+        let mut kernel = Kernel::boot();
+        let receiver = create_running_task(&mut kernel, TaskClass::Agent, 1, 2, 3);
+        let sender = create_running_task(&mut kernel, TaskClass::Agent, 1, 2, 3);
+        let timed = Syscall::ReceiveMessageTimeout { timeout_ticks: 3 };
+        assert_eq!(
+            kernel.dispatch(SyscallContext::from_kernel_current_task(receiver), timed),
+            Ok(KernelReply::TaskBlocked(receiver))
+        );
+        let payload = 0x9876;
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage {
+                    target_task: receiver,
+                    payload
+                }
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient: receiver,
+                sequence: 1
+            })
+        );
+        assert_eq!(
+            kernel.task_record(receiver).unwrap().state,
+            TaskState::Ready
+        );
+        for _ in 0..4 {
+            kernel.timer_tick();
+        }
+        assert_eq!(
+            kernel.task_record(receiver).unwrap().state,
+            TaskState::Ready
+        );
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: receiver }).unwrap();
+        assert_eq!(
+            kernel.dispatch(SyscallContext::from_kernel_current_task(receiver), timed),
+            Ok(KernelReply::MessageReceived(IpcMessage {
+                sequence: 1,
+                sender,
+                payload
+            }))
+        );
+    }
+
+    #[test]
+    fn timeout_preserves_a_message_arriving_after_deadline() {
+        let mut kernel = Kernel::boot();
+        let receiver = create_running_task(&mut kernel, TaskClass::Agent, 1, 2, 3);
+        let sender = create_running_task(&mut kernel, TaskClass::Agent, 1, 2, 3);
+        let context = SyscallContext::from_kernel_current_task(receiver);
+        assert_eq!(
+            kernel.dispatch(context, Syscall::ReceiveMessageTimeout { timeout_ticks: 0 }),
+            Ok(KernelReply::MessageTimedOut(receiver))
+        );
+        assert_eq!(
+            kernel.task_record(receiver).unwrap().state,
+            TaskState::Running
+        );
+        assert_eq!(
+            kernel.dispatch(context, Syscall::ReceiveMessageTimeout { timeout_ticks: 1 }),
+            Ok(KernelReply::TaskBlocked(receiver))
+        );
+        assert_eq!(kernel.timer_tick(), 1);
+        assert_eq!(
+            kernel.task_record(receiver).unwrap().state,
+            TaskState::Ready
+        );
+        let payload = 0xfeed;
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage {
+                    target_task: receiver,
+                    payload
+                }
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient: receiver,
+                sequence: 1
+            })
+        );
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: receiver }).unwrap();
+        assert_eq!(
+            kernel.dispatch(
+                context,
+                Syscall::ReceiveMessageTimeout { timeout_ticks: 10 }
+            ),
+            Ok(KernelReply::MessageTimedOut(receiver))
+        );
+        assert_eq!(kernel.mailboxes[kernel.task_slot(receiver).unwrap()].len, 1);
+        assert_eq!(
+            kernel.dispatch(context, Syscall::ReceiveMessage),
+            Ok(KernelReply::MessageReceived(IpcMessage {
+                sequence: 1,
+                sender,
+                payload
+            }))
+        );
+        let poll_payload = 0xcafe;
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage {
+                    target_task: receiver,
+                    payload: poll_payload
+                }
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient: receiver,
+                sequence: 2
+            })
+        );
+        assert_eq!(
+            kernel.dispatch(context, Syscall::ReceiveMessageTimeout { timeout_ticks: 0 }),
+            Ok(KernelReply::MessageReceived(IpcMessage {
+                sequence: 2,
+                sender,
+                payload: poll_payload
+            }))
+        );
+    }
+
+    #[test]
+    fn timed_receive_deadline_overflow_is_atomic() {
+        let mut kernel = Kernel::boot();
+        let receiver = create_running_task(&mut kernel, TaskClass::Agent, 1, 2, 3);
+        kernel.timer_ticks = u64::MAX - 1;
+        let context = SyscallContext::from_kernel_current_task(receiver);
+        assert_eq!(
+            kernel.dispatch(context, Syscall::ReceiveMessageTimeout { timeout_ticks: 2 }),
+            Err(KernelError::InvalidTaskState)
+        );
+        assert_eq!(
+            kernel.task_record(receiver).unwrap().state,
+            TaskState::Running
+        );
+        assert_eq!(
+            kernel.receive_deadlines[kernel.task_slot(receiver).unwrap()],
+            None
+        );
+    }
+
+    #[test]
     fn empty_receive_blocks_then_authorized_send_wakes_with_exact_message() {
         let mut kernel = Kernel::boot();
         let sender = create_running_skill(&mut kernel);
@@ -4438,39 +4730,86 @@ mod tests {
     fn ipc_send_does_not_interrupt_parent_waiting_for_child() {
         let mut kernel = Kernel::boot();
         let parent = create_running_root_service(&mut kernel);
-        let child = match kernel.dispatch(
-            SyscallContext::from_kernel_current_task(parent),
-            Syscall::SpawnChildTask { job_id: 901, run_id: 902, session_id: 903 },
-        ).unwrap() {
+        let child = match kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::SpawnChildTask {
+                    job_id: 901,
+                    run_id: 902,
+                    session_id: 903,
+                },
+            )
+            .unwrap()
+        {
             KernelReply::TaskCreated(task) => task,
             other => panic!("unexpected child spawn: {other:?}"),
         };
         let sender = create_running_task(&mut kernel, TaskClass::Agent, 901, 902, 903);
         assert_eq!(
-            kernel.dispatch(SyscallContext::from_kernel_current_task(parent), Syscall::WaitChild { task_id: child }),
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::WaitChild { task_id: child }
+            ),
             Ok(KernelReply::TaskBlocked(parent)),
         );
         assert_eq!(
-            kernel.dispatch(SyscallContext::from_kernel_current_task(sender),
-                Syscall::SendMessage { target_task: parent, payload: 0x55 }),
-            Ok(KernelReply::MessageSent { recipient: parent, sequence: 1 }),
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage {
+                    target_task: parent,
+                    payload: 0x55
+                }
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient: parent,
+                sequence: 1
+            }),
         );
-        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Blocked,
-            "an unrelated IPC event must not complete a child wait");
+        assert_eq!(
+            kernel.task_record(parent).unwrap().state,
+            TaskState::Blocked,
+            "an unrelated IPC event must not complete a child wait"
+        );
         assert_eq!(kernel.task_record(child).unwrap().state, TaskState::Ready);
         dispatch_root(&mut kernel, Syscall::StartTask { task_id: child }).unwrap();
-        assert_eq!(kernel.dispatch(SyscallContext::from_kernel_current_task(child),
-            Syscall::ExitSelf { exit_code: 7 }), Ok(KernelReply::TaskExited(child)));
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(child),
+                Syscall::ExitSelf { exit_code: 7 }
+            ),
+            Ok(KernelReply::TaskExited(child))
+        );
         assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Ready);
         dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
-        assert!(matches!(kernel.dispatch(SyscallContext::from_kernel_current_task(parent),
-            Syscall::WaitChild { task_id: child }), Ok(KernelReply::Task(TaskRecord { exit_code: Some(7), .. }))));
+        assert!(matches!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::WaitChild { task_id: child }
+            ),
+            Ok(KernelReply::Task(TaskRecord {
+                exit_code: Some(7),
+                ..
+            }))
+        ));
         assert_eq!(kernel.mailboxes[kernel.task_slot(parent).unwrap()].len, 1);
-        assert_eq!(kernel.dispatch(SyscallContext::from_kernel_current_task(parent),
-            Syscall::ReapChild { task_id: child }), Ok(KernelReply::TaskReaped(child)));
-        assert_eq!(kernel.dispatch(SyscallContext::from_kernel_current_task(sender),
-            Syscall::ExitSelf { exit_code: 0 }), Ok(KernelReply::TaskExited(sender)));
-        assert_eq!(dispatch_root(&mut kernel, Syscall::ReapTask { task_id: sender }), Ok(KernelReply::TaskReaped(sender)));
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::ReapChild { task_id: child }
+            ),
+            Ok(KernelReply::TaskReaped(child))
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::ExitSelf { exit_code: 0 }
+            ),
+            Ok(KernelReply::TaskExited(sender))
+        );
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: sender }),
+            Ok(KernelReply::TaskReaped(sender))
+        );
     }
 
     #[test]

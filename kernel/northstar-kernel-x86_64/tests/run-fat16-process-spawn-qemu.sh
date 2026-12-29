@@ -183,12 +183,13 @@ NORTHSTAR_PROCESS_ISOLATION_CHECK parent=2 child=7 root_principal=1 cpl=3 separa
 NORTHSTAR_PROCESS_ISOLATION_CHECK parent=2 child=8 root_principal=1 cpl=3 separate_cr3=1 private_page=1 owned_frames=disjoint fd_table=empty
 NORTHSTAR_FS_FD_CLEANUP task=7 descriptors=1 reason=fault cleared=1
 NORTHSTAR_PROCESS_CONCURRENT_CHILDREN_OK slots=2,3 distinct_cr3=1
-NORTHSTAR_PROCESS_SPAWNED task=12 parent=11 slot=3 source=fat16_root pages=2 arguments=0 fd_table=empty frames=12 principal=Agent
-NORTHSTAR_FS_FD_CLEANUP task=12 descriptors=1 reason=fault cleared=1
-NORTHSTAR_ORPHAN_REAPED task=12 parent=11 frames_released=12
-NORTHSTAR_PROCESS_REAPED task=11 parent=2 state=exited status=42 frames_released=12
-NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 payload=1 sender=1 restricted_principal=1 principals_reaped=1
-NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10,11,12 parent_principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=3 ipc=send_receive_block_wake root_ipc_denied=2 wait_blocking=6 wait_immediate=2 exit=7 fault=2 root_reaped=1 parent_reaped=8 frames_restored=1
+NORTHSTAR_PROCESS_SPAWNED task=13 parent=12 slot=3 source=fat16_root pages=2 arguments=0 fd_table=empty frames=12 principal=Agent
+NORTHSTAR_FS_FD_CLEANUP task=13 descriptors=1 reason=fault cleared=1
+NORTHSTAR_ORPHAN_REAPED task=13 parent=12 frames_released=12
+NORTHSTAR_IPC_TIMEOUT task=11 ticks=2 returned=ETIMEDOUT
+NORTHSTAR_PROCESS_REAPED task=12 parent=2 state=exited status=42 frames_released=12
+NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 timed_receive=1 deadline_ticks=2 payload=1 sender=1 restricted_principal=1 principals_reaped=1
+NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10,11,12,13 parent_principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=4 ipc=send_receive_block_wake timed_receive=deadline_ticks_2 root_ipc_denied=2 wait_blocking=7 wait_immediate=2 exit=8 fault=2 root_reaped=1 parent_reaped=9 frames_restored=1
 NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slots=4 concurrent_child_slots=2 agent_ipc_capabilities=least_privilege principal_reap=1 slot_reuse=1 address_spaces_private=1 fd_tables_private=1'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial"; then

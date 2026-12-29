@@ -14,20 +14,37 @@ user_entry:
     check_pit_context %r14
 8:
     cmpq $11, %r14
+    jne .Lafter_timed_agent
+    movq $36, %rax
+    movq $2, %rdi
+    int $0x80
+    cmpq $-12, %rax
+    jne child_fail
+    movq $36, %rax
+    movq $2, %rdi
+    int $0x80
+    cmpq $-110, %rax
+    jne child_fail
+    movq $3, %rax
+    movq $44, %rdi
+    int $0x80
+    jmp child_hang
+.Lafter_timed_agent:
+    cmpq $12, %r14
     jne 6f
     movq $35, %rax
     leaq nested_path(%rip), %rdi
     xorq %rsi, %rsi
     xorq %rdx, %rdx
     int $0x80
-    cmpq $12, %rax
+    cmpq $13, %rax
     jne child_fail
     movq $3, %rax
     movq $42, %rdi
     int $0x80
     jmp child_hang
 6:
-    cmpq $12, %r14
+    cmpq $13, %r14
     jne 7f
     movq $10, %rax
     leaq child_probe_path(%rip), %rdi

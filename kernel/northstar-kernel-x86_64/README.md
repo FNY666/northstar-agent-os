@@ -69,6 +69,8 @@ FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 
 
 `tests/run-idle-task-qemu.sh` 使用独立 ELF 先令 task B 阻塞在 IPC receive，再令 task A 睡眠 5 个 PIT tick。两者均为 Blocked、没有 Ready task 时，scheduler 切换到专用 CPL0 idle 栈并执行 `sti; hlt`；PIT IRQ 到期后将 task A 置为 Ready，从 IRQ handler 选择其保存的用户 trap frame，`iretq` 恢复到 CPL3。测试还要求 task A 实际报告恢复、发送 IPC 唤醒 task B 并让 task B 恢复运行，最后检查 core 审计与任务状态。
 
+FAT16 task ABI `RAX=36` 是有界 IPC receive，`RDI=timeout_ticks`（基于内核单调 PIT tick）。已有消息优先返回 payload/发送者/sequence 到 `RAX`/`RDX`/`RCX`；空队列且 timeout 为 0 时立即返回 `ETIMEDOUT=-110`，timeout 大于 0 时阻塞等待。任务恢复后应重试同一 syscall：有消息返回消息，deadline 到期返回 `ETIMEDOUT=-110`；重试不会重置原 deadline。若 deadline 到期后才到达消息，超时结果先返回，消息仍保留在 mailbox。`tests/run-fat16-process-spawn-qemu.sh` 由 task 11 实测 2-tick timeout，并同时验证 parent wait/reap 与 orphan cleanup。
+
 `tests/run-process-lifecycle-qemu.sh` 由 OS root 在内核启动流程中创建一个不可信 CPL3 child。child ELF 在构建时生成并作为内核预载模块嵌入，再经同一 ELF64 loader 校验；这不是从文件系统读取的运行时动态加载。child 获得独立 CR3、用户栈、内核栈、私有页和单调递增的 task ID；QEMU 验证它实际运行于 CPL3、用户态创建 `SystemService` 被拒、退出时 mailbox 清空。root 在切出 child 后清除页表映射和资源，再 reap 并复用第一个 child slot，随后启动 replacement 并再次验证退出/回收。此测试构建有 4 个 runtime user slots：两个既有回归任务和两个可复用 child slot，此场景仅使用其中一个子槽；不是通用多进程或文件系统执行环境。
 
 `tests/run-user-fault-isolation-qemu.sh` 通过 BIOS floppy 冷启动，让独立 CPL3 child 4 执行真实 `ud2`（#UD），child 5 读未映射用户页触发 #PF，child 6 对 present 的 DPL0 IDT gate 执行 `int $0x81` 触发 #GP。两名健康 CPL3 sibling 在每次 fault 前后继续运行；内核按真实 vector、硬件 error code 和 #PF 的 CR2 记录 fault，将当前 task 标记为 `Faulted` 并立即切出，再由 root 在后续调度点清空 mailbox、清除页表/栈资源、reap task 并复用 child slot。测试先给 child 4 留下待处理 IPC 消息，再验证 fault 时邮箱清空。`run-kernel-exception-qemu.sh` 另在 CPL0 执行 `ud2`，要求内核记录 vector 6 后 fail-closed 停止，不走用户 task containment。`run-trap-frame-tests.sh` 与 kernel-core host tests 覆盖归一化 error slot 和 faulted task 清理/reap。

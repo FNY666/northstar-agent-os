@@ -221,8 +221,14 @@ user_entry:
     cmpq $31, %rax
     jne process_test_fail
 
-    /* A nested service exits without waiting for its Agent. */
-    movq $13, %rax
+    /* Re-enable monotonic IRQ ticks without enabling process preemption. */
+    movq $1, %rax
+    movq $93, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne process_test_fail
+
+    movq $35, %rax
     leaq child_path(%rip), %rdi
     xorq %rsi, %rsi
     xorq %rdx, %rdx
@@ -231,6 +237,20 @@ user_entry:
     jne process_test_fail
     movq $14, %rax
     movq $11, %rdi
+    int $0x80
+    cmpq $44, %rax
+    jne process_test_fail
+
+    /* A nested service exits without waiting for its Agent. */
+    movq $13, %rax
+    leaq child_path(%rip), %rdi
+    xorq %rsi, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $12, %rax
+    jne process_test_fail
+    movq $14, %rax
+    movq $12, %rdi
     int $0x80
     cmpq $42, %rax
     jne process_test_fail
