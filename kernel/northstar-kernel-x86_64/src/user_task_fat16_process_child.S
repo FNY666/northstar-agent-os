@@ -120,7 +120,7 @@ child_ipc:
     movq $9, %rdi
     movabsq $0x1122334455667788, %rsi
     int $0x80
-    cmpq $-2, %rax
+    testq %rax, %rax
     jne child_fail
     movq $3, %rax
     movq $31, %rdi
@@ -130,13 +130,31 @@ child_ipc:
 child_ipc_recv:
     movq $6, %rax
     int $0x80
-    cmpq $-2, %rax
+    cmpq $-12, %rax
     jne child_fail
+    /* The bounded syscall returns WOULD_BLOCK after scheduling; retry on resume. */
+    movq $6, %rax
+    int $0x80
+    movabsq $0x1122334455667788, %rcx
+    cmpq %rcx, %rax
+    je 3f
+    movq $40, %rdi
+    jmp child_ipc_fail
+3:
+    cmpq $10, %rdx
+    je 4f
+    movq $41, %rdi
+    jmp child_ipc_fail
+4:
     movq $3, %rax
     movq $30, %rdi
     int $0x80
     jmp child_hang
 
+child_ipc_fail:
+    movq $3, %rax
+    int $0x80
+    jmp child_hang
 child_fail:
     movq $3, %rax
     movq $88, %rdi

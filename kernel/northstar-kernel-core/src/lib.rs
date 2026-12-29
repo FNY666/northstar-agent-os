@@ -101,6 +101,11 @@ impl Capabilities {
         self.0
     }
 
+    /// Least-privilege rights granted to an OS_ROOT-spawned Agent child.
+    pub const fn agent_child() -> Self {
+        Self::NON_ROOT
+    }
+
     const fn contains(self, required: Self) -> bool {
         self.0 & required.0 == required.0
     }
@@ -202,6 +207,12 @@ pub enum Syscall {
         session_id: u64,
     },
     SpawnChildTask {
+        job_id: u64,
+        run_id: u64,
+        session_id: u64,
+    },
+    /// Spawn a direct child with an independent Agent principal and only NON_ROOT rights.
+    SpawnAgentChildTask {
         job_id: u64,
         run_id: u64,
         session_id: u64,
@@ -363,6 +374,7 @@ pub enum Operation {
     SetBudget,
     ChargeBudget,
     QueryContract,
+    SpawnAgentChildTask,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -913,6 +925,7 @@ impl Kernel {
             Syscall::CreateRootTask { .. } => (Operation::CreateRootTask, None),
             Syscall::CreateTask { .. } => (Operation::CreateTask, None),
             Syscall::SpawnChildTask { .. } => (Operation::SpawnChildTask, None),
+            Syscall::SpawnAgentChildTask { .. } => (Operation::SpawnAgentChildTask, None),
             Syscall::StartTask { task_id } => (Operation::StartTask, Some(task_id)),
             Syscall::InspectTask { task_id } => (Operation::InspectTask, Some(task_id)),
             Syscall::TerminateTask { task_id, .. } => (Operation::TerminateTask, Some(task_id)),
@@ -1101,6 +1114,72 @@ impl Kernel {
                 let namespace = self.agent_contract.namespace_for(parent_slot);
                 self.agent_contract.initialize_task(task_slot, namespace);
                 self.task_count += 1;
+                self.next_task_id = following_task_id;
+                Ok(KernelReply::TaskCreated(task_id))
+            }
+            Syscall::SpawnAgentChildTask {
+                job_id,
+                run_id,
+                session_id,
+            } => {
+                if caller_task_id == ROOT_TASK_ID
+                    || caller.state != TaskState::Running
+                    || principal.kind != PrincipalKind::OsRoot
+                {
+                    return Err(KernelError::PermissionDenied);
+                }
+                if self.task_count >= MAX_TASKS {
+                    return Err(KernelError::TaskTableFull);
+                }
+                let task_slot = self
+                    .tasks
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(KernelError::TaskTableFull)?;
+                let principal_slot = self
+                    .principals
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(KernelError::PrincipalTableFull)?;
+                let following_task_id = self
+                    .next_task_id
+                    .checked_add(1)
+                    .ok_or(KernelError::IdentifierExhausted)?;
+                let following_principal_id = self
+                    .next_principal_id
+                    .checked_add(1)
+                    .ok_or(KernelError::IdentifierExhausted)?;
+                let task_id = TaskId(self.next_task_id);
+                let principal_id = PrincipalId(self.next_principal_id);
+                let child_principal = PrincipalRecord {
+                    id: principal_id,
+                    parent: Some(principal.id),
+                    kind: PrincipalKind::Agent,
+                    capabilities: Capabilities::NON_ROOT,
+                };
+                let child_task = TaskRecord {
+                    id: task_id,
+                    principal_id,
+                    parent_task: Some(caller_task_id),
+                    class: TaskClass::Agent,
+                    state: TaskState::Ready,
+                    job_id,
+                    run_id,
+                    session_id,
+                    exit_code: None,
+                };
+                self.principals[principal_slot] = Some(child_principal);
+                self.tasks[task_slot] = Some(child_task);
+                self.mailboxes[task_slot] = EMPTY_IPC_MAILBOX;
+                self.waiting_for_child[task_slot] = None;
+                let parent_slot = self
+                    .task_slot(caller_task_id)
+                    .ok_or(KernelError::InvalidCaller)?;
+                let namespace = self.agent_contract.namespace_for(parent_slot);
+                self.agent_contract.initialize_task(task_slot, namespace);
+                self.principal_count += 1;
+                self.task_count += 1;
+                self.next_principal_id = following_principal_id;
                 self.next_task_id = following_task_id;
                 Ok(KernelReply::TaskCreated(task_id))
             }
@@ -1802,7 +1881,7 @@ impl Kernel {
         true
     }
 
-    fn principal_record(&self, principal_id: PrincipalId) -> Option<PrincipalRecord> {
+    pub fn principal_record(&self, principal_id: PrincipalId) -> Option<PrincipalRecord> {
         self.principals
             .iter()
             .flatten()
@@ -3983,6 +4062,144 @@ mod tests {
             record.operation == Operation::SpawnChildTask
                 && record.actor_task == Some(parent)
                 && record.target_task == Some(child)
+                && record.outcome == Outcome::Success
+        }));
+    }
+
+    #[test]
+    fn root_service_spawns_scoped_agent_children_with_sibling_ipc_and_reaped_principals() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let parent_principal = kernel.task_record(parent).unwrap().principal_id;
+        let spawn = |kernel: &mut Kernel| match kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::SpawnAgentChildTask {
+                    job_id: 901,
+                    run_id: 77,
+                    session_id: 88,
+                },
+            )
+            .unwrap()
+        {
+            KernelReply::TaskCreated(id) => id,
+            other => panic!("unexpected Agent child spawn reply: {other:?}"),
+        };
+        let receiver = spawn(&mut kernel);
+        let sender = spawn(&mut kernel);
+        let receiver_record = kernel.task_record(receiver).unwrap();
+        let sender_record = kernel.task_record(sender).unwrap();
+        assert_eq!(receiver_record.parent_task, Some(parent));
+        assert_eq!(sender_record.parent_task, Some(parent));
+        assert_eq!(receiver_record.class, TaskClass::Agent);
+        assert_eq!(sender_record.class, TaskClass::Agent);
+        assert_ne!(receiver_record.principal_id, parent_principal);
+        assert_ne!(sender_record.principal_id, parent_principal);
+        assert_ne!(receiver_record.principal_id, sender_record.principal_id);
+        for record in [receiver_record, sender_record] {
+            let principal = kernel.principal_record(record.principal_id).unwrap();
+            assert_eq!(principal.parent, Some(parent_principal));
+            assert_eq!(principal.kind, PrincipalKind::Agent);
+            assert_eq!(principal.capabilities, Capabilities::NON_ROOT);
+        }
+        assert_eq!(kernel.principal_count, 3);
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::StartTask { task_id: receiver }),
+            Ok(KernelReply::TaskStarted(receiver)),
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(receiver),
+                Syscall::ReceiveMessage,
+            ),
+            Ok(KernelReply::TaskBlocked(receiver)),
+        );
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::StartTask { task_id: sender }),
+            Ok(KernelReply::TaskStarted(sender)),
+        );
+        let payload = 0x1122_3344_5566_7788;
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage {
+                    target_task: receiver,
+                    payload
+                },
+            ),
+            Ok(KernelReply::MessageSent {
+                recipient: receiver,
+                sequence: 1
+            }),
+        );
+        assert_eq!(
+            kernel.task_record(receiver).unwrap().state,
+            TaskState::Ready
+        );
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::StartTask { task_id: receiver }),
+            Ok(KernelReply::TaskStarted(receiver)),
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(receiver),
+                Syscall::ReceiveMessage,
+            ),
+            Ok(KernelReply::MessageReceived(IpcMessage {
+                sequence: 1,
+                sender,
+                payload,
+            })),
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SpawnChildTask {
+                    job_id: 1,
+                    run_id: 1,
+                    session_id: 1
+                },
+            ),
+            Err(KernelError::PermissionDenied),
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::ReapTask { task_id: receiver },
+            ),
+            Err(KernelError::PermissionDenied),
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(receiver),
+                Syscall::ExitSelf { exit_code: 0 },
+            ),
+            Ok(KernelReply::TaskExited(receiver)),
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::ExitSelf { exit_code: 0 },
+            ),
+            Ok(KernelReply::TaskExited(sender)),
+        );
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: receiver }),
+            Ok(KernelReply::TaskReaped(receiver))
+        );
+        assert_eq!(
+            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: sender }),
+            Ok(KernelReply::TaskReaped(sender))
+        );
+        assert_eq!(
+            kernel.principal_count, 1,
+            "per-child Agent principals are reclaimed"
+        );
+        assert_eq!(kernel.task_count(), 2);
+        assert!(kernel.audit_records().any(|record| {
+            record.operation == Operation::SpawnAgentChildTask
+                && record.actor_task == Some(parent)
+                && record.target_task == Some(receiver)
                 && record.outcome == Outcome::Success
         }));
     }

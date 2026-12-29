@@ -99,6 +99,18 @@ user_entry:
     cmpq $-11, %rax
     jne process_test_fail
 
+    /* The shared OS_ROOT principal cannot send or receive IPC. */
+    movq $5, %rax
+    movq $4, %rdi
+    movq $0x55, %rsi
+    int $0x80
+    cmpq $-2, %rax
+    jne process_test_fail
+    movq $6, %rax
+    int $0x80
+    cmpq $-2, %rax
+    jne process_test_fail
+
     check_pit_context $2
     movq $14, %rax
     movq $4, %rdi
@@ -184,14 +196,14 @@ user_entry:
     cmpq $28, %rax
     jne process_test_fail
 
-    movq $13, %rax
+    movq $30, %rax
     leaq child_path(%rip), %rdi
     leaq ipc_recv_argument(%rip), %rsi
     movq $2, %rdx
     int $0x80
     cmpq $9, %rax
     jne process_test_fail
-    movq $13, %rax
+    movq $30, %rax
     leaq child_path(%rip), %rdi
     leaq ipc_send_argument(%rip), %rsi
     movq $2, %rdx

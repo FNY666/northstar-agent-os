@@ -25,6 +25,10 @@ use northstar_kernel_core::{
     Kernel, KernelError, KernelReply, Syscall, SyscallContext, TaskClass, TaskId, TaskState,
     ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
 };
+#[cfg(northstar_fat16_boot)]
+use northstar_kernel_core::{Capabilities, PrincipalKind};
+#[cfg(northstar_fat16_process_test)]
+use northstar_kernel_core::PrincipalId;
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_agent_contract_test),
@@ -136,6 +140,8 @@ const SYS_FS_CLOSE: u64 = 12;
 const SYS_PROCESS_SPAWN: u64 = 13;
 #[cfg(northstar_fat16_boot)]
 const SYS_PROCESS_WAIT: u64 = 14;
+#[cfg(northstar_fat16_boot)]
+const SYS_PROCESS_SPAWN_AGENT: u64 = 30;
 #[cfg(northstar_fat16_boot)]
 const SYS_TTY_READ_LINE: u64 = 15;
 #[cfg(northstar_fat16_boot)]
@@ -2306,6 +2312,7 @@ fn spawn_fat16_child(
     path_address: u64,
     argument_address: u64,
     argument_length: u64,
+    agent_child: bool,
 ) -> Result<TaskId, i64> {
     if argument_length as usize > MAX_PROCESS_ARGUMENT_BYTES {
         return Err(ABI_ARGUMENT_LIST_TOO_LONG);
@@ -2421,15 +2428,12 @@ fn spawn_fat16_child(
     }
     let parent_runtime = runtimes[parent_index];
     let parent_task_id = parent_runtime.task_id;
-    let task_id = match dispatch_from_trap(
-        kernel,
-        parent_task_id.get(),
-        Syscall::SpawnChildTask {
-            job_id: parent_task_id.get() as u64,
-            run_id: 1,
-            session_id: 1,
-        },
-    ) {
+    let spawn_call = if agent_child {
+        Syscall::SpawnAgentChildTask { job_id: parent_task_id.get() as u64, run_id: 1, session_id: 1 }
+    } else {
+        Syscall::SpawnChildTask { job_id: parent_task_id.get() as u64, run_id: 1, session_id: 1 }
+    };
+    let task_id = match dispatch_from_trap(kernel, parent_task_id.get(), spawn_call) {
         Ok(KernelReply::TaskCreated(task_id)) => task_id,
         Err(error) => {
             let _ = release_owned_frames(&mut owned_frames);
@@ -2445,8 +2449,12 @@ fn spawn_fat16_child(
         .map(|record| record.principal_id);
     let identity_valid = parent_principal == Some(ROOT_PRINCIPAL_ID)
         && kernel.task_record(task_id).is_some_and(|record| {
-            record.parent_task == Some(parent_task_id)
-                && record.principal_id == parent_principal.unwrap_or(ROOT_PRINCIPAL_ID)
+            if agent_child { record.parent_task == Some(parent_task_id) && record.principal_id != ROOT_PRINCIPAL_ID
+                && record.class == TaskClass::Agent && kernel.principal_record(record.principal_id).is_some_and(|principal|
+                    principal.parent == parent_principal && principal.kind == PrincipalKind::Agent
+                    && principal.capabilities.bits() == Capabilities::agent_child().bits())
+            } else { record.parent_task == Some(parent_task_id)
+                && record.principal_id == parent_principal.unwrap_or(ROOT_PRINCIPAL_ID) }
         });
     if !identity_valid {
         let _ = root_dispatch(
@@ -2547,7 +2555,9 @@ fn spawn_fat16_child(
     serial_write_u32(argument_length as u32);
     serial_write(b" fd_table=empty frames=");
     serial_write_u32((free_count_before - free_after) as u32);
-    serial_write(b" principal=OS_ROOT\r\n");
+    serial_write(b" principal=");
+    serial_write(if agent_child { b"Agent" } else { b"OS_ROOT" });
+    serial_write(b"\r\n");
     #[cfg(northstar_fat16_process_test)]
     {
         serial_write(b"NORTHSTAR_PROCESS_ISOLATION_CHECK parent=");
@@ -5064,7 +5074,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             let slots_before = process_test_slot_snapshot();
             let result = {
                 let kernel = unsafe { kernel_mut() };
-                spawn_fat16_child(kernel, index, frame.rdi, frame.rsi, frame.rdx)
+                spawn_fat16_child(kernel, index, frame.rdi, frame.rsi, frame.rdx, false)
             };
             #[cfg(northstar_fat16_process_test)]
             if let Err(error) = result {
@@ -5084,6 +5094,15 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 Ok(task_id) => task_id.get() as u64,
                 Err(error) => error as u64,
             };
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_PROCESS_SPAWN_AGENT => {
+            let result = {
+                let kernel = unsafe { kernel_mut() };
+                spawn_fat16_child(kernel, index, frame.rdi, frame.rsi, frame.rdx, true)
+            };
+            frame.rax = match result { Ok(task) => task.get() as u64, Err(error) => error as u64 };
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
@@ -5611,11 +5630,11 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let parent = kernel.task_record(parent_id);
     let sibling = kernel.task_record(sibling_id);
     let root = kernel.task_record(ROOT_TASK_ID);
-    let child_ids = [4, 5, 6, 7, 8];
-    let all_reaped = child_ids
-        .into_iter()
-        .all(|raw_id| kernel.lookup_task_id(raw_id).is_none());
-    let all_spawn_audits_root_owned = child_ids.into_iter().all(|raw_id| {
+    let child_ids = [4, 5, 6, 7, 8, 9, 10];
+    let inherited_child_ids = [4, 5, 6, 7, 8];
+    let agent_child_ids = [9, 10];
+    let all_reaped = child_ids.into_iter().all(|raw_id| kernel.lookup_task_id(raw_id).is_none());
+    let all_spawn_audits_root_owned = inherited_child_ids.into_iter().all(|raw_id| {
         (0..kernel.audit_count())
             .filter_map(|index| kernel.audit_record(index))
             .any(|record| {
@@ -5627,6 +5646,24 @@ extern "C" fn kernel_schedule_finished() -> ! {
                     && record.outcome == Outcome::Success
             })
     });
+    let agent_spawn_audits_scoped = agent_child_ids.into_iter().all(|raw_id| {
+        (0..kernel.audit_count()).filter_map(|i| kernel.audit_record(i)).any(|record| {
+            record.operation == Operation::SpawnAgentChildTask && record.actor_task == Some(parent_id)
+                && record.target_task.is_some_and(|task| task.get() == raw_id)
+                && record.target_principal.is_some_and(|principal| principal != ROOT_PRINCIPAL_ID)
+                && record.outcome == Outcome::Success
+        })
+    });
+    let agent_principals_distinct = {
+        let ids: [Option<PrincipalId>; 2] = agent_child_ids.map(|raw_id| {
+            (0..kernel.audit_count()).filter_map(|i| kernel.audit_record(i)).find_map(|record| {
+                (record.operation == Operation::SpawnAgentChildTask
+                    && record.target_task.is_some_and(|task| task.get() == raw_id)
+                    && record.outcome == Outcome::Success).then_some(record.target_principal).flatten()
+            })
+        });
+        ids[0].is_some() && ids[1].is_some() && ids[0] != ids[1]
+    };
     let all_waits_completed = child_ids.into_iter().all(|raw_id| {
         audit_contains(
             kernel,
@@ -5639,7 +5676,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     // With IRQ0 masked the second child exits before the parent resumes.
     let wait_blocked = child_ids.into_iter().all(|raw_id| {
         audit_contains(kernel, Operation::WaitChild, parent_id.get(), Some(raw_id),
-                       Outcome::Blocked) == (raw_id != 5)
+                       Outcome::Blocked) == (raw_id <= 9 && raw_id != 5)
     });
     let all_reap_audits_root_owned = child_ids.into_iter().all(|raw_id| {
         audit_contains(
@@ -5650,7 +5687,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
             Outcome::Success,
         )
     });
-    let normal_child_exits = [4, 5, 6, 8].into_iter().all(|raw_id| {
+    let normal_child_exits = [4, 5, 6, 8, 9, 10].into_iter().all(|raw_id| {
         audit_contains(
             kernel,
             Operation::ExitSelf,
@@ -5661,20 +5698,12 @@ extern "C" fn kernel_schedule_finished() -> ! {
     });
     let fault_child_faulted =
         audit_contains(kernel, Operation::FaultSelf, 7, Some(7), Outcome::Success);
-    let ipc_send_denied = audit_contains(
-        kernel,
-        Operation::SendMessage,
-        10,
-        Some(9),
-        Outcome::Denied,
-    );
-    let ipc_receive_denied = audit_contains(
-        kernel,
-        Operation::ReceiveMessage,
-        9,
-        None,
-        Outcome::Denied,
-    );
+    let root_ipc_denied = audit_contains(kernel, Operation::SendMessage, parent_id.get(), Some(4), Outcome::Denied)
+        && audit_contains(kernel, Operation::ReceiveMessage, parent_id.get(), None, Outcome::Denied);
+    let agent_ipc_send = audit_contains(kernel, Operation::SendMessage, 10, Some(9), Outcome::Success);
+    let agent_ipc_block = audit_contains(kernel, Operation::ReceiveMessage, 9, Some(9), Outcome::Blocked);
+    let agent_ipc_receive = audit_contains(kernel, Operation::ReceiveMessage, 9, Some(10), Outcome::Success);
+    let agent_ipc_delivered = agent_ipc_send && agent_ipc_block && agent_ipc_receive;
     let raw_create_denied = audit_contains(
         kernel,
         Operation::CreateTask,
@@ -5706,6 +5735,10 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && root.is_some_and(|task| task.state == TaskState::Running)
         && all_reaped
         && all_spawn_audits_root_owned
+        && agent_spawn_audits_scoped
+        && agent_principals_distinct
+        && root_ipc_denied
+        && agent_ipc_delivered
         && four_pit::complete()
         && all_waits_completed
         && wait_blocked
@@ -5714,16 +5747,14 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && fault_child_faulted
         && raw_create_denied
         && unrelated_wait_denied
-        && ipc_send_denied
-        && ipc_receive_denied
         && runtime_slots_reused
         && frames_restored
         && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
         && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 3 };
     if all_observed {
-        serial_write(b"NORTHSTAR_PROCESS_IPC_BOUNDARY_OK root_principal_send_denied=1 root_principal_receive_denied=1 no_message_delivered=1\r\n");
-        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8 principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 wait_blocking=4 wait_immediate=1 exit=4 fault=1 reaped=5 frames_restored=1\r\n");
-        serial_write(b"NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slots=4 concurrent_child_slots=2 slot_reuse=1 address_spaces_private=1 fd_tables_private=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 payload=1 sender=1 restricted_principal=1 principals_reaped=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10 principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=2 ipc=send_receive_block_wake root_ipc_denied=2 wait_blocking=5 wait_immediate=2 exit=6 fault=1 reaped=7 frames_restored=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slots=4 concurrent_child_slots=2 agent_ipc_capabilities=least_privilege principal_reap=1 slot_reuse=1 address_spaces_private=1 fd_tables_private=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_PROCESS_FINAL_STATE all_reaped=");
