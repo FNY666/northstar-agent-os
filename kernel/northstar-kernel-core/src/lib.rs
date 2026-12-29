@@ -1662,7 +1662,9 @@ impl Kernel {
                     payload,
                 });
                 self.mailboxes[target_slot].len += 1;
-                if target.state == TaskState::Blocked && self.sleep_deadlines[target_slot].is_none()
+                if target.state == TaskState::Blocked
+                    && self.sleep_deadlines[target_slot].is_none()
+                    && self.waiting_for_child[target_slot].is_none()
                 {
                     target.state = TaskState::Ready;
                     self.tasks[target_slot] = Some(target);
@@ -4430,6 +4432,45 @@ mod tests {
             dispatch_root(&mut kernel, Syscall::ReapTask { task_id: child }),
             Ok(KernelReply::TaskReaped(child))
         );
+    }
+
+    #[test]
+    fn ipc_send_does_not_interrupt_parent_waiting_for_child() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let child = match kernel.dispatch(
+            SyscallContext::from_kernel_current_task(parent),
+            Syscall::SpawnChildTask { job_id: 901, run_id: 902, session_id: 903 },
+        ).unwrap() {
+            KernelReply::TaskCreated(task) => task,
+            other => panic!("unexpected child spawn: {other:?}"),
+        };
+        let sender = create_running_task(&mut kernel, TaskClass::Agent, 901, 902, 903);
+        assert_eq!(
+            kernel.dispatch(SyscallContext::from_kernel_current_task(parent), Syscall::WaitChild { task_id: child }),
+            Ok(KernelReply::TaskBlocked(parent)),
+        );
+        assert_eq!(
+            kernel.dispatch(SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage { target_task: parent, payload: 0x55 }),
+            Ok(KernelReply::MessageSent { recipient: parent, sequence: 1 }),
+        );
+        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Blocked,
+            "an unrelated IPC event must not complete a child wait");
+        assert_eq!(kernel.task_record(child).unwrap().state, TaskState::Ready);
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: child }).unwrap();
+        assert_eq!(kernel.dispatch(SyscallContext::from_kernel_current_task(child),
+            Syscall::ExitSelf { exit_code: 7 }), Ok(KernelReply::TaskExited(child)));
+        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Ready);
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        assert!(matches!(kernel.dispatch(SyscallContext::from_kernel_current_task(parent),
+            Syscall::WaitChild { task_id: child }), Ok(KernelReply::Task(TaskRecord { exit_code: Some(7), .. }))));
+        assert_eq!(kernel.mailboxes[kernel.task_slot(parent).unwrap()].len, 1);
+        assert_eq!(kernel.dispatch(SyscallContext::from_kernel_current_task(parent),
+            Syscall::ReapChild { task_id: child }), Ok(KernelReply::TaskReaped(child)));
+        assert_eq!(kernel.dispatch(SyscallContext::from_kernel_current_task(sender),
+            Syscall::ExitSelf { exit_code: 0 }), Ok(KernelReply::TaskExited(sender)));
+        assert_eq!(dispatch_root(&mut kernel, Syscall::ReapTask { task_id: sender }), Ok(KernelReply::TaskReaped(sender)));
     }
 
     #[test]
