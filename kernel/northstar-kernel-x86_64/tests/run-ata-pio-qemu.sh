@@ -92,8 +92,8 @@ NORTHSTAR_ATA_NO_DEVICE_OK probe=bounded_absent_status
 NORTHSTAR_ATA_PIO_TEST_OK phase=no_device'
       ;;
     device_error)
-      required='NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio addressing=lba28 sectors=32768 sector_bytes=512
-NORTHSTAR_ATA_DEVICE_ERROR_OK reason=invalid_command
+      required='NORTHSTAR_ATA_DEVICE_READY bus=primary_master protocol=pio addressing=lba28 sectors=32768
+NORTHSTAR_ATA_DEVICE_ERROR_OK reason=invalid_command status=0x0000000000000041 error=0x0000000000000004 command_rejected=1
 NORTHSTAR_ATA_PIO_TEST_OK phase=device_error'
       ;;
   esac
@@ -107,6 +107,10 @@ NORTHSTAR_ATA_PIO_TEST_OK phase=device_error'
     echo "kernel reported an ATA test invariant failure in phase $phase" >&2
     exit 1
   fi
+  if grep -Eq 'NORTHSTAR_ATA_ERROR .*reason=timeout' "$serial"; then
+    echo "successful ATA phase $phase emitted an unexpected timeout diagnostic" >&2
+    exit 1
+  fi
   echo "QEMU ATA PIO phase $phase passed"
 }
 
@@ -117,3 +121,4 @@ run_case no_device none
 run_case device_error rw
 
 echo "Real QEMU primary-master ATA PIO LBA28 write/read, cold-restart persistence, range, absent-device and device-error tests passed"
+echo "NORTHSTAR_ATA_DIAGNOSTICS_OK successful_phases_timeout_errors=0 device_error_status=1 device_error_register=1"
