@@ -1591,11 +1591,18 @@ fn report_ata_failure(operation: &[u8], lba: u32, sectors: usize, result: &Resul
         serial_write_u32(sectors as u32);
         serial_write(b" reason=");
         serial_write(error.as_str().as_bytes());
-        if let AtaError::Timeout { phase, last_status } = error {
+        if let AtaError::Timeout {
+            phase,
+            last_status,
+            last_error,
+        } = error
+        {
             serial_write(b" phase=");
             serial_write(phase.as_str().as_bytes());
             serial_write(b" last_status=");
             serial_write_hex(*last_status as u64);
+            serial_write(b" last_error=");
+            serial_write_hex(*last_error as u64);
         }
         serial_write(b"\r\n");
     }
@@ -6487,11 +6494,18 @@ fn initialize_ata_primary_master() -> Result<DeviceInfo, AtaError> {
             } else {
                 serial_write(b"NORTHSTAR_ATA_DEVICE_UNAVAILABLE reason=");
                 serial_write(error.as_str().as_bytes());
-                if let AtaError::Timeout { phase, last_status } = error {
+                if let AtaError::Timeout {
+                    phase,
+                    last_status,
+                    last_error,
+                } = error
+                {
                     serial_write(b" phase=");
                     serial_write(phase.as_str().as_bytes());
                     serial_write(b" last_status=");
                     serial_write_hex(last_status as u64);
+                    serial_write(b" last_error=");
+                    serial_write_hex(last_error as u64);
                 }
                 if let AtaError::DeviceError { status, error } = error {
                     serial_write(b" status=");

@@ -78,7 +78,11 @@ pub(crate) enum StatusCondition {
 pub(crate) enum AtaError {
     NotInitialized,
     NoDevice,
-    Timeout { phase: WaitPhase, last_status: u8 },
+    Timeout {
+        phase: WaitPhase,
+        last_status: u8,
+        last_error: u8,
+    },
     DeviceError { status: u8, error: u8 },
     DeviceFault { status: u8 },
     Lba28Range,
@@ -254,7 +258,11 @@ pub(crate) fn wait_status_with(
         }
         spin_loop();
     }
-    Err(AtaError::Timeout { phase, last_status })
+    Err(AtaError::Timeout {
+        phase,
+        last_status,
+        last_error: read_error(),
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -609,6 +617,7 @@ mod tests {
             Err(AtaError::Timeout {
                 phase: WaitPhase::FlushComplete,
                 last_status: 0x80,
+                last_error: 0,
             })
         );
         assert_eq!(polls, MAX_STATUS_POLLS);

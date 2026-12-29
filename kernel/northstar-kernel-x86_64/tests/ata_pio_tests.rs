@@ -14,6 +14,7 @@ fn status_wait_poll_budget_is_bounded() {
         Err(ata_pio::AtaError::Timeout {
             phase: ata_pio::WaitPhase::WriteData,
             last_status: 0x40,
+            last_error: 0,
         })
     );
     assert_eq!(polls, ata_pio::MAX_STATUS_POLLS);
