@@ -220,6 +220,51 @@ user_entry:
     jne user_a_unexpected_return
     movq %rax, %r13
 
+    /* Positional write creates the first 17 bytes without moving fd 1. */
+    movq $33, %rax
+    movq %r13, %rdi
+    leaq write_text(%rip), %rsi
+    movq $17, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $17, %rax
+    jne user_a_unexpected_return
+    movq $31, %rax
+    movq %r13, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $17, user_stat(%rip)
+    jne user_a_unexpected_return
+    cmpq $0, user_stat+8(%rip)
+    jne user_a_unexpected_return
+    movq $33, %rax
+    movq %r13, %rdi
+    leaq write_text(%rip), %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-38, %rax
+    jne user_a_unexpected_return
+    movq $33, %rax
+    movq %r13, %rdi
+    movabsq $0x40002000, %rsi
+    movq $1, %rdx
+    movq $17, %rcx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $58, %rdi
+    int $0x80
+    movq $30, %rax
+    movq %r13, %rdi
+    movq $17, %rsi
+    int $0x80
+    cmpq $17, %rax
+    jne user_a_unexpected_return
+
     /* Exclusive create must reject duplicates without consuming another fd. */
     movq $19, %rax
     leaq write_path(%rip), %rdi
@@ -248,13 +293,6 @@ user_entry:
     movq $4097, %rdx
     int $0x80
     cmpq $-7, %rax
-    jne user_a_unexpected_return
-    movq $18, %rax
-    movq %r13, %rdi
-    leaq write_text(%rip), %rsi
-    movq $17, %rdx
-    int $0x80
-    cmpq $17, %rax
     jne user_a_unexpected_return
     movq $18, %rax
     movq %r13, %rdi

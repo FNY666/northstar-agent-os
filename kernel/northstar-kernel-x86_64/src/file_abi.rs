@@ -88,6 +88,22 @@ impl FileTable {
         Ok(())
     }
 
+    pub fn complete_positional_write(
+        &mut self,
+        descriptor: u64,
+        file: File,
+    ) -> Result<(), TableError> {
+        let index = descriptor_index(descriptor)?;
+        let entry = self.entries[index]
+            .as_mut()
+            .ok_or(TableError::BadDescriptor)?;
+        if !entry.writable {
+            return Err(TableError::NotWritable);
+        }
+        entry.file = file;
+        Ok(())
+    }
+
     pub fn close(&mut self, descriptor: u64) -> Result<(), TableError> {
         let index = descriptor_index(descriptor)?;
         self.entries[index]
