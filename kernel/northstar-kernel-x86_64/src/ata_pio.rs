@@ -240,6 +240,18 @@ pub(crate) fn wait_status_with(
             return Err(AtaError::NoDevice);
         }
         if status & STATUS_BSY != 0 {
+            // A controller that remains busy must still be bounded by the
+            // monotonic deadline. Checking only after this branch would make
+            // the PIT deadline unreachable for a permanently-BSY device.
+            #[cfg(all(target_arch = "x86_64", not(test)))]
+            if crate::monotonic_timer_ticks().wrapping_sub(start_tick) >= ATA_TIMEOUT_TICKS {
+                return Err(AtaError::Timeout {
+                    phase,
+                    last_status,
+                    last_error: read_error(),
+                    polls: iteration.saturating_add(1) as u32,
+                });
+            }
             spin_loop();
             continue;
         }
