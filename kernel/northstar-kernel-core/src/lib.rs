@@ -230,6 +230,10 @@ pub enum Syscall {
     ReapTask {
         task_id: TaskId,
     },
+    /// Reap only a terminal child owned by the calling task.
+    ReapChild {
+        task_id: TaskId,
+    },
     WaitChild {
         task_id: TaskId,
     },
@@ -375,6 +379,7 @@ pub enum Operation {
     ChargeBudget,
     QueryContract,
     SpawnAgentChildTask,
+    ReapChild,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -930,6 +935,7 @@ impl Kernel {
             Syscall::InspectTask { task_id } => (Operation::InspectTask, Some(task_id)),
             Syscall::TerminateTask { task_id, .. } => (Operation::TerminateTask, Some(task_id)),
             Syscall::ReapTask { task_id } => (Operation::ReapTask, Some(task_id)),
+            Syscall::ReapChild { task_id } => (Operation::ReapChild, Some(task_id)),
             Syscall::WaitChild { task_id } => (Operation::WaitChild, Some(task_id)),
             Syscall::ExitSelf { .. } => (Operation::ExitSelf, None),
             Syscall::YieldSelf => (Operation::YieldSelf, None),
@@ -953,6 +959,48 @@ impl Kernel {
             Syscall::ChargeBudget { .. } => (Operation::ChargeBudget, None),
             Syscall::QueryContract => (Operation::QueryContract, None),
         }
+    }
+
+    fn reap_terminal_task(&mut self, task_id: TaskId) -> Result<KernelReply, KernelError> {
+        if task_id == ROOT_TASK_ID {
+            return Err(KernelError::RootProtected);
+        }
+        let target_slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+        let target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
+        if !matches!(
+            target.state,
+            TaskState::Exited | TaskState::Terminated | TaskState::Faulted
+        ) {
+            return Err(KernelError::InvalidTaskState);
+        }
+        self.agent_contract.clear_task(target_slot, task_id);
+        let principal_is_shared = self
+            .tasks
+            .iter()
+            .flatten()
+            .any(|task| task.id != task_id && task.principal_id == target.principal_id);
+        let principal_slot = if principal_is_shared {
+            None
+        } else {
+            Some(
+                self.principals
+                    .iter()
+                    .position(|record| {
+                        record.is_some_and(|record| record.id == target.principal_id)
+                    })
+                    .ok_or(KernelError::InvalidCaller)?,
+            )
+        };
+        self.tasks[target_slot] = None;
+        if let Some(principal_slot) = principal_slot {
+            self.principals[principal_slot] = None;
+            self.principal_count -= 1;
+        }
+        self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
+        self.sleep_deadlines[target_slot] = None;
+        self.waiting_for_child[target_slot] = None;
+        self.task_count -= 1;
+        Ok(KernelReply::TaskReaped(task_id))
     }
 
     fn apply(&mut self, caller_task_id: TaskId, call: Syscall) -> Result<KernelReply, KernelError> {
@@ -1431,45 +1479,18 @@ impl Kernel {
                 if !principal.capabilities.contains(Capabilities::TASK_REAP_ANY) {
                     return Err(KernelError::PermissionDenied);
                 }
-                if task_id == ROOT_TASK_ID {
-                    return Err(KernelError::RootProtected);
+                self.reap_terminal_task(task_id)
+            }
+            Syscall::ReapChild { task_id } => {
+                if caller_task_id == ROOT_TASK_ID || caller.state != TaskState::Running {
+                    return Err(KernelError::PermissionDenied);
                 }
                 let target_slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
                 let target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
-                if !matches!(
-                    target.state,
-                    TaskState::Exited | TaskState::Terminated | TaskState::Faulted
-                ) {
-                    return Err(KernelError::InvalidTaskState);
+                if target.parent_task != Some(caller_task_id) {
+                    return Err(KernelError::PermissionDenied);
                 }
-                self.agent_contract.clear_task(target_slot, task_id);
-                let principal_is_shared = self
-                    .tasks
-                    .iter()
-                    .flatten()
-                    .any(|task| task.id != task_id && task.principal_id == target.principal_id);
-                let principal_slot = if principal_is_shared {
-                    None
-                } else {
-                    Some(
-                        self.principals
-                            .iter()
-                            .position(|record| {
-                                record.is_some_and(|record| record.id == target.principal_id)
-                            })
-                            .ok_or(KernelError::InvalidCaller)?,
-                    )
-                };
-                self.tasks[target_slot] = None;
-                if let Some(principal_slot) = principal_slot {
-                    self.principals[principal_slot] = None;
-                    self.principal_count -= 1;
-                }
-                self.mailboxes[target_slot] = EMPTY_IPC_MAILBOX;
-                self.sleep_deadlines[target_slot] = None;
-                self.waiting_for_child[target_slot] = None;
-                self.task_count -= 1;
-                Ok(KernelReply::TaskReaped(task_id))
+                self.reap_terminal_task(task_id)
             }
             Syscall::WaitChild { task_id } => {
                 if caller_task_id == ROOT_TASK_ID || caller.state != TaskState::Running {
@@ -4172,6 +4193,20 @@ mod tests {
         );
         assert_eq!(
             kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::ReapChild { task_id: receiver },
+            ),
+            Err(KernelError::PermissionDenied),
+        );
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::ReapChild { task_id: receiver },
+            ),
+            Err(KernelError::InvalidTaskState),
+        );
+        assert_eq!(
+            kernel.dispatch(
                 SyscallContext::from_kernel_current_task(receiver),
                 Syscall::ExitSelf { exit_code: 0 },
             ),
@@ -4184,14 +4219,36 @@ mod tests {
             ),
             Ok(KernelReply::TaskExited(sender)),
         );
+        let parent_principal_id = kernel.task_record(parent).unwrap().principal_id;
+        let parent_principal_slot = kernel
+            .principals
+            .iter()
+            .position(|principal| {
+                principal.is_some_and(|principal| principal.id == parent_principal_id)
+            })
+            .unwrap();
+        let mut parent_principal = kernel.principals[parent_principal_slot].unwrap();
+        parent_principal.capabilities = Capabilities::NON_ROOT;
+        kernel.principals[parent_principal_slot] = Some(parent_principal);
         assert_eq!(
-            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: receiver }),
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::ReapChild { task_id: receiver },
+            ),
             Ok(KernelReply::TaskReaped(receiver))
         );
         assert_eq!(
-            dispatch_root(&mut kernel, Syscall::ReapTask { task_id: sender }),
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::ReapChild { task_id: sender },
+            ),
             Ok(KernelReply::TaskReaped(sender))
         );
+        let scoped_reap = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        assert_eq!(scoped_reap.actor_task, Some(parent));
+        assert_eq!(scoped_reap.target_task, Some(sender));
+        assert_eq!(scoped_reap.operation, Operation::ReapChild);
+        assert_eq!(scoped_reap.outcome, Outcome::Success);
         assert_eq!(
             kernel.principal_count, 1,
             "per-child Agent principals are reclaimed"
@@ -4209,14 +4266,19 @@ mod tests {
     fn scoped_agent_children_share_ipc_across_jobs_but_not_runs_or_sessions() {
         let mut kernel = Kernel::boot();
         let parent = create_running_root_service(&mut kernel);
-        let spawn = |kernel: &mut Kernel, job_id, run_id, session_id| {
-            match kernel.dispatch(
+        let spawn = |kernel: &mut Kernel, job_id, run_id, session_id| match kernel
+            .dispatch(
                 SyscallContext::from_kernel_current_task(parent),
-                Syscall::SpawnAgentChildTask { job_id, run_id, session_id },
-            ).unwrap() {
-                KernelReply::TaskCreated(task) => task,
-                other => panic!("unexpected Agent spawn reply: {other:?}"),
-            }
+                Syscall::SpawnAgentChildTask {
+                    job_id,
+                    run_id,
+                    session_id,
+                },
+            )
+            .unwrap()
+        {
+            KernelReply::TaskCreated(task) => task,
+            other => panic!("unexpected Agent spawn reply: {other:?}"),
         };
         let sender = spawn(&mut kernel, 1, 10, 20);
         let wrong_job = spawn(&mut kernel, 2, 10, 20);
@@ -4228,18 +4290,30 @@ mod tests {
         assert_eq!(
             kernel.dispatch(
                 SyscallContext::from_kernel_current_task(sender),
-                Syscall::SendMessage { target_task: wrong_job, payload: 0xabc },
+                Syscall::SendMessage {
+                    target_task: wrong_job,
+                    payload: 0xabc
+                },
             ),
-            Ok(KernelReply::MessageSent { recipient: wrong_job, sequence: 1 }),
+            Ok(KernelReply::MessageSent {
+                recipient: wrong_job,
+                sequence: 1
+            }),
         );
         let job_scoped = kernel.audit_record(kernel.audit_count() - 1).unwrap();
         assert_eq!(job_scoped.outcome, Outcome::Success);
-        assert_eq!(kernel.mailboxes[kernel.task_slot(wrong_job).unwrap()].len, 1);
+        assert_eq!(
+            kernel.mailboxes[kernel.task_slot(wrong_job).unwrap()].len,
+            1
+        );
         for target in [wrong_run, wrong_session] {
             assert_eq!(
                 kernel.dispatch(
                     SyscallContext::from_kernel_current_task(sender),
-                    Syscall::SendMessage { target_task: target, payload: 0xabc },
+                    Syscall::SendMessage {
+                        target_task: target,
+                        payload: 0xabc
+                    },
                 ),
                 Err(KernelError::PermissionDenied),
             );
@@ -4249,7 +4323,10 @@ mod tests {
             assert_eq!(denied.operation, Operation::SendMessage);
             assert_eq!(denied.outcome, Outcome::Denied);
             let slot = kernel.task_slot(target).unwrap();
-            assert_eq!(kernel.mailboxes[slot].len, 0, "denied IPC leaves no message");
+            assert_eq!(
+                kernel.mailboxes[slot].len, 0,
+                "denied IPC leaves no message"
+            );
         }
         for task in [sender, wrong_job, wrong_run, wrong_session] {
             assert_eq!(

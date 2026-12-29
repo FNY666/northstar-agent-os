@@ -5156,9 +5156,10 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     }
                     let reaped = {
                         let kernel = unsafe { kernel_mut() };
-                        root_dispatch(
+                        dispatch_from_trap(
                             kernel,
-                            Syscall::ReapTask {
+                            task_id,
+                            Syscall::ReapChild {
                                 task_id: child_record.id,
                             },
                         )
@@ -5678,14 +5679,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
         audit_contains(kernel, Operation::WaitChild, parent_id.get(), Some(raw_id),
                        Outcome::Blocked) == (raw_id <= 9 && raw_id != 5)
     });
-    let all_reap_audits_root_owned = child_ids.into_iter().all(|raw_id| {
-        audit_contains(
-            kernel,
-            Operation::ReapTask,
-            ROOT_TASK_ID.get(),
-            Some(raw_id),
-            Outcome::Success,
-        )
+    let all_reap_audits_parent_scoped = child_ids.into_iter().all(|raw_id| {
+        audit_contains(kernel, Operation::ReapChild, parent_id.get(), Some(raw_id), Outcome::Success)
     });
     let normal_child_exits = [4, 5, 6, 8, 9, 10].into_iter().all(|raw_id| {
         audit_contains(
@@ -5742,7 +5737,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && four_pit::complete()
         && all_waits_completed
         && wait_blocked
-        && all_reap_audits_root_owned
+        && all_reap_audits_parent_scoped
         && normal_child_exits
         && fault_child_faulted
         && raw_create_denied
@@ -5753,7 +5748,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 3 };
     if all_observed {
         serial_write(b"NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 payload=1 sender=1 restricted_principal=1 principals_reaped=1\r\n");
-        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10 principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=2 ipc=send_receive_block_wake root_ipc_denied=2 wait_blocking=5 wait_immediate=2 exit=6 fault=1 reaped=7 frames_restored=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10 principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=2 ipc=send_receive_block_wake root_ipc_denied=2 wait_blocking=5 wait_immediate=2 exit=6 fault=1 root_reaped=0 parent_reaped=7 frames_restored=1\r\n");
         serial_write(b"NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slots=4 concurrent_child_slots=2 agent_ipc_capabilities=least_privilege principal_reap=1 slot_reuse=1 address_spaces_private=1 fd_tables_private=1\r\n");
         exit_qemu(0x10);
     }
@@ -5771,8 +5766,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     } else {
         b'0'
     });
-    serial_write(b" reap_audits=");
-    serial_write_byte(if all_reap_audits_root_owned {
+    serial_write(b" parent_reaps=");
+    serial_write_byte(if all_reap_audits_parent_scoped {
         b'1'
     } else {
         b'0'
