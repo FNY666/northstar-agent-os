@@ -196,14 +196,14 @@ user_entry:
     cmpq $28, %rax
     jne process_test_fail
 
-    movq $30, %rax
+    movq $35, %rax
     leaq child_path(%rip), %rdi
     leaq ipc_recv_argument(%rip), %rsi
     movq $2, %rdx
     int $0x80
     cmpq $9, %rax
     jne process_test_fail
-    movq $30, %rax
+    movq $35, %rax
     leaq child_path(%rip), %rdi
     leaq ipc_send_argument(%rip), %rsi
     movq $2, %rdx

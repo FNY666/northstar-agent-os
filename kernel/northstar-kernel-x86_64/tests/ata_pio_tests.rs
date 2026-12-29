@@ -8,17 +8,49 @@ mod host_wait;
 #[test]
 fn status_wait_poll_budget_is_bounded() {
     let mut polls = 0;
-    let result = ata_pio::wait_status_with(|| { polls += 1; 0x40 }, || 0, ata_pio::WaitPhase::WriteData, ata_pio::StatusCondition::DataRequest);
-    assert_eq!(result, Err(ata_pio::AtaError::Timeout(ata_pio::WaitPhase::WriteData)));
+    let mut error_reads = 0;
+    let result = ata_pio::wait_status_with(
+        || {
+            polls += 1;
+            0x40
+        },
+        || {
+            error_reads += 1;
+            0x5a
+        },
+        ata_pio::WaitPhase::WriteData,
+        ata_pio::StatusCondition::DataRequest,
+    );
+    assert_eq!(
+        result,
+        Err(ata_pio::AtaError::Timeout {
+            phase: ata_pio::WaitPhase::WriteData,
+            last_status: 0x40,
+            last_error: 0x5a,
+            polls: ata_pio::MAX_STATUS_POLLS as u32,
+        })
+    );
     assert_eq!(polls, ata_pio::MAX_STATUS_POLLS);
+    assert_eq!(error_reads, 1);
 }
 
 #[test]
 fn device_errors_are_returned_before_timeout() {
     let start = std::time::Instant::now();
-    let error = ata_pio::wait_status_with(|| 0x41, || 0x84, ata_pio::WaitPhase::WriteComplete, ata_pio::StatusCondition::CommandComplete).unwrap_err();
+    let mut error_reads = 0;
+    let error = ata_pio::wait_status_with(
+        || 0x41,
+        || {
+            error_reads += 1;
+            0x84
+        },
+        ata_pio::WaitPhase::WriteComplete,
+        ata_pio::StatusCondition::CommandComplete,
+    )
+    .unwrap_err();
     assert!(start.elapsed().as_secs() < 2);
     assert_eq!(error, ata_pio::AtaError::DeviceError { status: 0x41, error: 0x84 });
+    assert_eq!(error_reads, 1);
 }
 
 #[test]

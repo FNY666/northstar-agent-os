@@ -141,7 +141,7 @@ const SYS_PROCESS_SPAWN: u64 = 13;
 #[cfg(northstar_fat16_boot)]
 const SYS_PROCESS_WAIT: u64 = 14;
 #[cfg(northstar_fat16_boot)]
-const SYS_PROCESS_SPAWN_AGENT: u64 = 30;
+const SYS_PROCESS_SPAWN_AGENT: u64 = 35;
 #[cfg(northstar_fat16_boot)]
 const SYS_TTY_READ_LINE: u64 = 15;
 #[cfg(northstar_fat16_boot)]
@@ -152,6 +152,16 @@ const SYS_FS_LIST: u64 = 17;
 const SYS_FS_WRITE: u64 = 18;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_CREATE: u64 = 19;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_SEEK: u64 = 30;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_STAT: u64 = 31;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_PREAD: u64 = 32;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_PWRITE: u64 = 33;
+#[cfg(northstar_fat16_boot)]
+const SYS_FS_OPEN_WRITABLE: u64 = 34;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
@@ -394,6 +404,18 @@ static mut OBSERVED_IPC_WAKE: bool = false;
 static mut OBSERVED_FS_USER_READ: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_USER_WRITE: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_SEEK: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_STAT: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_PREAD: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_PWRITE: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_LIST: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_OPEN_WRITABLE: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_COLD_BOOT_READBACK: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
@@ -984,6 +1006,10 @@ fn current_index() -> usize {
 
 fn current_id() -> u32 {
     unsafe { addr_of!(CURRENT_TASK_ID).read() }
+}
+
+pub(crate) fn monotonic_timer_ticks() -> u32 {
+    unsafe { addr_of!(OBSERVED_TIMER_TICKS).read() }
 }
 
 fn set_tss_rsp0(stack_top: u64) {
@@ -1597,6 +1623,22 @@ fn report_ata_failure(operation: &[u8], lba: u32, sectors: usize, result: &Resul
         serial_write_u32(sectors as u32);
         serial_write(b" reason=");
         serial_write(error.as_str().as_bytes());
+        if let AtaError::Timeout {
+            phase,
+            last_status,
+            last_error,
+            polls,
+        } = error
+        {
+            serial_write(b" phase=");
+            serial_write(phase.as_str().as_bytes());
+            serial_write(b" last_status=");
+            serial_write_hex(*last_status as u64);
+            serial_write(b" last_error=");
+            serial_write_hex(*last_error as u64);
+            serial_write(b" polls=");
+            serial_write_u32(*polls);
+        }
         serial_write(b"\r\n");
     }
 }
@@ -1958,7 +2000,7 @@ fn file_table_error_code(error: TableError) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
-fn handle_fs_open(index: usize, address: u64) -> i64 {
+fn handle_fs_open(index: usize, address: u64, writable: bool) -> i64 {
     let mut runtime = unsafe { addr_of!(RUNTIME_TASKS[index]).read() };
     if runtime.task_id.get() != current_id() {
         return ABI_BAD_DESCRIPTOR;
@@ -1989,7 +2031,7 @@ fn handle_fs_open(index: usize, address: u64) -> i64 {
         Ok(file) => file,
         Err(error) => return fat16_error_code(error),
     };
-    match runtime.file_table.open(file, false) {
+    match runtime.file_table.open(file, writable) {
         Ok(descriptor) => {
             unsafe {
                 addr_of_mut!(RUNTIME_TASKS)
@@ -2206,6 +2248,84 @@ fn handle_fs_write(index: usize, descriptor: u64, address: u64, requested: u64) 
 }
 
 #[cfg(northstar_fat16_boot)]
+fn handle_fs_pwrite(
+    index: usize,
+    descriptor: u64,
+    address: u64,
+    requested: u64,
+    offset: u64,
+) -> i64 {
+    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS[index]).read() };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let descriptor_entry = match runtime.file_table.get(descriptor) {
+        Ok(entry) => entry,
+        Err(error) => return file_table_error_code(error),
+    };
+    if !descriptor_entry.writable {
+        return ABI_NOT_WRITABLE;
+    }
+    let count = match file_abi::checked_write_count(requested) {
+        Ok(count) => count,
+        Err(error) => return file_table_error_code(error),
+    };
+    let Ok(offset) = usize::try_from(offset) else {
+        return ABI_INVALID_ARGUMENT;
+    };
+    if count == 0 {
+        return 0;
+    }
+    if !user_range_is_accessible(index, address, count, false) {
+        return ABI_BAD_ADDRESS;
+    }
+    let scratch = unsafe { &mut *addr_of_mut!(FAT16_WRITE_SCRATCH) };
+    if !copy_from_user(index, address, &mut scratch[..count]) {
+        return ABI_BAD_ADDRESS;
+    }
+    if offset.checked_add(count).is_none_or(|end| end > fat16::MAX_FILE_BYTES) {
+        return ABI_FILE_TOO_LARGE;
+    }
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let _guard = FatFsGuard::acquire();
+    let metadata_scratch = unsafe { &mut *addr_of_mut!(FAT16_READ_SCRATCH) };
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let mut file = descriptor_entry.file;
+    let amount = match volume.write_file_at_with_scratch(
+        &mut device,
+        &mut file,
+        offset,
+        &scratch[..count],
+        metadata_scratch,
+    ) {
+        Ok(amount) => amount,
+        Err(error) => return fat16_error_code(error),
+    };
+    if runtime
+        .file_table
+        .complete_positional_write(descriptor, file)
+        .is_err()
+    {
+        return ABI_IO_ERROR;
+    }
+    unsafe {
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(index)
+            .write(runtime);
+    }
+    amount as i64
+}
+
+#[cfg(northstar_fat16_boot)]
 fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
     let mut runtime = unsafe { addr_of!(RUNTIME_TASKS[index]).read() };
     if runtime.task_id.get() != current_id() {
@@ -2223,6 +2343,106 @@ fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
         }
         Err(error) => file_table_error_code(error),
     }
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_seek(index: usize, descriptor: u64, requested: u64) -> i64 {
+    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS[index]).read() };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let Ok(offset) = usize::try_from(requested) else {
+        return ABI_INVALID_ARGUMENT;
+    };
+    if let Err(error) = runtime.file_table.set_offset(descriptor, offset) {
+        return file_table_error_code(error);
+    }
+    unsafe {
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(index)
+            .write(runtime);
+    }
+    offset as i64
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_stat(index: usize, descriptor: u64, address: u64) -> i64 {
+    let runtime = unsafe { addr_of!(RUNTIME_TASKS[index]).read() };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let entry = match runtime.file_table.get(descriptor) {
+        Ok(entry) => entry,
+        Err(error) => return file_table_error_code(error),
+    };
+    let mut encoded = [0u8; 24];
+    encoded[0..8].copy_from_slice(&(entry.file.len() as u64).to_le_bytes());
+    encoded[8..16].copy_from_slice(&(entry.offset as u64).to_le_bytes());
+    encoded[16..24].copy_from_slice(&(entry.writable as u64).to_le_bytes());
+    if !copy_to_user(index, address, &encoded) {
+        return ABI_BAD_ADDRESS;
+    }
+    0
+}
+
+#[cfg(northstar_fat16_boot)]
+fn handle_fs_pread(
+    index: usize,
+    descriptor: u64,
+    address: u64,
+    requested: u64,
+    offset: u64,
+) -> i64 {
+    let runtime = unsafe { addr_of!(RUNTIME_TASKS[index]).read() };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let descriptor_entry = match runtime.file_table.get(descriptor) {
+        Ok(entry) => entry,
+        Err(error) => return file_table_error_code(error),
+    };
+    if descriptor_entry.writable {
+        return ABI_NOT_WRITABLE;
+    }
+    let count = match file_abi::checked_read_count(requested) {
+        Ok(count) => count,
+        Err(error) => return file_table_error_code(error),
+    };
+    let Ok(offset) = usize::try_from(offset) else {
+        return ABI_INVALID_ARGUMENT;
+    };
+    if count == 0 {
+        return 0;
+    }
+    if !user_range_is_accessible(index, address, count, true) {
+        return ABI_BAD_ADDRESS;
+    }
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let _guard = FatFsGuard::acquire();
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let scratch = unsafe { &mut *addr_of_mut!(FAT16_READ_SCRATCH) };
+    let amount = match volume.read_file_at(
+        &mut device,
+        descriptor_entry.file,
+        offset,
+        &mut scratch[..count],
+    ) {
+        Ok(amount) => amount,
+        Err(error) => return fat16_error_code(error),
+    };
+    if !copy_to_user(index, address, &scratch[..amount]) {
+        return ABI_BAD_ADDRESS;
+    }
+    amount as i64
 }
 
 #[cfg(northstar_fat16_boot)]
@@ -3517,13 +3737,7 @@ mod four_pit {
         unsafe {
             match marker {
                 90 if ARMED & bit == 0 => {
-                    serial_write(b"DBG90 slot="); serial_write_u32(slot as u32); serial_write(b"\r\n");
                     ARMED |= bit;
-                    // Channel 0 was programmed at boot. Start only after both
-                    // children exist and the capacity refusal was observed.
-                    if slot == 0 {
-                        port_out(0x21, 0xfe);
-                    }
                     0
                 }
                 91 => (TURNS == 8) as i64,
@@ -3537,6 +3751,12 @@ mod four_pit {
                 _ => -1,
             }
         }
+    }
+
+    // IRQ0 stays enabled for ATA deadlines. Only preempt between the
+    // parent's first report and the eighth measured context switch.
+    pub(super) fn preempting() -> bool {
+        unsafe { ARMED & 1 != 0 && TURNS < 8 }
     }
 
     pub(super) fn switched(from: usize, to: usize) {
@@ -3555,10 +3775,7 @@ mod four_pit {
             serial_write(b" to=");
             serial_write_u32(to as u32);
             serial_write(b"\r\n");
-            if TURNS == 8 {
-                // Return to parent; retain deterministic wait/reap coverage.
-                port_out(0x21, 0xff);
-            }
+
         }
     }
 
@@ -3645,6 +3862,60 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (0, 51) => {
             unsafe { addr_of_mut!(OBSERVED_FS_USER_READ).write(true) };
             serial_write(b"NORTHSTAR_FS_USER_READ_OK task=2 file=PROBE.TXT bytes=40 eof=1 descriptor_close=1 bounds=1 errors=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 55) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_SEEK).write(true) };
+            serial_write(b"NORTHSTAR_FS_SEEK_OK task=2 fd=0 offset=0 reread=40 bounded=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 56) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_STAT).write(true) };
+            serial_write(b"NORTHSTAR_FS_STAT_OK task=2 fd=0 size=40 offset=0 writable=0 invalid_fd=1 bad_address=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 57) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_PREAD).write(true) };
+            serial_write(b"NORTHSTAR_FS_PREAD_OK task=2 fd=0 offset=0 bytes=7 preserved_offset=7 invalid_fd=1 bad_address=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 58) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_PWRITE).write(true) };
+            serial_write(b"NORTHSTAR_FS_PWRITE_OK task=2 fd=1 offset=0 bytes=17 preserved_offset=0 invalid_offset=1 bad_address=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 59) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_LIST).write(true) };
+            serial_write(b"NORTHSTAR_FS_LIST_OK task=2 entries=2 init=1 probe=1 bad_address=1 oversized=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 60) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_LIST).write(true) };
+            serial_write(b"NORTHSTAR_FS_LIST_OK task=2 entries=3 init=1 probe=1 new=1 bad_address=1 oversized=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 61) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_OPEN_WRITABLE).write(true) };
+            serial_write(b"NORTHSTAR_FS_OPEN_WRITABLE_OK task=2 fd=1 writable=1 persisted=1 bad_address=1 invalid_path=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 62) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_OPEN_WRITABLE).write(true) };
+            serial_write(b"NORTHSTAR_FS_OPEN_WRITABLE_APPEND_OK task=2 fd=1 seek=40 bytes=1 persisted=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 63) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_OPEN_WRITABLE).write(true) };
+            serial_write(b"NORTHSTAR_FS_OPEN_WRITABLE_COLD_OK task=2 fd=1 writable=1 append_persisted=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -4309,6 +4580,27 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if host_wait::suppress_timer_reschedule() {
         return frame_ptr;
     }
+    if !unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() } && current_id() == ROOT_TASK_ID.get() {
+        // ATA/FAT16 host waits may admit IRQ0 while the kernel command lock
+        // keeps the interrupted frame at CPL0. Do not run the scheduler from
+        // that frame; the PIT tick is only the monotonic deadline source.
+        return frame_ptr;
+    }
+    // FAT16 boots need the PIT as a monotonic source for ATA deadlines, but
+    // ordinary FAT16 scenarios retain their deterministic cooperative
+    // scheduler. Timer preemption remains exercised by its dedicated test;
+    // idle-task mode still needs timer-driven wakeups below.
+    #[cfg(northstar_fat16_process_test)]
+    let process_preemption = four_pit::preempting();
+    #[cfg(not(northstar_fat16_process_test))]
+    let process_preemption = false;
+    if cfg!(northstar_fat16_boot)
+        && !process_preemption
+        && !cfg!(northstar_timer_preemption_test)
+        && !cfg!(northstar_idle_task_test)
+    {
+        return frame_ptr;
+    }
     let woken = unsafe { kernel_mut().timer_tick() };
     if unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() } {
         if !unsafe { addr_of!(OBSERVED_IDLE_TICK).read() } {
@@ -4401,6 +4693,8 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     selected.saved_frame
 }
 
+// A duplicate syscall number would silently shadow a later ABI arm.
+#[deny(unreachable_patterns)]
 fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
     let index = current_index();
     let task_id = current_id();
@@ -5028,7 +5322,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         #[cfg(northstar_fat16_boot)]
         SYS_FS_OPEN => {
-            frame.rax = handle_fs_open(index, frame.rdi) as u64;
+            frame.rax = handle_fs_open(index, frame.rdi, false) as u64;
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
@@ -5064,6 +5358,31 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         #[cfg(northstar_fat16_boot)]
         SYS_FS_CREATE => {
             frame.rax = handle_fs_create(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_SEEK => {
+            frame.rax = handle_fs_seek(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_STAT => {
+            frame.rax = handle_fs_stat(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_PREAD => {
+            frame.rax = handle_fs_pread(index, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_PWRITE => {
+            frame.rax = handle_fs_pwrite(index, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_OPEN_WRITABLE => {
+            frame.rax = handle_fs_open(index, frame.rdi, true) as u64;
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
@@ -5433,7 +5752,11 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         handle_keyboard_interrupt();
         return frame_ptr;
     }
-    if cs & 3 == 0 && vector == IDT_TIMER_VECTOR && unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() }
+    if cs & 3 == 0
+        && vector == IDT_TIMER_VECTOR
+        && (unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() }
+            || cfg!(northstar_ata_pio_test)
+            || cfg!(northstar_fat16_boot))
     {
         return handle_timer_interrupt(frame_ptr);
     }
@@ -6325,6 +6648,13 @@ extern "C" fn kernel_schedule_finished() -> ! {
     #[cfg(northstar_fat16_user_abi_test)]
     let fs_abi_valid = unsafe {
         addr_of!(OBSERVED_FS_USER_READ).read()
+            && addr_of!(OBSERVED_FS_SEEK).read()
+            && addr_of!(OBSERVED_FS_STAT).read()
+            && addr_of!(OBSERVED_FS_PREAD).read()
+            && (addr_of!(OBSERVED_FS_PWRITE).read()
+                || addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read())
+            && addr_of!(OBSERVED_FS_LIST).read()
+            && addr_of!(OBSERVED_FS_OPEN_WRITABLE).read()
             && (addr_of!(OBSERVED_FS_USER_WRITE).read()
                 || addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read())
             && addr_of!(OBSERVED_FS_DESCRIPTOR_ISOLATION).read()
@@ -6367,7 +6697,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_stat_pread_pwrite_list_open_writable_append_seek_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");
@@ -6599,9 +6929,21 @@ fn initialize_ata_primary_master() -> Result<DeviceInfo, AtaError> {
             } else {
                 serial_write(b"NORTHSTAR_ATA_DEVICE_UNAVAILABLE reason=");
                 serial_write(error.as_str().as_bytes());
-                if let AtaError::Timeout(phase) = error {
+                if let AtaError::Timeout {
+                    phase,
+                    last_status,
+                    last_error,
+                    polls,
+                } = error
+                {
                     serial_write(b" phase=");
                     serial_write(phase.as_str().as_bytes());
+                    serial_write(b" last_status=");
+                    serial_write_hex(last_status as u64);
+                    serial_write(b" last_error=");
+                    serial_write_hex(last_error as u64);
+                    serial_write(b" polls=");
+                    serial_write_u32(polls);
                 }
                 if let AtaError::DeviceError { status, error } = error {
                     serial_write(b" status=");
@@ -6796,6 +7138,41 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
                     exit_qemu(0x10)
                 }
                 _ => ata_test_fail(b"invalid_command_not_rejected_by_device"),
+            }
+        }
+        "permanent_busy" => {
+            let info = ata_test_device(probe);
+            if info.sector_count <= ATA_TEST_LBA {
+                ata_test_fail(b"permanent_busy_test_lba_outside_disk");
+            }
+            ata_pio::enable_permanent_busy_injection_for_test();
+            let mut actual = [0u8; 512];
+            match ata_pio::read_sector(ATA_TEST_LBA, &mut actual) {
+                Err(AtaError::Timeout {
+                    phase,
+                    last_status,
+                    polls,
+                    ..
+                }) if last_status == 0x80 => {
+                    serial_write(b"NORTHSTAR_ATA_PERMANENT_BUSY_TIMEOUT_OK phase=");
+                    serial_write(phase.as_str().as_bytes());
+                    serial_write(b" last_status=");
+                    serial_write_hex(last_status as u64);
+                    serial_write(b" polls=");
+                    serial_write_u32(polls);
+                    serial_write(b" pit_ticks=");
+                    serial_write_u32(monotonic_timer_ticks());
+                    serial_write(b" deadline_enforced=1 lock_held=1\r\n");
+                    serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=permanent_busy\r\n");
+                    exit_qemu(0x10)
+                }
+                Err(error) => {
+                    serial_write(b"NORTHSTAR_ATA_TEST_FAIL permanent_busy=");
+                    serial_write(error.as_str().as_bytes());
+                    serial_write(b"\r\n");
+                    exit_qemu(0x11);
+                }
+                Ok(()) => ata_test_fail(b"permanent_busy_not_timed_out"),
             }
         }
         _ => ata_test_fail(b"unknown_test_phase"),
@@ -7124,7 +7501,10 @@ extern "C" fn kernel_main() -> ! {
     }
     install_tss_and_idt();
     initialize_pic_pit(
-        cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test),
+        cfg!(northstar_timer_preemption_test)
+            || cfg!(northstar_idle_task_test)
+            || cfg!(northstar_fat16_boot)
+            || cfg!(northstar_ata_pio_test),
         cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
     );
     // Only now can a PIT wakeup safely enter the installed IDT.

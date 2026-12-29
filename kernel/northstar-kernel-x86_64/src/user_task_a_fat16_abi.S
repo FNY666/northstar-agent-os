@@ -15,6 +15,52 @@ user_entry:
     movq $5, %rdi
     int $0x80
 
+    /* Enumerate the fixed FAT16 root directory through the real CPL3 ABI. */
+    movq $17, %rax
+    leaq user_list(%rip), %rdi
+    movq $32, %rsi
+    int $0x80
+    movq %rax, %r12
+    cmpq $2, %rax
+    je user_a_list_count_ok
+    cmpq $3, %rax
+    jne user_a_unexpected_return
+user_a_list_count_ok:
+    leaq user_list(%rip), %rdi
+    leaq init_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    leaq user_list+11(%rip), %rdi
+    leaq probe_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $17, %rax
+    movabsq $0x40002000, %rdi
+    movq $1, %rsi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $17, %rax
+    leaq user_list(%rip), %rdi
+    movq $33, %rsi
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    cmpq $2, %r12
+    je user_a_list_initial_marker
+    movq $60, %rdi
+    int $0x80
+    jmp user_a_list_marker_done
+user_a_list_initial_marker:
+    movq $59, %rdi
+    int $0x80
+user_a_list_marker_done:
+
     /* Invalid user path and malformed/missing names must return bounded errno. */
     movq $10, %rax
     movabsq $0x40002000, %rdi
@@ -34,12 +80,52 @@ user_entry:
     cmpq $-2, %rax
     jne user_a_unexpected_return
 
+    movq $34, %rax
+    movabsq $0x40002000, %rdi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $34, %rax
+    leaq invalid_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+
     /* Open the known disk file; first descriptor is task-local fd 0. */
     movq $10, %rax
     leaq probe_path(%rip), %rdi
     int $0x80
     cmpq $0, %rax
     jne user_a_unexpected_return
+
+    /* Query stable file metadata through the real fstat syscall. */
+    movq $31, %rax
+    xorq %rdi, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $40, user_stat(%rip)
+    jne user_a_unexpected_return
+    cmpq $0, user_stat+8(%rip)
+    jne user_a_unexpected_return
+    cmpq $0, user_stat+16(%rip)
+    jne user_a_unexpected_return
+    movq $31, %rax
+    movq $99, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    cmpq $-9, %rax
+    jne user_a_unexpected_return
+    movq $31, %rax
+    xorq %rdi, %rdi
+    movabsq $0x40002000, %rsi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $56, %rdi
+    int $0x80
 
     /* Invalid descriptor, excessive count and bad output pointer are rejected. */
     movq $11, %rax
@@ -81,6 +167,49 @@ user_entry:
     repe cmpsb
     jne user_a_unexpected_return
 
+    /* Positional read returns the prefix without changing the live offset. */
+    movq $32, %rax
+    xorq %rdi, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $7, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $7, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq probe_text(%rip), %rsi
+    movq $7, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $31, %rax
+    xorq %rdi, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $7, user_stat+8(%rip)
+    jne user_a_unexpected_return
+    movq $32, %rax
+    movq $99, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-9, %rax
+    jne user_a_unexpected_return
+    movq $32, %rax
+    xorq %rdi, %rdi
+    movabsq $0x40002000, %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $57, %rdi
+    int $0x80
+
     movq $11, %rax
     xorq %rdi, %rdi
     leaq user_buffer+7(%rip), %rsi
@@ -94,6 +223,30 @@ user_entry:
     cld
     repe cmpsb
     jne user_a_unexpected_return
+
+    /* Rewind the descriptor through the real seek syscall and re-read all 40 bytes. */
+    movq $30, %rax
+    xorq %rdi, %rdi
+    movq $41, %rsi
+    int $0x80
+    cmpq $-5, %rax
+    jne user_a_unexpected_return
+    movq $30, %rax
+    xorq %rdi, %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $11, %rax
+    xorq %rdi, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $40, %rdx
+    int $0x80
+    cmpq $40, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $55, %rdi
+    int $0x80
 
     /* A read exactly at EOF returns zero without changing the buffer. */
     movq $11, %rax
@@ -123,6 +276,51 @@ user_entry:
     cmpq $1, %rax
     jne user_a_unexpected_return
     movq %rax, %r13
+
+    /* Positional write creates the first 17 bytes without moving fd 1. */
+    movq $33, %rax
+    movq %r13, %rdi
+    leaq write_text(%rip), %rsi
+    movq $17, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $17, %rax
+    jne user_a_unexpected_return
+    movq $31, %rax
+    movq %r13, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $17, user_stat(%rip)
+    jne user_a_unexpected_return
+    cmpq $0, user_stat+8(%rip)
+    jne user_a_unexpected_return
+    movq $33, %rax
+    movq %r13, %rdi
+    leaq write_text(%rip), %rsi
+    movq $1, %rdx
+    movq $1, %rcx
+    int $0x80
+    cmpq $-38, %rax
+    jne user_a_unexpected_return
+    movq $33, %rax
+    movq %r13, %rdi
+    movabsq $0x40002000, %rsi
+    movq $1, %rdx
+    movq $17, %rcx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $58, %rdi
+    int $0x80
+    movq $30, %rax
+    movq %r13, %rdi
+    movq $17, %rsi
+    int $0x80
+    cmpq $17, %rax
+    jne user_a_unexpected_return
 
     /* Exclusive create must reject duplicates without consuming another fd. */
     movq $19, %rax
@@ -155,13 +353,6 @@ user_entry:
     jne user_a_unexpected_return
     movq $18, %rax
     movq %r13, %rdi
-    leaq write_text(%rip), %rsi
-    movq $17, %rdx
-    int $0x80
-    cmpq $17, %rax
-    jne user_a_unexpected_return
-    movq $18, %rax
-    movq %r13, %rdi
     leaq write_text+17(%rip), %rsi
     movq $write_text_len-17, %rdx
     int $0x80
@@ -169,6 +360,43 @@ user_entry:
     jne user_a_unexpected_return
     movq $12, %rax
     movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $34, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $31, %rax
+    movq $1, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $1, user_stat+16(%rip)
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $61, %rdi
+    int $0x80
+    movq $30, %rax
+    movq $1, %rdi
+    movq $write_text_len, %rsi
+    int $0x80
+    cmpq $write_text_len, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq $1, %rdi
+    leaq append_text(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $62, %rdi
+    int $0x80
+    movq $12, %rax
+    movq $1, %rdi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -180,15 +408,17 @@ user_entry:
     movq $11, %rax
     movq $1, %rdi
     leaq user_buffer(%rip), %rsi
-    movq $write_text_len, %rdx
+    movq $(write_text_len + 1), %rdx
     int $0x80
-    cmpq $write_text_len, %rax
+    cmpq $(write_text_len + 1), %rax
     jne user_a_unexpected_return
     leaq user_buffer(%rip), %rdi
     leaq write_text(%rip), %rsi
     movq $write_text_len, %rcx
     cld
     repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $'!', (%rdi)
     jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
@@ -202,6 +432,30 @@ user_entry:
 
 user_a_cold_boot_readback:
     /* A fresh QEMU process starts here only if NEW.TXT survived the prior boot. */
+    movq $34, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $31, %rax
+    movq $1, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $1, user_stat+16(%rip)
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $61, %rdi
+    int $0x80
+    movq $1, %rax
+    movq $63, %rdi
+    int $0x80
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movq $10, %rax
     leaq write_path(%rip), %rdi
     int $0x80
@@ -210,15 +464,17 @@ user_a_cold_boot_readback:
     movq $11, %rax
     movq $1, %rdi
     leaq user_buffer(%rip), %rsi
-    movq $write_text_len, %rdx
+    movq $(write_text_len + 1), %rdx
     int $0x80
-    cmpq $write_text_len, %rax
+    cmpq $(write_text_len + 1), %rax
     jne user_a_unexpected_return
     leaq user_buffer(%rip), %rdi
     leaq write_text(%rip), %rsi
     movq $write_text_len, %rcx
     cld
     repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $'!', (%rdi)
     jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
@@ -321,6 +577,10 @@ user_a_unexpected_return:
 .section .rodata.probe,"a",@progbits
 probe_path:
     .asciz "PROBE.TXT"
+init_name:
+    .ascii "INIT    ELF"
+probe_name:
+    .ascii "PROBE   TXT"
 invalid_path:
     .asciz "../PROBE.TXT"
 missing_path:
@@ -332,6 +592,8 @@ probe_text:
 write_text:
     .ascii "Northstar ATA write survives a cold reboot.\n"
 .set write_text_len, .-write_text
+append_text:
+    .ascii "!"
 
 .section .data.probe,"aw",@progbits
 .align 8
@@ -342,3 +604,9 @@ user_data_probe:
 .align 16
 user_buffer:
     .skip 64
+.align 16
+user_list:
+    .skip 32 * 11
+.align 8
+user_stat:
+    .skip 24

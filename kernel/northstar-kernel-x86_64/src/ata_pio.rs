@@ -28,6 +28,7 @@ const WORDS_PER_SECTOR: usize = 256;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const LBA28_MAX: u32 = LBA28_SECTOR_LIMIT - 1;
 pub(crate) const MAX_STATUS_POLLS: usize = 1_000_000;
+const ATA_TIMEOUT_TICKS: u32 = 3_000;
 #[cfg(target_arch = "x86_64")]
 const INTERRUPT_FLAG: usize = 1 << 9;
 
@@ -37,6 +38,8 @@ static ATA_COMMAND_LOCK: AtomicBool = AtomicBool::new(false);
 static mut PRIMARY_MASTER_SECTORS: u32 = 0;
 #[cfg(target_arch = "x86_64")]
 static mut PRIMARY_MASTER_FLUSH_SUPPORTED: bool = false;
+#[cfg(northstar_ata_pio_test)]
+static ATA_PERMANENT_BUSY_INJECTION: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WaitPhase {
@@ -78,7 +81,12 @@ pub(crate) enum StatusCondition {
 pub(crate) enum AtaError {
     NotInitialized,
     NoDevice,
-    Timeout(WaitPhase),
+    Timeout {
+        phase: WaitPhase,
+        last_status: u8,
+        last_error: u8,
+        polls: u32,
+    },
     DeviceError { status: u8, error: u8 },
     DeviceFault { status: u8 },
     Lba28Range,
@@ -94,7 +102,7 @@ impl AtaError {
         match self {
             Self::NotInitialized => "not_initialized",
             Self::NoDevice => "no_device",
-            Self::Timeout(_) => "timeout",
+            Self::Timeout { .. } => "timeout",
             Self::DeviceError { .. } => "device_error",
             Self::DeviceFault { .. } => "device_fault",
             Self::Lba28Range => "lba28_range",
@@ -216,6 +224,9 @@ pub(crate) fn wait_status_with(
     phase: WaitPhase,
     condition: StatusCondition,
 ) -> Result<u8, AtaError> {
+    let mut last_status = 0;
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    let start_tick = crate::monotonic_timer_ticks();
     for iteration in 0..MAX_STATUS_POLLS {
         #[cfg(test)]
         let _ = iteration;
@@ -223,13 +234,26 @@ pub(crate) fn wait_status_with(
         // reset it, and cannot introduce an earlier timeout or a retry loop.
         #[cfg(all(target_arch = "x86_64", not(test)))]
         if iteration != 0 && iteration % 1024 == 0 {
-            crate::host_wait::yield_to_host();
+            crate::host_wait::yield_to_host_masked();
         }
         let status = read_status();
+        last_status = status;
         if status == 0 || status == u8::MAX {
             return Err(AtaError::NoDevice);
         }
         if status & STATUS_BSY != 0 {
+            // A controller that remains busy must still be bounded by the
+            // monotonic deadline. Checking only after this branch would make
+            // the PIT deadline unreachable for a permanently-BSY device.
+            #[cfg(all(target_arch = "x86_64", not(test)))]
+            if crate::monotonic_timer_ticks().wrapping_sub(start_tick) >= ATA_TIMEOUT_TICKS {
+                return Err(AtaError::Timeout {
+                    phase,
+                    last_status,
+                    last_error: read_error(),
+                    polls: iteration.saturating_add(1) as u32,
+                });
+            }
             spin_loop();
             continue;
         }
@@ -242,6 +266,15 @@ pub(crate) fn wait_status_with(
         if status & STATUS_DF != 0 {
             return Err(AtaError::DeviceFault { status });
         }
+        #[cfg(all(target_arch = "x86_64", not(test)))]
+        if crate::monotonic_timer_ticks().wrapping_sub(start_tick) >= ATA_TIMEOUT_TICKS {
+            return Err(AtaError::Timeout {
+                phase,
+                last_status,
+                last_error: read_error(),
+                polls: iteration.saturating_add(1) as u32,
+            });
+        }
         let condition_met = match condition {
             StatusCondition::Ready => status & STATUS_DRDY != 0 && status & STATUS_DRQ == 0,
             StatusCondition::DataRequest => status & STATUS_DRQ != 0,
@@ -252,17 +285,35 @@ pub(crate) fn wait_status_with(
         }
         spin_loop();
     }
-    Err(AtaError::Timeout(phase))
+    Err(AtaError::Timeout {
+        phase,
+        last_status,
+        last_error: read_error(),
+        polls: MAX_STATUS_POLLS as u32,
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
 fn wait_status(phase: WaitPhase, condition: StatusCondition) -> Result<u8, AtaError> {
     wait_status_with(
-        || port_read_u8(ALT_STATUS_CONTROL_PORT),
+        || {
+            #[cfg(northstar_ata_pio_test)]
+            if ATA_PERMANENT_BUSY_INJECTION.load(Ordering::Relaxed) {
+                return STATUS_BSY;
+            }
+            port_read_u8(ALT_STATUS_CONTROL_PORT)
+        },
         || port_read_u8(ERROR_PORT),
         phase,
         condition,
     )
+}
+
+/// Enable a permanent controller-busy response for the dedicated QEMU fault
+/// injection boot. This exists only in `northstar_ata_pio_test` builds.
+#[cfg(all(northstar_ata_pio_test, target_arch = "x86_64"))]
+pub(crate) fn enable_permanent_busy_injection_for_test() {
+    ATA_PERMANENT_BUSY_INJECTION.store(true, Ordering::Relaxed);
 }
 
 fn validate_lba(lba: u32, sector_count: u32) -> Result<(), AtaError> {
@@ -604,7 +655,12 @@ mod tests {
                 WaitPhase::FlushComplete,
                 StatusCondition::CommandComplete,
             ),
-            Err(AtaError::Timeout(WaitPhase::FlushComplete))
+            Err(AtaError::Timeout {
+                phase: WaitPhase::FlushComplete,
+                last_status: 0x80,
+                last_error: 0,
+                polls: MAX_STATUS_POLLS as u32,
+            })
         );
         assert_eq!(polls, MAX_STATUS_POLLS);
     }
