@@ -15,6 +15,52 @@ user_entry:
     movq $5, %rdi
     int $0x80
 
+    /* Enumerate the fixed FAT16 root directory through the real CPL3 ABI. */
+    movq $17, %rax
+    leaq user_list(%rip), %rdi
+    movq $32, %rsi
+    int $0x80
+    movq %rax, %r12
+    cmpq $2, %rax
+    je user_a_list_count_ok
+    cmpq $3, %rax
+    jne user_a_unexpected_return
+user_a_list_count_ok:
+    leaq user_list(%rip), %rdi
+    leaq init_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    leaq user_list+11(%rip), %rdi
+    leaq probe_name(%rip), %rsi
+    movq $11, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $17, %rax
+    movabsq $0x40002000, %rdi
+    movq $1, %rsi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $17, %rax
+    leaq user_list(%rip), %rdi
+    movq $33, %rsi
+    int $0x80
+    cmpq $-7, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    cmpq $2, %r12
+    je user_a_list_initial_marker
+    movq $60, %rdi
+    int $0x80
+    jmp user_a_list_marker_done
+user_a_list_initial_marker:
+    movq $59, %rdi
+    int $0x80
+user_a_list_marker_done:
+
     /* Invalid user path and malformed/missing names must return bounded errno. */
     movq $10, %rax
     movabsq $0x40002000, %rdi
@@ -455,6 +501,10 @@ user_a_unexpected_return:
 .section .rodata.probe,"a",@progbits
 probe_path:
     .asciz "PROBE.TXT"
+init_name:
+    .ascii "INIT    ELF"
+probe_name:
+    .ascii "PROBE   TXT"
 invalid_path:
     .asciz "../PROBE.TXT"
 missing_path:
@@ -476,6 +526,9 @@ user_data_probe:
 .align 16
 user_buffer:
     .skip 64
+.align 16
+user_list:
+    .skip 32 * 11
 .align 8
 user_stat:
     .skip 24
