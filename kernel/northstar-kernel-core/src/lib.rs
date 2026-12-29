@@ -1609,6 +1609,7 @@ impl Kernel {
                     .task_slot(target_task)
                     .ok_or(KernelError::TaskNotFound)?;
                 let mut target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
+                // job_id is correlation metadata; IPC authorization is scoped by parent/run/session.
                 if target.id == ROOT_TASK_ID
                     || target.parent_task != caller.parent_task
                     || target.run_id != caller.run_id
@@ -4202,6 +4203,69 @@ mod tests {
                 && record.target_task == Some(receiver)
                 && record.outcome == Outcome::Success
         }));
+    }
+
+    #[test]
+    fn scoped_agent_children_share_ipc_across_jobs_but_not_runs_or_sessions() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let spawn = |kernel: &mut Kernel, job_id, run_id, session_id| {
+            match kernel.dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                Syscall::SpawnAgentChildTask { job_id, run_id, session_id },
+            ).unwrap() {
+                KernelReply::TaskCreated(task) => task,
+                other => panic!("unexpected Agent spawn reply: {other:?}"),
+            }
+        };
+        let sender = spawn(&mut kernel, 1, 10, 20);
+        let wrong_job = spawn(&mut kernel, 2, 10, 20);
+        let wrong_run = spawn(&mut kernel, 1, 11, 20);
+        let wrong_session = spawn(&mut kernel, 1, 10, 21);
+        for task in [sender, wrong_job, wrong_run, wrong_session] {
+            dispatch_root(&mut kernel, Syscall::StartTask { task_id: task }).unwrap();
+        }
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage { target_task: wrong_job, payload: 0xabc },
+            ),
+            Ok(KernelReply::MessageSent { recipient: wrong_job, sequence: 1 }),
+        );
+        let job_scoped = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        assert_eq!(job_scoped.outcome, Outcome::Success);
+        assert_eq!(kernel.mailboxes[kernel.task_slot(wrong_job).unwrap()].len, 1);
+        for target in [wrong_run, wrong_session] {
+            assert_eq!(
+                kernel.dispatch(
+                    SyscallContext::from_kernel_current_task(sender),
+                    Syscall::SendMessage { target_task: target, payload: 0xabc },
+                ),
+                Err(KernelError::PermissionDenied),
+            );
+            let denied = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+            assert_eq!(denied.actor_task, Some(sender));
+            assert_eq!(denied.target_task, Some(target));
+            assert_eq!(denied.operation, Operation::SendMessage);
+            assert_eq!(denied.outcome, Outcome::Denied);
+            let slot = kernel.task_slot(target).unwrap();
+            assert_eq!(kernel.mailboxes[slot].len, 0, "denied IPC leaves no message");
+        }
+        for task in [sender, wrong_job, wrong_run, wrong_session] {
+            assert_eq!(
+                kernel.dispatch(
+                    SyscallContext::from_kernel_current_task(task),
+                    Syscall::ExitSelf { exit_code: 0 },
+                ),
+                Ok(KernelReply::TaskExited(task)),
+            );
+            assert_eq!(
+                dispatch_root(&mut kernel, Syscall::ReapTask { task_id: task }),
+                Ok(KernelReply::TaskReaped(task)),
+            );
+        }
+        assert_eq!(kernel.principal_count, 1);
+        assert_eq!(kernel.task_count(), 2);
     }
 
     #[test]
