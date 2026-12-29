@@ -151,6 +151,8 @@ const SYS_FS_SEEK: u64 = 30;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_STAT: u64 = 31;
 #[cfg(northstar_fat16_boot)]
+const SYS_FS_PREAD: u64 = 32;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -396,6 +398,8 @@ static mut OBSERVED_FS_USER_WRITE: bool = false;
 static mut OBSERVED_FS_SEEK: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_STAT: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_PREAD: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_COLD_BOOT_READBACK: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
@@ -2289,6 +2293,65 @@ fn handle_fs_stat(index: usize, descriptor: u64, address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn handle_fs_pread(
+    index: usize,
+    descriptor: u64,
+    address: u64,
+    requested: u64,
+    offset: u64,
+) -> i64 {
+    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let descriptor_entry = match runtime.file_table.get(descriptor) {
+        Ok(entry) => entry,
+        Err(error) => return file_table_error_code(error),
+    };
+    if descriptor_entry.writable {
+        return ABI_NOT_WRITABLE;
+    }
+    let count = match file_abi::checked_read_count(requested) {
+        Ok(count) => count,
+        Err(error) => return file_table_error_code(error),
+    };
+    let Ok(offset) = usize::try_from(offset) else {
+        return ABI_INVALID_ARGUMENT;
+    };
+    if count == 0 {
+        return 0;
+    }
+    if !user_range_is_accessible(index, address, count, true) {
+        return ABI_BAD_ADDRESS;
+    }
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let _guard = FatFsGuard::acquire();
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let scratch = unsafe { &mut *addr_of_mut!(FAT16_READ_SCRATCH) };
+    let amount = match volume.read_file_at(
+        &mut device,
+        descriptor_entry.file,
+        offset,
+        &mut scratch[..count],
+    ) {
+        Ok(amount) => amount,
+        Err(error) => return fat16_error_code(error),
+    };
+    if !copy_to_user(index, address, &scratch[..amount]) {
+        return ABI_BAD_ADDRESS;
+    }
+    amount as i64
+}
+
+#[cfg(northstar_fat16_boot)]
 fn handle_fs_list(index: usize, address: u64, requested_entries: u64) -> i64 {
     let Ok(requested_entries) = usize::try_from(requested_entries) else {
         return ABI_READ_TOO_LARGE;
@@ -3633,6 +3696,12 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (0, 56) => {
             unsafe { addr_of_mut!(OBSERVED_FS_STAT).write(true) };
             serial_write(b"NORTHSTAR_FS_STAT_OK task=2 fd=0 size=40 offset=0 writable=0 invalid_fd=1 bad_address=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 57) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_PREAD).write(true) };
+            serial_write(b"NORTHSTAR_FS_PREAD_OK task=2 fd=0 offset=0 bytes=7 preserved_offset=7 invalid_fd=1 bad_address=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -5092,6 +5161,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_FS_PREAD => {
+            frame.rax = handle_fs_pread(index, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_PROCESS_SPAWN => {
             #[cfg(northstar_fat16_process_test)]
             let free_before = frame_allocator_mut().free_count();
@@ -6320,6 +6394,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         addr_of!(OBSERVED_FS_USER_READ).read()
             && addr_of!(OBSERVED_FS_SEEK).read()
             && addr_of!(OBSERVED_FS_STAT).read()
+            && addr_of!(OBSERVED_FS_PREAD).read()
             && (addr_of!(OBSERVED_FS_USER_WRITE).read()
                 || addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read())
             && addr_of!(OBSERVED_FS_DESCRIPTOR_ISOLATION).read()
@@ -6362,7 +6437,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_stat_seek_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_stat_pread_seek_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");

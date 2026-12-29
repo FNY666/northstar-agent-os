@@ -110,6 +110,49 @@ user_entry:
     repe cmpsb
     jne user_a_unexpected_return
 
+    /* Positional read returns the prefix without changing the live offset. */
+    movq $32, %rax
+    xorq %rdi, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $7, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $7, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq probe_text(%rip), %rsi
+    movq $7, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $31, %rax
+    xorq %rdi, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $7, user_stat+8(%rip)
+    jne user_a_unexpected_return
+    movq $32, %rax
+    movq $99, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-9, %rax
+    jne user_a_unexpected_return
+    movq $32, %rax
+    xorq %rdi, %rdi
+    movabsq $0x40002000, %rsi
+    movq $1, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $57, %rdi
+    int $0x80
+
     movq $11, %rax
     xorq %rdi, %rdi
     leaq user_buffer+7(%rip), %rsi
