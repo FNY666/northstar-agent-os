@@ -3507,6 +3507,7 @@ mod four_pit {
         unsafe {
             match marker {
                 90 if ARMED & bit == 0 => {
+                    serial_write(b"DBG90 slot="); serial_write_u32(slot as u32); serial_write(b"\r\n");
                     ARMED |= bit;
                     // Channel 0 was programmed at boot. Start only after both
                     // children exist and the capacity refusal was observed.
@@ -5660,6 +5661,20 @@ extern "C" fn kernel_schedule_finished() -> ! {
     });
     let fault_child_faulted =
         audit_contains(kernel, Operation::FaultSelf, 7, Some(7), Outcome::Success);
+    let ipc_send_denied = audit_contains(
+        kernel,
+        Operation::SendMessage,
+        10,
+        Some(9),
+        Outcome::Denied,
+    );
+    let ipc_receive_denied = audit_contains(
+        kernel,
+        Operation::ReceiveMessage,
+        9,
+        None,
+        Outcome::Denied,
+    );
     let raw_create_denied = audit_contains(
         kernel,
         Operation::CreateTask,
@@ -5699,11 +5714,14 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && fault_child_faulted
         && raw_create_denied
         && unrelated_wait_denied
+        && ipc_send_denied
+        && ipc_receive_denied
         && runtime_slots_reused
         && frames_restored
         && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
         && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 3 };
     if all_observed {
+        serial_write(b"NORTHSTAR_PROCESS_IPC_BOUNDARY_OK root_principal_send_denied=1 root_principal_receive_denied=1 no_message_delivered=1\r\n");
         serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8 principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 wait_blocking=4 wait_immediate=1 exit=4 fault=1 reaped=5 frames_restored=1\r\n");
         serial_write(b"NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slots=4 concurrent_child_slots=2 slot_reuse=1 address_spaces_private=1 fd_tables_private=1\r\n");
         exit_qemu(0x10);

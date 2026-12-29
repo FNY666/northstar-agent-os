@@ -15,12 +15,16 @@ user_entry:
 8:
     cmpq $128, %r13
     je child_check_128
+    cmpq $2, %r13
+    je child_ipc
     cmpq $5, %r13
     jne child_fail
     cmpb $'p', 0(%r12)
     je child_probe
     cmpb $'f', 0(%r12)
     je child_fault
+    cmpb $'i', 0(%r12)
+    je child_ipc
     jmp child_fail
 
 child_check_128:
@@ -103,6 +107,34 @@ child_fault:
     jne child_fail
     /* UD2 from CPL3: exception containment must fault only this child. */
     ud2
+    jmp child_hang
+
+
+child_ipc:
+    cmpq $9, %r14
+    je child_ipc_recv
+    cmpq $10, %r14
+    jne child_fail
+    /* Root-principal processes must not bypass the kernel capability policy. */
+    movq $5, %rax
+    movq $9, %rdi
+    movabsq $0x1122334455667788, %rsi
+    int $0x80
+    cmpq $-2, %rax
+    jne child_fail
+    movq $3, %rax
+    movq $31, %rdi
+    int $0x80
+    jmp child_hang
+
+child_ipc_recv:
+    movq $6, %rax
+    int $0x80
+    cmpq $-2, %rax
+    jne child_fail
+    movq $3, %rax
+    movq $30, %rdi
+    int $0x80
     jmp child_hang
 
 child_fail:

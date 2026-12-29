@@ -184,6 +184,31 @@ user_entry:
     cmpq $28, %rax
     jne process_test_fail
 
+    movq $13, %rax
+    leaq child_path(%rip), %rdi
+    leaq ipc_recv_argument(%rip), %rsi
+    movq $2, %rdx
+    int $0x80
+    cmpq $9, %rax
+    jne process_test_fail
+    movq $13, %rax
+    leaq child_path(%rip), %rdi
+    leaq ipc_send_argument(%rip), %rsi
+    movq $2, %rdx
+    int $0x80
+    cmpq $10, %rax
+    jne process_test_fail
+    movq $14, %rax
+    movq $9, %rdi
+    int $0x80
+    cmpq $30, %rax
+    jne process_test_fail
+    movq $14, %rax
+    movq $10, %rdi
+    int $0x80
+    cmpq $31, %rax
+    jne process_test_fail
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80
@@ -210,6 +235,10 @@ probe_path:
     .asciz "PROBE.TXT"
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
+ipc_recv_argument:
+    .ascii "ir"
+ipc_send_argument:
+    .ascii "is"
 probe_argument:
     .ascii "probe"
 fault_argument:
