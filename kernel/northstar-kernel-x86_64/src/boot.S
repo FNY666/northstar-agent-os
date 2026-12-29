@@ -358,7 +358,7 @@ isr_common:
     jmp restore_trap_frame
 
 .Lno_runnable_task:
-    call kernel_schedule_finished
+    call kernel_schedule_finished_on_idle_stack
 .Lhalt_after_finish:
     cli
     hlt
@@ -373,6 +373,20 @@ kernel_idle_enter:
     andq $-16, %rsp
     jmp kernel_idle_loop
 .size kernel_idle_enter, .-kernel_idle_enter
+
+/* Reap terminal orphans after moving off the last task's kernel stack. */
+.globl kernel_finish_on_idle_stack
+.type kernel_finish_on_idle_stack,@function
+kernel_finish_on_idle_stack:
+    movq %rdi, %rsp
+    andq $-16, %rsp
+    call kernel_reap_orphans_on_idle_stack
+    call kernel_schedule_finished
+.Lfinish_halt:
+    cli
+    hlt
+    jmp .Lfinish_halt
+.size kernel_finish_on_idle_stack, .-kernel_finish_on_idle_stack
 
 .globl kernel_idle_loop
 .type kernel_idle_loop,@function

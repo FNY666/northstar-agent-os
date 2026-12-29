@@ -464,6 +464,9 @@ static mut IDLE_CONTEXT_ACTIVE: bool = false;
 
 static mut ELF_LOAD_SCRATCH: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
 static mut IDLE_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
+#[repr(C, align(4096))]
+struct IdleReaperStack([u8; PAGE_SIZE * 4]);
+static mut IDLE_REAPER_STACK: IdleReaperStack = IdleReaperStack([0; PAGE_SIZE * 4]);
 #[unsafe(no_mangle)]
 static mut IDLE_FPU_STATE: FpuState = FpuState([0; 512]);
 
@@ -486,6 +489,7 @@ unsafe extern "C" {
     static user_b_image_end: u8;
     fn enter_user_frame(frame: *mut TrapFrame) -> !;
     fn kernel_idle_enter(stack_top: u64) -> !;
+    fn kernel_finish_on_idle_stack(stack_top: u64) -> !;
 }
 
 fn port_out(port: u16, value: u8) {
@@ -5992,6 +5996,22 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished_on_idle_stack() -> ! {
+    let stack_top = unsafe { addr_of_mut!(IDLE_REAPER_STACK.0).cast::<u8>().add(PAGE_SIZE * 4) as u64 };
+    unsafe {
+        addr_of_mut!(IDLE_CONTEXT_ACTIVE).write(true);
+        set_tss_rsp0(stack_top);
+        kernel_finish_on_idle_stack(stack_top)
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kernel_reap_orphans_on_idle_stack() {
+    #[cfg(northstar_fat16_boot)]
+    reap_inactive_orphans(unsafe { kernel_mut() }, MAX_RUNTIME_TASKS);
+}
+
 #[cfg(northstar_fat16_process_test)]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -6005,6 +6025,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let child_ids = [4, 5, 6, 7, 8, 9, 10, 11];
     let inherited_child_ids = [4, 5, 6, 7, 8, 11];
     let agent_child_ids = [9, 10];
+    let parent_waited_child_ids = [4, 5, 6, 7, 8, 9, 10, 11];
     let all_reaped = child_ids.into_iter().all(|raw_id| kernel.lookup_task_id(raw_id).is_none());
     let all_spawn_audits_root_owned = inherited_child_ids.into_iter().all(|raw_id| {
         (0..kernel.audit_count())
@@ -6036,7 +6057,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         });
         ids[0].is_some() && ids[1].is_some() && ids[0] != ids[1]
     };
-    let all_waits_completed = child_ids.into_iter().all(|raw_id| {
+    let all_waits_completed = parent_waited_child_ids.into_iter().all(|raw_id| {
         audit_contains(
             kernel,
             Operation::WaitChild,
@@ -6046,7 +6067,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         )
     });
     // With IRQ0 masked the second child exits before the parent resumes.
-    let wait_blocked = child_ids.into_iter().all(|raw_id| {
+    let wait_blocked = parent_waited_child_ids.into_iter().all(|raw_id| {
         audit_contains(kernel, Operation::WaitChild, parent_id.get(), Some(raw_id),
                        Outcome::Blocked) == (raw_id != 10 && raw_id != 5)
     });
@@ -6059,7 +6080,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
                 && r.target_task.is_some_and(|id| id.get() == 12)
                 && r.target_principal.is_some_and(|id| id != ROOT_PRINCIPAL_ID && kernel.principal_record(id).is_none())
         });
-    let all_reap_audits_parent_scoped = child_ids.into_iter().all(|raw_id| {
+    let all_reap_audits_parent_scoped = parent_waited_child_ids.into_iter().all(|raw_id| {
         audit_contains(kernel, Operation::ReapChild, parent_id.get(), Some(raw_id), Outcome::Success)
     });
     let normal_child_exits = [4, 5, 6, 8, 9, 10, 11].into_iter().all(|raw_id| {

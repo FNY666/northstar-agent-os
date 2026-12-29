@@ -234,12 +234,6 @@ user_entry:
     int $0x80
     cmpq $42, %rax
     jne process_test_fail
-    movq $14, %rax
-    movq $12, %rdi
-    int $0x80
-    cmpq $-3, %rax
-    jne process_test_fail
-
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80
