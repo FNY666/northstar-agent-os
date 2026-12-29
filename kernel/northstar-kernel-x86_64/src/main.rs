@@ -1595,6 +1595,7 @@ fn report_ata_failure(operation: &[u8], lba: u32, sectors: usize, result: &Resul
             phase,
             last_status,
             last_error,
+            polls,
         } = error
         {
             serial_write(b" phase=");
@@ -1603,6 +1604,8 @@ fn report_ata_failure(operation: &[u8], lba: u32, sectors: usize, result: &Resul
             serial_write_hex(*last_status as u64);
             serial_write(b" last_error=");
             serial_write_hex(*last_error as u64);
+            serial_write(b" polls=");
+            serial_write_u32(*polls);
         }
         serial_write(b"\r\n");
     }
@@ -6498,6 +6501,7 @@ fn initialize_ata_primary_master() -> Result<DeviceInfo, AtaError> {
                     phase,
                     last_status,
                     last_error,
+                    polls,
                 } = error
                 {
                     serial_write(b" phase=");
@@ -6506,6 +6510,8 @@ fn initialize_ata_primary_master() -> Result<DeviceInfo, AtaError> {
                     serial_write_hex(last_status as u64);
                     serial_write(b" last_error=");
                     serial_write_hex(last_error as u64);
+                    serial_write(b" polls=");
+                    serial_write_u32(polls);
                 }
                 if let AtaError::DeviceError { status, error } = error {
                     serial_write(b" status=");

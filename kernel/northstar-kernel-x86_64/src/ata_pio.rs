@@ -82,6 +82,7 @@ pub(crate) enum AtaError {
         phase: WaitPhase,
         last_status: u8,
         last_error: u8,
+        polls: u32,
     },
     DeviceError { status: u8, error: u8 },
     DeviceFault { status: u8 },
@@ -262,6 +263,7 @@ pub(crate) fn wait_status_with(
         phase,
         last_status,
         last_error: read_error(),
+        polls: MAX_STATUS_POLLS as u32,
     })
 }
 
@@ -618,6 +620,7 @@ mod tests {
                 phase: WaitPhase::FlushComplete,
                 last_status: 0x80,
                 last_error: 0,
+                polls: MAX_STATUS_POLLS as u32,
             })
         );
         assert_eq!(polls, MAX_STATUS_POLLS);
