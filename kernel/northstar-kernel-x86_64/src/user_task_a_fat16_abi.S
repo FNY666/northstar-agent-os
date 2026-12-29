@@ -95,6 +95,30 @@ user_entry:
     repe cmpsb
     jne user_a_unexpected_return
 
+    /* Rewind the descriptor through the real seek syscall and re-read all 40 bytes. */
+    movq $30, %rax
+    xorq %rdi, %rdi
+    movq $41, %rsi
+    int $0x80
+    cmpq $-5, %rax
+    jne user_a_unexpected_return
+    movq $30, %rax
+    xorq %rdi, %rdi
+    xorq %rsi, %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $11, %rax
+    xorq %rdi, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $40, %rdx
+    int $0x80
+    cmpq $40, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $55, %rdi
+    int $0x80
+
     /* A read exactly at EOF returns zero without changing the buffer. */
     movq $11, %rax
     xorq %rdi, %rdi
