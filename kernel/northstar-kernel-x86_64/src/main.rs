@@ -149,6 +149,8 @@ const SYS_FS_CREATE: u64 = 19;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_SEEK: u64 = 30;
 #[cfg(northstar_fat16_boot)]
+const SYS_FS_STAT: u64 = 31;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -392,6 +394,8 @@ static mut OBSERVED_FS_USER_READ: bool = false;
 static mut OBSERVED_FS_USER_WRITE: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_SEEK: bool = false;
+#[cfg(northstar_fat16_user_abi_test)]
+static mut OBSERVED_FS_STAT: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
 static mut OBSERVED_FS_COLD_BOOT_READBACK: bool = false;
 #[cfg(northstar_fat16_user_abi_test)]
@@ -2265,6 +2269,26 @@ fn handle_fs_seek(index: usize, descriptor: u64, requested: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn handle_fs_stat(index: usize, descriptor: u64, address: u64) -> i64 {
+    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let entry = match runtime.file_table.get(descriptor) {
+        Ok(entry) => entry,
+        Err(error) => return file_table_error_code(error),
+    };
+    let mut encoded = [0u8; 24];
+    encoded[0..8].copy_from_slice(&(entry.file.len() as u64).to_le_bytes());
+    encoded[8..16].copy_from_slice(&(entry.offset as u64).to_le_bytes());
+    encoded[16..24].copy_from_slice(&(entry.writable as u64).to_le_bytes());
+    if !copy_to_user(index, address, &encoded) {
+        return ABI_BAD_ADDRESS;
+    }
+    0
+}
+
+#[cfg(northstar_fat16_boot)]
 fn handle_fs_list(index: usize, address: u64, requested_entries: u64) -> i64 {
     let Ok(requested_entries) = usize::try_from(requested_entries) else {
         return ABI_READ_TOO_LARGE;
@@ -3603,6 +3627,12 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (0, 55) => {
             unsafe { addr_of_mut!(OBSERVED_FS_SEEK).write(true) };
             serial_write(b"NORTHSTAR_FS_SEEK_OK task=2 fd=0 offset=0 reread=40 bounded=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 56) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_STAT).write(true) };
+            serial_write(b"NORTHSTAR_FS_STAT_OK task=2 fd=0 size=40 offset=0 writable=0 invalid_fd=1 bad_address=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -5057,6 +5087,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
+        SYS_FS_STAT => {
+            frame.rax = handle_fs_stat(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
         SYS_PROCESS_SPAWN => {
             #[cfg(northstar_fat16_process_test)]
             let free_before = frame_allocator_mut().free_count();
@@ -6284,6 +6319,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let fs_abi_valid = unsafe {
         addr_of!(OBSERVED_FS_USER_READ).read()
             && addr_of!(OBSERVED_FS_SEEK).read()
+            && addr_of!(OBSERVED_FS_STAT).read()
             && (addr_of!(OBSERVED_FS_USER_WRITE).read()
                 || addr_of!(OBSERVED_FS_COLD_BOOT_READBACK).read())
             && addr_of!(OBSERVED_FS_DESCRIPTOR_ISOLATION).read()
@@ -6326,7 +6362,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         #[cfg(northstar_brk_test)]
         serial_write(b"NORTHSTAR_BRK_OK syscall=9 byte_break=1 bounds=checked shrink=zero_reclaim=1 per_task=1 child_reap=zeroed out_of_range=contained\r\n");
         #[cfg(northstar_fat16_user_abi_test)]
-        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_seek_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
+        serial_write(b"NORTHSTAR_FAT16_USER_ABI_OK syscalls=open_read_stat_seek_create_write_close per_task_fds=4 max_read=4096 max_write=4096 safe_user_copy=1 exit_cleanup=1 fault_cleanup=1\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL final_invariant_check\r\n");

@@ -41,6 +41,35 @@ user_entry:
     cmpq $0, %rax
     jne user_a_unexpected_return
 
+    /* Query stable file metadata through the real fstat syscall. */
+    movq $31, %rax
+    xorq %rdi, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $40, user_stat(%rip)
+    jne user_a_unexpected_return
+    cmpq $0, user_stat+8(%rip)
+    jne user_a_unexpected_return
+    cmpq $0, user_stat+16(%rip)
+    jne user_a_unexpected_return
+    movq $31, %rax
+    movq $99, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    cmpq $-9, %rax
+    jne user_a_unexpected_return
+    movq $31, %rax
+    xorq %rdi, %rdi
+    movabsq $0x40002000, %rsi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $56, %rdi
+    int $0x80
+
     /* Invalid descriptor, excessive count and bad output pointer are rejected. */
     movq $11, %rax
     movq $99, %rdi
@@ -366,3 +395,6 @@ user_data_probe:
 .align 16
 user_buffer:
     .skip 64
+.align 8
+user_stat:
+    .skip 24
