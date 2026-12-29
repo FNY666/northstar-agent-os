@@ -980,6 +980,10 @@ fn current_id() -> u32 {
     unsafe { addr_of!(CURRENT_TASK_ID).read() }
 }
 
+pub(crate) fn monotonic_timer_ticks() -> u32 {
+    unsafe { addr_of!(OBSERVED_TIMER_TICKS).read() }
+}
+
 fn set_tss_rsp0(stack_top: u64) {
     unsafe {
         let tss = addr_of_mut!(TSS_BYTES.0).cast::<u8>();
@@ -4229,6 +4233,16 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if host_wait::suppress_timer_reschedule() {
         return frame_ptr;
     }
+    // FAT16 boots need the PIT as a monotonic source for ATA deadlines, but
+    // ordinary FAT16 scenarios retain their deterministic cooperative
+    // scheduler. Timer preemption remains exercised by its dedicated test;
+    // idle-task mode still needs timer-driven wakeups below.
+    if cfg!(northstar_fat16_boot)
+        && !cfg!(northstar_timer_preemption_test)
+        && !cfg!(northstar_idle_task_test)
+    {
+        return frame_ptr;
+    }
     let woken = unsafe { kernel_mut().timer_tick() };
     if unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() } {
         if !unsafe { addr_of!(OBSERVED_IDLE_TICK).read() } {
@@ -7034,7 +7048,9 @@ extern "C" fn kernel_main() -> ! {
     }
     install_tss_and_idt();
     initialize_pic_pit(
-        cfg!(northstar_timer_preemption_test) || cfg!(northstar_idle_task_test),
+        cfg!(northstar_timer_preemption_test)
+            || cfg!(northstar_idle_task_test)
+            || cfg!(northstar_fat16_boot),
         cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
     );
     // Only now can a PIT wakeup safely enter the installed IDT.

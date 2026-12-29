@@ -28,6 +28,7 @@ const WORDS_PER_SECTOR: usize = 256;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const LBA28_MAX: u32 = LBA28_SECTOR_LIMIT - 1;
 pub(crate) const MAX_STATUS_POLLS: usize = 1_000_000;
+const ATA_TIMEOUT_TICKS: u32 = 3_000;
 #[cfg(target_arch = "x86_64")]
 const INTERRUPT_FLAG: usize = 1 << 9;
 
@@ -222,6 +223,8 @@ pub(crate) fn wait_status_with(
     condition: StatusCondition,
 ) -> Result<u8, AtaError> {
     let mut last_status = 0;
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    let start_tick = crate::monotonic_timer_ticks();
     for iteration in 0..MAX_STATUS_POLLS {
         #[cfg(test)]
         let _ = iteration;
@@ -248,6 +251,15 @@ pub(crate) fn wait_status_with(
         }
         if status & STATUS_DF != 0 {
             return Err(AtaError::DeviceFault { status });
+        }
+        #[cfg(all(target_arch = "x86_64", not(test)))]
+        if crate::monotonic_timer_ticks().wrapping_sub(start_tick) >= ATA_TIMEOUT_TICKS {
+            return Err(AtaError::Timeout {
+                phase,
+                last_status,
+                last_error: read_error(),
+                polls: iteration.saturating_add(1) as u32,
+            });
         }
         let condition_met = match condition {
             StatusCondition::Ready => status & STATUS_DRDY != 0 && status & STATUS_DRQ == 0,
