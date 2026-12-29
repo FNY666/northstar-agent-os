@@ -221,6 +221,25 @@ user_entry:
     cmpq $31, %rax
     jne process_test_fail
 
+    /* A nested service exits without waiting for its Agent. */
+    movq $13, %rax
+    leaq child_path(%rip), %rdi
+    xorq %rsi, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $11, %rax
+    jne process_test_fail
+    movq $14, %rax
+    movq $11, %rdi
+    int $0x80
+    cmpq $42, %rax
+    jne process_test_fail
+    movq $14, %rax
+    movq $12, %rdi
+    int $0x80
+    cmpq $-3, %rax
+    jne process_test_fail
+
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80

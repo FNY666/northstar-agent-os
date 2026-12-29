@@ -13,6 +13,29 @@ user_entry:
     ja 8f
     check_pit_context %r14
 8:
+    cmpq $11, %r14
+    jne 6f
+    movq $35, %rax
+    leaq nested_path(%rip), %rdi
+    xorq %rsi, %rsi
+    xorq %rdx, %rdx
+    int $0x80
+    cmpq $12, %rax
+    jne child_fail
+    movq $3, %rax
+    movq $42, %rdi
+    int $0x80
+    jmp child_hang
+6:
+    cmpq $12, %r14
+    jne 7f
+    movq $10, %rax
+    leaq child_probe_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne child_fail
+    ud2
+7:
     cmpq $128, %r13
     je child_check_128
     cmpq $2, %r13
@@ -163,6 +186,8 @@ child_hang:
     jmp child_hang
 
 .section .rodata.process_child,"a",@progbits
+nested_path:
+    .asciz "CHILD.ELF"
 child_probe_path:
     .asciz "PROBE.TXT"
 probe_text:

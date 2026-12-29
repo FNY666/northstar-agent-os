@@ -4522,6 +4522,65 @@ fn ready_after(kernel: &Kernel, previous: usize, include_previous: bool) -> Opti
     })
 }
 
+#[cfg(northstar_fat16_boot)]
+fn retire_child_slot(child_index: usize, child_runtime: &mut RuntimeTask) -> usize {
+    let released_frames = child_runtime.owned_frames.count;
+    let released = release_owned_frames(&mut child_runtime.owned_frames);
+    if !released || child_runtime.owned_frames.count != 0 {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL waited_child_frame_release\r\n");
+        exit_qemu(0x11);
+    }
+    unsafe {
+        addr_of_mut!(USER_FPU_STATES)
+            .cast::<FpuState>()
+            .add(child_index)
+            .write(FpuState([0; 512]));
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(child_index)
+            .write(EMPTY_RUNTIME_TASK);
+    }
+    released_frames
+}
+
+// A terminal child can still own the current kernel stack and CR3. Only
+// collect it from another task. Keep original parent IDs for IPC isolation.
+#[cfg(northstar_fat16_boot)]
+#[inline(never)]
+fn reap_inactive_orphans(kernel: &mut Kernel, active: usize) {
+    let terminal = |state| matches!(state, TaskState::Exited | TaskState::Terminated | TaskState::Faulted);
+    for slot in 0..MAX_RUNTIME_TASKS {
+        if slot == active || !unsafe { addr_of!(RUNTIME_TASKS[slot].dynamic_child).read() } {
+            continue;
+        }
+        let id = unsafe { addr_of!(RUNTIME_TASKS[slot].task_id).read() };
+        let Some(child) = kernel.task_record(id) else { continue };
+        let Some(parent) = child.parent_task else { continue };
+        if !terminal(child.state) || parent == ROOT_TASK_ID
+            || kernel.task_record(parent).is_some_and(|task| !terminal(task.state))
+        {
+            continue;
+        }
+        let mut runtime = unsafe { addr_of!(RUNTIME_TASKS[slot]).read() };
+        if runtime.cr3 == 0 || runtime.owned_frames.count == 0 || runtime.file_table.count() != 0 {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL orphan_resource_state\r\n");
+            exit_qemu(0x11);
+        }
+        // Never release frames if audit admission or core reaping failed.
+        if root_dispatch(kernel, Syscall::ReapTask { task_id: id }) != Ok(KernelReply::TaskReaped(id)) {
+            continue;
+        }
+        let released = retire_child_slot(slot, &mut runtime);
+        serial_write(b"NORTHSTAR_ORPHAN_REAPED task=");
+        serial_write_u32(id.get());
+        serial_write(b" parent=");
+        serial_write_u32(parent.get());
+        serial_write(b" frames_released=");
+        serial_write_u32(released as u32);
+        serial_write(b"\r\n");
+    }
+}
+
 fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
     let previous = current_index();
     unsafe {
@@ -4538,6 +4597,8 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
         northstar_brk_test
     ))]
     reap_inactive_process_children(kernel, previous);
+    #[cfg(northstar_fat16_boot)]
+    reap_inactive_orphans(kernel, previous);
     if let Some(candidate) = ready_after(kernel, previous, false) {
         return start_ready_task(kernel, candidate).unwrap_or(core::ptr::null_mut());
     }
@@ -4697,6 +4758,8 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
 #[deny(unreachable_patterns)]
 fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
     let index = current_index();
+    #[cfg(northstar_fat16_boot)]
+    reap_inactive_orphans(unsafe { kernel_mut() }, index);
     let task_id = current_id();
     match frame.rax {
         SYS_REPORT => {
@@ -5487,22 +5550,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                         serial_write(b"NORTHSTAR_KERNEL_FAIL waited_child_reap_rejected\r\n");
                         exit_qemu(0x11);
                     }
-                    let released_frames = child_runtime.owned_frames.count;
-                    let released = release_owned_frames(&mut child_runtime.owned_frames);
-                    if !released || child_runtime.owned_frames.count != 0 {
-                        serial_write(b"NORTHSTAR_KERNEL_FAIL waited_child_frame_release\r\n");
-                        exit_qemu(0x11);
-                    }
-                    unsafe {
-                        addr_of_mut!(USER_FPU_STATES)
-                            .cast::<FpuState>()
-                            .add(child_index)
-                            .write(FpuState([0; 512]));
-                        addr_of_mut!(RUNTIME_TASKS)
-                            .cast::<RuntimeTask>()
-                            .add(child_index)
-                            .write(EMPTY_RUNTIME_TASK);
-                    }
+                    let released_frames = retire_child_slot(child_index, &mut child_runtime);
                     let exit_code = child_record.exit_code.unwrap_or(ABI_INVALID_STATE as i32);
                     serial_write(b"NORTHSTAR_PROCESS_REAPED task=");
                     serial_write_u32(child_raw);
@@ -5954,8 +6002,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let parent = kernel.task_record(parent_id);
     let sibling = kernel.task_record(sibling_id);
     let root = kernel.task_record(ROOT_TASK_ID);
-    let child_ids = [4, 5, 6, 7, 8, 9, 10];
-    let inherited_child_ids = [4, 5, 6, 7, 8];
+    let child_ids = [4, 5, 6, 7, 8, 9, 10, 11];
+    let inherited_child_ids = [4, 5, 6, 7, 8, 11];
     let agent_child_ids = [9, 10];
     let all_reaped = child_ids.into_iter().all(|raw_id| kernel.lookup_task_id(raw_id).is_none());
     let all_spawn_audits_root_owned = inherited_child_ids.into_iter().all(|raw_id| {
@@ -6000,12 +6048,21 @@ extern "C" fn kernel_schedule_finished() -> ! {
     // With IRQ0 masked the second child exits before the parent resumes.
     let wait_blocked = child_ids.into_iter().all(|raw_id| {
         audit_contains(kernel, Operation::WaitChild, parent_id.get(), Some(raw_id),
-                       Outcome::Blocked) == (raw_id <= 9 && raw_id != 5)
+                       Outcome::Blocked) == (raw_id != 10 && raw_id != 5)
     });
+    let orphan_clean = kernel.lookup_task_id(12).is_none()
+        && audit_contains(kernel, Operation::FaultSelf, 12, Some(12), Outcome::Success)
+        && audit_contains(kernel, Operation::ReapTask, ROOT_TASK_ID.get(), Some(12), Outcome::Success)
+        && (0..kernel.audit_count()).filter_map(|i| kernel.audit_record(i)).any(|r| {
+            r.operation == Operation::SpawnAgentChildTask && r.outcome == Outcome::Success
+                && r.actor_task.is_some_and(|id| id.get() == 11)
+                && r.target_task.is_some_and(|id| id.get() == 12)
+                && r.target_principal.is_some_and(|id| id != ROOT_PRINCIPAL_ID && kernel.principal_record(id).is_none())
+        });
     let all_reap_audits_parent_scoped = child_ids.into_iter().all(|raw_id| {
         audit_contains(kernel, Operation::ReapChild, parent_id.get(), Some(raw_id), Outcome::Success)
     });
-    let normal_child_exits = [4, 5, 6, 8, 9, 10].into_iter().all(|raw_id| {
+    let normal_child_exits = [4, 5, 6, 8, 9, 10, 11].into_iter().all(|raw_id| {
         audit_contains(
             kernel,
             Operation::ExitSelf,
@@ -6061,6 +6118,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && all_waits_completed
         && wait_blocked
         && all_reap_audits_parent_scoped
+        && orphan_clean
         && normal_child_exits
         && fault_child_faulted
         && raw_create_denied
@@ -6071,7 +6129,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 3 };
     if all_observed {
         serial_write(b"NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 payload=1 sender=1 restricted_principal=1 principals_reaped=1\r\n");
-        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10 principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=2 ipc=send_receive_block_wake root_ipc_denied=2 wait_blocking=5 wait_immediate=2 exit=6 fault=1 root_reaped=0 parent_reaped=7 frames_restored=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10,11,12 parent_principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=3 ipc=send_receive_block_wake root_ipc_denied=2 wait_blocking=6 wait_immediate=2 exit=7 fault=2 root_reaped=1 parent_reaped=8 frames_restored=1\r\n");
         serial_write(b"NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slots=4 concurrent_child_slots=2 agent_ipc_capabilities=least_privilege principal_reap=1 slot_reuse=1 address_spaces_private=1 fd_tables_private=1\r\n");
         exit_qemu(0x10);
     }
