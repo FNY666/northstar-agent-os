@@ -232,7 +232,7 @@ pub(crate) fn wait_status_with(
         // reset it, and cannot introduce an earlier timeout or a retry loop.
         #[cfg(all(target_arch = "x86_64", not(test)))]
         if iteration != 0 && iteration % 1024 == 0 {
-            crate::host_wait::yield_to_host();
+            crate::host_wait::yield_to_host_masked();
         }
         let status = read_status();
         last_status = status;

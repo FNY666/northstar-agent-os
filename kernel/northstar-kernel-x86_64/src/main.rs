@@ -4233,6 +4233,12 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if host_wait::suppress_timer_reschedule() {
         return frame_ptr;
     }
+    if !unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() } && current_id() == ROOT_TASK_ID.get() {
+        // ATA/FAT16 host waits may admit IRQ0 while the kernel command lock
+        // keeps the interrupted frame at CPL0. Do not run the scheduler from
+        // that frame; the PIT tick is only the monotonic deadline source.
+        return frame_ptr;
+    }
     // FAT16 boots need the PIT as a monotonic source for ATA deadlines, but
     // ordinary FAT16 scenarios retain their deterministic cooperative
     // scheduler. Timer preemption remains exercised by its dedicated test;
@@ -5371,7 +5377,11 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         handle_keyboard_interrupt();
         return frame_ptr;
     }
-    if cs & 3 == 0 && vector == IDT_TIMER_VECTOR && unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() }
+    if cs & 3 == 0
+        && vector == IDT_TIMER_VECTOR
+        && (unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() }
+            || cfg!(northstar_ata_pio_test)
+            || cfg!(northstar_fat16_boot))
     {
         return handle_timer_interrupt(frame_ptr);
     }
@@ -7050,7 +7060,8 @@ extern "C" fn kernel_main() -> ! {
     initialize_pic_pit(
         cfg!(northstar_timer_preemption_test)
             || cfg!(northstar_idle_task_test)
-            || cfg!(northstar_fat16_boot),
+            || cfg!(northstar_fat16_boot)
+            || cfg!(northstar_ata_pio_test),
         cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
     );
     // Only now can a PIT wakeup safely enter the installed IDT.
