@@ -379,6 +379,22 @@ user_a_list_marker_done:
     movq $1, %rax
     movq $61, %rdi
     int $0x80
+    movq $30, %rax
+    movq $1, %rdi
+    movq $write_text_len, %rsi
+    int $0x80
+    cmpq $write_text_len, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq $1, %rdi
+    leaq append_text(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $62, %rdi
+    int $0x80
     movq $12, %rax
     movq $1, %rdi
     int $0x80
@@ -392,15 +408,17 @@ user_a_list_marker_done:
     movq $11, %rax
     movq $1, %rdi
     leaq user_buffer(%rip), %rsi
-    movq $write_text_len, %rdx
+    movq $(write_text_len + 1), %rdx
     int $0x80
-    cmpq $write_text_len, %rax
+    cmpq $(write_text_len + 1), %rax
     jne user_a_unexpected_return
     leaq user_buffer(%rip), %rdi
     leaq write_text(%rip), %rsi
     movq $write_text_len, %rcx
     cld
     repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $'!', (%rdi)
     jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
@@ -430,6 +448,9 @@ user_a_cold_boot_readback:
     movq $1, %rax
     movq $61, %rdi
     int $0x80
+    movq $1, %rax
+    movq $63, %rdi
+    int $0x80
     movq $12, %rax
     movq $1, %rdi
     int $0x80
@@ -443,15 +464,17 @@ user_a_cold_boot_readback:
     movq $11, %rax
     movq $1, %rdi
     leaq user_buffer(%rip), %rsi
-    movq $write_text_len, %rdx
+    movq $(write_text_len + 1), %rdx
     int $0x80
-    cmpq $write_text_len, %rax
+    cmpq $(write_text_len + 1), %rax
     jne user_a_unexpected_return
     leaq user_buffer(%rip), %rdi
     leaq write_text(%rip), %rsi
     movq $write_text_len, %rcx
     cld
     repe cmpsb
+    jne user_a_unexpected_return
+    cmpb $'!', (%rdi)
     jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
@@ -569,6 +592,8 @@ probe_text:
 write_text:
     .ascii "Northstar ATA write survives a cold reboot.\n"
 .set write_text_len, .-write_text
+append_text:
+    .ascii "!"
 
 .section .data.probe,"aw",@progbits
 .align 8
