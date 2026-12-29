@@ -153,8 +153,8 @@ fn main() {
         }
     }
     if let Some(phase) = ata_pio_test.as_deref() {
-        if !matches!(phase, "write" | "verify" | "no_device" | "device_error") {
-            panic!("NORTHSTAR_ATA_PIO_TEST must be write, verify, no_device, or device_error");
+        if !matches!(phase, "write" | "verify" | "no_device" | "device_error" | "permanent_busy") {
+            panic!("NORTHSTAR_ATA_PIO_TEST must be write, verify, no_device, device_error, or permanent_busy");
         }
     }
     if high_frame_test && !process_lifecycle_test {

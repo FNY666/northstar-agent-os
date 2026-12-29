@@ -99,6 +99,7 @@ QEMU_TESTS=(
   run-e820-qemu.sh
   run-high-physical-frame-qemu.sh
   run-ata-pio-qemu.sh
+  run-ata-permanent-busy-qemu.sh
   run-fat16-qemu.sh
   run-fat16-process-spawn-qemu.sh
 )

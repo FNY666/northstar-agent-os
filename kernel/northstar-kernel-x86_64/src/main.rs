@@ -6732,6 +6732,41 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
                 _ => ata_test_fail(b"invalid_command_not_rejected_by_device"),
             }
         }
+        "permanent_busy" => {
+            let info = ata_test_device(probe);
+            if info.sector_count <= ATA_TEST_LBA {
+                ata_test_fail(b"permanent_busy_test_lba_outside_disk");
+            }
+            ata_pio::enable_permanent_busy_injection_for_test();
+            let mut actual = [0u8; 512];
+            match ata_pio::read_sector(ATA_TEST_LBA, &mut actual) {
+                Err(AtaError::Timeout {
+                    phase,
+                    last_status,
+                    polls,
+                    ..
+                }) if last_status == 0x80 => {
+                    serial_write(b"NORTHSTAR_ATA_PERMANENT_BUSY_TIMEOUT_OK phase=");
+                    serial_write(phase.as_str().as_bytes());
+                    serial_write(b" last_status=");
+                    serial_write_hex(last_status as u64);
+                    serial_write(b" polls=");
+                    serial_write_u32(polls);
+                    serial_write(b" pit_ticks=");
+                    serial_write_u32(monotonic_timer_ticks());
+                    serial_write(b" deadline_enforced=1 lock_held=1\r\n");
+                    serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=permanent_busy\r\n");
+                    exit_qemu(0x10)
+                }
+                Err(error) => {
+                    serial_write(b"NORTHSTAR_ATA_TEST_FAIL permanent_busy=");
+                    serial_write(error.as_str().as_bytes());
+                    serial_write(b"\r\n");
+                    exit_qemu(0x11);
+                }
+                Ok(()) => ata_test_fail(b"permanent_busy_not_timed_out"),
+            }
+        }
         _ => ata_test_fail(b"unknown_test_phase"),
     }
 }

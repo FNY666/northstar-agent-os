@@ -38,6 +38,8 @@ static ATA_COMMAND_LOCK: AtomicBool = AtomicBool::new(false);
 static mut PRIMARY_MASTER_SECTORS: u32 = 0;
 #[cfg(target_arch = "x86_64")]
 static mut PRIMARY_MASTER_FLUSH_SUPPORTED: bool = false;
+#[cfg(northstar_ata_pio_test)]
+static ATA_PERMANENT_BUSY_INJECTION: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WaitPhase {
@@ -294,11 +296,24 @@ pub(crate) fn wait_status_with(
 #[cfg(target_arch = "x86_64")]
 fn wait_status(phase: WaitPhase, condition: StatusCondition) -> Result<u8, AtaError> {
     wait_status_with(
-        || port_read_u8(ALT_STATUS_CONTROL_PORT),
+        || {
+            #[cfg(northstar_ata_pio_test)]
+            if ATA_PERMANENT_BUSY_INJECTION.load(Ordering::Relaxed) {
+                return STATUS_BSY;
+            }
+            port_read_u8(ALT_STATUS_CONTROL_PORT)
+        },
         || port_read_u8(ERROR_PORT),
         phase,
         condition,
     )
+}
+
+/// Enable a permanent controller-busy response for the dedicated QEMU fault
+/// injection boot. This exists only in `northstar_ata_pio_test` builds.
+#[cfg(all(northstar_ata_pio_test, target_arch = "x86_64"))]
+pub(crate) fn enable_permanent_busy_injection_for_test() {
+    ATA_PERMANENT_BUSY_INJECTION.store(true, Ordering::Relaxed);
 }
 
 fn validate_lba(lba: u32, sector_count: u32) -> Result<(), AtaError> {
