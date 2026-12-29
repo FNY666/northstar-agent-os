@@ -80,6 +80,17 @@ user_a_list_marker_done:
     cmpq $-2, %rax
     jne user_a_unexpected_return
 
+    movq $34, %rax
+    movabsq $0x40002000, %rdi
+    int $0x80
+    cmpq $-14, %rax
+    jne user_a_unexpected_return
+    movq $34, %rax
+    leaq invalid_path(%rip), %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne user_a_unexpected_return
+
     /* Open the known disk file; first descriptor is task-local fd 0. */
     movq $10, %rax
     leaq probe_path(%rip), %rdi
@@ -352,6 +363,27 @@ user_a_list_marker_done:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    movq $34, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $31, %rax
+    movq $1, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $1, user_stat+16(%rip)
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $61, %rdi
+    int $0x80
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movq $10, %rax
     leaq write_path(%rip), %rdi
     int $0x80
@@ -382,6 +414,27 @@ user_a_list_marker_done:
 
 user_a_cold_boot_readback:
     /* A fresh QEMU process starts here only if NEW.TXT survived the prior boot. */
+    movq $34, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $31, %rax
+    movq $1, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $1, user_stat+16(%rip)
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $61, %rdi
+    int $0x80
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movq $10, %rax
     leaq write_path(%rip), %rdi
     int $0x80
