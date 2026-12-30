@@ -6590,10 +6590,14 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         (0, 6) => {
-            unsafe { addr_of_mut!(OBSERVED_TIMER_A_DONE).write(true) };
-            unsafe { addr_of_mut!(OBSERVED_FPU_A_OK).write(true) };
-            serial_write(b"NORTHSTAR_TIMER_TASK_DONE task=2\r\n");
-            serial_write(b"NORTHSTAR_FPU_CONTEXT_OK task=2\r\n");
+            if cfg!(northstar_timer_preemption_test) {
+                unsafe { addr_of_mut!(OBSERVED_TIMER_A_DONE).write(true) };
+                unsafe { addr_of_mut!(OBSERVED_FPU_A_OK).write(true) };
+                serial_write(b"NORTHSTAR_TIMER_TASK_DONE task=2\r\n");
+                serial_write(b"NORTHSTAR_FPU_CONTEXT_OK task=2\r\n");
+            } else {
+                serial_write(b"NORTHSTAR_STATIC_PIE_RELATIVE_RELOCATION_OK task=2 cpl=3\r\n");
+            }
             0
         }
         (1, 7) => {
@@ -10479,10 +10483,19 @@ extern "C" fn kernel_main() -> ! {
         Ok(image) => image,
         Err(error) => report_elf_rejection(error),
     };
+    let image_type: &[u8] = match (elf_bytes[16], elf_bytes[17]) {
+        (3, 0) => b"ET_DYN",
+        _ => b"ET_EXEC",
+    };
     #[cfg(all(northstar_fat16_boot, not(northstar_fat32_user_abi_test)))]
-    serial_write(b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=fat16_root entry=");
+    serial_write(b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=");
     #[cfg(any(not(northstar_fat16_boot), northstar_fat32_user_abi_test))]
-    serial_write(b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_EXEC source=floppy entry=");
+    serial_write(b"NORTHSTAR_ELF_LOAD_OK format=ELF64 type=");
+    serial_write(image_type);
+    #[cfg(all(northstar_fat16_boot, not(northstar_fat32_user_abi_test)))]
+    serial_write(b" source=fat16_root entry=");
+    #[cfg(any(not(northstar_fat16_boot), northstar_fat32_user_abi_test))]
+    serial_write(b" source=floppy entry=");
     serial_write_hex(loaded.entry);
     serial_write(b" segments=");
     serial_write_u32(loaded.segment_count as u32);

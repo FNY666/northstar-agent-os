@@ -429,3 +429,349 @@ fn rejected_image_does_not_modify_destination_frames() {
         .iter()
         .all(|page| page.iter().all(|&byte| byte == 0xA5)));
 }
+
+#[cfg(test)]
+mod static_pie_tests {
+    use super::*;
+
+    const PIE_RX_VADDR: u64 = 0x1000;
+    const PIE_RW_VADDR: u64 = 0x3000;
+    const PIE_RX_OFFSET: usize = 0x1000;
+    const PIE_RW_OFFSET: usize = 0x2000;
+    const PIE_DYNAMIC_OFFSET: usize = 0x2040;
+    const PIE_RELA_OFFSET: usize = 0x20a0;
+    const PIE_TARGET_VADDR: u64 = 0x3100;
+    const PIE_WINDOW_START: u64 = 0x400000;
+    const PIE_WINDOW_END: u64 = 0x407000;
+    const DT_RELA: u64 = 7;
+    const DT_RELASZ: u64 = 8;
+    const DT_RELAENT: u64 = 9;
+    const DT_RELACOUNT: u64 = 0x6fff_fff9;
+    const R_X86_64_RELATIVE: u64 = 8;
+
+    fn dynamic_phdr(offset: u64, vaddr: u64, filesz: u64, memsz: u64) -> Phdr {
+        Phdr {
+            kind: 2,
+            flags: PF_R | PF_W,
+            offset,
+            vaddr,
+            filesz,
+            memsz,
+            align: 8,
+        }
+    }
+
+    fn valid_pie() -> Vec<u8> {
+        let mut bytes = elf(
+            &[
+                segment(
+                    PF_R | PF_X,
+                    PIE_RX_VADDR,
+                    PIE_RX_OFFSET as u64,
+                    0x100,
+                    0x100,
+                ),
+                segment(
+                    PF_R | PF_W,
+                    PIE_RW_VADDR,
+                    PIE_RW_OFFSET as u64,
+                    0x200,
+                    0x1300,
+                ),
+                dynamic_phdr(PIE_DYNAMIC_OFFSET as u64, 0x3040, 80, 80),
+            ],
+            PIE_RX_VADDR + 0x10,
+            PIE_RW_OFFSET + 0x200,
+        );
+        put_u16(&mut bytes, 16, 3); // ET_DYN
+        bytes[PIE_RX_OFFSET..PIE_RX_OFFSET + 4].copy_from_slice(b"PIE!");
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET, DT_RELA);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 8, 0x30a0);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 16, DT_RELASZ);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 24, 24);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 32, DT_RELAENT);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 40, 24);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 48, DT_RELACOUNT);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 56, 1);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 64, 0);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 72, 0);
+        put_u64(&mut bytes, PIE_RELA_OFFSET, PIE_TARGET_VADDR);
+        put_u64(&mut bytes, PIE_RELA_OFFSET + 8, R_X86_64_RELATIVE);
+        put_u64(&mut bytes, PIE_RELA_OFFSET + 16, 0x1080);
+        put_u64(&mut bytes, PIE_RW_OFFSET + 0x100, 0xfeed_face);
+        bytes
+    }
+
+    fn expect_pie_error_unchanged(bytes: &[u8], expected: Error) {
+        expect_pie_error_unchanged_in_window(bytes, expected, PIE_WINDOW_START, PIE_WINDOW_END);
+    }
+
+    fn expect_pie_error_unchanged_in_window(
+        bytes: &[u8],
+        expected: Error,
+        window_start: u64,
+        window_end: u64,
+    ) {
+        let mut frames = fresh_frames();
+        let result = load(bytes, window_start, window_end, &mut frames);
+        assert_eq!(result, Err(expected), "got {:?}", result);
+        assert!(frames
+            .iter()
+            .all(|page| page.iter().all(|&byte| byte == 0xA5)));
+    }
+
+    #[test]
+    fn loads_static_pie_with_b_plus_a_relocation_bss_and_wx_separation() {
+        let bytes = valid_pie();
+        let mut frames = fresh_frames();
+        let loaded = load(&bytes, PIE_WINDOW_START, PIE_WINDOW_END, &mut frames).unwrap();
+
+        assert_eq!(loaded.entry, 0x400010);
+        assert_eq!(loaded.segment_count, 2);
+        assert_eq!(loaded.page_count, 3);
+        assert_eq!(loaded.mappings[0].virtual_address, 0x400000);
+        assert_eq!(loaded.mappings[0].flags, PF_R | PF_X);
+        assert_eq!(loaded.mappings[1].virtual_address, 0x402000);
+        assert_eq!(loaded.mappings[1].flags, PF_R | PF_W);
+        assert_eq!(loaded.mappings[2].virtual_address, 0x403000);
+        assert_eq!(loaded.mappings[2].flags, PF_R | PF_W);
+        assert_eq!(&frames[0][..4], b"PIE!");
+        assert_eq!(
+            u64::from_le_bytes(frames[1][0x100..0x108].try_into().unwrap()),
+            0x400080,
+            "R_X86_64_RELATIVE must store load_bias + addend"
+        );
+        assert!(frames[1][0x200..].iter().all(|&byte| byte == 0));
+        assert!(frames[2][..0x300].iter().all(|&byte| byte == 0));
+        assert_eq!(frames[3][0], 0xA5, "unused frames must remain untouched");
+    }
+
+    #[test]
+    fn aligns_window_start_and_applies_the_deterministic_load_bias() {
+        let bytes = valid_pie();
+        let mut frames = fresh_frames();
+        let loaded = load(&bytes, 0x400123, PIE_WINDOW_END, &mut frames).unwrap();
+        assert_eq!(loaded.entry, 0x401010);
+        assert_eq!(loaded.mappings[0].virtual_address, 0x401000);
+        assert_eq!(
+            u64::from_le_bytes(frames[1][0x100..0x108].try_into().unwrap()),
+            0x401080
+        );
+    }
+
+    #[test]
+    fn rejects_non_x86_64_pie_before_parsing_segments_without_touching_frames() {
+        let mut bytes = valid_pie();
+        put_u16(&mut bytes, 18, 3);
+        expect_pie_error_unchanged(&bytes, Error::UnsupportedMachine);
+    }
+
+    #[test]
+    fn rejects_unsupported_pie_dynamic_tags_without_touching_frames() {
+        let mut bytes = valid_pie();
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 64, 0x6000_0000);
+        expect_pie_error_unchanged(&bytes, Error::UnsupportedDynamicTag);
+    }
+
+    #[test]
+    fn rejects_duplicate_or_unterminated_dynamic_entries_without_touching_frames() {
+        let mut duplicate = valid_pie();
+        put_u64(&mut duplicate, PIE_DYNAMIC_OFFSET + 16, DT_RELA);
+        expect_pie_error_unchanged(&duplicate, Error::DuplicateDynamicTag);
+
+        let mut unterminated = valid_pie();
+        let dynamic_phdr_at = PHDR_OFFSET + 2 * PHDR_SIZE;
+        put_u64(&mut unterminated, dynamic_phdr_at + 32, 64);
+        expect_pie_error_unchanged(&unterminated, Error::InvalidDynamicSegment);
+    }
+
+    #[test]
+    fn rejects_bad_relocation_type_or_nonzero_symbol_without_touching_frames() {
+        let mut wrong_type = valid_pie();
+        put_u64(&mut wrong_type, PIE_RELA_OFFSET + 8, 1);
+        expect_pie_error_unchanged(&wrong_type, Error::UnsupportedRelocation);
+
+        let mut nonzero_symbol = valid_pie();
+        put_u64(
+            &mut nonzero_symbol,
+            PIE_RELA_OFFSET + 8,
+            (1u64 << 32) | R_X86_64_RELATIVE,
+        );
+        expect_pie_error_unchanged(&nonzero_symbol, Error::UnsupportedRelocation);
+    }
+
+    #[test]
+    fn rejects_read_only_and_unmapped_relocation_targets_without_touching_frames() {
+        let mut read_only = valid_pie();
+        put_u64(&mut read_only, PIE_RELA_OFFSET, PIE_RX_VADDR + 0x10);
+        expect_pie_error_unchanged(&read_only, Error::RelocationTargetNotWritable);
+
+        let mut unmapped = valid_pie();
+        put_u64(&mut unmapped, PIE_RELA_OFFSET, 0x5000);
+        expect_pie_error_unchanged(&unmapped, Error::RelocationTargetOutOfRange);
+    }
+
+    #[test]
+    fn rejects_overlapping_relocation_write_ranges_without_touching_frames() {
+        let mut bytes = valid_pie();
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 24, 48);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 56, 2);
+        put_u64(&mut bytes, PIE_RELA_OFFSET + 24, PIE_TARGET_VADDR + 4);
+        put_u64(&mut bytes, PIE_RELA_OFFSET + 24 + 8, R_X86_64_RELATIVE);
+        put_u64(&mut bytes, PIE_RELA_OFFSET + 24 + 16, 0x1080);
+        expect_pie_error_unchanged(&bytes, Error::DuplicateRelocationTarget);
+    }
+
+    #[test]
+    fn rejects_relocation_count_over_limit_without_touching_frames() {
+        let mut bytes = valid_pie();
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 24, 65 * 24);
+        put_u64(&mut bytes, PIE_DYNAMIC_OFFSET + 56, 65);
+        expect_pie_error_unchanged(&bytes, Error::TooManyRelocations);
+    }
+
+    #[test]
+    fn rejects_bad_relocation_target_and_addend_overflow_without_touching_frames() {
+        let mut target_overflow = valid_pie();
+        put_u64(&mut target_overflow, PIE_RELA_OFFSET, u64::MAX - 3);
+        expect_pie_error_unchanged(&target_overflow, Error::AddressOverflow);
+
+        let mut addend_underflow = valid_pie();
+        put_u64(&mut addend_underflow, PIE_RELA_OFFSET + 16, i64::MIN as u64);
+        expect_pie_error_unchanged(&addend_underflow, Error::AddressOverflow);
+
+        let mut value_out_of_range = valid_pie();
+        put_u64(&mut value_out_of_range, PIE_RELA_OFFSET + 16, 0x9000);
+        expect_pie_error_unchanged(&value_out_of_range, Error::RelocationValueOutOfRange);
+    }
+
+    #[test]
+    fn rejects_invalid_entry_overlap_and_interpreter_headers_without_touching_frames() {
+        let mut bad_entry = valid_pie();
+        put_u64(&mut bad_entry, 24, PIE_RW_VADDR + 0x100);
+        expect_pie_error_unchanged(&bad_entry, Error::EntryNotExecutable);
+
+        let mut overlap = valid_pie();
+        let rw_phdr_at = PHDR_OFFSET + PHDR_SIZE;
+        put_u64(&mut overlap, rw_phdr_at + 16, 0x1800);
+        put_u64(&mut overlap, rw_phdr_at + 48, 1);
+        expect_pie_error_unchanged(&overlap, Error::OverlappingPages);
+
+        let mut interpreter = valid_pie();
+        let dynamic_phdr_at = PHDR_OFFSET + 2 * PHDR_SIZE;
+        put_u32(&mut interpreter, dynamic_phdr_at, 3); // PT_INTERP
+        expect_pie_error_unchanged(&interpreter, Error::UnknownProgramHeader);
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_and_out_of_load_dynamic_segments_without_touching_frames() {
+        let mut missing = valid_pie();
+        put_u16(&mut missing, 56, 2);
+        expect_pie_error_unchanged(&missing, Error::MissingDynamicSegment);
+
+        let mut duplicate = valid_pie();
+        let dynamic_phdr_at = PHDR_OFFSET + 2 * PHDR_SIZE;
+        duplicate.copy_within(
+            dynamic_phdr_at..dynamic_phdr_at + PHDR_SIZE,
+            dynamic_phdr_at + PHDR_SIZE,
+        );
+        put_u16(&mut duplicate, 56, 4);
+        expect_pie_error_unchanged(&duplicate, Error::DuplicateDynamicSegment);
+
+        let mut outside_load = valid_pie();
+        put_u64(&mut outside_load, dynamic_phdr_at + 16, 0x5040);
+        expect_pie_error_unchanged(&outside_load, Error::InvalidDynamicSegment);
+
+        let mut overflow = valid_pie();
+        put_u64(&mut overflow, dynamic_phdr_at + 16, u64::MAX - 7);
+        expect_pie_error_unchanged(&overflow, Error::InvalidDynamicSegment);
+    }
+
+    #[test]
+    fn rejects_invalid_rela_metadata_without_touching_frames() {
+        let mut bad_entry_size = valid_pie();
+        put_u64(&mut bad_entry_size, PIE_DYNAMIC_OFFSET + 40, 16);
+        expect_pie_error_unchanged(&bad_entry_size, Error::InvalidRelocationTable);
+
+        let mut bad_rela_size = valid_pie();
+        put_u64(&mut bad_rela_size, PIE_DYNAMIC_OFFSET + 24, 25);
+        expect_pie_error_unchanged(&bad_rela_size, Error::InvalidRelocationTable);
+
+        let mut count_mismatch = valid_pie();
+        put_u64(&mut count_mismatch, PIE_DYNAMIC_OFFSET + 56, 2);
+        expect_pie_error_unchanged(&count_mismatch, Error::InvalidRelocationTable);
+
+        let mut unaligned_table = valid_pie();
+        put_u64(&mut unaligned_table, PIE_DYNAMIC_OFFSET + 8, 0x30a1);
+        expect_pie_error_unchanged(&unaligned_table, Error::InvalidRelocationTable);
+    }
+
+    #[test]
+    fn rejects_unsorted_wx_or_misaligned_pie_segments_without_touching_frames() {
+        let mut unsorted = valid_pie();
+        let first = PHDR_OFFSET;
+        let second = PHDR_OFFSET + PHDR_SIZE;
+        let first_bytes = unsorted[first..first + PHDR_SIZE].to_vec();
+        let second_bytes = unsorted[second..second + PHDR_SIZE].to_vec();
+        unsorted[first..first + PHDR_SIZE].copy_from_slice(&second_bytes);
+        unsorted[second..second + PHDR_SIZE].copy_from_slice(&first_bytes);
+        expect_pie_error_unchanged(&unsorted, Error::UnsortedLoadSegments);
+
+        let mut wx = valid_pie();
+        put_u32(&mut wx, PHDR_OFFSET + 4, PF_R | PF_W | PF_X);
+        expect_pie_error_unchanged(&wx, Error::WriteExecute);
+
+        let mut misaligned = valid_pie();
+        put_u64(&mut misaligned, PHDR_OFFSET + PHDR_SIZE + 8, 0x2001);
+        expect_pie_error_unchanged(&misaligned, Error::MisalignedSegment);
+    }
+
+    #[test]
+    fn rejects_pie_program_header_page_and_window_limits_without_touching_frames() {
+        let mut too_many_phdrs = valid_pie();
+        put_u16(&mut too_many_phdrs, 56, 65);
+        expect_pie_error_unchanged(&too_many_phdrs, Error::TooManyProgramHeaders);
+
+        let mut too_many_loads = valid_pie();
+        put_u16(&mut too_many_loads, 56, 6);
+        for index in 0..3 {
+            let at = PHDR_OFFSET + (3 + index) * PHDR_SIZE;
+            put_u32(&mut too_many_loads, at, 1);
+            put_u32(&mut too_many_loads, at + 4, PF_R);
+            put_u64(&mut too_many_loads, at + 8, 0x2200);
+            put_u64(
+                &mut too_many_loads,
+                at + 16,
+                0x6000 + (index as u64) * 0x1000,
+            );
+            put_u64(&mut too_many_loads, at + 32, 0);
+            put_u64(&mut too_many_loads, at + 40, 1);
+            put_u64(&mut too_many_loads, at + 48, 1);
+        }
+        expect_pie_error_unchanged(&too_many_loads, Error::TooManyLoadSegments);
+
+        let mut too_many_pages = valid_pie();
+        put_u64(&mut too_many_pages, PHDR_OFFSET + PHDR_SIZE + 40, 0x12000);
+        expect_pie_error_unchanged_in_window(
+            &too_many_pages,
+            Error::TooManyPages,
+            PIE_WINDOW_START,
+            0x500000,
+        );
+
+        let bytes = valid_pie();
+        expect_pie_error_unchanged_in_window(
+            &bytes,
+            Error::WindowViolation,
+            PIE_WINDOW_START,
+            0x403000,
+        );
+
+        expect_pie_error_unchanged_in_window(
+            &bytes,
+            Error::AddressOverflow,
+            0xffff_ffff_ffff_f000,
+            u64::MAX,
+        );
+    }
+}

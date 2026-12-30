@@ -1,4 +1,5 @@
-//! A bounded, allocation-free ELF64 little-endian x86_64 ET_EXEC loader.
+//! A bounded, allocation-free ELF64 little-endian x86_64 loader for ET_EXEC
+//! and a strict, no-interpreter static-PIE ET_DYN profile.
 //!
 //! This module uses only `core` and is `no_std` compatible. It validates the
 //! complete image before modifying frames, then populates only returned pages.
@@ -15,11 +16,15 @@ const PROGRAM_HEADER_SIZE: usize = 56;
 const PT_NULL: u32 = 0;
 const PT_LOAD: u32 = 1;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const EV_CURRENT: u32 = 1;
 const PAGE_MASK: u64 = (PAGE_SIZE as u64) - 1;
+
+#[path = "elf_static_pie.rs"]
+mod static_pie;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PageMapping {
@@ -65,6 +70,21 @@ pub enum Error {
     OverlappingPages,
     TooManyPages,
     EntryNotExecutable,
+    TooManyProgramHeaders,
+    MissingDynamicSegment,
+    DuplicateDynamicSegment,
+    InvalidDynamicSegment,
+    UnsortedLoadSegments,
+    UnsupportedDynamicTag,
+    DuplicateDynamicTag,
+    MissingRelocationMetadata,
+    InvalidRelocationTable,
+    TooManyRelocations,
+    UnsupportedRelocation,
+    RelocationTargetNotWritable,
+    RelocationTargetOutOfRange,
+    RelocationValueOutOfRange,
+    DuplicateRelocationTarget,
 }
 
 impl Error {
@@ -95,6 +115,21 @@ impl Error {
             Self::OverlappingPages => "OverlappingPages",
             Self::TooManyPages => "TooManyPages",
             Self::EntryNotExecutable => "EntryNotExecutable",
+            Self::TooManyProgramHeaders => "TooManyProgramHeaders",
+            Self::MissingDynamicSegment => "MissingDynamicSegment",
+            Self::DuplicateDynamicSegment => "DuplicateDynamicSegment",
+            Self::InvalidDynamicSegment => "InvalidDynamicSegment",
+            Self::UnsortedLoadSegments => "UnsortedLoadSegments",
+            Self::UnsupportedDynamicTag => "UnsupportedDynamicTag",
+            Self::DuplicateDynamicTag => "DuplicateDynamicTag",
+            Self::MissingRelocationMetadata => "MissingRelocationMetadata",
+            Self::InvalidRelocationTable => "InvalidRelocationTable",
+            Self::TooManyRelocations => "TooManyRelocations",
+            Self::UnsupportedRelocation => "UnsupportedRelocation",
+            Self::RelocationTargetNotWritable => "RelocationTargetNotWritable",
+            Self::RelocationTargetOutOfRange => "RelocationTargetOutOfRange",
+            Self::RelocationValueOutOfRange => "RelocationValueOutOfRange",
+            Self::DuplicateRelocationTarget => "DuplicateRelocationTarget",
         }
     }
 }
@@ -152,9 +187,11 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     ])
 }
 
-/// Load a bounded ELF64 little-endian x86_64 `ET_EXEC` image into caller-owned
-/// 4 KiB frames. Every mapped page must fit wholly within `[window_start,
-/// window_end)`. `frames` is untouched if validation fails.
+/// Load a bounded ELF64 little-endian x86_64 `ET_EXEC` or supported static-PIE
+/// `ET_DYN` image into caller-owned 4 KiB frames. The ET_DYN profile accepts at
+/// most one `PT_DYNAMIC` and symbol-zero `R_X86_64_RELATIVE` RELA entries only.
+/// Every mapped page must fit wholly within `[window_start, window_end)`;
+/// `frames` is untouched if validation fails.
 pub fn load(
     bytes: &[u8],
     window_start: u64,
@@ -176,7 +213,8 @@ pub fn load(
     if bytes[6] != 1 {
         return Err(Error::BadIdentVersion);
     }
-    if read_u16(bytes, 16) != ET_EXEC {
+    let image_type = read_u16(bytes, 16);
+    if image_type != ET_EXEC && image_type != ET_DYN {
         return Err(Error::UnsupportedType);
     }
     if read_u16(bytes, 18) != EM_X86_64 {
@@ -184,6 +222,9 @@ pub fn load(
     }
     if read_u32(bytes, 20) != EV_CURRENT {
         return Err(Error::BadVersion);
+    }
+    if image_type == ET_DYN {
+        return static_pie::load_static_pie(bytes, window_start, window_end, frames);
     }
 
     let header_size = read_u16(bytes, 52) as usize;
