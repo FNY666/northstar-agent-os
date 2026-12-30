@@ -2553,9 +2553,13 @@ impl fat16::SectorDevice for AtaFatDisk {
         match unsafe { addr_of!(STORAGE_BACKEND).read() } {
             StorageBackend::Ata => ata_pio::write_sector(lba, sector).map_err(StorageError::Ata),
             StorageBackend::Virtio => {
-                virtio_blk::write_sector(lba, sector).map_err(StorageError::Virtio)
+                fat16::write_and_flush(|| virtio_blk::write_sector(lba, sector), virtio_blk::flush)
+                    .map_err(StorageError::Virtio)
             }
-            StorageBackend::Nvme => nvme::write_sector(lba, sector).map_err(StorageError::Nvme),
+            StorageBackend::Nvme => {
+                fat16::write_and_flush(|| nvme::write_sector(lba, sector), nvme::flush)
+                    .map_err(StorageError::Nvme)
+            }
         }
     }
 
@@ -2573,9 +2577,13 @@ impl fat16::SectorDevice for AtaFatDisk {
         match unsafe { addr_of!(STORAGE_BACKEND).read() } {
             StorageBackend::Ata => ata_pio::write_sectors(lba, buffer).map_err(StorageError::Ata),
             StorageBackend::Virtio => {
-                virtio_blk::write_sectors(lba, buffer).map_err(StorageError::Virtio)
+                fat16::write_and_flush(|| virtio_blk::write_sectors(lba, buffer), virtio_blk::flush)
+                    .map_err(StorageError::Virtio)
             }
-            StorageBackend::Nvme => nvme::write_sectors(lba, buffer).map_err(StorageError::Nvme),
+            StorageBackend::Nvme => {
+                fat16::write_and_flush(|| nvme::write_sectors(lba, buffer), nvme::flush)
+                    .map_err(StorageError::Nvme)
+            }
         }
     }
 
@@ -2944,6 +2952,49 @@ fn prepare_fat32_user_abi_test() {
     if volume.volume_start() != 2048 || volume.root_cluster() != 7 {
         serial_write(b"NORTHSTAR_FAT32_USER_ABI_FAIL reason=volume_identity\r\n");
         exit_qemu(0x14);
+    }
+    let backend = unsafe { addr_of!(STORAGE_BACKEND).read() };
+    if backend != StorageBackend::Ata {
+        let flush_count = || match backend {
+            StorageBackend::Ata => 0,
+            StorageBackend::Virtio => virtio_blk::flush_count(),
+            StorageBackend::Nvme => nvme::flush_count(),
+        };
+        let before = flush_count();
+        let probe_lba = volume.volume_start();
+        let mut probe_sector = [0u8; fat16::SECTOR_SIZE];
+        if let Err(error) =
+            fat16::SectorDevice::read_sector(&mut device, probe_lba, &mut probe_sector)
+        {
+            serial_write(b"NORTHSTAR_FAT32_USER_ABI_FAIL reason=durability_probe_read_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+        if let Err(error) = fat16::SectorDevice::write_sector(&mut device, probe_lba, &probe_sector)
+        {
+            serial_write(b"NORTHSTAR_FAT32_USER_ABI_FAIL reason=durability_probe_write_");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            exit_qemu(0x14);
+        }
+        let after = flush_count();
+        if after <= before {
+            serial_write(
+                b"NORTHSTAR_FAT32_USER_ABI_FAIL reason=durability_probe_missing_flush\r\n",
+            );
+            exit_qemu(0x14);
+        }
+        let flush_delta = after - before;
+        serial_write(b"NORTHSTAR_FAT32_USER_ABI_DURABILITY_PROBE backend=");
+        serial_write(match backend {
+            StorageBackend::Ata => b"ata" as &[u8],
+            StorageBackend::Virtio => b"virtio",
+            StorageBackend::Nvme => b"nvme",
+        });
+        serial_write(b" flush_delta=");
+        serial_write_u32(flush_delta);
+        serial_write(b" unchanged=1\r\n");
     }
     serial_write(
         b"NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 root_writable=1\r\n",

@@ -53,6 +53,8 @@ pub trait SectorDevice {
 
     fn sector_count(&self) -> u32;
     fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error>;
+
+    /// Return success only after this sector is durable on the device.
     fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error>;
 
     /// Make every earlier successful write durable before returning success.
@@ -72,7 +74,8 @@ pub trait SectorDevice {
         Ok(())
     }
 
-    /// Write a whole-sector byte buffer. Legacy devices inherit the single-sector fallback.
+    /// Write all sectors and return success only after each is durable.
+    /// Legacy devices inherit the single-sector fallback.
     fn write_sectors(&mut self, lba: u32, buffer: &[u8]) -> Result<(), Self::Error> {
         assert_eq!(buffer.len() % SECTOR_SIZE, 0);
         for (index, bytes) in buffer.chunks_exact(SECTOR_SIZE).enumerate() {
@@ -84,6 +87,15 @@ pub trait SectorDevice {
         }
         Ok(())
     }
+}
+
+/// Complete a raw write with the persistence barrier required by the device contract.
+pub(crate) fn write_and_flush<E>(
+    write: impl FnOnce() -> Result<(), E>,
+    flush: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    write()?;
+    flush()
 }
 
 fn verify_written_sector<D: SectorDevice>(

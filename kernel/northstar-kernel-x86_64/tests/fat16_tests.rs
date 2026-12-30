@@ -25,6 +25,54 @@ enum DeviceError {
     OutOfRange,
 }
 
+#[test]
+fn durable_write_flushes_after_the_write() {
+    let calls = std::cell::RefCell::new(Vec::new());
+    let result = fat16::write_and_flush(
+        || {
+            calls.borrow_mut().push("write");
+            Ok::<(), DeviceError>(())
+        },
+        || {
+            calls.borrow_mut().push("flush");
+            Ok(())
+        },
+    );
+
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls.into_inner(), ["write", "flush"]);
+}
+
+#[test]
+fn durable_write_does_not_flush_after_write_error() {
+    let mut flushed = false;
+    let result = fat16::write_and_flush(
+        || Err::<(), _>(DeviceError::Io),
+        || {
+            flushed = true;
+            Ok(())
+        },
+    );
+
+    assert_eq!(result, Err(DeviceError::Io));
+    assert!(!flushed);
+}
+
+#[test]
+fn durable_write_propagates_flush_error() {
+    let mut wrote = false;
+    let result = fat16::write_and_flush(
+        || {
+            wrote = true;
+            Ok::<(), DeviceError>(())
+        },
+        || Err(DeviceError::Io),
+    );
+
+    assert!(wrote);
+    assert_eq!(result, Err(DeviceError::Io));
+}
+
 struct MemoryDisk {
     sectors: BTreeMap<u32, [u8; SECTOR_SIZE]>,
     count: u32,

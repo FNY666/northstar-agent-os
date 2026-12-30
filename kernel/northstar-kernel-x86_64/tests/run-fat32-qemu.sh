@@ -342,6 +342,14 @@ if [ "$FAT32_USER_ABI_TEST" = 1 ]; then
     echo "FAT32 user ABI mutation did not complete any NVMe FLUSH requests" >&2
     exit 1
   fi
+  if [ "$VIRTIO_BLK_TEST" = 1 ] && ! grep -Eq 'NORTHSTAR_FAT32_USER_ABI_DURABILITY_PROBE backend=virtio flush_delta=[1-9][0-9]* unchanged=1' "$SERIAL"; then
+    echo "same-sector VirtIO write did not complete a FLUSH without changing the disk image" >&2
+    exit 1
+  fi
+  if [ "$NVME_BLK_TEST" = 1 ] && ! grep -Eq 'NORTHSTAR_FAT32_USER_ABI_DURABILITY_PROBE backend=nvme flush_delta=[1-9][0-9]* unchanged=1' "$SERIAL"; then
+    echo "same-sector NVMe write did not complete a FLUSH without changing the disk image" >&2
+    exit 1
+  fi
 else
   if ! grep -Fq 'NORTHSTAR_FAT32_QEMU_OK start_lba=2048 root_cluster=7 unicode_path=1 directory_pagination=1 nested_lookup=1 cross_cluster_read=1 readonly=1' "$SERIAL"; then
     echo "required FAT32 BIOS verification marker missing" >&2
