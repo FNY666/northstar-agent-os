@@ -408,7 +408,14 @@ isr_\number:
 
 ISR_NOERR 0
 ISR_NOERR 1
-ISR_NOERR 2
+.global isr_2
+.type isr_2,@function
+isr_2:
+    /* Keep entry bounded: no GPR/stack adjustment, software lock, log, or Rust call. */
+    movq %rsp, NORTHSTAR_NMI_LAST_FRAME_RSP(%rip)
+    lock incq NORTHSTAR_NMI_ENTRY_COUNT(%rip)
+    iretq
+.size isr_2, .-isr_2
 ISR_NOERR 3
 ISR_NOERR 4
 ISR_NOERR 5
@@ -454,6 +461,40 @@ ISR_NOERR 44
 ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
+
+.global northstar_nmi_test_wait
+.type northstar_nmi_test_wait,@function
+northstar_nmi_test_wait:
+    pushq %rbx
+    pushq %r12
+    movl $0x4e4d4931, %ebx
+    movl $0x4e4d4932, %r12d
+    cli
+    movq %rsp, NORTHSTAR_NMI_TEST_EXPECTED_RSP(%rip)
+.global northstar_nmi_test_wait_loop_begin
+northstar_nmi_test_wait_loop_begin:
+    cmpq $0, NORTHSTAR_NMI_ENTRY_COUNT(%rip)
+    jne .Lnmi_test_wait_done
+    pause
+    jmp northstar_nmi_test_wait_loop_begin
+.Lnmi_test_wait_done:
+.global northstar_nmi_test_wait_loop_end
+northstar_nmi_test_wait_loop_end:
+    cmpq $0x4e4d4931, %rbx
+    jne .Lnmi_test_wait_fail
+    cmpq $0x4e4d4932, %r12
+    jne .Lnmi_test_wait_fail
+    cmpq NORTHSTAR_NMI_TEST_EXPECTED_RSP(%rip), %rsp
+    jne .Lnmi_test_wait_fail
+    xorl %eax, %eax
+    jmp .Lnmi_test_wait_return
+.Lnmi_test_wait_fail:
+    movl $1, %eax
+.Lnmi_test_wait_return:
+    popq %r12
+    popq %rbx
+    ret
+.size northstar_nmi_test_wait, .-northstar_nmi_test_wait
 
 .globl isr_syscall
 .type isr_syscall,@function

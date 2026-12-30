@@ -51,6 +51,12 @@ fn main() {
             panic!("NORTHSTAR_KERNEL_DOUBLE_FAULT_TEST must be 0 or 1");
         }
     }
+    let kernel_nmi_test = env::var("NORTHSTAR_KERNEL_NMI_TEST").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_KERNEL_NMI_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_KERNEL_NMI_TEST must be 0 or 1");
+        }
+    }
     let kernel_wx_test = env::var("NORTHSTAR_KERNEL_WX_TEST").ok().as_deref() == Some("1");
     let kernel_smep_test = env::var("NORTHSTAR_KERNEL_SMEP_TEST").ok().as_deref() == Some("1");
     let kernel_smap_test = env::var("NORTHSTAR_KERNEL_SMAP_TEST").ok().as_deref() == Some("1");
@@ -148,6 +154,7 @@ fn main() {
         || elf_page_permissions_test
         || kernel_exception_test
         || kernel_double_fault_test
+        || kernel_nmi_test
         || kernel_wx_test
         || kernel_smep_test
         || kernel_smap_test
@@ -234,6 +241,7 @@ fn main() {
         elf_page_permissions_test,
         kernel_exception_test,
         kernel_double_fault_test,
+        kernel_nmi_test,
         kernel_wx_test,
         kernel_smep_test,
         kernel_smap_test,
@@ -343,6 +351,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_EXCEPTION_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_DOUBLE_FAULT_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_NMI_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_WX_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_SMEP_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_SMAP_TEST");
@@ -374,6 +383,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_elf_page_permissions_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_exception_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_double_fault_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_kernel_nmi_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_wx_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_smep_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_smap_test)");
@@ -421,6 +431,9 @@ fn main() {
     }
     if kernel_double_fault_test {
         println!("cargo:rustc-cfg=northstar_kernel_double_fault_test");
+    }
+    if kernel_nmi_test {
+        println!("cargo:rustc-cfg=northstar_kernel_nmi_test");
     }
     if kernel_wx_test {
         println!("cargo:rustc-cfg=northstar_kernel_wx_test");

@@ -155,6 +155,7 @@ const IDT_APIC_SPURIOUS_VECTOR: u64 = 255;
 const IDT_KEYBOARD_VECTOR: u64 = 33;
 const IDT_SYSCALL_VECTOR: u64 = 128;
 const IDT_INVALID_OPCODE_VECTOR: u64 = 6;
+const IDT_NMI_VECTOR: u64 = 2;
 const IDT_DOUBLE_FAULT_VECTOR: u64 = 8;
 const IDT_GENERAL_PROTECTION_VECTOR: u64 = 13;
 const IDT_PAGE_FAULT_VECTOR: u64 = 14;
@@ -420,6 +421,8 @@ struct FpuState([u8; 512]);
 struct TssBytes([u8; 104]);
 #[repr(C, align(4096))]
 struct DoubleFaultStack([u8; PAGE_SIZE]);
+#[repr(C, align(4096))]
+struct NmiStack([u8; PAGE_SIZE]);
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct IdtEntry {
@@ -533,6 +536,13 @@ static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
 static mut E1000_TEST_IDT: [IdtEntry; 48] = [EMPTY_IDT_ENTRY; 48];
 static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
 static mut DOUBLE_FAULT_STACK: DoubleFaultStack = DoubleFaultStack([0; PAGE_SIZE]);
+static mut NMI_STACK: NmiStack = NmiStack([0; PAGE_SIZE]);
+#[unsafe(no_mangle)]
+static mut NORTHSTAR_NMI_ENTRY_COUNT: u64 = 0;
+#[unsafe(no_mangle)]
+static mut NORTHSTAR_NMI_LAST_FRAME_RSP: u64 = 0;
+#[unsafe(no_mangle)]
+static mut NORTHSTAR_NMI_TEST_EXPECTED_RSP: u64 = 0;
 static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
     [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
 #[cfg(northstar_fat16_boot)]
@@ -821,6 +831,12 @@ unsafe extern "C" {
     static mut gdt_tss_high: u64;
     #[cfg(northstar_kernel_double_fault_test)]
     fn northstar_trigger_double_fault() -> !;
+    #[cfg(northstar_kernel_nmi_test)]
+    fn northstar_nmi_test_wait() -> u64;
+    #[cfg(northstar_kernel_nmi_test)]
+    fn northstar_nmi_test_wait_loop_begin();
+    #[cfg(northstar_kernel_nmi_test)]
+    fn northstar_nmi_test_wait_loop_end();
     static __kernel_start: u8;
     static __kernel_end: u8;
     static __kernel_text_start: u8;
@@ -1664,6 +1680,128 @@ fn set_tss_rsp0(stack_top: u64) {
         let tss = addr_of_mut!(TSS_BYTES.0).cast::<u8>();
         tss.add(4).cast::<u64>().write_unaligned(stack_top);
     }
+}
+
+#[cfg(northstar_kernel_nmi_test)]
+fn nmi_ist_test_fail(reason: &[u8]) -> ! {
+    serial_write(b"NORTHSTAR_NMI_IST_FAIL reason=");
+    serial_write(reason);
+    serial_write(b"\r\n");
+    exit_qemu(0x11)
+}
+
+#[cfg(northstar_kernel_nmi_test)]
+fn run_nmi_ist_test() -> ! {
+    const NMI_STACK_CANARY: u64 = 0x4e4d_4953_5443_414e;
+    const NMI_IF_MASK: u64 = 1 << 9;
+    const NMI_HARDWARE_FRAME_BYTES: u64 = 5 * size_of::<u64>() as u64;
+
+    let nmi_stack_start = unsafe { addr_of!(NMI_STACK.0) as u64 };
+    let nmi_stack_end = nmi_stack_start + PAGE_SIZE as u64;
+    let double_fault_stack_start = unsafe { addr_of!(DOUBLE_FAULT_STACK.0) as u64 };
+    let double_fault_stack_end = double_fault_stack_start + PAGE_SIZE as u64;
+    let double_fault_stack_top = double_fault_stack_end;
+    let nmi_stack_top = nmi_stack_end;
+
+    if nmi_stack_start & (PAGE_SIZE as u64 - 1) != 0
+        || double_fault_stack_start & (PAGE_SIZE as u64 - 1) != 0
+        || nmi_stack_start < double_fault_stack_end && double_fault_stack_start < nmi_stack_end
+    {
+        nmi_ist_test_fail(b"stack_layout");
+    }
+
+    unsafe {
+        addr_of_mut!(NMI_STACK.0)
+            .cast::<u64>()
+            .write_volatile(NMI_STACK_CANARY);
+        addr_of_mut!(NORTHSTAR_NMI_ENTRY_COUNT).write_volatile(0);
+        addr_of_mut!(NORTHSTAR_NMI_LAST_FRAME_RSP).write_volatile(0);
+        addr_of_mut!(NORTHSTAR_NMI_TEST_EXPECTED_RSP).write_volatile(0);
+    }
+
+    let tss_bytes = unsafe { addr_of!(TSS_BYTES.0).cast::<u8>() };
+    let tss_rsp0_before = unsafe { tss_bytes.add(4).cast::<u64>().read_unaligned() };
+    let tss_ist1 = unsafe { tss_bytes.add(36).cast::<u64>().read_unaligned() };
+    let tss_ist2 = unsafe { tss_bytes.add(44).cast::<u64>().read_unaligned() };
+    let nmi_gate = unsafe {
+        addr_of!(IDT)
+            .cast::<IdtEntry>()
+            .add(IDT_NMI_VECTOR as usize)
+            .read_unaligned()
+    };
+    let nmi_gate_handler = (nmi_gate.offset_low as u64)
+        | ((nmi_gate.offset_middle as u64) << 16)
+        | ((nmi_gate.offset_high as u64) << 32);
+    let expected_nmi_handler = unsafe {
+        addr_of!(isr_stub_table)
+            .cast::<u64>()
+            .add(IDT_NMI_VECTOR as usize)
+            .read()
+    };
+
+    if tss_ist1 != double_fault_stack_top
+        || tss_ist2 != nmi_stack_top
+        || nmi_gate.ist != 2
+        || nmi_gate.selector != KERNEL_CODE_SELECTOR
+        || nmi_gate.attributes != 0x8e
+        || nmi_gate_handler != expected_nmi_handler
+    {
+        nmi_ist_test_fail(b"tss_or_idt_configuration");
+    }
+
+    serial_write(b"NORTHSTAR_NMI_IST_TEST_READY vector=2 ist=2 vcpu=1\r\n");
+    let wait_result = unsafe { northstar_nmi_test_wait() };
+    if wait_result != 0 {
+        nmi_ist_test_fail(b"register_or_rsp_restore");
+    }
+
+    let entry_count = unsafe { addr_of!(NORTHSTAR_NMI_ENTRY_COUNT).read_volatile() };
+    let frame_start = unsafe { addr_of!(NORTHSTAR_NMI_LAST_FRAME_RSP).read_volatile() };
+    let expected_rsp = unsafe { addr_of!(NORTHSTAR_NMI_TEST_EXPECTED_RSP).read_volatile() };
+    let tss_rsp0_after = unsafe { tss_bytes.add(4).cast::<u64>().read_unaligned() };
+    let canary = unsafe { addr_of!(NMI_STACK.0).cast::<u64>().read_volatile() };
+    if entry_count != 1 {
+        nmi_ist_test_fail(b"entry_count");
+    }
+    if tss_rsp0_before == 0 || tss_rsp0_after != tss_rsp0_before {
+        nmi_ist_test_fail(b"rsp0_changed");
+    }
+    if canary != NMI_STACK_CANARY {
+        nmi_ist_test_fail(b"ist2_lower_canary");
+    }
+    let frame_end = match frame_start.checked_add(NMI_HARDWARE_FRAME_BYTES) {
+        Some(end) => end,
+        None => nmi_ist_test_fail(b"frame_address_overflow"),
+    };
+    if frame_start < nmi_stack_start || frame_end > nmi_stack_end {
+        nmi_ist_test_fail(b"frame_outside_ist2");
+    }
+
+    let frame = frame_start as *const u64;
+    let (rip, cs, rflags, interrupted_rsp, ss) = unsafe {
+        (
+            frame.read_unaligned(),
+            frame.add(1).read_unaligned(),
+            frame.add(2).read_unaligned(),
+            frame.add(3).read_unaligned(),
+            frame.add(4).read_unaligned(),
+        )
+    };
+    let loop_begin = northstar_nmi_test_wait_loop_begin as *const () as u64;
+    let loop_end = northstar_nmi_test_wait_loop_end as *const () as u64;
+    if !(loop_begin..loop_end).contains(&rip)
+        || cs != KERNEL_CODE_SELECTOR as u64
+        || ss != 0x10
+        || rflags & NMI_IF_MASK != 0
+        || interrupted_rsp != expected_rsp
+    {
+        nmi_ist_test_fail(b"hardware_frame_or_interrupted_context");
+    }
+
+    serial_write(
+        b"NORTHSTAR_NMI_IST_OK vector=2 ist=2 frame_on_ist2=1 hardware_error_code=none if=0 registers_restored=1 count=1 bytes=40 rsp0_unchanged=1\r\n",
+    );
+    exit_qemu(0x10)
 }
 
 fn enable_nx_if_supported() -> bool {
@@ -7020,10 +7158,15 @@ fn install_tss_and_idt() {
         let double_fault_stack_top = addr_of_mut!(DOUBLE_FAULT_STACK.0)
             .cast::<u8>()
             .add(PAGE_SIZE) as u64;
+        let nmi_stack_top = addr_of_mut!(NMI_STACK.0).cast::<u8>().add(PAGE_SIZE) as u64;
         tss_bytes
             .add(36)
             .cast::<u64>()
             .write_unaligned(double_fault_stack_top);
+        tss_bytes
+            .add(44)
+            .cast::<u64>()
+            .write_unaligned(nmi_stack_top);
         tss_bytes.add(102).cast::<u16>().write_unaligned(104u16);
         let base = tss_bytes as u64;
         let limit = (size_of::<TssBytes>() - 1) as u64;
@@ -7059,10 +7202,10 @@ fn install_idt() {
             idt_ptr.add(vector).write(IdtEntry {
                 offset_low: handler as u16,
                 selector: KERNEL_CODE_SELECTOR,
-                ist: if vector as u64 == IDT_DOUBLE_FAULT_VECTOR {
-                    1
-                } else {
-                    0
+                ist: match vector as u64 {
+                    IDT_NMI_VECTOR => 2,
+                    IDT_DOUBLE_FAULT_VECTOR => 1,
+                    _ => 0,
                 },
                 attributes,
                 offset_middle: (handler >> 16) as u16,
@@ -7091,6 +7234,9 @@ fn install_e1000_test_idt(irq_line: u8) {
         idt_ptr
             .add(IDT_DOUBLE_FAULT_VECTOR as usize)
             .write(base_idt_ptr.add(IDT_DOUBLE_FAULT_VECTOR as usize).read());
+        idt_ptr
+            .add(IDT_NMI_VECTOR as usize)
+            .write(base_idt_ptr.add(IDT_NMI_VECTOR as usize).read());
         let handler = isr_e1000_test as *const () as usize as u64;
         idt_ptr.add(vector).write(IdtEntry {
             offset_low: handler as u16,
@@ -11817,6 +11963,8 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_DOUBLE_FAULT_IST_TEST_BEGIN trigger=gp_delivery_stack_fault\r\n");
         unsafe { northstar_trigger_double_fault() }
     }
+    #[cfg(northstar_kernel_nmi_test)]
+    run_nmi_ist_test();
     let first_frame = runtime_task(first_task_index).saved_frame;
     unsafe { enter_user_frame(first_frame) }
 }
