@@ -91,6 +91,7 @@ pub struct Volume {
     data_start: u32,
     cluster_count: u32,
     fs_info_sector: Option<u32>,
+    backup_boot_sector: Option<u32>,
     backup_fs_info_sector: Option<u32>,
     journal: Option<journal::JournalLayout>,
 }
@@ -256,6 +257,8 @@ impl Volume {
             data_start,
             cluster_count,
             fs_info_sector: (fs_info_sector != u16::MAX).then_some(u32::from(fs_info_sector)),
+            backup_boot_sector: (backup_boot_sector != 0 && backup_boot_sector != u16::MAX)
+                .then_some(u32::from(backup_boot_sector)),
             backup_fs_info_sector,
             journal: None,
         })
@@ -280,6 +283,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<DirectoryEntry, Error<D::Error>> {
+        self.prepare_mutation(device)?;
         if path.is_empty() {
             return Ok(DirectoryEntry {
                 name: [b' '; 11],
@@ -302,6 +306,7 @@ impl Volume {
         path: &str,
         output: &mut [u8],
     ) -> Result<usize, Error<D::Error>> {
+        self.prepare_mutation(device)?;
         let entry = self.resolve_path(device, path)?;
         if entry.attributes & 0x10 != 0 {
             return Err(Error::IsDirectory);
@@ -324,6 +329,7 @@ impl Volume {
         offset: usize,
         output: &mut [u8],
     ) -> Result<usize, Error<D::Error>> {
+        self.prepare_mutation(device)?;
         let entry = self.resolve_path(device, path)?;
         if entry.attributes & 0x10 != 0 {
             return Err(Error::IsDirectory);
@@ -411,6 +417,7 @@ impl Volume {
         cursor: usize,
         output: &mut [DirectoryEntry],
     ) -> Result<DirectoryPage, Error<D::Error>> {
+        self.prepare_mutation(device)?;
         if cursor > MAX_DIRECTORY_ENTRIES {
             return Err(Error::DirectoryTooLarge);
         }
@@ -453,6 +460,7 @@ impl Volume {
         cursor: usize,
         output: &mut [LongDirectoryEntry],
     ) -> Result<DirectoryPage, Error<D::Error>> {
+        self.prepare_mutation(device)?;
         if cursor > MAX_DIRECTORY_ENTRIES {
             return Err(Error::DirectoryTooLarge);
         }
@@ -487,6 +495,7 @@ impl Volume {
         cursor: usize,
         output: &mut [UnicodeLongDirectoryEntry],
     ) -> Result<DirectoryPage, Error<D::Error>> {
+        self.prepare_mutation(device)?;
         if cursor > MAX_DIRECTORY_ENTRIES {
             return Err(Error::DirectoryTooLarge);
         }

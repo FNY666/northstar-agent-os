@@ -865,3 +865,6 @@ if first_value != 0xAFFFFFFF or second_value != 0xBFFFFFFF:
     raise SystemExit(f"journal replay failed to retain each FAT copy's high nibble: 0x{first_value:08x}, 0x{second_value:08x}")
 print(f"FAT32 BIOS/QEMU pending redo + FSInfo recovery verified: mirror low bits equal, per-copy high nibbles preserved, record cleared, fsinfo_free={free_count}, fsinfo_next={next_free}")
 PY
+
+printf '\nRunning the OS_ROOT FAT32 V2 rename and committed-journal BIOS/QEMU suite...\n'
+sh "$ROOT/tests/run-fat32-root-shell-qemu.sh"

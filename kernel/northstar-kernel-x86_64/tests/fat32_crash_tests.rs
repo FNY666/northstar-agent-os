@@ -200,6 +200,18 @@ fn journal_marker() -> [u8; SECTOR_SIZE] {
     marker[SECTOR_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
     marker
 }
+fn journal_v2_marker() -> [u8; SECTOR_SIZE] {
+    let mut marker = [0u8; SECTOR_SIZE];
+    marker[..8].copy_from_slice(b"NSFATJNL");
+    marker[8..10].copy_from_slice(&2u16.to_le_bytes());
+    marker[10..12].copy_from_slice(&4u16.to_le_bytes());
+    marker[12..14].copy_from_slice(&8u16.to_le_bytes());
+    marker[14..16].copy_from_slice(&8u16.to_le_bytes());
+    marker[16..18].copy_from_slice(&8u16.to_le_bytes());
+    let checksum = journal_crc32(&marker[..SECTOR_SIZE - 4]);
+    marker[SECTOR_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+    marker
+}
 fn journal_redo_record(
     fat_sector_index: u32,
     entry_offset: usize,
@@ -245,8 +257,19 @@ fn format_disk() -> Disk {
     disk.set_sector(3, journal_marker());
     disk
 }
-fn prepare(operation: Operation) -> Disk {
+fn format_v2_disk() -> Disk {
     let mut disk = format_disk();
+    let marker = journal_v2_marker();
+    disk.set_sector(2, marker);
+    disk.set_sector(3, marker);
+    disk
+}
+fn prepare(operation: Operation) -> Disk {
+    let mut disk = if operation == Operation::Rename {
+        format_v2_disk()
+    } else {
+        format_disk()
+    };
     let volume = Volume::mount(&mut disk).expect("mount formatted FAT32 fixture");
     match operation {
         Operation::Create | Operation::CreateLongName => {}
@@ -805,7 +828,6 @@ fn crash_cut_matrix_remounts_and_audits_every_mutation_write() {
     let mut cuts = 0usize;
     let mut mirror_divergence_cuts = 0usize;
     let mut recovered_journal_cuts = 0usize;
-    let mut rename_both_cuts = 0usize;
     let mut fsinfo_mismatch_cuts = 0usize;
     for operation in operations {
         let base = prepare(operation);
@@ -848,17 +870,7 @@ fn crash_cut_matrix_remounts_and_audits_every_mutation_write() {
                 let old = volume.stat_path(&mut disk, "OLD.BIN").is_ok();
                 let new = volume.stat_path(&mut disk, "NEW.BIN").is_ok();
                 if old && new {
-                    rename_both_cuts += 1;
-                    assert!(
-                        report
-                            .violations
-                            .iter()
-                            .all(|issue| matches!(issue, Violation::CrossLink { .. })),
-                        "rename cut {cut} had unexpected structural damage: {report:?}"
-                    );
-                    assert_file_data(&volume, &mut disk, "OLD.BIN", b"rename payload", &[14]);
-                    assert_file_data(&volume, &mut disk, "NEW.BIN", b"rename payload", &[14]);
-                    continue;
+                    panic!("supported v2 rename cut {cut} exposed both names: {report:?}");
                 }
                 assert_ne!(
                     old, new,
@@ -959,11 +971,419 @@ fn crash_cut_matrix_remounts_and_audits_every_mutation_write() {
         recovered_journal_cuts > 0,
         "the crash matrix must cut after at least one durable redo record"
     );
+    println!("NORTHSTAR_FAT32_CRASH_MATRIX operations=7 sector_cutpoints={cuts} journal_replayed_cutpoints={recovered_journal_cuts} fat_mirror_divergence_cutpoints={mirror_divergence_cuts} fsinfo_primary_backup_mismatch_cutpoints={fsinfo_mismatch_cuts} rename_both_names_cutpoints=0 cp_syscall_sequence=covered structural_invariants=checked");
+}
+
+#[test]
+fn v2_rename_recovery_is_idempotent_when_power_fails_during_replay() {
+    let base = prepare(Operation::Rename);
+    let mut successful = InjectedDisk::new(base.clone(), Injection::None);
+    let volume = Volume::mount(&mut successful).unwrap();
+    perform(Operation::Rename, &volume, &mut successful).unwrap();
+    let mut pending = None;
+    for cut in 1..=successful.writes {
+        let (snapshot, _) = crash_snapshot(Operation::Rename, &base, cut);
+        if &snapshot.sector(4)[..8] == b"NSJDIR02" {
+            let descriptor = snapshot.sector(4);
+            let relative = u32::from_le_bytes(descriptor[32..36].try_into().unwrap());
+            let image_index = u16::from_le_bytes(descriptor[36..38].try_into().unwrap()) as u32;
+            let target = snapshot.sector(relative);
+            let image = snapshot.sector(8 + image_index);
+            if target == image {
+                pending = Some(snapshot);
+                break;
+            }
+        }
+    }
+    let pending = pending.expect("find cut after commit and one home-sector application");
+    let mut replay_success = InjectedDisk::new(pending.clone(), Injection::None);
+    Volume::mount(&mut replay_success).expect("pending transaction replays");
+    let replay_writes = replay_success.writes;
     assert!(
-        rename_both_cuts > 0,
-        "the current rename sequence has a documented destination-before-source window"
+        replay_writes >= 1,
+        "descriptor clear must be replayed or verified"
     );
-    println!("NORTHSTAR_FAT32_CRASH_MATRIX operations=7 sector_cutpoints={cuts} journal_replayed_cutpoints={recovered_journal_cuts} fat_mirror_divergence_cutpoints={mirror_divergence_cuts} fsinfo_primary_backup_mismatch_cutpoints={fsinfo_mismatch_cuts} rename_both_names_cutpoints={rename_both_cuts} cp_syscall_sequence=covered structural_invariants=checked");
+
+    for cut in 1..=replay_writes {
+        let mut interrupted = InjectedDisk::new(pending.clone(), Injection::CrashAfter(cut));
+        let result = catch_unwind(AssertUnwindSafe(|| Volume::mount(&mut interrupted)));
+        assert!(result.is_err(), "recovery write {cut} must cut power");
+        let (volume, mut recovered, report) = remount_and_audit(&interrupted.disk);
+        assert!(report.violations.is_empty(), "replay cut {cut}: {report:?}");
+        let old = volume.stat_path(&mut recovered, "OLD.BIN").is_ok();
+        let new = volume.stat_path(&mut recovered, "NEW.BIN").is_ok();
+        assert_ne!(old, new, "replay cut {cut} exposed both or neither name");
+        assert_eq!(recovered.sector(4), [0; SECTOR_SIZE]);
+    }
+}
+
+#[test]
+fn optionally_export_v2_rename_recovery_snapshot_for_bios_qemu() {
+    let Ok(path) = std::env::var("NORTHSTAR_FAT32_RENAME_CUT_IMAGE") else {
+        return;
+    };
+    use std::io::Write;
+    let base = prepare(Operation::Rename);
+    let mut successful = InjectedDisk::new(base.clone(), Injection::None);
+    let volume = Volume::mount(&mut successful).unwrap();
+    perform(Operation::Rename, &volume, &mut successful).unwrap();
+    let mut fixture = None;
+    for cut in 1..=successful.writes {
+        let (snapshot, _) = crash_snapshot(Operation::Rename, &base, cut);
+        let descriptor = snapshot.sector(4);
+        if &descriptor[..8] != b"NSJDIR02" {
+            continue;
+        }
+        let relative = u32::from_le_bytes(descriptor[32..36].try_into().unwrap());
+        let image_index = u16::from_le_bytes(descriptor[36..38].try_into().unwrap()) as u32;
+        if snapshot.sector(relative) != snapshot.sector(8 + image_index) {
+            fixture = Some(snapshot);
+            break;
+        }
+    }
+    let snapshot = fixture.expect("find committed rename cut before home-sector replay");
+    let mut image = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    for lba in 0..TOTAL_SECTORS {
+        image.write_all(&snapshot.sector(lba)).unwrap();
+    }
+    image.flush().unwrap();
+    let descriptor = snapshot.sector(4);
+    let count = u16::from_le_bytes(descriptor[12..14].try_into().unwrap()) as usize;
+    let mut expected = format!(
+        "Expected after recovery: OLD.BIN absent; NEW.BIN present; descriptor sector 4 zero.\n"
+    );
+    for index in 0..count {
+        let at = 32 + index * 12;
+        let relative = u32::from_le_bytes(descriptor[at..at + 4].try_into().unwrap());
+        let payload = u16::from_le_bytes(descriptor[at + 4..at + 6].try_into().unwrap());
+        expected.push_str(&format!(
+            "relative target {relative}: image sector {} (CRC32 {:08x})\n",
+            8 + payload as u32,
+            u32::from_le_bytes(descriptor[at + 8..at + 12].try_into().unwrap())
+        ));
+    }
+    std::fs::write(format!("{path}.expected.txt"), expected).unwrap();
+}
+
+#[test]
+fn v2_cross_directory_directory_move_recovers_every_multisector_lfn_write_cut() {
+    let source_name = "s".repeat(240);
+    let destination_name = "d".repeat(240);
+    let source_path = format!("A/{source_name}");
+    let destination_path = format!("B/{destination_name}");
+    let mut base = format_v2_disk();
+    let volume = Volume::mount(&mut base).unwrap();
+    volume.create_directories(&mut base, "A").unwrap();
+    volume.create_directories(&mut base, "B").unwrap();
+    // A and B occupy clusters 3 and 4. Extend each once so a 20-slot VFAT
+    // sequence can be contiguous across sector/cluster boundaries.
+    for (tail, extension) in [(3, 5), (4, 6)] {
+        for copy in 0..FAT_COUNT {
+            base.set_fat(copy, tail, extension);
+            base.set_fat(copy, extension, EOC_MAX);
+        }
+        base.set_sector(Disk::cluster_lba(extension), [0; SECTOR_SIZE]);
+    }
+    volume.create_directories(&mut base, &source_path).unwrap();
+
+    let mut successful = InjectedDisk::new(base.clone(), Injection::None);
+    let volume = Volume::mount(&mut successful).unwrap();
+    volume
+        .rename_path(&mut successful, &source_path, &destination_path)
+        .unwrap();
+    let writes = successful.writes;
+    assert!(
+        writes >= 8,
+        "multi-sector source/destination LFNs plus dotdot must be journaled"
+    );
+
+    for cut in 1..=writes {
+        let mut device = InjectedDisk::new(base.clone(), Injection::CrashAfter(cut));
+        let volume = Volume::mount(&mut device).unwrap();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            volume.rename_path(&mut device, &source_path, &destination_path)
+        }));
+        assert!(result.is_err(), "rename write {cut} did not cut power");
+        let (volume, mut recovered, report) = remount_and_audit(&device.disk);
+        assert!(
+            report.violations.is_empty(),
+            "directory move cut {cut}: {report:?}"
+        );
+        let old = volume.stat_path(&mut recovered, &source_path).is_ok();
+        let new = volume.stat_path(&mut recovered, &destination_path).is_ok();
+        assert_ne!(
+            old, new,
+            "directory move cut {cut} exposed both/neither path"
+        );
+        assert_eq!(recovered.sector(4), [0; SECTOR_SIZE]);
+    }
+}
+
+#[test]
+fn v2_journal_rejects_corruption_invalid_targets_and_reserved_sector_collisions() {
+    let base = prepare(Operation::Rename);
+    let mut successful = InjectedDisk::new(base.clone(), Injection::None);
+    let volume = Volume::mount(&mut successful).unwrap();
+    perform(Operation::Rename, &volume, &mut successful).unwrap();
+    let mut pending = None;
+    for cut in 1..=successful.writes {
+        let (snapshot, _) = crash_snapshot(Operation::Rename, &base, cut);
+        if &snapshot.sector(4)[..8] == b"NSJDIR02" {
+            pending = Some(snapshot);
+            break;
+        }
+    }
+    let pending = pending.expect("descriptor publication cut");
+
+    let mut bad_image = pending.clone();
+    let mut payload_sector = bad_image.sector(8);
+    payload_sector[100] ^= 1;
+    bad_image.set_sector(8, payload_sector);
+    let before = bad_image.clone();
+    assert!(matches!(
+        Volume::mount(&mut bad_image),
+        Err(Error::Fat32JournalCorrupt)
+    ));
+    assert_eq!(
+        bad_image.sectors, before.sectors,
+        "payload corruption must fail before home writes"
+    );
+
+    let mut invalid_target = pending.clone();
+    let mut descriptor = invalid_target.sector(4);
+    descriptor[32..36].copy_from_slice(&1u32.to_le_bytes());
+    let checksum = journal_crc32(&descriptor[..SECTOR_SIZE - 4]);
+    descriptor[SECTOR_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+    invalid_target.set_sector(4, descriptor);
+    let before = invalid_target.clone();
+    assert!(matches!(
+        Volume::mount(&mut invalid_target),
+        Err(Error::Fat32JournalCorrupt)
+    ));
+    assert_eq!(
+        invalid_target.sectors, before.sectors,
+        "invalid target must fail before home writes"
+    );
+
+    let mut file_data_target = pending.clone();
+    let mut descriptor = file_data_target.sector(4);
+    descriptor[32..36].copy_from_slice(&Disk::cluster_lba(3).to_le_bytes());
+    let checksum = journal_crc32(&descriptor[..SECTOR_SIZE - 4]);
+    descriptor[SECTOR_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+    file_data_target.set_sector(4, descriptor);
+    let before = file_data_target.clone();
+    assert!(matches!(
+        Volume::mount(&mut file_data_target),
+        Err(Error::Fat32JournalCorrupt)
+    ));
+    assert_eq!(
+        file_data_target.sectors, before.sectors,
+        "in-range file-data target must fail before overwriting ordinary data"
+    );
+
+    for (fsinfo, backup_boot) in [(2u16, 6u16), (1u16, 4u16)] {
+        let mut collision = format_v2_disk();
+        let mut boot = collision.sector(0);
+        boot[48..50].copy_from_slice(&fsinfo.to_le_bytes());
+        boot[50..52].copy_from_slice(&backup_boot.to_le_bytes());
+        collision.set_sector(0, boot);
+        let before = collision.clone();
+        assert!(matches!(
+            Volume::mount(&mut collision),
+            Err(Error::Fat32JournalCorrupt)
+        ));
+        assert_eq!(
+            collision.sectors, before.sectors,
+            "reserved overlap must be rejected without writes"
+        );
+    }
+}
+
+#[test]
+fn v2_rejects_every_too_small_reserved_area_before_any_write() {
+    for reserved in 5u16..16 {
+        let mut disk = format_v2_disk();
+        let mut boot = disk.sector(0);
+        boot[14..16].copy_from_slice(&reserved.to_le_bytes());
+        let total = u32::from(reserved) + FAT_COUNT * FAT_SECTORS + CLUSTERS;
+        boot[32..36].copy_from_slice(&total.to_le_bytes());
+        boot[50..52].copy_from_slice(&0u16.to_le_bytes());
+        disk.set_sector(0, boot);
+        let before = disk.clone();
+        assert!(
+            matches!(Volume::mount(&mut disk), Err(Error::Fat32JournalCorrupt)),
+            "reserved area of {reserved} sectors was not rejected"
+        );
+        assert_eq!(
+            disk.sectors, before.sectors,
+            "reserved area {reserved} changed the disk"
+        );
+    }
+}
+
+#[test]
+fn legacy_v1_matching_markers_with_reserved_bytes_remain_compatible() {
+    let mut disk = format_disk();
+    let mut marker = journal_marker();
+    marker[24] = 0x52;
+    let checksum = journal_crc32(&marker[..SECTOR_SIZE - 4]);
+    marker[SECTOR_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+    disk.set_sector(2, marker);
+    disk.set_sector(3, marker);
+    Volume::mount(&mut disk).expect("matching valid legacy v1 markers must still mount");
+
+    let mut different = marker;
+    different[24] ^= 1;
+    let checksum = journal_crc32(&different[..SECTOR_SIZE - 4]);
+    different[SECTOR_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+    disk.set_sector(3, different);
+    let before = disk.clone();
+    assert!(matches!(
+        Volume::mount(&mut disk),
+        Err(Error::Fat32JournalCorrupt)
+    ));
+    assert_eq!(
+        disk.sectors, before.sectors,
+        "mismatched markers must fail closed"
+    );
+}
+
+#[test]
+fn live_reads_replay_after_every_reported_cross_directory_rename_write_failure() {
+    let mut base = format_v2_disk();
+    let volume = Volume::mount(&mut base).unwrap();
+    volume.create_directories(&mut base, "A").unwrap();
+    volume.create_directories(&mut base, "B").unwrap();
+    volume.create_file(&mut base, "A/OLD.BIN").unwrap();
+    volume
+        .write_file_at(&mut base, "A/OLD.BIN", 0, b"live recovery")
+        .unwrap();
+    Volume::mount(&mut base).unwrap();
+
+    let mut successful = InjectedDisk::new(base.clone(), Injection::None);
+    let volume = Volume::mount(&mut successful).unwrap();
+    assert_eq!(successful.writes, 0);
+    volume
+        .rename_path(&mut successful, "A/OLD.BIN", "B/NEW.BIN")
+        .unwrap();
+    let writes = successful.writes;
+    let mut witnessed_partial_home = false;
+    for failure in 1..=writes {
+        let mut device = InjectedDisk::new(base.clone(), Injection::ReportDrop(failure));
+        let volume = Volume::mount(&mut device).unwrap();
+        assert_eq!(device.writes, 0);
+        assert!(
+            volume
+                .rename_path(&mut device, "A/OLD.BIN", "B/NEW.BIN")
+                .is_err(),
+            "reported failure at write {failure} must be returned"
+        );
+        let descriptor = device.disk.sector(4);
+        let committed = &descriptor[..8] == b"NSJDIR02";
+        if committed {
+            let count = usize::from(u16::from_le_bytes(descriptor[12..14].try_into().unwrap()));
+            let applied = (0..count)
+                .filter(|&index| {
+                    let at = 32 + index * 12;
+                    let target = u32::from_le_bytes(descriptor[at..at + 4].try_into().unwrap());
+                    let image = u32::from(u16::from_le_bytes(
+                        descriptor[at + 4..at + 6].try_into().unwrap(),
+                    ));
+                    device.disk.sector(target) == device.disk.sector(8 + image)
+                })
+                .count();
+            witnessed_partial_home |= applied > 0 && applied < count;
+        }
+        let old = volume.stat_path(&mut device, "A/OLD.BIN").is_ok();
+        let new = volume.stat_path(&mut device, "B/NEW.BIN").is_ok();
+        assert_eq!(
+            (old, new),
+            (!committed, committed),
+            "write failure {failure}"
+        );
+        assert_file_data(
+            &volume,
+            &mut device,
+            if committed { "B/NEW.BIN" } else { "A/OLD.BIN" },
+            b"live recovery",
+            &[13],
+        );
+        assert_eq!(device.disk.sector(4), [0; SECTOR_SIZE]);
+        let report = audit(&device.disk);
+        assert!(
+            report.violations.is_empty(),
+            "write failure {failure}: {report:?}"
+        );
+    }
+    assert!(
+        witnessed_partial_home,
+        "must exercise a partially applied multi-sector transaction"
+    );
+}
+
+#[test]
+fn v2_torn_commit_is_fail_closed_and_torn_home_write_is_replayed() {
+    let base = prepare(Operation::Rename);
+
+    // One image, descriptor, one root-directory home sector, then clear.
+    let mut torn_descriptor = InjectedDisk::new(
+        base.clone(),
+        Injection::TearAfter {
+            write: 2,
+            prefix_bytes: 120,
+        },
+    );
+    let volume = Volume::mount(&mut torn_descriptor).unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        volume.rename_path(&mut torn_descriptor, "OLD.BIN", "NEW.BIN")
+    }));
+    assert!(result.is_err());
+    let before_mount = torn_descriptor.disk.clone();
+    assert!(matches!(
+        Volume::mount(&mut torn_descriptor.disk),
+        Err(Error::Fat32JournalCorrupt)
+    ));
+    assert_eq!(
+        torn_descriptor.disk.sectors, before_mount.sectors,
+        "torn commit must not write home sectors"
+    );
+
+    let mut torn_home = InjectedDisk::new(
+        base.clone(),
+        Injection::TearAfter {
+            write: 3,
+            prefix_bytes: 96,
+        },
+    );
+    let volume = Volume::mount(&mut torn_home).unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        volume.rename_path(&mut torn_home, "OLD.BIN", "NEW.BIN")
+    }));
+    assert!(result.is_err());
+    let (volume, mut recovered, report) = remount_and_audit(&torn_home.disk);
+    assert!(report.violations.is_empty(), "torn home replay: {report:?}");
+    assert_eq!(
+        volume.stat_path(&mut recovered, "OLD.BIN"),
+        Err(Error::FileNotFound)
+    );
+    assert!(volume.stat_path(&mut recovered, "NEW.BIN").is_ok());
+
+    let mut torn_clear = InjectedDisk::new(
+        base,
+        Injection::TearAfter {
+            write: 4,
+            prefix_bytes: 120,
+        },
+    );
+    let volume = Volume::mount(&mut torn_clear).unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        volume.rename_path(&mut torn_clear, "OLD.BIN", "NEW.BIN")
+    }));
+    assert!(result.is_err());
+    assert!(matches!(
+        Volume::mount(&mut torn_clear.disk),
+        Err(Error::Fat32JournalCorrupt)
+    ));
 }
 
 #[test]
@@ -1253,11 +1673,9 @@ fn acknowledged_silent_drop_matrix_never_returns_success_without_operation_postc
                 assert_operation_completed(operation, &remounted_volume, &mut disk);
                 verified_noop_drops += 1;
             } else if operation == Operation::Rename {
-                assert!(remounted_volume.stat_path(&mut disk, "OLD.BIN").is_ok());
-                assert_eq!(
-                    remounted_volume.stat_path(&mut disk, "NEW.BIN"),
-                    Err(Error::FileNotFound)
-                );
+                let old = remounted_volume.stat_path(&mut disk, "OLD.BIN").is_ok();
+                let new = remounted_volume.stat_path(&mut disk, "NEW.BIN").is_ok();
+                assert_ne!(old, new, "recovery must expose exactly one rename name");
             }
             checked_writes += 1;
         }
@@ -1311,11 +1729,9 @@ fn reported_drop_matrix_rolls_back_every_mutation_sector_write() {
                 operation.label()
             );
             if operation == Operation::Rename {
-                assert!(volume.stat_path(&mut disk, "OLD.BIN").is_ok());
-                assert_eq!(
-                    volume.stat_path(&mut disk, "NEW.BIN"),
-                    Err(Error::FileNotFound)
-                );
+                let old = volume.stat_path(&mut disk, "OLD.BIN").is_ok();
+                let new = volume.stat_path(&mut disk, "NEW.BIN").is_ok();
+                assert_ne!(old, new, "recovery must expose exactly one rename name");
             }
             failures += 1;
         }

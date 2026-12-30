@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import tty
+import zlib
 from pathlib import Path
 
 SECTOR = 512
@@ -28,6 +29,9 @@ FAT32_DATA_START = FAT32_RESERVED + 2 * FAT32_SECTORS_PER_FAT
 FAT32_ROOT_CLUSTER = 7
 EOC = 0x0FFFFFFF
 LFN_OFFSETS = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+JOURNAL_MARKER = b"NSFATJNL"
+JOURNAL_DESCRIPTOR = b"NSJDIR02"
+JOURNAL_IMAGES = 8
 
 SAME_DATA = b"same-directory-83-data\n"
 UNICODE_DATA = b"cross-dir-LFN-emoji-payload\n"
@@ -136,6 +140,168 @@ def fsinfo_sector() -> bytes:
     return bytes(sector)
 
 
+def v2_journal_marker() -> bytes:
+    marker = bytearray(SECTOR)
+    marker[:8] = JOURNAL_MARKER
+    struct.pack_into("<HHHHH", marker, 8, 2, 4, 8, 8, 8)
+    struct.pack_into("<I", marker, SECTOR - 4, zlib.crc32(marker[:SECTOR - 4]))
+    return bytes(marker)
+
+
+def verify_clean_v2_journal(image: bytes, label: str) -> None:
+    reserved = struct.unpack_from("<H", image, 14)[0]
+    fsinfo = struct.unpack_from("<H", image, 48)[0]
+    backup_boot = struct.unpack_from("<H", image, 50)[0]
+    backup_fsinfo = backup_boot + fsinfo if backup_boot not in (0, 0xFFFF) else 0xFFFF
+    journal_sectors = {2, 3, 4, *range(8, 8 + JOURNAL_IMAGES)}
+    protected_sectors = {fsinfo, backup_boot, backup_fsinfo}
+    if reserved < 16 or any(sector >= reserved for sector in journal_sectors):
+        raise SystemExit(f"{label}: V2 journal layout lies outside reserved sectors")
+    if journal_sectors & protected_sectors:
+        raise SystemExit(f"{label}: V2 journal overlaps FSInfo/backup sectors {journal_sectors & protected_sectors}")
+    marker = v2_journal_marker()
+    if image[2 * SECTOR:3 * SECTOR] != marker or image[3 * SECTOR:4 * SECTOR] != marker:
+        raise SystemExit(f"{label}: V2 journal marker pair is absent, mismatched, or invalid")
+    descriptor = image[4 * SECTOR:5 * SECTOR]
+    if descriptor != bytes(SECTOR):
+        raise SystemExit(f"{label}: V2 journal descriptor is not clear: {descriptor[:16]!r}")
+
+
+def export_host_committed_rename(work_dir: Path) -> Path:
+    """Create a genuine committed V2 crash-cut image using the host crash harness."""
+    root = Path(__file__).resolve().parent.parent
+    test_source = root / "tests" / "fat32_crash_tests.rs"
+    harness = work_dir / "fat32-crash-export-tests"
+    snapshot = work_dir / "fat32-v2-committed-rename.raw"
+    command = ["rustc", "--edition=2021", "--test", str(test_source), "-o", str(harness)]
+    subprocess.run(command, cwd=root, check=True)
+    environment = os.environ.copy()
+    environment["NORTHSTAR_FAT32_RENAME_CUT_IMAGE"] = str(snapshot)
+    subprocess.run(
+        [str(harness), "--exact", "optionally_export_v2_rename_recovery_snapshot_for_bios_qemu",
+         "--nocapture"],
+        cwd=root,
+        env=environment,
+        check=True,
+    )
+    if not snapshot.is_file() or snapshot.stat().st_size != FAT32_TOTAL_SECTORS * SECTOR:
+        raise SystemExit("host crash harness did not export the expected full FAT32 crash image")
+    return snapshot
+
+
+def expected_recovered_snapshot(snapshot: Path, work_dir: Path) -> Path:
+    image = bytearray(snapshot.read_bytes())
+    if image[:3] != b"\xeb\x58\x90" or image[3:11] != b"NORTHSTR":
+        raise SystemExit("host crash snapshot has an unexpected FAT32 boot sector")
+    total_sectors = struct.unpack_from("<I", image, 32)[0]
+    data_start = struct.unpack_from("<H", image, 14)[0] + 2 * struct.unpack_from("<I", image, 36)[0]
+    if total_sectors * SECTOR != len(image):
+        raise SystemExit("host crash snapshot BPB size does not match its exported image")
+    verify_marker = image[2 * SECTOR:3 * SECTOR]
+    if (verify_marker[:8] != JOURNAL_MARKER
+            or struct.unpack_from("<H", verify_marker, 8)[0] != 2
+            or struct.unpack_from("<I", verify_marker, SECTOR - 4)[0]
+            != zlib.crc32(verify_marker[:SECTOR - 4])
+            or image[3 * SECTOR:4 * SECTOR] != verify_marker):
+        raise SystemExit("exported host crash snapshot does not carry a valid V2 marker pair")
+    descriptor = bytes(image[4 * SECTOR:5 * SECTOR])
+    if descriptor[:8] != JOURNAL_DESCRIPTOR:
+        raise SystemExit("host crash harness did not export a committed V2 directory transaction")
+    if struct.unpack_from("<HH", descriptor, 8) != (2, 1):
+        raise SystemExit("exported V2 descriptor has an unexpected version/state")
+    count = struct.unpack_from("<H", descriptor, 12)[0]
+    volume_start, descriptor_total, descriptor_data_start = struct.unpack_from("<III", descriptor, 16)
+    if not 1 <= count <= JOURNAL_IMAGES or (volume_start, descriptor_total, descriptor_data_start) != (0, total_sectors, data_start):
+        raise SystemExit("exported V2 descriptor geometry/count does not match the host image")
+    if struct.unpack_from("<I", descriptor, SECTOR - 4)[0] != zlib.crc32(descriptor[:SECTOR - 4]):
+        raise SystemExit("exported V2 descriptor checksum is invalid")
+    targets: set[int] = set()
+    unapplied_targets = 0
+    for index in range(count):
+        entry = 32 + index * 12
+        target, payload_index, reserved, checksum = struct.unpack_from("<IHHI", descriptor, entry)
+        if (target < data_start or target >= total_sectors or payload_index >= count
+                or reserved != 0 or target in targets):
+            raise SystemExit(f"invalid target in host V2 descriptor entry {index}")
+        payload = bytes(image[(8 + payload_index) * SECTOR:(9 + payload_index) * SECTOR])
+        if zlib.crc32(payload) != checksum:
+            raise SystemExit(f"host V2 image sector {payload_index} CRC does not match descriptor")
+        if bytes(image[target * SECTOR:(target + 1) * SECTOR]) != payload:
+            unapplied_targets += 1
+        image[target * SECTOR:(target + 1) * SECTOR] = payload
+        targets.add(target)
+    if unapplied_targets == 0:
+        raise SystemExit("exported V2 crash cut has no unapplied home-sector redo")
+    image[4 * SECTOR:5 * SECTOR] = bytes(SECTOR)
+    expected = work_dir / "fat32-v2-committed-rename.expected.raw"
+    expected.write_bytes(image)
+    return expected
+
+
+def verify_host_snapshot_names(image: bytes, label: str, expected_new: bool) -> None:
+    root_cluster = struct.unpack_from("<I", image, 44)[0] & 0x0FFFFFFF
+    data_start = struct.unpack_from("<H", image, 14)[0] + 2 * struct.unpack_from("<I", image, 36)[0]
+    root_offset = (data_start + root_cluster - 2) * SECTOR
+    root = image[root_offset:root_offset + SECTOR]
+    if len(root) != SECTOR:
+        raise SystemExit(f"{label}: root directory cluster is truncated")
+    names = set()
+    for offset in range(0, SECTOR, 32):
+        entry = root[offset:offset + 32]
+        if entry[0] == 0:
+            break
+        if entry[0] != 0xE5 and entry[11] != 0x0F:
+            names.add(entry[:11])
+    old_present = b"OLD     BIN" in names
+    new_present = b"NEW     BIN" in names
+    if old_present == new_present:
+        raise SystemExit(f"{label}: expected exactly one of OLD.BIN/NEW.BIN, got old={old_present} new={new_present}")
+    if new_present != expected_new:
+        raise SystemExit(f"{label}: expected {'NEW.BIN' if expected_new else 'OLD.BIN'} state")
+    selected = b"NEW     BIN" if expected_new else b"OLD     BIN"
+    entry = next(root[offset:offset + 32] for offset in range(0, SECTOR, 32)
+                 if root[offset] not in (0, 0xE5) and root[offset:offset + 11] == selected)
+    cluster = ((struct.unpack_from("<H", entry, 20)[0] << 16)
+               | struct.unpack_from("<H", entry, 26)[0])
+    size = struct.unpack_from("<I", entry, 28)[0]
+    if size != 14 or cluster < 2:
+        raise SystemExit(f"{label}: renamed file metadata is wrong: cluster={cluster} size={size}")
+    cluster_offset = (data_start + cluster - 2) * SECTOR
+    if image[cluster_offset:cluster_offset + 14] != b"rename payload":
+        raise SystemExit(f"{label}: renamed file payload does not match the original file")
+
+
+def run_committed_recovery(qemu: str, floppy: Path, fat16_root: Path, work_dir: Path) -> None:
+    snapshot = export_host_committed_rename(work_dir)
+    committed = snapshot.read_bytes()
+    verify_host_snapshot_names(committed, "pre-recovery committed snapshot", expected_new=False)
+    expected_committed = expected_recovered_snapshot(snapshot, work_dir).read_bytes()
+    recovery_disk = work_dir / "fat32-v2-committed-rename-hybrid.raw"
+    build_hybrid_disk(fat16_root, recovery_disk)
+    hybrid = bytearray(recovery_disk.read_bytes())
+    # Keep the normal BIOS/QEMU hybrid partition table and appended FAT16 volume,
+    # but install every exported host FAT32 sector (except the partition-table
+    # bytes in sector zero) unchanged into the bootable disk.
+    hybrid[:446] = committed[:446]
+    hybrid[SECTOR:len(committed)] = committed[SECTOR:]
+    recovery_disk.write_bytes(hybrid)
+    expected_hybrid = bytearray(hybrid)
+    expected_hybrid[:446] = expected_committed[:446]
+    expected_hybrid[SECTOR:len(expected_committed)] = expected_committed[SECTOR:]
+    # Exercise mount/replay through a real BIOS boot and OS_ROOT shell, not a host remount.
+    with QemuShell(qemu, floppy, recovery_disk, work_dir, "committed-recovery") as shell:
+        shell.command("help", b"Commands: help", "committed V2 journal recovery shell")
+        shell.command("rename OLD.BIN RECOVER.BIN", b"error: file not found",
+                      "missing-source FAT32 rename triggers committed V2 replay through OS_ROOT ABI")
+    after = recovery_disk.read_bytes()
+    if after != expected_hybrid:
+        mismatch = next((i for i, (actual, wanted) in enumerate(zip(after, expected_hybrid)) if actual != wanted), None)
+        raise SystemExit(f"BIOS recovery image differs from exact V2 redo expectation at byte {mismatch}")
+    verify_clean_v2_journal(after, "post-recovery host crash image")
+    verify_host_snapshot_names(after, "post-recovery host crash image", expected_new=True)
+    print("BIOS/QEMU V2 replay applied an unapplied directory-sector redo from a committed rename: OLD.BIN absent, NEW.BIN payload intact, exact image comparison passed, descriptor clear")
+
+
 def build_hybrid_disk(fat16_root: Path, destination: Path) -> None:
     if fat16_root.stat().st_size != FAT16_SECTORS * SECTOR:
         raise SystemExit("build output is not the expected 32768-sector FAT16 root image")
@@ -175,6 +341,9 @@ def build_hybrid_disk(fat16_root: Path, destination: Path) -> None:
     image[6 * SECTOR:7 * SECTOR] = boot
     image[SECTOR:2 * SECTOR] = fsinfo_sector()
     image[7 * SECTOR:8 * SECTOR] = fsinfo_sector()
+    marker = v2_journal_marker()
+    image[2 * SECTOR:3 * SECTOR] = marker
+    image[3 * SECTOR:4 * SECTOR] = marker
 
     for copy in range(2):
         start = (FAT32_RESERVED + copy * FAT32_SECTORS_PER_FAT) * SECTOR
@@ -539,6 +708,7 @@ def expect_file(image: bytes, path: str, cluster: int, expected: bytes) -> None:
 
 def verify_first_boot(disk: Path, fat_after_copy: bytes) -> None:
     image = disk.read_bytes()
+    verify_clean_v2_journal(image, "root-shell first boot")
     bps, reserved, fats, sectors_per_fat, _ = fat32_geometry(image)
     if bps != SECTOR or fats != 2:
         raise SystemExit("FAT32 boot geometry changed")
@@ -634,6 +804,7 @@ def run_cold_boot(qemu: str, floppy: Path, disk: Path, work_dir: Path,
         shell.command('rename "DEST/已移动 文件 😀.TXT" "DEST/冷启动 😀.TXT"',
                       b"path moved", "cold-boot persisted source lookup and rename")
     image = disk.read_bytes()
+    verify_clean_v2_journal(image, "root-shell cold boot")
     _, reserved, _, sectors_per_fat, _ = fat32_geometry(image)
     fat = fat32_fat(image, reserved, sectors_per_fat)
     if fat != initial_fat:
@@ -662,7 +833,8 @@ def main() -> None:
     build_hybrid_disk(args.fat16_root, disk)
     initial_fat = run_first_boot(args.qemu, args.floppy, disk, args.work_dir)
     run_cold_boot(args.qemu, args.floppy, disk, args.work_dir, initial_fat)
-    print("BIOS/QEMU FAT32 root-shell checks passed: FAT32 multi-chunk fragmented file copy, oversized-source rejection without creating a destination, no-overwrite and directory rejection, UTF-8 LFN/8.3 rename, cwd-relative rename, same/cross-directory file and directory moves, alias/root/dot/descendant rejection, mirrored FATs, cluster/data preservation, '..' update, and cold-boot persistence")
+    run_committed_recovery(args.qemu, args.floppy, args.fat16_root, args.work_dir)
+    print("BIOS/QEMU FAT32 root-shell checks passed: V2 journal enabled; short/Unicode/cross-directory file and directory moves; payload/source/dotdot persistence across cold boot; and exact host-generated committed-journal recovery")
 
 
 if __name__ == "__main__":

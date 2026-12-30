@@ -68,6 +68,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.prepare_mutation(device)?;
         let (components, count) = long_path::<D::Error>(path)?;
         let (parent_path, _) = path.rsplit_once('/').unwrap_or(("", path));
         let parent = self.resolve_directory(device, parent_path)?;
@@ -170,6 +171,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.prepare_mutation(device)?;
         let (components, count) = long_path::<D::Error>(path)?;
         let name = core::str::from_utf8(components[count - 1].as_slice())
             .map_err(|_| Error::InvalidPath)?;
@@ -268,6 +270,7 @@ impl Volume {
         old_path: &str,
         new_path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.prepare_mutation(device)?;
         let (old_components, old_count) = long_path::<D::Error>(old_path)?;
         let (new_components, new_count) = long_path::<D::Error>(new_path)?;
         let old_name = core::str::from_utf8(old_components[old_count - 1].as_slice())
@@ -768,6 +771,23 @@ impl Volume {
             offset: source.directory_offset,
         };
         let source_short_index = self.patch_index(&patches, patch_count, source_short.lba)?;
+
+        if self.supports_atomic_rename() {
+            let destination_offset = usize::from(destination_short.offset);
+            patches[destination_short_index].updated[destination_offset..destination_offset + 32]
+                .copy_from_slice(&records[destination_lfn_count]);
+            for slot in source_lfn_slots {
+                if !destination_slots.contains(slot) {
+                    let index = self.patch_index(&patches, patch_count, slot.lba)?;
+                    patches[index].updated[usize::from(slot.offset)] = 0xe5;
+                }
+            }
+            if !destination_slots.contains(&source_short) {
+                patches[source_short_index].updated[usize::from(source_short.offset)] = 0xe5;
+            }
+            return self.journaled_directory_transaction(device, &patches[..patch_count]);
+        }
+
         let mut attempted = [0usize; MAX_RENAME_DIRECTORY_PATCHES];
         let mut attempted_count = 0usize;
 
@@ -1026,6 +1046,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.prepare_mutation(device)?;
         let (components, count) = long_path::<D::Error>(path)?;
         let name = core::str::from_utf8(components[count - 1].as_slice())
             .map_err(|_| Error::InvalidPath)?;
@@ -1468,6 +1489,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.prepare_mutation(device)?;
         let (components, count) = long_path::<D::Error>(path)?;
         let mut parent = self.root_cluster;
         for component in &components[..count] {
@@ -1702,6 +1724,7 @@ impl Volume {
         device: &mut D,
         path: &str,
     ) -> Result<(), Error<D::Error>> {
+        self.prepare_mutation(device)?;
         let (components, count) = long_path::<D::Error>(path)?;
         let (parent_path, name) = path.rsplit_once('/').unwrap_or(("", path));
         let parent = self.resolve_directory(device, parent_path)?;
@@ -1757,6 +1780,7 @@ impl Volume {
         offset: usize,
         input: &[u8],
     ) -> Result<usize, Error<D::Error>> {
+        self.prepare_mutation(device)?;
         if input.len() > MAX_WRITE_BYTES {
             return Err(Error::WriteTooLarge);
         }
