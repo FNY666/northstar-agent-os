@@ -5,6 +5,31 @@ BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-stack-e820-map.XXXXXX")
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 
 python3 "$ROOT/tests/verify_boot_stack_e820_qemu.py" "$BUILD_DIR"
+# Pin the coverage contract independently of the generator. A truncated or
+# duplicated manifest must not reduce the test set or change its verdicts.
+cat > "$BUILD_DIR/expected.tsv" <<'CASES'
+single-enabled-range accepted
+adjacent-ordered accepted
+adjacent-reversed accepted
+maximum-reversed-chain accepted
+one-byte-hole rejected
+reserved-overlap rejected
+disabled-ram-overlap rejected
+reserved-outside accepted
+range-above-4g-outside accepted
+uncovered-tail rejected
+bad-signature rejected
+unsupported-map rejected
+bad-entry-stride rejected
+missing-entries rejected
+too-many-entries rejected
+CASES
+if ! cmp -s "$BUILD_DIR/expected.tsv" "$BUILD_DIR/cases.tsv"; then
+  echo 'invalid E820 case manifest: expected all 15 cases and their verdicts' >&2
+  exit 1
+fi
+
+passed=0
 while IFS=' ' read -r name expected; do
   object="$BUILD_DIR/$name.o"
   image="$BUILD_DIR/$name.elf"
@@ -31,5 +56,10 @@ while IFS=' ' read -r name expected; do
     exit 1
   fi
   printf '%s: %s — PASS\n' "$name" "$expected"
-done < "$BUILD_DIR/cases.tsv"
-printf 'PASS: 15 real-assembly E820 stack-map cases\n'
+  passed=$((passed + 1))
+done < "$BUILD_DIR/expected.tsv"
+if [ "$passed" -ne 15 ]; then
+  echo "invalid E820 run count: completed $passed of 15 cases" >&2
+  exit 1
+fi
+printf 'PASS: %s real-assembly E820 stack-map cases\n' "$passed"
