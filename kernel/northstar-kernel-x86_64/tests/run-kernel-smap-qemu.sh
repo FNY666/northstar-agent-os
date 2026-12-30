@@ -79,6 +79,7 @@ mode_marker = (
 required = [
     "NORTHSTAR_KERNEL_SMAP_STATE ",
     mode_marker,
+    "NORTHSTAR_USERCOPY_FIXUP_OK read_pf=0x0 write_pf=0x2 exact_rip=pass direction=pass fault_address=pass saved_ac=cleared return_ac=cleared pte_restore=pass normal_copy=pass negative_match=pass",
     "NORTHSTAR_KERNEL_BOOT_OK arch=x86_64 cpl=0 root_principal=1 root_task=1",
     "NORTHSTAR_CPL3_ENTER task=3 cpl=3",
     "NORTHSTAR_TASK_EXITED task=3",
@@ -99,4 +100,4 @@ PY
 run_scenario enabled 'max,+smap' 1
 run_scenario feature-hidden 'max,-smap' 0
 
-echo "QEMU BIOS SMAP enforcement, exact CPL0 user-page read/write faults, user-copy helper controls, AC trap-entry/IRET checks, feature-hidden fallback, and CPL3 task execution passed"
+echo "QEMU BIOS SMAP enforcement, exact CPL0 user-page faults, post-preflight usercopy read/write fixups, negative-match controls, AC clearing, feature-hidden fallback, and CPL3 task execution passed"

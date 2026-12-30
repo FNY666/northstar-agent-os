@@ -21,6 +21,9 @@ SECTIONS
     }
     .rodata : ALIGN(4096) {
         __kernel_rodata_start = .;
+        __northstar_kernel_extable_start = .;
+        KEEP(*(SORT_BY_NAME(.rodata.northstar_exception_table*)))
+        __northstar_kernel_extable_end = .;
         *(.rodata .rodata.*)
         . = ALIGN(4096);
         __kernel_rodata_end = .;
@@ -79,6 +82,8 @@ SECTIONS
         "kernel permission sections must be ordered and non-overlapping")
     ASSERT(__kernel_bss_end <= __kernel_boot_stack_bottom,
         "kernel BSS must not overlap the dedicated boot stack")
+    ASSERT(((__northstar_kernel_extable_end - __northstar_kernel_extable_start) % 16) == 0,
+        "Northstar exception table must contain complete 16-byte entries")
     ASSERT(__kernel_boot_stack_bottom <= 0x00400000
         && __kernel_boot_stack_top <= 0x00400000,
         "kernel boot stack must fit in the first two identity-map windows")

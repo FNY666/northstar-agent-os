@@ -58,7 +58,7 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-root-shell-network-qemu.sh
 ```
 
-在 IDT 安装后，内核读取 CPUID leaf 7 subleaf 0 的 EBX[20]，仅在 CPU 支持时启用 CR4.SMAP（bit 21），并回读验证；不支持或虚拟机隐藏该能力时保持关闭。`copy_from_user` / `copy_to_user` 先按当前任务页表检查整段范围，随后只在实际复制期间执行 STAC/CLAC。所有通用中断和异常入口会在进入 Rust 处理器前清除 live RFLAGS.AC，同时保留硬件保存的返回标志，避免 AC 权限泄漏并允许 IRETQ 恢复被中断的复制区间。`tests/run-kernel-smap-qemu.sh` 在 BIOS/TCG 下分别强制 SMAP 开启与隐藏，精确检查 CPL0 对用户页读写的页故障、正常 user-copy、异常入口清理和返回标志恢复；这不是实体 CPU 验收。
+在 IDT 安装后，内核读取 CPUID leaf 7 subleaf 0 的 EBX[20]，仅在 CPU 支持时启用 CR4.SMAP（bit 21），并回读验证；不支持或虚拟机隐藏该能力时保持关闭。`copy_from_user` / `copy_to_user` 保留当前任务页表的整段预检，之后调用专用 `rep movsb` 汇编例程。只读 exception table 将精确标注的访问 RIP 映射到失败出口；页故障仅在 CPL0、CR2 属于允许的用户窗口、CR2 与 RSI（读）或 RDI（写）匹配、PFEC 方向有效时恢复。异常路径清除返回帧 AC，通用异常入口清 live AC；未匹配的内核故障仍 fail-stop。API 保持 `bool`，失败可能已有部分字节写入/复制，不承诺回滚，调用者必须丢弃失败结果。`tests/run-kernel-smap-qemu.sh` 在 BIOS/TCG 下以 SMAP 开启与隐藏两种配置测试精确故障修复、地址/方向/RIP/AC、PTE 恢复和后续正常 copy，并以负向条件验证不匹配不被修复；这不是实体 CPU 验收。研究和来源见 `docs/kernel-usercopy-fault-recovery-research.md`。
 
 默认 `build.sh` 会编译 `src/user_task_root_shell.S`，把 `INIT.ELF` 和磁盘子程序 `CHILD.ELF` 放进生成的 FAT16 根盘；也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换 `INIT.ELF`，并由内核 loader 校验。FAT16 启动直接从 IDE 根盘加载 `INIT.ELF`，不把它追加进 BIOS floppy payload。BIOS stage1 只负责读取固定 4 扇区 stage2；stage2 再逐扇区加载 kernel 与可选 staging ELF。总 payload 的上限由物理载入窗口决定，为 896 扇区（`[0x0e000, 0x7e000)`）；单独 staging 的软盘 ELF 仍限制为 120 扇区。非 FAT16 的软盘 ELF/兼容路径继续使用 staging ELF，兼容模式选用旧的 `src/user_task_a.S`。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
 

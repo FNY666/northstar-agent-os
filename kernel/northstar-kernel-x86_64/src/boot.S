@@ -331,6 +331,50 @@ northstar_kernel_smap_probe_fault_with_ac_resume:
     ret
 .size northstar_kernel_smap_probe_fault_with_ac, .-northstar_kernel_smap_probe_fault_with_ac
 
+.section .text.northstar_usercopy,"ax",@progbits
+.code64
+.global northstar_uaccess_copy
+.type northstar_uaccess_copy,@function
+northstar_uaccess_copy:
+    movq %rcx, %r8              /* SMAP-enabled flag. */
+    movq %rdx, %rcx             /* REP count. */
+    testq %rcx, %rcx
+    jz .Luaccess_success
+    testq %r8, %r8
+    jz .Luaccess_copy
+    stac
+.Luaccess_copy:
+    cld
+.global northstar_uaccess_fault_site
+northstar_uaccess_fault_site:
+    rep movsb
+    testq %r8, %r8
+    jz .Luaccess_success
+    clac
+.Luaccess_success:
+    xorq %rax, %rax
+    ret
+.global northstar_uaccess_fault_fixup
+northstar_uaccess_fault_fixup:
+    /* The #PF path clears saved AC; CLAC remains gated by detected SMAP. */
+    testq %r8, %r8
+    jz .Luaccess_failed
+    clac
+.Luaccess_failed:
+    movl $1, %eax
+    ret
+.size northstar_uaccess_copy, .-northstar_uaccess_copy
+
+.pushsection .rodata.northstar_exception_table,"a",@progbits
+.balign 8
+.global __northstar_usercopy_exception_table_start
+__northstar_usercopy_exception_table_start:
+    .quad northstar_uaccess_fault_site
+    .quad northstar_uaccess_fault_fixup
+.global __northstar_usercopy_exception_table_end
+__northstar_usercopy_exception_table_end:
+.popsection
+
 .section .text
 .macro ISR_NOERR number
     .globl isr_\number

@@ -643,6 +643,20 @@ static mut KERNEL_SMAP_EXPECTED_ERROR: u64 = 0;
 static mut KERNEL_SMAP_EXPECTED_KIND: u8 = 0;
 #[cfg(northstar_kernel_smap_test)]
 static mut KERNEL_SMAP_FAULT_MASK: u8 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_USERCOPY_FAULT_PTE: *mut u64 = core::ptr::null_mut();
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_USERCOPY_FAULT_PAGE: u64 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_USERCOPY_FAULT_MASK: u8 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_USERCOPY_LAST_ADDRESS: u64 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_USERCOPY_LAST_ERROR: u64 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_USERCOPY_LAST_RIP: u64 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_USERCOPY_LAST_SAVED_AC: bool = false;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
 #[unsafe(no_mangle)]
@@ -814,6 +828,10 @@ unsafe extern "C" {
     static __kernel_bss_end: u8;
     static __kernel_boot_stack_bottom: u8;
     static __kernel_boot_stack_top: u8;
+    static __northstar_kernel_extable_start: u8;
+    static __northstar_kernel_extable_end: u8;
+    static northstar_uaccess_fault_site: u8;
+    static northstar_uaccess_fault_fixup: u8;
     static mut __pd: [u64; 512];
     static mut __pdpt: [u64; 512];
     static mut __kernel_identity_pts: [[u64; 512]; 2];
@@ -847,6 +865,12 @@ unsafe extern "C" {
     fn northstar_kernel_smap_probe_write(address: u64, value: u8);
     #[cfg(northstar_kernel_smap_test)]
     fn northstar_kernel_smap_probe_fault_with_ac(address: u64) -> u64;
+    fn northstar_uaccess_copy(
+        destination: *mut u8,
+        source: *const u8,
+        length: usize,
+        smap: u64,
+    ) -> u64;
     static user_b_image_start: u8;
     static user_b_image_end: u8;
     fn enter_user_frame(frame: *mut TrapFrame) -> !;
@@ -2162,6 +2186,145 @@ fn verify_kernel_smap(
         addr_of_mut!(CURRENT_TASK_INDEX).write(0);
         addr_of_mut!(CURRENT_TASK_ID).write(test_task_id);
     }
+    let usercopy_fault_site = addr_of!(northstar_uaccess_fault_site) as u64;
+    let usercopy_fault_fixup = addr_of!(northstar_uaccess_fault_fixup) as u64;
+    okay &= usercopy_fault_fixup_target(
+        IDT_PAGE_FAULT_VECTOR,
+        KERNEL_CODE_SELECTOR as u64,
+        0,
+        user_address,
+        usercopy_fault_site,
+        user_address,
+        0x1000,
+    ) == Some(usercopy_fault_fixup);
+    okay &= usercopy_fault_fixup_target(
+        IDT_PAGE_FAULT_VECTOR,
+        KERNEL_CODE_SELECTOR as u64,
+        0x2,
+        user_address,
+        usercopy_fault_site,
+        0x1000,
+        user_address,
+    ) == Some(usercopy_fault_fixup);
+    okay &= usercopy_fault_fixup_target(
+        IDT_PAGE_FAULT_VECTOR,
+        KERNEL_CODE_SELECTOR as u64,
+        0x2,
+        user_address,
+        usercopy_fault_site,
+        user_address,
+        0x1000,
+    )
+    .is_none();
+    okay &= usercopy_fault_fixup_target(
+        IDT_PAGE_FAULT_VECTOR,
+        KERNEL_CODE_SELECTOR as u64,
+        0,
+        user_address,
+        usercopy_fault_site + 1,
+        user_address,
+        0x1000,
+    )
+    .is_none();
+    okay &= usercopy_fault_fixup_target(
+        IDT_PAGE_FAULT_VECTOR,
+        USER_CODE_SELECTOR,
+        0,
+        user_address,
+        usercopy_fault_site,
+        user_address,
+        0x1000,
+    )
+    .is_none();
+    okay &= usercopy_fault_fixup_target(
+        IDT_PAGE_FAULT_VECTOR,
+        KERNEL_CODE_SELECTOR as u64,
+        0x4,
+        user_address,
+        usercopy_fault_site,
+        user_address,
+        0x1000,
+    )
+    .is_none();
+    okay &= usercopy_fault_fixup_target(
+        13,
+        KERNEL_CODE_SELECTOR as u64,
+        0,
+        user_address,
+        usercopy_fault_site,
+        user_address,
+        0x1000,
+    )
+    .is_none();
+    okay &= usercopy_fault_fixup_target(
+        IDT_PAGE_FAULT_VECTOR,
+        KERNEL_CODE_SELECTOR as u64,
+        0,
+        UNMAPPED_FAULT_ADDRESS,
+        usercopy_fault_site,
+        UNMAPPED_FAULT_ADDRESS,
+        0x1000,
+    )
+    .is_none();
+
+    let user_pt_index = ((user_address - USER_BASE) / PAGE_SIZE as u64) as usize;
+    let user_pte = unsafe { (page_table as *mut u64).add(user_pt_index) };
+    unsafe { addr_of_mut!(KERNEL_USERCOPY_FAULT_MASK).write(0) };
+    if user_range_is_accessible(0, user_address, 1, false) {
+        let restore_entry = unsafe { read_volatile(user_pte) };
+        unsafe {
+            addr_of_mut!(KERNEL_USERCOPY_FAULT_PTE).write(user_pte);
+            addr_of_mut!(KERNEL_USERCOPY_FAULT_PAGE).write(user_address & !(PAGE_SIZE as u64 - 1));
+        }
+        let mut faulted_output = [0xa5];
+        okay &= !copy_from_user(0, user_address, &mut faulted_output);
+        okay &= unsafe { read_volatile(user_pte) == 0 };
+        okay &= unsafe {
+            addr_of!(KERNEL_USERCOPY_FAULT_MASK).read() & 0x1 != 0
+                && addr_of!(KERNEL_USERCOPY_LAST_ADDRESS).read() == user_address
+                && addr_of!(KERNEL_USERCOPY_LAST_ERROR).read() == 0
+                && addr_of!(KERNEL_USERCOPY_LAST_RIP).read() == usercopy_fault_site
+                && addr_of!(KERNEL_USERCOPY_LAST_SAVED_AC).read() == enabled
+        };
+        okay &= !smap_current_ac_set();
+        unsafe {
+            addr_of_mut!(KERNEL_USERCOPY_FAULT_PTE).write(core::ptr::null_mut());
+            addr_of_mut!(KERNEL_USERCOPY_FAULT_PAGE).write(0);
+            write_volatile(user_pte, restore_entry);
+            asm!("invlpg [{}]", in(reg) user_address, options(nostack, preserves_flags));
+        }
+    } else {
+        okay = false;
+    }
+
+    if user_range_is_accessible(0, user_address, 1, true) {
+        let restore_entry = unsafe { read_volatile(user_pte) };
+        unsafe {
+            addr_of_mut!(KERNEL_USERCOPY_FAULT_PTE).write(user_pte);
+            addr_of_mut!(KERNEL_USERCOPY_FAULT_PAGE).write(user_address & !(PAGE_SIZE as u64 - 1));
+        }
+        let replacement = [0xc3];
+        okay &= !copy_to_user(0, user_address, &replacement);
+        okay &= unsafe { read_volatile(user_pte) == 0 };
+        okay &= unsafe {
+            addr_of!(KERNEL_USERCOPY_FAULT_MASK).read() & 0x2 != 0
+                && addr_of!(KERNEL_USERCOPY_LAST_ADDRESS).read() == user_address
+                && addr_of!(KERNEL_USERCOPY_LAST_ERROR).read() == 0x2
+                && addr_of!(KERNEL_USERCOPY_LAST_RIP).read() == usercopy_fault_site
+                && addr_of!(KERNEL_USERCOPY_LAST_SAVED_AC).read() == enabled
+        };
+        okay &= unsafe { read_volatile(physical_byte) } == 0x5a;
+        okay &= !smap_current_ac_set();
+        unsafe {
+            addr_of_mut!(KERNEL_USERCOPY_FAULT_PTE).write(core::ptr::null_mut());
+            addr_of_mut!(KERNEL_USERCOPY_FAULT_PAGE).write(0);
+            write_volatile(user_pte, restore_entry);
+            asm!("invlpg [{}]", in(reg) user_address, options(nostack, preserves_flags));
+        }
+    } else {
+        okay = false;
+    }
+
     let mut copied = [0u8; 1];
     okay &= copy_from_user(0, user_address, &mut copied) && copied[0] == 0x5a;
     okay &= !smap_current_ac_set();
@@ -2204,6 +2367,7 @@ fn verify_kernel_smap(
     } else {
         serial_write(b"NORTHSTAR_SMAP_DISABLED_OK cpuid=0 enabled=0 user_read=allowed user_write=allowed helper_read=pass helper_write=pass\r\n");
     }
+    serial_write(b"NORTHSTAR_USERCOPY_FIXUP_OK read_pf=0x0 write_pf=0x2 exact_rip=pass direction=pass fault_address=pass saved_ac=cleared return_ac=cleared pte_restore=pass normal_copy=pass negative_match=pass\r\n");
     true
 }
 
@@ -3755,6 +3919,76 @@ fn user_range_is_accessible(index: usize, address: u64, length: usize, writable:
     true
 }
 
+fn usercopy_fault_fixup_target(
+    vector: u64,
+    cs: u64,
+    error_code: u64,
+    fault_address: u64,
+    rip: u64,
+    rsi: u64,
+    rdi: u64,
+) -> Option<u64> {
+    if vector != IDT_PAGE_FAULT_VECTOR || cs & 3 != 0 || error_code & !0x3 != 0 {
+        return None;
+    }
+    let in_image_window =
+        fault_address >= USER_BASE && fault_address < USER_BASE + USER_WINDOW_SIZE;
+    let in_mmap_window = fault_address >= USER_MMAP_BASE && fault_address < USER_MMAP_END;
+    if !in_image_window && !in_mmap_window {
+        return None;
+    }
+    let write_fault = error_code & 0x2 != 0;
+    if (write_fault && fault_address != rdi) || (!write_fault && fault_address != rsi) {
+        return None;
+    }
+
+    let table_start = addr_of!(__northstar_kernel_extable_start) as usize;
+    let table_end = addr_of!(__northstar_kernel_extable_end) as usize;
+    let rodata_start = addr_of!(__kernel_rodata_start) as usize;
+    let rodata_end = addr_of!(__kernel_rodata_end) as usize;
+    let text_start = addr_of!(__kernel_text_start) as u64;
+    let text_end = addr_of!(__kernel_text_end) as u64;
+    if table_start & 7 != 0
+        || table_end < table_start
+        || (table_end - table_start) % 16 != 0
+        || table_start < rodata_start
+        || table_end > rodata_end
+        || rip < text_start
+        || rip >= text_end
+    {
+        return None;
+    }
+
+    let mut entry = table_start;
+    while entry < table_end {
+        let (fault_rip, fixup_rip) = unsafe {
+            let words = entry as *const u64;
+            (words.read(), words.add(1).read())
+        };
+        if fault_rip == rip {
+            return (fixup_rip >= text_start && fixup_rip < text_end).then_some(fixup_rip);
+        }
+        entry += 16;
+    }
+    None
+}
+
+#[cfg(northstar_kernel_smap_test)]
+unsafe fn unmap_usercopy_test_page_after_preflight(address: u64) {
+    let page = address & !(PAGE_SIZE as u64 - 1);
+    let armed_page = unsafe { addr_of!(KERNEL_USERCOPY_FAULT_PAGE).read() };
+    let entry = unsafe { addr_of!(KERNEL_USERCOPY_FAULT_PTE).read() };
+    if entry.is_null() || armed_page != page {
+        return;
+    }
+    unsafe {
+        addr_of_mut!(KERNEL_USERCOPY_FAULT_PTE).write(core::ptr::null_mut());
+        addr_of_mut!(KERNEL_USERCOPY_FAULT_PAGE).write(0);
+        entry.write_volatile(0);
+        asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags));
+    }
+}
+
 #[cfg(any(northstar_fat16_boot, northstar_kernel_smap_test))]
 fn copy_from_user(index: usize, address: u64, output: &mut [u8]) -> bool {
     if !user_range_is_accessible(index, address, output.len(), false) {
@@ -3762,14 +3996,20 @@ fn copy_from_user(index: usize, address: u64, output: &mut [u8]) -> bool {
     }
     if !output.is_empty() {
         let smap = KERNEL_SMAP_ENABLED.load(Ordering::Relaxed);
+        #[cfg(northstar_kernel_smap_test)]
         unsafe {
-            if smap {
-                asm!("stac", options(nostack));
-            }
-            copy_nonoverlapping(address as *const u8, output.as_mut_ptr(), output.len());
-            if smap {
-                asm!("clac", options(nostack));
-            }
+            unmap_usercopy_test_page_after_preflight(address);
+        }
+        if unsafe {
+            northstar_uaccess_copy(
+                output.as_mut_ptr(),
+                address as *const u8,
+                output.len(),
+                u64::from(smap),
+            )
+        } != 0
+        {
+            return false;
         }
     }
     true
@@ -3782,14 +4022,20 @@ fn copy_to_user(index: usize, address: u64, input: &[u8]) -> bool {
     }
     if !input.is_empty() {
         let smap = KERNEL_SMAP_ENABLED.load(Ordering::Relaxed);
+        #[cfg(northstar_kernel_smap_test)]
         unsafe {
-            if smap {
-                asm!("stac", options(nostack));
-            }
-            copy_nonoverlapping(input.as_ptr(), address as *mut u8, input.len());
-            if smap {
-                asm!("clac", options(nostack));
-            }
+            unmap_usercopy_test_page_after_preflight(address);
+        }
+        if unsafe {
+            northstar_uaccess_copy(
+                address as *mut u8,
+                input.as_ptr(),
+                input.len(),
+                u64::from(smap),
+            )
+        } != 0
+        {
+            return false;
         }
     }
     true
@@ -9631,6 +9877,13 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     let vector = unsafe { (*frame_ptr).vector };
     let error_code = unsafe { (*frame_ptr).error_code };
     let cs = unsafe { (*frame_ptr).cs };
+    let fault_address = if vector == IDT_PAGE_FAULT_VECTOR {
+        let address: u64;
+        unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+        address
+    } else {
+        0
+    };
     if !normalized_error_slot_valid(vector, error_code) {
         serial_write(b"NORTHSTAR_KERNEL_EXCEPTION malformed_error_slot cpl=");
         serial_write_u32((cs & 3) as u32);
@@ -9661,10 +9914,7 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if cs & 3 == 0 && vector == IDT_PAGE_FAULT_VECTOR {
         let expected_kind = unsafe { addr_of!(KERNEL_WX_EXPECTED_KIND).read() };
         if expected_kind != 0 {
-            let address: u64;
-            unsafe {
-                asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags))
-            };
+            let address = fault_address;
             let rip = unsafe { addr_of!((*frame_ptr).rip).read() };
             let expected_address = unsafe { addr_of!(KERNEL_WX_EXPECTED_ADDRESS).read() };
             let expected_rip = unsafe { addr_of!(KERNEL_WX_EXPECTED_RIP).read() };
@@ -9698,10 +9948,7 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if cs & 3 == 0 && vector == IDT_PAGE_FAULT_VECTOR {
         let expected_address = unsafe { addr_of!(KERNEL_SMEP_EXPECTED_ADDRESS).read() };
         if expected_address != 0 {
-            let address: u64;
-            unsafe {
-                asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags))
-            };
+            let address = fault_address;
             let rip = unsafe { addr_of!((*frame_ptr).rip).read() };
             let expected_rip = unsafe { addr_of!(KERNEL_SMEP_EXPECTED_RIP).read() };
             let resume = unsafe { addr_of!(KERNEL_SMEP_EXPECTED_RESUME).read() };
@@ -9733,10 +9980,7 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if cs & 3 == 0 && vector == IDT_PAGE_FAULT_VECTOR {
         let expected_kind = unsafe { addr_of!(KERNEL_SMAP_EXPECTED_KIND).read() };
         if expected_kind != 0 {
-            let address: u64;
-            unsafe {
-                asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags))
-            };
+            let address = fault_address;
             let rip = unsafe { addr_of!((*frame_ptr).rip).read() };
             let expected_address = unsafe { addr_of!(KERNEL_SMAP_EXPECTED_ADDRESS).read() };
             let expected_rip = unsafe { addr_of!(KERNEL_SMAP_EXPECTED_RIP).read() };
@@ -9767,6 +10011,31 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
                 addr_of_mut!(KERNEL_SMAP_FAULT_MASK).write(mask | expected_kind);
                 addr_of_mut!(KERNEL_SMAP_EXPECTED_KIND).write(0);
                 addr_of_mut!(KERNEL_SMAP_EXPECTED_ADDRESS).write(0);
+            }
+            return frame_ptr;
+        }
+    }
+    if cs & 3 == 0 && vector == IDT_PAGE_FAULT_VECTOR {
+        let rip = unsafe { addr_of!((*frame_ptr).rip).read() };
+        let rsi = unsafe { addr_of!((*frame_ptr).rsi).read() };
+        let rdi = unsafe { addr_of!((*frame_ptr).rdi).read() };
+        if let Some(fixup) =
+            usercopy_fault_fixup_target(vector, cs, error_code, fault_address, rip, rsi, rdi)
+        {
+            let saved_rflags = unsafe { addr_of!((*frame_ptr).rflags).read() };
+            unsafe {
+                addr_of_mut!((*frame_ptr).rip).write(fixup);
+                addr_of_mut!((*frame_ptr).rflags).write(saved_rflags & !(1 << 18));
+            }
+            #[cfg(northstar_kernel_smap_test)]
+            unsafe {
+                let fault_mask = addr_of!(KERNEL_USERCOPY_FAULT_MASK).read();
+                let access_bit = if error_code & 0x2 == 0 { 0x1 } else { 0x2 };
+                addr_of_mut!(KERNEL_USERCOPY_FAULT_MASK).write(fault_mask | access_bit);
+                addr_of_mut!(KERNEL_USERCOPY_LAST_ADDRESS).write(fault_address);
+                addr_of_mut!(KERNEL_USERCOPY_LAST_ERROR).write(error_code);
+                addr_of_mut!(KERNEL_USERCOPY_LAST_RIP).write(rip);
+                addr_of_mut!(KERNEL_USERCOPY_LAST_SAVED_AC).write(saved_rflags & (1 << 18) != 0);
             }
             return frame_ptr;
         }
