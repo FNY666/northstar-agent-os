@@ -482,6 +482,67 @@ fn supports_two_level_subdirectory_file_lifecycle() {
 }
 
 #[test]
+fn truncates_and_appends_two_level_subdirectory_files_across_clusters() {
+    let mut disk = MemoryDisk::new();
+    let mut cache = SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).expect("mount");
+    let mut scratch = [0u8; 512];
+    volume
+        .create_directory(&mut disk, "SUBDIR", &mut scratch)
+        .expect("create first directory");
+    volume
+        .create_directory(&mut disk, "SUBDIR/SUB2", &mut scratch)
+        .expect("create nested directory");
+    let mut file = volume
+        .create_file(&mut disk, "SUBDIR/SUB2/APPEND.TXT")
+        .expect("create nested file");
+    assert_eq!(
+        volume.create_file(&mut disk, "SUBDIR/SUB2/APPEND.TXT"),
+        Err(Error::FileExists)
+    );
+    assert_eq!(
+        volume.open_file(&mut disk, "MISSING/SUB2/APPEND.TXT"),
+        Err(Error::FileNotFound)
+    );
+
+    let first = vec![0x31; 500];
+    let appended = vec![0x52; 40];
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, &first),
+        Ok(first.len())
+    );
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, first.len(), &appended),
+        Ok(appended.len())
+    );
+    assert_eq!(file.len(), 540);
+    let grown_cluster = file.start_cluster();
+    assert_eq!(disk.fat_value(0, grown_cluster), grown_cluster + 1);
+
+    volume
+        .truncate_file_with_scratch(&mut disk, &mut file, 17, &mut scratch)
+        .expect("shrink nested file");
+    assert_eq!(file.len(), 17);
+    assert!(disk.fat_value(0, grown_cluster) >= 0xfff8);
+    assert_eq!(disk.fat_value(0, grown_cluster + 1), 0);
+
+    volume
+        .truncate_file_with_scratch(&mut disk, &mut file, 557, &mut scratch)
+        .expect("extend nested file with zero fill");
+    assert_eq!(file.len(), 557);
+    let reopened = volume
+        .open_file(&mut disk, "SUBDIR/SUB2/APPEND.TXT")
+        .expect("reopen nested file");
+    let mut readback = vec![0xa5; 557];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut readback),
+        Ok(557)
+    );
+    assert_eq!(&readback[..17], &first[..17]);
+    assert!(readback[17..].iter().all(|byte| *byte == 0));
+}
+
+#[test]
 fn removes_only_empty_directories_and_reclaims_nested_clusters() {
     let mut disk = MemoryDisk::new();
     let mut cache = SectorCache::new();

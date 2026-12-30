@@ -741,6 +741,120 @@ user_a_check_zero_chunk:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+
+    /* Exercise append and truncate on the same two-level file. */
+    movl $34, %eax
+    leaq subdir_sub2_file_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $30, %eax
+    movl $1, %edi
+    movl $subdir_sub2_text_len, %esi
+    int $0x80
+    cmpq $subdir_sub2_text_len, %rax
+    jne user_a_unexpected_return
+    movl $18, %eax
+    movl $1, %edi
+    leaq cluster_fill(%rip), %rsi
+    movl $cluster_fill_len, %edx
+    int $0x80
+    cmpq $cluster_fill_len, %rax
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
+    movl $34, %eax
+    leaq subdir_sub2_file_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $35, %eax
+    movl $1, %edi
+    movl $17, %esi
+    int $0x80
+    cmpq $17, %rax
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
+    movl $34, %eax
+    leaq subdir_sub2_file_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $35, %eax
+    movl $1, %edi
+    movl $557, %esi
+    int $0x80
+    cmpq $557, %rax
+    jne user_a_unexpected_return
+    movl $31, %eax
+    movl $1, %edi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $557, user_stat(%rip)
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_sub2_file_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $30, %eax
+    movl $1, %edi
+    movl $17, %esi
+    int $0x80
+    cmpq $17, %rax
+    jne user_a_unexpected_return
+    movl $8, %r8d
+user_a_check_nested_zero:
+    movl $11, %eax
+    movl $1, %edi
+    leaq user_buffer(%rip), %rsi
+    movl $64, %edx
+    int $0x80
+    cmpq $64, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    xorq %rax, %rax
+    movl $64, %ecx
+    cld
+    repe scasb
+    jne user_a_unexpected_return
+    decq %r8
+    jnz user_a_check_nested_zero
+    movl $11, %eax
+    movl $1, %edi
+    leaq user_buffer(%rip), %rsi
+    movl $28, %edx
+    int $0x80
+    cmpq $28, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    xorq %rax, %rax
+    movl $28, %ecx
+    cld
+    repe scasb
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
     movl $36, %eax
     leaq subdir_sub2_file_path(%rip), %rdi
     leaq subdir_sub2_renamed_path(%rip), %rsi
