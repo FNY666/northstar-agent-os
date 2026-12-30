@@ -3,9 +3,8 @@ set -eu
 
 AS=${NORTHSTAR_X86_AS:-x86_64-linux-gnu-as}
 LD=${NORTHSTAR_X86_LD:-x86_64-linux-gnu-ld}
-OBJCOPY=${NORTHSTAR_X86_OBJCOPY:-x86_64-linux-gnu-objcopy}
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-fat16-process-spawn.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
 TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-45s}
