@@ -55,6 +55,10 @@ pub trait SectorDevice {
     fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error>;
     fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error>;
 
+    /// Make every earlier successful write durable before returning success.
+    /// Devices without a volatile write cache may implement this as a no-op.
+    fn flush(&mut self) -> Result<(), Self::Error>;
+
     /// Read a whole-sector byte buffer. Legacy devices inherit the single-sector fallback.
     fn read_sectors(&mut self, lba: u32, buffer: &mut [u8]) -> Result<(), Self::Error> {
         assert_eq!(buffer.len() % SECTOR_SIZE, 0);
@@ -102,6 +106,7 @@ fn verify_written_sector<D: SectorDevice>(
 pub enum Error<E> {
     Device(E),
     DeviceWrite(E),
+    DeviceFlush(E),
     WriteVerificationFailed,
     DeviceTooSmall,
     BadBootSector,
@@ -151,6 +156,7 @@ impl<E> Error<E> {
         match self {
             Self::Device(_) => "DeviceRead",
             Self::DeviceWrite(_) => "DeviceWrite",
+            Self::DeviceFlush(_) => "DeviceFlush",
             Self::WriteVerificationFailed => "WriteVerificationFailed",
             Self::DeviceTooSmall => "DeviceTooSmall",
             Self::BadBootSector => "BadBootSector",
@@ -7228,6 +7234,10 @@ mod metadata_cache_tests {
                 self.fail_write_after_commit_lba = None;
                 return Err(TestIoError::Write);
             }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
     }

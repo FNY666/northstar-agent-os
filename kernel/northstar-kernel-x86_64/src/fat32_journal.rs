@@ -156,16 +156,18 @@ impl Volume {
             descriptor[at + 4..at + 6].copy_from_slice(&(index as u16).to_le_bytes());
             descriptor[at + 8..at + 12].copy_from_slice(&crc32(&patch.updated).to_le_bytes());
         }
+        device.flush().map_err(Error::DeviceFlush)?;
         let checksum = crc32(&descriptor[..CHECKSUM_OFFSET]);
         descriptor[CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
-        // This descriptor is the commit point; before it is written, target sectors
-        // have not been changed. After it is written, replay is deterministic/idempotent.
+        // The descriptor is the commit point. Its flush must complete before any
+        // target sectors can be changed; all images were flushed before this write.
         self.write_absolute(device, layout.record_lba, &descriptor)?;
         let mut observed = [0u8; SECTOR_SIZE];
         self.read_absolute(device, layout.record_lba, &mut observed)?;
         if observed != descriptor {
             return Err(Error::PartialCopy);
         }
+        device.flush().map_err(Error::DeviceFlush)?;
         self.replay_fat32_journal(device)
     }
 
@@ -187,6 +189,7 @@ impl Volume {
         self.replay_fat32_journal(device)?;
         let record = encode_fat_record(fat_sector_index, entry_offset, value);
         self.write_absolute(device, layout.record_lba, &record)?;
+        device.flush().map_err(Error::DeviceFlush)?;
         self.replay_fat32_journal(device)
     }
 
@@ -210,12 +213,16 @@ impl Volume {
         } else {
             return Err(Error::Fat32JournalCorrupt);
         }
+        // Keep the descriptor until every idempotent home write is durable. This
+        // also makes replay safe if a later clear write or flush is interrupted.
+        device.flush().map_err(Error::DeviceFlush)?;
         self.write_absolute(device, layout.record_lba, &[0; SECTOR_SIZE])?;
         let mut observed = [0u8; SECTOR_SIZE];
         self.read_absolute(device, layout.record_lba, &mut observed)?;
         if observed != [0; SECTOR_SIZE] {
             return Err(Error::PartialCopy);
         }
+        device.flush().map_err(Error::DeviceFlush)?;
         Ok(())
     }
 

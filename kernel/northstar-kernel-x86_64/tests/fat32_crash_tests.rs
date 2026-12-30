@@ -27,6 +27,7 @@ const BAD_CLUSTER: u32 = 0x0fff_fff7;
 enum DiskError {
     OutOfRange,
     ReportedDroppedWrite,
+    FlushFailed,
 }
 #[derive(Debug)]
 struct PowerCut;
@@ -74,6 +75,10 @@ impl SectorDevice for Disk {
             return Err(DiskError::OutOfRange);
         }
         self.set_sector(lba, *sector);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
 }
@@ -139,6 +144,108 @@ impl SectorDevice for InjectedDisk {
             cut_power();
         }
         Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.disk.flush()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum BufferedEvent {
+    Write { lba: u32, signature: [u8; 8] },
+    Flush,
+}
+
+/// Device model whose read path sees volatile writes but whose durable image
+/// changes only when flush completes. A cut discards `pending` writes.
+struct BufferedDisk {
+    durable: Disk,
+    pending: BTreeMap<u32, [u8; SECTOR_SIZE]>,
+    events: Vec<BufferedEvent>,
+    cut_after_event: Option<usize>,
+    flush_count: usize,
+    fail_flush_at: Option<usize>,
+    persist_failed_flush: bool,
+}
+
+impl BufferedDisk {
+    fn new(durable: Disk) -> Self {
+        Self {
+            durable,
+            pending: BTreeMap::new(),
+            events: Vec::new(),
+            cut_after_event: None,
+            flush_count: 0,
+            fail_flush_at: None,
+            persist_failed_flush: false,
+        }
+    }
+
+    fn reset_events(&mut self) {
+        self.events.clear();
+        self.cut_after_event = None;
+        self.flush_count = 0;
+        self.fail_flush_at = None;
+        self.persist_failed_flush = false;
+    }
+
+    fn record_event(&mut self, event: BufferedEvent) {
+        self.events.push(event);
+        if self.cut_after_event == Some(self.events.len()) {
+            cut_power();
+        }
+    }
+
+    fn persist_pending(&mut self) {
+        for (lba, sector) in core::mem::take(&mut self.pending) {
+            self.durable.set_sector(lba, sector);
+        }
+    }
+}
+
+impl SectorDevice for BufferedDisk {
+    type Error = DiskError;
+
+    fn sector_count(&self) -> u32 {
+        TOTAL_SECTORS
+    }
+
+    fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        if lba >= TOTAL_SECTORS {
+            return Err(DiskError::OutOfRange);
+        }
+        *sector = self
+            .pending
+            .get(&lba)
+            .copied()
+            .unwrap_or_else(|| self.durable.sector(lba));
+        Ok(())
+    }
+
+    fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        if lba >= TOTAL_SECTORS {
+            return Err(DiskError::OutOfRange);
+        }
+        self.pending.insert(lba, *sector);
+        let mut signature = [0; 8];
+        signature.copy_from_slice(&sector[..8]);
+        self.record_event(BufferedEvent::Write { lba, signature });
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.flush_count += 1;
+        let failed = self.fail_flush_at == Some(self.flush_count);
+        if !failed || self.persist_failed_flush {
+            self.persist_pending();
+        }
+        self.record_event(BufferedEvent::Flush);
+        if failed {
+            Err(DiskError::FlushFailed)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1015,6 +1122,214 @@ fn v2_rename_recovery_is_idempotent_when_power_fails_during_replay() {
         assert_ne!(old, new, "replay cut {cut} exposed both or neither name");
         assert_eq!(recovered.sector(4), [0; SECTOR_SIZE]);
     }
+}
+
+#[test]
+fn v2_rename_flush_barriers_order_images_commit_home_and_clear() {
+    let base = prepare(Operation::Rename);
+    let mut successful = BufferedDisk::new(base.clone());
+    let volume = Volume::mount(&mut successful).unwrap();
+    successful.flush().unwrap();
+    successful.reset_events();
+    perform(Operation::Rename, &volume, &mut successful).unwrap();
+
+    assert_eq!(
+        successful.flush_count, 4,
+        "V2 rename has four durability barriers"
+    );
+    let commit = successful
+        .events
+        .iter()
+        .position(|event| {
+            matches!(event, BufferedEvent::Write { lba: 4, signature } if signature == b"NSJDIR02")
+        })
+        .expect("descriptor commit write");
+    let clear = successful
+        .events
+        .iter()
+        .position(|event| {
+            matches!(event, BufferedEvent::Write { lba: 4, signature } if *signature == [0; 8])
+        })
+        .expect("descriptor clear write");
+    let flush_positions: Vec<_> = successful
+        .events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| (*event == BufferedEvent::Flush).then_some(index))
+        .collect();
+    assert_eq!(flush_positions.len(), 4);
+    assert!(
+        flush_positions[0] < commit,
+        "redo images flush before commit record"
+    );
+    assert_eq!(
+        flush_positions[1],
+        commit + 1,
+        "commit record flushes before replay"
+    );
+    assert_eq!(
+        flush_positions[2] + 1,
+        clear,
+        "home sectors flush before clear"
+    );
+    assert_eq!(
+        flush_positions[3],
+        clear + 1,
+        "clear record flushes before success"
+    );
+    assert!(successful.events[..flush_positions[0]].iter().all(|event| {
+        matches!(event, BufferedEvent::Write { lba, .. } if (8..16).contains(lba))
+    }));
+
+    let event_count = successful.events.len();
+    for cut in 1..=event_count {
+        let mut interrupted = BufferedDisk::new(base.clone());
+        let volume = Volume::mount(&mut interrupted).unwrap();
+        interrupted.flush().unwrap();
+        interrupted.reset_events();
+        interrupted.cut_after_event = Some(cut);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            perform(Operation::Rename, &volume, &mut interrupted)
+        }));
+        assert!(result.is_err(), "durability event {cut} did not cut power");
+
+        let (recovered_volume, mut recovered, report) = remount_and_audit(&interrupted.durable);
+        assert!(report.violations.is_empty(), "event cut {cut}: {report:?}");
+        let old = recovered_volume
+            .stat_path(&mut recovered, "OLD.BIN")
+            .is_ok();
+        let new = recovered_volume
+            .stat_path(&mut recovered, "NEW.BIN")
+            .is_ok();
+        assert_ne!(old, new, "event cut {cut} exposed both or neither name");
+        let path = if old { "OLD.BIN" } else { "NEW.BIN" };
+        assert_file_data(
+            &recovered_volume,
+            &mut recovered,
+            path,
+            b"rename payload",
+            &[14],
+        );
+        assert_eq!(recovered.sector(4), [0; SECTOR_SIZE]);
+    }
+    println!(
+        "NORTHSTAR_FAT32_FLUSH_BARRIER event_cutpoints={event_count} barriers=4 order=images,commit,home,clear old_new_ambiguities=0"
+    );
+}
+
+#[test]
+fn v2_rename_stops_on_each_ambiguous_flush_error() {
+    let base = prepare(Operation::Rename);
+    let mut checked = 0usize;
+    for failed_flush in 1..=4 {
+        for persist_failed_flush in [false, true] {
+            let mut device = BufferedDisk::new(base.clone());
+            let volume = Volume::mount(&mut device).unwrap();
+            device.flush().unwrap();
+            device.reset_events();
+            device.fail_flush_at = Some(failed_flush);
+            device.persist_failed_flush = persist_failed_flush;
+
+            assert_eq!(
+                perform(Operation::Rename, &volume, &mut device),
+                Err(Error::DeviceFlush(DiskError::FlushFailed)),
+                "flush {failed_flush}, persist={persist_failed_flush}"
+            );
+            assert_eq!(
+                device.flush_count, failed_flush,
+                "must not pass failed barrier"
+            );
+            assert_eq!(device.events.last(), Some(&BufferedEvent::Flush));
+            if failed_flush == 1 {
+                assert!(!device.events.iter().any(|event| {
+                    matches!(event, BufferedEvent::Write { lba: 4, signature } if signature == b"NSJDIR02")
+                }));
+            }
+            if failed_flush == 2 || failed_flush == 3 {
+                assert!(!device.events.iter().any(|event| {
+                    matches!(event, BufferedEvent::Write { lba: 4, signature } if *signature == [0; 8])
+                }));
+            }
+
+            let (recovered_volume, mut recovered, report) = remount_and_audit(&device.durable);
+            assert!(
+                report.violations.is_empty(),
+                "flush {failed_flush}: {report:?}"
+            );
+            let old = recovered_volume
+                .stat_path(&mut recovered, "OLD.BIN")
+                .is_ok();
+            let new = recovered_volume
+                .stat_path(&mut recovered, "NEW.BIN")
+                .is_ok();
+            assert_ne!(
+                old, new,
+                "flush {failed_flush} exposed both or neither name"
+            );
+            let path = if old { "OLD.BIN" } else { "NEW.BIN" };
+            assert_file_data(
+                &recovered_volume,
+                &mut recovered,
+                path,
+                b"rename payload",
+                &[14],
+            );
+            assert_eq!(recovered.sector(4), [0; SECTOR_SIZE]);
+            checked += 1;
+        }
+    }
+    println!(
+        "NORTHSTAR_FAT32_FLUSH_ERROR_MATRIX checked={checked} flushes=4 persistent_and_dropped_error_outcomes=verified"
+    );
+}
+
+#[test]
+fn v1_pending_fat_redo_flushes_mirrors_before_clearing_record() {
+    let mut base = format_disk();
+    for copy in 0..FAT_COUNT {
+        base.set_fat(copy, 3, EOC_MAX);
+    }
+    put_fsinfo(&mut base, 1, CLUSTERS - 2, 4);
+    put_fsinfo(&mut base, 7, CLUSTERS - 2, 4);
+    base.set_sector(4, journal_redo_record(0, 12, 0));
+
+    let mut device = BufferedDisk::new(base);
+    let _volume = Volume::mount(&mut device).expect("pending V1 FAT redo recovers");
+    assert_eq!(
+        device.flush_count, 2,
+        "flush FAT copies, then flush record clear"
+    );
+    let flush_positions: Vec<_> = device
+        .events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| (*event == BufferedEvent::Flush).then_some(index))
+        .collect();
+    let clear = device
+        .events
+        .iter()
+        .position(|event| {
+            matches!(event, BufferedEvent::Write { lba: 4, signature } if *signature == [0; 8])
+        })
+        .expect("V1 descriptor clear");
+    assert_eq!(flush_positions.len(), 2);
+    assert!(
+        flush_positions[0] < clear,
+        "mirrored FAT homes flush before record clear"
+    );
+    assert_eq!(
+        flush_positions[1],
+        clear + 1,
+        "record clear flushes before mount succeeds"
+    );
+    for lba in [RESERVED, RESERVED + FAT_SECTORS] {
+        let sector = device.durable.sector(lba);
+        assert_eq!(
+            u32::from_le_bytes(sector[12..16].try_into().unwrap()) & 0x0fff_ffff,
+            0
+        );
+    }
+    assert_eq!(device.durable.sector(4), [0; SECTOR_SIZE]);
 }
 
 #[test]

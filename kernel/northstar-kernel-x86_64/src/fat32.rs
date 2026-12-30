@@ -957,6 +957,10 @@ mod tests {
             self.sectors.insert(lba, *sector);
             Ok(())
         }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
     }
 
     struct FaultDisk {
@@ -1020,6 +1024,10 @@ mod tests {
                 return Err("injected ambiguous write failure");
             }
             Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.inner.flush()
         }
     }
 

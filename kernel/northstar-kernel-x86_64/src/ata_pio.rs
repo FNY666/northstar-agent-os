@@ -665,6 +665,23 @@ pub(crate) fn write_sector(lba: u32, buffer: &[u8; 512]) -> Result<(), AtaError>
     write_sectors(lba, buffer)
 }
 
+/// Flush every previously accepted write through ATA FLUSH CACHE.
+#[link_section = ".northstar.ata.pio.transfer"]
+#[inline(never)]
+pub(crate) fn flush_cache() -> Result<(), AtaError> {
+    if !ATA_INTERRUPTS_ENABLED.load(Ordering::Acquire) {
+        return Err(AtaError::InterruptsNotEnabled);
+    }
+    let _guard = InterruptSpinGuard::acquire();
+    if unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() } == 0 {
+        return Err(AtaError::NotInitialized);
+    }
+    if !unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() } {
+        return Err(AtaError::FlushNotSupported);
+    }
+    flush_cache_locked()
+}
+
 #[cfg(northstar_ata_pio_test)]
 pub(crate) fn issue_invalid_command_for_test() -> Result<(), AtaError> {
     if !ATA_INTERRUPTS_ENABLED.load(Ordering::Acquire) {

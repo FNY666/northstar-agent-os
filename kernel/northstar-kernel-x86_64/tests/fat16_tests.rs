@@ -241,6 +241,10 @@ impl SectorDevice for MemoryDisk {
         }
         Ok(())
     }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 struct LegacyDevice<'a>(&'a mut MemoryDisk);
@@ -258,6 +262,10 @@ impl SectorDevice for LegacyDevice<'_> {
 
     fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
         self.0.write_sector(lba, sector)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.0.flush()
     }
 }
 
