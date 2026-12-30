@@ -311,6 +311,36 @@ fn perform<D: SectorDevice>(
     }
 }
 
+fn assert_operation_completed<D: SectorDevice>(operation: Operation, volume: &Volume, disk: &mut D)
+where
+    D::Error: core::fmt::Debug + PartialEq,
+{
+    match operation {
+        Operation::Create => assert!(volume.stat_path(disk, "NEW.BIN").is_ok()),
+        Operation::CreateLongName => {
+            assert!(volume.stat_path(disk, "Long New Name.txt").is_ok())
+        }
+        Operation::Write => assert_file_data(volume, disk, "WRITE.BIN", &payload(700), &[700]),
+        Operation::Copy => assert_file_data(volume, disk, "COPY.BIN", &payload(700), &[700]),
+        Operation::Unlink => {
+            assert_eq!(
+                volume.stat_path(disk, "DELETE.BIN"),
+                Err(Error::FileNotFound)
+            );
+        }
+        Operation::Rmdir => {
+            assert_eq!(volume.stat_path(disk, "EMPTY"), Err(Error::FileNotFound));
+        }
+        Operation::RemoveTree => {
+            assert_eq!(volume.stat_path(disk, "TREE"), Err(Error::FileNotFound));
+        }
+        Operation::Rename => {
+            assert_eq!(volume.stat_path(disk, "OLD.BIN"), Err(Error::FileNotFound));
+            assert!(volume.stat_path(disk, "NEW.BIN").is_ok());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
 enum Violation {
     FatMirrorMismatch {
@@ -986,21 +1016,62 @@ fn reported_dropped_write_returns_error_and_rolls_back_create() {
 }
 
 #[test]
-fn silently_dropped_write_is_not_detected_by_the_current_mutation_api() {
-    let base = prepare(Operation::Create);
-    let mut device = InjectedDisk::new(base, Injection::SilentDrop(1));
-    let volume = Volume::mount(&mut device).unwrap();
-    assert_eq!(perform(Operation::Create, &volume, &mut device), Ok(()));
-    let (_, mut remounted, report) = remount_and_audit(&device.disk);
-    assert!(
-        report.violations.is_empty(),
-        "silent drop should preserve structural invariants: {report:?}"
+fn acknowledged_silent_drop_matrix_never_returns_success_without_operation_postcondition() {
+    let operations = [
+        Operation::Create,
+        Operation::CreateLongName,
+        Operation::Write,
+        Operation::Copy,
+        Operation::Unlink,
+        Operation::Rmdir,
+        Operation::RemoveTree,
+        Operation::Rename,
+    ];
+    let mut checked_writes = 0usize;
+    let mut verified_noop_drops = 0usize;
+    for operation in operations {
+        let base = prepare(operation);
+        let mut successful = InjectedDisk::new(base.clone(), Injection::None);
+        let volume = Volume::mount(&mut successful).unwrap();
+        perform(operation, &volume, &mut successful).unwrap();
+        let write_count = successful.writes;
+        for write in 1..=write_count {
+            let mut device = InjectedDisk::new(base.clone(), Injection::SilentDrop(write));
+            let volume = Volume::mount(&mut device).unwrap();
+            let result = perform(operation, &volume, &mut device);
+            let (remounted_volume, mut disk, report) = remount_and_audit(&device.disk);
+            assert!(
+                report.violations.is_empty(),
+                "{} acknowledged silent drop at write {write}: {report:?}",
+                operation.label()
+            );
+            assert_eq!(
+                report.differing_fat_sectors,
+                0,
+                "{} acknowledged silent drop at write {write} left FAT copies different",
+                operation.label()
+            );
+            assert!(
+                !report.differing_fsinfo,
+                "{} acknowledged silent drop at write {write} left primary/backup FSInfo different",
+                operation.label()
+            );
+            if result.is_ok() {
+                assert_operation_completed(operation, &remounted_volume, &mut disk);
+                verified_noop_drops += 1;
+            } else if operation == Operation::Rename {
+                assert!(remounted_volume.stat_path(&mut disk, "OLD.BIN").is_ok());
+                assert_eq!(
+                    remounted_volume.stat_path(&mut disk, "NEW.BIN"),
+                    Err(Error::FileNotFound)
+                );
+            }
+            checked_writes += 1;
+        }
+    }
+    println!(
+        "NORTHSTAR_FAT32_SILENT_DROP_MATRIX checked_writes={checked_writes} verified_noop_drops={verified_noop_drops} result=error_or_complete_postcondition"
     );
-    assert_eq!(
-        volume.stat_path(&mut remounted, "NEW.BIN"),
-        Err(Error::FileNotFound)
-    );
-    println!("NORTHSTAR_FAT32_CRASH_KNOWN_LIMITATION operation=create silent_drop=success_returned_but_entry_absent");
 }
 
 #[test]

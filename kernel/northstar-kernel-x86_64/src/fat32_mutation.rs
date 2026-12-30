@@ -3132,7 +3132,10 @@ impl Volume {
         if device.sector_count() < self.device_sectors {
             return Err(Error::VolumeOutOfRange);
         }
-        device.write_sector(lba, sector).map_err(Error::DeviceWrite)
+        device
+            .write_sector(lba, sector)
+            .map_err(Error::DeviceWrite)?;
+        super::super::verify_written_sector(device, lba, sector)
     }
 
     fn restore_sector<D: SectorDevice>(

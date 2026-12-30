@@ -82,10 +82,27 @@ pub trait SectorDevice {
     }
 }
 
+fn verify_written_sector<D: SectorDevice>(
+    device: &mut D,
+    lba: u32,
+    expected: &[u8; SECTOR_SIZE],
+) -> Result<(), Error<D::Error>> {
+    let mut observed = [0u8; SECTOR_SIZE];
+    device
+        .read_sector(lba, &mut observed)
+        .map_err(Error::Device)?;
+    if observed == *expected {
+        Ok(())
+    } else {
+        Err(Error::WriteVerificationFailed)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error<E> {
     Device(E),
     DeviceWrite(E),
+    WriteVerificationFailed,
     DeviceTooSmall,
     BadBootSector,
     UnsupportedSectorSize,
@@ -133,6 +150,7 @@ impl<E> Error<E> {
         match self {
             Self::Device(_) => "DeviceRead",
             Self::DeviceWrite(_) => "DeviceWrite",
+            Self::WriteVerificationFailed => "WriteVerificationFailed",
             Self::DeviceTooSmall => "DeviceTooSmall",
             Self::BadBootSector => "BadBootSector",
             Self::UnsupportedSectorSize => "UnsupportedSectorSize",
@@ -6369,7 +6387,8 @@ impl Volume {
             .invalidate_range(device_lba, 1);
         device
             .write_sector(device_lba, sector)
-            .map_err(Error::DeviceWrite)
+            .map_err(Error::DeviceWrite)?;
+        verify_written_sector(device, device_lba, sector)
     }
 
     fn read_checked_sectors<D: SectorDevice>(
@@ -6410,7 +6429,13 @@ impl Volume {
             .invalidate_range(device_lba, sector_count);
         device
             .write_sectors(device_lba, buffer)
-            .map_err(Error::DeviceWrite)
+            .map_err(Error::DeviceWrite)?;
+        for (index, bytes) in buffer.chunks_exact(SECTOR_SIZE).enumerate() {
+            let sector_lba = device_lba + index as u32;
+            let expected: &[u8; SECTOR_SIZE] = bytes.try_into().expect("whole sector chunk");
+            verify_written_sector(device, sector_lba, expected)?;
+        }
+        Ok(())
     }
 
     fn check_lba_range<E>(
@@ -7149,6 +7174,7 @@ mod metadata_cache_tests {
         writes: Vec<u32>,
         fail_read_once_lba: Option<u32>,
         fail_write_after_commit_lba: Option<u32>,
+        drop_write_once_lba: Option<u32>,
     }
 
     impl TestDevice {
@@ -7159,6 +7185,7 @@ mod metadata_cache_tests {
                 writes: Vec::new(),
                 fail_read_once_lba: None,
                 fail_write_after_commit_lba: None,
+                drop_write_once_lba: None,
             }
         }
     }
@@ -7190,6 +7217,10 @@ mod metadata_cache_tests {
             sector: &[u8; SECTOR_SIZE],
         ) -> Result<(), Self::Error> {
             self.writes.push(lba);
+            if self.drop_write_once_lba == Some(lba) {
+                self.drop_write_once_lba = None;
+                return Ok(());
+            }
             self.sectors[lba as usize] = *sector;
             if self.fail_write_after_commit_lba == Some(lba) {
                 self.fail_write_after_commit_lba = None;
@@ -7304,7 +7335,7 @@ mod metadata_cache_tests {
             Ok([0xa3; SECTOR_SIZE])
         );
         assert_eq!(metadata_read(&volume, &mut device, 4), Ok([4; SECTOR_SIZE]));
-        assert_eq!(device.reads, [1, 2, 3, 4, 1, 2, 3]);
+        assert_eq!(device.reads, [1, 2, 3, 4, 1, 2, 3, 1, 2, 3]);
     }
 
     #[test]
@@ -7327,6 +7358,32 @@ mod metadata_cache_tests {
             Ok([0x55; SECTOR_SIZE])
         );
         assert_eq!(device.reads, [5, 5]);
+    }
+
+    #[test]
+    fn acknowledged_silent_drops_fail_single_and_batched_write_verification() {
+        let volume = test_volume();
+        let mut device = TestDevice::new();
+        device.sectors[5] = [0x15; SECTOR_SIZE];
+        device.drop_write_once_lba = Some(5);
+        assert_eq!(
+            volume.write_checked(&mut device, 5, &[0x55; SECTOR_SIZE]),
+            Err(Error::WriteVerificationFailed)
+        );
+        assert_eq!(device.sectors[5], [0x15; SECTOR_SIZE]);
+
+        device.sectors[6] = [0x16; SECTOR_SIZE];
+        device.sectors[7] = [0x17; SECTOR_SIZE];
+        device.drop_write_once_lba = Some(7);
+        let mut batch = [0u8; SECTOR_SIZE * 2];
+        batch[..SECTOR_SIZE].fill(0x66);
+        batch[SECTOR_SIZE..].fill(0x77);
+        assert_eq!(
+            volume.write_checked_sectors(&mut device, 6, &batch),
+            Err(Error::WriteVerificationFailed)
+        );
+        assert_eq!(device.sectors[6], [0x66; SECTOR_SIZE]);
+        assert_eq!(device.sectors[7], [0x17; SECTOR_SIZE]);
     }
 
     #[test]
