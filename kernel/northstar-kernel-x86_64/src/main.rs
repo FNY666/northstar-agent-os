@@ -169,6 +169,12 @@ const IDT_PIC_IRQ_VECTOR_START: u64 = 34;
 const IDT_PIC_IRQ_VECTOR_END: u64 = 47;
 const IDT_APIC_SPURIOUS_VECTOR: u64 = 255;
 const IDT_KEYBOARD_VECTOR: u64 = 33;
+#[cfg(all(
+    northstar_serial_shell,
+    not(northstar_serial_console),
+    not(northstar_e1000_test)
+))]
+const IDT_XHCI_MSI_VECTOR: u64 = 97;
 const IDT_SYSCALL_VECTOR: u64 = 128;
 const IDT_INVALID_OPCODE_VECTOR: u64 = 6;
 const IDT_NMI_VECTOR: u64 = 2;
@@ -665,9 +671,17 @@ const KEYBOARD_SOURCE_PS2: u8 = 1;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 const KEYBOARD_SOURCE_XHCI: u8 = 2;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+const KEYBOARD_SOURCE_XHCI_MSI: u8 = 3;
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut TTY_LINE_EDITOR: LineEditor = LineEditor::new();
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut KEYBOARD_INPUT_REPORTED: bool = false;
+#[cfg(all(
+    northstar_serial_shell,
+    not(northstar_serial_console),
+    not(northstar_e1000_test)
+))]
+static mut XHCI_MSI_EOI_COUNT: u32 = 0;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut KEYBOARD_INPUT_SOURCE: u8 = 0;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
@@ -1558,10 +1572,22 @@ fn initialize_pic_pit(
         })
         && (keyboard_enabled || ata_irq_enabled);
 
+    #[cfg(all(
+        not(northstar_e1000_test),
+        northstar_serial_shell,
+        not(northstar_serial_console)
+    ))]
+    let xhci_needs_local_apic = xhci::is_initialized();
+    #[cfg(all(
+        not(northstar_e1000_test),
+        any(not(northstar_serial_shell), northstar_serial_console)
+    ))]
+    let xhci_needs_local_apic = false;
+
     #[cfg(not(northstar_e1000_test))]
     let mut apic_setup = None;
     #[cfg(not(northstar_e1000_test))]
-    let lapic_timer = if timer_enabled || request_ioapic {
+    let lapic_timer = if timer_enabled || request_ioapic || xhci_needs_local_apic {
         match initialize_local_apic(timer_enabled) {
             Ok(calibration) => {
                 let timer_active = calibration.initial_count.is_some();
@@ -1967,10 +1993,23 @@ fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
     }
     let editor = unsafe { &mut *addr_of_mut!(TTY_LINE_EDITOR) };
     if !queue.is_empty() && !unsafe { addr_of!(KEYBOARD_INPUT_REPORTED).read() } {
-        if unsafe { addr_of!(KEYBOARD_INPUT_SOURCE).read() } == KEYBOARD_SOURCE_XHCI {
-            serial_write(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci irq1=0 queue=bounded\r\n");
-        } else {
-            serial_write(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE irq1=1 queue=bounded\r\n");
+        match unsafe { addr_of!(KEYBOARD_INPUT_SOURCE).read() } {
+            KEYBOARD_SOURCE_XHCI_MSI => {
+                let stats = xhci::interrupt_stats();
+                serial_write(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci_msi handler=");
+                serial_write_u32(stats.handlers);
+                serial_write(b" events=");
+                serial_write_u32(stats.events);
+                serial_write(b" lapic_eoi=");
+                serial_write_u32(unsafe { addr_of!(XHCI_MSI_EOI_COUNT).read() });
+                serial_write(b" queue=bounded\r\n");
+            }
+            KEYBOARD_SOURCE_XHCI => {
+                serial_write(
+                    b"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci irq1=0 queue=bounded\r\n",
+                );
+            }
+            _ => serial_write(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE irq1=1 queue=bounded\r\n"),
         }
         unsafe { addr_of_mut!(KEYBOARD_INPUT_REPORTED).write(true) };
     }
@@ -10912,6 +10951,28 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         pci_msi_test::handle_interrupt();
         return frame_ptr;
     }
+    #[cfg(all(
+        northstar_serial_shell,
+        not(northstar_serial_console),
+        not(northstar_e1000_test)
+    ))]
+    if vector == IDT_XHCI_MSI_VECTOR {
+        let mut bytes = [0u8; 8];
+        let count = xhci::handle_interrupt(&mut bytes);
+        if count != 0 {
+            let queue = unsafe { &mut *addr_of_mut!(KEYBOARD_QUEUE) };
+            for byte in &bytes[..count] {
+                queue.push(*byte);
+            }
+            unsafe { addr_of_mut!(KEYBOARD_INPUT_SOURCE).write(KEYBOARD_SOURCE_XHCI_MSI) };
+        }
+        lapic_write(LAPIC_EOI_OFFSET, 0);
+        unsafe {
+            let eois = addr_of!(XHCI_MSI_EOI_COUNT).read().saturating_add(1);
+            addr_of_mut!(XHCI_MSI_EOI_COUNT).write(eois);
+        }
+        return frame_ptr;
+    }
     if (IDT_PIC_IRQ_VECTOR_START..=IDT_PIC_IRQ_VECTOR_END).contains(&vector) {
         return handle_pic_irq_interrupt(frame_ptr, vector);
     }
@@ -12771,6 +12832,42 @@ extern "C" fn kernel_main() -> ! {
         e1000::interrupt_line(),
         true,
     );
+    #[cfg(all(
+        northstar_serial_shell,
+        not(northstar_serial_console),
+        not(northstar_e1000_test)
+    ))]
+    if xhci::is_initialized() {
+        if unsafe { addr_of!(LAPIC_APIC_ACTIVE).read() } {
+            let destination_apic_id = (lapic_read(0x020) >> 24) as u8;
+            match xhci::enable_msi(IDT_XHCI_MSI_VECTOR as u8, destination_apic_id) {
+                Ok(info) => {
+                    serial_write(b"NORTHSTAR_XHCI_MSI_READY vector=");
+                    serial_write_u32(info.vector as u32);
+                    serial_write(b" destination=");
+                    serial_write_u32(info.destination_apic_id as u32);
+                    serial_write(b" pci_msi=1 mme=");
+                    serial_write_u32(info.multiple_message_enable as u32);
+                    serial_write(b" address=");
+                    serial_write_hex(info.address);
+                    serial_write(b" data=");
+                    serial_write_u32(info.data as u32);
+                    serial_write(b" intx_disable=");
+                    serial_write_u32(info.intx_disabled as u32);
+                    serial_write(b" msix=off readback=verified transport=interrupt\r\n");
+                }
+                Err(error) => {
+                    serial_write(b"NORTHSTAR_XHCI_INTERRUPT_FALLBACK reason=");
+                    serial_write(error.name());
+                    serial_write(b" transport=polling\r\n");
+                }
+            }
+        } else {
+            serial_write(
+                b"NORTHSTAR_XHCI_INTERRUPT_FALLBACK reason=local_apic_unavailable transport=polling\r\n",
+            );
+        }
+    }
     if let Ok(Some(info)) = e1000_result {
         if let Err(error) = e1000::enable_interrupts() {
             serial_write(b"NORTHSTAR_E1000_IRQ_ENABLE_FAIL reason=");

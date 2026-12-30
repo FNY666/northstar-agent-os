@@ -158,7 +158,9 @@ def qemu_args(build: Path, case_dir: Path, topology: tuple[str, ...]):
         "-qmp", f"unix:{case_dir / 'qmp.sock'},server=on,wait=off",
         "-monitor", "none", "-display", "none", "-no-reboot", "-no-shutdown", "-S", "-nic", "none",
     ]
-    if "xhci" in topology:
+    if "xhci-msi" in topology:
+        args += ["-device", "nec-usb-xhci,id=xhci,msi=on,msix=off"]
+    elif "xhci" in topology:
         args += ["-device", "qemu-xhci,id=xhci"]
     if "keyboard" in topology:
         args += ["-device", "usb-kbd,bus=xhci.0,port=1"]
@@ -258,6 +260,13 @@ def run_positive():
         )
         if not ready:
             raise RuntimeError(f"positive case lacked a complete xHCI ready record: {output[-1800:]!r}")
+        cursor, output = wait_for(
+            proc, serial,
+            b"NORTHSTAR_XHCI_INTERRUPT_FALLBACK reason=msi_unavailable transport=polling\r\n",
+            cursor,
+        )
+        if b"NORTHSTAR_XHCI_MSI_READY" in output:
+            raise RuntimeError(f"qemu-xhci polling case unexpectedly enabled MSI: {output[-1800:]!r}")
         cursor = wait_shell(case)
 
         # Exercise Shift, ordinary key presses, Backspace correction and Enter.
@@ -290,8 +299,80 @@ def run_positive():
         stop_case(case)
 
 
+def run_msi_positive():
+    case = None
+    try:
+        case = start_case(
+            "positive-usb-keyboard-msi", "default", ("xhci-msi", "keyboard")
+        )
+        proc, client, serial = case
+        cursor, output = wait_for(
+            proc, serial,
+            b"msix=off readback=verified transport=interrupt\r\n",
+        )
+        ready = re.search(
+            rb"NORTHSTAR_XHCI_MSI_READY vector=97 destination=\d+ pci_msi=1 mme=0 "
+            rb"address=[^ ]+ data=97 intx_disable=1 msix=off "
+            rb"readback=verified transport=interrupt\r\n",
+            output,
+        )
+        keyboard_ready = re.search(
+            rb"NORTHSTAR_XHCI_KEYBOARD_READY port=\d+ slot=\d+ endpoint=\d+ "
+            rb"transport=polling interrupts=off dma=static\r\n",
+            output,
+        )
+        if not ready or not keyboard_ready:
+            raise RuntimeError(f"MSI case lacked xHCI/PCI MSI readback evidence: {output[-2200:]!r}")
+        if output.count(b"NORTHSTAR_XHCI_MSI_READY") != 1 or b"NORTHSTAR_XHCI_INTERRUPT_FALLBACK" in output:
+            raise RuntimeError(f"MSI case did not enter exactly one interrupt mode: {output[-2200:]!r}")
+        cursor = wait_shell(case)
+
+        # Exercise Shift, ordinary key presses, Backspace correction and Enter.
+        # The uppercase X must be removed so the shell receives exactly `help`.
+        key_down(client, "shift")
+        time.sleep(0.025)
+        key_down(client, "x")
+        time.sleep(0.04)
+        key_up(client, "x")
+        time.sleep(0.02)
+        key_up(client, "shift")
+        time.sleep(0.04)
+        press_key(client, "backspace")
+        type_text(client, "help\n")
+
+        cursor, output = wait_for(
+            proc, serial,
+            b"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci_msi",
+            cursor,
+        )
+        cursor, output = wait_for(proc, serial, b" queue=bounded\r\n", cursor)
+        source = re.search(
+            rb"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci_msi handler=(\d+) "
+            rb"events=(\d+) lapic_eoi=(\d+) queue=bounded\r\n",
+            output,
+        )
+        if not source or any(int(value) == 0 for value in source.groups()):
+            raise RuntimeError(f"MSI keyboard input lacked handler/Event Ring/EOI evidence: {output[-2200:]!r}")
+        cursor, output = wait_for(proc, serial, HELP_LINE, cursor)
+        cursor, output = wait_for(proc, serial, b"northstar# ", cursor)
+        transcript = serial_bytes(serial)
+        if transcript.count(HELP_LINE) != 1:
+            raise RuntimeError(f"MSI shell help result was not emitted exactly once: {output[-2200:]!r}")
+        if transcript.count(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE") != 1:
+            raise RuntimeError(f"MSI keyboard source record was not unique: {output[-2200:]!r}")
+        if b"unknown command; type help" in output or b"NORTHSTAR_BOOT_FAIL" in transcript:
+            raise RuntimeError(f"MSI path failed keyboard editing or BIOS boot: {output[-2200:]!r}")
+        print(
+            "PASS: BIOS/QEMU NEC xHCI MSI delivered Shift, ordinary keys, Backspace and Enter; "
+            "MSI readback, handler, Event Ring consumption, LAPIC EOI and exact `help` were verified"
+        )
+    finally:
+        stop_case(case)
+
+
 def main():
     run_positive()
+    run_msi_positive()
     run_boot_assertion(
         "no-controller", "default", (),
         b"NORTHSTAR_XHCI_KEYBOARD_UNAVAILABLE reason=no_controller fallback=ps2\r\n",
@@ -312,7 +393,7 @@ def main():
         "transfer-timeout", "transfer-timeout", ("xhci", "keyboard"),
         b"NORTHSTAR_XHCI_KEYBOARD_UNAVAILABLE reason=transfer_timeout fallback=ps2\r\n",
     )
-    print("NORTHSTAR_XHCI_KEYBOARD_QEMU_OK bios=1 positive=1 i8042_off=1 shift=1 ordinary_keys=1 backspace=1 enter=1 exact_help=1 no_controller=1 empty_port=1 mouse_only=1 controller_timeout=1 transfer_timeout=1")
+    print("NORTHSTAR_XHCI_KEYBOARD_QEMU_OK bios=1 polling=1 msi=1 i8042_off=1 shift=1 ordinary_keys=1 backspace=1 enter=1 exact_help=1 handler=1 event_ring=1 lapic_eoi=1 no_controller=1 empty_port=1 mouse_only=1 controller_timeout=1 transfer_timeout=1")
 
 
 if __name__ == "__main__":

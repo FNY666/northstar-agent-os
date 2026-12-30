@@ -478,6 +478,7 @@ ISR_NOERR 44
 ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
+ISR_NOERR 97
 
 .global northstar_nmi_test_wait
 .type northstar_nmi_test_wait,@function
@@ -722,7 +723,11 @@ isr_stub_table:
     .quad isr_33
     .quad isr_34, isr_35, isr_36, isr_37, isr_38, isr_39, isr_40
     .quad isr_41, isr_42, isr_43, isr_44, isr_45, isr_46, isr_47
-    .rept 80
+    .rept 49
+    .quad isr_unexpected
+    .endr
+    .quad isr_97
+    .rept 30
     .quad isr_unexpected
     .endr
     .quad isr_syscall

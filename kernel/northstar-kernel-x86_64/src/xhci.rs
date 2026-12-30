@@ -1,8 +1,11 @@
-//! Bounded, polling-only xHCI support for one directly attached HID boot keyboard.
+//! Bounded xHCI support for one directly attached HID boot keyboard.
 //!
-//! The DMA arena is static kernel BSS, identity-mapped, and retained for the
-//! controller's lifetime. This first slice intentionally excludes hubs, general
-//! HID descriptors, hotplug guarantees, USB storage, and xHCI interrupts.
+//! Controller setup and synchronous commands use polling. Once the IDT and Local
+//! APIC are ready, the primary Event Ring may use one xAPIC MSI; unsupported MSI
+//! keeps the existing TTY polling path. The DMA arena is static kernel BSS,
+//! identity-mapped, and retained for the controller's lifetime. This slice
+//! excludes hubs, general HID descriptors, hotplug guarantees, USB storage,
+//! MSI-X, SMP, and x2APIC.
 
 use core::mem::{size_of, MaybeUninit};
 use core::ptr::{
@@ -48,6 +51,7 @@ const OP_PORTSC_STRIDE: u32 = 0x10;
 
 const USBSTS_HCH: u32 = 1 << 0;
 const USBSTS_HSE: u32 = 1 << 2;
+const USBSTS_EINT: u32 = 1 << 3;
 const USBSTS_CNR: u32 = 1 << 11;
 const USBCMD_RUN: u32 = 1 << 0;
 const USBCMD_HCRST: u32 = 1 << 1;
@@ -65,6 +69,7 @@ const RT_ERSTSZ: u32 = RT_INTERRUPTER0 + 0x08;
 const RT_ERSTBA: u32 = RT_INTERRUPTER0 + 0x10;
 const RT_ERDP: u32 = RT_INTERRUPTER0 + 0x18;
 const IMAN_IP: u32 = 1 << 0;
+const IMAN_IE: u32 = 1 << 1;
 const ERDP_EHB: u64 = 1 << 3;
 
 const TRB_TYPE_SHIFT: u32 = 10;
@@ -148,6 +153,48 @@ impl Error {
             Self::AlreadyInitialized => b"already_initialized",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterruptError {
+    NotInitialized,
+    InvalidVector,
+    AlreadyEnabled,
+    MsiUnavailable,
+    PciConfig,
+    ReadbackMismatch,
+    ControllerReadback,
+}
+
+impl InterruptError {
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::NotInitialized => b"controller_not_ready",
+            Self::InvalidVector => b"invalid_vector",
+            Self::AlreadyEnabled => b"already_enabled",
+            Self::MsiUnavailable => b"msi_unavailable",
+            Self::PciConfig => b"pci_config",
+            Self::ReadbackMismatch => b"msi_readback_mismatch",
+            Self::ControllerReadback => b"xhci_interrupt_readback",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MsiInfo {
+    pub vector: u8,
+    pub destination_apic_id: u8,
+    pub address: u64,
+    pub data: u16,
+    pub multiple_message_enable: u8,
+    pub intx_disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InterruptStats {
+    pub enabled: bool,
+    pub handlers: u32,
+    pub events: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -248,6 +295,9 @@ struct Driver {
     interrupt_cursor: RingCursor,
     decoder: BootKeyboardDecoder,
     transfer_timeout_injected: bool,
+    msi_enabled: bool,
+    msi_interrupts: u32,
+    msi_events: u32,
 }
 
 static mut DRIVER: MaybeUninit<Driver> = MaybeUninit::uninit();
@@ -288,6 +338,150 @@ pub unsafe fn discover_and_initialize(
     Ok(Some(info))
 }
 
+pub fn is_initialized() -> bool {
+    unsafe { addr_of!(DRIVER_READY).read() }
+}
+
+/// Configure PCI MSI first, then enable the primary xHCI interrupter.
+/// The caller must have installed this vector and initialized the local APIC.
+pub fn enable_msi(vector: u8, destination_apic_id: u8) -> Result<MsiInfo, InterruptError> {
+    if vector < 0x10 || vector == 0xff {
+        return Err(InterruptError::InvalidVector);
+    }
+    if !is_initialized() {
+        return Err(InterruptError::NotInitialized);
+    }
+    let Some(driver) = (unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }) else {
+        return Err(InterruptError::NotInitialized);
+    };
+    if driver.msi_enabled {
+        return Err(InterruptError::AlreadyEnabled);
+    }
+    let message = pci::MsiMessage::xapic_fixed(destination_apic_id, vector)
+        .ok_or(InterruptError::InvalidVector)?;
+    let capability =
+        unsafe { pci::configure_single_msi(driver.pci, message) }.map_err(|error| {
+            if error == pci::ConfigError::MsiCapabilityNotFound {
+                InterruptError::MsiUnavailable
+            } else {
+                InterruptError::PciConfig
+            }
+        })?;
+    let info = match unsafe { read_msi_readback(driver.pci, capability, message) } {
+        Ok(info) => info,
+        Err(error) => {
+            let _ = unsafe { pci::disable_message_signaled_interrupts(driver.pci) };
+            return Err(error);
+        }
+    };
+
+    // Keep one Event Ring consumer: after this point TTY polling is disabled
+    // and the installed vector owns all steady-state Event Ring events.
+    driver.msi_enabled = true;
+    let iman = mmio_read32(driver.runtime, RT_IMAN);
+    unsafe { write_mmio32(driver.runtime, RT_IMAN, (iman & !IMAN_IP) | IMAN_IE) };
+    fence(Ordering::SeqCst);
+    let command = mmio_read32(driver.operational, OP_USBCMD);
+    unsafe { write_mmio32(driver.operational, OP_USBCMD, command | USBCMD_INTE) };
+    let iman_readback = mmio_read32(driver.runtime, RT_IMAN);
+    let command_readback = mmio_read32(driver.operational, OP_USBCMD);
+    if iman_readback & IMAN_IE == 0 || command_readback & USBCMD_INTE == 0 {
+        unsafe {
+            write_mmio32(
+                driver.runtime,
+                RT_IMAN,
+                iman_readback & !(IMAN_IP | IMAN_IE),
+            );
+            write_mmio32(
+                driver.operational,
+                OP_USBCMD,
+                command_readback & !USBCMD_INTE,
+            );
+        }
+        driver.msi_enabled = false;
+        let _ = unsafe { pci::disable_message_signaled_interrupts(driver.pci) };
+        return Err(InterruptError::ControllerReadback);
+    }
+    Ok(info)
+}
+
+unsafe fn read_msi_readback(
+    address: PciAddress,
+    capability: pci::MsiCapability,
+    expected: pci::MsiMessage,
+) -> Result<MsiInfo, InterruptError> {
+    let header = unsafe { pci::read_config(address, capability.offset) }
+        .map_err(|_| InterruptError::PciConfig)?;
+    if header as u8 != 0x05 {
+        return Err(InterruptError::ReadbackMismatch);
+    }
+    let control = (header >> 16) as u16;
+    let low_offset = capability
+        .offset
+        .checked_add(4)
+        .ok_or(InterruptError::ReadbackMismatch)?;
+    let data_offset = capability
+        .offset
+        .checked_add(if capability.is_64_bit { 0x0c } else { 0x08 })
+        .ok_or(InterruptError::ReadbackMismatch)?;
+    let low =
+        unsafe { pci::read_config(address, low_offset) }.map_err(|_| InterruptError::PciConfig)?;
+    let high = if capability.is_64_bit {
+        let offset = capability
+            .offset
+            .checked_add(8)
+            .ok_or(InterruptError::ReadbackMismatch)?;
+        unsafe { pci::read_config(address, offset) }.map_err(|_| InterruptError::PciConfig)?
+    } else {
+        0
+    };
+    let data = unsafe { pci::read_config(address, data_offset) }
+        .map_err(|_| InterruptError::PciConfig)? as u16;
+    let command = unsafe { pci::read_config(address, PCI_COMMAND) }
+        .map_err(|_| InterruptError::PciConfig)? as u16;
+    let actual_address = ((high as u64) << 32) | low as u64;
+    let multiple_message_enable = ((control >> 4) & 0x7) as u8;
+    let intx_disabled = command & PCI_COMMAND_INTX_DISABLE != 0;
+    if control & 1 == 0
+        || multiple_message_enable != 0
+        || actual_address != expected.address
+        || data != expected.vector as u16
+        || !intx_disabled
+    {
+        return Err(InterruptError::ReadbackMismatch);
+    }
+    Ok(MsiInfo {
+        vector: expected.vector,
+        destination_apic_id: ((actual_address >> 12) & 0xff) as u8,
+        address: actual_address,
+        data,
+        multiple_message_enable,
+        intx_disabled,
+    })
+}
+
+pub fn interrupt_stats() -> InterruptStats {
+    if !is_initialized() {
+        return InterruptStats {
+            enabled: false,
+            handlers: 0,
+            events: 0,
+        };
+    }
+    let Some(driver) = (unsafe { addr_of!(DRIVER).cast::<Driver>().as_ref() }) else {
+        return InterruptStats {
+            enabled: false,
+            handlers: 0,
+            events: 0,
+        };
+    };
+    InterruptStats {
+        enabled: driver.msi_enabled,
+        handlers: driver.msi_interrupts,
+        events: driver.msi_events,
+    }
+}
+
 /// Poll one xHCI event and append newly pressed keyboard bytes to `output`.
 pub fn poll(output: &mut [u8]) -> usize {
     if !unsafe { addr_of!(DRIVER_READY).read() } || output.is_empty() {
@@ -296,12 +490,57 @@ pub fn poll(output: &mut [u8]) -> usize {
     let Some(driver) = (unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }) else {
         return 0;
     };
+    if driver.msi_enabled {
+        return 0;
+    }
+    consume_events(driver, output, true).0
+}
+
+/// Handle one xHCI MSI and drain the primary Event Ring into `output`.
+pub fn handle_interrupt(output: &mut [u8]) -> usize {
+    if !unsafe { addr_of!(DRIVER_READY).read() } || output.is_empty() {
+        return 0;
+    }
+    let Some(driver) = (unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }) else {
+        return 0;
+    };
+    if !driver.msi_enabled {
+        return 0;
+    }
+    driver.msi_interrupts = driver.msi_interrupts.saturating_add(1);
+    let status = mmio_read32(driver.operational, OP_USBSTS);
+    if status & USBSTS_EINT != 0 {
+        unsafe { write_mmio32(driver.operational, OP_USBSTS, USBSTS_EINT) };
+    }
+    let iman = mmio_read32(driver.runtime, RT_IMAN);
+    if iman & IMAN_IP != 0 {
+        unsafe { write_mmio32(driver.runtime, RT_IMAN, IMAN_IP | (iman & IMAN_IE)) };
+    }
+    if status & USBSTS_HSE != 0 {
+        stop_driver(driver);
+        return 0;
+    }
+    let (written, events) = consume_events(driver, output, false);
+    driver.msi_events = driver.msi_events.saturating_add(events as u32);
+    written
+}
+
+fn consume_events(
+    driver: &mut Driver,
+    output: &mut [u8],
+    stop_after_transfer: bool,
+) -> (usize, usize) {
     let mut written = 0usize;
-    while let Some(event) = unsafe { take_event(driver) } {
+    let mut events = 0usize;
+    while events < EVENT_TRB_COUNT && written < output.len() {
+        let Some(event) = (unsafe { take_event(driver) }) else {
+            break;
+        };
+        events += 1;
         let trb_type = (event.control >> TRB_TYPE_SHIFT) & 0x3f;
         if trb_type == TRB_TYPE_HOST_CONTROLLER_EVENT {
             stop_driver(driver);
-            return written;
+            break;
         }
         if trb_type != TRB_TYPE_TRANSFER_EVENT
             || ((event.control >> 24) & 0xff) as u8 != driver.slot
@@ -326,17 +565,19 @@ pub fn poll(output: &mut [u8]) -> usize {
             }
         } else {
             stop_driver(driver);
-            return written;
+            break;
         }
         if unsafe { queue_interrupt_transfer(driver) }.is_err() {
             stop_driver(driver);
-            return written;
+            break;
         }
         // Only one interrupt-IN request is outstanding at a time. The next
         // request is posted immediately after consuming this completion.
-        break;
+        if stop_after_transfer {
+            break;
+        }
     }
-    written
+    (written, events)
 }
 
 unsafe fn initialize_device(
@@ -483,6 +724,9 @@ unsafe fn initialize_mapped_controller(
         interrupt_cursor: RingCursor::new(),
         decoder: BootKeyboardDecoder::new(),
         transfer_timeout_injected: false,
+        msi_enabled: false,
+        msi_interrupts: 0,
+        msi_events: 0,
     };
 
     unsafe {
