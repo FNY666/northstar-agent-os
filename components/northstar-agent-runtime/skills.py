@@ -157,13 +157,13 @@ def _scan(
     skills: list[Skill] = []
     names: list[str] = []
     with os.scandir(directory) as iterator:
-        for entry in iterator:
+        for directory_entry in iterator:
             if len(names) >= MAX_SKILL_DIRECTORY_ENTRIES:
                 raise SkillError(
                     f"skill directory {directory} exceeds the "
                     f"{MAX_SKILL_DIRECTORY_ENTRIES}-entry discovery limit"
                 )
-            names.append(entry.name)
+            names.append(directory_entry.name)
     for entry in (directory / name for name in sorted(names)):
         if not entry.is_dir():
             continue  # stray files in the skill directory are not skills
