@@ -155,6 +155,7 @@ const IDT_APIC_SPURIOUS_VECTOR: u64 = 255;
 const IDT_KEYBOARD_VECTOR: u64 = 33;
 const IDT_SYSCALL_VECTOR: u64 = 128;
 const IDT_INVALID_OPCODE_VECTOR: u64 = 6;
+const IDT_DOUBLE_FAULT_VECTOR: u64 = 8;
 const IDT_GENERAL_PROTECTION_VECTOR: u64 = 13;
 const IDT_PAGE_FAULT_VECTOR: u64 = 14;
 const PIT_INPUT_HZ: u32 = 1_193_182;
@@ -417,7 +418,8 @@ struct FpuState([u8; 512]);
  */
 #[repr(C, align(16))]
 struct TssBytes([u8; 104]);
-
+#[repr(C, align(4096))]
+struct DoubleFaultStack([u8; PAGE_SIZE]);
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct IdtEntry {
@@ -530,6 +532,7 @@ static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
 #[cfg(northstar_e1000_test)]
 static mut E1000_TEST_IDT: [IdtEntry; 48] = [EMPTY_IDT_ENTRY; 48];
 static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
+static mut DOUBLE_FAULT_STACK: DoubleFaultStack = DoubleFaultStack([0; PAGE_SIZE]);
 static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
     [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
 #[cfg(northstar_fat16_boot)]
@@ -816,6 +819,8 @@ unsafe extern "C" {
     fn isr_spurious();
     static mut gdt_tss_low: u64;
     static mut gdt_tss_high: u64;
+    #[cfg(northstar_kernel_double_fault_test)]
+    fn northstar_trigger_double_fault() -> !;
     static __kernel_start: u8;
     static __kernel_end: u8;
     static __kernel_text_start: u8;
@@ -7012,6 +7017,13 @@ fn install_tss_and_idt() {
         let tss_bytes = addr_of_mut!(TSS_BYTES.0).cast::<u8>();
         write_bytes(tss_bytes, 0, 104);
         set_tss_rsp0(kernel_stack_for_task(0));
+        let double_fault_stack_top = addr_of_mut!(DOUBLE_FAULT_STACK.0)
+            .cast::<u8>()
+            .add(PAGE_SIZE) as u64;
+        tss_bytes
+            .add(36)
+            .cast::<u64>()
+            .write_unaligned(double_fault_stack_top);
         tss_bytes.add(102).cast::<u16>().write_unaligned(104u16);
         let base = tss_bytes as u64;
         let limit = (size_of::<TssBytes>() - 1) as u64;
@@ -7047,7 +7059,11 @@ fn install_idt() {
             idt_ptr.add(vector).write(IdtEntry {
                 offset_low: handler as u16,
                 selector: KERNEL_CODE_SELECTOR,
-                ist: 0,
+                ist: if vector as u64 == IDT_DOUBLE_FAULT_VECTOR {
+                    1
+                } else {
+                    0
+                },
                 attributes,
                 offset_middle: (handler >> 16) as u16,
                 offset_high: (handler >> 32) as u32,
@@ -7071,6 +7087,10 @@ fn install_e1000_test_idt(irq_line: u8) {
     let vector = 32usize + irq_line as usize;
     unsafe {
         let idt_ptr = addr_of_mut!(E1000_TEST_IDT).cast::<IdtEntry>();
+        let base_idt_ptr = addr_of!(IDT).cast::<IdtEntry>();
+        idt_ptr
+            .add(IDT_DOUBLE_FAULT_VECTOR as usize)
+            .write(base_idt_ptr.add(IDT_DOUBLE_FAULT_VECTOR as usize).read());
         let handler = isr_e1000_test as *const () as usize as u64;
         idt_ptr.add(vector).write(IdtEntry {
             offset_low: handler as u16,
@@ -9894,6 +9914,32 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         serial_write(b"\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(northstar_kernel_double_fault_test)]
+    if cs & 3 == 0 && vector == IDT_DOUBLE_FAULT_VECTOR {
+        let stack_start = unsafe { addr_of!(DOUBLE_FAULT_STACK.0) as u64 };
+        let stack_end = stack_start + PAGE_SIZE as u64;
+        let frame_start = frame_ptr as u64;
+        let frame_end = frame_start.checked_add(size_of::<TrapFrame>() as u64);
+        if error_code != 0
+            || frame_start < stack_start
+            || frame_end.map_or(true, |end| end > stack_end)
+        {
+            serial_write(b"NORTHSTAR_DOUBLE_FAULT_IST_FAIL vector=8 frame_on_ist=0 error=");
+            serial_write_hex(error_code);
+            serial_write(b" frame=");
+            serial_write_hex(frame_start);
+            serial_write(b" stack_start=");
+            serial_write_hex(stack_start);
+            serial_write(b" stack_end=");
+            serial_write_hex(stack_end);
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        serial_write(
+            b"NORTHSTAR_DOUBLE_FAULT_IST_OK vector=8 error=0 frame_on_ist=1 bytes=4096\r\n",
+        );
+        exit_qemu(0x10);
+    }
     // APIC spurious interrupts are not in-service and must not receive EOI.
     // The interrupted context may be either CPL0 or CPL3.
     if vector == IDT_APIC_SPURIOUS_VECTOR {
@@ -11766,6 +11812,11 @@ extern "C" fn kernel_main() -> ! {
     serial_write(b"NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=3 isolation=per_task_cr3 child_source=kernel_preloaded_elf64\r\n");
     #[cfg(not(any(northstar_process_lifecycle_test, northstar_user_fault_test)))]
     serial_write(b"NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=2 isolation=per_task_cr3\r\n");
+    #[cfg(northstar_kernel_double_fault_test)]
+    {
+        serial_write(b"NORTHSTAR_DOUBLE_FAULT_IST_TEST_BEGIN trigger=gp_delivery_stack_fault\r\n");
+        unsafe { northstar_trigger_double_fault() }
+    }
     let first_frame = runtime_task(first_task_index).saved_frame;
     unsafe { enter_user_frame(first_frame) }
 }

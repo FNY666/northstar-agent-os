@@ -376,6 +376,19 @@ __northstar_usercopy_exception_table_end:
 .popsection
 
 .section .text
+.globl northstar_trigger_double_fault
+.type northstar_trigger_double_fault,@function
+northstar_trigger_double_fault:
+    /* A noncanonical RSP makes #GP frame delivery raise #SS, producing #DF. */
+    movabsq $0x0000800000000000, %rsp
+    movw $0x30, %ax
+    movw %ax, %ds
+1:
+    cli
+    hlt
+    jmp 1b
+.size northstar_trigger_double_fault, .-northstar_trigger_double_fault
+
 .macro ISR_NOERR number
     .globl isr_\number
     .type isr_\number,@function

@@ -33,6 +33,7 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-kernel-wx-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-kernel-smep-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-kernel-smap-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-kernel-double-fault-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-e820-qemu.sh
@@ -59,6 +60,8 @@ rustup target add x86_64-unknown-none
 ```
 
 在 IDT 安装后，内核读取 CPUID leaf 7 subleaf 0 的 EBX[20]，仅在 CPU 支持时启用 CR4.SMAP（bit 21），并回读验证；不支持或虚拟机隐藏该能力时保持关闭。`copy_from_user` / `copy_to_user` 保留当前任务页表的整段预检，之后调用专用 `rep movsb` 汇编例程。只读 exception table 将精确标注的访问 RIP 映射到失败出口；页故障仅在 CPL0、CR2 属于允许的用户窗口、CR2 与 RSI（读）或 RDI（写）匹配、PFEC 方向有效时恢复。异常路径清除返回帧 AC，通用异常入口清 live AC；未匹配的内核故障仍 fail-stop。API 保持 `bool`，失败可能已有部分字节写入/复制，不承诺回滚，调用者必须丢弃失败结果。`tests/run-kernel-smap-qemu.sh` 在 BIOS/TCG 下以 SMAP 开启与隐藏两种配置测试精确故障修复、地址/方向/RIP/AC、PTE 恢复和后续正常 copy，并以负向条件验证不匹配不被修复；这不是实体 CPU 验收。研究和来源见 `docs/kernel-usercopy-fault-recovery-research.md`。
+
+内核 TSS 的 IST1 指向独立、页对齐的 4 KiB 双重故障栈，IDT vector 8（#DF）使用 IST=1；e1000 测试专用 IDT 也保留该门。`tests/run-kernel-double-fault-qemu.sh` 在 BIOS/QEMU TCG 中使 #GP 交付时发生栈故障并触发真实 #DF，严格核对 vector 8、错误码 0 与完整归一化异常帧位于该 IST 栈范围内。IST 只保障双重故障帧可在紧急栈上交付，之后内核仍 fail-stop；这不是异常恢复，也未为 NMI 或 machine check 配置独立 IST，且尚未在实体硬件验证。公开依据及边界见 [`docs/kernel-double-fault-ist-research.md`](docs/kernel-double-fault-ist-research.md)。
 
 默认 `build.sh` 会编译 `src/user_task_root_shell.S`，把 `INIT.ELF` 和磁盘子程序 `CHILD.ELF` 放进生成的 FAT16 根盘；也可用 `NORTHSTAR_USER_ELF=/path/to/program.elf` 替换 `INIT.ELF`，并由内核 loader 校验。FAT16 启动直接从 IDE 根盘加载 `INIT.ELF`，不把它追加进 BIOS floppy payload。BIOS stage1 只负责读取固定 4 扇区 stage2；stage2 再逐扇区加载 kernel 与可选 staging ELF。总 payload 的上限由物理载入窗口决定，为 896 扇区（`[0x0e000, 0x7e000)`）；单独 staging 的软盘 ELF 仍限制为 120 扇区。非 FAT16 的软盘 ELF/兼容路径继续使用 staging ELF，兼容模式选用旧的 `src/user_task_a.S`。构建产物默认位于 `build/`；可用 `NORTHSTAR_KERNEL_BUILD_DIR=/some/path` 指定隔离构建目录，用 `QEMU=/path/to/qemu-system-x86_64` 指定 QEMU。
 
@@ -145,7 +148,7 @@ DNS 解析作为独立的 OS_ROOT shell 能力，通过 `dns HOSTNAME`（syscall
 - `brk` 使用 syscall 9：`RAX=9`、`RDI=绝对 break 地址`、返回 `RAX=新 break`；`RDI=0` 查询，非法地址或失败回滚返回旧值。仅允许范围 `[0x401ed000, 0x401fd000]`，每个 CPL3 task 的 break 和页框所有权互相独立；其余地址空间不受此调用改变。
 - timer-preemption 构建把 PIT channel 0 设为 100 Hz 目标率，同时以 channel 2 校准 ACPI MADT 指定的 xAPIC local timer；默认成功路径使用 vector 32 periodic APIC tick，MADT/APIC 初始化失败时明确记录原因并回退到 PIC IRQ0，普通 IPC smoke 则屏蔽 timer IRQ，确保接收者先阻塞。vector 32 的硬件中断帧由 IDT stub 保存；CPL3 timer interrupt 可调用 core `timer_preempt`，切换保存帧、TSS `RSP0` 和 CR3，再由 `iretq` 恢复另一用户任务。若没有 Ready 任务但仍有 Blocked 用户任务，内核改切到专用 idle 栈执行 `sti; hlt`；idle 中的 vector-32 timer interrupt 推进 core deadline，只将到期 sleeper 置为 Ready，再从 idle IRQ 直接选择其已保存的 CPL3 trap frame。IPC-blocked 任务不会被定时器错误唤醒，仍须由授权消息唤醒。每个用户任务有独立、16 字节对齐的 512-byte `FXSAVE64` 区；idle IRQ 使用独立 FPU 保存区，避免覆盖阻塞用户帧的 x87/SSE/MXCSR 状态。独立 timer-preemption 计数器不占用有限容量 syscall audit；QEMU 已验证硬件 tick、idle 唤醒、用户帧恢复与既有的双向抢占/FPU 保留。ACPI parser 与 LAPIC timer 的边界、限制和公开依据见 [ACPI/LAPIC timer 实现说明](docs/acpi-lapic-timer.md)；`tests/run-timer-preemption-qemu.sh` 严格覆盖默认 ACPI/LAPIC 与 `-no-acpi`/PIC 两条 BIOS 路径。
 
-异常处理只把 #UD、#GP、#PF 纳入用户任务 containment；其他 CPL3 异常目前报告为 unsupported 后 fail-closed，尚无逐任务恢复策略。内核态异常（包括当前未专门恢复的 double fault、NMI、machine check、保护错误和其他同步异常）均停止内核；本测试验证的是同步 #UD 的 CPL0 路径。此范围不替代异常栈、IST/双重故障恢复、SMP 或生产级 panic/recovery 设计。
+异常处理只把 #UD、#GP、#PF 纳入用户任务 containment；其他 CPL3 异常目前报告为 unsupported 后 fail-closed，尚无逐任务恢复策略。内核态异常均停止内核；#DF 已使用独立 IST1 栈确保异常帧可交付，但随后仍 fail-stop，不做内核恢复。NMI、machine check 和其他未支持同步异常仍 fail-closed；本测试验证的是同步 #UD 的 CPL0 路径。此范围不替代完整异常栈设计、NMI/MCE IST、SMP 或生产级 panic/recovery。
 
 ## 加载器当前边界
 

@@ -54,6 +54,7 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_USER_FAULT_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_EXCEPTION_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_KERNEL_DOUBLE_FAULT_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_WX_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_SMEP_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_SMAP_TEST:-0}" = 1 ] \
