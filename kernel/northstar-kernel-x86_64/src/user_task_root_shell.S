@@ -32,7 +32,7 @@ shell_read_line:
     jz shell_prompt
 
     cmpq $4, %r12
-    jne check_cat_prefix
+    jne check_rmdir_prefix
     leaq input_buffer(%rip), %rdi
     leaq help_literal(%rip), %rsi
     movq $4, %rcx
@@ -43,7 +43,65 @@ shell_read_line:
     movq $4, %rcx
     repe cmpsb
     je list_files
+check_rmdir_prefix:
+    cmpq $5, %r12
+    jb check_cat_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq rmdir_literal(%rip), %rsi
+    movq $5, %rcx
+    repe cmpsb
+    jne check_cat_prefix
+    cmpq $6, %r12
+    jbe rmdir_usage
+    cmpb $' ', input_buffer+5(%rip)
+    jne unknown_command
+    leaq input_buffer+6(%rip), %r13
+    movq %r12, %rcx
+    subq $6, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je rmdir_usage
+    movq $37, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz rmdir_success
+    cmpq $-2, %rax
+    je file_not_found
+    cmpq $-21, %rax
+    je rmdir_not_empty
+    jmp rmdir_failed
 check_cat_prefix:
+    cmpq $5, %r12
+    jb check_cat_prefix_real
+    leaq input_buffer(%rip), %rdi
+    leaq mkdir_literal(%rip), %rsi
+    movq $5, %rcx
+    repe cmpsb
+    jne check_cat_prefix_real
+    cmpq $6, %r12
+    jbe mkdir_usage
+    cmpb $' ', input_buffer+5(%rip)
+    jne unknown_command
+    leaq input_buffer+6(%rip), %r13
+    movq %r12, %rcx
+    subq $6, %rcx
+    movq %r13, %rdi
+    movb $' ', %al
+    repne scasb
+    je mkdir_usage
+    movq $38, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz mkdir_success
+    cmpq $-17, %rax
+    je mkdir_exists
+    cmpq $-2, %rax
+    je file_not_found
+    jmp mkdir_failed
+check_cat_prefix_real:
     cmpq $3, %r12
     jb check_write_prefix
     leaq input_buffer(%rip), %rdi
@@ -410,6 +468,46 @@ file_not_found:
     movq $file_not_found_text_len, %rsi
     call tty_write
     jmp shell_prompt
+rmdir_success:
+    leaq rmdir_success_text(%rip), %rdi
+    movq $rmdir_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rmdir_not_empty:
+    leaq rmdir_not_empty_text(%rip), %rdi
+    movq $rmdir_not_empty_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rmdir_failed:
+    leaq rmdir_error_text(%rip), %rdi
+    movq $rmdir_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+rmdir_usage:
+    leaq rmdir_usage_text(%rip), %rdi
+    movq $rmdir_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+mkdir_success:
+    leaq mkdir_success_text(%rip), %rdi
+    movq $mkdir_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+mkdir_exists:
+    leaq mkdir_exists_text(%rip), %rdi
+    movq $mkdir_exists_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+mkdir_failed:
+    leaq mkdir_error_text(%rip), %rdi
+    movq $mkdir_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+mkdir_usage:
+    leaq mkdir_usage_text(%rip), %rdi
+    movq $mkdir_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 too_many_open_files:
     leaq too_many_files_text(%rip), %rdi
     movq $too_many_files_text_len, %rsi
@@ -447,6 +545,10 @@ help_literal:
     .ascii "help"
 list_literal:
     .ascii "list"
+rmdir_literal:
+    .ascii "rmdir"
+mkdir_literal:
+    .ascii "mkdir"
 cat_literal:
     .ascii "cat"
 write_literal:
@@ -454,7 +556,7 @@ write_literal:
 run_prefix:
     .ascii "run "
 help_text:
-    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF\r\n"
+    .ascii "Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir DIR, rmdir DIR, run NAME.ELF\r\n"
     .ascii "write creates a new FAT16 root 8.3 file only and never overwrites; each input line is limited to 128 bytes.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list shows regular root files and run launches an ELF.\r\n"
 .set help_text_len, .-help_text
@@ -487,6 +589,30 @@ cat_io_error_text:
 file_not_found_text:
     .ascii "error: file not found\r\n"
 .set file_not_found_text_len, .-file_not_found_text
+rmdir_success_text:
+    .ascii "directory removed\r\n"
+.set rmdir_success_text_len, .-rmdir_success_text
+rmdir_not_empty_text:
+    .ascii "error: directory not empty; it was not changed\r\n"
+.set rmdir_not_empty_text_len, .-rmdir_not_empty_text
+rmdir_error_text:
+    .ascii "error: could not remove directory\r\n"
+.set rmdir_error_text_len, .-rmdir_error_text
+rmdir_usage_text:
+    .ascii "usage: rmdir DIR (empty directories only)\r\n"
+.set rmdir_usage_text_len, .-rmdir_usage_text
+mkdir_success_text:
+    .ascii "directory created\r\n"
+.set mkdir_success_text_len, .-mkdir_success_text
+mkdir_exists_text:
+    .ascii "error: directory already exists\r\n"
+.set mkdir_exists_text_len, .-mkdir_exists_text
+mkdir_error_text:
+    .ascii "error: could not create directory\r\n"
+.set mkdir_error_text_len, .-mkdir_error_text
+mkdir_usage_text:
+    .ascii "usage: mkdir DIR\r\n"
+.set mkdir_usage_text_len, .-mkdir_usage_text
 invalid_filename_text:
     .ascii "error: invalid FAT16 8.3 filename\r\n"
 .set invalid_filename_text_len, .-invalid_filename_text

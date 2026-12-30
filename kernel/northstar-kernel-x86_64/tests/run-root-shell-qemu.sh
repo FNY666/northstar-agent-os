@@ -237,7 +237,7 @@ try:
     type_text("helx")
     send_char("\b")
     type_text("p\n")
-    cursor, _ = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF", cursor)
+    cursor, _ = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir DIR, rmdir DIR, run NAME.ELF", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("list\n")
@@ -268,6 +268,33 @@ try:
     type_text("cat PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, _ = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+
+    type_text("mkdir EMPTY\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir EMPTY\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(b"error: directory already exists", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rmdir MISSING\n")
+    line_end, _ = wait_for(b"\r\n", cursor)
+    cursor, _ = wait_for(b"error: file not found", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rmdir EMPTY\n")
+    cursor, _ = wait_for(b"directory removed", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir EMPTY\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("mkdir NONEMPTY\n")
+    cursor, _ = wait_for(b"directory created", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("write NONEMPTY/CHILD.TXT child\n")
+    cursor, _ = wait_for(b"file created and text written", cursor)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rmdir NONEMPTY\n")
+    cursor, _ = wait_for(b"error: directory not empty; it was not changed", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("write BAD/NAME.TXT invalid\n")
@@ -305,10 +332,12 @@ try:
         b"NORTHSTAR_PROCESS_SPAWNED task=4 parent=2 source=fat16_root",
         b"NORTHSTAR_PROCESS_WAIT_BLOCKED parent=2 child=4",
         b"NORTHSTAR_PROCESS_REAPED task=4 parent=2 state=exited status=23",
-        b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF",
+        b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir DIR, rmdir DIR, run NAME.ELF",
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file created and text written", persistence_text.encode(),
         b"error: file already exists; it was not changed",
+        b"directory created", b"error: directory already exists",
+        b"directory removed", b"error: directory not empty; it was not changed",
         b"error: could not create FAT16 file", b"error: file not found",
         b"error: input line too long", b"error: launch rejected",
         b"child exit code: 23",
@@ -374,6 +403,9 @@ try:
     type_text("cat PERSIST1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
     cursor, reboot_output = wait_for(persistence_text.encode() + b"\r\n", line_end)
+    cursor, _ = wait_for(b"northstar# ", cursor)
+    type_text("rmdir EMPTY\n")
+    cursor, _ = wait_for(b"directory removed", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     if b"NORTHSTAR_KERNEL_FAIL" in reboot_output or b"NORTHSTAR_KERNEL_PANIC" in reboot_output:
         raise RuntimeError("kernel failure appeared during the persistent-disk cold reboot")
@@ -541,7 +573,7 @@ def send(data):
 try:
     cursor = wait_for(b"northstar# ", seconds=120)
     send(b"helx\x7fp\r")
-    cursor = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, run NAME.ELF", cursor)
+    cursor = wait_for(b"Commands: help, list, cat FILE.TXT, write FILE.TXT TEXT, mkdir DIR, rmdir DIR, run NAME.ELF", cursor)
     cursor = wait_for(b"northstar# ", cursor)
     send(b"list\r")
     cursor = wait_for(b"README.TXT", cursor)

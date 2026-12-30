@@ -482,6 +482,61 @@ fn supports_two_level_subdirectory_file_lifecycle() {
 }
 
 #[test]
+fn removes_only_empty_directories_and_reclaims_nested_clusters() {
+    let mut disk = MemoryDisk::new();
+    let mut cache = SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).expect("mount");
+    let mut scratch = [0u8; 512];
+    let parent = volume
+        .create_directory(&mut disk, "SUBDIR", &mut scratch)
+        .expect("create parent directory");
+    let child = volume
+        .create_directory(&mut disk, "SUBDIR/SUB2", &mut scratch)
+        .expect("create child directory");
+    let mut file = volume
+        .create_file(&mut disk, "SUBDIR/SUB2/FILE.TXT")
+        .expect("create nested file");
+    assert_eq!(
+        volume.delete_file(&mut disk, "SUBDIR/SUB2", &mut scratch),
+        Err(Error::IsDirectory)
+    );
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, b"keep this file"),
+        Ok(14)
+    );
+    volume
+        .delete_file(&mut disk, "SUBDIR/SUB2/FILE.TXT", &mut scratch)
+        .expect("delete nested file first");
+    volume
+        .delete_file(&mut disk, "SUBDIR/SUB2", &mut scratch)
+        .expect("delete empty child directory");
+    assert_eq!(
+        volume.open_file(&mut disk, "SUBDIR/SUB2"),
+        Err(Error::FileNotFound)
+    );
+    volume
+        .delete_file(&mut disk, "SUBDIR", &mut scratch)
+        .expect("delete empty parent directory");
+    assert_eq!(
+        volume.open_file(&mut disk, "SUBDIR"),
+        Err(Error::FileNotFound)
+    );
+
+    let parent_reused = volume
+        .create_directory(&mut disk, "SUBDIR", &mut scratch)
+        .expect("recreate parent directory");
+    let child_reused = volume
+        .create_directory(&mut disk, "SUBDIR/SUB2", &mut scratch)
+        .expect("recreate child directory");
+    assert_eq!(parent_reused, parent);
+    assert_eq!(child_reused, child);
+    assert_eq!(
+        volume.delete_file(&mut disk, "MISSING", &mut scratch),
+        Err(Error::FileNotFound)
+    );
+}
+
+#[test]
 fn rejects_bad_signature_and_non_512_sector_size() {
     let mut disk = MemoryDisk::new();
     disk.boot_mut()[511] = 0;
