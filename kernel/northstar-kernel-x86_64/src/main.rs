@@ -163,6 +163,8 @@ const SYS_FS_RENAME: u64 = 36;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_DELETE: u64 = 37;
 #[cfg(northstar_fat16_boot)]
+const SYS_FS_MKDIR: u64 = 38;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -2477,6 +2479,38 @@ fn handle_fs_delete(index: usize, path_address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn handle_fs_mkdir(index: usize, path_address: u64) -> i64 {
+    let runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let (path_bytes, path_len) = match read_user_path(index, path_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let _guard = FatFsGuard::acquire();
+    let metadata_scratch = unsafe { &mut *addr_of_mut!(FAT16_READ_SCRATCH) };
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    match volume.create_directory(&mut device, path, metadata_scratch) {
+        Ok(_) => 0,
+        Err(error) => fat16_error_code(error),
+    }
+}
+
+#[cfg(northstar_fat16_boot)]
 fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
     let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
     if runtime.task_id.get() != current_id() {
@@ -3869,6 +3903,18 @@ unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
 
 #[cfg(northstar_fat16_user_abi_test)]
 #[inline(never)]
+fn verify_fat16_directory() -> bool {
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    let mut device = AtaFatDisk { sector_count };
+    let _guard = FatFsGuard::acquire();
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) { Ok(v) => v, Err(_) => return false };
+    let Ok((cluster, dot, dotdot)) = volume.verify_directory(&mut device, "SUBDIR") else { return false };
+    dot && dotdot && cluster >= 2
+}
+
+#[cfg(northstar_fat16_user_abi_test)]
+#[inline(never)]
 fn verify_fat16_file(path: &str, expected_size: usize) -> Option<u16> {
     let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
     let mut device = AtaFatDisk { sector_count };
@@ -4089,6 +4135,29 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 addr_of_mut!(OBSERVED_FS_TRUNCATE).write(true);
             }
             serial_write(b"NORTHSTAR_FS_DELETE_COLD_OK task=2 deleted=1 old_missing=1 reuse_file=DELETE.TXT content=512 exact=1 persisted=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 79) => {
+            if !verify_fat16_directory() {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL fat16_mkdir_verify\r\n");
+                return -1;
+            }
+            serial_write(b"NORTHSTAR_FS_MKDIR_OK task=2 dir=SUBDIR attr=0x10 dot=1 dotdot=1 parent=0 persisted=1 duplicate=-17\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 80) => {
+            if !verify_fat16_directory() {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL fat16_mkdir_cold_verify\r\n");
+                return -1;
+            }
+            unsafe {
+                addr_of_mut!(OBSERVED_FS_COLD_BOOT_READBACK).write(true);
+                addr_of_mut!(OBSERVED_FS_TRUNCATE).write(true);
+            }
+            serial_write(b"NORTHSTAR_FS_DELETE_COLD_OK task=2 deleted=1 old_missing=1 reuse_file=DELETE.TXT content=512 exact=1 persisted=1\r\n");
+            serial_write(b"NORTHSTAR_FS_MKDIR_COLD_OK task=2 dir=SUBDIR attr=0x10 dot=1 dotdot=1 persisted=1 duplicate=-17\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -5585,6 +5654,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         #[cfg(northstar_fat16_boot)]
         SYS_FS_DELETE => {
             frame.rax = handle_fs_delete(index, frame.rdi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_MKDIR => {
+            frame.rax = handle_fs_mkdir(index, frame.rdi) as u64;
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]

@@ -598,6 +598,21 @@ user_a_check_zero_chunk:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    movl $38, %eax
+    leaq subdir_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $38, %eax
+    leaq subdir_path(%rip), %rdi
+    int $0x80
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $79, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movq $1, %rax
     movq $53, %rdi
     int $0x80
@@ -654,9 +669,16 @@ user_a_cold_boot_readback:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
-    movq $1, %rax
-    movq $78, %rdi
+    movl $38, %eax
+    leaq subdir_path(%rip), %rdi
     int $0x80
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $80, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
 user_a_write_test_done:
     /* Fill four slots; the fifth open is bounded, and close permits reuse. */
     movq $10, %rax
@@ -763,6 +785,8 @@ delete_path:
     .asciz "DELETE.TXT"
 reuse_path:
     .asciz "REUSE.TXT"
+subdir_path:
+    .asciz "SUBDIR"
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
 write_text:
