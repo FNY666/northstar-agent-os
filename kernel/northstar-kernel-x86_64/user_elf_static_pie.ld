@@ -1,6 +1,6 @@
 PHDRS
 {
-  text PT_LOAD FILEHDR PHDRS FLAGS(5);
+  text PT_LOAD FLAGS(5);
   dynamic PT_DYNAMIC FLAGS(6);
   data PT_LOAD FLAGS(6);
   relro 0x6474e552 FLAGS(4);
@@ -8,7 +8,7 @@ PHDRS
 
 SECTIONS
 {
-  . = SIZEOF_HEADERS;
+  . = 0x1000;
   .text : { *(.text.entry) *(.text .text.*) } :text
   .rodata : { *(.rodata .rodata.*) } :text
 

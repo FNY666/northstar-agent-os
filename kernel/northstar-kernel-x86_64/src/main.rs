@@ -5358,7 +5358,11 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3] + PAGE_SIZE as u64;
     let Some(a_code_index) = loaded.mappings[..loaded.page_count]
         .iter()
-        .find(|mapping| mapping.virtual_address == USER_CODE && mapping.flags & PF_X != 0)
+        .find(|mapping| {
+            mapping.flags & PF_X != 0
+                && loaded.entry >= mapping.virtual_address
+                && loaded.entry - mapping.virtual_address < PAGE_SIZE as u64
+        })
         .map(|mapping| mapping.frame_index)
     else {
         release_owned_frames(&mut b_frames);

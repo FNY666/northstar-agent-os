@@ -576,6 +576,35 @@ mod static_pie_tests {
     }
 
     #[test]
+    fn honors_large_p_load_alignment_with_a_nonzero_linked_base() {
+        let mut bytes = valid_pie();
+        put_u64(&mut bytes, PHDR_OFFSET + 48, 0x20_0000);
+        let mut frames = fresh_frames();
+        let loaded = load(&bytes, PIE_WINDOW_START, PIE_WINDOW_END, &mut frames).unwrap();
+
+        assert_eq!(loaded.entry, 0x401010);
+        assert_eq!(loaded.mappings[0].virtual_address, 0x401000);
+        assert_eq!(loaded.mappings[1].virtual_address, 0x403000);
+        assert_eq!(
+            u64::from_le_bytes(frames[1][0x100..0x108].try_into().unwrap()),
+            0x401080,
+            "the RELATIVE relocation must use the p_align-compatible load bias"
+        );
+    }
+
+    #[test]
+    fn rejects_large_alignment_when_no_valid_load_bias_fits_the_window() {
+        let mut bytes = valid_pie();
+        put_u64(&mut bytes, PHDR_OFFSET + 48, 0x20_0000);
+        expect_pie_error_unchanged_in_window(
+            &bytes,
+            Error::WindowViolation,
+            PIE_WINDOW_START,
+            0x404000,
+        );
+    }
+
+    #[test]
     fn applies_relocation_before_protecting_relro_and_preserves_adjacent_writes() {
         let bytes = relro_pie();
         let mut frames = fresh_frames();

@@ -25,6 +25,7 @@ const DT_RELACOUNT: u64 = 0x6fff_fff9;
 struct PieSegment {
     file_offset: usize,
     file_size: usize,
+    alignment: u64,
     linked_address: u64,
     linked_memory_end: u64,
     linked_page_start: u64,
@@ -39,6 +40,7 @@ struct PieSegment {
 const EMPTY_SEGMENT: PieSegment = PieSegment {
     file_offset: 0,
     file_size: 0,
+    alignment: 0,
     linked_address: 0,
     linked_memory_end: 0,
     linked_page_start: 0,
@@ -151,6 +153,7 @@ fn parse_load_segment(
     Ok(PieSegment {
         file_offset,
         file_size,
+        alignment,
         linked_address,
         linked_memory_end,
         linked_page_start,
@@ -420,11 +423,30 @@ pub(super) fn load_static_pie(
     if loaded_start > window_end {
         return Err(Error::WindowViolation);
     }
-    let load_bias = loaded_start
+    let load_alignment = segments[..segment_count]
+        .iter()
+        .map(|segment| core::cmp::max(segment.alignment, PAGE_SIZE as u64))
+        .max()
+        .ok_or(Error::InvalidAlignment)?;
+    let minimum_bias = loaded_start
         .checked_sub(first_page)
         .ok_or(Error::WindowViolation)?;
+    let remainder = minimum_bias % load_alignment;
+    let load_bias = if remainder == 0 {
+        minimum_bias
+    } else {
+        minimum_bias
+            .checked_add(load_alignment - remainder)
+            .ok_or(Error::AddressOverflow)?
+    };
     if load_bias & PAGE_MASK != 0 {
         return Err(Error::InvalidAlignment);
+    }
+    let selected_start = first_page
+        .checked_add(load_bias)
+        .ok_or(Error::AddressOverflow)?;
+    if selected_start > window_end {
+        return Err(Error::WindowViolation);
     }
 
     let mut page_count = 0usize;

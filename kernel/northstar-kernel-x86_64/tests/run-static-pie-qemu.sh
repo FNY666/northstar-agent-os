@@ -16,7 +16,7 @@ done
 
 as --64 "$ROOT/src/user_task_static_pie.S" -o "$BUILD_DIR/user-task-static-pie.o"
 ld -m elf_x86_64 -pie --no-dynamic-linker -z relro \
-  -z common-page-size=0x1000 -z max-page-size=0x1000 \
+  -z common-page-size=0x1000 -z max-page-size=0x200000 \
   -T "$ROOT/user_elf_static_pie.ld" --build-id=none \
   -o "$BUILD_DIR/northstar-static-pie.elf" "$BUILD_DIR/user-task-static-pie.o"
 
@@ -32,19 +32,32 @@ path = Path(sys.argv[1])
 image = bytearray(path.read_bytes())
 if image[:4] != b"\x7fELF" or image[4] != 2 or image[5] != 1:
     raise SystemExit("linker output is not ELF64 little-endian")
-if struct.unpack_from("<HH", image, 16) != (3, 62):
-    raise SystemExit("linker output is not x86_64 ET_DYN")
+elf_type, machine = struct.unpack_from("<HH", image, 16)
+if machine != 62 or elf_type not in (2, 3):
+    raise SystemExit("linker output is not an x86_64 executable image")
+# GNU ld's explicit PHDRS script can label this no-interpreter PIE ET_EXEC.
+# The fixture uses only position-independent code and RELATIVE relocations;
+# normalize the ELF type so the BIOS test exercises the kernel's ET_DYN path.
+if elf_type == 2:
+    struct.pack_into("<H", image, 16, 3)
 phoff = struct.unpack_from("<Q", image, 32)[0]
 phentsize, phnum = struct.unpack_from("<HH", image, 54)
 loads = []
 dynamics = []
 relros = []
+max_load_alignment = 0
 for index in range(phnum):
     at = phoff + index * phentsize
     kind, flags = struct.unpack_from("<II", image, at)
     offset, vaddr = struct.unpack_from("<QQ", image, at + 8)
     filesz, memsz = struct.unpack_from("<QQ", image, at + 32)
     if kind == 1:
+        alignment = struct.unpack_from("<Q", image, at + 48)[0]
+        if alignment > 1 and alignment & (alignment - 1):
+            raise SystemExit(f"PT_LOAD p_align is not a power of two: {alignment:#x}")
+        if alignment > 1 and offset % alignment != vaddr % alignment:
+            raise SystemExit(f"PT_LOAD p_offset/p_vaddr violate p_align: {offset:#x}/{vaddr:#x}/{alignment:#x}")
+        max_load_alignment = max(max_load_alignment, alignment)
         if flags & 3 == 3:
             raise SystemExit("PIE fixture contains a W+X PT_LOAD")
         loads.append((offset, vaddr, filesz, memsz, flags))
@@ -57,6 +70,9 @@ for index in range(phnum):
 if len(loads) != 2 or len(dynamics) != 1 or len(relros) != 1:
     raise SystemExit(f"unexpected fixture PHDR profile: loads={len(loads)} dynamic={len(dynamics)} relro={len(relros)}")
 loads.sort(key=lambda item: item[1])
+nonempty_loads = [item for item in loads if item[3] > 0]
+if max_load_alignment < 0x200000 or min(item[1] for item in nonempty_loads) != 0x1000:
+    raise SystemExit(f"fixture must cover nonzero first PT_LOAD and 2 MiB p_align: align={max_load_alignment:#x} loads={loads}")
 dyn_offset, dyn_vaddr, dyn_filesz, dyn_memsz = dynamics[0]
 if dyn_filesz == 0 or dyn_filesz % 16 or dyn_filesz > dyn_memsz:
     raise SystemExit("invalid PT_DYNAMIC bounds")
@@ -142,7 +158,7 @@ for index, item in enumerate(entries):
     struct.pack_into("<QQ", image, dyn_offset + index * 16, *item)
 path.write_bytes(image)
 Path(sys.argv[2]).write_text(f"0x{0x40000000 + r_offset:016x}\n")
-print(f"Static PIE fixture profile: ET_DYN, PT_LOAD={len(loads)} (RX/RW, W^X-free), PT_DYNAMIC={dyn_filesz} bytes, PT_GNU_RELRO={relro_vaddr:#x}-{relro_end:#x}, one symbol-zero R_X86_64_RELATIVE at {r_offset:#x} with addend {addend:#x}; adjacent RW probe={symbols['user_data_probe']:#x}")
+print(f"Static PIE fixture profile: ET_DYN, PT_LOAD={len(loads)} (RX/RW, W^X-free, lowest={min(item[1] for item in nonempty_loads):#x}, max p_align={max_load_alignment:#x}), PT_DYNAMIC={dyn_filesz} bytes, PT_GNU_RELRO={relro_vaddr:#x}-{relro_end:#x}, one symbol-zero R_X86_64_RELATIVE at {r_offset:#x} with addend {addend:#x}; adjacent RW probe={symbols['user_data_probe']:#x}")
 PY
 
 readelf -h "$BUILD_DIR/northstar-static-pie.elf" | grep -E 'Type:[[:space:]]+DYN'
