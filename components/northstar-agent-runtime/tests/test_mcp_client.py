@@ -422,6 +422,30 @@ class ClientTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_direct_call_rejects_undeclared_dry_run_option_before_dispatch(self):
+        client = self.connect()
+        try:
+            client._tools["echo"].input_schema = {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "dryRun": {"type": "boolean"},
+                },
+            }
+            dispatched = []
+
+            def exchange(method, *_args, **_kwargs):
+                dispatched.append(method)
+                return ({"content": [{"type": "text", "text": "remote call happened"}]}, None, False)
+
+            client._exchange = exchange
+            result = client.call_tool("echo", {"text": "hello", "dry_run": True})
+            self.assertTrue(result.is_error)
+            self.assertIn("dryRun", result.text())
+            self.assertEqual(dispatched, [])
+        finally:
+            client.close()
+
     def test_direct_call_screens_hostile_remote_output(self):
         client = self.connect(env={"MCP_OUTPUT_MODE": "injection"})
         try:

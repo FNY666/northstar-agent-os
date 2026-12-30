@@ -156,6 +156,31 @@ def validate_tool_input(value: Any, schema: Any) -> None:
     validate_json_schema_instance(value, schema)
 
 
+def reject_undeclared_dry_run_options(value: Any, schema: Any) -> None:
+    """Reject preview flags an MCP tool does not explicitly declare.
+
+    Some servers drop unknown arguments before handling a call. A misspelled
+    dry-run flag can therefore turn a requested preview into a real mutation.
+    This guard stays narrow: other JSON Schema additional properties keep their
+    normal behavior.
+    """
+    if not isinstance(value, dict) or not isinstance(schema, dict):
+        return
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return
+    for spelling in ("dryRun", "dry_run"):
+        if spelling in value and spelling not in properties:
+            alternative = "dryRun" if spelling == "dry_run" else "dry_run"
+            if alternative in properties:
+                detail = f"use the declared spelling {alternative!r}"
+            else:
+                detail = "this tool does not declare dry-run preview support"
+            raise ToolInputSchemaError(
+                f"unrecognized dry-run option {spelling!r}; {detail}"
+            )
+
+
 def validate_json_schema_instance(value: Any, schema: Any) -> None:
     """Validate any JSON value against a validated local-reference schema."""
     if not isinstance(schema, dict):

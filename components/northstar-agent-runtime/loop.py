@@ -5645,6 +5645,7 @@ class AgentRuntime:
         from tool_input_schema import (
             ToolInputSchemaError,
             check_json_tree_budget,
+            reject_undeclared_dry_run_options,
             validate_tool_input,
         )
 
@@ -5671,6 +5672,8 @@ class AgentRuntime:
         input_schema = spec.schema_snapshot() or {"type": "object", "properties": {}}
         try:
             validate_tool_input(payload, input_schema)
+            if spec.name.startswith("mcp__"):
+                reject_undeclared_dry_run_options(payload, input_schema)
         except ToolInputSchemaError as exc:
             return self._refuse_invalid_tool_input(
                 call, spec, state, turn_index=turn_index, input_type=f"schema-invalid: {exc}"
@@ -5738,6 +5741,8 @@ class AgentRuntime:
                 check_json_tree_budget(pre.updated_input)
                 payload = copy.deepcopy(pre.updated_input)
                 validate_tool_input(payload, input_schema)
+                if spec.name.startswith("mcp__"):
+                    reject_undeclared_dry_run_options(payload, input_schema)
             except ToolInputSchemaError as exc:
                 return self._refuse_invalid_tool_input(
                     call, spec, state, turn_index=turn_index, input_type=f"hook rewrite schema-invalid: {exc}"

@@ -813,6 +813,60 @@ class DispatchTests(RuntimeTestCase):
         self.assertEqual(report.tool_calls[0].permission_source, "invalid_input")
         self.assertEqual(report.tool_calls[0].execution_status, "not_started")
 
+    def test_mcp_dry_run_alias_is_refused_before_pretooluse_or_permission(self):
+        from hooks import HookRegistry
+
+        effects = []
+        hook_calls = []
+        gate_calls = []
+        hooks = HookRegistry()
+        tool_name = "mcp__filesystem__edit_file"
+        hooks.register(
+            "PreToolUse",
+            lambda event: hook_calls.append(event) or None,
+            tool=tool_name,
+        )
+        registry = ToolRegistry()
+        registry.register(ToolSpec(
+            name=tool_name,
+            description="edit a file, optionally preview the changes",
+            input_schema={
+                "type": "object",
+                "required": ["path", "edits"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "edits": {"type": "array", "items": {"type": "object"}},
+                    "dryRun": {"type": "boolean"},
+                },
+                # MCP schemas often omit additionalProperties, which means
+                # ordinary JSON Schema validation accepts unknown arguments.
+            },
+            handler=lambda payload, _ctx: effects.append(payload) or ToolResult.ok("edited"),
+            kind="other",
+            is_mutating=True,
+        ))
+        provider = self.provider([
+            tool_turn(tool_name, {
+                "path": "note.txt",
+                "edits": [{"oldText": "hello", "newText": "bye"}],
+                "dry_run": True,
+            }),
+            text_turn("The preview call was refused."),
+        ])
+        report = self.drive(self.runtime(
+            provider=provider,
+            tools=registry,
+            hooks=hooks,
+            can_use_tool=lambda *args: gate_calls.append(args) or True,
+        ))
+
+        self.assertEqual(hook_calls, [])
+        self.assertEqual(gate_calls, [])
+        self.assertEqual(effects, [])
+        self.assertEqual(report.tool_calls[0].permission_source, "invalid_input")
+        self.assertEqual(report.tool_calls[0].execution_status, "not_started")
+        self.assertIn("dry_run", provider.sent_tool_results()[0]["content"])
+
     def test_hook_rewrite_is_schema_checked_before_permission_or_side_effects(self):
         from hooks import HookRegistry, HookResult
 
