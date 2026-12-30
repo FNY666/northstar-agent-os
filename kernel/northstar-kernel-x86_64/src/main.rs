@@ -21,6 +21,8 @@ mod trap_frame;
 use trap_frame::{normalized_error_slot_valid, TrapFrame};
 #[cfg(not(northstar_e1000_test))]
 mod acpi;
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+mod acpi_power;
 #[cfg(not(northstar_e1000_test))]
 mod ioapic;
 #[allow(dead_code)]
@@ -282,6 +284,10 @@ const SYS_FS_GETCWD: u64 = 76;
 const SYS_FS_READDIR_LONG: u64 = 79;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_READDIR_UNICODE: u64 = 80;
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+const SYS_ACPI_REBOOT: u64 = 81;
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+const SYS_ACPI_POWEROFF: u64 = 82;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_PING: u64 = 22;
 #[cfg(northstar_fat16_boot)]
@@ -10178,6 +10184,16 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame.rax = handle_fs_rename(index, frame.rdi, frame.rsi) as u64;
             frame as *mut TrapFrame
         }
+        #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+        SYS_ACPI_REBOOT => {
+            frame.rax = handle_acpi_power_syscall(index, task_id, true) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+        SYS_ACPI_POWEROFF => {
+            frame.rax = handle_acpi_power_syscall(index, task_id, false) as u64;
+            frame as *mut TrapFrame
+        }
         #[cfg(northstar_fat16_boot)]
         SYS_PROCESS_SPAWN => {
             #[cfg(northstar_fat16_process_test)]
@@ -10329,6 +10345,45 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame.rax = ABI_UNSUPPORTED as u64;
             frame as *mut TrapFrame
         }
+    }
+}
+
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+fn handle_acpi_power_syscall(index: usize, task_id: u32, reboot: bool) -> i64 {
+    if !os_root_shell_network_authorized(index, task_id) {
+        serial_write(b"NORTHSTAR_POWER_DENIED op=");
+        serial_write(if reboot { b"reboot" } else { b"poweroff" });
+        serial_write(b" task=");
+        serial_write_u32(task_id);
+        serial_write(b" reason=not_os_root_shell\r\n");
+        return ABI_PERMISSION_DENIED;
+    }
+
+    let controls = match unsafe { acpi_power::discover() } {
+        Ok(controls) => controls,
+        Err(error) => {
+            serial_write(b"NORTHSTAR_POWER_DISCOVERY_FAILED reason=");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b"\r\n");
+            return ABI_INVALID_STATE;
+        }
+    };
+    let mut io = acpi_power::X86PortIo;
+    if reboot {
+        serial_write(b"NORTHSTAR_POWER_REBOOT_REQUESTED\r\n");
+        match controls.reboot(&mut io) {
+            Ok(()) => 0,
+            Err(error) => {
+                serial_write(b"NORTHSTAR_POWER_REBOOT_FAILED reason=");
+                serial_write(error.as_str().as_bytes());
+                serial_write(b"\r\n");
+                ABI_UNSUPPORTED
+            }
+        }
+    } else {
+        serial_write(b"NORTHSTAR_POWER_SHUTDOWN_REQUESTED\r\n");
+        controls.shutdown(&mut io);
+        0
     }
 }
 

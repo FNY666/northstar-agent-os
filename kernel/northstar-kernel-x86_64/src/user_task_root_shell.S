@@ -308,6 +308,43 @@ check_basic_commands:
     movq $4, %rcx
     repe cmpsb
     je show_help
+    cmpq $6, %r12
+    jne check_poweroff_command
+    leaq input_buffer(%rip), %rdi
+    leaq reboot_literal(%rip), %rsi
+    movq $6, %rcx
+    repe cmpsb
+    jne check_poweroff_command
+    movq $81, %rax
+    int $0x80
+    testq %rax, %rax
+    js power_control_failed
+    leaq reboot_returned_text(%rip), %rdi
+    movq $reboot_returned_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+check_poweroff_command:
+    cmpq $8, %r12
+    jne check_list_command
+    leaq input_buffer(%rip), %rdi
+    leaq poweroff_literal(%rip), %rsi
+    movq $8, %rcx
+    repe cmpsb
+    jne check_list_command
+    movq $82, %rax
+    int $0x80
+    testq %rax, %rax
+    js power_control_failed
+    leaq poweroff_returned_text(%rip), %rdi
+    movq $poweroff_returned_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+power_control_failed:
+    leaq power_control_failed_text(%rip), %rdi
+    movq $power_control_failed_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+check_list_command:
     leaq input_buffer(%rip), %rdi
     leaq list_literal(%rip), %rsi
     movq $4, %rcx
@@ -2471,6 +2508,10 @@ cd_literal:
     .ascii "cd"
 pwd_literal:
     .ascii "pwd"
+reboot_literal:
+    .ascii "reboot"
+poweroff_literal:
+    .ascii "poweroff"
 stat_literal:
     .ascii "stat"
 cat_literal:
@@ -2526,7 +2567,7 @@ chmod_literal:
 touch_literal:
     .ascii "touch"
 help_text:
-    .ascii "Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, rename SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], http-serve, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
+    .ascii "Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, rename SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], http-serve, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2], reboot, poweroff\r\n"
 .set help_text_command_len, .-help_text
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
@@ -2559,6 +2600,15 @@ help_text_rest_5:
     .ascii "df reports allocatable FAT16 data bytes and free clusters after checking all FAT copies.\r\n"
     .ascii "run PATH.ELF [ARGS] launches an ELF; ARGS is one unparsed byte string of up to 128 bytes, passed in RDI/RSI to the child entry.\r\n"
 .set help_text_rest_5_len, .-help_text_rest_5
+reboot_returned_text:
+    .ascii "error: reboot command returned without a reset\r\n"
+.set reboot_returned_text_len, .-reboot_returned_text
+poweroff_returned_text:
+    .ascii "error: poweroff command returned without power loss\r\n"
+.set poweroff_returned_text_len, .-poweroff_returned_text
+power_control_failed_text:
+    .ascii "error: power control unavailable or unauthorized\r\n"
+.set power_control_failed_text_len, .-power_control_failed_text
 child_status_prefix:
     .ascii "child exit code: "
 .set child_status_prefix_len, .-child_status_prefix

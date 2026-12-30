@@ -361,7 +361,7 @@ pub(crate) unsafe fn discover_madt() -> Result<MadtInfo, Error> {
     Err(Error::MadtNotFound)
 }
 
-unsafe fn find_rsdp_address() -> Result<u64, Error> {
+pub(crate) unsafe fn find_rsdp_address() -> Result<u64, Error> {
     let ebda_segment = unsafe { (0x40e as *const u16).read_unaligned() } as u64;
     let ebda = ebda_segment << 4;
     if (0x80000..0xa0000).contains(&ebda) {
@@ -402,7 +402,7 @@ unsafe fn scan_rsdp(start: u64, end: u64) -> Option<u64> {
     None
 }
 
-unsafe fn physical_bytes(address: u64, length: usize) -> Result<&'static [u8], Error> {
+pub(crate) unsafe fn physical_bytes(address: u64, length: usize) -> Result<&'static [u8], Error> {
     let end = address
         .checked_add(length as u64)
         .ok_or(Error::PhysicalAddressOutOfRange)?;
