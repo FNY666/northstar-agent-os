@@ -443,6 +443,15 @@ class ClientTests(unittest.TestCase):
             self.assertTrue(result.is_error)
             self.assertIn("dryRun", result.text())
             self.assertEqual(dispatched, [])
+
+            client._tools["echo"].input_schema = {"type": "object"}
+            result = client.call_tool("echo", {"dryRun": True})
+            self.assertEqual(dispatched, [])
+            self.assertTrue(result.is_error)
+            self.assertIn("does not declare dry-run preview support", result.text())
+            result = client.call_tool("echo", {"vendor_flag": True})
+            self.assertFalse(result.is_error)
+            self.assertEqual(dispatched, ["tools/call"])
         finally:
             client.close()
 

@@ -166,7 +166,9 @@ def reject_undeclared_dry_run_options(value: Any, schema: Any) -> None:
     """
     if not isinstance(value, dict) or not isinstance(schema, dict):
         return
-    properties = schema.get("properties")
+    # An open object schema may omit properties. It permits extra arguments
+    # but does not explicitly advertise either preview spelling.
+    properties = schema.get("properties", {})
     if not isinstance(properties, dict):
         return
     for spelling in ("dryRun", "dry_run"):

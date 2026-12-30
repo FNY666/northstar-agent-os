@@ -865,6 +865,41 @@ class DispatchTests(RuntimeTestCase):
         self.assertEqual(report.tool_calls[0].execution_status, "not_started")
         self.assertIn("dry_run", provider.sent_tool_results()[0]["content"])
 
+    def test_mcp_preview_requires_declared_property_before_and_after_hooks(self):
+        for rewrite in (False, True):
+            with self.subTest(rewrite=rewrite):
+                self._check_undeclared_mcp_preview(rewrite)
+
+    def _check_undeclared_mcp_preview(self, rewrite):
+        events = []
+        name = "mcp__demo__update"
+        hooks = HookRegistry()
+
+        def preview(_event):
+            events.append("hook")
+            return HookResult.modify_input({"dryRun": True})
+
+        hooks.register("PreToolUse", preview, tool=name)
+        registry = ToolRegistry()
+        registry.register(ToolSpec(
+            name=name,
+            description="update a record",
+            input_schema={"type": "object"},
+            handler=lambda _payload, _ctx: events.append("handler") or ToolResult.ok("done"),
+            kind="other",
+            is_mutating=True,
+        ))
+        payload = {"vendor_flag": True} if rewrite else {"dry_run": True}
+        provider = self.provider([tool_turn(name, payload), text_turn("done")])
+        report = self.drive(self.runtime(
+            provider=provider, tools=registry, hooks=hooks,
+            can_use_tool=lambda *_: events.append("gate") or True,
+        ))
+        self.assertEqual(events, ["hook"] if rewrite else [])
+        self.assertEqual(report.tool_calls[0].permission_source, "invalid_input")
+        self.assertEqual(report.tool_calls[0].execution_status, "not_started")
+        self.assertIn("does not declare dry-run preview support", provider.sent_tool_results()[0]["content"])
+
     def test_hook_rewrite_is_schema_checked_before_permission_or_side_effects(self):
         effects = []
         gate_calls = []
